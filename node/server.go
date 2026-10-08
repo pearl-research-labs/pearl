@@ -608,7 +608,7 @@ func (sp *serverPeer) OnVerAck(_ *peer.Peer, _ *wire.MsgVerAck) {
 // and stops reading holds at most one unsent reply.
 func (sp *serverPeer) sendReply(msg wire.Message) {
 	window := newReplyWindow(sp.quit)
-	window.send(sp.Peer, msg, wire.BaseEncoding)
+	window.send(sp.Peer, msg)
 	window.wait()
 }
 
@@ -842,12 +842,12 @@ func newReplyWindow(quit chan struct{}) *replyWindow {
 
 // send queues msg to p, first waiting for an earlier reply to be written
 // when the window is full. It returns false if w.quit is closed before completion.
-func (w *replyWindow) send(p *peer.Peer, msg wire.Message, enc wire.MessageEncoding) bool {
+func (w *replyWindow) send(p *peer.Peer, msg wire.Message) bool {
 	if w.inflight == maxInflightReplies && !w.waitOne() {
 		return false
 	}
 
-	p.QueueMessageWithEncoding(msg, w.done, enc)
+	p.QueueMessage(msg, w.done)
 	w.inflight++
 
 	return true
@@ -912,15 +912,15 @@ func (sp *serverPeer) OnGetData(_ *peer.Peer, msg *wire.MsgGetData) {
 			continue
 		}
 
-		for _, r := range replies {
-			if !window.send(sp.Peer, r.msg, r.encoding) {
+		for _, reply := range replies {
+			if !window.send(sp.Peer, reply) {
 				return
 			}
 		}
 	}
 
 	if len(failedMsg.InvList) != 0 {
-		window.send(sp.Peer, failedMsg, wire.BaseEncoding)
+		window.send(sp.Peer, failedMsg)
 	}
 
 	// Wait for messages to be sent. We can send quite a lot of data at
@@ -931,36 +931,20 @@ func (sp *serverPeer) OnGetData(_ *peer.Peer, msg *wire.MsgGetData) {
 	window.wait()
 }
 
-// invReply is a message answering a getdata request, paired with the
-// encoding to send it with.
-//
-// TODO: remove once base encoding support is dropped, and have the fetch helpers return []wire.Message.
-type invReply struct {
-	msg      wire.Message
-	encoding wire.MessageEncoding
-}
-
 // fetchInventory returns the messages that answer the requested inventory.
-func (s *server) fetchInventory(sp *serverPeer, iv *wire.InvVect) ([]invReply, error) {
+func (s *server) fetchInventory(sp *serverPeer, iv *wire.InvVect) ([]wire.Message, error) {
 
+	// Every peer on this network decodes witness data, so base and witness
+	// inv types are answered with the same serialization.
 	switch iv.Type {
-	case wire.InvTypeWitnessTx:
-		return s.fetchTx(&iv.Hash, wire.WitnessEncoding)
+	case wire.InvTypeTx, wire.InvTypeWitnessTx:
+		return s.fetchTx(&iv.Hash)
 
-	case wire.InvTypeTx:
-		return s.fetchTx(&iv.Hash, wire.BaseEncoding)
+	case wire.InvTypeBlock, wire.InvTypeWitnessBlock:
+		return s.fetchBlock(sp, &iv.Hash)
 
-	case wire.InvTypeWitnessBlock:
-		return s.fetchBlock(sp, &iv.Hash, wire.WitnessEncoding)
-
-	case wire.InvTypeBlock:
-		return s.fetchBlock(sp, &iv.Hash, wire.BaseEncoding)
-
-	case wire.InvTypeFilteredWitnessBlock:
-		return s.fetchMerkleBlock(sp, &iv.Hash, wire.WitnessEncoding)
-
-	case wire.InvTypeFilteredBlock:
-		return s.fetchMerkleBlock(sp, &iv.Hash, wire.BaseEncoding)
+	case wire.InvTypeFilteredBlock, wire.InvTypeFilteredWitnessBlock:
+		return s.fetchMerkleBlock(sp, &iv.Hash)
 
 	default:
 		peerLog.Warnf("Unknown type in inventory request %d", iv.Type)
@@ -1083,7 +1067,7 @@ func (sp *serverPeer) OnGetCFilters(_ *peer.Peer, msg *wire.MsgGetCFilters) {
 
 		filterMsg := wire.NewMsgCFilter(msg.FilterType, &hashes[i], filterBytes)
 
-		if !window.send(sp.Peer, filterMsg, wire.BaseEncoding) {
+		if !window.send(sp.Peer, filterMsg) {
 			return
 		}
 	}
@@ -1736,7 +1720,7 @@ func (s *server) TransactionConfirmed(tx *btcutil.Tx) {
 
 // fetchTx returns the tx message for the provided transaction hash.  An
 // error is returned if the transaction hash is not known.
-func (s *server) fetchTx(hash *chainhash.Hash, encoding wire.MessageEncoding) ([]invReply, error) {
+func (s *server) fetchTx(hash *chainhash.Hash) ([]wire.Message, error) {
 
 	// Attempt to fetch the requested transaction from the pool.  A
 	// call could be made to check for existence first, but simply trying
@@ -1748,12 +1732,12 @@ func (s *server) fetchTx(hash *chainhash.Hash, encoding wire.MessageEncoding) ([
 		return nil, err
 	}
 
-	return []invReply{{msg: tx.MsgTx(), encoding: encoding}}, nil
+	return []wire.Message{tx.MsgTx()}, nil
 }
 
 // fetchBlock returns messages for the provided block hash.  An error is
 // returned if the block hash is not known.
-func (s *server) fetchBlock(sp *serverPeer, hash *chainhash.Hash, encoding wire.MessageEncoding) ([]invReply, error) {
+func (s *server) fetchBlock(sp *serverPeer, hash *chainhash.Hash) ([]wire.Message, error) {
 
 	// Fetch the raw block bytes from the database.
 	var blockBytes []byte
@@ -1777,7 +1761,7 @@ func (s *server) fetchBlock(sp *serverPeer, hash *chainhash.Hash, encoding wire.
 		return nil, err
 	}
 
-	msgs := []invReply{{msg: &msgBlock, encoding: encoding}}
+	msgs := []wire.Message{&msgBlock}
 
 	// When the peer requests the final block that was advertised in
 	// response to a getblocks message which requested more blocks than
@@ -1790,7 +1774,7 @@ func (s *server) fetchBlock(sp *serverPeer, hash *chainhash.Hash, encoding wire.
 		invMsg := wire.NewMsgInvSizeHint(1)
 		iv := wire.NewInvVect(wire.InvTypeBlock, &best.Hash)
 		invMsg.AddInvVect(iv)
-		msgs = append(msgs, invReply{msg: invMsg, encoding: wire.BaseEncoding})
+		msgs = append(msgs, invMsg)
 		sp.continueHash = nil
 	}
 
@@ -1801,8 +1785,7 @@ func (s *server) fetchBlock(sp *serverPeer, hash *chainhash.Hash, encoding wire.
 // merkle block requires the peer to have a filter loaded, this call will
 // simply be ignored if there is no filter loaded.  An error is returned if
 // the block hash is not known.
-func (s *server) fetchMerkleBlock(sp *serverPeer, hash *chainhash.Hash,
-	encoding wire.MessageEncoding) ([]invReply, error) {
+func (s *server) fetchMerkleBlock(sp *serverPeer, hash *chainhash.Hash) ([]wire.Message, error) {
 
 	// Do not send a response if the peer doesn't have a filter loaded.
 	if !sp.filter.IsLoaded() {
@@ -1821,14 +1804,14 @@ func (s *server) fetchMerkleBlock(sp *serverPeer, hash *chainhash.Hash,
 	// to the filter for the peer.
 	merkle, matchedTxIndices := bloom.NewMerkleBlock(blk, sp.filter)
 
-	msgs := make([]invReply, 0, len(matchedTxIndices)+1)
-	msgs = append(msgs, invReply{msg: merkle, encoding: wire.BaseEncoding})
+	msgs := make([]wire.Message, 0, len(matchedTxIndices)+1)
+	msgs = append(msgs, merkle)
 
 	// Finally, send any matched transactions.
 	blkTransactions := blk.MsgBlock().Transactions
 	for _, txIndex := range matchedTxIndices {
 		if txIndex < uint32(len(blkTransactions)) {
-			msgs = append(msgs, invReply{msg: blkTransactions[txIndex], encoding: encoding})
+			msgs = append(msgs, blkTransactions[txIndex])
 		}
 	}
 
