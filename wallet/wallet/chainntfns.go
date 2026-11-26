@@ -6,6 +6,7 @@ package wallet
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"time"
@@ -594,7 +595,7 @@ func (w *Wallet) disconnectedBlockStamp(ns walletdb.ReadBucket, block *wtxmgr.Bl
 
 	hash, err = w.Manager.BlockHash(ns, height)
 	if waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound) {
-		hash, err = disconnectedParentHash(client, block)
+		hash, err = w.disconnectedParentHash(ns, client, block)
 	}
 
 	if err != nil {
@@ -606,6 +607,10 @@ func (w *Wallet) disconnectedBlockStamp(ns walletdb.ReadBucket, block *wtxmgr.Bl
 		return nil, err
 	}
 
+	if header == nil {
+		return nil, errors.New("nil block header")
+	}
+
 	return &waddrmgr.BlockStamp{
 		Height:    height,
 		Hash:      *hash,
@@ -615,16 +620,27 @@ func (w *Wallet) disconnectedBlockStamp(ns walletdb.ReadBucket, block *wtxmgr.Bl
 
 // disconnectedParentHash resolves a disconnected block's parent when the address manager did not record height-1.
 // Preferring PrevBlock keeps multi-block reorgs on the orphaned branch when the backend retains rolled-back headers.
-func disconnectedParentHash(client chainConn, block *wtxmgr.Block) (*chainhash.Hash, error) {
+func (w *Wallet) disconnectedParentHash(ns walletdb.ReadBucket, client chainConn,
+	block *wtxmgr.Block) (*chainhash.Hash, error) {
+
 	header, err := client.GetBlockHeader(&block.Hash)
 	if err != nil {
 		if !isBlockHeaderNotFound(err) {
 			return nil, err
 		}
 
-		// Backends like SPV drop rolled-back headers before notifying, so on a deeper reorg height-1 may be the
-		// replacement chain's block. That is accepted because the manager only lacks height-1 for its first recorded
-		// block (keeping waddrmgr.MaxReorgDepth hashes otherwise), and the wallet never scanned below it.
+		birthday, _, birthdayErr := w.Manager.BirthdayBlock(ns)
+		if birthdayErr != nil {
+			return nil, birthdayErr
+		}
+
+		if block.Height > birthday.Height {
+			return nil, fmt.Errorf("cannot resolve parent of block %v at height %d above birthday height %d: %w",
+				block.Hash, block.Height, birthday.Height, err)
+		}
+
+		// Blocks below the birthday block were never scanned, so the chain's block there is a safe sync point even if
+		// it is not a proven ancestor.
 		return client.GetBlockHash(int64(block.Height - 1))
 	}
 

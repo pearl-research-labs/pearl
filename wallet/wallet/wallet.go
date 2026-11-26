@@ -608,12 +608,19 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 }
 
 // forkPoint returns the highest block at or below start that both the address manager and the chain have recorded.
-// When every recorded hash down to the manager's earliest recorded block diverged, it returns the chain's block
-// directly below that block so rollbackToChain can rewind under it. start must not be above the chain's tip.
+// When every recorded hash down to or below the birthday block diverged on the same chain, it returns the chain's
+// block directly below that point so rollbackToChain can rewind under it. start must not be above the chain's tip.
 func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, start int32) (waddrmgr.BlockStamp, error) {
 	for height := start; ; height-- {
 		hash, err := w.Manager.BlockHash(ns, height)
-		missingParent := height < start && height >= 0 && waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound)
+		var missingParent bool
+		if height < start && height > 0 && waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound) {
+			var checkErr error
+			missingParent, checkErr = w.canFallbackMissingParent(ns, chainClient, height)
+			if checkErr != nil {
+				return waddrmgr.BlockStamp{}, checkErr
+			}
+		}
 		if err != nil && !missingParent {
 			return waddrmgr.BlockStamp{}, fmt.Errorf(
 				"unable to read the wallet's block hash at height %d to compare with the chain: %w", height, err)
@@ -626,9 +633,8 @@ func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, start 
 		}
 
 		if missingParent {
-			// On a deeper reorg this returns the chain's block below the first recorded block, not a proven common
-			// ancestor. That is accepted because the manager only lacks height-1 for its first recorded block (keeping
-			// waddrmgr.MaxReorgDepth hashes otherwise), and the wallet never scanned below it.
+			// Blocks below the birthday block were never scanned, so the chain's block there is a safe sync point
+			// even if it is not a proven ancestor.
 			return stamp, nil
 		}
 
@@ -636,6 +642,38 @@ func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, start 
 			return stamp, nil
 		}
 	}
+}
+
+// canFallbackMissingParent reports whether forkPoint may rewind to the chain's block at height when the address
+// manager has no hash there. Only blocks at or below the birthday block on the same genesis chain qualify.
+func (w *Wallet) canFallbackMissingParent(ns walletdb.ReadBucket, chainClient chainConn,
+	height int32) (bool, error) {
+
+	birthday, _, err := w.Manager.BirthdayBlock(ns)
+	if err != nil {
+		return false, fmt.Errorf(
+			"unable to read the wallet's birthday block while finding the fork point: %w", err)
+	}
+	if height+1 > birthday.Height {
+		return false, nil
+	}
+
+	genesisHash, err := w.Manager.BlockHash(ns, 0)
+	if err != nil {
+		return false, fmt.Errorf(
+			"unable to read the wallet's genesis block hash while finding the fork point: %w", err)
+	}
+
+	chainGenesis, err := chainClient.GetBlockHash(0)
+	if err != nil {
+		return false, fmt.Errorf(
+			"unable to fetch the chain's genesis block hash while finding the fork point: %w", err)
+	}
+	if chainGenesis == nil || *genesisHash != *chainGenesis {
+		return false, nil
+	}
+
+	return true, nil
 }
 
 // canonicalStampAt returns the block stamp the chain has at the given height.
