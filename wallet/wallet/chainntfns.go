@@ -5,13 +5,16 @@
 package wallet
 
 import (
+	"errors"
 	"math"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -564,7 +567,7 @@ func retainedCoinbaseDescendants(details map[chainhash.Hash]wtxmgr.TxDetails,
 //
 //nolint:nilnil // An unknown block does not require rewinding the manager.
 func (w *Wallet) disconnectedBlockStamp(ns walletdb.ReadBucket, block *wtxmgr.Block) (*waddrmgr.BlockStamp, error) {
-	if block.Height > w.Manager.SyncedTo().Height {
+	if block.Height <= 0 || block.Height > w.Manager.SyncedTo().Height {
 		return nil, nil
 	}
 
@@ -581,14 +584,18 @@ func (w *Wallet) disconnectedBlockStamp(ns walletdb.ReadBucket, block *wtxmgr.Bl
 		return nil, nil
 	}
 
-	height := block.Height - 1
-
-	hash, err = w.Manager.BlockHash(ns, height)
+	client, err := w.requireChainClient()
 	if err != nil {
 		return nil, err
 	}
 
-	client, err := w.requireChainClient()
+	height := block.Height - 1
+
+	hash, err = w.Manager.BlockHash(ns, height)
+	if waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound) {
+		hash, err = disconnectedParentHash(client, block)
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -603,6 +610,41 @@ func (w *Wallet) disconnectedBlockStamp(ns walletdb.ReadBucket, block *wtxmgr.Bl
 		Hash:      *hash,
 		Timestamp: header.Timestamp,
 	}, nil
+}
+
+// disconnectedParentHash resolves a disconnected block's parent when the address manager did not record height-1.
+// Preferring PrevBlock keeps multi-block reorgs on the orphaned branch when the backend retains rolled-back headers.
+func disconnectedParentHash(client chainConn, block *wtxmgr.Block) (*chainhash.Hash, error) {
+	header, err := client.GetBlockHeader(&block.Hash)
+	if err != nil {
+		if !isBlockHeaderNotFound(err) {
+			return nil, err
+		}
+
+		// Backends like SPV drop rolled-back headers before notifying, so on a deeper reorg height-1 may be the
+		// replacement chain's block. That is accepted because the manager only lacks height-1 for its first recorded
+		// block (keeping waddrmgr.MaxReorgDepth hashes otherwise), and the wallet never scanned below it.
+		return client.GetBlockHash(int64(block.Height - 1))
+	}
+
+	if header == nil {
+		return nil, errors.New("nil block header")
+	}
+
+	prev := header.PrevBlock
+
+	return &prev, nil
+}
+
+// isBlockHeaderNotFound reports whether GetBlockHeader answered that the header is unknown, so transport, shutdown,
+// and internal errors abort the disconnect instead of guessing a parent.
+func isBlockHeaderNotFound(err error) bool {
+	var rpcErr *btcjson.RPCError
+	if errors.As(err, &rpcErr) {
+		return rpcErr.Code == btcjson.ErrRPCBlockNotFound
+	}
+
+	return errors.Is(err, headerfs.ErrHashNotFound)
 }
 
 // chainHasBlock reports whether the chain's block at the given block's height is that block.

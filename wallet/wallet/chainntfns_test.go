@@ -577,6 +577,15 @@ type reorgChainClient struct {
 
 	blockHashes map[int64]chainhash.Hash
 	bestErr     error
+	headerFunc  func(*chainhash.Hash) (*wire.BlockHeader, error)
+}
+
+func (c *reorgChainClient) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHeader, error) {
+	if c.headerFunc != nil {
+		return c.headerFunc(hash)
+	}
+
+	return c.mockChainClient.GetBlockHeader(hash)
 }
 
 func (c *reorgChainClient) GetBestBlock() (*chainhash.Hash, int32, error) {
