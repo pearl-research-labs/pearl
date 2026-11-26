@@ -607,12 +607,14 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 	})
 }
 
-// forkPoint returns the highest block at or below the given height that both the address manager and the chain have
-// recorded. The height must not be above the chain's tip.
-func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, height int32) (waddrmgr.BlockStamp, error) {
-	for {
+// forkPoint returns the highest block at or below start that both the address manager and the chain have recorded.
+// When every recorded hash down to the manager's earliest recorded block diverged, it returns the chain's block
+// directly below that block so rollbackToChain can rewind under it. start must not be above the chain's tip.
+func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, start int32) (waddrmgr.BlockStamp, error) {
+	for height := start; ; height-- {
 		hash, err := w.Manager.BlockHash(ns, height)
-		if err != nil {
+		missingParent := height < start && height >= 0 && waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound)
+		if err != nil && !missingParent {
 			return waddrmgr.BlockStamp{}, fmt.Errorf(
 				"unable to read the wallet's block hash at height %d to compare with the chain: %w", height, err)
 		}
@@ -623,11 +625,16 @@ func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, height
 				"unable to fetch the chain's block at height %d while finding the fork point: %w", height, err)
 		}
 
-		if *hash == stamp.Hash {
+		if missingParent {
+			// On a deeper reorg this returns the chain's block below the first recorded block, not a proven common
+			// ancestor. That is accepted because the manager only lacks height-1 for its first recorded block (keeping
+			// waddrmgr.MaxReorgDepth hashes otherwise), and the wallet never scanned below it.
 			return stamp, nil
 		}
 
-		height--
+		if *hash == stamp.Hash {
+			return stamp, nil
+		}
 	}
 }
 

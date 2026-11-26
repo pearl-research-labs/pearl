@@ -498,6 +498,72 @@ func TestRollbackToChainUnverifiableAboveTip(t *testing.T) {
 	assert.Equal(t, forkHeight+20, w.Manager.SyncedTo().Height)
 }
 
+// TestRollbackToChainFirstRecordedBlockReorged ensures an offline reorg through the earliest block recorded in the
+// address manager rewinds below it instead of failing with ErrBlockNotFound at height-1.
+func TestRollbackToChainFirstRecordedBlockReorged(t *testing.T) {
+	tests := []struct {
+		name         string
+		syncedTo     int32
+		coinbaseAt   int32
+		wantBirthday int32
+	}{{
+		name:         "single block offline reorg",
+		syncedTo:     forkHeight,
+		coinbaseAt:   forkHeight,
+		wantBirthday: forkHeight - 1,
+	}, {
+		name:         "multi block offline reorg from first recorded block",
+		syncedTo:     forkHeight + 2,
+		coinbaseAt:   forkHeight + 1,
+		wantBirthday: forkHeight - 1,
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, cleanup := testWallet(t)
+			defer cleanup()
+
+			orphan := mineCoinbase(t, w, orphanedBranch, tt.coinbaseAt)
+			syncManagerTo(t, w, orphanedBranch, forkHeight, tt.syncedTo)
+			err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				return w.Manager.SetBirthdayBlock(ns, waddrmgr.BlockStamp{
+					Height:    forkHeight,
+					Hash:      branchHash(orphanedBranch, forkHeight),
+					Timestamp: branchTime(forkHeight),
+				}, true)
+			})
+			require.NoError(t, err)
+
+			conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
+			require.NoError(t, w.rollbackToChain(conn))
+
+			assert.False(t, hasStoredCredit(t, w, orphan))
+			assert.Nil(t, txDetails(t, w, orphan.Hash))
+			assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
+			assert.Equal(t, branchHash(sharedBranch, forkHeight-1), w.Manager.SyncedTo().Hash)
+
+			err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+				birthday, verified, err := w.Manager.BirthdayBlock(tx.ReadBucket(waddrmgrNamespaceKey))
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantBirthday, birthday.Height)
+				assert.Equal(t, branchHash(sharedBranch, tt.wantBirthday), birthday.Hash)
+				assert.True(t, verified)
+
+				return nil
+			})
+			require.NoError(t, err)
+
+			err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+				return w.connectBlock(tx, blockMeta(canonicalBranch, forkHeight))
+			})
+			require.NoError(t, err)
+			assert.Equal(t, forkHeight, w.Manager.SyncedTo().Height)
+		})
+	}
+}
+
 // TestReconcileWithChainBeforeRecovery ensures a stale block above the wallet's sync point is rolled back before
 // recovery records the chain's block at that height, which the store would otherwise reject.
 func TestReconcileWithChainBeforeRecovery(t *testing.T) {
