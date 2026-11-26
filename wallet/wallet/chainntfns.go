@@ -6,6 +6,7 @@ package wallet
 
 import (
 	"errors"
+	"io"
 	"math"
 	"time"
 
@@ -669,11 +670,27 @@ func chainHasBlock(client chainConn, block *wtxmgr.Block) (bool, error) {
 //nolint:nilnil // A height above the chain's headers has no block.
 func chainBlockHash(client chainConn, height, bestHeight int32) (*chainhash.Hash, error) {
 	hash, err := client.GetBlockHash(int64(height))
-	if err != nil && height > bestHeight {
+	if err != nil && height > bestHeight && isBlockHashNotFound(err) {
 		return nil, nil
 	}
 
 	return hash, err
+}
+
+// isBlockHashNotFound reports whether a GetBlockHash error means the backend has no block at that height, so
+// transport, shutdown, and storage errors propagate instead of triggering rollbacks.
+func isBlockHashNotFound(err error) bool {
+	var rpcErr *btcjson.RPCError
+	if errors.As(err, &rpcErr) {
+		return rpcErr.Code == btcjson.ErrRPCOutOfRange
+	}
+
+	var headerErr *headerfs.ErrHeaderNotFound
+	if errors.As(err, &headerErr) {
+		return errors.Is(headerErr, io.EOF)
+	}
+
+	return false
 }
 
 // chainConfirmations returns how many confirmations the chain gives the block, or zero when the chain does not have it

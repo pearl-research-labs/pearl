@@ -4,13 +4,20 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
+	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
@@ -577,6 +584,7 @@ type reorgChainClient struct {
 
 	blockHashes map[int64]chainhash.Hash
 	bestErr     error
+	missingErr  error
 	headerFunc  func(*chainhash.Hash) (*wire.BlockHeader, error)
 }
 
@@ -599,18 +607,173 @@ func (c *reorgChainClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 func (c *reorgChainClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
 	hash, ok := c.blockHashes[height]
 	if !ok {
-		return nil, fmt.Errorf("block hash at height %d: %w", height, errReorgBackend)
+		err := c.missingErr
+		if err == nil {
+			err = errReorgBackend
+		}
+
+		return nil, fmt.Errorf("block hash at height %d: %w", height, err)
 	}
 
 	return &hash, nil
 }
 
+var (
+	neutrinoNotFoundOnce sync.Once
+	neutrinoNotFoundErr  error
+	neutrinoNotFoundFail error
+)
+
+// neutrinoHeaderNotFoundErr caches the error Neutrino's GetBlockHash yields past the header store tip. Because
+// BlockHeaderStore exposes no Close method, opening it once avoids leaking a flat-file descriptor per test call.
+func neutrinoHeaderNotFoundErr(t *testing.T) error {
+	t.Helper()
+
+	neutrinoNotFoundOnce.Do(initNeutrinoHeaderNotFoundErr)
+	require.NoError(t, neutrinoNotFoundFail)
+
+	return neutrinoNotFoundErr
+}
+
+func initNeutrinoHeaderNotFoundErr() {
+	dir, err := os.MkdirTemp("", "neutrino-header-not-found-*")
+	if err != nil {
+		neutrinoNotFoundFail = err
+
+		return
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+
+	db, err := walletdb.Create("bdb", filepath.Join(dir, "headers.db"), true, time.Second, false)
+	if err != nil {
+		neutrinoNotFoundFail = err
+
+		return
+	}
+	defer func() { _ = db.Close() }()
+
+	store, err := headerfs.NewBlockHeaderStore(dir, db, &chaincfg.TestNetParams)
+	if err != nil {
+		neutrinoNotFoundFail = err
+
+		return
+	}
+
+	_, err = store.FetchHeaderByHeight(1)
+	if err == nil {
+		neutrinoNotFoundFail = errors.New("expected header-not-found error from BlockHeaderStore")
+
+		return
+	}
+
+	neutrinoNotFoundErr = err
+}
+
+// TestChainBlockHash ensures chainBlockHash maps only backend not-found responses above bestHeight to nil and
+// propagates transport, shutdown, store, and below-tip errors.
+func TestChainBlockHash(t *testing.T) {
+	t.Parallel()
+
+	rpcOutOfRange := &btcjson.RPCError{
+		Code:    btcjson.ErrRPCOutOfRange,
+		Message: "Block number out of range",
+	}
+	neutrinoEOF := neutrinoHeaderNotFoundErr(t)
+	wantHash := chainhash.Hash{0x42}
+
+	tests := []struct {
+		name       string
+		height     int32
+		bestHeight int32
+		hashes     map[int64]chainhash.Hash
+		missingErr error
+		wantHash   *chainhash.Hash
+		wantErr    error
+	}{{
+		name:       "present above bestHeight",
+		height:     4,
+		bestHeight: 3,
+		hashes:     map[int64]chainhash.Hash{4: wantHash},
+		wantHash:   &wantHash,
+	}, {
+		name:       "rpc out of range above bestHeight",
+		height:     4,
+		bestHeight: 3,
+		missingErr: rpcOutOfRange,
+	}, {
+		name:       "neutrino header eof above bestHeight",
+		height:     4,
+		bestHeight: 3,
+		missingErr: neutrinoEOF,
+	}, {
+		name:       "rpc out of range at bestHeight propagates",
+		height:     3,
+		bestHeight: 3,
+		missingErr: rpcOutOfRange,
+		wantErr:    rpcOutOfRange,
+	}, {
+		name:       "neutrino header eof at bestHeight propagates",
+		height:     3,
+		bestHeight: 3,
+		missingErr: neutrinoEOF,
+		wantErr:    neutrinoEOF,
+	}, {
+		name:       "rpc internal error above bestHeight propagates",
+		height:     4,
+		bestHeight: 3,
+		missingErr: btcjson.ErrRPCInternal,
+		wantErr:    btcjson.ErrRPCInternal,
+	}, {
+		name:       "client shutdown above bestHeight propagates",
+		height:     4,
+		bestHeight: 3,
+		missingErr: rpcclient.ErrClientShutdown,
+		wantErr:    rpcclient.ErrClientShutdown,
+	}, {
+		name:       "raw transport eof above bestHeight propagates",
+		height:     4,
+		bestHeight: 3,
+		missingErr: io.EOF,
+		wantErr:    io.EOF,
+	}, {
+		name:       "transport error above bestHeight propagates",
+		height:     4,
+		bestHeight: 3,
+		missingErr: errReorgBackend,
+		wantErr:    errReorgBackend,
+	}}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := &reorgChainClient{
+				mockChainClient: &mockChainClient{getBestBlockHeight: test.bestHeight},
+				blockHashes:     test.hashes,
+				missingErr:      test.missingErr,
+			}
+
+			hash, err := chainBlockHash(client, test.height, test.bestHeight)
+			if test.wantErr != nil {
+				require.ErrorIs(t, err, test.wantErr)
+				require.Nil(t, hash)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, test.wantHash, hash)
+		})
+	}
+}
+
 type mixedHistoryCase struct {
-	name    string
-	mask    uint8
-	tip     int32
-	missing int64
-	bestErr bool
+	name       string
+	mask       uint8
+	tip        int32
+	missing    int64
+	bestErr    bool
+	missingErr error
 }
 
 // TestDisconnectMixedHistory covers every canonical/orphan arrangement across three stored heights, with and without a
@@ -618,20 +781,28 @@ type mixedHistoryCase struct {
 func TestDisconnectMixedHistory(t *testing.T) {
 	t.Parallel()
 
+	rpcOutOfRange := &btcjson.RPCError{
+		Code:    btcjson.ErrRPCOutOfRange,
+		Message: "Block number out of range",
+	}
+	neutrinoEOF := neutrinoHeaderNotFoundErr(t)
+
 	tests := []mixedHistoryCase{
-		{"all orphaned", 0, 4, 0, false},
-		{"canonical prefix", 1, 4, 0, false},
-		{"canonical middle", 2, 4, 0, false},
-		{"orphan suffix", 3, 4, 0, false},
-		{"orphan prefix", 4, 4, 0, false},
-		{"orphan middle", 5, 4, 0, false},
-		{"canonical suffix", 6, 4, 0, false},
-		{"all canonical", 7, 4, 0, false},
-		{"above backend tip", 7, 3, 0, false},
-		{"above backend tip without block", 7, 3, 4, false},
-		{"early lookup failure", 7, 4, 2, false},
-		{"late lookup failure", 0, 4, 4, false},
-		{"best block failure", 0, 4, 0, true},
+		{"all orphaned", 0, 4, 0, false, nil},
+		{"canonical prefix", 1, 4, 0, false, nil},
+		{"canonical middle", 2, 4, 0, false, nil},
+		{"orphan suffix", 3, 4, 0, false, nil},
+		{"orphan prefix", 4, 4, 0, false, nil},
+		{"orphan middle", 5, 4, 0, false, nil},
+		{"canonical suffix", 6, 4, 0, false, nil},
+		{"all canonical", 7, 4, 0, false, nil},
+		{"above backend tip", 7, 3, 0, false, nil},
+		{"above backend tip without block (rpc)", 7, 3, 4, false, rpcOutOfRange},
+		{"above backend tip without block (neutrino)", 7, 3, 4, false, neutrinoEOF},
+		{"above backend tip lookup failure", 7, 3, 4, false, nil},
+		{"early lookup failure", 7, 4, 2, false, nil},
+		{"late lookup failure", 0, 4, 4, false, nil},
+		{"best block failure", 0, 4, 0, true, nil},
 	}
 	for _, stored := range []bool{false, true} {
 		for _, test := range tests {
@@ -650,6 +821,7 @@ func TestDisconnectMixedHistory(t *testing.T) {
 						},
 					},
 					blockHashes: map[int64]chainhash.Hash{1: {9}},
+					missingErr:  test.missingErr,
 				}
 				if test.bestErr {
 					client.bestErr = errReorgBackend
@@ -664,7 +836,8 @@ func TestDisconnectMixedHistory(t *testing.T) {
 
 				delete(client.blockHashes, test.missing)
 
-				wantErr := test.bestErr || (test.missing != 0 && test.missing <= int64(test.tip))
+				wantErr := test.bestErr || (test.missing != 0 && (test.missing <= int64(test.tip) ||
+					test.missingErr == nil))
 				if wantErr {
 					wantHeights = heights
 				}
