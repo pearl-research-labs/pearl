@@ -623,7 +623,7 @@ func neutrinoHeaderStoreError(t *testing.T) error {
 
 	// The header store has no way to close its flat file, and t.TempDir fails the test when removal fails, which an
 	// open file causes on Windows.
-	dir, err := os.MkdirTemp("", "headerfs")
+	dir, err := os.MkdirTemp("", "headerfs") //nolint:usetesting
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 
