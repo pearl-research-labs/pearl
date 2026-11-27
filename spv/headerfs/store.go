@@ -238,19 +238,6 @@ func newHeaderStore(db walletdb.DB, filePath string,
 	}, nil
 }
 
-// Close closes the underlying flat file so callers do not leak file
-// descriptors.
-func (h *headerStore) Close() error {
-	h.mtx.Lock()
-	defer h.mtx.Unlock()
-
-	if h.file == nil {
-		return nil
-	}
-
-	return h.file.Close()
-}
-
 // blockHeaderStore is an implementation of the BlockHeaderStore interface, a
 // fully fledged database for block headers. The blockHeaderStore
 // combines a flat file to store the block headers with a database instance for
@@ -260,11 +247,8 @@ type blockHeaderStore struct {
 }
 
 // A compile-time check to ensure the blockHeaderStore adheres to the
-// BlockHeaderStore and io.Closer interfaces.
-var (
-	_ BlockHeaderStore = (*blockHeaderStore)(nil)
-	_ io.Closer        = (*blockHeaderStore)(nil)
-)
+// BlockHeaderStore interface.
+var _ BlockHeaderStore = (*blockHeaderStore)(nil)
 
 // NewBlockHeaderStore creates a new instance of the blockHeaderStore based on
 // a target file path, an open database instance, and finally a set of
@@ -802,11 +786,8 @@ type filterHeaderStore struct {
 }
 
 // Compile-time assertion to ensure filterHeaderStore implements
-// FilterHeaderStore and io.Closer interfaces.
-var (
-	_ FilterHeaderStore = (*filterHeaderStore)(nil)
-	_ io.Closer         = (*filterHeaderStore)(nil)
-)
+// FilterHeaderStore interface.
+var _ FilterHeaderStore = (*filterHeaderStore)(nil)
 
 // NewFilterHeaderStore returns a new instance of the FilterHeaderStore based
 // on a target file path, filter type, and target net parameters. These
