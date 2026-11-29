@@ -1242,8 +1242,8 @@ type HeaderBatch struct {
 }
 
 // VerifyHeaderCertificates verifies in parallel the certificates that the header sync loop is about to verify one at a
-// time, and returns how many leading headers have a valid one and, if a certificate failed, its error. The loop passes
-// BFCertificateVerified for the valid ones; on an error the caller drops the peer.
+// time. If all are valid it returns how many leading headers they cover, and the loop passes BFCertificateVerified for
+// them; otherwise it returns a certificate's error and the caller drops the peer.
 func (b *BlockChain) VerifyHeaderCertificates(batch HeaderBatch) (int, error) {
 	return verifyHeaderCertificates(batch, b.chainParams, b.timeSource)
 }
@@ -1262,12 +1262,11 @@ func verifyHeaderCertificates(batch HeaderBatch, params *chaincfg.Params, timeSo
 		headers[i], certs[i] = &batch.Headers[i].BlockHeader, batch.Headers[i].BlockCertificate()
 	}
 
-	valid, err := zkpow.BatchVerify(headers, certs)
-	if err != nil {
-		return valid, ruleError(ErrHighHash, fmt.Sprintf("certificate verification failed: %v", err))
+	if err := zkpow.BatchVerify(headers, certs); err != nil {
+		return 0, ruleError(ErrHighHash, fmt.Sprintf("certificate verification failed: %v", err))
 	}
 
-	return valid, nil
+	return n, nil
 }
 
 // precheckHeaders returns how many leading headers of batch pass every context-free check but certificate

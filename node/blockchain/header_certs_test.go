@@ -70,24 +70,24 @@ func TestVerifyHeaderCertificates(t *testing.T) {
 		headers    []wire.MsgHeader
 		stopHeight int32
 		verified   int
-		badCert    bool
+		badCert    int // index of the bad certificate, or -1
 	}{
-		{"AllValid", valid, -1, numValid, false},
-		{"StopAtCheckpoint", valid, 3, 3, false},
-		{"BadCertificate", with(1, func(h *wire.MsgHeader) { h.MsgCertificate = corrupt }), -1, 1, true},
+		{"AllValid", valid, -1, numValid, -1},
+		{"StopAtCheckpoint", valid, 3, 3, -1},
+		{"BadCertificate", with(1, func(h *wire.MsgHeader) { h.MsgCertificate = corrupt }), -1, 0, 1},
 		// Same block hash, but fails the timestamp precision check before the certificate.
 		{"CheapFailure", with(2, func(h *wire.MsgHeader) {
 			h.BlockHeader.Timestamp = h.BlockHeader.Timestamp.Add(time.Nanosecond)
-		}), -1, 2, false},
-		{"MissingCertificate", with(2, func(h *wire.MsgHeader) { h.MsgCertificate.Certificate = nil }), -1, 2, false},
+		}), -1, 2, -1},
+		{"MissingCertificate", with(2, func(h *wire.MsgHeader) { h.MsgCertificate.Certificate = nil }), -1, 2, -1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			batch := HeaderBatch{Headers: test.headers, PrevHash: prevHash, StopHeight: test.stopHeight}
 			verified, err := verifyHeaderCertificates(batch, params, timeSource)
 			require.Equal(t, test.verified, verified)
-			if test.badCert {
-				bad := &test.headers[verified]
+			if test.badCert >= 0 {
+				bad := &test.headers[test.badCert]
 				want := CheckBlockHeaderSanity(&bad.BlockHeader, bad.BlockCertificate(), params.PowLimit, timeSource,
 					params.MaxTimeOffsetMinutes, flags)
 				require.Error(t, want)

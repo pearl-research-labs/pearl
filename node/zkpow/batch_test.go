@@ -122,21 +122,18 @@ func TestBatchVerifyMatchesSingle(t *testing.T) {
 			}
 			batch[n-1] = c
 			headers, certs := splitCases(batch)
-			gotValid, err := BatchVerify(headers, certs)
+			err := BatchVerify(headers, certs)
 			if want == nil {
-				require.Equal(t, n, gotValid)
 				require.NoError(t, err)
 
 				return
 			}
-			require.Equal(t, n-1, gotValid)
 			requireSameError(t, want, err)
 		})
 	}
 }
 
-// TestBatchVerify checks that the lowest failing index and its error are returned wherever the
-// failure is.
+// TestBatchVerify checks that a failing certificate's error is returned wherever it is in the batch.
 func TestBatchVerify(t *testing.T) {
 	cases := mixedBatchCases(t)
 	valid, corruptProof, wrongHeader := cases[0], cases[3], cases[7]
@@ -152,30 +149,16 @@ func TestBatchVerify(t *testing.T) {
 					batch[i] = valid
 				}
 				batch[at] = bad
-				// A second failure later must not be reported instead.
-				if at+2 < n {
-					batch[at+2] = bad
-				}
 				headers, certs := splitCases(batch)
-				gotValid, err := BatchVerify(headers, certs)
-				require.Equal(t, at, gotValid)
-				requireSameError(t, VerifyCertificate(bad.header, bad.cert), err)
+				requireSameError(t, VerifyCertificate(bad.header, bad.cert), BatchVerify(headers, certs))
 			})
 		}
 	}
 
 	headers, certs := splitCases([]batchCase{valid, valid, valid})
-	gotValid, err := BatchVerify(headers, certs)
-	require.Equal(t, 3, gotValid)
-	require.NoError(t, err)
-
-	gotValid, err = BatchVerify(nil, nil)
-	require.Zero(t, gotValid)
-	require.NoError(t, err)
-
-	gotValid, err = BatchVerify(headers[:1], certs)
-	require.Zero(t, gotValid)
-	require.ErrorContains(t, err, "1 headers but 3 certificates")
+	require.NoError(t, BatchVerify(headers, certs))
+	require.NoError(t, BatchVerify(nil, nil))
+	require.ErrorContains(t, BatchVerify(headers[:1], certs), "1 headers but 3 certificates")
 }
 
 // BenchmarkVerifyCertificates compares N VerifyCertificate calls in a loop with one BatchVerify call over N valid
@@ -202,8 +185,7 @@ func BenchmarkVerifyCertificates(b *testing.B) {
 		})
 		b.Run(fmt.Sprintf("N=%d/Batch", n), func(b *testing.B) {
 			for range b.N {
-				_, err := BatchVerify(headers, certs)
-				require.NoError(b, err)
+				require.NoError(b, BatchVerify(headers, certs))
 			}
 			b.ReportMetric(float64(b.N*n)/b.Elapsed().Seconds(), "certs/s")
 		})
