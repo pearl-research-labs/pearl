@@ -8,11 +8,11 @@ import { getCurrentNetworkConfig } from '../config/network-config';
 import { removeSetupFile, setupFileGeneration, untrackSetupFile, writeSetupFile } from './setup-file';
 import { shutdownProcess, terminatePids } from './process-shutdown';
 
-// Covers the 4.9s Neutrino pollCFilter retry window during block recovery plus up to ~5s for bbolt/header flush.
+// Gives oyster time to flush bbolt and header state on normal shutdown before falling back to OS signals.
 const STOP_TIMEOUT_MS = 10_000;
-// Must exceed the 4.9s worst-case pollCFilter retry window during block recovery plus ~2s for bbolt/header flush so
-// force-locking during recovery still lets oyster exit cleanly instead of hard-killing mid-flush.
-const FORCE_STOP_TIMEOUT_MS = 7_000;
+// Keep force-stop grace short so the UI stays responsive when a daemon is stuck; prompt shutdown during recovery
+// depends on the daemon aborting scans on stop rather than waiting out a long desktop timeout.
+const FORCE_STOP_TIMEOUT_MS = 2_000;
 // Bounds each OS-level fallback stage (SIGTERM/taskkill, then SIGKILL) so quit cannot hang on a wedged daemon.
 const SIGNAL_TIMEOUT_MS = 5_000;
 const LSOF_TIMEOUT_MS = SIGNAL_TIMEOUT_MS;
