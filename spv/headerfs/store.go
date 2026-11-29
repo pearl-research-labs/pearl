@@ -1141,6 +1141,24 @@ func (f *filterHeaderStore) reconcile(db walletdb.DB, filterType HeaderType,
 		return corruptErrf("filter header file has no complete headers (%d bytes)", fileSize)
 	}
 
+	// Verify offset 0 against the deterministic genesis filter header before
+	// mutating the index or file so a corrupted genesis entry cannot silently
+	// poison blockManager checkpoint verification.
+	genesisFilterHash, err := genesisFilterHeaderHash(filterType, netParams)
+	if err != nil {
+		return err
+	}
+	gotGenesis, err := f.readHeader(0)
+	if err != nil {
+		return classifyHeaderReadErr(f.indexType, 0, err)
+	}
+	if !gotGenesis.IsEqual(&genesisFilterHash) {
+		return corruptErrf(
+			"filter header 0 (%v) does not match genesis %v",
+			gotGenesis, &genesisFilterHash,
+		)
+	}
+
 	fileHeight := numHeaders - 1
 	blockIndex := &headerIndex{db: db, indexType: Block}
 
@@ -1166,23 +1184,8 @@ func (f *filterHeaderStore) reconcile(db walletdb.DB, filterType HeaderType,
 
 	case errors.Is(err, errTipNotFound):
 		// A crash right after writing the genesis filter header to disk leaves
-		// one complete record on disk before regFilterTip commits.
+		// one complete verified record on disk before regFilterTip commits.
 		if fileSize == int64(headerSize) {
-			genesisFilterHash, hashErr := genesisFilterHeaderHash(filterType, netParams)
-			if hashErr != nil {
-				return hashErr
-			}
-			gotGenesis, readErr := f.readHeader(0)
-			if readErr != nil {
-				return classifyHeaderReadErr(f.indexType, 0, readErr)
-			}
-			if !gotGenesis.IsEqual(&genesisFilterHash) {
-				return corruptErrf(
-					"filter header 0 (%v) does not match genesis %v",
-					gotGenesis, &genesisFilterHash,
-				)
-			}
-
 			return f.truncateIndices(netParams.GenesisHash, nil, false)
 		}
 

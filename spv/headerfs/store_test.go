@@ -1096,6 +1096,47 @@ func TestHeaderStoreCorrupt(t *testing.T) {
 		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
 	})
+
+	t.Run("corrupt genesis filter header at height 0", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+
+		bStore, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bStore.(*blockHeaderStore).Close() })
+
+		fStore, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.NoError(t, err)
+		require.NoError(t, fStore.(*filterHeaderStore).Close())
+
+		path := filepath.Join(dir, RegFilterHeadersFileName)
+		require.NoError(t, os.WriteFile(path, make([]byte, RegularFilterHeaderSize), 0o644))
+
+		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+
+	t.Run("corrupt genesis filter header at non-zero height", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+
+		fhs, chain := newFilterStoreWithChain(t, dir, db)
+		require.NoError(t, fhs.WriteHeaders(chain...))
+		require.NoError(t, fhs.Close())
+
+		path := filepath.Join(dir, RegFilterHeadersFileName)
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		data[0] ^= 0xff
+		require.NoError(t, os.WriteFile(path, data, 0o644))
+
+		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
 }
 
 // TestGenesisInitCrashRecovery verifies that crashing after writing the genesis
@@ -1366,6 +1407,28 @@ func TestHeaderStoreTransientErrorsNotCorrupt(t *testing.T) {
 		}
 
 		err = bhs.reconcile(&chaincfg.SimNetParams)
+		require.Error(t, err)
+		require.ErrorContains(t, err, ioErr.Error())
+		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+
+	t.Run("non-EOF read error during filter reconcile", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+		fhs, chain := newFilterStoreWithChain(t, dir, db)
+		require.NoError(t, fhs.WriteHeaders(chain...))
+
+		ioErr := errors.New("disk I/O error")
+		fhs.file = &mockFile{
+			File: fhs.file.(*os.File),
+			readAtFn: func([]byte, int64) (int, error) {
+				return 0, ioErr
+			},
+		}
+
+		err := fhs.reconcile(db, RegularFilter, &chaincfg.SimNetParams, RegularFilterHeaderSize)
 		require.Error(t, err)
 		require.ErrorContains(t, err, ioErr.Error())
 		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
