@@ -5,71 +5,46 @@ import {test} from 'node:test';
 
 import {loadSource} from './load-source.mjs';
 
-class FakeTaskkill extends EventEmitter {
-  constructor() {
-    super();
-    this.exitCode = null;
-    this.signalCode = null;
-    this.killed = false;
-  }
-
-  kill() {
-    this.killed = true;
-    return true;
-  }
-
-  finish(code) {
-    this.exitCode = code;
-    this.emit('exit', code, null);
-  }
-}
-
 function loadShutdown(spawnImpl) {
-  const childProcess = {
-    spawn:
-      spawnImpl ??
-      (() => {
-        const child = new FakeTaskkill();
-        setImmediate(() => child.finish(0));
-        return child;
-      }),
-  };
-  return loadSource({child_process: childProcess})('src/main/services/process-shutdown.ts');
+  const mocks = spawnImpl ? {child_process: {spawn: spawnImpl}} : {};
+  return loadSource(mocks)('src/main/services/process-shutdown.ts');
 }
 
 class FakeProcess extends EventEmitter {
-  constructor(exitsOn = [], {exitDelayMs = 0, killResult = true, killError = null} = {}) {
+  constructor(exitsOn = [], {killResult = true, killError = null, emitErrorOnKill = null, onKill = null} = {}) {
     super();
     this.pid = 4242;
     this.exitCode = null;
     this.signalCode = null;
     this.exitsOn = exitsOn;
-    this.exitDelayMs = exitDelayMs;
     this.killResult = killResult;
     this.killError = killError;
+    this.emitErrorOnKill = emitErrorOnKill;
+    this.onKill = onKill;
     this.signals = [];
   }
 
   kill(signal) {
     this.signals.push(signal);
+    this.onKill?.(signal, this);
     if (this.killError) {
       throw this.killError;
+    }
+    if (this.emitErrorOnKill) {
+      // Mirror Node's ChildProcess.prototype.kill emitting 'error' synchronously on EPERM.
+      this.emit('error', this.emitErrorOnKill);
+      return false;
     }
     if (!this.killResult) {
       return false;
     }
-    // Emit exit asynchronously so waitForExit's listener and timeout paths are exercised instead of the sync fast path.
+    // Emit exit via setImmediate so waitForExit's listener path is exercised without timing races.
     if (this.exitsOn.includes(signal)) {
-      const doExit = () => {
+      setImmediate(() => {
         if (this.exitCode === null && this.signalCode === null) {
           this.exit(null, signal);
         }
-      };
-      if (this.exitDelayMs > 0) {
-        setTimeout(doExit, this.exitDelayMs);
-      } else {
-        setImmediate(doExit);
-      }
+      });
     }
     return true;
   }
@@ -87,8 +62,8 @@ async function shutdownWith(shutdownProcess, proc, {platform = 'linux', ...optio
   try {
     return await shutdownProcess(proc, {
       requestStop: async () => {},
-      stopTimeoutMs: 50,
-      signalTimeoutMs: 50,
+      stopTimeoutMs: 25,
+      signalTimeoutMs: 25,
       ...options,
     });
   } finally {
@@ -131,7 +106,7 @@ test('a process that exits when asked to stop is not signalled', async () => {
   const {shutdownProcess} = loadShutdown();
   const proc = new FakeProcess();
   const requestStop = async () => {
-    setTimeout(() => proc.exit(0), 10);
+    setImmediate(() => proc.exit(0));
   };
 
   const started = Date.now();
@@ -143,16 +118,13 @@ test('a process that exits when asked to stop is not signalled', async () => {
 
 test('a process that ignores the stop request exits asynchronously after SIGTERM, then SIGKILL, or times out', async () => {
   const {shutdownProcess} = loadShutdown();
-  for (const [exitsOn, signals] of [
-    [['SIGTERM'], ['SIGTERM']],
-    [['SIGKILL'], ['SIGTERM', 'SIGKILL']],
-    [[], ['SIGTERM', 'SIGKILL']],
+  for (const [exitsOn, signals, signalTimeoutMs] of [
+    [['SIGTERM'], ['SIGTERM'], 2000],
+    [['SIGKILL'], ['SIGTERM', 'SIGKILL'], 20],
+    [[], ['SIGTERM', 'SIGKILL'], 20],
   ]) {
-    const proc = new FakeProcess(exitsOn, {exitDelayMs: 15});
-    assert.equal(
-      await shutdownWith(shutdownProcess, proc, {stopTimeoutMs: 25, signalTimeoutMs: 80}),
-      exitsOn.length > 0
-    );
+    const proc = new FakeProcess(exitsOn);
+    assert.equal(await shutdownWith(shutdownProcess, proc, {stopTimeoutMs: 15, signalTimeoutMs}), exitsOn.length > 0);
     assert.deepEqual(proc.signals, signals);
     assert.equal(proc.listenerCount('exit'), 0);
   }
@@ -173,9 +145,12 @@ test('a stop request that rejects, throws synchronously, or gets HTTP 429 is not
   ];
 
   for (const requestStop of failures) {
-    const proc = new FakeProcess(['SIGTERM'], {exitDelayMs: 10});
+    const proc = new FakeProcess(['SIGTERM']);
     const started = Date.now();
-    assert.equal(await shutdownWith(shutdownProcess, proc, {requestStop, stopTimeoutMs: 10_000}), true);
+    assert.equal(
+      await shutdownWith(shutdownProcess, proc, {requestStop, stopTimeoutMs: 10_000, signalTimeoutMs: 2000}),
+      true
+    );
     assert.ok(Date.now() - started < 2000);
     assert.deepEqual(proc.signals, ['SIGTERM']);
     assert.equal(proc.listenerCount('exit'), 0);
@@ -184,7 +159,7 @@ test('a stop request that rejects, throws synchronously, or gets HTTP 429 is not
 
 test('a hanging requestStop is bounded by stopTimeoutMs, aborted, and escalated', async () => {
   const {shutdownProcess} = loadShutdown();
-  const proc = new FakeProcess(['SIGTERM'], {exitDelayMs: 5});
+  const proc = new FakeProcess(['SIGTERM']);
   let aborted = false;
   let rejectLate;
   const unhandled = [];
@@ -203,7 +178,7 @@ test('a hanging requestStop is bounded by stopTimeoutMs, aborted, and escalated'
 
     const started = Date.now();
     assert.equal(
-      await shutdownWith(shutdownProcess, proc, {requestStop, stopTimeoutMs: 40, signalTimeoutMs: 100}),
+      await shutdownWith(shutdownProcess, proc, {requestStop, stopTimeoutMs: 20, signalTimeoutMs: 2000}),
       true
     );
     assert.ok(Date.now() - started < 2000);
@@ -234,7 +209,7 @@ test('child exit during a hung requestStop returns immediately without signallin
       signal?.addEventListener('abort', () => {
         aborted = true;
       });
-      setTimeout(() => proc.exit(0), 15);
+      setImmediate(() => proc.exit(0));
       return new Promise((_, reject) => {
         rejectLate = reject;
       });
@@ -257,7 +232,7 @@ test('child exit during a hung requestStop returns immediately without signallin
 
 test('skipping the termination request calls requestStop first and then goes straight to SIGKILL', async () => {
   const {shutdownProcess} = loadShutdown();
-  const proc = new FakeProcess(['SIGKILL'], {exitDelayMs: 5});
+  const proc = new FakeProcess(['SIGKILL']);
   let requested = 0;
 
   assert.equal(
@@ -265,6 +240,8 @@ test('skipping the termination request calls requestStop first and then goes str
       requestStop: async () => {
         requested++;
       },
+      stopTimeoutMs: 15,
+      signalTimeoutMs: 2000,
       skipTerminate: true,
     }),
     true
@@ -274,9 +251,14 @@ test('skipping the termination request calls requestStop first and then goes str
   assert.equal(proc.listenerCount('exit'), 0);
 });
 
-test('proc.kill returning false or throwing does not stall for signalTimeoutMs', async () => {
+test('proc.kill failing via error event, throw, or false does not stall for signalTimeoutMs', async () => {
   const {shutdownProcess} = loadShutdown();
-  for (const proc of [new FakeProcess([], {killResult: false}), new FakeProcess([], {killError: new Error('EPERM')})]) {
+  const cases = [
+    new FakeProcess([], {killResult: false}),
+    new FakeProcess([], {killError: new Error('EPERM')}),
+    new FakeProcess([], {emitErrorOnKill: Object.assign(new Error('kill EPERM'), {code: 'EPERM'})}),
+  ];
+  for (const proc of cases) {
     const started = Date.now();
     assert.equal(
       await shutdownWith(shutdownProcess, proc, {
@@ -290,153 +272,113 @@ test('proc.kill returning false or throwing does not stall for signalTimeoutMs',
     assert.ok(Date.now() - started < 2000);
     assert.deepEqual(proc.signals, ['SIGTERM', 'SIGKILL']);
     assert.equal(proc.listenerCount('exit'), 0);
+    assert.equal(proc.listenerCount('error'), 0);
   }
 });
 
-test('on Windows taskkill uses stdio ignore + windowsHide and console failure skips waiting', async () => {
-  const spawned = [];
-  let nextExitCode = 0;
-  let onSpawn;
-  const {shutdownProcess} = loadShutdown((command, args, opts) => {
-    spawned.push({command, args, opts});
-    const child = new FakeTaskkill();
-    const code = nextExitCode;
-    onSpawn?.(child);
-    setImmediate(() => child.finish(code));
-    return child;
-  });
+test('UV_ESRCH kill returning false waits briefly for imminent exit event', async () => {
+  const {shutdownProcess} = loadShutdown();
 
-  const closing = new FakeProcess();
-  nextExitCode = 0;
-  onSpawn = () => setTimeout(() => closing.exit(0), 10);
-  assert.equal(await shutdownWith(shutdownProcess, closing, {platform: 'win32'}), true);
-  assert.deepEqual(spawned[0], {
-    command: 'taskkill',
-    args: ['/PID', '4242', '/T'],
-    opts: {stdio: 'ignore', windowsHide: true},
+  // Case 1: process exits in kernel right before SIGTERM; exit fires next tick without escalating to SIGKILL.
+  const exitedOnTerm = new FakeProcess([], {
+    killResult: false,
+    onKill: (sig, proc) => {
+      if (sig === 'SIGTERM') {
+        setImmediate(() => proc.exit(0));
+      }
+    },
   });
-  assert.deepEqual(closing.signals, []);
-  assert.equal(closing.listenerCount('exit'), 0);
+  assert.equal(
+    await shutdownWith(shutdownProcess, exitedOnTerm, {
+      requestStop: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+      signalTimeoutMs: 2000,
+    }),
+    true
+  );
+  assert.deepEqual(exitedOnTerm.signals, ['SIGTERM']);
+  assert.equal(exitedOnTerm.listenerCount('exit'), 0);
 
-  // Console programs have no window so taskkill exits 1 and shutdown escalates immediately to SIGKILL.
-  const consoleProgram = new FakeProcess(['SIGKILL'], {exitDelayMs: 5});
-  nextExitCode = 1;
-  onSpawn = null;
-  const started = Date.now();
-  assert.equal(await shutdownWith(shutdownProcess, consoleProgram, {platform: 'win32', signalTimeoutMs: 10_000}), true);
-  assert.ok(Date.now() - started < 2000);
-  assert.deepEqual(consoleProgram.signals, ['SIGKILL']);
-  assert.equal(consoleProgram.listenerCount('exit'), 0);
+  // Case 2: process exits in kernel right before SIGKILL; resolves true once next-tick exit arrives.
+  const exitedOnKill = new FakeProcess([], {
+    killResult: false,
+    onKill: (sig, proc) => {
+      if (sig === 'SIGKILL') {
+        setImmediate(() => proc.exit(0));
+      }
+    },
+  });
+  assert.equal(
+    await shutdownWith(shutdownProcess, exitedOnKill, {
+      requestStop: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+      skipTerminate: true,
+      signalTimeoutMs: 2000,
+    }),
+    true
+  );
+  assert.deepEqual(exitedOnKill.signals, ['SIGKILL']);
+  assert.equal(exitedOnKill.listenerCount('exit'), 0);
 });
 
-test('on Windows a hanging taskkill is bounded, killed, and escalated to SIGKILL', async () => {
-  const helpers = [];
+test('on Windows shutdown never spawns taskkill, waits for stop RPC flush, and escalates directly to SIGKILL on failure', async () => {
+  let spawnCalls = 0;
   const {shutdownProcess} = loadShutdown(() => {
-    const hung = new FakeTaskkill();
-    helpers.push(hung);
-    return hung;
+    spawnCalls++;
+    throw new Error('taskkill must not be spawned');
   });
 
-  const proc = new FakeProcess(['SIGKILL'], {exitDelayMs: 5});
-  const started = Date.now();
+  // Accepted stop RPC flushes and exits cleanly without SIGKILL or taskkill.
+  const flushing = new FakeProcess();
   assert.equal(
-    await shutdownWith(shutdownProcess, proc, {
+    await shutdownWith(shutdownProcess, flushing, {
+      platform: 'win32',
+      requestStop: async () => {
+        setImmediate(() => flushing.exit(0));
+      },
+      stopTimeoutMs: 2000,
+      signalTimeoutMs: 2000,
+    }),
+    true
+  );
+  assert.equal(spawnCalls, 0);
+  assert.deepEqual(flushing.signals, []);
+  assert.equal(flushing.listenerCount('exit'), 0);
+
+  // Failed stop RPC escalates directly to SIGKILL (TerminateProcess) without spawning taskkill.
+  const stuck = new FakeProcess(['SIGKILL']);
+  assert.equal(
+    await shutdownWith(shutdownProcess, stuck, {
       platform: 'win32',
       requestStop: async () => {
         throw new Error('ECONNREFUSED');
       },
-      stopTimeoutMs: 20,
-      signalTimeoutMs: 40,
+      stopTimeoutMs: 10_000,
+      signalTimeoutMs: 2000,
     }),
     true
   );
-  assert.ok(Date.now() - started < 2000);
-  assert.equal(helpers.length, 1);
-  assert.equal(helpers[0].killed, true);
-  assert.deepEqual(proc.signals, ['SIGKILL']);
-  assert.equal(proc.listenerCount('exit'), 0);
-});
+  assert.equal(spawnCalls, 0);
+  assert.deepEqual(stuck.signals, ['SIGKILL']);
+  assert.equal(stuck.listenerCount('exit'), 0);
 
-test('on Windows taskkill error event or sync spawn throw falls through to SIGKILL', async () => {
-  const {shutdownProcess: shutdownOnError} = loadShutdown(() => {
-    const helper = new FakeTaskkill();
-    setImmediate(() => helper.emit('error', new Error('ENOENT')));
-    return helper;
-  });
-  const proc1 = new FakeProcess(['SIGKILL'], {exitDelayMs: 5});
+  // Child exiting while stop RPC fails skips SIGKILL too.
+  const alreadyGone = new FakeProcess();
   assert.equal(
-    await shutdownWith(shutdownOnError, proc1, {
+    await shutdownWith(shutdownProcess, alreadyGone, {
       platform: 'win32',
       requestStop: async () => {
-        throw new Error('ECONNREFUSED');
-      },
-      signalTimeoutMs: 10_000,
-    }),
-    true
-  );
-  assert.deepEqual(proc1.signals, ['SIGKILL']);
-  assert.equal(proc1.listenerCount('exit'), 0);
-
-  const {shutdownProcess: shutdownOnThrow} = loadShutdown(() => {
-    throw new Error('spawn ENOENT');
-  });
-  const proc2 = new FakeProcess(['SIGKILL'], {exitDelayMs: 5});
-  assert.equal(
-    await shutdownWith(shutdownOnThrow, proc2, {
-      platform: 'win32',
-      requestStop: async () => {
-        throw new Error('ECONNREFUSED');
-      },
-      signalTimeoutMs: 10_000,
-    }),
-    true
-  );
-  assert.deepEqual(proc2.signals, ['SIGKILL']);
-  assert.equal(proc2.listenerCount('exit'), 0);
-});
-
-test('on Windows child exit before or during taskkill skips taskkill/SIGKILL and avoids reused PIDs', async () => {
-  let spawnCount = 0;
-  let helper;
-  const {shutdownProcess} = loadShutdown(() => {
-    spawnCount++;
-    helper = new FakeTaskkill();
-    return helper;
-  });
-
-  // Case 1: child exits while requestStop rejects — taskkill must never be spawned for the dead PID.
-  const exitedBeforeTaskkill = new FakeProcess();
-  assert.equal(
-    await shutdownWith(shutdownProcess, exitedBeforeTaskkill, {
-      platform: 'win32',
-      requestStop: async () => {
-        exitedBeforeTaskkill.exit(0);
+        alreadyGone.exit(0);
         throw new Error('ECONNRESET');
       },
     }),
     true
   );
-  assert.equal(spawnCount, 0);
-  assert.deepEqual(exitedBeforeTaskkill.signals, []);
-  assert.equal(exitedBeforeTaskkill.listenerCount('exit'), 0);
-
-  // Case 2: child exits while taskkill is running — returns true immediately without SIGKILL.
-  const exitedDuringTaskkill = new FakeProcess();
-  const started = Date.now();
-  const promise = shutdownWith(shutdownProcess, exitedDuringTaskkill, {
-    platform: 'win32',
-    requestStop: async () => {
-      throw new Error('ECONNREFUSED');
-    },
-    signalTimeoutMs: 10_000,
-  });
-  setTimeout(() => exitedDuringTaskkill.exit(0), 15);
-  assert.equal(await promise, true);
-  assert.ok(Date.now() - started < 2000);
-  assert.equal(spawnCount, 1);
-  assert.equal(helper.killed, true);
-  assert.deepEqual(exitedDuringTaskkill.signals, []);
-  assert.equal(exitedDuringTaskkill.listenerCount('exit'), 0);
+  assert.equal(spawnCalls, 0);
+  assert.deepEqual(alreadyGone.signals, []);
+  assert.equal(alreadyGone.listenerCount('exit'), 0);
 });
 
 test('real child process exits asynchronously on SIGTERM with no leaked exit listeners', async () => {
@@ -494,7 +436,8 @@ test('terminatePids sends SIGTERM first and only SIGKILLs survivors', async () =
       return true;
     }
     if (signal === 'SIGTERM' && pid === 101) {
-      setTimeout(() => alive.delete(101), 15);
+      // Remove 101 deterministically via setImmediate so there is no real-time race with timeoutMs.
+      setImmediate(() => alive.delete(101));
     }
     if (signal === 'SIGKILL') {
       alive.delete(pid);
@@ -503,7 +446,7 @@ test('terminatePids sends SIGTERM first and only SIGKILLs survivors', async () =
   };
 
   try {
-    await terminatePids([101, 202, 101], 60, 10);
+    await terminatePids([101, 202, 101, process.pid], 30, 5);
     assert.deepEqual(
       calls.filter(([, sig]) => sig !== 0),
       [
@@ -511,6 +454,42 @@ test('terminatePids sends SIGTERM first and only SIGKILLs survivors', async () =
         [202, 'SIGTERM'],
         [202, 'SIGKILL'],
       ]
+    );
+  } finally {
+    process.kill = realKill;
+  }
+});
+
+test('terminatePids drops EPERM pids without stalling or sending SIGKILL and respects AbortSignal', async () => {
+  const {terminatePids} = loadShutdown();
+  const calls = [];
+  const realKill = process.kill;
+  process.kill = (pid, signal) => {
+    calls.push([pid, signal]);
+    if (pid === 303) {
+      const err = new Error('EPERM');
+      err.code = 'EPERM';
+      throw err;
+    }
+    return true;
+  };
+
+  try {
+    const started = Date.now();
+    await terminatePids([303], 10_000, 10);
+    assert.ok(Date.now() - started < 1000, 'EPERM pid must not stall for timeoutMs');
+    assert.deepEqual(calls, [[303, 'SIGTERM']]);
+
+    calls.length = 0;
+    const ac = new AbortController();
+    const pending = terminatePids([404], 10_000, 50, ac.signal);
+    setImmediate(() => ac.abort());
+    const abortStart = Date.now();
+    await pending;
+    assert.ok(Date.now() - abortStart < 1000, 'abort must exit terminatePids promptly');
+    assert.deepEqual(
+      calls.filter(([, sig]) => sig !== 0),
+      [[404, 'SIGTERM']]
     );
   } finally {
     process.kill = realKill;

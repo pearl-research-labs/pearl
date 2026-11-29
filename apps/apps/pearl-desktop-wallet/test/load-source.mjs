@@ -1,4 +1,4 @@
-import {readFileSync} from 'node:fs';
+import {existsSync, readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {dirname, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -15,13 +15,19 @@ export function loadSource(mocks = {}) {
     const module = {exports: {}};
     modules.set(filename, module);
     const {outputText} = ts.transpileModule(readFileSync(filename, 'utf8'), {
-      compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true},
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        esModuleInterop: true,
+        jsx: ts.JsxEmit.ReactJSX,
+      },
     });
     const require = request => {
       if (Object.hasOwn(mocks, request)) return mocks[request];
       if (request.startsWith('.')) {
-        const target = request.endsWith('.ts') ? request : `${request}.ts`;
-        return load(resolve(dirname(filename), target));
+        const base = resolve(dirname(filename), request);
+        const target = /\.(ts|tsx)$/.test(request) ? base : existsSync(`${base}.tsx`) ? `${base}.tsx` : `${base}.ts`;
+        return load(target);
       }
       return createRequire(filename)(request);
     };

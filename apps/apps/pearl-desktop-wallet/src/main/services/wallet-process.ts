@@ -96,6 +96,13 @@ interface WalletProcessConfig {
   peerPort?: number;
 }
 
+interface WalletProcessTimings {
+  preSpawnDelayMs?: number;
+  pollIntervalMs?: number;
+  lsofTimeoutMs?: number;
+  signalTimeoutMs?: number;
+}
+
 class WalletProcess {
   private process: ChildProcess | null = null;
   private stopping: { proc: ChildProcess; promise: Promise<void> } | null = null;
@@ -110,11 +117,20 @@ class WalletProcess {
   private setupFile: string | null = null;
   private isProcessRunning = false;
   private walletPassphrase: string = 'walletpass'; // Default passphrase - Don't delete this line. It's used to create the wallet.
+  private readonly timings: Required<WalletProcessTimings>;
 
   constructor(
     private readonly config: WalletProcessConfig,
-    private readonly walletService: WalletService
-  ) { }
+    private readonly walletService: WalletService,
+    timings: WalletProcessTimings = {}
+  ) {
+    this.timings = {
+      preSpawnDelayMs: timings.preSpawnDelayMs ?? 500,
+      pollIntervalMs: timings.pollIntervalMs ?? 1000,
+      lsofTimeoutMs: timings.lsofTimeoutMs ?? LSOF_TIMEOUT_MS,
+      signalTimeoutMs: timings.signalTimeoutMs ?? SIGNAL_TIMEOUT_MS,
+    };
+  }
 
   isRunning() {
     return this.isProcessRunning;
@@ -239,6 +255,29 @@ class WalletProcess {
           let errorOutput = '';
           let hasResolved = false;
           let extractedSeed = '';
+          let killTimer: NodeJS.Timeout | undefined;
+          const setupTimer = setTimeout(() => {
+            if (!hasResolved) {
+              hasResolved = true;
+              try {
+                childProcess.kill('SIGTERM');
+              } catch { }
+
+              killTimer = setTimeout(() => {
+                if (childProcess.exitCode === null && childProcess.signalCode === null) {
+                  try {
+                    childProcess.kill('SIGKILL');
+                  } catch { }
+                }
+              }, 2000);
+
+              // Wipe only from the close handler, after the child has exited.
+              resolve({
+                success: false,
+                error: `Wallet ${isImport ? 'import' : 'creation'} timed out after 30 seconds`,
+              });
+            }
+          }, 30000);
 
           childProcess.stdout?.on('data', data => {
             const text = data.toString();
@@ -265,6 +304,8 @@ class WalletProcess {
           };
 
           childProcess.on('close', code => {
+            clearTimeout(setupTimer);
+            clearTimeout(killTimer);
             if (this.setupChild === childProcess) {
               this.setupChild = null;
               this.setupFile = null;
@@ -303,37 +344,17 @@ class WalletProcess {
             // Spawn failures already have an exit code; their close handler also
             // removes the file.
             if (childProcess.exitCode !== null || childProcess.signalCode !== null) {
+              clearTimeout(setupTimer);
+              clearTimeout(killTimer);
               cleanup();
             }
 
             if (!hasResolved) {
               hasResolved = true;
+              clearTimeout(setupTimer);
               resolve({ success: false, error: (error as Error).message });
             }
           });
-
-          setTimeout(() => {
-            if (!hasResolved) {
-              hasResolved = true;
-              try {
-                childProcess.kill('SIGTERM');
-              } catch { }
-
-              setTimeout(() => {
-                if (childProcess.exitCode === null && childProcess.signalCode === null) {
-                  try {
-                    childProcess.kill('SIGKILL');
-                  } catch { }
-                }
-              }, 2000);
-
-              // Wipe only from the close handler, after the child has exited.
-              resolve({
-                success: false,
-                error: `Wallet ${isImport ? 'import' : 'creation'} timed out after 30 seconds`,
-              });
-            }
-          }, 30000);
         } catch (error) {
           removeSetupFile(walletConfigFile);
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
@@ -390,21 +411,23 @@ class WalletProcess {
         throw new Error('Wallet start cancelled');
       }
 
-      await new Promise<void>(resolve => {
-        if (preSpawnAbort.signal.aborted) {
-          resolve();
-          return;
-        }
-        const onAbort = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(() => {
-          preSpawnAbort.signal.removeEventListener('abort', onAbort);
-          resolve();
-        }, 500);
-        preSpawnAbort.signal.addEventListener('abort', onAbort, { once: true });
-      });
+      if (this.timings.preSpawnDelayMs > 0) {
+        await new Promise<void>(resolve => {
+          if (preSpawnAbort.signal.aborted) {
+            resolve();
+            return;
+          }
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            preSpawnAbort.signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, this.timings.preSpawnDelayMs);
+          preSpawnAbort.signal.addEventListener('abort', onAbort, { once: true });
+        });
+      }
 
       if (this.stopGeneration !== startGeneration || preSpawnAbort.signal.aborted) {
         throw new Error('Wallet start cancelled');
@@ -468,7 +491,7 @@ class WalletProcess {
 
           const startPolling = () => {
             const maxWaitMs = 60000;
-            const intervalMs = 1000;
+            const intervalMs = this.timings.pollIntervalMs;
             const startTime = Date.now();
 
             // Poll sequentially rather than with setInterval so a slow daemon cannot accumulate overlapping getBalance
@@ -641,7 +664,7 @@ class WalletProcess {
       const exited = await shutdownProcess(proc, {
         requestStop: signal => this.walletService.stopDaemon(stopTimeoutMs, signal),
         stopTimeoutMs,
-        signalTimeoutMs: SIGNAL_TIMEOUT_MS,
+        signalTimeoutMs: this.timings.signalTimeoutMs,
         // A termination request would meet the same slow shutdown as the stop request.
         skipTerminate: options.force,
       });
@@ -723,9 +746,9 @@ class WalletProcess {
       };
 
       const timer = setTimeout(() => {
-        console.warn(`Timed out checking port ${rpcPort} with lsof after ${LSOF_TIMEOUT_MS}ms`);
+        console.warn(`Timed out checking port ${rpcPort} with lsof after ${this.timings.lsofTimeoutMs}ms`);
         finish([], true);
-      }, LSOF_TIMEOUT_MS);
+      }, this.timings.lsofTimeoutMs);
 
       lsofProcess.stdout?.on('data', data => {
         output += data.toString();
@@ -746,9 +769,9 @@ class WalletProcess {
       return;
     }
 
-    await terminatePids(pids, SIGNAL_TIMEOUT_MS, undefined, signal);
+    await terminatePids(pids, this.timings.signalTimeoutMs, undefined, signal);
   }
 }
 
 export { WalletProcess, parseLsofListeningDaemonPids };
-export type { WalletProcessConfig };
+export type { WalletProcessConfig, WalletProcessTimings };
