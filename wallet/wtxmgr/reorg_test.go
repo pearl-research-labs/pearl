@@ -5,6 +5,7 @@
 package wtxmgr
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -222,6 +223,54 @@ func TestRollbackRepairsAppendedCoinbase(t *testing.T) {
 	})
 }
 
+// TestRollbackRepairsDuplicateCoinbase covers the same coinbase txid recorded under two block hashes at one height so
+// its output is credited twice while the unspent index tracks only one copy. Rolling back must clear both credits from
+// the mined balance rather than relying on the single unspent index entry.
+func TestRollbackRepairsDuplicateCoinbase(t *testing.T) {
+	t.Parallel()
+
+	s, db, err := testStore(t)
+	require.NoError(t, err)
+	defer db.Close()
+
+	orphaned := makeBlockMeta(100)
+	canonical := siblingBlock(orphaned)
+
+	coinbase := newCoinBase(50e8)
+	coinbaseHash := coinbase.TxHash()
+
+	insertConfirmedCredit(t, s, db, coinbase, 0, &orphaned)
+	commitDBTx(t, s, db, func(ns walletdb.ReadWriteBucket) {
+		insertAppendedMinedTx(t, s, ns, coinbase, &canonical)
+
+		require.NoError(t, s.Rollback(ns, orphaned.Height))
+
+		blocks, err := s.Blocks(ns)
+		require.NoError(t, err)
+		assert.Empty(t, blocks)
+
+		minedBalance, err := fetchMinedBalance(ns)
+		require.NoError(t, err)
+		assert.Zero(t, minedBalance)
+
+		utxos, err := s.UnspentOutputs(ns)
+		require.NoError(t, err)
+		assert.Empty(t, utxos)
+
+		assert.Nil(t, existsRawUnspent(ns, canonicalOutPoint(&coinbaseHash, 0)))
+
+		details, err := s.TxDetails(ns, &coinbaseHash)
+		require.NoError(t, err)
+		assert.Nil(t, details)
+	})
+
+	insertConfirmedCredit(t, s, db, coinbase, 0, &canonical)
+	commitDBTx(t, s, db, func(ns walletdb.ReadWriteBucket) {
+		matureHeight := canonical.Height + int32(s.chainParams.CoinbaseMaturity)
+		assertBalance(t, s, ns, true, matureHeight, 50e8)
+	})
+}
+
 // TestRollbackRepairsAppendedCreditSpentAbove covers a duplicate credit whose first copy was spent by a higher block
 // before the sibling copy was appended. Rolling back from the lower height unspends the first copy and redirects the
 // unspent index back to it before both copies are detached.
@@ -269,6 +318,71 @@ func TestRollbackRepairsAppendedCreditSpentAbove(t *testing.T) {
 	})
 }
 
+// TestRollbackKeepsSurvivingCreditUnspent ensures a partial rollback that detaches one copy of a duplicate credit does
+// not delete an unspent index entry pointing to another copy at an earlier surviving block.
+func TestRollbackKeepsSurvivingCreditUnspent(t *testing.T) {
+	t.Parallel()
+
+	s, db, err := testStore(t)
+	require.NoError(t, err)
+	defer db.Close()
+
+	earlier := makeBlockMeta(99)
+	orphaned := makeBlockMeta(100)
+	canonical := siblingBlock(orphaned)
+
+	coinbase := newCoinBase(50e8)
+	coinbaseHash := coinbase.TxHash()
+	coinbaseOutPoint := wire.OutPoint{Hash: coinbaseHash, Index: 0}
+	spend := spendOutput(&coinbaseHash, 0, 49e8)
+	matureHeight := earlier.Height + int32(s.chainParams.CoinbaseMaturity)
+
+	insertConfirmedCredit(t, s, db, coinbase, 0, &earlier)
+	insertConfirmedCredit(t, s, db, spend, 0, &orphaned)
+	commitDBTx(t, s, db, func(ns walletdb.ReadWriteBucket) {
+		// Appending after spend leaves spend first in height 100's block record, so rollback unspends the height 99
+		// credit and redirects the unspent index to it before detaching this sibling copy.
+		insertAppendedMinedTx(t, s, ns, coinbase, &canonical)
+
+		require.NoError(t, s.Rollback(ns, orphaned.Height))
+
+		blocks, err := s.Blocks(ns)
+		require.NoError(t, err)
+		assert.Equal(t, []Block{earlier.Block}, blocks)
+
+		assert.Equal(
+			t,
+			keyCredit(&coinbaseHash, 0, &earlier.Block),
+			existsRawUnspent(ns, canonicalOutPoint(&coinbaseHash, 0)),
+		)
+
+		utxos, err := s.UnspentOutputs(ns)
+		require.NoError(t, err)
+		require.Len(t, utxos, 1)
+		assert.Equal(t, coinbaseOutPoint, utxos[0].OutPoint)
+		assert.Equal(t, earlier.Block, utxos[0].Block)
+		assert.Equal(t, btcutil.Amount(50e8), utxos[0].Amount)
+
+		minedBalance, err := fetchMinedBalance(ns)
+		require.NoError(t, err)
+		assert.Equal(t, btcutil.Amount(50e8), minedBalance)
+		assertBalance(t, s, ns, true, matureHeight, 50e8)
+		assertBalance(t, s, ns, false, matureHeight, 50e8)
+	})
+
+	respend := spendOutput(&coinbaseHash, 0, 48e8)
+	respendHash := respend.TxHash()
+	insertConfirmedCredit(t, s, db, respend, 0, &canonical)
+	commitDBTx(t, s, db, func(ns walletdb.ReadWriteBucket) {
+		minedBalance, err := fetchMinedBalance(ns)
+		require.NoError(t, err)
+		assert.Equal(t, btcutil.Amount(48e8), minedBalance)
+		assertBalance(t, s, ns, true, matureHeight, 48e8)
+		assertUtxos(t, s, ns, []wire.OutPoint{{Hash: respendHash, Index: 0}})
+		assert.Nil(t, existsRawUnspent(ns, canonicalOutPoint(&coinbaseHash, 0)))
+	})
+}
+
 // TestRollbackFailsWithoutListedTxRecord ensures a transaction that a block record lists but the store has no record of
 // at that height is still reported, as only records filed under another block at the same height are repaired.
 func TestRollbackFailsWithoutListedTxRecord(t *testing.T) {
@@ -282,16 +396,30 @@ func TestRollbackFailsWithoutListedTxRecord(t *testing.T) {
 		defer db.Close()
 
 		block := makeBlockMeta(100)
-		deposit := spendOutput(&chainhash.Hash{1}, 0, 10e8)
+		txA := spendOutput(&chainhash.Hash{1}, 0, 10e8)
+		txB := spendOutput(&chainhash.Hash{2}, 0, 5e8)
+		deposit, other := txA, txB
+		aHash, bHash := txA.TxHash(), txB.TxHash()
+		if bytes.Compare(aHash[:], bHash[:]) > 0 {
+			deposit, other = txB, txA
+		}
+		depositHash, otherHash := deposit.TxHash(), other.TxHash()
+
+		// Listing other after deposit keeps a record with a greater tx hash at the same height in bucketTxRecords when
+		// deposit is looked up, so Cursor.Seek returns that key rather than nil.
 		insertConfirmedCredit(t, s, db, deposit, 0, &block)
+		insertConfirmedCredit(t, s, db, other, 0, &block)
 
 		commitDBTx(t, s, db, func(ns walletdb.ReadWriteBucket) {
-			hash := deposit.TxHash()
-			require.NoError(t, deleteTxRecord(ns, &hash, &block.Block))
+			require.NoError(t, deleteTxRecord(ns, &depositHash, &block.Block))
 
 			var storeErr Error
 			require.ErrorAs(t, s.Rollback(ns, block.Height), &storeErr)
 			assert.Equal(t, ErrData, storeErr.Code)
+
+			_, otherRec := existsTxRecord(ns, &otherHash, &block.Block)
+			assert.NotNil(t, otherRec)
+			assert.Nil(t, existsRawUnmined(ns, depositHash[:]))
 		})
 	})
 
@@ -304,6 +432,7 @@ func TestRollbackFailsWithoutListedTxRecord(t *testing.T) {
 
 		earlier := makeBlockMeta(99)
 		block := makeBlockMeta(100)
+		later := makeBlockMeta(101)
 		deposit := spendOutput(&chainhash.Hash{1}, 0, 10e8)
 		insertConfirmedCredit(t, s, db, deposit, 0, &earlier)
 		insertConfirmedCredit(t, s, db, deposit, 0, &block)
@@ -312,9 +441,21 @@ func TestRollbackFailsWithoutListedTxRecord(t *testing.T) {
 			hash := deposit.TxHash()
 			require.NoError(t, deleteTxRecord(ns, &hash, &block.Block))
 
+			// Rollback walks blocks from highest to lowest, so a block record at height 101 would be detached before
+			// height 100 is checked. Seeding only the tx record places a matching tx hash after the sought height
+			// prefix so Cursor.Seek returns it.
+			laterRec, err := NewTxRecordFromMsgTx(deposit, later.Time)
+			require.NoError(t, err)
+			require.NoError(t, putTxRecord(ns, laterRec, &later.Block))
+
 			var storeErr Error
 			require.ErrorAs(t, s.Rollback(ns, block.Height), &storeErr)
 			assert.Equal(t, ErrData, storeErr.Code)
+
+			_, earlierRec := existsTxRecord(ns, &hash, &earlier.Block)
+			assert.NotNil(t, earlierRec)
+			_, seededLaterRec := existsTxRecord(ns, &hash, &later.Block)
+			assert.NotNil(t, seededLaterRec)
 		})
 	})
 }
