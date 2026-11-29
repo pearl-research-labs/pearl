@@ -47,6 +47,16 @@ class RpcClient {
         ...(signal ? {signal} : {}),
       });
 
+      // Treat any HTTP error (such as 429 Too Many Requests from oyster's POST throttle) or non-JSON body as a failed
+      // call even if the transport resolved instead of rejecting.
+      if (typeof response.status === 'number' && response.status >= 400) {
+        throw new Error(`RPC call failed (HTTP ${response.status}): ${rpcUrl}`);
+      }
+
+      if (!response.data || typeof response.data !== 'object') {
+        throw new Error(`RPC call returned invalid response: ${rpcUrl}`);
+      }
+
       if (response.data.error) {
         const {code, message} = response.data.error;
         const detail = typeof message === 'string' && message ? message : 'RPC call failed';
@@ -59,6 +69,10 @@ class RpcClient {
       if (axios.isAxiosError(error)) {
         if (error.code === 'ECONNREFUSED') {
           throw new Error(`Cannot connect to RPC server: ${rpcUrl}`);
+        }
+        const status = error.response?.status;
+        if (status !== undefined) {
+          throw new Error(`RPC call failed (HTTP ${status}): ${rpcUrl} ${error.message}`);
         }
         throw new Error(`RPC call failed: ${rpcUrl} ${error.message}`);
       }

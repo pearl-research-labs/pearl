@@ -335,7 +335,7 @@ class WalletProcess {
           this.process = proc;
 
           let isResolved = false;
-          let pollInterval: NodeJS.Timeout | null = null;
+          let pollTimer: NodeJS.Timeout | null = null;
           let timeoutTimer: NodeJS.Timeout | null = null;
 
           proc.stdout?.on('data', data => {
@@ -348,9 +348,9 @@ class WalletProcess {
           });
 
           const cleanup = () => {
-            if (pollInterval) {
-              clearInterval(pollInterval);
-              pollInterval = null;
+            if (pollTimer) {
+              clearTimeout(pollTimer);
+              pollTimer = null;
             }
             if (timeoutTimer) {
               clearTimeout(timeoutTimer);
@@ -362,9 +362,9 @@ class WalletProcess {
           };
 
           const cancelPolling = (rejectStart: boolean) => {
-            if (pollInterval) {
-              clearInterval(pollInterval);
-              pollInterval = null;
+            if (pollTimer) {
+              clearTimeout(pollTimer);
+              pollTimer = null;
             }
             if (rejectStart && !isResolved) {
               isResolved = true;
@@ -379,37 +379,53 @@ class WalletProcess {
             const intervalMs = 1000;
             const startTime = Date.now();
 
-            pollInterval = setInterval(async () => {
-              if (isResolved || this.stopGeneration !== startGeneration) return;
-
-              const elapsed = Date.now() - startTime;
-
-              try {
-                await this.walletService.getBalance('*', 0);
-                if (this.stopGeneration !== startGeneration || this.process !== proc) {
-                  cancelPolling(true);
+            // Poll sequentially rather than with setInterval so a slow daemon cannot accumulate overlapping getBalance
+            // requests and trip oyster's MaxPOSTClients=10 HTTP 429 throttle.
+            const schedulePoll = () => {
+              if (isResolved || this.stopGeneration !== startGeneration) {
+                return;
+              }
+              pollTimer = setTimeout(async () => {
+                pollTimer = null;
+                if (isResolved || this.stopGeneration !== startGeneration) {
                   return;
                 }
-                if (!isResolved) {
-                  isResolved = true;
-                  this.isProcessRunning = true;
-                  cleanup();
-                  resolve({ success: true, message: 'Wallet started successfully' });
+
+                const elapsed = Date.now() - startTime;
+
+                try {
+                  await this.walletService.getBalance('*', 0);
+                  if (this.stopGeneration !== startGeneration || this.process !== proc) {
+                    cancelPolling(true);
+                    return;
+                  }
+                  if (!isResolved) {
+                    isResolved = true;
+                    this.isProcessRunning = true;
+                    cleanup();
+                    resolve({ success: true, message: 'Wallet started successfully' });
+                  }
+                } catch (e: any) {
+                  if (this.stopGeneration !== startGeneration) {
+                    return;
+                  }
+                  // Wallet not ready yet, keep trying
+                  if (elapsed >= maxWaitMs && !isResolved) {
+                    isResolved = true;
+                    cleanup();
+                    reject(
+                      new Error(
+                        `Timed out waiting for wallet to be ready: ${e?.message || 'Unknown error'}`
+                      )
+                    );
+                    return;
+                  }
+                  schedulePoll();
                 }
-              } catch (e: any) {
-                if (this.stopGeneration !== startGeneration) return;
-                // Wallet not ready yet, keep trying
-                if (elapsed >= maxWaitMs && !isResolved) {
-                  isResolved = true;
-                  cleanup();
-                  reject(
-                    new Error(
-                      `Timed out waiting for wallet to be ready: ${e?.message || 'Unknown error'}`
-                    )
-                  );
-                }
-              }
-            }, intervalMs);
+              }, intervalMs);
+            };
+
+            schedulePoll();
 
             timeoutTimer = setTimeout(() => {
               if (!isResolved) {

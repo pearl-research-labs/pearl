@@ -67,8 +67,13 @@ class WalletRpcMethods {
     return this.rpc.call<void>('walletlock', []);
   }
 
-  stopDaemon(timeoutMs: number, signal?: AbortSignal) {
-    return this.rpc.call<string>('stop', [], timeoutMs, signal);
+  async stopDaemon(timeoutMs: number, signal?: AbortSignal) {
+    const result = await this.rpc.call<string>('stop', [], timeoutMs, signal);
+    // Reject empty/non-string replies so an unacknowledged stop cannot make shutdown wait out the full stop grace.
+    if (typeof result !== 'string' || result.length === 0) {
+      throw new Error('Daemon did not acknowledge stop request');
+    }
+    return result;
   }
 
   changeWalletPassphrase(oldPassphrase: string, newPassphrase: string) {
