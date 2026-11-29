@@ -1239,6 +1239,35 @@ func (f *filterHeaderStore) reconcile(db walletdb.DB, filterType HeaderType,
 		// A crash right after writing the genesis filter header to disk leaves
 		// one complete verified record on disk before regFilterTip commits.
 		if fileSize == int64(headerSize) {
+			// Verify the block index holds genesis at height 0 when present so
+			// recovery cannot persist a dangling regFilterTip that fails later.
+			_, _, blockErr := blockIndex.chainTip()
+			switch {
+			case blockErr == nil:
+				height, hErr := f.heightFromHash(netParams.GenesisHash)
+				if errors.Is(hErr, ErrHashNotFound) {
+					return corruptErrf(
+						"filter header index: genesis block %v not indexed: %w",
+						netParams.GenesisHash, hErr,
+					)
+				}
+				if hErr != nil {
+					return hErr
+				}
+				if height != 0 {
+					return corruptErrf(
+						"filter header index: genesis block %v indexed at height %d",
+						netParams.GenesisHash, height,
+					)
+				}
+			case errors.Is(blockErr, errTipNotFound):
+				// Standalone filter store with no block tip recorded yet.
+			case errors.Is(blockErr, ErrHeightNotFound):
+				return corruptErrf("block header index: %w", blockErr)
+			default:
+				return blockErr
+			}
+
 			return f.truncateIndices(netParams.GenesisHash, nil, false)
 		}
 

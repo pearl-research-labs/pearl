@@ -1161,6 +1161,22 @@ func TestHeaderStoreCorrupt(t *testing.T) {
 	})
 }
 
+// failNthViewDB fails the failAt-th View call (1-indexed) with errInjected.
+type failNthViewDB struct {
+	walletdb.DB
+
+	failAt int
+	views  int
+}
+
+func (f *failNthViewDB) View(fn func(tx walletdb.ReadTx) error, reset func()) error {
+	f.views++
+	if f.views == f.failAt {
+		return errInjected
+	}
+	return f.DB.View(fn, reset)
+}
+
 // TestGenesisInitCrashRecovery verifies that crashing after writing the genesis
 // header to disk but before committing the tip index reopens cleanly instead of
 // misreporting ErrHeaderStoreCorrupt, while genuinely corrupt genesis bytes or
@@ -1319,6 +1335,115 @@ func TestGenesisInitCrashRecovery(t *testing.T) {
 		require.NoError(t, os.WriteFile(filterPath, fData, 0o644))
 		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+
+	t.Run("filter genesis recovery requires valid height-0 genesis index when block index exists", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+
+		bStore, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		blocks := createTestBlockHeaderChain(5)
+		require.NoError(t, bStore.WriteHeaders(blocks...))
+		require.NoError(t, bStore.(*blockHeaderStore).Close())
+
+		fStore, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.NoError(t, err)
+		require.NoError(t, fStore.(*filterHeaderStore).Close())
+
+		genesisHash := chaincfg.SimNetParams.GenesisHash
+
+		assertNoFilterTip := func(t *testing.T) {
+			t.Helper()
+			require.NoError(t, walletdb.View(db, func(tx walletdb.ReadTx) error {
+				require.Nil(t, tx.ReadBucket(indexBucket).Get(regFilterTip))
+				return nil
+			}))
+		}
+
+		// Delete regFilterTip and the height-0 genesis block entry while blockTip remains at height 5.
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			root := tx.ReadWriteBucket(indexBucket)
+			if err := root.Delete(regFilterTip); err != nil {
+				return err
+			}
+			return deleteHeaderEntries(root, []*chainhash.Hash{genesisHash})
+		})
+		require.NoError(t, err)
+
+		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+		assertNoFilterTip(t)
+
+		// Genesis indexed at a non-zero height must also fail as corrupt without persisting regFilterTip.
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return putHeaderEntry(tx.ReadWriteBucket(indexBucket), headerEntry{
+				hash:   *genesisHash,
+				height: 2,
+			})
+		})
+		require.NoError(t, err)
+
+		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+		assertNoFilterTip(t)
+
+		// Restore genesis at height 0, then point blockTip at an unindexed hash (dangling blockTip).
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			root := tx.ReadWriteBucket(indexBucket)
+			if err := putHeaderEntry(root, headerEntry{hash: *genesisHash, height: 0}); err != nil {
+				return err
+			}
+			dangling := chainhash.HashH([]byte("unindexed-block-tip"))
+			return root.Put(blockTip, dangling[:])
+		})
+		require.NoError(t, err)
+
+		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+		assertNoFilterTip(t)
+
+		// Malformed short blockTip must also report ErrHeaderStoreCorrupt without persisting regFilterTip.
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.ReadWriteBucket(indexBucket).Put(blockTip, []byte{0x01})
+		})
+		require.NoError(t, err)
+
+		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+		assertNoFilterTip(t)
+
+		// Transient DB View errors on blockIndex.chainTip or heightFromHash stay unwrapped.
+		tip5 := blocks[len(blocks)-1].BlockHash()
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.ReadWriteBucket(indexBucket).Put(blockTip, tip5[:])
+		})
+		require.NoError(t, err)
+
+		for _, failOnView := range []int{2, 3} {
+			hookDB := &failNthViewDB{DB: db, failAt: failOnView}
+			_, err = NewFilterHeaderStore(dir, hookDB, RegularFilter, &chaincfg.SimNetParams, nil)
+			require.ErrorIs(t, err, errInjected)
+			require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
+			assertNoFilterTip(t)
+		}
+
+		// Standalone filter store (no blockTip) still recovers genesis cleanly.
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.ReadWriteBucket(indexBucket).Delete(blockTip)
+		})
+		require.NoError(t, err)
+
+		reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
+
+		require.NoError(t, walletdb.View(db, func(tx walletdb.ReadTx) error {
+			require.Equal(t, genesisHash[:], tx.ReadBucket(indexBucket).Get(regFilterTip))
+			return nil
+		}))
 	})
 }
 
