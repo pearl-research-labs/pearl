@@ -24,6 +24,7 @@ func TestAppendRow(t *testing.T) {
 		initialData   []byte
 		headerToWrite []byte
 		writeFn       func([]byte, File) (int, error)
+		syncFn        func() error
 		truncFn       func(int64, string) error
 		reopened      bool
 		expected      []byte
@@ -146,6 +147,31 @@ func TestAppendRow(t *testing.T) {
 			errMsg:   "disk full",
 		},
 		{
+			name:          "SyncError RollsBack",
+			initialData:   []byte{0x01, 0x02, 0x03},
+			headerToWrite: []byte{0x04, 0x05, 0x06},
+			syncFn: func() error {
+				return errors.New("sync failure")
+			},
+			expected: []byte{0x01, 0x02, 0x03},
+			wantErr:  true,
+			errMsg:   "sync failure",
+		},
+		{
+			name:          "SyncError TruncateFail CompoundError",
+			initialData:   []byte{0x01, 0x02, 0x03},
+			headerToWrite: []byte{0x04, 0x05, 0x06},
+			syncFn: func() error {
+				return errors.New("sync failure")
+			},
+			truncFn: func(int64, string) error {
+				return errors.New("simulated truncate failure")
+			},
+			expected: []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06},
+			wantErr:  true,
+			errMsg:   "sync failure, truncate error: simulated truncate failure",
+		},
+		{
 			name:          "NormalWrite ValidHeader DataAppended",
 			initialData:   []byte{},
 			headerToWrite: []byte{0x01, 0x02, 0x03},
@@ -194,6 +220,7 @@ func TestAppendRow(t *testing.T) {
 				mockFile := &mockFile{
 					File:    tmpFile,
 					writeFn: test.writeFn,
+					syncFn:  test.syncFn,
 					truncFn: test.truncFn,
 				}
 
@@ -338,9 +365,9 @@ func TestTruncateToSizeReopenErrors(t *testing.T) {
 	})
 }
 
-// BenchmarkHeaderStoreAppendRaw measures performance of headerStore.appendRaw
-// by writing block headers to a file and resetting position between writes
-// to isolate raw append performance from file size effects.
+// BenchmarkHeaderStoreAppendRaw measures headerStore.appendRaw throughput,
+// including the per-append file Sync that ensures durability before index
+// commits.
 func BenchmarkHeaderStoreAppendRaw(b *testing.B) {
 	// Setup temporary file and headerStore.
 	tmpFile, cleanup := createFile(b, "header_benchmark")

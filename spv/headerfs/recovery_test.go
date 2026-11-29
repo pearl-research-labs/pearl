@@ -124,8 +124,8 @@ func TestAppendRawPartialWriteAfterReopen(t *testing.T) {
 }
 
 // TestWriteHeadersIndexFailure asserts that if the index write fails after the
-// flat file was written, and even if syncing the file fails as well, no orphan
-// bytes are left in the flat file, both before and after a reopen.
+// flat file was written and synced, no orphan bytes are left in the flat file,
+// both before and after a reopen.
 func TestWriteHeadersIndexFailure(t *testing.T) {
 	t.Parallel()
 
@@ -141,12 +141,9 @@ func TestWriteHeadersIndexFailure(t *testing.T) {
 		chain := createTestBlockHeaderChain(3)
 		require.NoError(t, bhs.WriteHeaders(chain[:2]...))
 
-		bhs.file = &mockFile{
-			File:   bhs.file.(*os.File),
-			syncFn: func() error { return errInjected },
-		}
 		db.failUpdates = true
-		require.Error(t, bhs.WriteHeaders(chain[2]))
+		err = bhs.WriteHeaders(chain[2])
+		require.ErrorContains(t, err, "failed to add block headers to db")
 		db.failUpdates = false
 
 		path := filepath.Join(dir, "block_headers.bin")
@@ -163,13 +160,9 @@ func TestWriteHeadersIndexFailure(t *testing.T) {
 		fhs, chain := newFilterStoreWithChain(t, dir, db)
 		require.NoError(t, fhs.WriteHeaders(chain[:2]...))
 
-		fhs.file = &mockFile{
-			File:   fhs.file.(*os.File),
-			syncFn: func() error { return errInjected },
-		}
 		db.failUpdates = true
 		err := fhs.WriteHeaders(chain[2])
-		require.Error(t, err)
+		require.ErrorContains(t, err, "failed to add filter headers to db")
 		db.failUpdates = false
 
 		path := filepath.Join(dir, "reg_filter_headers.bin")

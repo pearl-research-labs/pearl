@@ -42,6 +42,16 @@ func (h *headerStore) appendRaw(header []byte) error {
 			"error: %w", h.indexType, err)
 	}
 
+	// Flush the appended headers before the index transaction commits so a
+	// crash cannot persist an index tip ahead of the flat file.
+	if err := h.file.Sync(); err != nil {
+		if truncErr := h.truncateToSize(size); truncErr != nil {
+			return fmt.Errorf("failed to sync header type %s: %w, truncate error: %v", h.indexType, err, truncErr)
+		}
+
+		return fmt.Errorf("failed to sync header type %s: %w", h.indexType, err)
+	}
+
 	return nil
 }
 

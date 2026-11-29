@@ -681,4 +681,79 @@ func TestTruncateHeadersBounds(t *testing.T) {
 	require.Zero(t, info.Size())
 }
 
+// TestWriteHeadersSyncsBeforeIndexCommit verifies that both block and filter
+// header stores flush the flat file before committing the index transaction,
+// and that empty batches do not trigger a sync.
+func TestWriteHeadersSyncsBeforeIndexCommit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("block", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, _, _, bhs, err := createTestBlockHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		syncs := 0
+		bhs.file = &mockFile{
+			File: bhs.file.(*os.File),
+			syncFn: func() error {
+				syncs++
+				_, tipHeight, err := bhs.chainTip()
+				require.NoError(t, err)
+				require.Zero(t, tipHeight)
+				return nil
+			},
+		}
+
+		require.NoError(t, bhs.WriteHeaders())
+		require.Zero(t, syncs)
+
+		require.NoError(t, bhs.WriteHeaders(createTestBlockHeaderChain(10)...))
+		require.Equal(t, 1, syncs)
+	})
+
+	t.Run("filter", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, db, _, store, err := createTestFilterHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		fhs := store.(*filterHeaderStore)
+		chain := createTestFilterHeaderChain(10)
+		require.NoError(t, walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			rootBucket := tx.ReadWriteBucket(indexBucket)
+			genesis := headerEntry{hash: *chaincfg.SimNetParams.GenesisHash, height: 0}
+			if err := putHeaderEntry(rootBucket, genesis); err != nil {
+				return err
+			}
+			for _, header := range chain {
+				if err := putHeaderEntry(rootBucket, header.toIndexEntry()); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+
+		syncs := 0
+		fhs.file = &mockFile{
+			File: fhs.file.(*os.File),
+			syncFn: func() error {
+				syncs++
+				_, tipHeight, err := fhs.chainTip()
+				require.NoError(t, err)
+				require.Zero(t, tipHeight)
+				return nil
+			},
+		}
+
+		require.NoError(t, fhs.WriteHeaders())
+		require.Zero(t, syncs)
+
+		require.NoError(t, fhs.WriteHeaders(chain...))
+		require.Equal(t, 1, syncs)
+	})
+}
+
 // TODO(roasbeef): combined re-org scenarios

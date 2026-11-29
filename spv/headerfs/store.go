@@ -584,6 +584,11 @@ func (h *blockHeaderStore) WriteHeaders(hdrs ...BlockHeader) error {
 	h.mtx.Lock()
 	defer h.mtx.Unlock()
 
+	// Skip empty batches to avoid an unnecessary file sync.
+	if len(hdrs) == 0 {
+		return nil
+	}
+
 	// First, we'll grab a buffer from the write buffer pool so we an
 	// reduce our total number of allocations, and also write the headers
 	// in a single swoop.
@@ -619,13 +624,6 @@ func (h *blockHeaderStore) WriteHeaders(hdrs ...BlockHeader) error {
 	// both the initial operation and the rollback fail, we return
 	// a detailed error explaining both failures to aid in debugging.
 	if err := h.addHeaders(headerLocs); err != nil {
-		// Since the probability of failing to write to the database is
-		// very low, it is mostly worth the cost of file sync operation
-		// to make sure truncate headers does it correctly. A failed
-		// sync must not stop the rollback though, otherwise the
-		// headers just written would be left orphaned in the file.
-		syncErr := h.file.Sync()
-
 		headersToRollback := len(hdrs)
 		truncateErr := h.truncateHeaders(
 			uint32(headersToRollback), h.indexType,
@@ -633,9 +631,9 @@ func (h *blockHeaderStore) WriteHeaders(hdrs ...BlockHeader) error {
 		if truncateErr != nil {
 			return fmt.Errorf("failed to rollback block headers "+
 				"from binary file to previous valid state: "+
-				"%v, error writing to database: %v, sync "+
-				"error: %v, headers to rollback: %d",
-				truncateErr, err, syncErr, headersToRollback)
+				"%v, error writing to database: %v, headers "+
+				"to rollback: %d", truncateErr, err,
+				headersToRollback)
 		}
 		return fmt.Errorf("failed to add block headers to db: %v", err)
 	}
@@ -1130,11 +1128,6 @@ func (f *filterHeaderStore) WriteHeaders(hdrs ...FilterHeader) error {
 	// both the initial operation and the rollback fail, we return
 	// a detailed error explaining both failures to aid in debugging.
 	if err := f.truncateIndices(&newTip, nil, false); err != nil {
-		// Since the probability of failing to write to the database is
-		// very low, it is mostly worth the cost of file sync operation
-		// to make sure truncate headers does it correctly.
-		syncErr := f.file.Sync()
-
 		headersToRollback := len(hdrs)
 		truncateErr := f.truncateHeaders(
 			uint32(headersToRollback), f.indexType,
@@ -1142,8 +1135,8 @@ func (f *filterHeaderStore) WriteHeaders(hdrs ...FilterHeader) error {
 		if truncateErr != nil {
 			return fmt.Errorf("failed to rollback filter headers "+
 				"binary file to previous valid state: %v, "+
-				"error writing to database: %v, sync error: "+
-				"%v", truncateErr, err, syncErr)
+				"error writing to database: %v", truncateErr,
+				err)
 		}
 		return fmt.Errorf("failed to add filter headers to db: %v", err)
 	}
