@@ -12,6 +12,57 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type truncateMode struct {
+	name           string
+	truncateByPath bool
+}
+
+var truncateModes = []truncateMode{
+	{name: "direct", truncateByPath: false},
+	{name: "reopen", truncateByPath: true},
+}
+
+// injectTruncateFault causes truncation to fail whenever shouldFail returns
+// true on both the direct ftruncate route and the Windows close/truncate/reopen
+// route, falling back to real truncation once shouldFail clears.
+func injectTruncateFault(hf *headerFile, mode truncateMode,
+	shouldFail func() bool, faultErr error) {
+
+	hf.truncateByPath = mode.truncateByPath
+	hf.truncatePath = func(path string, size int64) error {
+		if shouldFail() {
+			return faultErr
+		}
+		return os.Truncate(path, size)
+	}
+
+	if mode.truncateByPath {
+		return
+	}
+
+	if mf, ok := hf.file.(*mockFile); ok {
+		orig := mf.File
+		mf.truncFn = func(size int64, _ string) error {
+			if shouldFail() {
+				return faultErr
+			}
+			return orig.Truncate(size)
+		}
+		return
+	}
+
+	orig := hf.file.(*os.File)
+	hf.file = &mockFile{
+		File: orig,
+		truncFn: func(size int64, _ string) error {
+			if shouldFail() {
+				return faultErr
+			}
+			return orig.Truncate(size)
+		},
+	}
+}
+
 // errInjected is the error returned by the fault injecting test doubles.
 var errInjected = errors.New("injected fault")
 
@@ -494,4 +545,235 @@ func TestWriteHeadersCrashBetweenFileAndIndex(t *testing.T) {
 		require.EqualValues(t, 2, tip)
 		requireFileLen(t, path, 2, RegularFilterHeaderSize)
 	})
+}
+
+// TestWriteHeadersRetryAfterFailedRollbackTruncate verifies that when rollback
+// truncation fails, subsequent retries (such as blockManager retrying
+// WriteHeaders without restarting) never append past misaligned bytes, keep
+// indexed reads safe, and realign the file once truncation succeeds again.
+func TestWriteHeadersRetryAfterFailedRollbackTruncate(t *testing.T) {
+	t.Parallel()
+
+	type faultKind string
+	const (
+		faultDBError       faultKind = "db_error"
+		faultPartialWrite  faultKind = "partial_write"
+		faultSyncError     faultKind = "sync_error"
+		faultRollbackTrunc faultKind = "rollback_truncate"
+	)
+
+	faults := []faultKind{faultDBError, faultPartialWrite, faultSyncError, faultRollbackTrunc}
+
+	for _, mode := range truncateModes {
+		for _, kind := range faults {
+			t.Run("block/"+string(kind)+"/"+mode.name, func(t *testing.T) {
+				t.Parallel()
+
+				dir := t.TempDir()
+				db := newFaultyDB(t, dir)
+				store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+				require.NoError(t, err)
+				bhs := store.(*blockHeaderStore)
+				t.Cleanup(func() { _ = bhs.Close() })
+
+				chain := createTestBlockHeaderChain(4)
+				require.NoError(t, bhs.WriteHeaders(chain[:2]...))
+
+				path := filepath.Join(dir, BlockHeadersFileName)
+				failTrunc := true
+				var wantDirtySize int64
+
+				switch kind {
+				case faultDBError:
+					injectTruncateFault(bhs.headerFile, mode, func() bool { return failTrunc }, errInjected)
+					db.failUpdates = true
+					require.Error(t, bhs.WriteHeaders(chain[2]))
+					db.failUpdates = false
+					wantDirtySize = 4 * BlockHeaderSize
+
+				case faultPartialWrite:
+					orig := bhs.file.(*os.File)
+					failWrite := true
+					bhs.file = &mockFile{
+						File: orig,
+						writeFn: func(p []byte, f File) (int, error) {
+							if !failWrite {
+								return f.Write(p)
+							}
+							failWrite = false
+							n, _ := f.Write(p[:len(p)/2])
+							return n, errInjected
+						},
+					}
+					injectTruncateFault(bhs.headerFile, mode, func() bool { return failTrunc }, errInjected)
+					require.ErrorIs(t, bhs.WriteHeaders(chain[2]), errInjected)
+					wantDirtySize = 3*BlockHeaderSize + BlockHeaderSize/2
+
+				case faultSyncError:
+					orig := bhs.file.(*os.File)
+					failSync := true
+					bhs.file = &mockFile{
+						File: orig,
+						syncFn: func() error {
+							if !failSync {
+								return orig.Sync()
+							}
+							failSync = false
+							return errInjected
+						},
+					}
+					injectTruncateFault(bhs.headerFile, mode, func() bool { return failTrunc }, errInjected)
+					require.ErrorIs(t, bhs.WriteHeaders(chain[2]), errInjected)
+					wantDirtySize = 4 * BlockHeaderSize
+
+				case faultRollbackTrunc:
+					require.NoError(t, bhs.WriteHeaders(chain[2]))
+					injectTruncateFault(bhs.headerFile, mode, func() bool { return failTrunc }, errInjected)
+					_, err = bhs.RollbackBlockHeaders(1)
+					require.ErrorIs(t, err, errInjected)
+					wantDirtySize = 4 * BlockHeaderSize
+				}
+
+				require.Equal(t, wantDirtySize, fileSize(t, path))
+
+				// Reads of committed heights remain safe while misaligned, and
+				// uncommitted tail bytes are not exposed.
+				tipHdr, tipHeight, err := bhs.ChainTip()
+				require.NoError(t, err)
+				require.EqualValues(t, 2, tipHeight)
+				require.Equal(t, chain[1].BlockHash(), tipHdr.BlockHash())
+				_, err = bhs.FetchHeaderByHeight(3)
+				var notFound *ErrHeaderNotFound
+				require.ErrorAs(t, err, &notFound)
+
+				// Retrying while truncation still fails must reject without appending.
+				require.ErrorIs(t, bhs.WriteHeaders(chain[2]), errInjected)
+				require.Equal(t, wantDirtySize, fileSize(t, path))
+
+				// Once the transient truncation error clears, retry repairs EOF
+				// alignment and writes cleanly into slot 3.
+				failTrunc = false
+				require.NoError(t, bhs.WriteHeaders(chain[2]))
+				requireFileLen(t, path, 3, BlockHeaderSize)
+				require.NoError(t, bhs.CheckConnectivity())
+
+				gotHdr, err := bhs.FetchHeaderByHeight(3)
+				require.NoError(t, err)
+				require.Equal(t, chain[2].BlockHash(), gotHdr.BlockHash())
+
+				require.NoError(t, bhs.Close())
+				reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+				require.NoError(t, err)
+				reopenedBHS := reopened.(*blockHeaderStore)
+				t.Cleanup(func() { _ = reopenedBHS.Close() })
+
+				tipHdr, tipHeight, err = reopened.ChainTip()
+				require.NoError(t, err)
+				require.EqualValues(t, 3, tipHeight)
+				require.Equal(t, chain[2].BlockHash(), tipHdr.BlockHash())
+				require.NoError(t, reopenedBHS.CheckConnectivity())
+			})
+
+			t.Run("filter/"+string(kind)+"/"+mode.name, func(t *testing.T) {
+				t.Parallel()
+
+				dir := t.TempDir()
+				db := newFaultyDB(t, dir)
+				fhs, chain := newFilterStoreWithChain(t, dir, db)
+				require.NoError(t, fhs.WriteHeaders(chain[:2]...))
+
+				path := filepath.Join(dir, RegFilterHeadersFileName)
+				failTrunc := true
+				var wantDirtySize int64
+
+				switch kind {
+				case faultDBError:
+					injectTruncateFault(fhs.headerFile, mode, func() bool { return failTrunc }, errInjected)
+					db.failUpdates = true
+					require.Error(t, fhs.WriteHeaders(chain[2]))
+					db.failUpdates = false
+					wantDirtySize = 4 * RegularFilterHeaderSize
+
+				case faultPartialWrite:
+					orig := fhs.file.(*os.File)
+					failWrite := true
+					fhs.file = &mockFile{
+						File: orig,
+						writeFn: func(p []byte, f File) (int, error) {
+							if !failWrite {
+								return f.Write(p)
+							}
+							failWrite = false
+							n, _ := f.Write(p[:len(p)/2])
+							return n, errInjected
+						},
+					}
+					injectTruncateFault(fhs.headerFile, mode, func() bool { return failTrunc }, errInjected)
+					require.ErrorIs(t, fhs.WriteHeaders(chain[2]), errInjected)
+					wantDirtySize = 3*RegularFilterHeaderSize + RegularFilterHeaderSize/2
+
+				case faultSyncError:
+					orig := fhs.file.(*os.File)
+					failSync := true
+					fhs.file = &mockFile{
+						File: orig,
+						syncFn: func() error {
+							if !failSync {
+								return orig.Sync()
+							}
+							failSync = false
+							return errInjected
+						},
+					}
+					injectTruncateFault(fhs.headerFile, mode, func() bool { return failTrunc }, errInjected)
+					require.ErrorIs(t, fhs.WriteHeaders(chain[2]), errInjected)
+					wantDirtySize = 4 * RegularFilterHeaderSize
+
+				case faultRollbackTrunc:
+					require.NoError(t, fhs.WriteHeaders(chain[2]))
+					injectTruncateFault(fhs.headerFile, mode, func() bool { return failTrunc }, errInjected)
+					_, err := fhs.RollbackLastBlock(&chain[1].HeaderHash)
+					require.ErrorIs(t, err, errInjected)
+					wantDirtySize = 4 * RegularFilterHeaderSize
+				}
+
+				require.Equal(t, wantDirtySize, fileSize(t, path))
+
+				tipHash, tipHeight, err := fhs.ChainTip()
+				require.NoError(t, err)
+				require.EqualValues(t, 2, tipHeight)
+				require.Equal(t, chain[1].FilterHash, *tipHash)
+				_, err = fhs.FetchHeaderByHeight(3)
+				var notFound *ErrHeaderNotFound
+				require.ErrorAs(t, err, &notFound)
+
+				// Write a distinct replacement filter hash on retry so silent
+				// retention of stale slot-3 bytes is caught immediately.
+				retryHdr := chain[2]
+				retryHdr.FilterHash[0] ^= 0xff
+
+				require.ErrorIs(t, fhs.WriteHeaders(retryHdr), errInjected)
+				require.Equal(t, wantDirtySize, fileSize(t, path))
+
+				failTrunc = false
+				require.NoError(t, fhs.WriteHeaders(retryHdr))
+				requireFileLen(t, path, 3, RegularFilterHeaderSize)
+
+				gotFilter, err := fhs.FetchHeaderByHeight(3)
+				require.NoError(t, err)
+				require.Equal(t, retryHdr.FilterHash, *gotFilter)
+
+				require.NoError(t, fhs.Close())
+				reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
+
+				tipHash, tipHeight, err = reopened.ChainTip()
+				require.NoError(t, err)
+				require.EqualValues(t, 3, tipHeight)
+				require.Equal(t, retryHdr.FilterHash, *tipHash)
+				requireFileLen(t, path, 3, RegularFilterHeaderSize)
+			})
+		}
+	}
 }

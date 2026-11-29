@@ -3,6 +3,7 @@ package headerfs
 import (
 	"bytes"
 	"fmt"
+	"io"
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -16,11 +17,22 @@ type ErrHeaderNotFound struct {
 
 // appendRaw appends a new raw header to the end of the flat file.
 func (h *headerStore) appendRaw(header []byte) error {
+	_, err := h.appendRawFrom(header)
+	return err
+}
+
+// appendRawFrom repairs any pending rollback truncation, appends header to the
+// end of the flat file, syncs it, and returns the pre-append file size.
+func (h *headerStore) appendRawFrom(header []byte) (int64, error) {
+	if err := h.repairPendingTruncate(); err != nil {
+		return 0, err
+	}
+
 	// Roll back to the file size rather than the seek position because an
 	// O_APPEND file starts at offset zero until its first write.
 	size, err := h.size()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	n, err := h.file.Write(header)
@@ -31,14 +43,15 @@ func (h *headerStore) appendRaw(header []byte) error {
 		if n > 0 {
 			truncErr := h.truncateToSize(size)
 			if truncErr != nil {
-				return fmt.Errorf("failed to write header "+
+				h.markTruncatePending(size)
+				return 0, fmt.Errorf("failed to write header "+
 					"type %s: partial write (%d bytes), "+
 					"write error: %w, truncate error: %v",
 					h.indexType, n, err, truncErr)
 			}
 		}
 
-		return fmt.Errorf("failed to write header type %s: write "+
+		return 0, fmt.Errorf("failed to write header type %s: write "+
 			"error: %w", h.indexType, err)
 	}
 
@@ -46,13 +59,14 @@ func (h *headerStore) appendRaw(header []byte) error {
 	// crash cannot persist an index tip ahead of the flat file.
 	if err := h.file.Sync(); err != nil {
 		if truncErr := h.truncateToSize(size); truncErr != nil {
-			return fmt.Errorf("failed to sync header type %s: %w, truncate error: %v", h.indexType, err, truncErr)
+			h.markTruncatePending(size)
+			return 0, fmt.Errorf("failed to sync header type %s: %w, truncate error: %v", h.indexType, err, truncErr)
 		}
 
-		return fmt.Errorf("failed to sync header type %s: %w", h.indexType, err)
+		return 0, fmt.Errorf("failed to sync header type %s: %w", h.indexType, err)
 	}
 
-	return nil
+	return size, nil
 }
 
 // readRaw reads a raw header from disk from a particular seek distance. The
@@ -64,6 +78,12 @@ func (h *headerStore) readRaw(seekDist uint64) ([]byte, error) {
 	headerSize, err := h.indexType.Size()
 	if err != nil {
 		return nil, err
+	}
+
+	// Hide uncommitted or rolled-back tail bytes while a failed truncation is
+	// waiting to be retried.
+	if h.truncatePending && seekDist+uint64(headerSize) > uint64(h.repairSize) {
+		return nil, &ErrHeaderNotFound{io.EOF}
 	}
 
 	// TODO(roasbeef): add buffer pool
@@ -88,6 +108,10 @@ func (h *headerStore) readRaw(seekDist uint64) ([]byte, error) {
 // startHeight up to the end height, including the final header.
 func (h *blockHeaderStore) readHeaderRange(startHeight uint32,
 	endHeight uint32) ([]wire.BlockHeader, error) {
+
+	if h.truncatePending && (uint64(endHeight)+1)*BlockHeaderSize > uint64(h.repairSize) {
+		return nil, io.EOF
+	}
 
 	// Based on the defined header type, we'll determine the number of
 	// bytes that we need to read from the file.
@@ -161,6 +185,10 @@ func (f *filterHeaderStore) readHeader(height uint32) (*chainhash.Hash, error) {
 // startHeight up to the end height, including the final header.
 func (f *filterHeaderStore) readHeaderRange(startHeight uint32,
 	endHeight uint32) ([]chainhash.Hash, error) {
+
+	if f.truncatePending && (uint64(endHeight)+1)*RegularFilterHeaderSize > uint64(f.repairSize) {
+		return nil, io.EOF
+	}
 
 	// Based on the defined header type, we'll determine the number of
 	// bytes that we need to read from the file.

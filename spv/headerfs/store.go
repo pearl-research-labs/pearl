@@ -272,9 +272,45 @@ type headerStore struct {
 
 	closed bool
 
+	// Track a failed rollback truncation so the next write or rollback trims
+	// EOF back to repairSize instead of appending past misaligned tail bytes.
+	truncatePending bool
+	repairSize      int64
+
 	*headerFile
 
 	*headerIndex
+}
+
+func (h *headerStore) markTruncatePending(wantSize int64) {
+	h.truncatePending = true
+	h.repairSize = wantSize
+}
+
+func (h *headerStore) repairPendingTruncate() error {
+	if !h.truncatePending {
+		return nil
+	}
+
+	fileSize, err := h.size()
+	if err != nil {
+		return err
+	}
+	if fileSize < h.repairSize {
+		return corruptErrf(
+			"header file shrank to %d bytes before pending truncation to %d",
+			fileSize, h.repairSize,
+		)
+	}
+	if fileSize > h.repairSize {
+		if err := h.truncateToSize(h.repairSize); err != nil {
+			return err
+		}
+	}
+
+	h.truncatePending = false
+	h.repairSize = 0
+	return nil
 }
 
 // Close closes the flat header file while holding the store lock. The index
@@ -584,6 +620,10 @@ func (h *blockHeaderStore) RollbackBlockHeaders(n uint32) (*BlockStamp, error) {
 	h.mtx.Lock()
 	defer h.mtx.Unlock()
 
+	if err := h.repairPendingTruncate(); err != nil {
+		return nil, err
+	}
+
 	// First, we'll obtain the latest height that the index knows of.
 	_, chainTipHeight, err := h.chainTip()
 	if err != nil {
@@ -623,7 +663,9 @@ func (h *blockHeaderStore) RollbackBlockHeaders(n uint32) (*BlockStamp, error) {
 		return nil, err
 	}
 
-	if err := h.truncateHeaders(n, h.indexType); err != nil {
+	wantSize := (int64(chainTipHeight-n) + 1) * BlockHeaderSize
+	if err := h.truncateToSize(wantSize); err != nil {
+		h.markTruncatePending(wantSize)
 		return nil, err
 	}
 
@@ -693,7 +735,8 @@ func (h *blockHeaderStore) WriteHeaders(hdrs ...BlockHeader) error {
 
 	// With all the headers written to the buffer, we'll now write out the
 	// entire batch in a single write call.
-	if err := h.appendRaw(headerBuf.Bytes()); err != nil {
+	preWriteSize, err := h.appendRawFrom(headerBuf.Bytes())
+	if err != nil {
 		return err
 	}
 
@@ -712,10 +755,9 @@ func (h *blockHeaderStore) WriteHeaders(hdrs ...BlockHeader) error {
 	// a detailed error explaining both failures to aid in debugging.
 	if err := h.addHeaders(headerLocs); err != nil {
 		headersToRollback := len(hdrs)
-		truncateErr := h.truncateHeaders(
-			uint32(headersToRollback), h.indexType,
-		)
+		truncateErr := h.truncateToSize(preWriteSize)
 		if truncateErr != nil {
+			h.markTruncatePending(preWriteSize)
 			return fmt.Errorf("failed to rollback block headers "+
 				"from binary file to previous valid state: "+
 				"%v, error writing to database: %v, headers "+
@@ -1309,7 +1351,8 @@ func (f *filterHeaderStore) WriteHeaders(hdrs ...FilterHeader) error {
 
 	// With all the headers written to the buffer, we'll now write out the
 	// entire batch in a single write call.
-	if err := f.appendRaw(headerBuf.Bytes()); err != nil {
+	preWriteSize, err := f.appendRawFrom(headerBuf.Bytes())
+	if err != nil {
 		return err
 	}
 
@@ -1323,11 +1366,9 @@ func (f *filterHeaderStore) WriteHeaders(hdrs ...FilterHeader) error {
 	// both the initial operation and the rollback fail, we return
 	// a detailed error explaining both failures to aid in debugging.
 	if err := f.truncateIndices(&newTip, nil, false); err != nil {
-		headersToRollback := len(hdrs)
-		truncateErr := f.truncateHeaders(
-			uint32(headersToRollback), f.indexType,
-		)
+		truncateErr := f.truncateToSize(preWriteSize)
 		if truncateErr != nil {
+			f.markTruncatePending(preWriteSize)
 			return fmt.Errorf("failed to rollback filter headers "+
 				"binary file to previous valid state: %v, "+
 				"error writing to database: %v", truncateErr,
@@ -1375,6 +1416,10 @@ func (f *filterHeaderStore) RollbackLastBlock(
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 
+	if err := f.repairPendingTruncate(); err != nil {
+		return nil, err
+	}
+
 	// First, we'll obtain the latest height that the index knows of.
 	_, chainTipHeight, err := f.chainTip()
 	if err != nil {
@@ -1399,7 +1444,9 @@ func (f *filterHeaderStore) RollbackLastBlock(
 		return nil, err
 	}
 
-	if err := f.truncateHeaders(1, f.indexType); err != nil {
+	wantSize := (int64(newHeightTip) + 1) * RegularFilterHeaderSize
+	if err := f.truncateToSize(wantSize); err != nil {
+		f.markTruncatePending(wantSize)
 		return nil, err
 	}
 
