@@ -13,9 +13,13 @@ import (
 const (
 	// ProtocolVersion is the latest protocol version this package supports.
 	//
-	// TODO: Increase it in the release that sets the mainnet FP8 fork height (chaincfg.MainNetParams.Fp8ForkHeight).
-	// Version 3 peers have no mainnet FP8 height, so a new version is what tells the two apart.
-	ProtocolVersion uint32 = 3
+	// Increase it only in a release that changes mainnet behavior, such as one that sets a mainnet fork height. A
+	// fork scheduled only on test networks does not change it, because the minimum accepted version is shared by
+	// all networks and a mainnet peer gains nothing from the new number.
+	//
+	// TODO: Increase it to 3 in the release that sets the mainnet FP8 fork height
+	// (chaincfg.MainNetParams.Fp8ForkHeight).
+	ProtocolVersion uint32 = 2
 )
 
 const (
