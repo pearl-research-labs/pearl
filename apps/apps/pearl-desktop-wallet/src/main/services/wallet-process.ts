@@ -524,6 +524,12 @@ class WalletProcess {
           startPolling();
 
           proc.on('error', error => {
+            const exited = proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null;
+            if (!exited) {
+              // A failed kill() emits 'error' while the child is still alive; keep the reference so stop() can still track it.
+              console.warn(`Wallet process ${proc.pid} error: ${error.message}`);
+              return;
+            }
             // Spawn errors do not emit 'exit', so clear the dead reference here.
             if (this.process === proc) {
               this.isProcessRunning = false;
