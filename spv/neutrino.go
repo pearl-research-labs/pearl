@@ -636,6 +636,10 @@ type ChainService struct { // nolint:maligned
 	started       int32
 	shutdown      int32
 
+	// lifecycleMtx serializes Start and Stop so Stop never tears down a
+	// half-started service or returns before an in-progress Stop finishes.
+	lifecycleMtx sync.Mutex
+
 	FilterDB         filterdb.FilterDatabase
 	BlockHeaders     headerfs.BlockHeaderStore
 	RegFilterHeaders headerfs.FilterHeaderStore
@@ -1642,6 +1646,13 @@ func (s *ChainService) ChainParams() chaincfg.Params {
 
 // Start begins connecting to peers and syncing the blockchain.
 func (s *ChainService) Start(ctx context.Context) error {
+	s.lifecycleMtx.Lock()
+	defer s.lifecycleMtx.Unlock()
+
+	if atomic.LoadInt32(&s.shutdown) != 0 {
+		return ErrShuttingDown
+	}
+
 	// Already started?
 	if atomic.AddInt32(&s.started, 1) != 1 {
 		return nil
@@ -1664,7 +1675,7 @@ func (s *ChainService) Start(ctx context.Context) error {
 		s.filterBatchWriter.Start()
 	}
 
-	go s.connManager.Start()
+	s.connManager.Start()
 
 	// Start the peer handler which in turn starts the address and block
 	// managers.
@@ -1677,16 +1688,21 @@ func (s *ChainService) Start(ctx context.Context) error {
 // Stop gracefully shuts down the server by stopping and disconnecting all
 // peers and the main listener.
 func (s *ChainService) Stop() error {
+	s.lifecycleMtx.Lock()
+	defer s.lifecycleMtx.Unlock()
+
 	// Make sure this only happens once.
 	if atomic.AddInt32(&s.shutdown, 1) != 1 {
 		return nil
 	}
 
 	var returnErr error
+	// Stop connManager unconditionally so its quit channel unblocks permanent
+	// peer goroutines spawned in NewChainService even if Start was never called.
 	s.connManager.Stop()
 
-	// Subcomponents other than connManager are only started in Start; stopping
-	// an unstarted UtxoScanner blocks forever waiting for its batch manager.
+	// Remaining subcomponents are only started in Start; stopping an unstarted
+	// UtxoScanner blocks forever waiting for its batch manager.
 	if atomic.LoadInt32(&s.started) != 0 {
 		if err := s.utxoScanner.Stop(); err != nil {
 			log.Errorf("error stopping utxo scanner: %v", err)

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
+	"github.com/pearl-research-labs/pearl/spv/query"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
 	"github.com/stretchr/testify/assert"
@@ -238,4 +241,218 @@ func TestChainServiceStartsWithShortHeaderFiles(t *testing.T) {
 	filterInfo, err := os.Stat(filepath.Join(cfg.DataDir, headerfs.RegFilterHeadersFileName))
 	require.NoError(t, err)
 	require.EqualValues(t, (wantHeight+1)*headerfs.RegularFilterHeaderSize, filterInfo.Size())
+}
+
+type blockingCloseBlockStore struct {
+	headerfs.BlockHeaderStore
+	inClose chan struct{}
+	release chan struct{}
+	closed  atomic.Bool
+}
+
+func (b *blockingCloseBlockStore) Close() error {
+	close(b.inClose)
+	<-b.release
+	var err error
+	if closer, ok := b.BlockHeaderStore.(io.Closer); ok {
+		err = closer.Close()
+	}
+	b.closed.Store(true)
+	return err
+}
+
+type blockingStartWorkManager struct {
+	query.WorkManager
+	inStart         chan struct{}
+	release         chan struct{}
+	startDone       atomic.Bool
+	stopBeforeStart atomic.Bool
+}
+
+func (b *blockingStartWorkManager) Start() error {
+	close(b.inStart)
+	<-b.release
+	err := b.WorkManager.Start()
+	b.startDone.Store(true)
+	return err
+}
+
+func (b *blockingStartWorkManager) Stop() error {
+	if !b.startDone.Load() {
+		b.stopBeforeStart.Store(true)
+	}
+	return b.WorkManager.Stop()
+}
+
+// TestChainServiceStartStopLifecycle verifies that Start rejects calls after
+// Stop, concurrent Stop waits until teardown completes, and concurrent Start
+// and Stop do not race or hang.
+func TestChainServiceStartStopLifecycle(t *testing.T) {
+	t.Run("start after stop returns ErrShuttingDown", func(t *testing.T) {
+		cfg := testChainServiceConfig(t)
+		cs, err := NewChainService(cfg)
+		require.NoError(t, err)
+
+		require.NoError(t, cs.Stop())
+		require.ErrorIs(t, cs.Start(t.Context()), ErrShuttingDown)
+
+		_, err = cs.BlockHeaders.FetchHeaderByHeight(0)
+		require.ErrorContains(t, err, os.ErrClosed.Error())
+		_, err = cs.RegFilterHeaders.FetchHeaderByHeight(0)
+		require.ErrorContains(t, err, os.ErrClosed.Error())
+	})
+
+	t.Run("concurrent stop waits for first stop to close stores", func(t *testing.T) {
+		cfg := testChainServiceConfig(t)
+		cs, err := NewChainService(cfg)
+		require.NoError(t, err)
+		require.NoError(t, cs.Start(t.Context()))
+
+		blocker := &blockingCloseBlockStore{
+			BlockHeaderStore: cs.BlockHeaders,
+			inClose:          make(chan struct{}),
+			release:          make(chan struct{}),
+		}
+		cs.BlockHeaders = blocker
+
+		firstDone := make(chan error, 1)
+		go func() { firstDone <- cs.Stop() }()
+
+		<-blocker.inClose
+
+		type stopRes struct {
+			closedBeforeReturn bool
+			err                error
+		}
+		secondDone := make(chan stopRes, 1)
+		go func() {
+			err := cs.Stop()
+			secondDone <- stopRes{
+				closedBeforeReturn: blocker.closed.Load(),
+				err:                err,
+			}
+		}()
+
+		select {
+		case res := <-secondDone:
+			close(blocker.release)
+			<-firstDone
+			require.NoError(t, res.err)
+			require.True(t, res.closedBeforeReturn, "second Stop returned before first Stop closed header stores")
+		case <-time.After(20 * time.Millisecond):
+			close(blocker.release)
+			require.NoError(t, <-firstDone)
+			res := <-secondDone
+			require.NoError(t, res.err)
+			require.True(t, res.closedBeforeReturn)
+		}
+
+		_, err = cs.BlockHeaders.FetchHeaderByHeight(0)
+		require.ErrorContains(t, err, os.ErrClosed.Error())
+	})
+
+	t.Run("stop during in-progress start waits for start to finish", func(t *testing.T) {
+		cfg := testChainServiceConfig(t)
+		cs, err := NewChainService(cfg)
+		require.NoError(t, err)
+
+		wm := &blockingStartWorkManager{
+			WorkManager: cs.workManager,
+			inStart:     make(chan struct{}),
+			release:     make(chan struct{}),
+		}
+		cs.workManager = wm
+
+		startDone := make(chan error, 1)
+		go func() { startDone <- cs.Start(t.Context()) }()
+		<-wm.inStart
+
+		stopDone := make(chan error, 1)
+		go func() { stopDone <- cs.Stop() }()
+
+		// Give Stop a chance to enter; without serialization it calls
+		// utxoScanner.Stop while Start is still paused inside workManager.Start.
+		select {
+		case err := <-stopDone:
+			close(wm.release)
+			<-startDone
+			t.Fatalf("Stop returned (%v) before in-progress Start completed", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		// Checking utxoScanner.quit detects an unserialized Stop that bypassed
+		// Start and already entered utxoScanner.Stop().
+		select {
+		case <-cs.utxoScanner.quit:
+			close(wm.release)
+			<-startDone
+			<-stopDone
+			t.Fatal("Stop entered utxoScanner.Stop before Start finished")
+		default:
+		}
+
+		close(wm.release)
+		require.NoError(t, <-startDone)
+		require.NoError(t, <-stopDone)
+		require.False(t, wm.stopBeforeStart.Load())
+
+		assertHeaderFilesReleased(t, cfg.DataDir)
+		_, err = cs.BlockHeaders.FetchHeaderByHeight(0)
+		require.ErrorContains(t, err, os.ErrClosed.Error())
+	})
+
+	t.Run("concurrent start and stop", func(t *testing.T) {
+		for range 20 {
+			cfg := testChainServiceConfig(t)
+			cs, err := NewChainService(cfg)
+			require.NoError(t, err)
+
+			goCh := make(chan struct{})
+			startDone := make(chan error, 1)
+			stopDone := make(chan error, 1)
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-goCh
+				startDone <- cs.Start(t.Context())
+			}()
+			go func() {
+				defer wg.Done()
+				<-goCh
+				stopDone <- cs.Stop()
+			}()
+
+			close(goCh)
+
+			timer := time.NewTimer(5 * time.Second)
+			var (
+				gotStart bool
+				gotStop  bool
+			)
+			for !gotStart || !gotStop {
+				select {
+				case err := <-startDone:
+					if err != nil {
+						require.ErrorIs(t, err, ErrShuttingDown)
+					}
+					gotStart = true
+				case err := <-stopDone:
+					require.NoError(t, err)
+					gotStop = true
+				case <-timer.C:
+					t.Fatal("concurrent Start and Stop hung")
+				}
+			}
+			timer.Stop()
+			wg.Wait()
+
+			assertHeaderFilesReleased(t, cfg.DataDir)
+			_, err = cs.BlockHeaders.FetchHeaderByHeight(0)
+			require.ErrorContains(t, err, os.ErrClosed.Error())
+			_, err = cs.RegFilterHeaders.FetchHeaderByHeight(0)
+			require.ErrorContains(t, err, os.ErrClosed.Error())
+		}
+	})
 }
