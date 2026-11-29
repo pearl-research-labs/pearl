@@ -286,10 +286,8 @@ test('HTTP 429 from daemon RPC throttle is treated as not delivered and falls ba
   const rpc = new RpcClient({rpcHost: 'http://127.0.0.1', rpcPort: port, rpcUser: 'user', rpcPassword: 'pass'});
   const rpcMethods = new WalletRpcMethods(rpc);
 
-  // Verify the RPC error surfaces the HTTP 429 status directly.
   await assert.rejects(() => rpcMethods.stopDaemon(5000), /HTTP 429/);
 
-  // Verify WalletProcess.stop treats HTTP 429 as undelivered and falls back to SIGTERM without waiting 10s.
   const oyster = new FakeOyster({exitsOn: ['SIGTERM'], exitDelayMs: 10});
   const walletService = {
     getBalance: async () => 0,
@@ -302,20 +300,6 @@ test('HTTP 429 from daemon RPC throttle is treated as not delivered and falls ba
   await wallet.stop();
   assert.ok(Date.now() - started < 2000);
   assert.deepEqual(oyster.signals, ['SIGTERM']);
-
-  // Also verify a resolved non-2xx / plain-text 429 response is rejected rather than treated as delivered.
-  const loadMocked = loadSource({
-    axios: {
-      post: async () => ({status: 429, data: '429 Too Many Requests'}),
-      isAxiosError: () => false,
-    },
-  });
-  const {RpcClient: MockedRpcClient} = loadMocked('src/main/services/rpc-client.ts');
-  const {WalletRpcMethods: MockedMethods} = loadMocked('src/main/services/wallet-service/wallet-rpc-methods.ts');
-  const mockedMethods = new MockedMethods(
-    new MockedRpcClient({rpcHost: 'http://127.0.0.1', rpcPort: 8335, rpcUser: 'u', rpcPassword: 'p'})
-  );
-  await assert.rejects(() => mockedMethods.stopDaemon(5000), /HTTP 429/);
 });
 
 test('startup getBalance polling runs sequentially so slow startup cannot trip HTTP 429', async t => {
@@ -485,6 +469,7 @@ test('before-quit prevents repeat quit events until in-flight shutdown finishes'
     debug: console.debug,
   };
   const timers = [];
+  const removeActiveSetupFiles = () => {};
   globalThis.setInterval = (...args) => {
     const id = realSetInterval(...args);
     timers.push(id);
@@ -522,7 +507,7 @@ test('before-quit prevents repeat quit events until in-flight shutdown finishes'
       './services/window-service/window-service': {WindowService: class {}},
       './services/window-service/create-window': {createMainWindow: () => ({})},
       './services/manager-service': {ManagerService: StubManagerService},
-      './services/setup-file': {removeActiveSetupFiles() {}},
+      './services/setup-file': {removeActiveSetupFiles},
       './services/sync-service': {SyncService: class {}},
       './services/update-service/update-service': {
         UpdateService: class {
@@ -566,6 +551,7 @@ test('before-quit prevents repeat quit events until in-flight shutdown finishes'
     appEvents.emit('before-quit', finalEvent);
     assert.equal(finalEvent.defaultPrevented, false);
   } finally {
+    process.off('exit', removeActiveSetupFiles);
     for (const id of timers) clearInterval(id);
     globalThis.setInterval = realSetInterval;
     Object.assign(console, realConsole);

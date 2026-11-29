@@ -64,9 +64,7 @@ export default function WalletDashboard() {
       // Clear store state after shutdown settles so SyncWallet does not treat the reset as an unsynced wallet and
       // send extra RPC polls while the daemon is closing.
       clearWalletData();
-      // Always navigate — the Go process is either dead or actively dying.
-      // Leaving the user on a blank dashboard would be worse than showing the
-      // unlock screen while cleanup finishes in the background.
+      // Always leave the dashboard, even if lock failed, so the user is not stuck on stale wallet state.
       navigate('/unlock');
     }
   };

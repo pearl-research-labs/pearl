@@ -11,6 +11,10 @@ interface ShutdownOptions {
 }
 
 type StageResult = 'exited' | 'delivered' | 'failed';
+type SignalResult = 'sent' | 'missing' | 'error';
+
+// Give libuv a brief beat to deliver an in-flight SIGCHLD 'exit' event when kill() returns false (UV_ESRCH).
+const EXIT_DELIVERY_GRACE_MS = 50;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -18,11 +22,6 @@ function errorMessage(error: unknown): string {
 
 function hasExited(proc: ChildProcess): boolean {
   return proc.exitCode != null || proc.signalCode != null;
-}
-
-// Re-check identity and liveness before every OS-level escalation so a reused PID or stale handle is never signalled.
-function isSameLiveProcess(proc: ChildProcess, pid: number): boolean {
-  return proc.pid === pid && !hasExited(proc);
 }
 
 function waitForExit(proc: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -48,8 +47,8 @@ function waitForExit(proc: ChildProcess, timeoutMs: number): Promise<boolean> {
 
 // Race the stop RPC against child exit and stopTimeoutMs so a wedged socket cannot outlast the stop budget or keep
 // waiting after the child has already died.
-function deliverStop(proc: ChildProcess, pid: number, options: ShutdownOptions): Promise<StageResult> {
-  if (!isSameLiveProcess(proc, pid)) {
+function deliverStop(proc: ChildProcess, options: ShutdownOptions): Promise<StageResult> {
+  if (hasExited(proc)) {
     return Promise.resolve('exited');
   }
 
@@ -58,11 +57,11 @@ function deliverStop(proc: ChildProcess, pid: number, options: ShutdownOptions):
   try {
     request = Promise.resolve(options.requestStop(controller.signal));
   } catch (error) {
-    console.warn(`Could not ask process ${pid} to stop: ${errorMessage(error)}`);
+    console.warn(`Could not ask process ${proc.pid} to stop: ${errorMessage(error)}`);
     return Promise.resolve('failed');
   }
 
-  if (!isSameLiveProcess(proc, pid)) {
+  if (hasExited(proc)) {
     controller.abort();
     request.catch(() => {});
     return Promise.resolve('exited');
@@ -86,7 +85,7 @@ function deliverStop(proc: ChildProcess, pid: number, options: ShutdownOptions):
     const onExit = () => finish('exited', true);
     const timer = setTimeout(
       () => {
-        console.warn(`Timed out asking process ${pid} to stop after ${options.stopTimeoutMs}ms`);
+        console.warn(`Timed out asking process ${proc.pid} to stop after ${options.stopTimeoutMs}ms`);
         finish('failed', true);
       },
       Math.max(options.stopTimeoutMs, 0)
@@ -96,10 +95,10 @@ function deliverStop(proc: ChildProcess, pid: number, options: ShutdownOptions):
 
     // Always consume rejections so a late RPC failure after exit or timeout cannot surface as unhandled.
     request.then(
-      () => finish(isSameLiveProcess(proc, pid) ? 'delivered' : 'exited', false),
+      () => finish(hasExited(proc) ? 'exited' : 'delivered', false),
       error => {
         if (!settled) {
-          console.warn(`Could not ask process ${pid} to stop: ${errorMessage(error)}`);
+          console.warn(`Could not ask process ${proc.pid} to stop: ${errorMessage(error)}`);
         }
         finish('failed', false);
       }
@@ -107,15 +106,28 @@ function deliverStop(proc: ChildProcess, pid: number, options: ShutdownOptions):
   });
 }
 
-function sendSignal(proc: ChildProcess, pid: number, signal: NodeJS.Signals): boolean {
-  if (!isSameLiveProcess(proc, pid)) {
-    return false;
+// Distinguish an actual kill error (e.g. EPERM, which emits 'error' synchronously or throws) from a silent false
+// return (UV_ESRCH when the kernel process exited right before SIGCHLD was processed).
+function sendSignal(proc: ChildProcess, signal: NodeJS.Signals): SignalResult {
+  if (hasExited(proc)) {
+    return 'missing';
   }
+  let errored = false;
+  const onError = () => {
+    errored = true;
+  };
+  proc.once('error', onError);
   try {
-    return proc.kill(signal);
+    const sent = proc.kill(signal);
+    if (sent) {
+      return 'sent';
+    }
+    return errored ? 'error' : 'missing';
   } catch (error) {
-    console.warn(`Failed to send ${signal} to process ${pid}: ${errorMessage(error)}`);
-    return false;
+    console.warn(`Failed to send ${signal} to process ${proc.pid}: ${errorMessage(error)}`);
+    return 'error';
+  } finally {
+    proc.off('error', onError);
   }
 }
 
@@ -123,44 +135,56 @@ function sendSignal(proc: ChildProcess, pid: number, signal: NodeJS.Signals): bo
 // daemon (and can close conhost while exiting 1, risking TerminateProcess mid-flush), so Windows escalates directly
 // from authenticated RPC stop to SIGKILL. Resolves true once the process has exited.
 async function shutdownProcess(proc: ChildProcess, options: ShutdownOptions): Promise<boolean> {
-  const pid = proc.pid;
-  if (pid === undefined || hasExited(proc)) {
+  if (proc.pid === undefined || hasExited(proc)) {
     return true;
   }
 
   const stopDeadline = Date.now() + options.stopTimeoutMs;
-  const stopResult = await deliverStop(proc, pid, options);
-  if (stopResult === 'exited' || !isSameLiveProcess(proc, pid)) {
+  const stopResult = await deliverStop(proc, options);
+  if (stopResult === 'exited' || hasExited(proc)) {
     return true;
   }
   if (stopResult === 'delivered' && (await waitForExit(proc, stopDeadline - Date.now()))) {
     return true;
   }
 
-  if (!isSameLiveProcess(proc, pid)) {
+  // Re-check before signalling so we do not signal a child whose exit was already observed.
+  if (hasExited(proc)) {
     return true;
   }
 
   if (!options.skipTerminate && process.platform !== 'win32') {
-    const terminating = sendSignal(proc, pid, 'SIGTERM');
-    if (!isSameLiveProcess(proc, pid)) {
+    const termResult = sendSignal(proc, 'SIGTERM');
+    if (hasExited(proc)) {
       return true;
     }
-    if (terminating && (await waitForExit(proc, options.signalTimeoutMs))) {
+    if (termResult === 'sent' && (await waitForExit(proc, options.signalTimeoutMs))) {
+      return true;
+    }
+    if (
+      termResult === 'missing' &&
+      (await waitForExit(proc, Math.min(options.signalTimeoutMs, EXIT_DELIVERY_GRACE_MS)))
+    ) {
       return true;
     }
   }
 
-  if (!isSameLiveProcess(proc, pid)) {
+  if (hasExited(proc)) {
     return true;
   }
 
-  console.warn(`Process ${pid} is still running, killing it`);
-  const killed = sendSignal(proc, pid, 'SIGKILL');
-  if (!isSameLiveProcess(proc, pid)) {
+  console.warn(`Process ${proc.pid} is still running, killing it`);
+  const killResult = sendSignal(proc, 'SIGKILL');
+  if (hasExited(proc)) {
     return true;
   }
-  return killed ? waitForExit(proc, options.signalTimeoutMs) : hasExited(proc);
+  if (killResult === 'sent') {
+    return waitForExit(proc, options.signalTimeoutMs);
+  }
+  if (killResult === 'missing') {
+    return waitForExit(proc, Math.min(options.signalTimeoutMs, EXIT_DELIVERY_GRACE_MS));
+  }
+  return hasExited(proc);
 }
 
 // Stray daemons found on the RPC port have no ChildProcess handle or known RPC credentials, so request graceful

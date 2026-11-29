@@ -13,7 +13,7 @@ const STOP_TIMEOUT_MS = 10_000;
 // Keep force-stop grace short so the UI stays responsive when a daemon is stuck; prompt shutdown during recovery
 // depends on the daemon aborting scans on stop rather than waiting out a long desktop timeout.
 const FORCE_STOP_TIMEOUT_MS = 2_000;
-// Bounds each OS-level fallback stage (SIGTERM/taskkill, then SIGKILL) so quit cannot hang on a wedged daemon.
+// Bounds each Unix signal stage and lsof probe so stop and startup cannot hang on a wedged process.
 const SIGNAL_TIMEOUT_MS = 5_000;
 const LSOF_TIMEOUT_MS = SIGNAL_TIMEOUT_MS;
 

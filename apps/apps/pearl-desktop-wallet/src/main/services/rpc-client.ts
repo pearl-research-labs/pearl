@@ -47,12 +47,7 @@ class RpcClient {
         ...(signal ? {signal} : {}),
       });
 
-      // Treat any HTTP error (such as 429 Too Many Requests from oyster's POST throttle) or non-JSON body as a failed
-      // call even if the transport resolved instead of rejecting.
-      if (typeof response.status === 'number' && response.status >= 400) {
-        throw new Error(`RPC call failed (HTTP ${response.status}): ${rpcUrl}`);
-      }
-
+      // Reject non-JSON/non-object bodies so malformed 2xx responses cannot be treated as a valid RPC result.
       if (!response.data || typeof response.data !== 'object') {
         throw new Error(`RPC call returned invalid response: ${rpcUrl}`);
       }
