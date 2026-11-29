@@ -45,26 +45,8 @@ Windows:
 irm https://raw.githubusercontent.com/pearl-research-labs/pearl/master/install-wallet.ps1 | iex
 ```
 
-The script downloads the latest `pearl-wallet-vX.Y.Z` release for your platform and checks its SHA-256
-against the release's `checksums.txt`. Then it installs the wallet:
-
-- **macOS:** copies `Pearl Wallet.app` into `/Applications` (or `~/Applications` if `/Applications` is not
-  writable).
-- **Linux:** installs the `.deb` with `apt-get`, which asks for `sudo`. Only x86_64 builds exist.
-- **Windows:** runs the setup wizard.
-
-The wallet is not notarized by Apple yet. A `.dmg` downloaded in a browser is quarantined, and macOS
-refuses to open it. A file that `curl` downloads is not quarantined, so the script installs a wallet
-that opens normally, and it does this without removing any quarantine flag.
-
-To install a specific version, pass it to the script: `curl -fsSL .../install-wallet.sh | sh -s 3.0.0`. To
-read the script before running it, download it first:
-
-```bash
-curl -fsSL -o install-wallet.sh https://raw.githubusercontent.com/pearl-research-labs/pearl/master/install-wallet.sh
-less install-wallet.sh
-sh install-wallet.sh
-```
+Installs the latest Pearl Wallet release: `Pearl Wallet.app` in `/Applications` on macOS, the `.deb`
+package on Linux, or the setup wizard on Windows.
 
 ## Install the CLI tools (prebuilt binaries)
 
