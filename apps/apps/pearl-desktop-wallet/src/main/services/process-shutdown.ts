@@ -85,10 +85,13 @@ function deliverStop(proc: ChildProcess, pid: number, options: ShutdownOptions):
     };
 
     const onExit = () => finish('exited', true);
-    const timer = setTimeout(() => {
-      console.warn(`Timed out asking process ${pid} to stop after ${options.stopTimeoutMs}ms`);
-      finish('failed', true);
-    }, Math.max(options.stopTimeoutMs, 0));
+    const timer = setTimeout(
+      () => {
+        console.warn(`Timed out asking process ${pid} to stop after ${options.stopTimeoutMs}ms`);
+        finish('failed', true);
+      },
+      Math.max(options.stopTimeoutMs, 0)
+    );
 
     proc.once('exit', onExit);
 
@@ -170,10 +173,13 @@ function closeWindowsProcess(proc: ChildProcess, pid: number, timeoutMs: number)
     };
     const onTaskkillError = () => finish('failed', false);
 
-    const timer = setTimeout(() => {
-      console.warn(`Timed out waiting for taskkill on process ${pid} after ${timeoutMs}ms`);
-      finish('failed', true);
-    }, Math.max(timeoutMs, 0));
+    const timer = setTimeout(
+      () => {
+        console.warn(`Timed out waiting for taskkill on process ${pid} after ${timeoutMs}ms`);
+        finish('failed', true);
+      },
+      Math.max(timeoutMs, 0)
+    );
 
     proc.once('exit', onProcExit);
     taskkill.once('error', onTaskkillError);
