@@ -483,6 +483,28 @@ func existsRawTxRecord(ns walletdb.ReadBucket, k []byte) (v []byte) {
 	return ns.NestedReadBucket(bucketTxRecords).Get(k)
 }
 
+// existsListedTxRecord returns the record of a transaction that block lists and the block it is filed under. Earlier
+// versions listed a transaction mined in a replacement block under the replaced one, so the exact key can miss.
+func existsListedTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block) (Block, []byte) {
+	if v := existsRawTxRecord(ns, keyTxRecord(txHash, block)); v != nil {
+		return *block, v
+	}
+
+	prefix := make([]byte, 36)
+	copy(prefix, txHash[:])
+	byteOrder.PutUint32(prefix[32:36], uint32(block.Height))
+
+	k, v := ns.NestedReadBucket(bucketTxRecords).ReadCursor().Seek(prefix)
+	if len(k) < 68 || !bytes.HasPrefix(k, prefix) {
+		return *block, nil
+	}
+
+	filed := Block{Height: block.Height}
+	copy(filed.Hash[:], k[36:68])
+
+	return filed, v
+}
+
 func deleteTxRecord(ns walletdb.ReadWriteBucket, txHash *chainhash.Hash, block *Block) error {
 	k := keyTxRecord(txHash, block)
 	return ns.NestedReadWriteBucket(bucketTxRecords).Delete(k)
@@ -654,6 +676,29 @@ func unspendRawCredit(ns walletdb.ReadWriteBucket, k []byte) (btcutil.Amount, er
 		return 0, storeError(ErrDatabase, str, err)
 	}
 	return btcutil.Amount(byteOrder.Uint64(v[0:8])), nil
+}
+
+// detachRawCredit deletes the credit at k and returns what it held of the mined balance. A transaction recorded under
+// two blocks has its outputs credited, and counted in the mined balance, under both while the unspent index refers to
+// only one of them, so go by the spent flag and leave an unspent entry that refers to the other credit.
+func detachRawCredit(ns walletdb.ReadWriteBucket, outPointKey, k, v []byte) (btcutil.Amount, error) {
+	amt, spent, err := fetchRawCreditAmountSpent(v)
+	if err != nil {
+		return 0, err
+	}
+	if err := deleteRawCredit(ns, k); err != nil {
+		return 0, err
+	}
+	if bytes.Equal(existsRawUnspent(ns, outPointKey), k) {
+		if err := deleteRawUnspent(ns, outPointKey); err != nil {
+			return 0, err
+		}
+	}
+	if spent {
+		return 0, nil
+	}
+
+	return amt, nil
 }
 
 func existsCredit(ns walletdb.ReadBucket, txHash *chainhash.Hash, index uint32, block *Block) (k, v []byte) {

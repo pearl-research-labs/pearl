@@ -5,12 +5,14 @@
 package wallet
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"testing"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
@@ -196,6 +198,59 @@ func mineCoinbaseInBlock(t *testing.T, w *Wallet, block wtxmgr.BlockMeta, tag by
 	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
 		if err := w.TxStore.InsertTx(ns, rec, &block); err != nil {
+			return err
+		}
+
+		return w.TxStore.AddCredit(ns, rec, &block, 0, false)
+	})
+	require.NoError(t, err)
+
+	return wire.OutPoint{Hash: rec.Hash, Index: 0}
+}
+
+// appendLegacyCoinbase writes a coinbase into the transaction store's buckets in the legacy same-height corruption
+// shape: the block record at height keeps its original hash with the new transaction hash appended, while the
+// transaction record, credit, and unspent entry are filed under the replacement block hash.
+func appendLegacyCoinbase(t *testing.T, w *Wallet, branch byte, height int32) wire.OutPoint {
+	t.Helper()
+
+	coinbase := &wire.MsgTx{
+		TxIn: []*wire.TxIn{{
+			PreviousOutPoint: wire.OutPoint{Index: math.MaxUint32},
+			SignatureScript:  []byte{branch, byte(height >> 8), byte(height)},
+		}},
+		TxOut: []*wire.TxOut{wire.NewTxOut(5_000_000_000, []byte{txscript.OP_TRUE})},
+	}
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(coinbase, branchTime(height))
+	require.NoError(t, err)
+
+	block := blockMeta(branch, height)
+	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+
+		var blockKey [4]byte
+		binary.BigEndian.PutUint32(blockKey[:], uint32(height))
+		blocksBucket := ns.NestedReadWriteBucket([]byte("b"))
+		blockVal := blocksBucket.Get(blockKey[:])
+		require.GreaterOrEqual(t, len(blockVal), 44)
+
+		updated := make([]byte, len(blockVal)+len(rec.Hash))
+		copy(updated, blockVal)
+		copy(updated[len(blockVal):], rec.Hash[:])
+		binary.BigEndian.PutUint32(updated[40:44], binary.BigEndian.Uint32(updated[40:44])+1)
+		if err := blocksBucket.Put(blockKey[:], updated); err != nil {
+			return err
+		}
+
+		var recKey [68]byte
+		copy(recKey[:32], rec.Hash[:])
+		binary.BigEndian.PutUint32(recKey[32:36], uint32(height))
+		copy(recKey[36:68], block.Hash[:])
+
+		recVal := make([]byte, 8+len(rec.SerializedTx))
+		binary.BigEndian.PutUint64(recVal[:8], uint64(rec.Received.Unix()))
+		copy(recVal[8:], rec.SerializedTx)
+		if err := ns.NestedReadWriteBucket([]byte("t")).Put(recKey[:], recVal); err != nil {
 			return err
 		}
 
@@ -481,6 +536,42 @@ func TestRollbackToChainStaleManager(t *testing.T) {
 
 	assert.False(t, hasStoredCredit(t, w, coinbase))
 	assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
+}
+
+// TestRollbackToChainRepairsLegacySameHeightBlock ensures startup rollback repairs a store whose block record at
+// forkHeight still holds an orphaned block header with a replacement block's transaction appended to it.
+func TestRollbackToChainRepairsLegacySameHeightBlock(t *testing.T) {
+	w, cleanup := testWallet(t)
+	defer cleanup()
+
+	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
+	canonical := appendLegacyCoinbase(t, w, canonicalBranch, forkHeight)
+	syncManagerTo(t, w, canonicalBranch, forkHeight, tipHeight)
+	setBirthdayBlock(t, w)
+
+	conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
+	require.NoError(t, w.rollbackToChain(conn))
+
+	assert.False(t, hasStoredCredit(t, w, orphan))
+	assert.False(t, hasStoredCredit(t, w, canonical))
+	assert.Nil(t, txDetails(t, w, orphan.Hash))
+	assert.Nil(t, txDetails(t, w, canonical.Hash))
+	assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
+	assert.Equal(t, branchHash(sharedBranch, forkHeight-1), w.Manager.SyncedTo().Hash)
+
+	bal, err := w.CalculateBalance(1)
+	require.NoError(t, err)
+	assert.Zero(t, bal)
+
+	replayed := mineCoinbase(t, w, canonicalBranch, forkHeight)
+	assert.Equal(t, canonical, replayed)
+	assert.True(t, hasStoredCredit(t, w, replayed))
+	assert.Zero(t, lowestStaleHeight(t, w, conn))
+
+	syncManagerTo(t, w, canonicalBranch, forkHeight, tipHeight)
+	bal, err = w.CalculateBalance(1)
+	require.NoError(t, err)
+	assert.Equal(t, btcutil.Amount(5_000_000_000), bal)
 }
 
 // TestRollbackToChainAboveTip ensures a wallet synced past the tip of a shorter chain rewinds to the fork point instead
