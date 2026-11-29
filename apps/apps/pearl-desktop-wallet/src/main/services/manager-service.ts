@@ -32,6 +32,8 @@ interface WalletData {
 }
 
 const baseWalletDir = path.join(os.homedir(), '.pearl-wallet', 'wallet-data');
+// Bound walletlock RPC so locking during a stale syncPhase window cannot stall on Go's endRecovery() for 60s.
+const LOCK_RPC_TIMEOUT_MS = 5_000;
 
 function getBaseConfig() {
   const networkConfig = getCurrentNetworkConfig();
@@ -52,6 +54,13 @@ class ManagerService implements ManagerApi {
   private walletProcess: WalletProcess | null = null;
   private stoppingProcess: { walletProcess: WalletProcess; promise: Promise<void> } | null = null;
   private lockingPromise: Promise<void> | null = null;
+  private shutdownPromise: Promise<void> | null = null;
+  // Serializes lifecycle transitions so concurrent IPC/quit calls cannot interleave, double-spawn, or orphan a daemon.
+  private lifecycleQueue: Promise<void> = Promise.resolve();
+  private lifecycleGeneration = 0;
+  private shuttingDown = false;
+  private activeCancel: ((options?: { force?: boolean }) => void) | null = null;
+  private forceLockRequested = false;
 
   constructor() {
     try {
@@ -63,9 +72,10 @@ class ManagerService implements ManagerApi {
     removeStaleSetupFiles(baseWalletDir);
   }
 
-  private async loadWallet(walletName: string, mode: 'create' | 'open') {
+  private async loadWallet(walletName: string, mode: 'create' | 'open', gen: number) {
     const walletDataDir = path.join(baseWalletDir, displayToFs(walletName));
     const existingWallets = await this.getExistingWallets();
+    this.assertActive(gen);
     const isValidWalletExist = existingWallets.walletNames.includes(walletName);
     const isInvalidSeedWalletCreated = fs.existsSync(walletDataDir) && !isValidWalletExist;
 
@@ -98,8 +108,43 @@ class ManagerService implements ManagerApi {
     this.walletProcess = new WalletProcess(config, this.walletService);
   }
 
-  stopWalletProcess(options: { force?: boolean } = {}): Promise<void> {
-    const walletProcess = this.walletProcess;
+  private cancelActiveOperation(options?: { force?: boolean }) {
+    const cancel = this.activeCancel;
+    this.activeCancel = null;
+    cancel?.(options);
+  }
+
+  private assertActive(gen: number) {
+    if (this.shuttingDown) {
+      throw new Error('Wallet is shutting down');
+    }
+    if (this.lifecycleGeneration !== gen) {
+      throw new Error('Wallet operation cancelled');
+    }
+  }
+
+  private runLifecycle<T>(
+    operation: (gen: number) => Promise<T>,
+    options: { allowDuringShutdown?: boolean; force?: boolean } = {}
+  ): Promise<T> {
+    if (this.shuttingDown && !options.allowDuringShutdown) {
+      return Promise.reject(new Error('Wallet is shutting down'));
+    }
+    const gen = ++this.lifecycleGeneration;
+    this.cancelActiveOperation({ force: options.force });
+
+    const run = this.lifecycleQueue.then(() => operation(gen));
+    this.lifecycleQueue = run.then(
+      () => {},
+      () => {}
+    );
+    return run;
+  }
+
+  private stopTargetWalletProcess(
+    walletProcess: WalletProcess | null,
+    options: { force?: boolean } = {}
+  ): Promise<void> {
     if (!walletProcess) {
       return Promise.resolve();
     }
@@ -124,6 +169,38 @@ class ManagerService implements ManagerApi {
     return promise;
   }
 
+  stopWalletProcess(options: { force?: boolean } = {}): Promise<void> {
+    const walletProcess = this.walletProcess;
+    if (walletProcess && this.stoppingProcess?.walletProcess === walletProcess) {
+      return this.stoppingProcess.promise;
+    }
+    this.lifecycleGeneration++;
+    this.cancelActiveOperation(options);
+    if (!walletProcess) {
+      return Promise.resolve();
+    }
+    return this.stopTargetWalletProcess(walletProcess, options);
+  }
+
+  shutdown(): Promise<void> {
+    if (this.shutdownPromise) {
+      return this.shutdownPromise;
+    }
+    this.shuttingDown = true;
+    const promise = this.runLifecycle(
+      async () => {
+        const targetProcess = this.walletProcess;
+        await this.stopTargetWalletProcess(targetProcess);
+        if (this.walletProcess === targetProcess) {
+          this.currentWallet = null;
+        }
+      },
+      { allowDuringShutdown: true }
+    );
+    this.shutdownPromise = promise;
+    return promise;
+  }
+
   async startWalletProcess() {
     if (!this.walletProcess) {
       throw new Error('Wallet process not initialized');
@@ -141,18 +218,37 @@ class ManagerService implements ManagerApi {
     if (this.lockingPromise) {
       return this.lockingPromise;
     }
+    if (this.shuttingDown) {
+      return this.shutdownPromise ?? Promise.resolve();
+    }
 
-    const promise = (async () => {
+    const promise = this.runLifecycle(async gen => {
+      // Pin the daemon/service pair before awaiting RPC so finally can never stop or clear a newer wallet.
+      const targetProcess = this.walletProcess;
+      const targetService = this.walletService;
+      const lockAbort = new AbortController();
+      this.forceLockRequested = false;
+      this.activeCancel = opts => {
+        if (opts?.force) {
+          this.forceLockRequested = true;
+        }
+        lockAbort.abort();
+      };
       try {
         // Skip walletlock if shutdown is already in flight so a concurrent quit is not poked on a closing RPC port.
-        if (this.walletService && !this.stoppingProcess) {
-          await this.walletService.lockWallet();
+        if (targetService && !this.stoppingProcess && !this.shuttingDown && this.lifecycleGeneration === gen) {
+          await targetService.lockWallet(LOCK_RPC_TIMEOUT_MS, lockAbort.signal);
         }
       } finally {
-        await this.stopWalletProcess();
-        this.currentWallet = null;
+        this.activeCancel = null;
+        const force = this.forceLockRequested;
+        this.forceLockRequested = false;
+        await this.stopTargetWalletProcess(targetProcess, force ? { force: true } : {});
+        if (this.walletProcess === targetProcess) {
+          this.currentWallet = null;
+        }
       }
-    })().finally(() => {
+    }).finally(() => {
       if (this.lockingPromise === promise) {
         this.lockingPromise = null;
       }
@@ -166,9 +262,22 @@ class ManagerService implements ManagerApi {
   // Wallet.walletLocker -> `<-endRecovery()` for up to a minute, so we skip it and rely on force-stop's bounded
   // grace period before killing the child. Safe because bbolt write txns are atomic at commit; a mid-batch kill
   // just replays that batch on the next open.
-  async forceLockWallet() {
-    await this.stopWalletProcess({ force: true });
-    this.currentWallet = null;
+  forceLockWallet(): Promise<void> {
+    if (this.lockingPromise) {
+      this.forceLockRequested = true;
+      this.cancelActiveOperation({ force: true });
+      return this.lockingPromise.catch(() => {});
+    }
+    return this.runLifecycle(
+      async () => {
+        const targetProcess = this.walletProcess;
+        await this.stopTargetWalletProcess(targetProcess, { force: true });
+        if (this.walletProcess === targetProcess) {
+          this.currentWallet = null;
+        }
+      },
+      { force: true }
+    );
   }
 
   ensureWalletService() {
@@ -185,99 +294,171 @@ class ManagerService implements ManagerApi {
     };
   }
 
-  async selectWallet(walletName: string) {
-    // Validate custom peer before starting wallet (if one is configured).
-    // When no custom peer is set the daemon falls back to DNS seeding, so
-    // there is nothing to pre-validate here. If a custom peer is set but
-    // unreachable, we warn and continue — the daemon still discovers peers
-    // via DNS seeding.
-    const customPeer = getCustomPeer();
+  selectWallet(walletName: string) {
+    return this.runLifecycle(async gen => {
+      this.assertActive(gen);
+      // Validate custom peer before starting wallet (if one is configured).
+      // When no custom peer is set the daemon falls back to DNS seeding, so
+      // there is nothing to pre-validate here. If a custom peer is set but
+      // unreachable, we warn and continue — the daemon still discovers peers
+      // via DNS seeding.
+      const customPeer = getCustomPeer();
 
-    if (customPeer) {
-      console.log(`[ManagerService] Validating custom peer before starting wallet: ${customPeer.address}:${customPeer.port}`);
-      const validation = await this.validatePeerAddress(customPeer.address, customPeer.port);
+      if (customPeer) {
+        console.log(
+          `[ManagerService] Validating custom peer before starting wallet: ${customPeer.address}:${customPeer.port}`
+        );
+        const peerAbort = new AbortController();
+        this.activeCancel = () => peerAbort.abort();
+        let validation: { valid: boolean; error?: string };
+        try {
+          validation = await this.validatePeerAddress(customPeer.address, customPeer.port, peerAbort.signal);
+        } finally {
+          this.activeCancel = null;
+        }
+        this.assertActive(gen);
 
-      if (!validation.valid) {
-        console.warn(`[ManagerService] ⚠️ Custom peer unreachable: ${validation.error}. Falling back to DNS seeders.`);
+        if (!validation.valid) {
+          console.warn(
+            `[ManagerService] ⚠️ Custom peer unreachable: ${validation.error}. Falling back to DNS seeders.`
+          );
+        } else {
+          console.log(`[ManagerService] ✅ Peer validation passed, starting wallet...`);
+        }
       } else {
-        console.log(`[ManagerService] ✅ Peer validation passed, starting wallet...`);
+        console.log(`[ManagerService] No custom peer configured — relying on DNS seeders for peer discovery`);
       }
-    } else {
-      console.log(`[ManagerService] No custom peer configured — relying on DNS seeders for peer discovery`);
-    }
 
-    try {
-      await this.stopWalletProcess();
-    } catch (error) {
-      console.log('Failed to stop wallet process:', error);
-    }
+      try {
+        await this.stopTargetWalletProcess(this.walletProcess);
+      } catch (error) {
+        console.log('Failed to stop wallet process:', error);
+      }
+      this.assertActive(gen);
 
-    try {
-      await this.loadWallet(walletName, 'open');
-    } catch (error) {
-      console.log('Failed to load wallet:', error);
-    }
+      try {
+        await this.loadWallet(walletName, 'open', gen);
+      } catch (error) {
+        console.log('Failed to load wallet:', error);
+      }
+      this.assertActive(gen);
 
-    try {
-      await this.startWalletProcess();
-    } catch (error) {
-      console.log('Failed to start wallet process:', error);
-    }
+      const wp = this.walletProcess;
+      this.activeCancel = opts => {
+        void wp?.stop(opts);
+      };
+      try {
+        await this.startWalletProcess();
+      } catch (error) {
+        console.log('Failed to start wallet process:', error);
+      } finally {
+        this.activeCancel = null;
+      }
+      this.assertActive(gen);
 
-    this.currentWallet = { name: walletName };
+      this.currentWallet = { name: walletName };
+    });
   }
 
-  async create(options: { name: string; password: string }) {
+  create(options: { name: string; password: string }) {
     const { name, password } = options;
 
-    await this.stopWalletProcess();
+    return this.runLifecycle(async gen => {
+      this.assertActive(gen);
+      await this.stopTargetWalletProcess(this.walletProcess);
+      this.assertActive(gen);
 
-    await this.loadWallet(name, 'create');
+      await this.loadWallet(name, 'create', gen);
+      this.assertActive(gen);
 
-    const createResult = await this.walletProcess?.createWalletAndGetSeed(password || 'walletpass');
-    if (!createResult || !createResult.success || !createResult.seed) {
-      throw new Error(
-        `Failed to create wallet${createResult && 'error' in createResult ? `: ${createResult.error}` : ''}`
-      );
-    }
+      const wp = this.walletProcess;
+      this.activeCancel = () => {
+        void wp?.stopSetupChild();
+      };
+      let createResult: Awaited<ReturnType<WalletProcess['createWalletAndGetSeed']>> | undefined;
+      try {
+        createResult = await wp?.createWalletAndGetSeed(password || 'walletpass');
+      } finally {
+        this.activeCancel = null;
+      }
+      this.assertActive(gen);
 
-    const generatedSeed = createResult.seed;
+      if (!createResult || !createResult.success || !createResult.seed) {
+        throw new Error(
+          `Failed to create wallet${createResult && 'error' in createResult ? `: ${createResult.error}` : ''}`
+        );
+      }
 
-    await this.startWalletProcess();
+      const generatedSeed = createResult.seed;
 
-    this.currentWallet = { name };
+      this.activeCancel = opts => {
+        void wp?.stop(opts);
+      };
+      try {
+        await this.startWalletProcess();
+      } finally {
+        this.activeCancel = null;
+      }
+      this.assertActive(gen);
 
-    return { seed: generatedSeed };
+      this.currentWallet = { name };
+
+      return { seed: generatedSeed };
+    });
   }
 
-  async import(options: { name: string; seed: string; password?: string }) {
+  import(options: { name: string; seed: string; password?: string }) {
     const { name, seed, password = 'walletpass' } = options;
     const finalPassword = password && password.trim() ? password.trim() : 'walletpass';
 
     if (!name) {
-      throw new Error('Wallet name is required');
+      return Promise.reject(new Error('Wallet name is required'));
     }
     if (!seed) {
-      throw new Error('Seed phrase is required');
-    }
-    await this.stopWalletProcess();
-
-    await this.loadWallet(name, 'create');
-    const importResult = await this.walletProcess?.importWalletFromSeed(seed, finalPassword);
-    if (!importResult || !importResult.success) {
-      throw new Error(
-        `Failed to import wallet: ${importResult && 'error' in importResult ? importResult.error : 'Unknown error'}`
-      );
+      return Promise.reject(new Error('Seed phrase is required'));
     }
 
-    try {
-      await this.startWalletProcess();
-    } catch (error) {
-      console.log('Failed to start wallet process:', error);
-    }
+    return this.runLifecycle(async gen => {
+      this.assertActive(gen);
+      await this.stopTargetWalletProcess(this.walletProcess);
+      this.assertActive(gen);
 
-    this.currentWallet = { name };
-    return { name, seed };
+      await this.loadWallet(name, 'create', gen);
+      this.assertActive(gen);
+
+      const wp = this.walletProcess;
+      this.activeCancel = () => {
+        void wp?.stopSetupChild();
+      };
+      let importResult: Awaited<ReturnType<WalletProcess['importWalletFromSeed']>> | undefined;
+      try {
+        importResult = await wp?.importWalletFromSeed(seed, finalPassword);
+      } finally {
+        this.activeCancel = null;
+      }
+      this.assertActive(gen);
+
+      if (!importResult || !importResult.success) {
+        throw new Error(
+          `Failed to import wallet: ${importResult && 'error' in importResult ? importResult.error : 'Unknown error'}`
+        );
+      }
+
+      this.activeCancel = opts => {
+        void wp?.stop(opts);
+      };
+      try {
+        await this.startWalletProcess();
+      } catch (error) {
+        console.log('Failed to start wallet process:', error);
+      } finally {
+        this.activeCancel = null;
+      }
+      this.assertActive(gen);
+
+      this.currentWallet = { name };
+      return { name, seed };
+    });
   }
 
   async getExistingWallets() {
@@ -311,19 +492,22 @@ class ManagerService implements ManagerApi {
     };
   }
 
-  async setNetwork(network: string) {
+  setNetwork(network: string) {
     // Validate network
     if (network !== 'mainnet' && network !== 'testnet') {
-      throw new Error(`Invalid network: ${network}`);
+      return Promise.reject(new Error(`Invalid network: ${network}`));
     }
 
-    // Stop wallet if running
-    await this.stopWalletProcess();
+    return this.runLifecycle(async gen => {
+      this.assertActive(gen);
+      await this.stopTargetWalletProcess(this.walletProcess);
+      this.assertActive(gen);
 
-    // Update network
-    setCurrentNetwork(network as Network);
+      this.currentWallet = null;
+      setCurrentNetwork(network as Network);
 
-    return { success: true, network };
+      return { success: true, network };
+    });
   }
 
   // Peer settings management
@@ -331,15 +515,38 @@ class ManagerService implements ManagerApi {
     return getConfigPeerSettings();
   }
 
-  async validatePeerAddress(address: string, port: number): Promise<{ valid: boolean; error?: string }> {
+  async validatePeerAddress(
+    address: string,
+    port: number,
+    signal?: AbortSignal
+  ): Promise<{ valid: boolean; error?: string }> {
     try {
+      if (signal?.aborted) {
+        return { valid: false, error: 'Peer validation cancelled' };
+      }
       // Step 1: Check if host resolves via DNS
       console.log(`[ManagerService] Validating peer: ${address}:${port}`);
 
       try {
-        await dnsLookup(address);
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(new Error('Peer validation cancelled'));
+          signal?.addEventListener('abort', onAbort, { once: true });
+          dnsLookup(address).then(
+            () => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            },
+            err => {
+              signal?.removeEventListener('abort', onAbort);
+              reject(err);
+            }
+          );
+        });
         console.log(`[ManagerService] ✅ DNS lookup successful for ${address}`);
       } catch (dnsError) {
+        if (signal?.aborted) {
+          return { valid: false, error: 'Peer validation cancelled' };
+        }
         console.error(`[ManagerService] ❌ DNS lookup failed for ${address}:`, dnsError);
         return {
           valid: false,
@@ -347,27 +554,41 @@ class ManagerService implements ManagerApi {
         };
       }
 
+      if (signal?.aborted) {
+        return { valid: false, error: 'Peer validation cancelled' };
+      }
+
       // Step 2: Try to connect to the port
       return new Promise((resolve) => {
         const socket = new Socket();
         const timeout = 5000; // 5 second timeout
+        let settled = false;
 
-        const cleanup = () => {
+        const finish = (result: { valid: boolean; error?: string }) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          signal?.removeEventListener('abort', onAbort);
           socket.destroy();
+          resolve(result);
         };
 
+        const onAbort = () => {
+          finish({ valid: false, error: 'Peer validation cancelled' });
+        };
+
+        signal?.addEventListener('abort', onAbort, { once: true });
         socket.setTimeout(timeout);
 
         socket.on('connect', () => {
           console.log(`[ManagerService] ✅ Successfully connected to ${address}:${port}`);
-          cleanup();
-          resolve({ valid: true });
+          finish({ valid: true });
         });
 
         socket.on('timeout', () => {
           console.error(`[ManagerService] ❌ Connection timeout for ${address}:${port}`);
-          cleanup();
-          resolve({
+          finish({
             valid: false,
             error: `Connection timeout: ${address}:${port} is not responding. Please verify the address and port.`
           });
@@ -375,8 +596,7 @@ class ManagerService implements ManagerApi {
 
         socket.on('error', (err) => {
           console.error(`[ManagerService] ❌ Connection error for ${address}:${port}:`, err.message);
-          cleanup();
-          resolve({
+          finish({
             valid: false,
             error: `Cannot connect to ${address}:${port}. Error: ${err.message}`
           });
@@ -391,24 +611,29 @@ class ManagerService implements ManagerApi {
     }
   }
 
-  async setCustomPeerAddress(address: string, port: number) {
-    // Stop wallet if running
-    await this.stopWalletProcess();
+  setCustomPeerAddress(address: string, port: number) {
+    return this.runLifecycle(async gen => {
+      this.assertActive(gen);
+      await this.stopTargetWalletProcess(this.walletProcess);
+      this.assertActive(gen);
 
-    // Update peer settings (don't validate here - validate when unlocking)
-    setCustomPeer(address, port);
+      // Update peer settings (don't validate here - validate when unlocking)
+      setCustomPeer(address, port);
 
-    return { success: true };
+      return { success: true };
+    });
   }
 
-  async resetPeerToDefault() {
-    // Stop wallet if running
-    await this.stopWalletProcess();
+  resetPeerToDefault() {
+    return this.runLifecycle(async gen => {
+      this.assertActive(gen);
+      await this.stopTargetWalletProcess(this.walletProcess);
+      this.assertActive(gen);
 
-    // Reset to default
-    resetToDefaultPeer();
+      resetToDefaultPeer();
 
-    return { success: true };
+      return { success: true };
+    });
   }
 }
 

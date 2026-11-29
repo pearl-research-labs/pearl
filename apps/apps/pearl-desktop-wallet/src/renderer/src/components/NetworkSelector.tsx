@@ -17,7 +17,7 @@ interface NetworkInfo {
     };
 }
 
-export function NetworkSelector() {
+export function NetworkSelector({ disabled = false }: { disabled?: boolean }) {
     const [networkInfo, setNetworkInfo] = useState<NetworkInfo | null>(null);
     const [isChanging, setIsChanging] = useState(false);
 
@@ -35,7 +35,7 @@ export function NetworkSelector() {
     };
 
     const handleNetworkChange = async (network: string) => {
-        if (isChanging) return;
+        if (isChanging || disabled) return;
 
         setIsChanging(true);
         try {
@@ -60,7 +60,7 @@ export function NetworkSelector() {
             <Select
                 value={networkInfo.currentNetwork}
                 onValueChange={handleNetworkChange}
-                disabled={isChanging}
+                disabled={isChanging || disabled}
             >
                 <SelectTrigger className="w-[140px]">
                     <SelectValue />

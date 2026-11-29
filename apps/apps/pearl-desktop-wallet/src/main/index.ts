@@ -145,7 +145,7 @@ app.on('before-quit', event => {
     quitCleanup = (async () => {
       try {
         updateService?.stop();
-        await managerService?.stopWalletProcess();
+        await managerService?.shutdown();
       } catch {
         // swallow errors
       } finally {

@@ -143,8 +143,8 @@ export default function WalletUnlock() {
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-transparent">
       {/* Network Selector & Settings - Top Right */}
       <div className="absolute right-8 top-8 z-10 flex items-center gap-3">
-        <NetworkSelector />
-        <SettingsButton />
+        <NetworkSelector disabled={isUnlocking} />
+        <SettingsButton disabled={isUnlocking} />
       </div>
 
       {/* Content */}
@@ -164,7 +164,8 @@ export default function WalletUnlock() {
                 <div className="relative">
                   <button
                     onClick={() => setIsDropdownOpen(!isDropdownOpen)}
-                    className="mx-auto flex items-center gap-2 text-gray-900 transition-colors hover:text-gray-700"
+                    disabled={isUnlocking}
+                    className="mx-auto flex items-center gap-2 text-gray-900 transition-colors hover:text-gray-700 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <span className="text-3xl font-bold">Unlock {selectedWallet}</span>
                     <ChevronDown className="h-6 w-6" />

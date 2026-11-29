@@ -468,7 +468,7 @@ test('before-quit prevents repeat quit events until in-flight shutdown finishes'
   let releaseStop;
 
   class StubManagerService {
-    stopWalletProcess() {
+    shutdown() {
       stopWalletCalls++;
       return new Promise(resolve => {
         releaseStop = resolve;
