@@ -695,24 +695,16 @@ test('ManagerService stop paths coalesce concurrent stops and stop starting daem
   ms.walletProcess = new FakeWalletProcess();
   ms.currentWallet = {name: 'Primary'};
 
-  // Concurrent stopWalletProcess calls must share one promise even when isRunning === false.
-  const s1 = ms.stopWalletProcess();
-  const s2 = ms.stopWalletProcess({force: true});
-  assert.strictEqual(s1, s2);
-  await until(() => typeof releaseStop === 'function');
-  releaseStop();
-  await Promise.all([s1, s2]);
-  assert.equal(stopSetupCalls, 1);
-  assert.equal(stopCalls, 1);
+  assert.equal(ms.stopWalletProcess, undefined);
 
-  // forceLockWallet skips walletlock RPC and forwards {force: true}.
+  // forceLockWallet skips walletlock RPC and forwards {force: true} even when isRunning === false.
   releaseStop = null;
   const forceLock = ms.forceLockWallet();
   await until(() => typeof releaseStop === 'function');
   releaseStop();
   await forceLock;
   assert.equal(lockRpcCalls, 0);
-  assert.deepEqual(stopOptions[1], {force: true});
+  assert.deepEqual(stopOptions[0], {force: true});
   assert.equal(ms.getWalletsStats().name, undefined);
 
   // Concurrent lockWallet shares one promise, bounds walletlock timeout, and still stops the daemon if walletlock fails.
@@ -728,6 +720,19 @@ test('ManagerService stop paths coalesce concurrent stops and stop starting daem
   await l1Rejected;
   assert.equal(lockRpcCalls, 1);
   assert.equal(lockRpcTimeouts[0], 5_000);
+  assert.equal(stopCalls, 2);
+  assert.equal(ms.getWalletsStats().name, undefined);
+
+  // Concurrent shutdown calls must share one promise even when isRunning === false.
+  ms.currentWallet = {name: 'Primary'};
+  releaseStop = null;
+  const s1 = ms.shutdown();
+  const s2 = ms.shutdown();
+  assert.strictEqual(s1, s2);
+  await until(() => typeof releaseStop === 'function');
+  releaseStop();
+  await Promise.all([s1, s2]);
+  assert.equal(stopSetupCalls, 3);
   assert.equal(stopCalls, 3);
   assert.equal(ms.getWalletsStats().name, undefined);
 });

@@ -169,19 +169,6 @@ class ManagerService implements ManagerApi {
     return promise;
   }
 
-  stopWalletProcess(options: { force?: boolean } = {}): Promise<void> {
-    const walletProcess = this.walletProcess;
-    if (walletProcess && this.stoppingProcess?.walletProcess === walletProcess) {
-      return this.stoppingProcess.promise;
-    }
-    this.lifecycleGeneration++;
-    this.cancelActiveOperation(options);
-    if (!walletProcess) {
-      return Promise.resolve();
-    }
-    return this.stopTargetWalletProcess(walletProcess, options);
-  }
-
   shutdown(): Promise<void> {
     if (this.shutdownPromise) {
       return this.shutdownPromise;
