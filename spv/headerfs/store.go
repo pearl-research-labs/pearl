@@ -818,11 +818,10 @@ func (h *blockHeaderStore) WriteHeaders(hdrs ...BlockHeader) error {
 		headerLocs[i] = header.toIndexEntry()
 	}
 
-	// Attempt to add the headers to the database. If this fails, we'll need
-	// to roll back any changes to the header file to maintain consistency.
-	// The rollback process bases on the number of header serialized. If
-	// both the initial operation and the rollback fail, we return
-	// a detailed error explaining both failures to aid in debugging.
+	// Roll back the appended bytes to preWriteSize if the index commit fails so
+	// the file stays aligned with the index tip; if truncation also fails,
+	// record a pending repair so subsequent writes cannot append past the
+	// uncommitted tail.
 	if err := h.addHeaders(headerLocs); err != nil {
 		headersToRollback := len(hdrs)
 		truncateErr := h.truncateToSize(preWriteSize)
@@ -1493,11 +1492,10 @@ func (f *filterHeaderStore) WriteHeaders(hdrs ...FilterHeader) error {
 	// update the tip pointer for this particular header type.
 	newTip := hdrs[len(hdrs)-1].toIndexEntry().hash
 
-	// Attempt to add the headers to the database. If this fails, we'll need
-	// to roll back any changes to the header file to maintain consistency.
-	// The rollback process bases on the number of header serialized. If
-	// both the initial operation and the rollback fail, we return
-	// a detailed error explaining both failures to aid in debugging.
+	// Roll back the appended bytes to preWriteSize if the index commit fails so
+	// the file stays aligned with the index tip; if truncation also fails,
+	// record a pending repair so subsequent writes cannot append past the
+	// uncommitted tail.
 	if err := f.truncateIndices(&newTip, nil, false); err != nil {
 		truncateErr := f.truncateToSize(preWriteSize)
 		if truncateErr != nil {
