@@ -406,7 +406,7 @@ class WalletProcess {
                     cleanup();
                     resolve({ success: true, message: 'Wallet started successfully' });
                   }
-                } catch (e: any) {
+                } catch (e: unknown) {
                   if (this.stopGeneration !== startGeneration) {
                     return;
                   }
@@ -414,11 +414,8 @@ class WalletProcess {
                   if (elapsed >= maxWaitMs && !isResolved) {
                     isResolved = true;
                     cleanup();
-                    reject(
-                      new Error(
-                        `Timed out waiting for wallet to be ready: ${e?.message || 'Unknown error'}`
-                      )
-                    );
+                    const detail = e instanceof Error ? e.message : 'Unknown error';
+                    reject(new Error(`Timed out waiting for wallet to be ready: ${detail}`));
                     return;
                   }
                   schedulePoll();
