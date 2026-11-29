@@ -1408,9 +1408,10 @@ test('WalletDashboard Lock button blocks double-clicks, routes block recovery to
   }
 });
 
-test('WalletUnlock disables NetworkSelector and SettingsButton while unlocking', async () => {
+test('WalletUnlock disables NetworkSelector and SettingsButton and closes wallet dropdown while unlocking', async () => {
   let stateValues = [];
   let stateIdx = 0;
+  let effectRan = false;
   let resolveSelect;
   const NetworkSelector = () => null;
   const SettingsButton = () => null;
@@ -1426,7 +1427,12 @@ test('WalletUnlock disables NetworkSelector and SettingsButton while unlocking',
         },
       ];
     },
-    useEffect: () => {},
+    useEffect: fn => {
+      if (!effectRan) {
+        effectRan = true;
+        fn();
+      }
+    },
   };
   const jsxRuntime = {
     jsx: (type, props) => ({type, props}),
@@ -1448,6 +1454,7 @@ test('WalletUnlock disables NetworkSelector and SettingsButton while unlocking',
   globalThis.window = {
     appBridge: {
       manager: {
+        getExistingWallets: async () => ({walletNames: ['W1', 'W2'], defaultWallet: 'W1'}),
         selectWallet: () =>
           new Promise(resolve => {
             resolveSelect = resolve;
@@ -1478,8 +1485,21 @@ test('WalletUnlock disables NetworkSelector and SettingsButton while unlocking',
     };
 
     let tree = render();
+    await new Promise(resolve => setImmediate(resolve));
+    tree = render();
     assert.equal(findElements(tree, el => el.type === NetworkSelector)[0].props.disabled, false);
     assert.equal(findElements(tree, el => el.type === SettingsButton)[0].props.disabled, false);
+
+    // Open the wallet picker dropdown before submitting unlock.
+    const pickerToggle = findElements(tree, el => el.type === 'button' && el.props?.disabled === false).find(btn =>
+      findElements(btn, child => child.type === 'span' && Array.isArray(child.props?.children)).some(span =>
+        span.props.children.join('').includes('Unlock W1')
+      )
+    );
+    assert.ok(pickerToggle);
+    pickerToggle.props.onClick();
+    tree = render();
+    assert.equal(findElements(tree, el => el.type === 'span' && el.props?.children === 'W2').length, 1);
 
     // Fill password and submit unlock form.
     const pwdInput = findElements(tree, el => el.type === 'input')[0];
@@ -1491,9 +1511,12 @@ test('WalletUnlock disables NetworkSelector and SettingsButton while unlocking',
     tree = render();
     assert.equal(findElements(tree, el => el.type === NetworkSelector)[0].props.disabled, true);
     assert.equal(findElements(tree, el => el.type === SettingsButton)[0].props.disabled, true);
+    assert.equal(findElements(tree, el => el.type === 'span' && el.props?.children === 'W2').length, 0);
 
     resolveSelect();
     await unlocking;
+    tree = render();
+    assert.equal(findElements(tree, el => el.type === 'span' && el.props?.children === 'W2').length, 0);
   } finally {
     if (prevWindow === undefined) {
       delete globalThis.window;

@@ -132,6 +132,7 @@ export default function WalletUnlock() {
       return;
     }
 
+    setIsDropdownOpen(false);
     setIsUnlocking(true);
     setError(null);
     setIsWaitingForService(false);
@@ -172,7 +173,7 @@ export default function WalletUnlock() {
                   </button>
 
                   {/* Dropdown */}
-                  {isDropdownOpen && (
+                  {isDropdownOpen && !isUnlocking && (
                     <div className="absolute left-1/2 top-full z-10 mt-2 min-w-[200px] -translate-x-1/2 transform rounded-lg border border-gray-300 bg-white shadow-lg">
                       <div className="py-2">
                         {availableWallets.map(wallet => (
