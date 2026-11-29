@@ -46,7 +46,7 @@ func (h *headerStore) appendRawFrom(header []byte) (int64, error) {
 				h.markTruncatePending(size)
 				return 0, fmt.Errorf("failed to write header "+
 					"type %s: partial write (%d bytes), "+
-					"write error: %w, truncate error: %v",
+					"write error: %w, truncate error: %w",
 					h.indexType, n, err, truncErr)
 			}
 		}
@@ -60,7 +60,7 @@ func (h *headerStore) appendRawFrom(header []byte) (int64, error) {
 	if err := h.file.Sync(); err != nil {
 		if truncErr := h.truncateToSize(size); truncErr != nil {
 			h.markTruncatePending(size)
-			return 0, fmt.Errorf("failed to sync header type %s: %w, truncate error: %v", h.indexType, err, truncErr)
+			return 0, fmt.Errorf("failed to sync header type %s: %w, truncate error: %w", h.indexType, err, truncErr)
 		}
 
 		return 0, fmt.Errorf("failed to sync header type %s: %w", h.indexType, err)

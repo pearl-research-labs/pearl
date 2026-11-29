@@ -19,6 +19,8 @@ import (
 func TestAppendRow(t *testing.T) {
 	t.Parallel()
 
+	errTruncFail := errors.New("simulated truncate failure")
+
 	tests := []struct {
 		name          string
 		initialData   []byte
@@ -29,6 +31,7 @@ func TestAppendRow(t *testing.T) {
 		reopened      bool
 		expected      []byte
 		wantErr       bool
+		wantTruncErr  error
 		errMsg        string
 	}{
 		{
@@ -85,10 +88,11 @@ func TestAppendRow(t *testing.T) {
 					"write failure")
 			},
 			truncFn: func(size int64, _ string) error {
-				return errors.New("simulated truncate failure")
+				return errTruncFail
 			},
-			expected: []byte{0x01, 0x02, 0x03, 0x04},
-			wantErr:  true,
+			expected:     []byte{0x01, 0x02, 0x03, 0x04},
+			wantErr:      true,
+			wantTruncErr: errTruncFail,
 			errMsg: fmt.Sprintf("failed to write header type %s: "+
 				"partial write (1 bytes), write error: "+
 				"simulated partial write failure, truncate "+
@@ -120,10 +124,11 @@ func TestAppendRow(t *testing.T) {
 					return err
 				}
 
-				return errors.New("simulated truncate failure")
+				return errTruncFail
 			},
-			expected: []byte{0x01, 0x02, 0x03, 0x04},
-			wantErr:  true,
+			expected:     []byte{0x01, 0x02, 0x03, 0x04},
+			wantErr:      true,
+			wantTruncErr: errTruncFail,
 			errMsg: fmt.Sprintf("failed to write header type "+
 				"%s: partial write (2 bytes), write error: "+
 				"simulated partial write failure, truncate "+
@@ -165,11 +170,12 @@ func TestAppendRow(t *testing.T) {
 				return errors.New("sync failure")
 			},
 			truncFn: func(int64, string) error {
-				return errors.New("simulated truncate failure")
+				return errTruncFail
 			},
-			expected: []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06},
-			wantErr:  true,
-			errMsg:   "sync failure, truncate error: simulated truncate failure",
+			expected:     []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06},
+			wantErr:      true,
+			wantTruncErr: errTruncFail,
+			errMsg:       "sync failure, truncate error: simulated truncate failure",
 		},
 		{
 			name:          "NormalWrite ValidHeader DataAppended",
@@ -253,6 +259,9 @@ func TestAppendRow(t *testing.T) {
 
 					t.Errorf("expected error message %q to be "+
 						"in %q", test.errMsg, err.Error())
+				}
+				if test.wantTruncErr != nil {
+					require.ErrorIs(t, err, test.wantTruncErr)
 				}
 
 				// Read by path because close-truncate-reopen replaces tmpFile.

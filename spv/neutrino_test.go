@@ -58,14 +58,16 @@ func openHeaderFiles(t *testing.T, dir string) []string {
 }
 
 // assertHeaderFilesReleased checks OS-specific handle release guarantees:
-// /proc/self/fd on Linux and os.Rename (which fails with sharing violation if a
-// handle is still open) on Windows.
+// /proc/self/fd on Linux, /dev/fd + F_GETPATH on macOS, and os.Rename (which
+// fails with a sharing violation if a handle is still open) on Windows.
 func assertHeaderFilesReleased(t *testing.T, dir string) {
 	t.Helper()
 
 	switch runtime.GOOS {
 	case "linux":
 		require.Empty(t, openHeaderFiles(t, dir))
+	case "darwin":
+		require.Empty(t, openHeaderFilesDarwin(t, dir))
 	case "windows":
 		for _, name := range []string{headerfs.BlockHeadersFileName, headerfs.RegFilterHeadersFileName} {
 			path := filepath.Join(dir, name)
@@ -84,8 +86,11 @@ func TestChainServiceReleasesHeaderFiles(t *testing.T) {
 	cs, err := NewChainService(cfg)
 	require.NoError(t, err)
 	require.NoError(t, cs.Start(t.Context()))
-	if runtime.GOOS == "linux" {
+	switch runtime.GOOS {
+	case "linux":
 		require.Len(t, openHeaderFiles(t, cfg.DataDir), 2)
+	case "darwin":
+		require.Len(t, openHeaderFilesDarwin(t, cfg.DataDir), 2)
 	}
 	require.NoError(t, cs.Stop())
 	assertHeaderFilesReleased(t, cfg.DataDir)

@@ -626,9 +626,9 @@ func (h *blockHeaderStore) HeightFromHash(hash *chainhash.Hash) (uint32, error) 
 //
 // The function ensures rollback doesn't remove or go beyond the genesis block
 // (height 0). It determines the current chain tip height, reads the header
-// range to be removed along with the new tip header, truncates the headers file
-// to remove the specified number of headers, and updates the header indices to
-// reflect the new chain tip.
+// range to be removed along with the new tip header, updates the header indices
+// to reflect the new chain tip, and truncates the headers file to remove the
+// specified number of headers.
 func (h *blockHeaderStore) RollbackBlockHeaders(n uint32) (*BlockStamp, error) {
 	if n == 0 {
 		return &BlockStamp{}, nil

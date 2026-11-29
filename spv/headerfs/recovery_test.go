@@ -88,9 +88,9 @@ func TestInjectTruncateFaultCoversReopenRoute(t *testing.T) {
 // errInjected is the error returned by the fault injecting test doubles.
 var errInjected = errors.New("injected fault")
 
-// faultyDB wraps a walletdb.DB and fails all read/write transactions while
-// failUpdates is set, which lets a test make an index write fail at an exact
-// point.
+// faultyDB wraps a walletdb.DB and fails Update transactions while failUpdates
+// is set or View transactions while failViews is set, letting tests inject DB
+// errors at exact points.
 type faultyDB struct {
 	walletdb.DB
 
@@ -398,10 +398,10 @@ func TestReopenReconcilesFile(t *testing.T) {
 	requireFileLen(t, path, tip-1, BlockHeaderSize)
 }
 
-// TestRollbackCrashInterleavings proves crash safety for both rollback steps:
-// a failure on the index update leaves the flat file untouched, and a failure
-// between the index update and file truncation leaves file > index so reopening
-// trims the unindexed tail cleanly.
+// TestRollbackCrashInterleavings proves crash safety when rollback fails
+// between committing the index update and truncating the flat file, leaving
+// file > index so reopening trims the unindexed tail cleanly. Index-update
+// failure before truncation is covered by TestRollbackIndexFailure.
 func TestRollbackCrashInterleavings(t *testing.T) {
 	t.Parallel()
 

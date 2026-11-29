@@ -1519,6 +1519,8 @@ func TestHeaderStoreCloseAndLocking(t *testing.T) {
 		stopHash := chain[2].BlockHash()
 		var wg sync.WaitGroup
 		start := make(chan struct{})
+		active := make(chan struct{})
+		var activeOnce sync.Once
 
 		for range 4 {
 			wg.Add(1)
@@ -1527,6 +1529,7 @@ func TestHeaderStoreCloseAndLocking(t *testing.T) {
 				<-start
 				for range 40 {
 					_, _, _ = bhs.FetchHeaderAncestors(2, &stopHash)
+					activeOnce.Do(func() { close(active) })
 				}
 			}()
 		}
@@ -1546,7 +1549,7 @@ func TestHeaderStoreCloseAndLocking(t *testing.T) {
 		}()
 
 		close(start)
-		time.Sleep(time.Millisecond)
+		<-active
 		require.NoError(t, bhs.Close())
 		wg.Wait()
 	})
@@ -1567,6 +1570,8 @@ func TestHeaderStoreCloseAndLocking(t *testing.T) {
 		stopHash := chain[2].HeaderHash
 		var wg sync.WaitGroup
 		start := make(chan struct{})
+		active := make(chan struct{})
+		var activeOnce sync.Once
 
 		for range 4 {
 			wg.Add(1)
@@ -1575,6 +1580,7 @@ func TestHeaderStoreCloseAndLocking(t *testing.T) {
 				<-start
 				for range 40 {
 					_, _, _ = fhs.FetchHeaderAncestors(2, &stopHash)
+					activeOnce.Do(func() { close(active) })
 				}
 			}()
 		}
@@ -1594,7 +1600,7 @@ func TestHeaderStoreCloseAndLocking(t *testing.T) {
 		}()
 
 		close(start)
-		time.Sleep(time.Millisecond)
+		<-active
 		require.NoError(t, fhs.Close())
 		wg.Wait()
 	})
