@@ -590,16 +590,29 @@ test('startup getBalance polling runs sequentially so slow startup cannot trip H
 test('spawn error clears dead process ref and allows subsequent start, while live child error keeps ref', async t => {
   packagedApp(t);
   let spawnNum = 0;
+  let resolveFirstSpawn;
+  const firstSpawned = new Promise(resolve => {
+    resolveFirstSpawn = resolve;
+  });
   const failing = new FakeOyster();
   const live = new FakeOyster({exitsOn: ['SIGTERM']});
 
-  const {wallet, spawned} = createWalletProcess({
+  const {wallet} = createWalletProcess({
     oyster: () => {
       spawnNum++;
-      return spawnNum === 1 ? failing : live;
+      if (spawnNum === 1) {
+        resolveFirstSpawn();
+        return failing;
+      }
+      return live;
     },
     walletService: {
-      getBalance: async () => 0,
+      getBalance: async () => {
+        if (spawnNum === 1) {
+          throw new Error('Cannot connect to RPC server');
+        }
+        return 0;
+      },
       stopDaemon: async () => {
         throw new Error('Cannot connect to RPC server');
       },
@@ -609,7 +622,7 @@ test('spawn error clears dead process ref and allows subsequent start, while liv
   // Case 1: real ENOENT spawn failure leaves pid undefined and exitCode -2.
   const firstStart = wallet.start();
   const firstRejected = assert.rejects(firstStart, /Failed to start wallet: ENOENT/);
-  await until(() => spawned.some(s => s.command !== 'lsof'));
+  await firstSpawned;
   failing.pid = undefined;
   failing.exitCode = -2;
   failing.emit('error', Object.assign(new Error('ENOENT'), {code: 'ENOENT'}));
@@ -1146,17 +1159,26 @@ test('ManagerService serializes selectWallet against setNetwork, concurrent sele
 
   // 3. Concurrent selectWallet("W1") + selectWallet("W2") must stop W1 before spawning W2 (no double-spawn/orphan).
   {
-    let w1Spawned = false;
+    let resolveW1Spawned;
+    const w1Spawned = new Promise(resolve => {
+      resolveW1Spawned = resolve;
+    });
     const {ms, spawnedDaemons} = createIntegratedManager({
       onSpawnDaemon: entry => {
         if (!entry.isSetup && spawnedDaemons.length === 1) {
-          w1Spawned = true;
+          resolveW1Spawned();
         }
+      },
+      onGetBalance: async config => {
+        if (/[\\/]W1$/.test(config.dataDir)) {
+          throw new Error('still starting');
+        }
+        return 0;
       },
     });
     const s1 = ms.selectWallet('W1');
     const s1Rejected = assert.rejects(s1, /cancelled/);
-    await until(() => w1Spawned);
+    await w1Spawned;
 
     const s2 = ms.selectWallet('W2');
     await Promise.all([s1Rejected, s2]);
