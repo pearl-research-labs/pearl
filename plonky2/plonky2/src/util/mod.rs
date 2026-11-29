@@ -97,6 +97,9 @@ pub fn transpose_bitrev<T: Send + Sync + Copy>(matrix: &[Vec<T>]) -> Vec<Vec<T>>
 
 /// Evaluate multiple polynomials at multiple points.
 ///
+/// Each evaluation is `p(x) = Σ cᵢ·xⁱ`: a `lazy_dot` of the coefficients with the powers of `x`,
+/// which are computed once per point and shared by all polynomials.
+///
 /// Returns `ret: Vec<Vec<F>>` indexed as `ret[point_idx][poly_idx]`.
 pub(crate) fn evaluate_polynomials_at_points<F: RichField>(
     polynomials: &[PolynomialCoeffs<F>],
@@ -115,10 +118,16 @@ pub(crate) fn evaluate_polynomials_at_points<F: RichField>(
     transpose(&evals_per_poly)
 }
 
-/// Evaluate multiple polynomials at one extension-field point.
+/// Evaluate multiple base-field polynomials at one extension-field point.
 ///
-/// Each evaluation is `D` independent base-field dot products against the components of `x`'s
-/// powers, instead of one serial chain of extension multiplications.
+/// Write each power of `x` by its base-field components, `xⁱ = Σⱼ aᵢⱼ·uʲ` (for `D = 2`,
+/// `xⁱ = aᵢ + bᵢ·u`). The coefficients `cᵢ` are base-field, so multiplying by them never mixes
+/// components:
+///
+/// `p(x) = Σᵢ cᵢ·xⁱ = Σⱼ (Σᵢ cᵢ·aᵢⱼ)·uʲ`  (for `D = 2`: `(Σ cᵢ·aᵢ) + (Σ cᵢ·bᵢ)·u`)
+///
+/// So each evaluation is `D` independent base-field `lazy_dot`s, instead of one serial chain of
+/// extension multiplications. The powers of `x` are computed once and shared by all polynomials.
 pub(crate) fn evaluate_polynomials_at_ext_point<F: RichField + Extendable<D>, const D: usize>(
     polynomials: &[PolynomialCoeffs<F>],
     x: F::Extension,
