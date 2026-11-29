@@ -679,7 +679,10 @@ func (w *Wallet) canFallbackMissingParent(ns walletdb.ReadBucket, chainClient ch
 		return false, fmt.Errorf(
 			"unable to fetch the chain's genesis block hash while finding the fork point: %w", err)
 	}
-	if chainGenesis == nil || *genesisHash != *chainGenesis {
+	if chainGenesis == nil {
+		return false, errors.New("nil genesis block hash")
+	}
+	if *genesisHash != *chainGenesis {
 		return false, nil
 	}
 
@@ -692,9 +695,15 @@ func canonicalStampAt(chainClient chainConn, height int32) (waddrmgr.BlockStamp,
 	if err != nil {
 		return waddrmgr.BlockStamp{}, err
 	}
+	if hash == nil {
+		return waddrmgr.BlockStamp{}, fmt.Errorf("nil block hash at height %d", height)
+	}
 	header, err := chainClient.GetBlockHeader(hash)
 	if err != nil {
 		return waddrmgr.BlockStamp{}, err
+	}
+	if header == nil {
+		return waddrmgr.BlockStamp{}, fmt.Errorf("nil block header for %v", hash)
 	}
 
 	return waddrmgr.BlockStamp{
@@ -725,6 +734,9 @@ func lowestStaleBlockHeight(chainClient chainConn, blocks []wtxmgr.Block, bestHe
 		hash, err := chainClient.GetBlockHash(int64(b.Height))
 		if err != nil {
 			return 0, err
+		}
+		if hash == nil {
+			return 0, fmt.Errorf("nil block hash at height %d", b.Height)
 		}
 		if *hash == b.Hash {
 			continue

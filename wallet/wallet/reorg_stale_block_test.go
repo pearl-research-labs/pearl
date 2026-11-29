@@ -176,17 +176,23 @@ func mineCoinbase(t *testing.T, w *Wallet, branch byte, height int32) wire.OutPo
 func mineCoinbaseTo(t *testing.T, w *Wallet, branch byte, height int32, pkScript []byte) wire.OutPoint {
 	t.Helper()
 
+	return mineCoinbaseInBlock(t, w, blockMeta(branch, height), branch, pkScript)
+}
+
+// mineCoinbaseInBlock records a coinbase paying pkScript in the exact block metadata provided.
+func mineCoinbaseInBlock(t *testing.T, w *Wallet, block wtxmgr.BlockMeta, tag byte, pkScript []byte) wire.OutPoint {
+	t.Helper()
+
 	coinbase := &wire.MsgTx{
 		TxIn: []*wire.TxIn{{
 			PreviousOutPoint: wire.OutPoint{Index: math.MaxUint32},
-			SignatureScript:  []byte{branch, byte(height >> 8), byte(height)},
+			SignatureScript:  []byte{tag, byte(block.Height >> 8), byte(block.Height)},
 		}},
 		TxOut: []*wire.TxOut{wire.NewTxOut(5_000_000_000, pkScript)},
 	}
-	rec, err := wtxmgr.NewTxRecordFromMsgTx(coinbase, branchTime(height))
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(coinbase, block.Time)
 	require.NoError(t, err)
 
-	block := blockMeta(branch, height)
 	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
 		if err := w.TxStore.InsertTx(ns, rec, &block); err != nil {
@@ -198,6 +204,32 @@ func mineCoinbaseTo(t *testing.T, w *Wallet, branch byte, height int32, pkScript
 	require.NoError(t, err)
 
 	return wire.OutPoint{Hash: rec.Hash, Index: 0}
+}
+
+type nilHashChainClient struct {
+	*reorgChainClient
+	nilHeight int64
+}
+
+func (c *nilHashChainClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	if height == c.nilHeight {
+		return nil, nil //nolint:nilnil // Exercises nil-hash error handling.
+	}
+
+	return c.reorgChainClient.GetBlockHash(height)
+}
+
+type nilHashChainConn struct {
+	*reorgChainConn
+	nilHeight int64
+}
+
+func (c *nilHashChainConn) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	if height == c.nilHeight {
+		return nil, nil //nolint:nilnil // Exercises nil-hash error handling.
+	}
+
+	return c.reorgChainConn.GetBlockHash(height)
 }
 
 // spendCoinbase records a transaction spending the given outpoint in the block
@@ -701,6 +733,33 @@ func TestRollbackToChainFirstRecordedBlockReorged(t *testing.T) {
 		assert.Equal(t, forkHeight, w.Manager.SyncedTo().Height)
 		assert.Equal(t, branchHash(orphanedBranch, forkHeight), w.Manager.SyncedTo().Hash)
 	})
+
+	t.Run("nil genesis hash fails rollback", func(t *testing.T) {
+		w, cleanup := testWallet(t)
+		defer cleanup()
+
+		orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
+		syncManagerTo(t, w, orphanedBranch, forkHeight, forkHeight)
+		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+			return w.Manager.SetBirthdayBlock(ns, waddrmgr.BlockStamp{
+				Height:    forkHeight,
+				Hash:      branchHash(orphanedBranch, forkHeight),
+				Timestamp: branchTime(forkHeight),
+			}, true)
+		})
+		require.NoError(t, err)
+
+		conn := &nilHashChainConn{
+			reorgChainConn: &reorgChainConn{branch: canonicalBranch, tip: tipHeight},
+			nilHeight:      0,
+		}
+		err = w.rollbackToChain(conn)
+		require.Error(t, err)
+		assert.True(t, hasStoredCredit(t, w, orphan))
+		assert.Equal(t, forkHeight, w.Manager.SyncedTo().Height)
+	})
 }
 
 // TestReconcileWithChainBeforeRecovery ensures a stale block above the wallet's sync point is rolled back before
@@ -970,29 +1029,91 @@ func TestDisconnectFirstRecordedBlock(t *testing.T) {
 		require.NoError(t, err)
 	}
 
+	chainedHeader := func(branch byte, height int32, prev chainhash.Hash) (*wire.BlockHeader, wtxmgr.BlockMeta) {
+		hdr := &wire.BlockHeader{
+			Version:    int32(branch),
+			PrevBlock:  prev,
+			MerkleRoot: chainhash.Hash{branch, byte(height >> 8), byte(height)},
+			Timestamp:  branchTime(height),
+		}
+		meta := wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{
+				Hash:   hdr.BlockHash(),
+				Height: height,
+			},
+			Time: hdr.Timestamp,
+		}
+
+		return hdr, meta
+	}
+
+	syncManagerBlock := func(t *testing.T, w *Wallet, block wtxmgr.BlockMeta) {
+		t.Helper()
+
+		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+			return w.Manager.SetSyncedTo(ns, &waddrmgr.BlockStamp{
+				Height:    block.Height,
+				Hash:      block.Hash,
+				Timestamp: block.Time,
+			})
+		})
+		require.NoError(t, err)
+	}
+
+	setBirthdayMeta := func(t *testing.T, w *Wallet, block wtxmgr.BlockMeta) {
+		t.Helper()
+
+		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+			return w.Manager.SetBirthdayBlock(ns, waddrmgr.BlockStamp{
+				Height:    block.Height,
+				Hash:      block.Hash,
+				Timestamp: block.Time,
+			}, true)
+		})
+		require.NoError(t, err)
+	}
+
+	assertBirthdayMeta := func(t *testing.T, w *Wallet, want wtxmgr.BlockMeta) {
+		t.Helper()
+
+		err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+			birthday, verified, err := w.Manager.BirthdayBlock(ns)
+			require.NoError(t, err)
+			assert.Equal(t, want.Height, birthday.Height)
+			assert.Equal(t, want.Hash, birthday.Hash)
+			assert.True(t, verified)
+
+			return nil
+		})
+		require.NoError(t, err)
+	}
+
 	t.Run("single block reorg", func(t *testing.T) {
 		w, cleanup := testWallet(t)
 		defer cleanup()
 
-		orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
-		syncManagerTo(t, w, orphanedBranch, forkHeight, forkHeight)
-		setBirthdayAt(t, w, orphanedBranch, forkHeight)
+		parentHdr, parentBlock := chainedHeader(sharedBranch, forkHeight-1, branchHash(sharedBranch, forkHeight-2))
+		orphanHdr, orphanBlock := chainedHeader(orphanedBranch, forkHeight, parentBlock.Hash)
+		_, canonicalBlock := chainedHeader(canonicalBranch, forkHeight, parentBlock.Hash)
+
+		orphan := mineCoinbaseInBlock(t, w, orphanBlock, orphanedBranch, []byte{txscript.OP_TRUE})
+		syncManagerBlock(t, w, orphanBlock)
+		setBirthdayMeta(t, w, orphanBlock)
 
 		headers := map[chainhash.Hash]*wire.BlockHeader{
-			branchHash(orphanedBranch, forkHeight): {
-				PrevBlock: branchHash(sharedBranch, forkHeight-1),
-				Timestamp: branchTime(forkHeight),
-			},
-			branchHash(sharedBranch, forkHeight-1): {
-				PrevBlock: branchHash(sharedBranch, forkHeight-2),
-				Timestamp: branchTime(forkHeight - 1),
-			},
+			orphanBlock.Hash: orphanHdr,
+			parentBlock.Hash: parentHdr,
 		}
 		w.chainClient = &reorgChainClient{
 			mockChainClient: &mockChainClient{getBestBlockHeight: tipHeight},
 			blockHashes: map[int64]chainhash.Hash{
-				int64(forkHeight - 1): branchHash(sharedBranch, forkHeight-1),
-				int64(forkHeight):     branchHash(canonicalBranch, forkHeight),
+				int64(forkHeight - 1): parentBlock.Hash,
+				int64(forkHeight):     canonicalBlock.Hash,
 			},
 			headerFunc: func(hash *chainhash.Hash) (*wire.BlockHeader, error) {
 				header, ok := headers[*hash]
@@ -1005,56 +1126,53 @@ func TestDisconnectFirstRecordedBlock(t *testing.T) {
 		}
 
 		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight))
+			return w.disconnectBlock(tx, orphanBlock)
 		})
 		require.NoError(t, err)
 
 		assert.False(t, hasStoredCredit(t, w, orphan))
 		assert.Nil(t, txDetails(t, w, orphan.Hash))
 		assert.Equal(t, waddrmgr.BlockStamp{
-			Height:    forkHeight - 1,
-			Hash:      branchHash(sharedBranch, forkHeight-1),
-			Timestamp: branchTime(forkHeight - 1),
+			Height:    parentBlock.Height,
+			Hash:      parentBlock.Hash,
+			Timestamp: parentBlock.Time,
 		}, w.Manager.SyncedTo())
-		assertBirthdayAt(t, w, sharedBranch, forkHeight-1)
+		assertBirthdayMeta(t, w, parentBlock)
 
 		err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			return w.connectBlock(tx, blockMeta(canonicalBranch, forkHeight))
+			return w.connectBlock(tx, canonicalBlock)
 		})
 		require.NoError(t, err)
-		assert.Equal(t, forkHeight, w.Manager.SyncedTo().Height)
-		assert.Equal(t, branchHash(canonicalBranch, forkHeight), w.Manager.SyncedTo().Hash)
+		assert.Equal(t, canonicalBlock.Height, w.Manager.SyncedTo().Height)
+		assert.Equal(t, canonicalBlock.Hash, w.Manager.SyncedTo().Hash)
 	})
 
 	t.Run("multi block reorg uses prev block", func(t *testing.T) {
 		w, cleanup := testWallet(t)
 		defer cleanup()
 
-		orphanFork := mineCoinbase(t, w, orphanedBranch, forkHeight)
-		orphanTip := mineCoinbase(t, w, orphanedBranch, forkHeight+1)
-		syncManagerTo(t, w, orphanedBranch, forkHeight+1, forkHeight+1)
-		setBirthdayAt(t, w, orphanedBranch, forkHeight+1)
+		parentHdr, parentBlock := chainedHeader(sharedBranch, forkHeight-1, branchHash(sharedBranch, forkHeight-2))
+		orphanForkHdr, orphanForkBlock := chainedHeader(orphanedBranch, forkHeight, parentBlock.Hash)
+		orphanTipHdr, orphanTipBlock := chainedHeader(orphanedBranch, forkHeight+1, orphanForkBlock.Hash)
+		_, canonicalForkBlock := chainedHeader(canonicalBranch, forkHeight, parentBlock.Hash)
+		_, canonicalTipBlock := chainedHeader(canonicalBranch, forkHeight+1, canonicalForkBlock.Hash)
+
+		orphanFork := mineCoinbaseInBlock(t, w, orphanForkBlock, orphanedBranch, []byte{txscript.OP_TRUE})
+		orphanTip := mineCoinbaseInBlock(t, w, orphanTipBlock, orphanedBranch, []byte{txscript.OP_TRUE})
+		syncManagerBlock(t, w, orphanTipBlock)
+		setBirthdayMeta(t, w, orphanTipBlock)
 
 		headers := map[chainhash.Hash]*wire.BlockHeader{
-			branchHash(orphanedBranch, forkHeight+1): {
-				PrevBlock: branchHash(orphanedBranch, forkHeight),
-				Timestamp: branchTime(forkHeight + 1),
-			},
-			branchHash(orphanedBranch, forkHeight): {
-				PrevBlock: branchHash(sharedBranch, forkHeight-1),
-				Timestamp: branchTime(forkHeight),
-			},
-			branchHash(sharedBranch, forkHeight-1): {
-				PrevBlock: branchHash(sharedBranch, forkHeight-2),
-				Timestamp: branchTime(forkHeight - 1),
-			},
+			orphanTipBlock.Hash:  orphanTipHdr,
+			orphanForkBlock.Hash: orphanForkHdr,
+			parentBlock.Hash:     parentHdr,
 		}
 		w.chainClient = &reorgChainClient{
 			mockChainClient: &mockChainClient{getBestBlockHeight: tipHeight},
 			blockHashes: map[int64]chainhash.Hash{
-				int64(forkHeight - 1): branchHash(sharedBranch, forkHeight-1),
-				int64(forkHeight):     branchHash(canonicalBranch, forkHeight),
-				int64(forkHeight + 1): branchHash(canonicalBranch, forkHeight+1),
+				int64(forkHeight - 1): parentBlock.Hash,
+				int64(forkHeight):     canonicalForkBlock.Hash,
+				int64(forkHeight + 1): canonicalTipBlock.Hash,
 			},
 			headerFunc: func(hash *chainhash.Hash) (*wire.BlockHeader, error) {
 				header, ok := headers[*hash]
@@ -1067,37 +1185,37 @@ func TestDisconnectFirstRecordedBlock(t *testing.T) {
 		}
 
 		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight+1))
+			return w.disconnectBlock(tx, orphanTipBlock)
 		})
 		require.NoError(t, err)
 		assert.False(t, hasStoredCredit(t, w, orphanTip))
 		assert.Equal(t, waddrmgr.BlockStamp{
-			Height:    forkHeight,
-			Hash:      branchHash(orphanedBranch, forkHeight),
-			Timestamp: branchTime(forkHeight),
+			Height:    orphanForkBlock.Height,
+			Hash:      orphanForkBlock.Hash,
+			Timestamp: orphanForkBlock.Time,
 		}, w.Manager.SyncedTo())
 
 		err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight))
+			return w.disconnectBlock(tx, orphanForkBlock)
 		})
 		require.NoError(t, err)
 		assert.False(t, hasStoredCredit(t, w, orphanFork))
 		assert.Equal(t, waddrmgr.BlockStamp{
-			Height:    forkHeight - 1,
-			Hash:      branchHash(sharedBranch, forkHeight-1),
-			Timestamp: branchTime(forkHeight - 1),
+			Height:    parentBlock.Height,
+			Hash:      parentBlock.Hash,
+			Timestamp: parentBlock.Time,
 		}, w.Manager.SyncedTo())
-		assertBirthdayAt(t, w, sharedBranch, forkHeight-1)
+		assertBirthdayMeta(t, w, parentBlock)
 
-		for height := forkHeight; height <= forkHeight+1; height++ {
+		for _, block := range []wtxmgr.BlockMeta{canonicalForkBlock, canonicalTipBlock} {
 			err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-				return w.connectBlock(tx, blockMeta(canonicalBranch, height))
+				return w.connectBlock(tx, block)
 			})
-			require.NoError(t, err, "connect at height %d", height)
+			require.NoError(t, err, "connect at height %d", block.Height)
 		}
 
-		assert.Equal(t, forkHeight+1, w.Manager.SyncedTo().Height)
-		assert.Equal(t, branchHash(canonicalBranch, forkHeight+1), w.Manager.SyncedTo().Hash)
+		assert.Equal(t, canonicalTipBlock.Height, w.Manager.SyncedTo().Height)
+		assert.Equal(t, canonicalTipBlock.Hash, w.Manager.SyncedTo().Hash)
 	})
 
 	notFoundShapes := []struct {
@@ -1165,25 +1283,23 @@ func TestDisconnectFirstRecordedBlock(t *testing.T) {
 		w, cleanup := testWallet(t)
 		defer cleanup()
 
-		orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
-		syncManagerTo(t, w, orphanedBranch, forkHeight, forkHeight)
+		parentHdr, parentBlock := chainedHeader(sharedBranch, forkHeight-1, branchHash(sharedBranch, forkHeight-2))
+		orphanHdr, orphanBlock := chainedHeader(orphanedBranch, forkHeight, parentBlock.Hash)
+		_, canonicalBlock := chainedHeader(canonicalBranch, forkHeight, parentBlock.Hash)
+
+		orphan := mineCoinbaseInBlock(t, w, orphanBlock, orphanedBranch, []byte{txscript.OP_TRUE})
+		syncManagerBlock(t, w, orphanBlock)
 		setBirthdayAt(t, w, sharedBranch, forkHeight-10)
 
 		headers := map[chainhash.Hash]*wire.BlockHeader{
-			branchHash(orphanedBranch, forkHeight): {
-				PrevBlock: branchHash(sharedBranch, forkHeight-1),
-				Timestamp: branchTime(forkHeight),
-			},
-			branchHash(sharedBranch, forkHeight-1): {
-				PrevBlock: branchHash(sharedBranch, forkHeight-2),
-				Timestamp: branchTime(forkHeight - 1),
-			},
+			orphanBlock.Hash: orphanHdr,
+			parentBlock.Hash: parentHdr,
 		}
 		w.chainClient = &reorgChainClient{
 			mockChainClient: &mockChainClient{getBestBlockHeight: tipHeight},
 			blockHashes: map[int64]chainhash.Hash{
-				int64(forkHeight - 1): branchHash(sharedBranch, forkHeight-1),
-				int64(forkHeight):     branchHash(canonicalBranch, forkHeight),
+				int64(forkHeight - 1): parentBlock.Hash,
+				int64(forkHeight):     canonicalBlock.Hash,
 			},
 			headerFunc: func(hash *chainhash.Hash) (*wire.BlockHeader, error) {
 				header, ok := headers[*hash]
@@ -1196,14 +1312,90 @@ func TestDisconnectFirstRecordedBlock(t *testing.T) {
 		}
 
 		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight))
+			return w.disconnectBlock(tx, orphanBlock)
 		})
 		require.NoError(t, err)
 
 		assert.False(t, hasStoredCredit(t, w, orphan))
-		assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
-		assert.Equal(t, branchHash(sharedBranch, forkHeight-1), w.Manager.SyncedTo().Hash)
+		assert.Equal(t, parentBlock.Height, w.Manager.SyncedTo().Height)
+		assert.Equal(t, parentBlock.Hash, w.Manager.SyncedTo().Hash)
 		assertBirthdayAt(t, w, sharedBranch, forkHeight-10)
+	})
+
+	t.Run("mismatched header fails disconnect", func(t *testing.T) {
+		w, cleanup := testWallet(t)
+		defer cleanup()
+
+		parentHdr, parentBlock := chainedHeader(sharedBranch, forkHeight-1, branchHash(sharedBranch, forkHeight-2))
+		_, orphanBlock := chainedHeader(orphanedBranch, forkHeight, parentBlock.Hash)
+		wrongPrev := branchHash(canonicalBranch, forkHeight-1)
+		wrongHdr, canonicalBlock := chainedHeader(canonicalBranch, forkHeight, wrongPrev)
+
+		orphan := mineCoinbaseInBlock(t, w, orphanBlock, orphanedBranch, []byte{txscript.OP_TRUE})
+		syncManagerBlock(t, w, orphanBlock)
+		setBirthdayMeta(t, w, orphanBlock)
+
+		w.chainClient = &reorgChainClient{
+			mockChainClient: &mockChainClient{getBestBlockHeight: tipHeight},
+			blockHashes: map[int64]chainhash.Hash{
+				int64(forkHeight - 1): parentBlock.Hash,
+				int64(forkHeight):     canonicalBlock.Hash,
+			},
+			headerFunc: func(hash *chainhash.Hash) (*wire.BlockHeader, error) {
+				if *hash == orphanBlock.Hash {
+					return wrongHdr, nil
+				}
+				if *hash == parentBlock.Hash {
+					return parentHdr, nil
+				}
+
+				return nil, fmt.Errorf("missing header %v: %w", hash, errReorgBackend)
+			},
+		}
+
+		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+			return w.disconnectBlock(tx, orphanBlock)
+		})
+		require.Error(t, err)
+
+		assert.True(t, hasStoredCredit(t, w, orphan))
+		assert.NotNil(t, txDetails(t, w, orphan.Hash))
+		assert.Equal(t, waddrmgr.BlockStamp{
+			Height:    orphanBlock.Height,
+			Hash:      orphanBlock.Hash,
+			Timestamp: orphanBlock.Time,
+		}, w.Manager.SyncedTo())
+		assertBirthdayMeta(t, w, orphanBlock)
+	})
+
+	t.Run("nil fallback hash fails disconnect", func(t *testing.T) {
+		w, cleanup := testWallet(t)
+		defer cleanup()
+
+		orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
+		syncManagerTo(t, w, orphanedBranch, forkHeight, forkHeight)
+		setBirthdayAt(t, w, orphanedBranch, forkHeight)
+
+		w.chainClient = &nilHashChainClient{
+			reorgChainClient: &reorgChainClient{
+				mockChainClient: &mockChainClient{getBestBlockHeight: tipHeight},
+				blockHashes: map[int64]chainhash.Hash{
+					int64(forkHeight): branchHash(canonicalBranch, forkHeight),
+				},
+				headerFunc: func(*chainhash.Hash) (*wire.BlockHeader, error) {
+					return nil, headerfs.ErrHashNotFound
+				},
+			},
+			nilHeight: int64(forkHeight - 1),
+		}
+
+		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+			return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight))
+		})
+		require.Error(t, err)
+		assert.True(t, hasStoredCredit(t, w, orphan))
+		assert.Equal(t, forkHeight, w.Manager.SyncedTo().Height)
+		assertBirthdayAt(t, w, orphanedBranch, forkHeight)
 	})
 
 	fallbackRejectCases := []struct {

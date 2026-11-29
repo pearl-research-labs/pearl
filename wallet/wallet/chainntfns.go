@@ -602,6 +602,10 @@ func (w *Wallet) disconnectedBlockStamp(ns walletdb.ReadBucket, block *wtxmgr.Bl
 		return nil, err
 	}
 
+	if hash == nil {
+		return nil, fmt.Errorf("nil block hash at height %d", height)
+	}
+
 	header, err := client.GetBlockHeader(hash)
 	if err != nil {
 		return nil, err
@@ -642,11 +646,24 @@ func (w *Wallet) disconnectedParentHash(ns walletdb.ReadBucket, client chainConn
 
 		// The wallet starts scanning at its verified birthday block, so the chain's block directly below it is a safe
 		// sync point even when the backend no longer has the orphaned header.
-		return client.GetBlockHash(int64(block.Height - 1))
+		parentHash, hashErr := client.GetBlockHash(int64(block.Height - 1))
+		if hashErr != nil {
+			return nil, hashErr
+		}
+
+		if parentHash == nil {
+			return nil, fmt.Errorf("nil block hash at height %d", block.Height-1)
+		}
+
+		return parentHash, nil
 	}
 
 	if header == nil {
 		return nil, errors.New("nil block header")
+	}
+
+	if got := header.BlockHash(); got != block.Hash {
+		return nil, fmt.Errorf("block header hash %v does not match requested block %v", got, block.Hash)
 	}
 
 	prev := header.PrevBlock
