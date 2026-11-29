@@ -229,6 +229,8 @@ class WalletProcess {
 
           const childProcess = spawn(binaryPath, args, {
             stdio: isImport ? ['ignore', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe'],
+            // Hide the console window on Windows so the console-subsystem binary does not flash a conhost window.
+            windowsHide: true,
           });
           this.setupChild = childProcess;
           this.setupFile = walletConfigFile;
@@ -414,6 +416,8 @@ class WalletProcess {
 
           const proc = spawn(binaryPath, args, {
             stdio: ['ignore', 'pipe', 'pipe'],
+            // Hide the console window on Windows so the console-subsystem daemon runs without creating conhost.
+            windowsHide: true,
           });
           this.process = proc;
           if (this.activeStartToken === startToken) {

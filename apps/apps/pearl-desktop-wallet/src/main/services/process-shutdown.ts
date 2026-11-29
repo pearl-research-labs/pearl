@@ -1,4 +1,3 @@
-import {spawn} from 'child_process';
 import type {ChildProcess} from 'child_process';
 
 interface ShutdownOptions {
@@ -108,85 +107,6 @@ function deliverStop(proc: ChildProcess, pid: number, options: ShutdownOptions):
   });
 }
 
-// taskkill without /F asks the process to close its windows. Console programs have none, for which it fails at once,
-// so the exit code tells whether waiting for the process is worthwhile. Bound taskkill itself so a hung helper cannot
-// wedge shutdown, and verify the child is still the same live process before spawning so a reused PID is never hit.
-function closeWindowsProcess(proc: ChildProcess, pid: number, timeoutMs: number): Promise<StageResult> {
-  if (!isSameLiveProcess(proc, pid)) {
-    return Promise.resolve('exited');
-  }
-
-  let taskkill: ChildProcess;
-  try {
-    taskkill = spawn('taskkill', ['/PID', String(pid), '/T'], {stdio: 'ignore', windowsHide: true});
-  } catch (error) {
-    console.warn(`Could not spawn taskkill for process ${pid}: ${errorMessage(error)}`);
-    return Promise.resolve('failed');
-  }
-
-  const stopHelper = () => {
-    if (typeof taskkill.kill === 'function' && !hasExited(taskkill)) {
-      try {
-        taskkill.kill();
-      } catch {
-        // ignore
-      }
-    }
-  };
-
-  if (!isSameLiveProcess(proc, pid)) {
-    taskkill.once('error', () => {});
-    stopHelper();
-    return Promise.resolve('exited');
-  }
-
-  if (hasExited(taskkill)) {
-    return Promise.resolve(taskkill.exitCode === 0 ? 'delivered' : 'failed');
-  }
-
-  return new Promise<StageResult>(resolve => {
-    let settled = false;
-    const finish = (result: StageResult, killTaskkill: boolean) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      proc.off('exit', onProcExit);
-      taskkill.off('exit', onTaskkillExit);
-      taskkill.off('error', onTaskkillError);
-      if (killTaskkill) {
-        // Keep a swallow listener after killing taskkill so a late error event cannot throw uncaught.
-        taskkill.once('error', () => {});
-        stopHelper();
-      }
-      resolve(result);
-    };
-
-    const onProcExit = () => finish('exited', true);
-    const onTaskkillExit = (code: number | null) => {
-      if (!isSameLiveProcess(proc, pid)) {
-        finish('exited', false);
-        return;
-      }
-      finish(code === 0 ? 'delivered' : 'failed', false);
-    };
-    const onTaskkillError = () => finish('failed', false);
-
-    const timer = setTimeout(
-      () => {
-        console.warn(`Timed out waiting for taskkill on process ${pid} after ${timeoutMs}ms`);
-        finish('failed', true);
-      },
-      Math.max(timeoutMs, 0)
-    );
-
-    proc.once('exit', onProcExit);
-    taskkill.once('error', onTaskkillError);
-    taskkill.once('exit', onTaskkillExit);
-  });
-}
-
 function sendSignal(proc: ChildProcess, pid: number, signal: NodeJS.Signals): boolean {
   if (!isSameLiveProcess(proc, pid)) {
     return false;
@@ -199,8 +119,9 @@ function sendSignal(proc: ChildProcess, pid: number, signal: NodeJS.Signals): bo
   }
 }
 
-// On Windows every signal sent through the child handle is a hard kill, so the termination request goes through
-// taskkill instead. Resolves true once the process has exited.
+// On Windows every child-handle signal is TerminateProcess and taskkill without /F cannot close a hidden console
+// daemon (and can close conhost while exiting 1, risking TerminateProcess mid-flush), so Windows escalates directly
+// from authenticated RPC stop to SIGKILL. Resolves true once the process has exited.
 async function shutdownProcess(proc: ChildProcess, options: ShutdownOptions): Promise<boolean> {
   const pid = proc.pid;
   if (pid === undefined || hasExited(proc)) {
@@ -220,24 +141,13 @@ async function shutdownProcess(proc: ChildProcess, options: ShutdownOptions): Pr
     return true;
   }
 
-  if (!options.skipTerminate) {
-    if (process.platform === 'win32') {
-      const terminateDeadline = Date.now() + options.signalTimeoutMs;
-      const closeResult = await closeWindowsProcess(proc, pid, options.signalTimeoutMs);
-      if (closeResult === 'exited' || !isSameLiveProcess(proc, pid)) {
-        return true;
-      }
-      if (closeResult === 'delivered' && (await waitForExit(proc, terminateDeadline - Date.now()))) {
-        return true;
-      }
-    } else {
-      const terminating = sendSignal(proc, pid, 'SIGTERM');
-      if (!isSameLiveProcess(proc, pid)) {
-        return true;
-      }
-      if (terminating && (await waitForExit(proc, options.signalTimeoutMs))) {
-        return true;
-      }
+  if (!options.skipTerminate && process.platform !== 'win32') {
+    const terminating = sendSignal(proc, pid, 'SIGTERM');
+    if (!isSameLiveProcess(proc, pid)) {
+      return true;
+    }
+    if (terminating && (await waitForExit(proc, options.signalTimeoutMs))) {
+      return true;
     }
   }
 
