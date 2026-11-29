@@ -32,15 +32,15 @@ const binaryNameMap: Record<string, Record<string, string>> = {
   },
 };
 
-// OS and lsof truncate process command names (9 chars in older lsof, 15 on Linux, 16 on macOS).
-// Require at least 9 chars matching the shipped daemon binary prefix so standalone `oyster` or `oystercli` cannot match.
+// Linux truncates /proc/<pid>/comm to 15 chars (macOS lsof -F c emits up to 31 chars). Require at least a 9-char prefix
+// of the shipped daemon binary name so standalone `oyster` or `oystercli` cannot match.
 function isDaemonCommand(command: string, binaryName: string): boolean {
   const minLen = Math.min(binaryName.length, 9);
   return command.length >= minLen && binaryName.startsWith(command);
 }
 
-// Parse `lsof -nP -iTCP:<port> -sTCP:LISTEN -F pcu` records and fail closed unless command, UID, and PID prove
-// this user's daemon binary is listening on the port.
+// Fail closed on incomplete `lsof -F pcu` records so only same-UID processes whose command matches the shipped daemon
+// binary name on the listening port are eligible for cleanup.
 function parseLsofListeningDaemonPids(
   output: string,
   binaryName: string,

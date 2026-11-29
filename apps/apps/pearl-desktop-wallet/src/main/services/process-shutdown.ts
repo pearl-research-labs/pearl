@@ -148,7 +148,6 @@ async function shutdownProcess(proc: ChildProcess, options: ShutdownOptions): Pr
     return true;
   }
 
-  // Re-check before signalling so we do not signal a child whose exit was already observed.
   if (hasExited(proc)) {
     return true;
   }
