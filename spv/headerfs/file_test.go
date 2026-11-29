@@ -6,20 +6,26 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // TestAppendRow verifies that headerStore.appendRaw correctly appends data to
 // the file, handles full and partial write errors, and properly recovers from
 // failures.
 func TestAppendRow(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name          string
 		initialData   []byte
 		headerToWrite []byte
 		writeFn       func([]byte, File) (int, error)
-		truncFn       func(int64, File) error
+		truncFn       func(int64, string) error
+		reopened      bool
 		expected      []byte
 		wantErr       bool
 		errMsg        string
@@ -77,7 +83,7 @@ func TestAppendRow(t *testing.T) {
 				return n, errors.New("simulated partial " +
 					"write failure")
 			},
-			truncFn: func(size int64, _ File) error {
+			truncFn: func(size int64, _ string) error {
 				return errors.New("simulated truncate failure")
 			},
 			expected: []byte{0x01, 0x02, 0x03, 0x04},
@@ -102,13 +108,13 @@ func TestAppendRow(t *testing.T) {
 				return n, errors.New("simulated partial " +
 					"write failure")
 			},
-			truncFn: func(size int64, file File) error {
+			truncFn: func(size int64, path string) error {
 				// Simulate an incomplete truncation: shrink the
 				// file by just one byte, leaving part of the
 				// partial write data in place in other words
 				// not fully removing the partially written
 				// header from the end of the file.
-				err := file.Truncate(4)
+				err := os.Truncate(path, 4)
 				if err != nil {
 					return err
 				}
@@ -123,6 +129,23 @@ func TestAppendRow(t *testing.T) {
 				"error: simulated truncate failure", Block),
 		},
 		{
+			name:          "PartialWrite AfterReopen KeepsData",
+			initialData:   []byte{0x01, 0x02, 0x03},
+			headerToWrite: []byte{0x04, 0x05, 0x06},
+			writeFn: func(p []byte, file File) (int, error) {
+				n, err := file.Write(p[:1])
+				if err != nil {
+					return n, err
+				}
+
+				return n, errors.New("disk full")
+			},
+			reopened: true,
+			expected: []byte{0x01, 0x02, 0x03},
+			wantErr:  true,
+			errMsg:   "disk full",
+		},
+		{
 			name:          "NormalWrite ValidHeader DataAppended",
 			initialData:   []byte{},
 			headerToWrite: []byte{0x01, 0x02, 0x03},
@@ -130,75 +153,189 @@ func TestAppendRow(t *testing.T) {
 		},
 	}
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			// Create a temporary file for testing.
-			tmpFile, cleanup := createFile(t, "header_store_test")
-			defer cleanup()
-
-			// Write initial data.
-			_, err := tmpFile.Write(test.initialData)
-			if err != nil {
-				t.Fatalf("Failed to write initial "+
-					"data: %v", err)
-			}
-
-			// Reset the file position to the end of initial data.
-			_, err = tmpFile.Seek(
-				int64(len(test.initialData)), io.SeekStart,
-			)
-			if err != nil {
-				t.Fatalf("Failed to seek: %v", err)
-			}
-
-			// Create a mock file that wraps the real file.
-			mockFile := &mockFile{
-				File:    tmpFile,
-				writeFn: test.writeFn,
-				truncFn: test.truncFn,
-			}
-
-			hdrFile := &headerFile{file: mockFile}
-
-			// Create a header store with our mock file.
-			h := &headerStore{
-				headerFile:  hdrFile,
-				headerIndex: &headerIndex{indexType: Block},
-			}
-
-			// Call the function being tested.
-			err = h.appendRaw(test.headerToWrite)
-			if err == nil && test.wantErr {
-				t.Fatal("expected an error, but got none")
-			}
-			if err != nil && !test.wantErr {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if err != nil && test.wantErr &&
-				!strings.Contains(err.Error(), test.errMsg) {
-
-				t.Errorf("expected error message %q to be "+
-					"in %q", test.errMsg, err.Error())
-			}
-
-			// Reset file position to start for reading.
-			if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
-				t.Fatalf("Failed to seek to start: %v", err)
-			}
-
-			// Read the file contents.
-			actualData, err := io.ReadAll(tmpFile)
-			if err != nil {
-				t.Fatalf("Failed to read file: %v", err)
-			}
-
-			// Compare expected vs. actual file contents.
-			if !bytes.Equal(actualData, test.expected) {
-				t.Fatalf("Expected file data: %v, "+
-					"got: %v", test.expected, actualData)
-			}
-		})
+	modes := []struct {
+		name           string
+		truncateByPath bool
+	}{
+		{name: "direct", truncateByPath: false},
+		{name: "reopen", truncateByPath: true},
 	}
+
+	for _, mode := range modes {
+		for _, test := range tests {
+			t.Run(mode.name+"/"+test.name, func(t *testing.T) {
+				t.Parallel()
+
+				var (
+					tmpFile *os.File
+					path    string
+				)
+				if test.reopened {
+					path = filepath.Join(t.TempDir(), "header_store_test")
+					require.NoError(t, os.WriteFile(path, test.initialData, 0o644))
+
+					var err error
+					tmpFile, err = os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0o644)
+					require.NoError(t, err)
+				} else {
+					var cleanup func()
+					tmpFile, cleanup = createFile(t, "header_store_test")
+					defer cleanup()
+					path = tmpFile.Name()
+
+					if _, err := tmpFile.Write(test.initialData); err != nil {
+						t.Fatalf("Failed to write initial data: %v", err)
+					}
+					if _, err := tmpFile.Seek(int64(len(test.initialData)), io.SeekStart); err != nil {
+						t.Fatalf("Failed to seek: %v", err)
+					}
+				}
+
+				mockFile := &mockFile{
+					File:    tmpFile,
+					writeFn: test.writeFn,
+					truncFn: test.truncFn,
+				}
+
+				hdrFile := &headerFile{
+					file:           mockFile,
+					truncateByPath: mode.truncateByPath,
+				}
+				if test.truncFn != nil {
+					hdrFile.truncatePath = func(p string, size int64) error {
+						return test.truncFn(size, p)
+					}
+				}
+				// Truncation by path replaces the handle, so close whichever handle is active.
+				defer func() { _ = hdrFile.file.Close() }()
+
+				h := &headerStore{
+					headerFile:  hdrFile,
+					headerIndex: &headerIndex{indexType: Block},
+				}
+
+				err := h.appendRaw(test.headerToWrite)
+				if err == nil && test.wantErr {
+					t.Fatal("expected an error, but got none")
+				}
+				if err != nil && !test.wantErr {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if err != nil && test.wantErr &&
+					!strings.Contains(err.Error(), test.errMsg) {
+
+					t.Errorf("expected error message %q to be "+
+						"in %q", test.errMsg, err.Error())
+				}
+
+				// Read by path because close-truncate-reopen replaces tmpFile.
+				actualData, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("Failed to read file: %v", err)
+				}
+
+				if !bytes.Equal(actualData, test.expected) {
+					t.Fatalf("Expected file data: %v, "+
+						"got: %v", test.expected, actualData)
+				}
+			})
+		}
+	}
+}
+
+// TestTruncateToSizeReopenErrors verifies that the Windows close-truncate-reopen
+// path restores the file handle when truncation fails and leaves h.file safe
+// (never nil or typed-nil) when reopening fails.
+func TestTruncateToSizeReopenErrors(t *testing.T) {
+	t.Parallel()
+
+	initial := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}
+	truncErr := errors.New("sharing violation")
+	openErr := errors.New("access denied")
+
+	openTemp := func(t *testing.T) (*os.File, string) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "headers.bin")
+		require.NoError(t, os.WriteFile(path, initial, 0o644))
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0o644)
+		require.NoError(t, err)
+		return f, path
+	}
+
+	t.Run("truncate fails reopen restores usable handle", func(t *testing.T) {
+		t.Parallel()
+
+		f, path := openTemp(t)
+		hf := &headerFile{
+			file:           f,
+			truncateByPath: true,
+			truncatePath:   func(string, int64) error { return truncErr },
+		}
+		defer func() { _ = hf.file.Close() }()
+
+		err := hf.truncateToSize(3)
+		require.ErrorIs(t, err, truncErr)
+
+		// Handle was reopened, so subsequent reads and writes must still work.
+		size, err := hf.size()
+		require.NoError(t, err)
+		require.EqualValues(t, len(initial), size)
+
+		buf := make([]byte, len(initial))
+		_, err = hf.file.ReadAt(buf, 0)
+		require.NoError(t, err)
+		require.Equal(t, initial, buf)
+
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, initial, data)
+	})
+
+	t.Run("truncate succeeds reopen fails keeps safe non-nil handle", func(t *testing.T) {
+		t.Parallel()
+
+		f, path := openTemp(t)
+		hf := &headerFile{
+			file:           f,
+			truncateByPath: true,
+			openFile:       func(string, int, os.FileMode) (File, error) { return nil, openErr },
+		}
+
+		err := hf.truncateToSize(3)
+		require.ErrorIs(t, err, openErr)
+
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, initial[:3], data)
+
+		// Subsequent operations must fail with an error rather than panicking on a typed-nil *os.File.
+		require.NotNil(t, hf.file)
+		require.Equal(t, path, hf.file.Name())
+		_, err = hf.size()
+		require.ErrorIs(t, err, os.ErrClosed)
+		require.ErrorIs(t, hf.truncateToSize(0), os.ErrClosed)
+	})
+
+	t.Run("truncate and reopen both fail returns both errors safely", func(t *testing.T) {
+		t.Parallel()
+
+		f, path := openTemp(t)
+		hf := &headerFile{
+			file:           f,
+			truncateByPath: true,
+			truncatePath:   func(string, int64) error { return truncErr },
+			openFile:       func(string, int, os.FileMode) (File, error) { return nil, openErr },
+		}
+
+		err := hf.truncateToSize(3)
+		require.ErrorIs(t, err, truncErr)
+		require.ErrorIs(t, err, openErr)
+
+		require.NotNil(t, hf.file)
+		require.Equal(t, path, hf.file.Name())
+		_, err = hf.size()
+		require.ErrorIs(t, err, os.ErrClosed)
+	})
 }
 
 // BenchmarkHeaderStoreAppendRaw measures performance of headerStore.appendRaw
@@ -243,7 +380,7 @@ type mockFile struct {
 	*os.File
 	writeFn func([]byte, File) (int, error)
 	syncFn  func() error
-	truncFn func(int64, File) error
+	truncFn func(int64, string) error
 }
 
 // Write implements the Write method for FileInterface.
@@ -265,7 +402,7 @@ func (m *mockFile) Sync() error {
 // Truncate implements the Truncate method for FileInterface.
 func (m *mockFile) Truncate(size int64) error {
 	if m.truncFn != nil {
-		return m.truncFn(size, m.File)
+		return m.truncFn(size, m.Name())
 	}
 	return m.File.Truncate(size)
 }

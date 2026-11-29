@@ -17,6 +17,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
+	"github.com/stretchr/testify/require"
 )
 
 func createTestBlockHeaderStore() (func(), walletdb.DB, string,
@@ -656,6 +657,28 @@ func TestFilterHeaderStateAssertion(t *testing.T) {
 			break
 		}
 	}
+}
+
+// TestTruncateHeadersBounds ensures asking to truncate more headers than the
+// file contains is rejected before reaching the OS truncate call.
+func TestTruncateHeadersBounds(t *testing.T) {
+	t.Parallel()
+
+	cleanUp, _, dir, bhs, err := createTestBlockHeaderStore()
+	require.NoError(t, err)
+	defer cleanUp()
+
+	path := filepath.Join(dir, "block_headers.bin")
+	require.ErrorContains(t, bhs.truncateHeaders(2, Block), "cannot truncate 2 headers")
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.EqualValues(t, BlockHeaderSize, info.Size())
+
+	require.NoError(t, bhs.truncateHeaders(1, Block))
+	info, err = os.Stat(path)
+	require.NoError(t, err)
+	require.Zero(t, info.Size())
 }
 
 // TODO(roasbeef): combined re-org scenarios

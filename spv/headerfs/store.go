@@ -122,6 +122,22 @@ type File interface {
 
 type headerFile struct {
 	file File
+
+	// Optional per-instance hooks let tests exercise the Windows
+	// close-truncate-reopen path on any OS without mutating package globals.
+	truncateByPath bool
+	truncatePath   func(name string, size int64) error
+	openFile       func(name string, flag int, perm os.FileMode) (File, error)
+}
+
+// size returns the size of the flat file in bytes.
+func (h *headerFile) size() (int64, error) {
+	info, err := h.file.Stat()
+	if err != nil {
+		return 0, err
+	}
+
+	return info.Size(), nil
 }
 
 // truncateHeaders truncates one or more headers from the end of the header
@@ -140,11 +156,10 @@ func (h *headerFile) truncateHeaders(numHeaders uint32,
 
 	// In order to truncate the file, we'll need to grab the absolute size
 	// of the file as it stands currently.
-	fileInfo, err := h.file.Stat()
+	fileSize, err := h.size()
 	if err != nil {
 		return err
 	}
-	fileSize := fileInfo.Size()
 
 	// Calculate the total bytes to truncate based on number of headers.
 	headerTypeSize, err := headerType.Size()
@@ -152,6 +167,11 @@ func (h *headerFile) truncateHeaders(numHeaders uint32,
 		return err
 	}
 	truncateLength := int64(numHeaders) * int64(headerTypeSize)
+
+	// Guard against negative sizes, which fail the truncate syscall (EINVAL / error 87 on Windows).
+	if truncateLength > fileSize {
+		return fmt.Errorf("cannot truncate %d headers from a file of %d bytes", numHeaders, fileSize)
+	}
 
 	// Finally, we'll use both of these values to calculate the new size of
 	// the file and truncate it accordingly.
@@ -165,28 +185,56 @@ func (h *headerFile) truncateHeaders(numHeaders uint32,
 // limitations on truncating open files. On other platforms, the file is
 // truncated directly without closing.
 func (h *headerFile) truncateToSize(newSize int64) error {
-	// On Windows, we need to close, truncate, and reopen the file.
-	if runtime.GOOS == "windows" {
-		fileName := h.file.Name()
-		if err := h.file.Close(); err != nil {
-			return err
-		}
-
-		if err := os.Truncate(fileName, newSize); err != nil {
-			return err
-		}
-
-		fileFlags := os.O_RDWR | os.O_APPEND | os.O_CREATE
-		file, err := os.OpenFile(fileName, fileFlags, 0644)
-		if err != nil {
-			return err
-		}
-		h.file = file
-
-		return nil
+	if runtime.GOOS == "windows" || h.truncateByPath {
+		return h.truncateReopen(newSize)
 	}
 
 	return h.file.Truncate(newSize)
+}
+
+func (h *headerFile) truncateReopen(newSize int64) error {
+	fileName := h.file.Name()
+	if err := h.file.Close(); err != nil {
+		return err
+	}
+
+	truncFn := h.truncatePath
+	if truncFn == nil {
+		truncFn = os.Truncate
+	}
+	truncErr := truncFn(fileName, newSize)
+
+	openFn := h.openFile
+	if openFn == nil {
+		openFn = func(name string, flag int, perm os.FileMode) (File, error) {
+			f, err := os.OpenFile(name, flag, perm)
+			if err != nil {
+				return nil, err
+			}
+			return f, nil
+		}
+	}
+
+	// Always try to reopen even if truncation failed so a transient sharing error
+	// does not leave the store stuck with a closed handle. Never overwrite h.file
+	// on reopen failure so it cannot become nil or a typed-nil (*os.File)(nil).
+	fileFlags := os.O_RDWR | os.O_APPEND | os.O_CREATE
+	file, openErr := openFn(fileName, fileFlags, 0644)
+	if openErr == nil && file == nil {
+		openErr = fmt.Errorf("reopen %s returned nil file", fileName)
+	}
+	if openErr == nil {
+		h.file = file
+	}
+
+	if truncErr != nil && openErr != nil {
+		return fmt.Errorf("%w (reopen failed: %w)", truncErr, openErr)
+	}
+	if truncErr != nil {
+		return truncErr
+	}
+
+	return openErr
 }
 
 // reconcileFile ensures the flat file holds exactly the headers up to and
@@ -205,18 +253,18 @@ func (h *headerFile) reconcileFile(tipHeight uint32,
 	}
 	wantSize := (int64(tipHeight) + 1) * int64(headerTypeSize)
 
-	fileInfo, err := h.file.Stat()
+	fileSize, err := h.size()
 	if err != nil {
 		return err
 	}
 
 	switch {
-	case fileInfo.Size() < wantSize:
+	case fileSize < wantSize:
 		return fmt.Errorf("header file size %d is below the %d bytes "+
 			"required by the index tip at height %d",
-			fileInfo.Size(), wantSize, tipHeight)
+			fileSize, wantSize, tipHeight)
 
-	case fileInfo.Size() > wantSize:
+	case fileSize > wantSize:
 		return h.truncateToSize(wantSize)
 	}
 

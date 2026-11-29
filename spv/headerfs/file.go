@@ -16,15 +16,12 @@ type ErrHeaderNotFound struct {
 
 // appendRaw appends a new raw header to the end of the flat file.
 func (h *headerStore) appendRaw(header []byte) error {
-	// Get the current file size before writing. We'll use this size to
-	// revert to if the write fails partially. We can't use the file offset
-	// for this, as the file is opened with O_APPEND, so the offset is zero
-	// right after open and only advances on a successful write.
-	fileInfo, err := h.file.Stat()
+	// Roll back to the file size rather than the seek position because an
+	// O_APPEND file starts at offset zero until its first write.
+	size, err := h.size()
 	if err != nil {
 		return err
 	}
-	currentPos := fileInfo.Size()
 
 	n, err := h.file.Write(header)
 	if err != nil {
@@ -32,7 +29,7 @@ func (h *headerStore) appendRaw(header []byte) error {
 		// truncate the file back to its original size to maintain
 		// consistency. This removes the partial/corrupt header.
 		if n > 0 {
-			truncErr := h.file.Truncate(currentPos)
+			truncErr := h.truncateToSize(size)
 			if truncErr != nil {
 				return fmt.Errorf("failed to write header "+
 					"type %s: partial write (%d bytes), "+
