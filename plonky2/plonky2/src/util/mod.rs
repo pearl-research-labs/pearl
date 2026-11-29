@@ -140,8 +140,9 @@ pub(crate) fn evaluate_polynomials_at_ext_point<F: RichField + Extendable<D>, co
     let mut powers = vec![Vec::with_capacity(len); D];
     let mut power = F::Extension::ONE;
     for _ in 0..len {
-        for (dst, c) in powers.iter_mut().zip(power.to_basefield_array()) {
-            dst.push(c.to_noncanonical_u64());
+        let components = power.to_basefield_array();
+        for j in 0..D {
+            powers[j].push(components[j].to_noncanonical_u64());
         }
         power *= x;
     }
