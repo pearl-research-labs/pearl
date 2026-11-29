@@ -381,6 +381,35 @@ test('on Windows shutdown never spawns taskkill, waits for stop RPC flush, and e
   assert.equal(alreadyGone.listenerCount('exit'), 0);
 });
 
+test('post-acceptance flush wait starts when stop RPC is delivered rather than when request begins', async () => {
+  const {shutdownProcess} = loadShutdown();
+  const proc = new FakeProcess(['SIGKILL']);
+  let flushTimer;
+  try {
+    const exited = await shutdownWith(shutdownProcess, proc, {
+      platform: 'win32',
+      stopTimeoutMs: 120,
+      signalTimeoutMs: 500,
+      requestStop: () =>
+        new Promise(resolve => {
+          setTimeout(() => {
+            flushTimer = setTimeout(() => {
+              if (proc.exitCode === null && proc.signalCode === null) {
+                proc.exit(0);
+              }
+            }, 60);
+            resolve();
+          }, 80);
+        }),
+    });
+    assert.equal(exited, true);
+    assert.deepEqual(proc.signals, []);
+    assert.equal(proc.listenerCount('exit'), 0);
+  } finally {
+    clearTimeout(flushTimer);
+  }
+});
+
 test('real child process exits asynchronously on SIGTERM with no leaked exit listeners', async () => {
   if (process.platform === 'win32') {
     return;

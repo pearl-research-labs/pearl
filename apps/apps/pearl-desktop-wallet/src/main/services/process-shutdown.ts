@@ -139,12 +139,12 @@ async function shutdownProcess(proc: ChildProcess, options: ShutdownOptions): Pr
     return true;
   }
 
-  const stopDeadline = Date.now() + options.stopTimeoutMs;
   const stopResult = await deliverStop(proc, options);
   if (stopResult === 'exited' || hasExited(proc)) {
     return true;
   }
-  if (stopResult === 'delivered' && (await waitForExit(proc, stopDeadline - Date.now()))) {
+  // Start the post-acceptance flush wait after delivery so slow RPC round-trips do not eat the flush budget.
+  if (stopResult === 'delivered' && (await waitForExit(proc, options.stopTimeoutMs))) {
     return true;
   }
 
