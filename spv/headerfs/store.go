@@ -373,6 +373,8 @@ func (h *headerStore) Close() error {
 	}
 	h.closed = true
 	h.reopenPending = false
+	h.truncatePending = false
+	h.repairSize = 0
 
 	// Keep h.file populated so concurrent or post-close readers observe
 	// os.ErrClosed instead of dereferencing nil.

@@ -1606,6 +1606,63 @@ func TestHeaderStoreCloseAndLocking(t *testing.T) {
 		require.ErrorIs(t, notFound.error, os.ErrClosed)
 	})
 
+	t.Run("post-close reads above repairSize return os.ErrClosed", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("block", func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			db := newFaultyDB(t, dir)
+			store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+			require.NoError(t, err)
+			bhs := store.(*blockHeaderStore)
+			t.Cleanup(func() { _ = bhs.Close() })
+
+			chain := createTestBlockHeaderChain(3)
+			require.NoError(t, bhs.WriteHeaders(chain[:2]...))
+
+			injectTruncateFault(bhs.headerFile, truncateModes[0], func() bool { return true }, errInjected)
+			db.failUpdates = true
+			require.Error(t, bhs.WriteHeaders(chain[2]))
+			db.failUpdates = false
+
+			require.NoError(t, bhs.Close())
+
+			_, err = bhs.FetchHeaderByHeight(3)
+			var notFound *ErrHeaderNotFound
+			require.ErrorAs(t, err, &notFound)
+			require.ErrorIs(t, notFound.error, os.ErrClosed)
+
+			_, err = bhs.readHeaderRange(0, 3)
+			require.ErrorIs(t, err, os.ErrClosed)
+		})
+
+		t.Run("filter", func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			db := newFaultyDB(t, dir)
+			fhs, chain := newFilterStoreWithChain(t, dir, db)
+			require.NoError(t, fhs.WriteHeaders(chain[:2]...))
+
+			injectTruncateFault(fhs.headerFile, truncateModes[0], func() bool { return true }, errInjected)
+			db.failUpdates = true
+			require.Error(t, fhs.WriteHeaders(chain[2]))
+			db.failUpdates = false
+
+			require.NoError(t, fhs.Close())
+
+			_, err := fhs.FetchHeaderByHeight(3)
+			var notFound *ErrHeaderNotFound
+			require.ErrorAs(t, err, &notFound)
+			require.ErrorIs(t, notFound.error, os.ErrClosed)
+
+			_, _, err = fhs.FetchHeaderAncestors(1, &chain[2].HeaderHash)
+			require.ErrorIs(t, err, os.ErrClosed)
+		})
+	})
+
 	t.Run("propagates close error once", func(t *testing.T) {
 		t.Parallel()
 
