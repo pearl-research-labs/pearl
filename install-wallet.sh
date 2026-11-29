@@ -69,14 +69,10 @@ info "verified SHA-256"
 if [ "$(uname -s)" = "Darwin" ]; then
 	# The wallet is not notarized. curl, unlike a browser, does not quarantine what it downloads,
 	# so Gatekeeper does not block the app installed this way.
-	if [ -n "${PEARL_WALLET_APP_DIR:-}" ]; then
-		DEST=$PEARL_WALLET_APP_DIR
-	elif [ -w /Applications ]; then
-		DEST="/Applications"
-	else
-		DEST="${HOME}/Applications"
-	fi
-	mkdir -p "$DEST" "${TMP}/mnt"
+	DEST="/Applications"
+	[ -w "$DEST" ] || DEST="${HOME}/Applications"
+	DEST="${PEARL_WALLET_APP_DIR:-$DEST}"
+	mkdir -p "$DEST"
 	! pgrep -x "Pearl Wallet" > /dev/null || die "Pearl Wallet is running; quit it and re-run the installer"
 	hdiutil attach -quiet -nobrowse -readonly -mountpoint "${TMP}/mnt" "${TMP}/${ASSET}"
 	rm -rf "${DEST:?}/${APP}"
