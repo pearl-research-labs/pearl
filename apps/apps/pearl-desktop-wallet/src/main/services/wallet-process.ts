@@ -1,7 +1,6 @@
 import { spawn, ChildProcess } from 'child_process';
 import { join } from 'path';
 import { app } from 'electron';
-import log from 'electron-log';
 import fs from 'fs';
 import path from 'path';
 import { WalletService } from './wallet-service/wallet-service';
@@ -9,10 +8,12 @@ import { getCurrentNetworkConfig } from '../config/network-config';
 import { removeSetupFile, setupFileGeneration, untrackSetupFile, writeSetupFile } from './setup-file';
 import { shutdownProcess } from './process-shutdown';
 
-// Oyster exits within moments of being asked to, unless the wallet is in the middle of a recovery batch.
+// Covers the 4.9s Neutrino pollCFilter retry window during block recovery plus up to ~5s for bbolt/header flush.
 const STOP_TIMEOUT_MS = 10_000;
-// Locking during recovery can't wait that long.
-const FORCE_STOP_TIMEOUT_MS = 2_000;
+// Must exceed the 4.9s worst-case pollCFilter retry window during block recovery plus ~2s for bbolt/header flush so
+// force-locking during recovery still lets oyster exit cleanly instead of hard-killing mid-flush.
+const FORCE_STOP_TIMEOUT_MS = 7_000;
+// Bounds each OS-level fallback stage (SIGTERM/taskkill, then SIGKILL) so quit cannot hang on a wedged daemon.
 const SIGNAL_TIMEOUT_MS = 5_000;
 
 const binaryNameMap: Record<string, Record<string, string>> = {
