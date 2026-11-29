@@ -453,3 +453,77 @@ func TestGetHeaderEntryMalformedBytes(t *testing.T) {
 		return nil
 	}))
 }
+
+// TestResetGenesisIndexRejectsForeignGenesis verifies that resetGenesisIndex
+// rejects any pre-existing height-0 entry with a different hash (in either a
+// sub-bucket or the legacy root bucket) as ErrHeaderStoreCorrupt instead of
+// leaving two entries at height 0.
+func TestResetGenesisIndexRejectsForeignGenesis(t *testing.T) {
+	t.Parallel()
+
+	genesisHash := chainhash.HashH([]byte("simnet-genesis"))
+	foreignHash := chainhash.HashH([]byte("foreign-genesis"))
+	staleHash := chainhash.HashH([]byte("stale-height-1"))
+
+	for _, inRoot := range []bool{false, true} {
+		name := "sub-bucket"
+		if inRoot {
+			name = "legacy-root"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cleanUp, hIndex, err := createTestIndex(t)
+			require.NoError(t, err)
+			defer cleanUp()
+
+			require.NoError(t, walletdb.Update(hIndex.db, func(tx walletdb.ReadWriteTx) error {
+				root := tx.ReadWriteBucket(indexBucket)
+				if err := putHeaderEntry(root, headerEntry{hash: staleHash, height: 1}); err != nil {
+					return err
+				}
+				if inRoot {
+					var zero [4]byte
+					return root.Put(foreignHash[:], zero[:])
+				}
+				return putHeaderEntry(root, headerEntry{hash: foreignHash, height: 0})
+			}))
+
+			err = hIndex.resetGenesisIndex(&genesisHash)
+			require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+
+			// The aborted transaction must not have inserted genesisHash or blockTip.
+			_, err = hIndex.heightFromHash(&genesisHash)
+			require.ErrorIs(t, err, ErrHashNotFound)
+			_, _, err = hIndex.chainTip()
+			require.ErrorIs(t, err, errTipNotFound)
+		})
+	}
+
+	t.Run("same genesis clears stale heights", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, hIndex, err := createTestIndex(t)
+		require.NoError(t, err)
+		defer cleanUp()
+
+		require.NoError(t, walletdb.Update(hIndex.db, func(tx walletdb.ReadWriteTx) error {
+			root := tx.ReadWriteBucket(indexBucket)
+			if err := putHeaderEntry(root, headerEntry{hash: genesisHash, height: 0}); err != nil {
+				return err
+			}
+			return putHeaderEntry(root, headerEntry{hash: staleHash, height: 1})
+		}))
+
+		require.NoError(t, hIndex.resetGenesisIndex(&genesisHash))
+
+		tip, height, err := hIndex.chainTip()
+		require.NoError(t, err)
+		require.Zero(t, height)
+		require.Equal(t, genesisHash, *tip)
+
+		_, err = hIndex.heightFromHash(&staleHash)
+		require.ErrorIs(t, err, ErrHashNotFound)
+		require.NoError(t, hIndex.setTipAtHeight(0))
+	})
+}

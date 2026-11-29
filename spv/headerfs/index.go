@@ -636,7 +636,9 @@ func (h *headerIndex) setTipAtHeight(height uint32) error {
 }
 
 // resetGenesisIndex atomically clears stale entries above height 0, indexes
-// genesisHash at height 0, and sets the tip key to genesisHash.
+// genesisHash at height 0, and sets the tip key to genesisHash. Any existing
+// height-0 entry for a different hash indicates corruption or a wrong-network
+// database and is rejected so two hashes cannot share height 0.
 func (h *headerIndex) resetGenesisIndex(genesisHash *chainhash.Hash) error {
 	tipKey, err := h.indexType.TipKey()
 	if err != nil {
@@ -645,7 +647,25 @@ func (h *headerIndex) resetGenesisIndex(genesisHash *chainhash.Hash) error {
 
 	return walletdb.Update(h.db, func(tx walletdb.ReadWriteTx) error {
 		rootBucket := tx.ReadWriteBucket(indexBucket)
-		if err := dropEntriesAbove(rootBucket, 0); err != nil {
+		var stale []*chainhash.Hash
+		err := forEachEntry(rootBucket, func(hash chainhash.Hash, at uint32) error {
+			if at == 0 && hash != *genesisHash {
+				return corruptErrf(
+					"%v index has foreign genesis %v at height 0 (want %v)",
+					h.indexType, &hash, genesisHash,
+				)
+			}
+			if at > 0 {
+				entryHash := hash
+				stale = append(stale, &entryHash)
+			}
+
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if err := deleteHeaderEntries(rootBucket, stale); err != nil {
 			return err
 		}
 		if err := putHeaderEntry(rootBucket, headerEntry{

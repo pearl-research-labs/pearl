@@ -1445,6 +1445,33 @@ func TestGenesisInitCrashRecovery(t *testing.T) {
 			return nil
 		}))
 	})
+
+	t.Run("block genesis recovery rejects foreign height-0 index entry", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+
+		store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		require.NoError(t, store.(*blockHeaderStore).Close())
+
+		foreignGenesis := chainhash.HashH([]byte("wrong-network-genesis"))
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			root := tx.ReadWriteBucket(indexBucket)
+			if err := root.Delete(blockTip); err != nil {
+				return err
+			}
+			if err := deleteHeaderEntries(root, []*chainhash.Hash{chaincfg.SimNetParams.GenesisHash}); err != nil {
+				return err
+			}
+			return putHeaderEntry(root, headerEntry{hash: foreignGenesis, height: 0})
+		})
+		require.NoError(t, err)
+
+		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
 }
 
 // TestHeaderStoreTransientErrorsNotCorrupt verifies that OS and database errors
