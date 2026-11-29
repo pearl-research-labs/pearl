@@ -97,8 +97,10 @@ pub fn transpose_bitrev<T: Send + Sync + Copy>(matrix: &[Vec<T>]) -> Vec<Vec<T>>
 
 /// Evaluate multiple polynomials at multiple points.
 ///
-/// Each evaluation is `p(x) = Σ cᵢ·xⁱ`: a `lazy_dot` of the coefficients with the powers of `x`,
-/// which are computed once per point and shared by all polynomials.
+/// A polynomial is stored as its coefficients `c`, and its value at `x` is
+/// `c[0] + c[1]*x + c[2]*x^2 + ...`, i.e. the dot product of `c` with `[1, x, x^2, ...]`.
+/// The powers of each point are computed once and reused for every polynomial, and each dot
+/// product is a `lazy_dot`.
 ///
 /// Returns `ret: Vec<Vec<F>>` indexed as `ret[point_idx][poly_idx]`.
 pub(crate) fn evaluate_polynomials_at_points<F: RichField>(
@@ -120,14 +122,16 @@ pub(crate) fn evaluate_polynomials_at_points<F: RichField>(
 
 /// Evaluate multiple base-field polynomials at one extension-field point.
 ///
-/// Write each power of `x` by its base-field components, `xⁱ = Σⱼ aᵢⱼ·uʲ` (for `D = 2`,
-/// `xⁱ = aᵢ + bᵢ·u`). The coefficients `cᵢ` are base-field, so multiplying by them never mixes
-/// components:
+/// An extension element is stored as `D` base-field values; for `D = 2` it is a pair `[a, b]`
+/// meaning `a + b*u`. Adding two elements adds them value by value, and multiplying by a
+/// base-field value scales each value. The coefficients are base-field, so with
+/// `x^i = [a[i], b[i]]`:
 ///
-/// `p(x) = Σᵢ cᵢ·xⁱ = Σⱼ (Σᵢ cᵢ·aᵢⱼ)·uʲ`  (for `D = 2`: `(Σ cᵢ·aᵢ) + (Σ cᵢ·bᵢ)·u`)
+/// `p(x) = sum(c[i] * x^i) = [sum(c[i] * a[i]), sum(c[i] * b[i])]`
 ///
-/// So each evaluation is `D` independent base-field `lazy_dot`s, instead of one serial chain of
-/// extension multiplications. The powers of `x` are computed once and shared by all polynomials.
+/// So `[1, x, x^2, ...]` is built once (the only extension multiplications) and stored as `D`
+/// arrays: all the `a`s, then all the `b`s. Each polynomial is then `D` independent `lazy_dot`s
+/// instead of one serial chain of extension multiplications.
 pub(crate) fn evaluate_polynomials_at_ext_point<F: RichField + Extendable<D>, const D: usize>(
     polynomials: &[PolynomialCoeffs<F>],
     x: F::Extension,
@@ -155,7 +159,8 @@ fn max_len<F: Field>(polynomials: &[PolynomialCoeffs<F>]) -> usize {
     polynomials.iter().map(|p| p.len()).max().unwrap_or(0)
 }
 
-/// `[1, x, ..., x^(n-1)]` as (possibly non-canonical) u64s.
+/// `[1, x, ..., x^(n-1)]` as raw u64s. Values may be non-canonical (>= p); `lazy_dot` reduces
+/// at the end.
 fn powers_u64<F: RichField>(x: F, n: usize) -> Vec<u64> {
     let mut out = Vec::with_capacity(n);
     let mut p = F::ONE;
@@ -166,10 +171,11 @@ fn powers_u64<F: RichField>(x: F, n: usize) -> Vec<u64> {
     out
 }
 
-/// `sum(coeffs[i] * powers[i])` with a single reduction:
-/// - each u64 * u64 product is below 2^128, so a u128 holds it exactly;
-/// - adding it to the u128 running sum wraps past 2^128 at most once, so `carries` grows by 0 or 1;
-/// - the exact total `carries * 2^128 + lo` is reduced mod p once, instead of once per term.
+/// `sum(coeffs[i] * powers[i]) mod p`, reducing once at the end instead of once per term:
+/// - a u64 * u64 product is below 2^128, so a u128 holds it exactly;
+/// - adding it to the u128 running sum wraps past 2^128 at most once, so `carries` counts the
+///   wraps (+0 or +1 per term);
+/// - the exact sum is `carries * 2^128 + lo`, reduced mod p in the last line.
 #[inline]
 fn lazy_dot<F: RichField>(coeffs: &[F], powers: &[u64]) -> F {
     let (mut lo, mut carries) = (0u128, 0u64);
