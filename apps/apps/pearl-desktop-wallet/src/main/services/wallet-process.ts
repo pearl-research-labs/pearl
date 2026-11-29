@@ -6,7 +6,7 @@ import path from 'path';
 import { WalletService } from './wallet-service/wallet-service';
 import { getCurrentNetworkConfig } from '../config/network-config';
 import { removeSetupFile, setupFileGeneration, untrackSetupFile, writeSetupFile } from './setup-file';
-import { shutdownProcess } from './process-shutdown';
+import { shutdownProcess, terminatePids } from './process-shutdown';
 
 // Covers the 4.9s Neutrino pollCFilter retry window during block recovery plus up to ~5s for bbolt/header flush.
 const STOP_TIMEOUT_MS = 10_000;
@@ -563,47 +563,55 @@ class WalletProcess {
   }
 
   async killExistingWalletProcesses() {
-    return new Promise<void>(resolve => {
-      const lsofProcess = spawn('lsof', ['-i', ':8335'], { stdio: 'pipe' });
+    if (process.platform === 'win32') {
+      // TODO Or: Reap orphaned oyster processes on Windows (e.g. Job Object or port-owner lookup) once verified on native Windows.
+      return;
+    }
+
+    const rpcPort = getCurrentNetworkConfig().rpcPort;
+    const pids = await new Promise<number[]>(resolve => {
+      let lsofProcess: ChildProcess;
+      try {
+        lsofProcess = spawn('lsof', ['-i', `:${rpcPort}`], { stdio: 'pipe' });
+      } catch {
+        resolve([]);
+        return;
+      }
       let output = '';
 
       lsofProcess.stdout?.on('data', data => {
         output += data.toString();
       });
 
-      lsofProcess.on('close', code => {
+      lsofProcess.once('close', code => {
         // The shipped daemon binary is named `oyster-<platform>-<arch>`, which
-        // lsof reports (truncated) as `oyster-...` in its COMMAND column. The
-        // previous match string ('pearlwall') never appears, so a wedged prior
-        // daemon holding the RPC port was never reaped. Match on 'oyster'.
-        if (code === 0 && output.includes('oyster')) {
-          const lines = output.split('\n');
-          const pids: string[] = [];
+        // lsof reports (truncated) as `oyster-...` in its COMMAND column. Match on 'oyster'.
+        if (code !== 0 || !output.includes('oyster')) {
+          resolve([]);
+          return;
+        }
 
-          for (const line of lines) {
-            if (line.includes('oyster')) {
-              const parts = line.split(/\s+/);
-              if (parts.length > 1) {
-                pids.push(parts[1]);
-              }
-            }
-          }
-
-          if (pids.length > 0) {
-            for (const pid of pids) {
-              try {
-                spawn('kill', ['-9', pid]);
-              } catch { }
+        const found: number[] = [];
+        for (const line of output.split('\n')) {
+          if (line.includes('oyster')) {
+            const parts = line.trim().split(/\s+/);
+            const pid = Number(parts[1]);
+            if (Number.isInteger(pid) && pid > 0) {
+              found.push(pid);
             }
           }
         }
-        resolve();
+        resolve(found);
       });
 
-      lsofProcess.on('error', () => {
-        resolve();
+      lsofProcess.once('error', () => {
+        resolve([]);
       });
     });
+
+    if (pids.length > 0) {
+      await terminatePids(pids, SIGNAL_TIMEOUT_MS);
+    }
   }
 }
 

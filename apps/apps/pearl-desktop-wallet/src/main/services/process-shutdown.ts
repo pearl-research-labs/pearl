@@ -247,5 +247,49 @@ async function shutdownProcess(proc: ChildProcess, options: ShutdownOptions): Pr
   return killed ? waitForExit(proc, options.signalTimeoutMs) : hasExited(proc);
 }
 
-export {shutdownProcess};
+// Stray daemons found on the RPC port have no ChildProcess handle or known RPC credentials, so request graceful
+// shutdown with SIGTERM and only escalate surviving PIDs to SIGKILL after timeoutMs.
+async function terminatePids(pids: number[], timeoutMs: number, pollMs: number = 100): Promise<void> {
+  const uniquePids = Array.from(new Set(pids.filter(pid => Number.isInteger(pid) && pid > 0)));
+  if (uniquePids.length === 0) {
+    return;
+  }
+
+  const isAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      // EPERM means the process still exists under another user; ESRCH means it is gone.
+      return (error as NodeJS.ErrnoException).code === 'EPERM';
+    }
+  };
+
+  const signalAll = (targets: number[], signal: NodeJS.Signals) => {
+    for (const pid of targets) {
+      try {
+        process.kill(pid, signal);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+          console.warn(`Failed to send ${signal} to process ${pid}: ${errorMessage(error)}`);
+        }
+      }
+    }
+  };
+
+  signalAll(uniquePids, 'SIGTERM');
+
+  const deadline = Date.now() + Math.max(timeoutMs, 0);
+  while (uniquePids.some(isAlive) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(deadline - Date.now(), 1))));
+  }
+
+  const survivors = uniquePids.filter(isAlive);
+  if (survivors.length > 0) {
+    console.warn(`Processes ${survivors.join(', ')} did not exit after SIGTERM, killing them`);
+    signalAll(survivors, 'SIGKILL');
+  }
+}
+
+export {shutdownProcess, terminatePids};
 export type {ShutdownOptions};
