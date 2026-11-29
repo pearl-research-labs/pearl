@@ -14,6 +14,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
+	"github.com/stretchr/testify/require"
 )
 
 func createTestIndex(t testing.TB) (func(), *headerIndex, error) {
@@ -361,4 +362,94 @@ func writeRandomBatch(hIndex *headerIndex, numHeaders uint32) (headerBatch,
 	}
 
 	return headerEntries, headerIndex, nil
+}
+
+// TestSetTipAtHeightNeedsOneHeader ensures setTipAtHeight only succeeds when a
+// unique header is indexed at the target height, and handles legacy root-bucket
+// entries alongside sub-bucket entries.
+func TestSetTipAtHeightNeedsOneHeader(t *testing.T) {
+	t.Parallel()
+
+	cleanUp, hIndex, err := createTestIndex(t)
+	require.NoError(t, err)
+	defer cleanUp()
+
+	put := func(seed string, height uint32, inRoot bool) chainhash.Hash {
+		entry := headerEntry{hash: chainhash.HashH([]byte(seed)), height: height}
+		err := walletdb.Update(hIndex.db, func(tx walletdb.ReadWriteTx) error {
+			root := tx.ReadWriteBucket(indexBucket)
+			if inRoot {
+				var heightBytes [4]byte
+				binary.BigEndian.PutUint32(heightBytes[:], height)
+				return root.Put(entry.hash[:], heightBytes[:])
+			}
+			return putHeaderEntry(root, entry)
+		})
+		require.NoError(t, err)
+
+		return entry.hash
+	}
+
+	only := put("only", 3, false)
+	legacy := put("legacy-root", 4, true)
+	put("first", 5, false)
+	put("second", 5, true)
+
+	require.NoError(t, hIndex.setTipAtHeight(3))
+	tip, tipHeight, err := hIndex.chainTip()
+	require.NoError(t, err)
+	require.EqualValues(t, 3, tipHeight)
+	require.Equal(t, only, *tip)
+
+	// Legacy root-bucket entries must also be visible to setTipAtHeight.
+	require.NoError(t, hIndex.setTipAtHeight(4))
+	tip, tipHeight, err = hIndex.chainTip()
+	require.NoError(t, err)
+	require.EqualValues(t, 4, tipHeight)
+	require.Equal(t, legacy, *tip)
+
+	err = hIndex.setTipAtHeight(5)
+	require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	require.ErrorContains(t, err, "multiple headers")
+
+	err = hIndex.setTipAtHeight(9)
+	require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	require.ErrorIs(t, err, ErrHeightNotFound)
+
+	// Failed attempts must leave the tip unchanged.
+	_, tipHeight, err = hIndex.chainTip()
+	require.NoError(t, err)
+	require.EqualValues(t, 4, tipHeight)
+}
+
+// TestGetHeaderEntryMalformedBytes ensures getHeaderEntry returns
+// ErrHashNotFound instead of panicking on short hashes or truncated heights.
+func TestGetHeaderEntryMalformedBytes(t *testing.T) {
+	t.Parallel()
+
+	cleanUp, hIndex, err := createTestIndex(t)
+	require.NoError(t, err)
+	defer cleanUp()
+
+	badHash := chainhash.HashH([]byte("bad-height"))
+	require.NoError(t, walletdb.Update(hIndex.db, func(tx walletdb.ReadWriteTx) error {
+		root := tx.ReadWriteBucket(indexBucket)
+		sub, err := root.CreateBucketIfNotExists(badHash[:numSubBucketBytes])
+		if err != nil {
+			return err
+		}
+		return sub.Put(badHash[:], []byte{0x01, 0x02})
+	}))
+
+	require.NoError(t, walletdb.View(hIndex.db, func(tx walletdb.ReadTx) error {
+		root := tx.ReadBucket(indexBucket)
+
+		_, err := getHeaderEntry(root, []byte{0x01})
+		require.ErrorIs(t, err, ErrHashNotFound)
+
+		_, err = getHeaderEntry(root, badHash[:])
+		require.ErrorIs(t, err, ErrHashNotFound)
+
+		return nil
+	}))
 }

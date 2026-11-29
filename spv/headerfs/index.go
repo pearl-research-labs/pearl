@@ -36,7 +36,20 @@ var (
 	// ErrHashNotFound is returned when a specified block hash isn't found
 	// in a target index.
 	ErrHashNotFound = fmt.Errorf("target hash not found in index")
+
+	// ErrHeaderStoreCorrupt is returned when a header file and its index
+	// have an irreconcilable inconsistency and the header store must be
+	// rebuilt from scratch.
+	ErrHeaderStoreCorrupt = errors.New("header store is corrupt")
+
+	// errTipNotFound distinguishes a missing or malformed tip key in the
+	// index bucket from transient database errors.
+	errTipNotFound = errors.New("tip key not found in index")
 )
+
+func corruptErrf(format string, args ...interface{}) error {
+	return fmt.Errorf("%w: %w", ErrHeaderStoreCorrupt, fmt.Errorf(format, args...))
+}
 
 // HeaderType is an enum-like type which defines the various header types that
 // are stored within the index.
@@ -287,6 +300,12 @@ func (h *headerIndex) chainTipWithTx(tx walletdb.ReadTx) (*chainhash.Hash,
 	uint32, error) {
 
 	rootBucket := tx.ReadBucket(indexBucket)
+	if rootBucket == nil {
+		return nil, 0, fmt.Errorf(
+			"%w: bucket %s does not exist", errTipNotFound,
+			indexBucket,
+		)
+	}
 
 	// Based on the specified index type of this instance of the index,
 	// we'll grab the particular key that tracks the chain tip.
@@ -301,8 +320,14 @@ func (h *headerIndex) chainTipWithTx(tx walletdb.ReadTx) (*chainhash.Hash,
 	tipHashBytes := rootBucket.Get(tipKey)
 	if tipHashBytes == nil {
 		return nil, 0, fmt.Errorf(
-			"the key %s does not exist in bucket %s",
-			tipKey, indexBucket,
+			"%w: the key %s does not exist in bucket %s",
+			errTipNotFound, tipKey, indexBucket,
+		)
+	}
+	if len(tipHashBytes) != chainhash.HashSize {
+		return nil, 0, fmt.Errorf(
+			"%w: tip key %s has invalid hash length %d",
+			errTipNotFound, tipKey, len(tipHashBytes),
 		)
 	}
 	tipHeight, err := getHeaderEntry(rootBucket, tipHashBytes)
@@ -397,6 +422,10 @@ func putHeaderEntry(rootBucket walletdb.ReadWriteBucket,
 func getHeaderEntry(rootBucket walletdb.ReadBucket, hashBytes []byte) (uint32,
 	error) {
 
+	if len(hashBytes) < numSubBucketBytes {
+		return 0, ErrHashNotFound
+	}
+
 	subBucket := rootBucket.NestedReadBucket(hashBytes[0:numSubBucketBytes])
 	if subBucket == nil {
 		// Fall back to the old method which will return the
@@ -410,6 +439,9 @@ func getHeaderEntry(rootBucket walletdb.ReadBucket, hashBytes []byte) (uint32,
 		// ErrHashNotFound error if there's no key in the root bucket.
 		return getHeaderEntryFallback(rootBucket, hashBytes)
 	}
+	if len(heightBytes) != 4 {
+		return 0, ErrHashNotFound
+	}
 
 	return binary.BigEndian.Uint32(heightBytes), nil
 }
@@ -422,7 +454,7 @@ func getHeaderEntryFallback(rootBucket walletdb.ReadBucket,
 	hashBytes []byte) (uint32, error) {
 
 	heightBytes := rootBucket.Get(hashBytes)
-	if heightBytes == nil {
+	if len(heightBytes) != 4 {
 		// If the hash wasn't found, then we don't know of this hash
 		// within the index.
 		return 0, ErrHashNotFound
@@ -493,4 +525,112 @@ func deleteHeaderEntries(rootBucket walletdb.ReadWriteBucket,
 	}
 
 	return nil
+}
+
+// forEachEntry calls fn with every hash->height pair in the index, covering
+// both sub-buckets and legacy root-bucket entries. Non-entry keys (such as tip
+// keys) are skipped.
+func forEachEntry(rootBucket walletdb.ReadBucket,
+	fn func(hash chainhash.Hash, height uint32) error) error {
+
+	visit := func(k, v []byte) error {
+		if len(k) != chainhash.HashSize || len(v) != 4 {
+			return nil
+		}
+
+		var hash chainhash.Hash
+		copy(hash[:], k)
+
+		return fn(hash, binary.BigEndian.Uint32(v))
+	}
+
+	return rootBucket.ForEach(func(k, v []byte) error {
+		if v != nil {
+			return visit(k, v)
+		}
+		if subBucket := rootBucket.NestedReadBucket(k); subBucket != nil {
+			return subBucket.ForEach(visit)
+		}
+
+		return nil
+	})
+}
+
+// dropEntriesAbove deletes every index entry strictly above height.
+func dropEntriesAbove(rootBucket walletdb.ReadWriteBucket, height uint32) error {
+	var stale []*chainhash.Hash
+	err := forEachEntry(rootBucket, func(hash chainhash.Hash, at uint32) error {
+		if at > height {
+			h := hash
+			stale = append(stale, &h)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	return deleteHeaderEntries(rootBucket, stale)
+}
+
+// rollbackIndex verifies that tip is indexed at height, drops every entry above
+// height, and moves the tip key to tip.
+func (h *headerIndex) rollbackIndex(tip *chainhash.Hash, height uint32) error {
+	tipKey, err := h.indexType.TipKey()
+	if err != nil {
+		return err
+	}
+
+	return walletdb.Update(h.db, func(tx walletdb.ReadWriteTx) error {
+		rootBucket := tx.ReadWriteBucket(indexBucket)
+
+		indexed, err := getHeaderEntry(rootBucket, tip[:])
+		if err != nil || indexed != height {
+			return corruptErrf("header %v is not indexed at height %d", tip, height)
+		}
+		if err := dropEntriesAbove(rootBucket, height); err != nil {
+			return err
+		}
+
+		return rootBucket.Put(tipKey, tip[:])
+	})
+}
+
+// setTipAtHeight points the tip key at the unique header indexed at height.
+// Multiple headers at height or a missing height indicate index corruption.
+func (h *headerIndex) setTipAtHeight(height uint32) error {
+	tipKey, err := h.indexType.TipKey()
+	if err != nil {
+		return err
+	}
+
+	return walletdb.Update(h.db, func(tx walletdb.ReadWriteTx) error {
+		rootBucket := tx.ReadWriteBucket(indexBucket)
+
+		var tip *chainhash.Hash
+		err := forEachEntry(rootBucket, func(hash chainhash.Hash, at uint32) error {
+			switch {
+			case at != height:
+			case tip != nil && *tip != hash:
+				return corruptErrf(
+					"%v tip at height %d: multiple headers at height %d",
+					h.indexType, height, height,
+				)
+			default:
+				h := hash
+				tip = &h
+			}
+
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if tip == nil {
+			return corruptErrf("%v tip at height %d: %w", h.indexType, height, ErrHeightNotFound)
+		}
+
+		return rootBucket.Put(tipKey, tip[:])
+	})
 }

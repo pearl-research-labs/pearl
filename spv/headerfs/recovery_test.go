@@ -22,6 +22,7 @@ type faultyDB struct {
 	walletdb.DB
 
 	failUpdates bool
+	failViews   bool
 }
 
 // Update implements walletdb.DB, failing if failUpdates is set.
@@ -33,6 +34,17 @@ func (f *faultyDB) Update(fn func(tx walletdb.ReadWriteTx) error,
 	}
 
 	return f.DB.Update(fn, reset)
+}
+
+// View implements walletdb.DB, failing if failViews is set.
+func (f *faultyDB) View(fn func(tx walletdb.ReadTx) error,
+	reset func()) error {
+
+	if f.failViews {
+		return errInjected
+	}
+
+	return f.DB.View(fn, reset)
 }
 
 // newFaultyDB creates a new bdb instance in dir wrapped in a faultyDB.
@@ -255,8 +267,13 @@ func TestReopenReconcilesFile(t *testing.T) {
 	require.NoError(t, err)
 	requireFileLen(t, path, tip, BlockHeaderSize)
 
-	// Now cut the file short of the index tip.
+	// Now cut the file short of the index tip; Pearl recovers in place by
+	// rolling the index back to the surviving header.
 	require.NoError(t, os.Truncate(path, int64(tip)*BlockHeaderSize))
-	_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
-	require.ErrorContains(t, err, "below")
+	reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+	require.NoError(t, err)
+	_, gotTip, err := reopened.ChainTip()
+	require.NoError(t, err)
+	require.Equal(t, tip-1, gotTip)
+	requireFileLen(t, path, tip-1, BlockHeaderSize)
 }

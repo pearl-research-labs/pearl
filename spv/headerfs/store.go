@@ -2,6 +2,7 @@ package headerfs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,12 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
+)
+
+// Names of the flat header files in a chain service data directory.
+const (
+	BlockHeadersFileName     = "block_headers.bin"
+	RegFilterHeadersFileName = "reg_filter_headers.bin"
 )
 
 // BlockStamp represents a block, identified by its height and time stamp in
@@ -237,38 +244,20 @@ func (h *headerFile) truncateReopen(newSize int64) error {
 	return openErr
 }
 
-// reconcileFile ensures the flat file holds exactly the headers up to and
-// including tipHeight, the tip recorded by the index. Since the file is always
-// written before the index and the index is always rolled back before the
-// file, the file can only be longer than the index tip (never shorter), and
-// any excess, including a partially written trailing record, is truncated
-// away. A file shorter than the index tip can't be repaired here, so an error
-// is returned instead.
-func (h *headerFile) reconcileFile(tipHeight uint32,
-	headerType HeaderType) error {
+// classifyHeaderReadErr marks EOF and deserialization failures during startup
+// reconciliation as ErrHeaderStoreCorrupt while leaving transient OS I/O errors
+// unwrapped so callers can retry instead of wiping sync state.
+func classifyHeaderReadErr(height uint32, err error) error {
+	var notFound *ErrHeaderNotFound
+	if errors.As(err, &notFound) {
+		if errors.Is(notFound.error, io.EOF) || errors.Is(notFound.error, io.ErrUnexpectedEOF) {
+			return corruptErrf("block header %d: %w", height, err)
+		}
 
-	headerTypeSize, err := headerType.Size()
-	if err != nil {
-		return err
-	}
-	wantSize := (int64(tipHeight) + 1) * int64(headerTypeSize)
-
-	fileSize, err := h.size()
-	if err != nil {
 		return err
 	}
 
-	switch {
-	case fileSize < wantSize:
-		return fmt.Errorf("header file size %d is below the %d bytes "+
-			"required by the index tip at height %d",
-			fileSize, wantSize, tipHeight)
-
-	case fileSize > wantSize:
-		return h.truncateToSize(wantSize)
-	}
-
-	return nil
+	return corruptErrf("block header %d: %w", height, err)
 }
 
 // headerStore combines a on-disk set of headers within a flat file in addition
@@ -297,9 +286,9 @@ func newHeaderStore(db walletdb.DB, filePath string,
 	var flatFileName string
 	switch hType {
 	case Block:
-		flatFileName = "block_headers.bin"
+		flatFileName = BlockHeadersFileName
 	case RegularFilter:
-		flatFileName = "reg_filter_headers.bin"
+		flatFileName = RegFilterHeadersFileName
 	default:
 		return nil, fmt.Errorf("unrecognized filter type: %v", hType)
 	}
@@ -319,6 +308,7 @@ func newHeaderStore(db walletdb.DB, filePath string,
 	// have random access into the flat files.
 	index, err := newHeaderIndex(db, hType)
 	if err != nil {
+		_ = file.Close()
 		return nil, err
 	}
 
@@ -345,17 +335,15 @@ var _ BlockHeaderStore = (*blockHeaderStore)(nil)
 // parameters for the target chain. These parameters are required as if this is
 // the initial start up of the blockHeaderStore, then the initial genesis
 // header will need to be inserted.
+//
+// A file and index that disagree on the tip are reconciled by trimming
+// whichever is ahead. Unrecoverable on-disk inconsistency returns an error
+// wrapping ErrHeaderStoreCorrupt; transient OS or database errors are returned
+// unwrapped.
 func NewBlockHeaderStore(filePath string, db walletdb.DB,
-	netParams *chaincfg.Params) (BlockHeaderStore, error) {
+	netParams *chaincfg.Params) (_ BlockHeaderStore, err error) {
 
 	hStore, err := newHeaderStore(db, filePath, Block)
-	if err != nil {
-		return nil, err
-	}
-
-	// With the header store created, we'll fetch the file size to see if
-	// we need to initialize it with the first header or not.
-	fileInfo, err := hStore.file.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -364,9 +352,35 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 		headerStore: hStore,
 	}
 
-	// If the size of the file is zero, then this means that we haven't yet
-	// written the initial genesis header to disk, so we'll do so now.
-	if fileInfo.Size() == 0 {
+	// Release the file handle on constructor failure so callers on Windows can
+	// move or remove the file immediately.
+	defer func() {
+		if err != nil {
+			_ = bhs.file.Close()
+		}
+	}()
+
+	fileSize, err := bhs.size()
+	if err != nil {
+		return nil, err
+	}
+
+	// If the file holds no complete header (empty or partial genesis), reset to
+	// genesis and clear any stale index entries that would point past EOF.
+	if fileSize < BlockHeaderSize {
+		if fileSize > 0 {
+			if err := bhs.truncateToSize(0); err != nil {
+				return nil, err
+			}
+		}
+
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return dropEntriesAbove(tx.ReadWriteBucket(indexBucket), 0)
+		})
+		if err != nil {
+			return nil, err
+		}
+
 		genesisHeader := BlockHeader{
 			BlockHeader: netParams.GenesisBlock.BlockHeader(),
 			Height:      0,
@@ -378,21 +392,64 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 		return bhs, nil
 	}
 
-	// As a final initialization step (if this isn't the first time), we'll
-	// ensure that the header tip within the flat files, is in sync with
-	// out database index.
-	_, tipHeight, err := bhs.chainTip()
-	if err != nil {
-		return nil, err
-	}
-
-	// Truncate any bytes in the file beyond the index tip, as the file is
-	// always written before the index.
-	if err := bhs.reconcileFile(tipHeight, bhs.indexType); err != nil {
+	if err := bhs.reconcile(); err != nil {
 		return nil, err
 	}
 
 	return bhs, nil
+}
+
+// reconcile aligns the block header flat file and bbolt index on startup.
+func (h *blockHeaderStore) reconcile() error {
+	fileSize, err := h.size()
+	if err != nil {
+		return err
+	}
+	numHeaders := uint32(fileSize / BlockHeaderSize)
+	if numHeaders == 0 {
+		return corruptErrf("block header file has no complete headers (%d bytes)", fileSize)
+	}
+
+	tipHash, tipHeight, err := h.chainTip()
+	if errors.Is(err, errTipNotFound) || errors.Is(err, ErrHeightNotFound) {
+		return corruptErrf("block header index: %w", err)
+	}
+	if err != nil {
+		return err
+	}
+
+	fileHeight := numHeaders - 1
+	targetHeight := min(fileHeight, tipHeight)
+	wantSize := (int64(targetHeight) + 1) * BlockHeaderSize
+
+	// Trim any trailing partial bytes and unindexed records in one truncation so
+	// Windows only runs a single close/truncate/reopen cycle.
+	if fileSize > wantSize {
+		if err := h.truncateToSize(wantSize); err != nil {
+			return err
+		}
+	}
+
+	latest, err := h.readHeader(targetHeight)
+	if err != nil {
+		return classifyHeaderReadErr(targetHeight, err)
+	}
+	latestHash := latest.BlockHash()
+
+	switch {
+	case targetHeight < tipHeight:
+		// Recover pre-existing stores whose flat file lost its tail relative to
+		// the committed index without forcing a full resync.
+		return h.rollbackIndex(&latestHash, targetHeight)
+
+	case !tipHash.IsEqual(&latestHash):
+		return corruptErrf(
+			"block header %d (%v) does not match index tip %v",
+			targetHeight, &latestHash, tipHash,
+		)
+	}
+
+	return nil
 }
 
 // FetchHeader attempts to retrieve a block header determined by the passed
@@ -863,18 +920,17 @@ var _ FilterHeaderStore = (*filterHeaderStore)(nil)
 // parameters are required as if this is the initial start up of the
 // FilterHeaderStore, then the initial genesis filter header will need to be
 // inserted.
+//
+// A file and index that disagree on the tip are reconciled by trimming
+// whichever is ahead, and clamping against the block header tip when present.
+// Unrecoverable on-disk inconsistency returns an error wrapping
+// ErrHeaderStoreCorrupt; transient OS or database errors are returned
+// unwrapped.
 func NewFilterHeaderStore(filePath string, db walletdb.DB,
 	filterType HeaderType, netParams *chaincfg.Params,
-	headerStateAssertion *FilterHeader) (FilterHeaderStore, error) {
+	headerStateAssertion *FilterHeader) (_ FilterHeaderStore, err error) {
 
 	fStore, err := newHeaderStore(db, filePath, filterType)
-	if err != nil {
-		return nil, err
-	}
-
-	// With the header store created, we'll fetch the fiie size to see if
-	// we need to initialize it with the first header or not.
-	fileInfo, err := fStore.file.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -883,12 +939,33 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 		fStore,
 	}
 
-	// TODO(roasbeef): also reconsile with block header state due to way
-	// roll back works atm
+	// Release the file handle on constructor failure so callers on Windows can
+	// move or remove the file immediately.
+	defer func() {
+		if err != nil {
+			_ = fhs.file.Close()
+		}
+	}()
 
-	// If the size of the file is zero, then this means that we haven't yet
-	// written the initial genesis header to disk, so we'll do so now.
-	if fileInfo.Size() == 0 {
+	headerSize, err := filterType.Size()
+	if err != nil {
+		return nil, err
+	}
+
+	fileSize, err := fhs.size()
+	if err != nil {
+		return nil, err
+	}
+
+	// If the file holds no complete header (empty or partial genesis), reset to
+	// genesis.
+	if fileSize < int64(headerSize) {
+		if fileSize > 0 {
+			if err := fhs.truncateToSize(0); err != nil {
+				return nil, err
+			}
+		}
+
 		var genesisFilterHash chainhash.Hash
 		switch filterType {
 		case RegularFilter:
@@ -923,6 +1000,13 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 		return fhs, nil
 	}
 
+	// Reconcile the flat file against the index before checking
+	// headerStateAssertion so orphaned bytes past the tip cannot trigger a
+	// spurious reset.
+	if err := fhs.reconcile(db, headerSize); err != nil {
+		return nil, err
+	}
+
 	// If we have a state assertion then we'll check it now to see if we
 	// need to modify our filter header files before we proceed.
 	if headerStateAssertion != nil {
@@ -942,20 +1026,91 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 		}
 	}
 
-	// As a final initialization step, we'll ensure that the header tip
-	// within the flat files, is in sync with out database index.
-	_, tipHeight, err := fhs.chainTip()
-	if err != nil {
-		return nil, err
-	}
-
-	// Truncate any bytes in the file beyond the index tip, as the file is
-	// always written before the index.
-	if err := fhs.reconcileFile(tipHeight, fhs.indexType); err != nil {
-		return nil, err
-	}
-
 	return fhs, nil
+}
+
+// reconcile aligns the filter header flat file and index on startup, ensuring
+// the filter tip never exceeds the block header tip when one is present.
+func (f *filterHeaderStore) reconcile(db walletdb.DB, headerSize int) error {
+	fileSize, err := f.size()
+	if err != nil {
+		return err
+	}
+	numHeaders := uint32(fileSize / int64(headerSize))
+	if numHeaders == 0 {
+		return corruptErrf("filter header file has no complete headers (%d bytes)", fileSize)
+	}
+
+	fileHeight := numHeaders - 1
+	blockIndex := &headerIndex{db: db, indexType: Block}
+
+	var (
+		targetHeight uint32
+		updateTip    bool
+	)
+
+	_, tipHeight, err := f.chainTip()
+	switch {
+	case errors.Is(err, ErrHeightNotFound):
+		// The block index dropped the block that regFilterTip pointed to. Clamp
+		// to the lower of the filter file and the surviving block tip.
+		_, blockHeight, blockErr := blockIndex.chainTip()
+		if errors.Is(blockErr, errTipNotFound) || errors.Is(blockErr, ErrHeightNotFound) {
+			return corruptErrf("block header index: %w", blockErr)
+		}
+		if blockErr != nil {
+			return blockErr
+		}
+		targetHeight = min(fileHeight, blockHeight)
+		updateTip = true
+
+	case errors.Is(err, errTipNotFound):
+		return corruptErrf("filter header index: %w", err)
+
+	case err != nil:
+		return err
+
+	default:
+		targetHeight = tipHeight
+		// Filter headers cannot remain ahead of the block header tip (for
+		// example if stale index entries survived above blockTip).
+		_, blockHeight, blockErr := blockIndex.chainTip()
+		switch {
+		case blockErr == nil:
+			if targetHeight > blockHeight {
+				targetHeight = blockHeight
+				updateTip = true
+			}
+		case errors.Is(blockErr, errTipNotFound):
+			// Standalone filter store with no block tip recorded yet.
+		case errors.Is(blockErr, ErrHeightNotFound):
+			return corruptErrf("block header index: %w", blockErr)
+		default:
+			return blockErr
+		}
+
+		if fileHeight < targetHeight {
+			targetHeight = fileHeight
+			updateTip = true
+		}
+	}
+
+	// Update the index before truncating the file so a crash in between leaves
+	// the file longer than the index rather than shorter.
+	if updateTip {
+		if err := f.setTipAtHeight(targetHeight); err != nil {
+			return err
+		}
+	}
+
+	wantSize := (int64(targetHeight) + 1) * int64(headerSize)
+	if fileSize > wantSize {
+		if err := f.truncateToSize(wantSize); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // maybeResetHeaderState will reset the header state if the header assertion
@@ -969,7 +1124,10 @@ func (f *filterHeaderStore) maybeResetHeaderState(
 	assertedHeader, err := f.FetchHeaderByHeight(
 		headerStateAssertion.Height,
 	)
-	if _, ok := err.(*ErrHeaderNotFound); ok {
+	var notFound *ErrHeaderNotFound
+	if errors.As(err, &notFound) &&
+		(errors.Is(notFound.error, io.EOF) || errors.Is(notFound.error, io.ErrUnexpectedEOF)) {
+
 		return false, nil
 	}
 	if err != nil {

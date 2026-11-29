@@ -3,6 +3,7 @@ package headerfs
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"io/ioutil"
 	"math"
 	"math/rand"
@@ -753,6 +754,437 @@ func TestWriteHeadersSyncsBeforeIndexCommit(t *testing.T) {
 
 		require.NoError(t, fhs.WriteHeaders(chain...))
 		require.Equal(t, 1, syncs)
+	})
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+
+	return info.Size()
+}
+
+// resize cuts -delta bytes off the end of path, or appends delta junk bytes.
+func resize(t *testing.T, path string, delta int64) {
+	t.Helper()
+
+	if delta <= 0 {
+		require.NoError(t, os.Truncate(path, fileSize(t, path)+delta))
+		return
+	}
+
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	require.NoError(t, err)
+	defer f.Close()
+	_, err = f.Write(bytes.Repeat([]byte{0xab}, int(delta)))
+	require.NoError(t, err)
+}
+
+// preloadBlockIndex inserts block index entries that filter headers reference.
+func preloadBlockIndex(t *testing.T, db walletdb.DB, chain []FilterHeader) {
+	t.Helper()
+
+	batch := headerBatch{{hash: *chaincfg.SimNetParams.GenesisHash}}
+	for _, header := range chain {
+		batch = append(batch, header.toIndexEntry())
+	}
+	blockIndex := &headerIndex{db: db, indexType: Block}
+	require.NoError(t, blockIndex.addHeaders(batch))
+}
+
+// TestBlockHeaderStoreReconcile covers reopening block header stores whose flat
+// file and index disagree after a crash or incomplete write.
+func TestBlockHeaderStoreReconcile(t *testing.T) {
+	t.Parallel()
+
+	const numHeaders = 10
+
+	tests := []struct {
+		name       string
+		delta      int64
+		wantHeight uint32
+	}{
+		{"consistent", 0, numHeaders},
+		{"index ahead of file", -3 * BlockHeaderSize, numHeaders - 3},
+		{"short file with partial trailing record", -3*BlockHeaderSize + BlockHeaderSize/2, numHeaders - 3},
+		{"file ahead of index", 2 * BlockHeaderSize, numHeaders},
+		{"file ahead with partial trailing record", 2*BlockHeaderSize + BlockHeaderSize/2, numHeaders},
+		{"file empty", -(numHeaders + 1) * BlockHeaderSize, 0},
+		{"partial genesis header", -(numHeaders+1)*BlockHeaderSize + BlockHeaderSize/2, 0},
+		{"partial trailing record", BlockHeaderSize / 2, numHeaders},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			cleanUp, db, dir, bhs, err := createTestBlockHeaderStore()
+			require.NoError(t, err)
+			defer cleanUp()
+
+			chain := createTestBlockHeaderChain(numHeaders + 2)
+			require.NoError(t, bhs.WriteHeaders(chain[:numHeaders]...))
+			require.NoError(t, bhs.file.Close())
+
+			path := filepath.Join(dir, BlockHeadersFileName)
+			resize(t, path, test.delta)
+
+			store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.(*blockHeaderStore).file.Close() })
+
+			_, tipHeight, err := store.ChainTip()
+			require.NoError(t, err)
+			require.Equal(t, test.wantHeight, tipHeight)
+			require.EqualValues(t, (test.wantHeight+1)*BlockHeaderSize, fileSize(t, path))
+
+			for _, header := range chain[test.wantHeight:] {
+				hash := header.BlockHash()
+				_, err := store.HeightFromHash(&hash)
+				require.ErrorIs(t, err, ErrHashNotFound)
+			}
+
+			// The recovered store must accept subsequent headers and stay connected.
+			require.NoError(t, store.WriteHeaders(chain[test.wantHeight:]...))
+			_, tipHeight, err = store.ChainTip()
+			require.NoError(t, err)
+			require.EqualValues(t, numHeaders+2, tipHeight)
+			require.NoError(t, store.(*blockHeaderStore).CheckConnectivity())
+		})
+	}
+}
+
+// TestFilterHeaderStoreReconcile covers reopening filter header stores whose
+// flat file, filter tip, and block tip disagree.
+func TestFilterHeaderStoreReconcile(t *testing.T) {
+	t.Parallel()
+
+	const numHeaders = 10
+
+	tests := []struct {
+		name       string
+		delta      int64
+		wantHeight uint32
+	}{
+		{"consistent", 0, numHeaders},
+		{"index ahead of file", -3 * RegularFilterHeaderSize, numHeaders - 3},
+		{"file ahead of index", 2 * RegularFilterHeaderSize, numHeaders},
+		{"file ahead with partial trailing record", 2*RegularFilterHeaderSize + RegularFilterHeaderSize/2, numHeaders},
+		{"partial genesis header", -(numHeaders+1)*RegularFilterHeaderSize + RegularFilterHeaderSize/2, 0},
+		{"partial trailing record", RegularFilterHeaderSize / 2, numHeaders},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			cleanUp, db, dir, fhs, err := createTestFilterHeaderStore()
+			require.NoError(t, err)
+			defer cleanUp()
+
+			chain := createTestFilterHeaderChain(numHeaders)
+			preloadBlockIndex(t, db, chain)
+			require.NoError(t, fhs.WriteHeaders(chain...))
+			genesis, err := fhs.FetchHeaderByHeight(0)
+			require.NoError(t, err)
+			require.NoError(t, fhs.(*filterHeaderStore).file.Close())
+
+			path := filepath.Join(dir, RegFilterHeadersFileName)
+			resize(t, path, test.delta)
+
+			store, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.(*filterHeaderStore).file.Close() })
+
+			wantTip := *genesis
+			if test.wantHeight > 0 {
+				wantTip = chain[test.wantHeight-1].FilterHash
+			}
+			tip, tipHeight, err := store.ChainTip()
+			require.NoError(t, err)
+			require.Equal(t, test.wantHeight, tipHeight)
+			require.Equal(t, wantTip, *tip)
+			require.EqualValues(t, (test.wantHeight+1)*RegularFilterHeaderSize, fileSize(t, path))
+
+			require.NoError(t, store.WriteHeaders(chain[test.wantHeight:]...))
+			tip, _, err = store.ChainTip()
+			require.NoError(t, err)
+			require.Equal(t, chain[numHeaders-1].FilterHash, *tip)
+		})
+	}
+
+	t.Run("tip ahead of block tip with stale index entries", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, db, dir, fhs, err := createTestFilterHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		chain := createTestFilterHeaderChain(numHeaders)
+		preloadBlockIndex(t, db, chain)
+		require.NoError(t, fhs.WriteHeaders(chain...))
+		require.NoError(t, fhs.(*filterHeaderStore).file.Close())
+
+		// Move blockTip back to height 6 while leaving heights 7..10 in indexBucket
+		// so fhs.chainTip() still resolves regFilterTip to height 10.
+		const blockTipHeight = 6
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.ReadWriteBucket(indexBucket).Put(blockTip, chain[blockTipHeight-1].HeaderHash[:])
+		})
+		require.NoError(t, err)
+
+		store, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.(*filterHeaderStore).file.Close() })
+
+		tip, tipHeight, err := store.ChainTip()
+		require.NoError(t, err)
+		require.EqualValues(t, blockTipHeight, tipHeight)
+		require.Equal(t, chain[blockTipHeight-1].FilterHash, *tip)
+		path := filepath.Join(dir, RegFilterHeadersFileName)
+		require.EqualValues(t, (blockTipHeight+1)*RegularFilterHeaderSize, fileSize(t, path))
+	})
+
+	t.Run("state assertion ignores unindexed trailing filter header", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, db, dir, fhs, err := createTestFilterHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		const indexedHeight = 5
+		chain := createTestFilterHeaderChain(indexedHeight)
+		preloadBlockIndex(t, db, chain)
+		require.NoError(t, fhs.WriteHeaders(chain...))
+		require.NoError(t, fhs.(*filterHeaderStore).file.Close())
+
+		// Append one unindexed record at height 6 that disagrees with the assertion.
+		path := filepath.Join(dir, RegFilterHeadersFileName)
+		resize(t, path, RegularFilterHeaderSize)
+
+		assertion := &FilterHeader{
+			Height:     indexedHeight + 1,
+			FilterHash: chainhash.Hash{0x01},
+		}
+		store, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, assertion)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.(*filterHeaderStore).file.Close() })
+
+		// Reconciliation must have trimmed the unindexed height before the
+		// assertion ran, so the store remains at indexedHeight instead of resetting.
+		tip, tipHeight, err := store.ChainTip()
+		require.NoError(t, err)
+		require.EqualValues(t, indexedHeight, tipHeight)
+		require.Equal(t, chain[indexedHeight-1].FilterHash, *tip)
+		require.EqualValues(t, (indexedHeight+1)*RegularFilterHeaderSize, fileSize(t, path))
+	})
+}
+
+// TestHeaderStoreCorrupt verifies that irreconcilable on-disk inconsistencies
+// return ErrHeaderStoreCorrupt without panicking.
+func TestHeaderStoreCorrupt(t *testing.T) {
+	t.Parallel()
+
+	newBlockStore := func(t *testing.T) (walletdb.DB, string) {
+		cleanUp, db, dir, bhs, err := createTestBlockHeaderStore()
+		require.NoError(t, err)
+		t.Cleanup(cleanUp)
+
+		require.NoError(t, bhs.WriteHeaders(createTestBlockHeaderChain(5)...))
+		require.NoError(t, bhs.file.Close())
+
+		return db, dir
+	}
+
+	t.Run("block header index lost", func(t *testing.T) {
+		t.Parallel()
+
+		db, dir := newBlockStore(t)
+		err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.DeleteTopLevelBucket(indexBucket)
+		})
+		require.NoError(t, err)
+
+		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+
+	t.Run("block header tip differs from the file", func(t *testing.T) {
+		t.Parallel()
+
+		db, dir := newBlockStore(t)
+		path := filepath.Join(dir, BlockHeadersFileName)
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		data[len(data)-1] ^= 0xff
+		require.NoError(t, os.WriteFile(path, data, 0o644))
+
+		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+
+	t.Run("short block file with corrupt surviving header", func(t *testing.T) {
+		t.Parallel()
+
+		db, dir := newBlockStore(t)
+		path := filepath.Join(dir, BlockHeadersFileName)
+		resize(t, path, -2*BlockHeaderSize)
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		data[len(data)-1] ^= 0xff
+		require.NoError(t, os.WriteFile(path, data, 0o644))
+
+		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+
+	t.Run("corrupt short tip hash bytes do not panic", func(t *testing.T) {
+		t.Parallel()
+
+		db, dir := newBlockStore(t)
+		err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.ReadWriteBucket(indexBucket).Put(blockTip, []byte{0x01})
+		})
+		require.NoError(t, err)
+
+		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+
+	t.Run("filter header tip lost", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, db, dir, fhs, err := createTestFilterHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		chain := createTestFilterHeaderChain(5)
+		preloadBlockIndex(t, db, chain)
+		require.NoError(t, fhs.WriteHeaders(chain...))
+		require.NoError(t, fhs.(*filterHeaderStore).file.Close())
+
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.ReadWriteBucket(indexBucket).Delete(regFilterTip)
+		})
+		require.NoError(t, err)
+
+		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+}
+
+// TestHeaderStoreTransientErrorsNotCorrupt verifies that OS and database errors
+// during startup reconciliation are never misclassified as ErrHeaderStoreCorrupt.
+func TestHeaderStoreTransientErrorsNotCorrupt(t *testing.T) {
+	t.Parallel()
+
+	t.Run("closed db on block store open", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, db, dir, bhs, err := createTestBlockHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		require.NoError(t, bhs.WriteHeaders(createTestBlockHeaderChain(3)...))
+		require.NoError(t, bhs.file.Close())
+		require.NoError(t, db.Close())
+
+		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+
+	t.Run("os truncate error during block reconcile", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, _, dir, bhs, err := createTestBlockHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		require.NoError(t, bhs.WriteHeaders(createTestBlockHeaderChain(3)...))
+		path := filepath.Join(dir, BlockHeadersFileName)
+		resize(t, path, BlockHeaderSize/2)
+
+		osErr := errors.New("sharing violation")
+		bhs.truncateByPath = true
+		bhs.truncatePath = func(string, int64) error { return osErr }
+
+		err = bhs.reconcile()
+		require.ErrorIs(t, err, osErr)
+		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+
+	t.Run("os truncate error during filter reconcile", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, db, dir, store, err := createTestFilterHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		fhs := store.(*filterHeaderStore)
+		chain := createTestFilterHeaderChain(3)
+		preloadBlockIndex(t, db, chain)
+		require.NoError(t, fhs.WriteHeaders(chain...))
+		path := filepath.Join(dir, RegFilterHeadersFileName)
+		resize(t, path, RegularFilterHeaderSize/2)
+
+		osErr := errors.New("sharing violation")
+		fhs.truncateByPath = true
+		fhs.truncatePath = func(string, int64) error { return osErr }
+
+		err = fhs.reconcile(db, RegularFilterHeaderSize)
+		require.ErrorIs(t, err, osErr)
+		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+
+	t.Run("transient db view error on open", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+		bhs, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		require.NoError(t, bhs.WriteHeaders(createTestBlockHeaderChain(3)...))
+		require.NoError(t, bhs.(*blockHeaderStore).file.Close())
+
+		fhs, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.NoError(t, err)
+		require.NoError(t, fhs.(*filterHeaderStore).file.Close())
+
+		db.failViews = true
+		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.ErrorIs(t, err, errInjected)
+		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
+
+		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.ErrorIs(t, err, errInjected)
+		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
+		db.failViews = false
+	})
+
+	t.Run("non-EOF read error during block reconcile", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, _, _, bhs, err := createTestBlockHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		require.NoError(t, bhs.WriteHeaders(createTestBlockHeaderChain(3)...))
+
+		ioErr := errors.New("disk I/O error")
+		bhs.file = &mockFile{
+			File: bhs.file.(*os.File),
+			readAtFn: func([]byte, int64) (int, error) {
+				return 0, ioErr
+			},
+		}
+
+		err = bhs.reconcile()
+		require.Error(t, err)
+		require.ErrorContains(t, err, ioErr.Error())
+		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
 	})
 }
 

@@ -405,9 +405,18 @@ func BenchmarkHeaderStoreAppendRaw(b *testing.B) {
 // Truncate methods.
 type mockFile struct {
 	*os.File
-	writeFn func([]byte, File) (int, error)
-	syncFn  func() error
-	truncFn func(int64, string) error
+	writeFn  func([]byte, File) (int, error)
+	syncFn   func() error
+	truncFn  func(int64, string) error
+	readAtFn func([]byte, int64) (int, error)
+}
+
+// ReadAt implements io.ReaderAt for mockFile.
+func (m *mockFile) ReadAt(p []byte, off int64) (int, error) {
+	if m.readAtFn != nil {
+		return m.readAtFn(p, off)
+	}
+	return m.File.ReadAt(p, off)
 }
 
 // Write implements the Write method for FileInterface.
