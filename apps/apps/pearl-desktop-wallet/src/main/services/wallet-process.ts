@@ -15,6 +15,7 @@ const STOP_TIMEOUT_MS = 10_000;
 const FORCE_STOP_TIMEOUT_MS = 7_000;
 // Bounds each OS-level fallback stage (SIGTERM/taskkill, then SIGKILL) so quit cannot hang on a wedged daemon.
 const SIGNAL_TIMEOUT_MS = 5_000;
+const LSOF_TIMEOUT_MS = SIGNAL_TIMEOUT_MS;
 
 const binaryNameMap: Record<string, Record<string, string>> = {
   win32: {
@@ -31,6 +32,62 @@ const binaryNameMap: Record<string, Record<string, string>> = {
   },
 };
 
+// OS and lsof truncate process command names (9 chars in older lsof, 15 on Linux, 16 on macOS).
+// Require at least 9 chars matching the shipped daemon binary prefix so standalone `oyster` or `oystercli` cannot match.
+function isDaemonCommand(command: string, binaryName: string): boolean {
+  const minLen = Math.min(binaryName.length, 9);
+  return command.length >= minLen && binaryName.startsWith(command);
+}
+
+// Parse `lsof -nP -iTCP:<port> -sTCP:LISTEN -F pcu` records and fail closed unless command, UID, and PID prove
+// this user's daemon binary is listening on the port.
+function parseLsofListeningDaemonPids(
+  output: string,
+  binaryName: string,
+  expectedUid: number,
+  selfPid: number
+): number[] {
+  const found: number[] = [];
+  let pid: number | null = null;
+  let command: string | null = null;
+  let uid: number | null = null;
+
+  const flush = () => {
+    if (
+      pid !== null &&
+      pid !== selfPid &&
+      command !== null &&
+      uid === expectedUid &&
+      isDaemonCommand(command, binaryName)
+    ) {
+      found.push(pid);
+    }
+  };
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    if (!rawLine) {
+      continue;
+    }
+    const field = rawLine[0];
+    const value = rawLine.slice(1);
+    if (field === 'p') {
+      flush();
+      const parsed = /^\d+$/.test(value) ? Number(value) : NaN;
+      pid = Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+      command = null;
+      uid = null;
+    } else if (field === 'c') {
+      command = value;
+    } else if (field === 'u') {
+      const parsed = /^\d+$/.test(value) ? Number(value) : NaN;
+      uid = Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+    }
+  }
+  flush();
+
+  return Array.from(new Set(found));
+}
+
 interface WalletProcessConfig {
   dataDir: string;
   rpcUser: string;
@@ -44,8 +101,10 @@ class WalletProcess {
   private stopping: { proc: ChildProcess; promise: Promise<void> } | null = null;
   // Incremented on every stop() so an in-flight start() aborts instead of spawning an orphaned daemon.
   private stopGeneration = 0;
+  private activeStartToken = 0;
   private isStarting = false;
-  private cancelPreSpawnWait: (() => void) | null = null;
+  private preSpawnAbort: AbortController | null = null;
+  private preSpawnDone: Promise<void> | null = null;
   private cancelStartupPolling: ((rejectStart: boolean) => void) | null = null;
   private setupChild: ChildProcess | null = null;
   private setupFile: string | null = null;
@@ -293,7 +352,26 @@ class WalletProcess {
     }
 
     const startGeneration = this.stopGeneration;
+    const startToken = ++this.activeStartToken;
     this.isStarting = true;
+
+    const preSpawnAbort = new AbortController();
+    this.preSpawnAbort = preSpawnAbort;
+    let resolvePreSpawn!: () => void;
+    const preSpawnDone = new Promise<void>(resolve => {
+      resolvePreSpawn = resolve;
+    });
+    this.preSpawnDone = preSpawnDone;
+
+    const finishPreSpawn = () => {
+      if (this.preSpawnAbort === preSpawnAbort) {
+        this.preSpawnAbort = null;
+      }
+      if (this.preSpawnDone === preSpawnDone) {
+        this.preSpawnDone = null;
+      }
+      resolvePreSpawn();
+    };
 
     try {
       const binaryPath = this.getBinaryPath();
@@ -303,26 +381,30 @@ class WalletProcess {
       }
 
       try {
-        await this.killExistingWalletProcesses();
+        await this.killExistingWalletProcesses(startGeneration, preSpawnAbort.signal);
       } catch { }
 
-      if (this.stopGeneration !== startGeneration) {
+      if (this.stopGeneration !== startGeneration || preSpawnAbort.signal.aborted) {
         throw new Error('Wallet start cancelled');
       }
 
       await new Promise<void>(resolve => {
-        const finish = () => {
+        if (preSpawnAbort.signal.aborted) {
+          resolve();
+          return;
+        }
+        const onAbort = () => {
           clearTimeout(timer);
-          if (this.cancelPreSpawnWait === finish) {
-            this.cancelPreSpawnWait = null;
-          }
           resolve();
         };
-        const timer = setTimeout(finish, 500);
-        this.cancelPreSpawnWait = finish;
+        const timer = setTimeout(() => {
+          preSpawnAbort.signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, 500);
+        preSpawnAbort.signal.addEventListener('abort', onAbort, { once: true });
       });
 
-      if (this.stopGeneration !== startGeneration) {
+      if (this.stopGeneration !== startGeneration || preSpawnAbort.signal.aborted) {
         throw new Error('Wallet start cancelled');
       }
 
@@ -334,6 +416,11 @@ class WalletProcess {
             stdio: ['ignore', 'pipe', 'pipe'],
           });
           this.process = proc;
+          if (this.activeStartToken === startToken) {
+            this.isStarting = false;
+          }
+          // Once the child handle is stored, stop() tracks proc directly instead of pre-spawn cleanup.
+          finishPreSpawn();
 
           let isResolved = false;
           let pollTimer: NodeJS.Timeout | null = null;
@@ -465,8 +552,11 @@ class WalletProcess {
         }
       });
     } finally {
-      this.isStarting = false;
-      this.cancelPreSpawnWait = null;
+      if (this.activeStartToken === startToken) {
+        this.isStarting = false;
+      }
+      // Resolve after clearing isStarting so callers awaiting stop() can call start() immediately.
+      finishPreSpawn();
     }
   }
 
@@ -519,14 +609,15 @@ class WalletProcess {
 
   stop(options: { force?: boolean } = {}): Promise<void> {
     this.stopGeneration++;
-    this.cancelPreSpawnWait?.();
+    this.preSpawnAbort?.abort();
     this.cancelStartupPolling?.(false);
 
     // A process that is still starting up has to be stopped too, or it outlives the app and keeps the wallet files and
     // the RPC port.
     const proc = this.process;
     if (!proc) {
-      return Promise.resolve();
+      // Wait for cancelled pre-spawn cleanup to unwind so isStarting is cleared before stop() resolves.
+      return this.preSpawnDone ?? Promise.resolve();
     }
 
     // Coalesce concurrent callers onto one shutdown; once the first call delivers `stop`, oyster closes its RPC port
@@ -559,9 +650,16 @@ class WalletProcess {
     return promise;
   }
 
-  async killExistingWalletProcesses() {
-    if (process.platform === 'win32') {
+  async killExistingWalletProcesses(startGeneration?: number, signal?: AbortSignal) {
+    if (process.platform === 'win32' || signal?.aborted) {
       // TODO Or: Reap orphaned oyster processes on Windows (e.g. Job Object or port-owner lookup) once verified on native Windows.
+      return;
+    }
+
+    // Refuse to reap if we cannot identify the platform daemon binary or establish current-user ownership.
+    const binaryName = binaryNameMap[process.platform]?.[process.arch];
+    const currentUid = typeof process.getuid === 'function' ? process.getuid() : null;
+    if (!binaryName || currentUid === null) {
       return;
     }
 
@@ -569,48 +667,78 @@ class WalletProcess {
     const pids = await new Promise<number[]>(resolve => {
       let lsofProcess: ChildProcess;
       try {
-        lsofProcess = spawn('lsof', ['-i', `:${rpcPort}`], { stdio: 'pipe' });
+        lsofProcess = spawn('lsof', ['-nP', `-iTCP:${rpcPort}`, '-sTCP:LISTEN', '-F', 'pcu'], {
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
       } catch {
         resolve([]);
         return;
       }
+
+      let settled = false;
       let output = '';
+
+      const stopLsof = () => {
+        if (typeof lsofProcess.kill === 'function' && lsofProcess.exitCode == null && lsofProcess.signalCode == null) {
+          lsofProcess.once('error', () => {});
+          try {
+            lsofProcess.kill('SIGKILL');
+          } catch { }
+        }
+      };
+
+      const finish = (result: number[], killHelper: boolean) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        lsofProcess.off('close', onClose);
+        lsofProcess.off('error', onError);
+        if (killHelper) {
+          stopLsof();
+        }
+        resolve(result);
+      };
+
+      const onAbort = () => finish([], true);
+      const onError = () => finish([], false);
+      const onClose = (code: number | null) => {
+        if (code !== 0 || signal?.aborted) {
+          finish([], false);
+          return;
+        }
+        finish(parseLsofListeningDaemonPids(output, binaryName, currentUid, process.pid), false);
+      };
+
+      const timer = setTimeout(() => {
+        console.warn(`Timed out checking port ${rpcPort} with lsof after ${LSOF_TIMEOUT_MS}ms`);
+        finish([], true);
+      }, LSOF_TIMEOUT_MS);
 
       lsofProcess.stdout?.on('data', data => {
         output += data.toString();
       });
-
-      lsofProcess.once('close', code => {
-        // The shipped daemon binary is named `oyster-<platform>-<arch>`, which
-        // lsof reports (truncated) as `oyster-...` in its COMMAND column. Match on 'oyster'.
-        if (code !== 0 || !output.includes('oyster')) {
-          resolve([]);
-          return;
-        }
-
-        const found: number[] = [];
-        for (const line of output.split('\n')) {
-          if (line.includes('oyster')) {
-            const parts = line.trim().split(/\s+/);
-            const pid = Number(parts[1]);
-            if (Number.isInteger(pid) && pid > 0) {
-              found.push(pid);
-            }
-          }
-        }
-        resolve(found);
-      });
-
-      lsofProcess.once('error', () => {
-        resolve([]);
-      });
+      lsofProcess.once('close', onClose);
+      lsofProcess.once('error', onError);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) {
+        onAbort();
+      }
     });
 
-    if (pids.length > 0) {
-      await terminatePids(pids, SIGNAL_TIMEOUT_MS);
+    if (
+      pids.length === 0 ||
+      signal?.aborted ||
+      (startGeneration !== undefined && this.stopGeneration !== startGeneration)
+    ) {
+      return;
     }
+
+    await terminatePids(pids, SIGNAL_TIMEOUT_MS, undefined, signal);
   }
 }
 
-export { WalletProcess };
+export { WalletProcess, parseLsofListeningDaemonPids };
 export type { WalletProcessConfig };

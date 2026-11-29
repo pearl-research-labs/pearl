@@ -255,8 +255,17 @@ async function shutdownProcess(proc: ChildProcess, options: ShutdownOptions): Pr
 
 // Stray daemons found on the RPC port have no ChildProcess handle or known RPC credentials, so request graceful
 // shutdown with SIGTERM and only escalate surviving PIDs to SIGKILL after timeoutMs.
-async function terminatePids(pids: number[], timeoutMs: number, pollMs: number = 100): Promise<void> {
-  const uniquePids = Array.from(new Set(pids.filter(pid => Number.isInteger(pid) && pid > 0)));
+async function terminatePids(
+  pids: number[],
+  timeoutMs: number,
+  pollMs: number = 100,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) {
+    return;
+  }
+
+  const uniquePids = Array.from(new Set(pids.filter(pid => Number.isInteger(pid) && pid > 0 && pid !== process.pid)));
   if (uniquePids.length === 0) {
     return;
   }
@@ -271,29 +280,60 @@ async function terminatePids(pids: number[], timeoutMs: number, pollMs: number =
     }
   };
 
-  const signalAll = (targets: number[], signal: NodeJS.Signals) => {
-    for (const pid of targets) {
+  const signalled: number[] = [];
+  for (const pid of uniquePids) {
+    try {
+      process.kill(pid, 'SIGTERM');
+      signalled.push(pid);
+    } catch (error) {
+      // Drop ESRCH (already gone) and EPERM/other errors (not killable by this user) so startup does not stall
+      // polling or try SIGKILL on a process we do not own.
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+        console.warn(`Failed to send SIGTERM to process ${pid}: ${errorMessage(error)}`);
+      }
+    }
+  }
+  if (signalled.length === 0 || signal?.aborted) {
+    return;
+  }
+
+  const waitStep = (ms: number): Promise<void> =>
+    new Promise(resolve => {
+      if (signal?.aborted) {
+        resolve();
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener('abort', onAbort, {once: true});
+    });
+
+  const deadline = Date.now() + Math.max(timeoutMs, 0);
+  while (!signal?.aborted && signalled.some(isAlive) && Date.now() < deadline) {
+    await waitStep(Math.min(pollMs, Math.max(deadline - Date.now(), 1)));
+  }
+  if (signal?.aborted) {
+    return;
+  }
+
+  const survivors = signalled.filter(isAlive);
+  if (survivors.length > 0) {
+    console.warn(`Processes ${survivors.join(', ')} did not exit after SIGTERM, killing them`);
+    for (const pid of survivors) {
       try {
-        process.kill(pid, signal);
+        process.kill(pid, 'SIGKILL');
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
-          console.warn(`Failed to send ${signal} to process ${pid}: ${errorMessage(error)}`);
+          console.warn(`Failed to send SIGKILL to process ${pid}: ${errorMessage(error)}`);
         }
       }
     }
-  };
-
-  signalAll(uniquePids, 'SIGTERM');
-
-  const deadline = Date.now() + Math.max(timeoutMs, 0);
-  while (uniquePids.some(isAlive) && Date.now() < deadline) {
-    await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(deadline - Date.now(), 1))));
-  }
-
-  const survivors = uniquePids.filter(isAlive);
-  if (survivors.length > 0) {
-    console.warn(`Processes ${survivors.join(', ')} did not exit after SIGTERM, killing them`);
-    signalAll(survivors, 'SIGKILL');
   }
 }
 
