@@ -222,7 +222,14 @@ Examples:
 
 	if (-not $Version) {
 		Write-InstallLog 'resolving latest release...'
-		$Version = [string](Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest").tag_name
+		# Desktop wallet releases (pearl-wallet-vX.Y.Z) share this repository, so
+		# GitHub's "latest" can point at one of them. Pick the highest vX.Y.Z tag instead.
+		$latest = (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=100").tag_name |
+			Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } |
+			ForEach-Object { [version]$_.Substring(1) } |
+			Sort-Object -Descending | Select-Object -First 1
+		if (-not $latest) { throw 'could not find the latest release (GitHub API rate limit?); pass -Version' }
+		$Version = "v$latest"
 	}
 	if (-not (Test-ReleaseVersion $Version)) {
 		throw "invalid version '$Version' (expected vX.Y.Z)"

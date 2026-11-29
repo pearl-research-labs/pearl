@@ -215,8 +215,18 @@ resolve_latest_version() {
 		"${GITHUB_BASE}/releases/latest") \
 		|| die "failed to resolve latest release from GitHub"
 	version=${url##*/}
-	validate_version "$version" || die "could not parse latest release version from: $url"
-	printf '%s\n' "$version"
+	if validate_version "$version"; then
+		printf '%s\n' "$version"
+		return 0
+	fi
+	# Desktop wallet releases (pearl-wallet-vX.Y.Z) share this repository, so
+	# GitHub's "latest" can point at one of them. Pick the highest vX.Y.Z tag instead.
+	version=$(curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+		"https://api.github.com/repos/${REPO}/releases?per_page=100" |
+		grep -o '"tag_name": *"v[0-9]*\.[0-9]*\.[0-9]*"' | grep -o '[0-9]*\.[0-9]*\.[0-9]*' |
+		sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1) || true
+	[ -n "$version" ] || die "could not find the latest release (GitHub API rate limit?); pass --version"
+	printf 'v%s\n' "$version"
 }
 
 sha256_file() {
