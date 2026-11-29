@@ -629,18 +629,19 @@ func (w *Wallet) disconnectedParentHash(ns walletdb.ReadBucket, client chainConn
 			return nil, err
 		}
 
-		birthday, _, birthdayErr := w.Manager.BirthdayBlock(ns)
+		birthday, verified, birthdayErr := w.Manager.BirthdayBlock(ns)
 		if birthdayErr != nil {
 			return nil, birthdayErr
 		}
 
-		if block.Height > birthday.Height {
-			return nil, fmt.Errorf("cannot resolve parent of block %v at height %d above birthday height %d: %w",
-				block.Hash, block.Height, birthday.Height, err)
+		if !verified || block.Height != birthday.Height || block.Hash != birthday.Hash {
+			return nil, fmt.Errorf(
+				"cannot resolve parent of block %v at height %d (birthday %v at height %d, verified=%t): %w",
+				block.Hash, block.Height, birthday.Hash, birthday.Height, verified, err)
 		}
 
-		// Blocks below the birthday block were never scanned, so the chain's block there is a safe sync point even if
-		// it is not a proven ancestor.
+		// The wallet starts scanning at its verified birthday block, so the chain's block directly below it is a safe
+		// sync point even when the backend no longer has the orphaned header.
 		return client.GetBlockHash(int64(block.Height - 1))
 	}
 

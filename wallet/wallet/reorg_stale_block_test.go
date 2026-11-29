@@ -508,20 +508,29 @@ func TestRollbackToChainUnverifiableAboveTip(t *testing.T) {
 // address manager rewinds below it instead of failing with ErrBlockNotFound at height-1.
 func TestRollbackToChainFirstRecordedBlockReorged(t *testing.T) {
 	tests := []struct {
-		name         string
-		syncedTo     int32
-		coinbaseAt   int32
-		wantBirthday int32
+		name          string
+		firstRecorded int32
+		syncedTo      int32
+		coinbaseAt    int32
+		wantBranch    byte
 	}{{
-		name:         "single block offline reorg",
-		syncedTo:     forkHeight,
-		coinbaseAt:   forkHeight,
-		wantBirthday: forkHeight - 1,
+		name:          "single block offline reorg",
+		firstRecorded: forkHeight,
+		syncedTo:      forkHeight,
+		coinbaseAt:    forkHeight,
+		wantBranch:    sharedBranch,
 	}, {
-		name:         "multi block offline reorg from first recorded block",
-		syncedTo:     forkHeight + 2,
-		coinbaseAt:   forkHeight + 1,
-		wantBirthday: forkHeight - 1,
+		name:          "multi block offline reorg from first recorded block",
+		firstRecorded: forkHeight,
+		syncedTo:      forkHeight + 2,
+		coinbaseAt:    forkHeight + 1,
+		wantBranch:    sharedBranch,
+	}, {
+		name:          "deeper fork rewinds to canonical branch",
+		firstRecorded: forkHeight + 1,
+		syncedTo:      forkHeight + 2,
+		coinbaseAt:    forkHeight + 1,
+		wantBranch:    canonicalBranch,
 	}}
 
 	for _, tt := range tests {
@@ -530,14 +539,14 @@ func TestRollbackToChainFirstRecordedBlockReorged(t *testing.T) {
 			defer cleanup()
 
 			orphan := mineCoinbase(t, w, orphanedBranch, tt.coinbaseAt)
-			syncManagerTo(t, w, orphanedBranch, forkHeight, tt.syncedTo)
+			syncManagerTo(t, w, orphanedBranch, tt.firstRecorded, tt.syncedTo)
 			err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 
 				return w.Manager.SetBirthdayBlock(ns, waddrmgr.BlockStamp{
-					Height:    forkHeight,
-					Hash:      branchHash(orphanedBranch, forkHeight),
-					Timestamp: branchTime(forkHeight),
+					Height:    tt.firstRecorded,
+					Hash:      branchHash(orphanedBranch, tt.firstRecorded),
+					Timestamp: branchTime(tt.firstRecorded),
 				}, true)
 			})
 			require.NoError(t, err)
@@ -545,16 +554,17 @@ func TestRollbackToChainFirstRecordedBlockReorged(t *testing.T) {
 			conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
 			require.NoError(t, w.rollbackToChain(conn))
 
+			wantTarget := tt.firstRecorded - 1
 			assert.False(t, hasStoredCredit(t, w, orphan))
 			assert.Nil(t, txDetails(t, w, orphan.Hash))
-			assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
-			assert.Equal(t, branchHash(sharedBranch, forkHeight-1), w.Manager.SyncedTo().Hash)
+			assert.Equal(t, wantTarget, w.Manager.SyncedTo().Height)
+			assert.Equal(t, branchHash(tt.wantBranch, wantTarget), w.Manager.SyncedTo().Hash)
 
 			err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 				birthday, verified, err := w.Manager.BirthdayBlock(tx.ReadBucket(waddrmgrNamespaceKey))
 				require.NoError(t, err)
-				assert.Equal(t, tt.wantBirthday, birthday.Height)
-				assert.Equal(t, branchHash(sharedBranch, tt.wantBirthday), birthday.Hash)
+				assert.Equal(t, wantTarget, birthday.Height)
+				assert.Equal(t, branchHash(tt.wantBranch, wantTarget), birthday.Hash)
 				assert.True(t, verified)
 
 				return nil
@@ -562,41 +572,87 @@ func TestRollbackToChainFirstRecordedBlockReorged(t *testing.T) {
 			require.NoError(t, err)
 
 			err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-				return w.connectBlock(tx, blockMeta(canonicalBranch, forkHeight))
+				return w.connectBlock(tx, blockMeta(canonicalBranch, tt.firstRecorded))
 			})
 			require.NoError(t, err)
-			assert.Equal(t, forkHeight, w.Manager.SyncedTo().Height)
+			assert.Equal(t, tt.firstRecorded, w.Manager.SyncedTo().Height)
 		})
 	}
 
-	t.Run("gap above birthday fails rollback", func(t *testing.T) {
-		w, cleanup := testWallet(t)
-		defer cleanup()
+	rejectCases := []struct {
+		name       string
+		syncedTo   int32
+		coinbaseAt int32
+		birthday   waddrmgr.BlockStamp
+		verified   bool
+	}{{
+		name:       "gap above birthday fails rollback",
+		syncedTo:   forkHeight + 1,
+		coinbaseAt: forkHeight + 1,
+		birthday: waddrmgr.BlockStamp{
+			Height:    forkHeight - 1,
+			Hash:      branchHash(sharedBranch, forkHeight-1),
+			Timestamp: branchTime(forkHeight - 1),
+		},
+		verified: true,
+	}, {
+		name:       "block below forward-moved birthday fails rollback",
+		syncedTo:   forkHeight + 1,
+		coinbaseAt: forkHeight,
+		birthday: waddrmgr.BlockStamp{
+			Height:    forkHeight + 1,
+			Hash:      branchHash(orphanedBranch, forkHeight+1),
+			Timestamp: branchTime(forkHeight + 1),
+		},
+		verified: true,
+	}, {
+		name:       "unverified birthday fails rollback",
+		syncedTo:   forkHeight,
+		coinbaseAt: forkHeight,
+		birthday: waddrmgr.BlockStamp{
+			Height:    forkHeight,
+			Hash:      branchHash(orphanedBranch, forkHeight),
+			Timestamp: branchTime(forkHeight),
+		},
+		verified: false,
+	}, {
+		name:       "birthday hash mismatch fails rollback",
+		syncedTo:   forkHeight,
+		coinbaseAt: forkHeight,
+		birthday: waddrmgr.BlockStamp{
+			Height:    forkHeight,
+			Hash:      branchHash(canonicalBranch, forkHeight),
+			Timestamp: branchTime(forkHeight),
+		},
+		verified: true,
+	}}
 
-		orphan := mineCoinbase(t, w, orphanedBranch, forkHeight+1)
-		syncManagerTo(t, w, orphanedBranch, forkHeight, forkHeight+1)
-		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, cleanup := testWallet(t)
+			defer cleanup()
 
-			return w.Manager.SetBirthdayBlock(ns, waddrmgr.BlockStamp{
-				Height:    forkHeight - 10,
-				Hash:      branchHash(sharedBranch, forkHeight-10),
-				Timestamp: branchTime(forkHeight - 10),
-			}, true)
+			orphan := mineCoinbase(t, w, orphanedBranch, tc.coinbaseAt)
+			syncManagerTo(t, w, orphanedBranch, forkHeight, tc.syncedTo)
+			err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				return w.Manager.SetBirthdayBlock(ns, tc.birthday, tc.verified)
+			})
+			require.NoError(t, err)
+
+			conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
+			err = w.rollbackToChain(conn)
+			var mgrErr waddrmgr.ManagerError
+			require.ErrorAs(t, err, &mgrErr)
+			assert.Equal(t, waddrmgr.ErrBlockNotFound, mgrErr.ErrorCode)
+
+			assert.True(t, hasStoredCredit(t, w, orphan))
+			assert.NotNil(t, txDetails(t, w, orphan.Hash))
+			assert.Equal(t, tc.syncedTo, w.Manager.SyncedTo().Height)
+			assert.Equal(t, branchHash(orphanedBranch, tc.syncedTo), w.Manager.SyncedTo().Hash)
 		})
-		require.NoError(t, err)
-
-		conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
-		err = w.rollbackToChain(conn)
-		var mgrErr waddrmgr.ManagerError
-		require.ErrorAs(t, err, &mgrErr)
-		assert.Equal(t, waddrmgr.ErrBlockNotFound, mgrErr.ErrorCode)
-
-		assert.True(t, hasStoredCredit(t, w, orphan))
-		assert.NotNil(t, txDetails(t, w, orphan.Hash))
-		assert.Equal(t, forkHeight+1, w.Manager.SyncedTo().Height)
-		assert.Equal(t, branchHash(orphanedBranch, forkHeight+1), w.Manager.SyncedTo().Hash)
-	})
+	}
 
 	t.Run("genesis mismatch fails rollback", func(t *testing.T) {
 		w, cleanup := testWallet(t)
@@ -1150,47 +1206,107 @@ func TestDisconnectFirstRecordedBlock(t *testing.T) {
 		assertBirthdayAt(t, w, sharedBranch, forkHeight-10)
 	})
 
-	for _, shape := range notFoundShapes {
-		t.Run("header unavailable above birthday fails ("+shape.name+")", func(t *testing.T) {
-			w, cleanup := testWallet(t)
-			defer cleanup()
+	fallbackRejectCases := []struct {
+		name     string
+		syncedTo int32
+		birthday waddrmgr.BlockStamp
+		verified bool
+	}{{
+		name:     "above birthday",
+		syncedTo: forkHeight,
+		birthday: waddrmgr.BlockStamp{
+			Height:    forkHeight - 1,
+			Hash:      branchHash(sharedBranch, forkHeight-1),
+			Timestamp: branchTime(forkHeight - 1),
+		},
+		verified: true,
+	}, {
+		name:     "below forward-moved birthday",
+		syncedTo: forkHeight + 1,
+		birthday: waddrmgr.BlockStamp{
+			Height:    forkHeight + 1,
+			Hash:      branchHash(orphanedBranch, forkHeight+1),
+			Timestamp: branchTime(forkHeight + 1),
+		},
+		verified: true,
+	}, {
+		name:     "unverified birthday",
+		syncedTo: forkHeight,
+		birthday: waddrmgr.BlockStamp{
+			Height:    forkHeight,
+			Hash:      branchHash(orphanedBranch, forkHeight),
+			Timestamp: branchTime(forkHeight),
+		},
+		verified: false,
+	}, {
+		name:     "birthday hash mismatch",
+		syncedTo: forkHeight,
+		birthday: waddrmgr.BlockStamp{
+			Height:    forkHeight,
+			Hash:      branchHash(canonicalBranch, forkHeight),
+			Timestamp: branchTime(forkHeight),
+		},
+		verified: true,
+	}}
 
-			orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
-			syncManagerTo(t, w, orphanedBranch, forkHeight, forkHeight)
-			setBirthdayAt(t, w, sharedBranch, forkHeight-10)
+	for _, tc := range fallbackRejectCases {
+		for _, shape := range notFoundShapes {
+			t.Run("header unavailable "+tc.name+" fails ("+shape.name+")", func(t *testing.T) {
+				w, cleanup := testWallet(t)
+				defer cleanup()
 
-			w.chainClient = &reorgChainClient{
-				mockChainClient: &mockChainClient{getBestBlockHeight: tipHeight},
-				blockHashes: map[int64]chainhash.Hash{
-					int64(forkHeight - 1): branchHash(sharedBranch, forkHeight-1),
-					int64(forkHeight):     branchHash(canonicalBranch, forkHeight),
-				},
-				headerFunc: func(hash *chainhash.Hash) (*wire.BlockHeader, error) {
-					if *hash == branchHash(sharedBranch, forkHeight-1) {
-						return &wire.BlockHeader{
-							PrevBlock: branchHash(sharedBranch, forkHeight-2),
-							Timestamp: branchTime(forkHeight - 1),
-						}, nil
-					}
+				orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
+				syncManagerTo(t, w, orphanedBranch, forkHeight, tc.syncedTo)
+				err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+					ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 
-					return nil, shape.err
-				},
-			}
+					return w.Manager.SetBirthdayBlock(ns, tc.birthday, tc.verified)
+				})
+				require.NoError(t, err)
 
-			err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-				return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight))
+				w.chainClient = &reorgChainClient{
+					mockChainClient: &mockChainClient{getBestBlockHeight: tipHeight},
+					blockHashes: map[int64]chainhash.Hash{
+						int64(forkHeight - 1): branchHash(sharedBranch, forkHeight-1),
+						int64(forkHeight):     branchHash(canonicalBranch, forkHeight),
+					},
+					headerFunc: func(hash *chainhash.Hash) (*wire.BlockHeader, error) {
+						if *hash == branchHash(sharedBranch, forkHeight-1) {
+							return &wire.BlockHeader{
+								PrevBlock: branchHash(sharedBranch, forkHeight-2),
+								Timestamp: branchTime(forkHeight - 1),
+							}, nil
+						}
+
+						return nil, shape.err
+					},
+				}
+
+				err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+					return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight))
+				})
+				require.ErrorIs(t, err, shape.err)
+
+				assert.True(t, hasStoredCredit(t, w, orphan))
+				assert.NotNil(t, txDetails(t, w, orphan.Hash))
+				assert.Equal(t, waddrmgr.BlockStamp{
+					Height:    tc.syncedTo,
+					Hash:      branchHash(orphanedBranch, tc.syncedTo),
+					Timestamp: branchTime(tc.syncedTo),
+				}, w.Manager.SyncedTo())
+
+				err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+					birthday, verified, err := w.Manager.BirthdayBlock(tx.ReadBucket(waddrmgrNamespaceKey))
+					require.NoError(t, err)
+					assert.Equal(t, tc.birthday.Height, birthday.Height)
+					assert.Equal(t, tc.birthday.Hash, birthday.Hash)
+					assert.Equal(t, tc.verified, verified)
+
+					return nil
+				})
+				require.NoError(t, err)
 			})
-			require.ErrorIs(t, err, shape.err)
-
-			assert.True(t, hasStoredCredit(t, w, orphan))
-			assert.NotNil(t, txDetails(t, w, orphan.Hash))
-			assert.Equal(t, waddrmgr.BlockStamp{
-				Height:    forkHeight,
-				Hash:      branchHash(orphanedBranch, forkHeight),
-				Timestamp: branchTime(forkHeight),
-			}, w.Manager.SyncedTo())
-			assertBirthdayAt(t, w, sharedBranch, forkHeight-10)
-		})
+		}
 	}
 
 	t.Run("header unavailable without birthday fails", func(t *testing.T) {

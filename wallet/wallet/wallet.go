@@ -608,8 +608,8 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 }
 
 // forkPoint returns the highest block at or below start that both the address manager and the chain have recorded.
-// When every recorded hash down to or below the birthday block diverged on the same chain, it returns the chain's
-// block directly below that point so rollbackToChain can rewind under it. start must not be above the chain's tip.
+// When divergence reaches the verified birthday block on the same chain, it returns the chain's block directly below
+// it so rollbackToChain can rewind under it. start must not be above the chain's tip.
 func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, start int32) (waddrmgr.BlockStamp, error) {
 	for height := start; ; height-- {
 		hash, err := w.Manager.BlockHash(ns, height)
@@ -633,8 +633,8 @@ func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, start 
 		}
 
 		if missingParent {
-			// Blocks below the birthday block were never scanned, so the chain's block there is a safe sync point
-			// even if it is not a proven ancestor.
+			// The wallet starts scanning at its verified birthday block, so the chain's block directly below it is a
+			// safe sync point even when not a proven ancestor.
 			return stamp, nil
 		}
 
@@ -645,16 +645,26 @@ func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, start 
 }
 
 // canFallbackMissingParent reports whether forkPoint may rewind to the chain's block at height when the address
-// manager has no hash there. Only blocks at or below the birthday block on the same genesis chain qualify.
+// manager has no hash there. Only the parent directly below the verified birthday block on the same genesis chain
+// qualifies.
 func (w *Wallet) canFallbackMissingParent(ns walletdb.ReadBucket, chainClient chainConn,
 	height int32) (bool, error) {
 
-	birthday, _, err := w.Manager.BirthdayBlock(ns)
+	birthday, verified, err := w.Manager.BirthdayBlock(ns)
 	if err != nil {
 		return false, fmt.Errorf(
 			"unable to read the wallet's birthday block while finding the fork point: %w", err)
 	}
-	if height+1 > birthday.Height {
+	if !verified || height+1 != birthday.Height {
+		return false, nil
+	}
+
+	recordedHash, err := w.Manager.BlockHash(ns, height+1)
+	if err != nil {
+		return false, fmt.Errorf(
+			"unable to read the wallet's block hash at height %d while finding the fork point: %w", height+1, err)
+	}
+	if *recordedHash != birthday.Hash {
 		return false, nil
 	}
 
