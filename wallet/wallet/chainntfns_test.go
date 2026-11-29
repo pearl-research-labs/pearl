@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -617,29 +618,61 @@ func (c *reorgChainClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
 	return &hash, nil
 }
 
-// neutrinoHeaderStoreError returns the real error Neutrino's GetBlockHash yields for a read past the header store tip.
+var (
+	neutrinoHeaderStoreOnce sync.Once
+	neutrinoHeaderStoreErr  error
+	neutrinoHeaderStoreFail error
+)
+
+// neutrinoHeaderStoreError caches the real error Neutrino's GetBlockHash yields for a read past the header store tip.
+// BlockHeaderStore keeps its flat file open for the process lifetime, so opening it once per test binary bounds the
+// leaked descriptor.
 func neutrinoHeaderStoreError(t *testing.T) error {
 	t.Helper()
 
-	// The header store has no way to close its flat file, and t.TempDir fails the test when removal fails, which an
-	// open file causes on Windows.
-	dir, err := os.MkdirTemp("", "headerfs") //nolint:usetesting
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	neutrinoHeaderStoreOnce.Do(func() {
+		// The header store has no way to close its flat file, and t.TempDir fails the test when removal fails, which
+		// an open file causes on Windows.
+		dir, err := os.MkdirTemp("", "headerfs") //nolint:usetesting
+		if err != nil {
+			neutrinoHeaderStoreFail = err
 
-	db, err := walletdb.Create("bdb", filepath.Join(dir, "headers.db"), true, time.Second, false)
-	require.NoError(t, err)
-	defer func() { require.NoError(t, db.Close()) }()
+			return
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
 
-	store, err := headerfs.NewBlockHeaderStore(dir, db, &chaincfg.TestNetParams)
-	require.NoError(t, err)
+		db, err := walletdb.Create("bdb", filepath.Join(dir, "headers.db"), true, time.Second, false)
+		if err != nil {
+			neutrinoHeaderStoreFail = err
 
-	_, eofErr := store.FetchHeaderByHeight(1)
+			return
+		}
+		defer func() { _ = db.Close() }()
+
+		store, err := headerfs.NewBlockHeaderStore(dir, db, &chaincfg.TestNetParams)
+		if err != nil {
+			neutrinoHeaderStoreFail = err
+
+			return
+		}
+
+		_, err = store.FetchHeaderByHeight(1)
+		if err == nil {
+			neutrinoHeaderStoreFail = errors.New("expected header-not-found error from BlockHeaderStore")
+
+			return
+		}
+
+		neutrinoHeaderStoreErr = err
+	})
+
+	require.NoError(t, neutrinoHeaderStoreFail)
+
 	var notFound *headerfs.ErrHeaderNotFound
-	require.ErrorAs(t, eofErr, &notFound)
-	require.ErrorIs(t, eofErr, io.EOF)
+	require.ErrorAs(t, neutrinoHeaderStoreErr, &notFound)
+	require.ErrorIs(t, neutrinoHeaderStoreErr, io.EOF)
 
-	return eofErr
+	return neutrinoHeaderStoreErr
 }
 
 // TestChainBlockHash ensures chainBlockHash maps only backend not-found responses above bestHeight to nil and
