@@ -277,3 +277,199 @@ func TestReopenReconcilesFile(t *testing.T) {
 	require.Equal(t, tip-1, gotTip)
 	requireFileLen(t, path, tip-1, BlockHeaderSize)
 }
+
+// TestRollbackCrashInterleavings proves crash safety for both rollback steps:
+// a failure on the index update leaves the flat file untouched, and a failure
+// between the index update and file truncation leaves file > index so reopening
+// trims the unindexed tail cleanly.
+func TestRollbackCrashInterleavings(t *testing.T) {
+	t.Parallel()
+
+	modes := []struct {
+		name           string
+		truncateByPath bool
+	}{
+		{name: "direct", truncateByPath: false},
+		{name: "reopen", truncateByPath: true},
+	}
+
+	for _, mode := range modes {
+		t.Run("block/fail_between_index_and_truncate/"+mode.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			db := newFaultyDB(t, dir)
+			store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+			require.NoError(t, err)
+			bhs := store.(*blockHeaderStore)
+			t.Cleanup(func() { _ = bhs.file.Close() })
+
+			chain := createTestBlockHeaderChain(4)
+			require.NoError(t, bhs.WriteHeaders(chain[:3]...))
+
+			// Fail the file truncate that runs after truncateIndices commits.
+			bhs.truncateByPath = mode.truncateByPath
+			if mode.truncateByPath {
+				bhs.truncatePath = func(string, int64) error { return errInjected }
+			} else {
+				bhs.file = &mockFile{
+					File:    bhs.file.(*os.File),
+					truncFn: func(int64, string) error { return errInjected },
+				}
+			}
+
+			_, err = bhs.RollbackBlockHeaders(2)
+			require.ErrorIs(t, err, errInjected)
+
+			// Index is already at height 1 while the file still holds height 3.
+			_, tip, err := bhs.chainTip()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, tip)
+			path := filepath.Join(dir, BlockHeadersFileName)
+			requireFileLen(t, path, 3, BlockHeaderSize)
+
+			require.NoError(t, bhs.file.Close())
+
+			// Reopening must trim the unindexed tail back to height 1 cleanly.
+			reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+			require.NoError(t, err)
+			reopenedBHS := reopened.(*blockHeaderStore)
+			t.Cleanup(func() { _ = reopenedBHS.file.Close() })
+
+			tipHdr, gotTip, err := reopened.ChainTip()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, gotTip)
+			require.Equal(t, chain[0].BlockHash(), tipHdr.BlockHash())
+			requireFileLen(t, path, 1, BlockHeaderSize)
+			require.NoError(t, reopenedBHS.CheckConnectivity())
+
+			// Appending from the recovered tip must succeed.
+			require.NoError(t, reopened.WriteHeaders(chain[1:]...))
+			_, gotTip, err = reopened.ChainTip()
+			require.NoError(t, err)
+			require.EqualValues(t, 4, gotTip)
+			require.NoError(t, reopenedBHS.CheckConnectivity())
+		})
+
+		t.Run("filter/fail_between_index_and_truncate/"+mode.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			db := newFaultyDB(t, dir)
+			fhs, chain := newFilterStoreWithChain(t, dir, db)
+			t.Cleanup(func() { _ = fhs.file.Close() })
+			require.NoError(t, fhs.WriteHeaders(chain...))
+
+			fhs.truncateByPath = mode.truncateByPath
+			if mode.truncateByPath {
+				fhs.truncatePath = func(string, int64) error { return errInjected }
+			} else {
+				fhs.file = &mockFile{
+					File:    fhs.file.(*os.File),
+					truncFn: func(int64, string) error { return errInjected },
+				}
+			}
+
+			_, err := fhs.RollbackLastBlock(&chain[1].HeaderHash)
+			require.ErrorIs(t, err, errInjected)
+
+			// Index moved back to height 2 while the file still holds height 3.
+			_, tip, err := fhs.chainTip()
+			require.NoError(t, err)
+			require.EqualValues(t, 2, tip)
+			path := filepath.Join(dir, RegFilterHeadersFileName)
+			requireFileLen(t, path, 3, RegularFilterHeaderSize)
+
+			require.NoError(t, fhs.file.Close())
+
+			reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reopened.(*filterHeaderStore).file.Close() })
+
+			tipHash, gotTip, err := reopened.ChainTip()
+			require.NoError(t, err)
+			require.EqualValues(t, 2, gotTip)
+			require.Equal(t, chain[1].FilterHash, *tipHash)
+			requireFileLen(t, path, 2, RegularFilterHeaderSize)
+
+			require.NoError(t, reopened.WriteHeaders(chain[2]))
+			tipHash, gotTip, err = reopened.ChainTip()
+			require.NoError(t, err)
+			require.EqualValues(t, 3, gotTip)
+			require.Equal(t, chain[2].FilterHash, *tipHash)
+		})
+	}
+}
+
+// TestWriteHeadersCrashBetweenFileAndIndex proves that if a crash occurs after
+// appending and syncing the flat file (leaving rollback truncation unrun) and
+// before the index commits, reopening trims the orphaned headers cleanly.
+func TestWriteHeadersCrashBetweenFileAndIndex(t *testing.T) {
+	t.Parallel()
+
+	t.Run("block", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+		store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		bhs := store.(*blockHeaderStore)
+		t.Cleanup(func() { _ = bhs.file.Close() })
+
+		chain := createTestBlockHeaderChain(3)
+		require.NoError(t, bhs.WriteHeaders(chain[:2]...))
+
+		bhs.file = &mockFile{
+			File:    bhs.file.(*os.File),
+			truncFn: func(int64, string) error { return errInjected },
+		}
+		db.failUpdates = true
+		require.Error(t, bhs.WriteHeaders(chain[2]))
+		db.failUpdates = false
+
+		path := filepath.Join(dir, BlockHeadersFileName)
+		requireFileLen(t, path, 3, BlockHeaderSize)
+		require.NoError(t, bhs.file.Close())
+
+		reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = reopened.(*blockHeaderStore).file.Close() })
+
+		_, tip, err := reopened.ChainTip()
+		require.NoError(t, err)
+		require.EqualValues(t, 2, tip)
+		requireFileLen(t, path, 2, BlockHeaderSize)
+	})
+
+	t.Run("filter", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+		fhs, chain := newFilterStoreWithChain(t, dir, db)
+		t.Cleanup(func() { _ = fhs.file.Close() })
+		require.NoError(t, fhs.WriteHeaders(chain[:2]...))
+
+		fhs.file = &mockFile{
+			File:    fhs.file.(*os.File),
+			truncFn: func(int64, string) error { return errInjected },
+		}
+		db.failUpdates = true
+		require.Error(t, fhs.WriteHeaders(chain[2]))
+		db.failUpdates = false
+
+		path := filepath.Join(dir, RegFilterHeadersFileName)
+		requireFileLen(t, path, 3, RegularFilterHeaderSize)
+		require.NoError(t, fhs.file.Close())
+
+		reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = reopened.(*filterHeaderStore).file.Close() })
+
+		_, tip, err := reopened.ChainTip()
+		require.NoError(t, err)
+		require.EqualValues(t, 2, tip)
+		requireFileLen(t, path, 2, RegularFilterHeaderSize)
+	})
+}
