@@ -735,14 +735,19 @@ test('ManagerService stop paths coalesce concurrent stops and stop starting daem
 function createIntegratedManager({
   customPeer = null,
   existingWallets = ['W1', 'W2'],
+  exitsOn = ['SIGTERM', 'SIGKILL'],
+  timings = FAST_TIMINGS,
   onSpawnDaemon,
   onLockWallet,
   onStopDaemon,
+  onGetBalance,
+  onUntrackSetupFile,
 } = {}) {
   let currentNetwork = 'mainnet';
   const spawnedDaemons = [];
   const lockCalls = [];
   const stopDaemonCalls = [];
+  const untrackedSetupFiles = [];
 
   const spawn = (command, args) => {
     if (command === 'lsof') {
@@ -758,7 +763,7 @@ function createIntegratedManager({
       return lsof;
     }
     const isSetup = args.some(a => a.startsWith('--createfromfile='));
-    const proc = new FakeOyster({exitsOn: ['SIGTERM', 'SIGKILL'], pid: 5000 + spawnedDaemons.length});
+    const proc = new FakeOyster({exitsOn, pid: 5000 + spawnedDaemons.length});
     const entry = {proc, args, isSetup, network: currentNetwork};
     spawnedDaemons.push(entry);
     onSpawnDaemon?.(entry);
@@ -786,7 +791,10 @@ function createIntegratedManager({
     './setup-file': {
       removeSetupFile() {},
       setupFileGeneration: () => 1,
-      untrackSetupFile() {},
+      untrackSetupFile(file) {
+        untrackedSetupFiles.push(file);
+        onUntrackSetupFile?.(file);
+      },
       writeSetupFile: () => '/tmp/wallet-setup.json',
     },
   });
@@ -794,7 +802,7 @@ function createIntegratedManager({
 
   class FastWalletProcess extends RealWalletProcess {
     constructor(config, walletService) {
-      super(config, walletService, FAST_TIMINGS);
+      super(config, walletService, timings);
     }
   }
 
@@ -803,6 +811,9 @@ function createIntegratedManager({
       this.config = config;
     }
     async getBalance() {
+      if (onGetBalance) {
+        return await onGetBalance(this.config);
+      }
       return 0;
     }
     async stopDaemon(timeoutMs, signal) {
@@ -852,8 +863,89 @@ function createIntegratedManager({
   const {ManagerService} = msLoad('src/main/services/manager-service.ts');
   const ms = new ManagerService();
   ms.getExistingWallets = async () => ({walletNames: existingWallets, defaultWallet: existingWallets[0]});
-  return {ms, spawnedDaemons, lockCalls, stopDaemonCalls, getNetwork: () => currentNetwork};
+  return {ms, spawnedDaemons, lockCalls, stopDaemonCalls, untrackedSetupFiles, getNetwork: () => currentNetwork};
 }
+
+test('shutdown queued behind an unkillable daemon or setupChild runs stop once and honors give-up bound', async t => {
+  packagedApp(t);
+
+  // Case 1: unkillable starting daemon must be stopped once, not twice.
+  {
+    let resolveSpawned;
+    const daemonSpawned = new Promise(resolve => {
+      resolveSpawned = resolve;
+    });
+    const {ms, spawnedDaemons, stopDaemonCalls} = createIntegratedManager({
+      exitsOn: [],
+      onSpawnDaemon: entry => {
+        if (!entry.isSetup) {
+          resolveSpawned();
+        }
+      },
+      onGetBalance: async () => {
+        throw new Error('still starting');
+      },
+      onStopDaemon: async () => {
+        throw new Error('Cannot connect to RPC server');
+      },
+    });
+
+    const selecting = ms.selectWallet('W1');
+    const selectRejected = assert.rejects(selecting, /shutting down|cancelled/);
+    await daemonSpawned;
+
+    await ms.shutdown();
+    await selectRejected;
+
+    assert.equal(stopDaemonCalls.length, 1);
+    assert.deepEqual(spawnedDaemons[0].proc.signals, ['SIGTERM', 'SIGKILL']);
+    assert.equal(ms.getWalletsStats().name, undefined);
+  }
+
+  // Case 2: uncloseable setupChild during create() and import() must unblock shutdown at setupGiveUpTimeoutMs.
+  for (const mode of ['create', 'import']) {
+    let resolveSetupSpawned;
+    const setupSpawned = new Promise(resolve => {
+      resolveSetupSpawned = resolve;
+    });
+    const {ms, spawnedDaemons, untrackedSetupFiles} = createIntegratedManager({
+      existingWallets: [],
+      exitsOn: [],
+      timings: {
+        ...FAST_TIMINGS,
+        setupTimeoutMs: 1_500,
+        setupKillTimeoutMs: 15,
+        setupGiveUpTimeoutMs: 40,
+      },
+      onSpawnDaemon: entry => {
+        if (entry.isSetup) {
+          resolveSetupSpawned();
+        }
+      },
+    });
+
+    const pending =
+      mode === 'create'
+        ? ms.create({name: 'FreshWallet', password: 'pass'})
+        : ms.import({
+            name: 'ImportedWallet',
+            seed: 'one two three four five six seven eight nine ten eleven twelve',
+            password: 'pass',
+          });
+    const pendingRejected = assert.rejects(pending, /shutting down|cancelled/);
+    await setupSpawned;
+
+    const started = Date.now();
+    await ms.shutdown();
+    await pendingRejected;
+    const elapsed = Date.now() - started;
+
+    assert.ok(elapsed < 500, `${mode} shutdown took ${elapsed}ms instead of honoring setupGiveUpTimeoutMs`);
+    assert.deepEqual(spawnedDaemons[0].proc.signals, ['SIGTERM', 'SIGKILL']);
+    assert.deepEqual(untrackedSetupFiles, ['/tmp/wallet-setup.json']);
+    assert.equal(spawnedDaemons.filter(d => !d.isSetup).length, 0);
+  }
+});
 
 test('forceLockWallet upgrades queued and running lockWallet to the short force-stop path', async t => {
   packagedApp(t);

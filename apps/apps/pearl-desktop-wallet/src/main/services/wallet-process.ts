@@ -101,11 +101,15 @@ interface WalletProcessTimings {
   pollIntervalMs?: number;
   lsofTimeoutMs?: number;
   signalTimeoutMs?: number;
+  setupTimeoutMs?: number;
+  setupKillTimeoutMs?: number;
+  setupGiveUpTimeoutMs?: number;
 }
 
 class WalletProcess {
   private process: ChildProcess | null = null;
   private stopping: { proc: ChildProcess; promise: Promise<void> } | null = null;
+  private abandonedProcess: ChildProcess | null = null;
   // Incremented on every stop() so an in-flight start() aborts instead of spawning an orphaned daemon.
   private stopGeneration = 0;
   private activeStartToken = 0;
@@ -115,6 +119,8 @@ class WalletProcess {
   private cancelStartupPolling: ((rejectStart: boolean) => void) | null = null;
   private setupChild: ChildProcess | null = null;
   private setupFile: string | null = null;
+  private cancelSetup: (() => void) | null = null;
+  private stoppingSetup: { child: ChildProcess; promise: Promise<void> } | null = null;
   private isProcessRunning = false;
   private walletPassphrase: string = 'walletpass'; // Default passphrase - Don't delete this line. It's used to create the wallet.
   private readonly timings: Required<WalletProcessTimings>;
@@ -129,6 +135,9 @@ class WalletProcess {
       pollIntervalMs: timings.pollIntervalMs ?? 1000,
       lsofTimeoutMs: timings.lsofTimeoutMs ?? LSOF_TIMEOUT_MS,
       signalTimeoutMs: timings.signalTimeoutMs ?? SIGNAL_TIMEOUT_MS,
+      setupTimeoutMs: timings.setupTimeoutMs ?? 30_000,
+      setupKillTimeoutMs: timings.setupKillTimeoutMs ?? 2_000,
+      setupGiveUpTimeoutMs: timings.setupGiveUpTimeoutMs ?? 5_000,
     };
   }
 
@@ -259,6 +268,9 @@ class WalletProcess {
           const setupTimer = setTimeout(() => {
             if (!hasResolved) {
               hasResolved = true;
+              if (this.cancelSetup === cancelSetup) {
+                this.cancelSetup = null;
+              }
               try {
                 childProcess.kill('SIGTERM');
               } catch { }
@@ -269,7 +281,7 @@ class WalletProcess {
                     childProcess.kill('SIGKILL');
                   } catch { }
                 }
-              }, 2000);
+              }, this.timings.setupKillTimeoutMs);
 
               // Wipe only from the close handler, after the child has exited.
               resolve({
@@ -277,7 +289,23 @@ class WalletProcess {
                 error: `Wallet ${isImport ? 'import' : 'creation'} timed out after 30 seconds`,
               });
             }
-          }, 30000);
+          }, this.timings.setupTimeoutMs);
+
+          const cancelSetup = () => {
+            if (this.cancelSetup === cancelSetup) {
+              this.cancelSetup = null;
+            }
+            if (!hasResolved) {
+              hasResolved = true;
+              clearTimeout(setupTimer);
+              clearTimeout(killTimer);
+              resolve({
+                success: false,
+                error: 'Wallet setup cancelled',
+              });
+            }
+          };
+          this.cancelSetup = cancelSetup;
 
           childProcess.stdout?.on('data', data => {
             const text = data.toString();
@@ -309,6 +337,9 @@ class WalletProcess {
             if (this.setupChild === childProcess) {
               this.setupChild = null;
               this.setupFile = null;
+            }
+            if (this.cancelSetup === cancelSetup) {
+              this.cancelSetup = null;
             }
             cleanup();
 
@@ -346,12 +377,22 @@ class WalletProcess {
             if (childProcess.exitCode !== null || childProcess.signalCode !== null) {
               clearTimeout(setupTimer);
               clearTimeout(killTimer);
+              if (this.setupChild === childProcess) {
+                this.setupChild = null;
+                this.setupFile = null;
+              }
+              if (this.cancelSetup === cancelSetup) {
+                this.cancelSetup = null;
+              }
               cleanup();
             }
 
             if (!hasResolved) {
               hasResolved = true;
               clearTimeout(setupTimer);
+              if (this.cancelSetup === cancelSetup) {
+                this.cancelSetup = null;
+              }
               resolve({ success: false, error: (error as Error).message });
             }
           });
@@ -562,6 +603,9 @@ class WalletProcess {
               this.isProcessRunning = false;
               this.process = null;
             }
+            if (this.abandonedProcess === proc) {
+              this.abandonedProcess = null;
+            }
             if (!isResolved) {
               isResolved = true;
               cleanup();
@@ -573,6 +617,9 @@ class WalletProcess {
             if (this.process === proc) {
               this.isProcessRunning = false;
               this.process = null;
+            }
+            if (this.abandonedProcess === proc) {
+              this.abandonedProcess = null;
             }
             if (!isResolved) {
               isResolved = true;
@@ -593,19 +640,27 @@ class WalletProcess {
     }
   }
 
-  async stopSetupChild(): Promise<void> {
+  stopSetupChild(): Promise<void> {
     const child = this.setupChild;
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
+    if (!child) {
+      return Promise.resolve();
+    }
+    if (this.stoppingSetup?.child === child) {
+      return this.stoppingSetup.promise;
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
       this.setupChild = null;
       this.setupFile = null;
-      return;
+      this.cancelSetup?.();
+      return Promise.resolve();
     }
 
     const file = this.setupFile;
-    await new Promise<void>(resolve => {
+    const promise = new Promise<void>(resolve => {
       let settled = false;
       let killTimer: NodeJS.Timeout | undefined;
       let giveUpTimer: NodeJS.Timeout | undefined;
+      const onClose = () => finish(false);
       const finish = (giveUp: boolean) => {
         if (settled) {
           return;
@@ -613,6 +668,7 @@ class WalletProcess {
         settled = true;
         clearTimeout(killTimer);
         clearTimeout(giveUpTimer);
+        child.off('close', onClose);
         if (giveUp && file && child.exitCode === null && child.signalCode === null) {
           // Quit is proceeding and the child is still alive. Drop the path so
           // will-quit does not zero a file oyster may still read.
@@ -622,22 +678,33 @@ class WalletProcess {
           this.setupChild = null;
           this.setupFile = null;
         }
+        if (giveUp) {
+          // Unblock create/import immediately at the give-up bound instead of waiting out the 30s setupTimer.
+          this.cancelSetup?.();
+        }
         resolve();
       };
 
-      child.once('close', () => finish(false));
+      child.once('close', onClose);
       killTimer = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) {
           try {
             child.kill('SIGKILL');
           } catch { }
         }
-      }, 2000);
-      giveUpTimer = setTimeout(() => finish(true), 5000);
+      }, this.timings.setupKillTimeoutMs);
+      giveUpTimer = setTimeout(() => finish(true), this.timings.setupGiveUpTimeoutMs);
       try {
         child.kill('SIGTERM');
       } catch { }
+    }).finally(() => {
+      if (this.stoppingSetup?.child === child) {
+        this.stoppingSetup = null;
+      }
     });
+
+    this.stoppingSetup = { child, promise };
+    return promise;
   }
 
   stop(options: { force?: boolean } = {}): Promise<void> {
@@ -658,6 +725,10 @@ class WalletProcess {
     if (this.stopping?.proc === proc) {
       return this.stopping.promise;
     }
+    // Do not run a second full shutdown sequence against a child that already survived SIGKILL.
+    if (this.abandonedProcess === proc) {
+      return Promise.resolve();
+    }
 
     const stopTimeoutMs = options.force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS;
     const promise = (async () => {
@@ -670,6 +741,7 @@ class WalletProcess {
       });
       if (!exited) {
         console.warn(`Wallet process ${proc.pid} did not exit`);
+        this.abandonedProcess = proc;
         // Unblock a start() still waiting for 'exit' if the child survived SIGKILL.
         this.cancelStartupPolling?.(true);
       }
