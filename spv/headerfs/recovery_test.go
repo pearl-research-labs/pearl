@@ -63,6 +63,28 @@ func injectTruncateFault(hf *headerFile, mode truncateMode,
 	}
 }
 
+// TestInjectTruncateFaultCoversReopenRoute verifies that fault injection arms
+// truncateReopen even in direct mode, matching Windows where runtime.GOOS
+// routes truncateToSize through truncateReopen regardless of truncateByPath.
+func TestInjectTruncateFaultCoversReopenRoute(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "headers.bin")
+	require.NoError(t, os.WriteFile(path, make([]byte, 2*BlockHeaderSize), 0o644))
+
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0o644)
+	require.NoError(t, err)
+	h := &headerStore{
+		headerFile:  &headerFile{file: f},
+		headerIndex: &headerIndex{indexType: Block},
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	injectTruncateFault(h.headerFile, truncateModes[0], func() bool { return true }, errInjected)
+	require.ErrorIs(t, h.truncateReopen(BlockHeaderSize), errInjected)
+	requireFileLen(t, path, 1, BlockHeaderSize)
+}
+
 // errInjected is the error returned by the fault injecting test doubles.
 var errInjected = errors.New("injected fault")
 
@@ -159,33 +181,50 @@ func requireFileLen(t *testing.T, path string, tipHeight uint32,
 func TestAppendRawPartialWriteAfterReopen(t *testing.T) {
 	t.Parallel()
 
-	path := filepath.Join(t.TempDir(), "headers.bin")
-	existing := make([]byte, 3*BlockHeaderSize)
-	require.NoError(t, os.WriteFile(path, existing, 0644))
+	for _, mode := range truncateModes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
 
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0644)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = file.Close() })
+			path := filepath.Join(t.TempDir(), "headers.bin")
+			existing := make([]byte, 3*BlockHeaderSize)
+			require.NoError(t, os.WriteFile(path, existing, 0644))
 
-	// Write half of the record to the real file, then fail.
-	mock := &mockFile{
-		File: file,
-		writeFn: func(p []byte, f File) (int, error) {
-			n, _ := f.Write(p[:len(p)/2])
-			return n, errInjected
-		},
+			file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0644)
+			require.NoError(t, err)
+
+			// Write half of the record to the real file, then fail.
+			mock := &mockFile{
+				File: file,
+				writeFn: func(p []byte, f File) (int, error) {
+					n, _ := f.Write(p[:len(p)/2])
+					return n, errInjected
+				},
+			}
+			h := &headerStore{
+				headerFile: &headerFile{
+					file:           mock,
+					truncateByPath: mode.truncateByPath,
+				},
+				headerIndex: &headerIndex{indexType: Block},
+			}
+			// Close through h so a handle replaced by truncateReopen is never leaked.
+			t.Cleanup(func() { _ = h.Close() })
+
+			err = h.appendRaw(make([]byte, BlockHeaderSize))
+			require.ErrorIs(t, err, errInjected)
+
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Equal(t, int64(len(existing)), info.Size())
+
+			if mode.truncateByPath {
+				require.NotSame(t, mock, h.file)
+			}
+			require.NoError(t, h.Close())
+			_, err = h.file.Stat()
+			require.ErrorIs(t, err, os.ErrClosed)
+		})
 	}
-	h := &headerStore{
-		headerFile:  &headerFile{file: mock},
-		headerIndex: &headerIndex{indexType: Block},
-	}
-
-	err = h.appendRaw(make([]byte, BlockHeaderSize))
-	require.ErrorIs(t, err, errInjected)
-
-	info, err := os.Stat(path)
-	require.NoError(t, err)
-	require.Equal(t, int64(len(existing)), info.Size())
 }
 
 // TestWriteHeadersIndexFailure asserts that if the index write fails after the
@@ -194,56 +233,64 @@ func TestAppendRawPartialWriteAfterReopen(t *testing.T) {
 func TestWriteHeadersIndexFailure(t *testing.T) {
 	t.Parallel()
 
-	t.Run("block", func(t *testing.T) {
-		dir := t.TempDir()
-		db := newFaultyDB(t, dir)
-		store, err := NewBlockHeaderStore(
-			dir, db, &chaincfg.SimNetParams,
-		)
-		require.NoError(t, err)
-		bhs := store.(*blockHeaderStore)
-		t.Cleanup(func() { _ = bhs.Close() })
+	for _, mode := range truncateModes {
+		t.Run("block/"+mode.name, func(t *testing.T) {
+			t.Parallel()
 
-		chain := createTestBlockHeaderChain(3)
-		require.NoError(t, bhs.WriteHeaders(chain[:2]...))
+			dir := t.TempDir()
+			db := newFaultyDB(t, dir)
+			store, err := NewBlockHeaderStore(
+				dir, db, &chaincfg.SimNetParams,
+			)
+			require.NoError(t, err)
+			bhs := store.(*blockHeaderStore)
+			bhs.truncateByPath = mode.truncateByPath
+			t.Cleanup(func() { _ = bhs.Close() })
 
-		db.failUpdates = true
-		err = bhs.WriteHeaders(chain[2])
-		require.ErrorContains(t, err, "failed to add block headers to db")
-		db.failUpdates = false
+			chain := createTestBlockHeaderChain(3)
+			require.NoError(t, bhs.WriteHeaders(chain[:2]...))
 
-		path := filepath.Join(dir, "block_headers.bin")
-		requireFileLen(t, path, 2, BlockHeaderSize)
-		require.NoError(t, bhs.Close())
+			db.failUpdates = true
+			err = bhs.WriteHeaders(chain[2])
+			require.ErrorContains(t, err, "failed to add block headers to db")
+			db.failUpdates = false
 
-		reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = reopened.(*blockHeaderStore).Close() })
-		requireFileLen(t, path, 2, BlockHeaderSize)
-	})
+			path := filepath.Join(dir, BlockHeadersFileName)
+			requireFileLen(t, path, 2, BlockHeaderSize)
+			require.NoError(t, bhs.Close())
 
-	t.Run("filter", func(t *testing.T) {
-		dir := t.TempDir()
-		db := newFaultyDB(t, dir)
-		fhs, chain := newFilterStoreWithChain(t, dir, db)
-		require.NoError(t, fhs.WriteHeaders(chain[:2]...))
+			reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reopened.(*blockHeaderStore).Close() })
+			requireFileLen(t, path, 2, BlockHeaderSize)
+		})
 
-		db.failUpdates = true
-		err := fhs.WriteHeaders(chain[2])
-		require.ErrorContains(t, err, "failed to add filter headers to db")
-		db.failUpdates = false
+		t.Run("filter/"+mode.name, func(t *testing.T) {
+			t.Parallel()
 
-		path := filepath.Join(dir, "reg_filter_headers.bin")
-		requireFileLen(t, path, 2, RegularFilterHeaderSize)
-		require.NoError(t, fhs.Close())
+			dir := t.TempDir()
+			db := newFaultyDB(t, dir)
+			fhs, chain := newFilterStoreWithChain(t, dir, db)
+			fhs.truncateByPath = mode.truncateByPath
+			require.NoError(t, fhs.WriteHeaders(chain[:2]...))
 
-		reopened, err := NewFilterHeaderStore(
-			dir, db, RegularFilter, &chaincfg.SimNetParams, nil,
-		)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
-		requireFileLen(t, path, 2, RegularFilterHeaderSize)
-	})
+			db.failUpdates = true
+			err := fhs.WriteHeaders(chain[2])
+			require.ErrorContains(t, err, "failed to add filter headers to db")
+			db.failUpdates = false
+
+			path := filepath.Join(dir, RegFilterHeadersFileName)
+			requireFileLen(t, path, 2, RegularFilterHeaderSize)
+			require.NoError(t, fhs.Close())
+
+			reopened, err := NewFilterHeaderStore(
+				dir, db, RegularFilter, &chaincfg.SimNetParams, nil,
+			)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
+			requireFileLen(t, path, 2, RegularFilterHeaderSize)
+		})
+	}
 }
 
 // TestRollbackIndexFailure asserts that if the index update during a rollback
@@ -358,15 +405,7 @@ func TestReopenReconcilesFile(t *testing.T) {
 func TestRollbackCrashInterleavings(t *testing.T) {
 	t.Parallel()
 
-	modes := []struct {
-		name           string
-		truncateByPath bool
-	}{
-		{name: "direct", truncateByPath: false},
-		{name: "reopen", truncateByPath: true},
-	}
-
-	for _, mode := range modes {
+	for _, mode := range truncateModes {
 		t.Run("block/fail_between_index_and_truncate/"+mode.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -381,15 +420,7 @@ func TestRollbackCrashInterleavings(t *testing.T) {
 			require.NoError(t, bhs.WriteHeaders(chain[:3]...))
 
 			// Fail the file truncate that runs after truncateIndices commits.
-			bhs.truncateByPath = mode.truncateByPath
-			if mode.truncateByPath {
-				bhs.truncatePath = func(string, int64) error { return errInjected }
-			} else {
-				bhs.file = &mockFile{
-					File:    bhs.file.(*os.File),
-					truncFn: func(int64, string) error { return errInjected },
-				}
-			}
+			injectTruncateFault(bhs.headerFile, mode, func() bool { return true }, errInjected)
 
 			_, err = bhs.RollbackBlockHeaders(2)
 			require.ErrorIs(t, err, errInjected)
@@ -430,18 +461,9 @@ func TestRollbackCrashInterleavings(t *testing.T) {
 			dir := t.TempDir()
 			db := newFaultyDB(t, dir)
 			fhs, chain := newFilterStoreWithChain(t, dir, db)
-			t.Cleanup(func() { _ = fhs.Close() })
 			require.NoError(t, fhs.WriteHeaders(chain...))
 
-			fhs.truncateByPath = mode.truncateByPath
-			if mode.truncateByPath {
-				fhs.truncatePath = func(string, int64) error { return errInjected }
-			} else {
-				fhs.file = &mockFile{
-					File:    fhs.file.(*os.File),
-					truncFn: func(int64, string) error { return errInjected },
-				}
-			}
+			injectTruncateFault(fhs.headerFile, mode, func() bool { return true }, errInjected)
 
 			_, err := fhs.RollbackLastBlock(&chain[1].HeaderHash)
 			require.ErrorIs(t, err, errInjected)
@@ -480,71 +502,66 @@ func TestRollbackCrashInterleavings(t *testing.T) {
 func TestWriteHeadersCrashBetweenFileAndIndex(t *testing.T) {
 	t.Parallel()
 
-	t.Run("block", func(t *testing.T) {
-		t.Parallel()
+	for _, mode := range truncateModes {
+		t.Run("block/"+mode.name, func(t *testing.T) {
+			t.Parallel()
 
-		dir := t.TempDir()
-		db := newFaultyDB(t, dir)
-		store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
-		require.NoError(t, err)
-		bhs := store.(*blockHeaderStore)
-		t.Cleanup(func() { _ = bhs.Close() })
+			dir := t.TempDir()
+			db := newFaultyDB(t, dir)
+			store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+			require.NoError(t, err)
+			bhs := store.(*blockHeaderStore)
+			t.Cleanup(func() { _ = bhs.Close() })
 
-		chain := createTestBlockHeaderChain(3)
-		require.NoError(t, bhs.WriteHeaders(chain[:2]...))
+			chain := createTestBlockHeaderChain(3)
+			require.NoError(t, bhs.WriteHeaders(chain[:2]...))
 
-		bhs.file = &mockFile{
-			File:    bhs.file.(*os.File),
-			truncFn: func(int64, string) error { return errInjected },
-		}
-		db.failUpdates = true
-		require.Error(t, bhs.WriteHeaders(chain[2]))
-		db.failUpdates = false
+			injectTruncateFault(bhs.headerFile, mode, func() bool { return true }, errInjected)
+			db.failUpdates = true
+			require.Error(t, bhs.WriteHeaders(chain[2]))
+			db.failUpdates = false
 
-		path := filepath.Join(dir, BlockHeadersFileName)
-		requireFileLen(t, path, 3, BlockHeaderSize)
-		require.NoError(t, bhs.Close())
+			path := filepath.Join(dir, BlockHeadersFileName)
+			requireFileLen(t, path, 3, BlockHeaderSize)
+			require.NoError(t, bhs.Close())
 
-		reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = reopened.(*blockHeaderStore).Close() })
+			reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reopened.(*blockHeaderStore).Close() })
 
-		_, tip, err := reopened.ChainTip()
-		require.NoError(t, err)
-		require.EqualValues(t, 2, tip)
-		requireFileLen(t, path, 2, BlockHeaderSize)
-	})
+			_, tip, err := reopened.ChainTip()
+			require.NoError(t, err)
+			require.EqualValues(t, 2, tip)
+			requireFileLen(t, path, 2, BlockHeaderSize)
+		})
 
-	t.Run("filter", func(t *testing.T) {
-		t.Parallel()
+		t.Run("filter/"+mode.name, func(t *testing.T) {
+			t.Parallel()
 
-		dir := t.TempDir()
-		db := newFaultyDB(t, dir)
-		fhs, chain := newFilterStoreWithChain(t, dir, db)
-		t.Cleanup(func() { _ = fhs.Close() })
-		require.NoError(t, fhs.WriteHeaders(chain[:2]...))
+			dir := t.TempDir()
+			db := newFaultyDB(t, dir)
+			fhs, chain := newFilterStoreWithChain(t, dir, db)
+			require.NoError(t, fhs.WriteHeaders(chain[:2]...))
 
-		fhs.file = &mockFile{
-			File:    fhs.file.(*os.File),
-			truncFn: func(int64, string) error { return errInjected },
-		}
-		db.failUpdates = true
-		require.Error(t, fhs.WriteHeaders(chain[2]))
-		db.failUpdates = false
+			injectTruncateFault(fhs.headerFile, mode, func() bool { return true }, errInjected)
+			db.failUpdates = true
+			require.Error(t, fhs.WriteHeaders(chain[2]))
+			db.failUpdates = false
 
-		path := filepath.Join(dir, RegFilterHeadersFileName)
-		requireFileLen(t, path, 3, RegularFilterHeaderSize)
-		require.NoError(t, fhs.Close())
+			path := filepath.Join(dir, RegFilterHeadersFileName)
+			requireFileLen(t, path, 3, RegularFilterHeaderSize)
+			require.NoError(t, fhs.Close())
 
-		reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
-		require.NoError(t, err)
-		t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
+			reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
 
-		_, tip, err := reopened.ChainTip()
-		require.NoError(t, err)
-		require.EqualValues(t, 2, tip)
-		requireFileLen(t, path, 2, RegularFilterHeaderSize)
-	})
+			_, tip, err := reopened.ChainTip()
+			require.NoError(t, err)
+			require.EqualValues(t, 2, tip)
+			requireFileLen(t, path, 2, RegularFilterHeaderSize)
+		})
+	}
 }
 
 // TestWriteHeadersRetryAfterFailedRollbackTruncate verifies that when rollback
