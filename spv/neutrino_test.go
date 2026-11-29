@@ -93,10 +93,10 @@ func TestChainServiceReleasesHeaderFiles(t *testing.T) {
 	_, err = cs.RegFilterHeaders.FetchHeaderByHeight(0)
 	require.ErrorContains(t, err, os.ErrClosed.Error())
 
-	// Deleting the filter tip makes NewFilterHeaderStore fail after
+	// Corrupting the filter tip makes NewFilterHeaderStore fail after
 	// NewBlockHeaderStore already opened block_headers.bin.
 	err = walletdb.Update(cfg.Database, func(tx walletdb.ReadWriteTx) error {
-		return tx.ReadWriteBucket([]byte("header-index")).Delete([]byte("regular"))
+		return tx.ReadWriteBucket([]byte("header-index")).Put([]byte("regular"), []byte{0x01})
 	})
 	require.NoError(t, err)
 

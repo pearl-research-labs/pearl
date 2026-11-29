@@ -1098,6 +1098,167 @@ func TestHeaderStoreCorrupt(t *testing.T) {
 	})
 }
 
+// TestGenesisInitCrashRecovery verifies that crashing after writing the genesis
+// header to disk but before committing the tip index reopens cleanly instead of
+// misreporting ErrHeaderStoreCorrupt, while genuinely corrupt genesis bytes or
+// malformed tips are still rejected.
+func TestGenesisInitCrashRecovery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fresh block store crash before index commit", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+
+		store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		require.NoError(t, store.(*blockHeaderStore).Close())
+
+		// Leave the valid 108-byte genesis file intact while removing the
+		// uncommitted index entries and tip key.
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.DeleteTopLevelBucket(indexBucket)
+		})
+		require.NoError(t, err)
+
+		reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		bhs := reopened.(*blockHeaderStore)
+		t.Cleanup(func() { _ = bhs.Close() })
+
+		tipHdr, tipHeight, err := bhs.ChainTip()
+		require.NoError(t, err)
+		require.Zero(t, tipHeight)
+		require.Equal(t, *chaincfg.SimNetParams.GenesisHash, tipHdr.BlockHash())
+
+		chain := createTestBlockHeaderChain(3)
+		require.NoError(t, bhs.WriteHeaders(chain...))
+		require.NoError(t, bhs.CheckConnectivity())
+	})
+
+	t.Run("block empty-file reset crash with dangling tip", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+
+		store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		chain := createTestBlockHeaderChain(3)
+		require.NoError(t, store.WriteHeaders(chain...))
+		require.NoError(t, store.(*blockHeaderStore).Close())
+
+		// Simulate dropEntriesAbove(0) committing and appendRaw(genesis)
+		// finishing before addHeaders updates blockTip.
+		require.NoError(t, os.Truncate(filepath.Join(dir, BlockHeadersFileName), BlockHeaderSize))
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return dropEntriesAbove(tx.ReadWriteBucket(indexBucket), 0)
+		})
+		require.NoError(t, err)
+
+		reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		bhs := reopened.(*blockHeaderStore)
+		t.Cleanup(func() { _ = bhs.Close() })
+
+		tipHdr, tipHeight, err := bhs.ChainTip()
+		require.NoError(t, err)
+		require.Zero(t, tipHeight)
+		require.Equal(t, *chaincfg.SimNetParams.GenesisHash, tipHdr.BlockHash())
+
+		require.NoError(t, bhs.WriteHeaders(chain...))
+		require.NoError(t, bhs.CheckConnectivity())
+	})
+
+	t.Run("fresh filter store crash preserves synced block headers", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+
+		bStore, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bStore.(*blockHeaderStore).Close() })
+		blocks := createTestBlockHeaderChain(5)
+		require.NoError(t, bStore.WriteHeaders(blocks...))
+
+		fStore, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.NoError(t, err)
+		wantGenesis, err := fStore.FetchHeaderByHeight(0)
+		require.NoError(t, err)
+		require.NoError(t, fStore.(*filterHeaderStore).Close())
+
+		// Remove regFilterTip to match a crash after appendRaw(genesis) and
+		// before truncateIndices commits the filter tip.
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.ReadWriteBucket(indexBucket).Delete(regFilterTip)
+		})
+		require.NoError(t, err)
+
+		reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
+
+		tipHash, tipHeight, err := reopened.ChainTip()
+		require.NoError(t, err)
+		require.Zero(t, tipHeight)
+		require.Equal(t, *wantGenesis, *tipHash)
+
+		_, blockTipHeight, err := bStore.ChainTip()
+		require.NoError(t, err)
+		require.EqualValues(t, 5, blockTipHeight)
+	})
+
+	t.Run("corrupt genesis bytes or malformed tip still fail as corrupt", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+
+		bStore, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		require.NoError(t, bStore.(*blockHeaderStore).Close())
+
+		// Malformed short blockTip on a genesis-only store must still report corruption.
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.ReadWriteBucket(indexBucket).Put(blockTip, []byte{0x01})
+		})
+		require.NoError(t, err)
+		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+
+		// Corrupt block genesis bytes with missing tip must report corruption.
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.ReadWriteBucket(indexBucket).Delete(blockTip)
+		})
+		require.NoError(t, err)
+		blockPath := filepath.Join(dir, BlockHeadersFileName)
+		data, err := os.ReadFile(blockPath)
+		require.NoError(t, err)
+		data[0] ^= 0xff
+		require.NoError(t, os.WriteFile(blockPath, data, 0o644))
+		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+
+		// Corrupt filter genesis bytes with missing tip must report corruption.
+		fStore, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.NoError(t, err)
+		require.NoError(t, fStore.(*filterHeaderStore).Close())
+		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return tx.ReadWriteBucket(indexBucket).Delete(regFilterTip)
+		})
+		require.NoError(t, err)
+		filterPath := filepath.Join(dir, RegFilterHeadersFileName)
+		fData, err := os.ReadFile(filterPath)
+		require.NoError(t, err)
+		fData[0] ^= 0xff
+		require.NoError(t, os.WriteFile(filterPath, fData, 0o644))
+		_, err = NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.ErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+}
+
 // TestHeaderStoreTransientErrorsNotCorrupt verifies that OS and database errors
 // during startup reconciliation are never misclassified as ErrHeaderStoreCorrupt.
 func TestHeaderStoreTransientErrorsNotCorrupt(t *testing.T) {
@@ -1134,7 +1295,7 @@ func TestHeaderStoreTransientErrorsNotCorrupt(t *testing.T) {
 		bhs.truncateByPath = true
 		bhs.truncatePath = func(string, int64) error { return osErr }
 
-		err = bhs.reconcile()
+		err = bhs.reconcile(&chaincfg.SimNetParams)
 		require.ErrorIs(t, err, osErr)
 		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
 	})
@@ -1157,7 +1318,7 @@ func TestHeaderStoreTransientErrorsNotCorrupt(t *testing.T) {
 		fhs.truncateByPath = true
 		fhs.truncatePath = func(string, int64) error { return osErr }
 
-		err = fhs.reconcile(db, RegularFilterHeaderSize)
+		err = fhs.reconcile(db, RegularFilter, &chaincfg.SimNetParams, RegularFilterHeaderSize)
 		require.ErrorIs(t, err, osErr)
 		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
 	})
@@ -1204,7 +1365,7 @@ func TestHeaderStoreTransientErrorsNotCorrupt(t *testing.T) {
 			},
 		}
 
-		err = bhs.reconcile()
+		err = bhs.reconcile(&chaincfg.SimNetParams)
 		require.Error(t, err)
 		require.ErrorContains(t, err, ioErr.Error())
 		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)

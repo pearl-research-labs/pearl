@@ -247,17 +247,17 @@ func (h *headerFile) truncateReopen(newSize int64) error {
 // classifyHeaderReadErr marks EOF and deserialization failures during startup
 // reconciliation as ErrHeaderStoreCorrupt while leaving transient OS I/O errors
 // unwrapped so callers can retry instead of wiping sync state.
-func classifyHeaderReadErr(height uint32, err error) error {
+func classifyHeaderReadErr(headerType HeaderType, height uint32, err error) error {
 	var notFound *ErrHeaderNotFound
 	if errors.As(err, &notFound) {
 		if errors.Is(notFound.error, io.EOF) || errors.Is(notFound.error, io.ErrUnexpectedEOF) {
-			return corruptErrf("block header %d: %w", height, err)
+			return corruptErrf("%v %d: %w", headerType, height, err)
 		}
 
 		return err
 	}
 
-	return corruptErrf("block header %d: %w", height, err)
+	return corruptErrf("%v %d: %w", headerType, height, err)
 }
 
 // headerStore combines a on-disk set of headers within a flat file in addition
@@ -454,7 +454,7 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 		return bhs, nil
 	}
 
-	if err := bhs.reconcile(); err != nil {
+	if err := bhs.reconcile(netParams); err != nil {
 		return nil, err
 	}
 
@@ -462,7 +462,7 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 }
 
 // reconcile aligns the block header flat file and bbolt index on startup.
-func (h *blockHeaderStore) reconcile() error {
+func (h *blockHeaderStore) reconcile(netParams *chaincfg.Params) error {
 	fileSize, err := h.size()
 	if err != nil {
 		return err
@@ -474,6 +474,24 @@ func (h *blockHeaderStore) reconcile() error {
 
 	tipHash, tipHeight, err := h.chainTip()
 	if errors.Is(err, errTipNotFound) || errors.Is(err, ErrHeightNotFound) {
+		// A crash right after writing the genesis header to disk leaves a
+		// single complete header on disk before its index commit persists.
+		if fileSize == BlockHeaderSize {
+			genesis, readErr := h.readHeader(0)
+			if readErr != nil {
+				return classifyHeaderReadErr(h.indexType, 0, readErr)
+			}
+			genesisHash := genesis.BlockHash()
+			if !genesisHash.IsEqual(netParams.GenesisHash) {
+				return corruptErrf(
+					"block header 0 (%v) does not match genesis %v",
+					&genesisHash, netParams.GenesisHash,
+				)
+			}
+
+			return h.resetGenesisIndex(netParams.GenesisHash)
+		}
+
 		return corruptErrf("block header index: %w", err)
 	}
 	if err != nil {
@@ -494,7 +512,7 @@ func (h *blockHeaderStore) reconcile() error {
 
 	latest, err := h.readHeader(targetHeight)
 	if err != nil {
-		return classifyHeaderReadErr(targetHeight, err)
+		return classifyHeaderReadErr(h.indexType, targetHeight, err)
 	}
 	latestHash := latest.BlockHash()
 
@@ -990,6 +1008,28 @@ var (
 	_ io.Closer         = (*filterHeaderStore)(nil)
 )
 
+func genesisFilterHeaderHash(filterType HeaderType,
+	netParams *chaincfg.Params) (chainhash.Hash, error) {
+
+	switch filterType {
+	case RegularFilter:
+		basicFilter, err := builder.BuildBasicFilter(
+			netParams.GenesisBlock, nil,
+		)
+		if err != nil {
+			return chainhash.Hash{}, err
+		}
+
+		return builder.MakeHeaderForFilter(
+			basicFilter,
+			netParams.GenesisBlock.BlockHeader().PrevBlock,
+		)
+
+	default:
+		return chainhash.Hash{}, fmt.Errorf("unknown filter type: %v", filterType)
+	}
+}
+
 // NewFilterHeaderStore returns a new instance of the FilterHeaderStore based
 // on a target file path, filter type, and target net parameters. These
 // parameters are required as if this is the initial start up of the
@@ -1041,26 +1081,9 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 			}
 		}
 
-		var genesisFilterHash chainhash.Hash
-		switch filterType {
-		case RegularFilter:
-			basicFilter, err := builder.BuildBasicFilter(
-				netParams.GenesisBlock, nil,
-			)
-			if err != nil {
-				return nil, err
-			}
-
-			genesisFilterHash, err = builder.MakeHeaderForFilter(
-				basicFilter,
-				netParams.GenesisBlock.BlockHeader().PrevBlock,
-			)
-			if err != nil {
-				return nil, err
-			}
-
-		default:
-			return nil, fmt.Errorf("unknown filter type: %v", filterType)
+		genesisFilterHash, err := genesisFilterHeaderHash(filterType, netParams)
+		if err != nil {
+			return nil, err
 		}
 
 		genesisHeader := FilterHeader{
@@ -1078,7 +1101,7 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 	// Reconcile the flat file against the index before checking
 	// headerStateAssertion so orphaned bytes past the tip cannot trigger a
 	// spurious reset.
-	if err := fhs.reconcile(db, headerSize); err != nil {
+	if err := fhs.reconcile(db, filterType, netParams, headerSize); err != nil {
 		return nil, err
 	}
 
@@ -1106,7 +1129,9 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 
 // reconcile aligns the filter header flat file and index on startup, ensuring
 // the filter tip never exceeds the block header tip when one is present.
-func (f *filterHeaderStore) reconcile(db walletdb.DB, headerSize int) error {
+func (f *filterHeaderStore) reconcile(db walletdb.DB, filterType HeaderType,
+	netParams *chaincfg.Params, headerSize int) error {
+
 	fileSize, err := f.size()
 	if err != nil {
 		return err
@@ -1140,6 +1165,27 @@ func (f *filterHeaderStore) reconcile(db walletdb.DB, headerSize int) error {
 		updateTip = true
 
 	case errors.Is(err, errTipNotFound):
+		// A crash right after writing the genesis filter header to disk leaves
+		// one complete record on disk before regFilterTip commits.
+		if fileSize == int64(headerSize) {
+			genesisFilterHash, hashErr := genesisFilterHeaderHash(filterType, netParams)
+			if hashErr != nil {
+				return hashErr
+			}
+			gotGenesis, readErr := f.readHeader(0)
+			if readErr != nil {
+				return classifyHeaderReadErr(f.indexType, 0, readErr)
+			}
+			if !gotGenesis.IsEqual(&genesisFilterHash) {
+				return corruptErrf(
+					"filter header 0 (%v) does not match genesis %v",
+					gotGenesis, &genesisFilterHash,
+				)
+			}
+
+			return f.truncateIndices(netParams.GenesisHash, nil, false)
+		}
+
 		return corruptErrf("filter header index: %w", err)
 
 	case err != nil:

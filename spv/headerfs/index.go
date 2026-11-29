@@ -42,8 +42,8 @@ var (
 	// rebuilt from scratch.
 	ErrHeaderStoreCorrupt = errors.New("header store is corrupt")
 
-	// errTipNotFound distinguishes a missing or malformed tip key in the
-	// index bucket from transient database errors.
+	// errTipNotFound distinguishes a missing tip key or index bucket from
+	// transient database errors.
 	errTipNotFound = errors.New("tip key not found in index")
 )
 
@@ -325,9 +325,9 @@ func (h *headerIndex) chainTipWithTx(tx walletdb.ReadTx) (*chainhash.Hash,
 		)
 	}
 	if len(tipHashBytes) != chainhash.HashSize {
-		return nil, 0, fmt.Errorf(
-			"%w: tip key %s has invalid hash length %d",
-			errTipNotFound, tipKey, len(tipHashBytes),
+		return nil, 0, corruptErrf(
+			"tip key %s has invalid hash length %d",
+			tipKey, len(tipHashBytes),
 		)
 	}
 	tipHeight, err := getHeaderEntry(rootBucket, tipHashBytes)
@@ -632,5 +632,29 @@ func (h *headerIndex) setTipAtHeight(height uint32) error {
 		}
 
 		return rootBucket.Put(tipKey, tip[:])
+	})
+}
+
+// resetGenesisIndex atomically clears stale entries above height 0, indexes
+// genesisHash at height 0, and sets the tip key to genesisHash.
+func (h *headerIndex) resetGenesisIndex(genesisHash *chainhash.Hash) error {
+	tipKey, err := h.indexType.TipKey()
+	if err != nil {
+		return err
+	}
+
+	return walletdb.Update(h.db, func(tx walletdb.ReadWriteTx) error {
+		rootBucket := tx.ReadWriteBucket(indexBucket)
+		if err := dropEntriesAbove(rootBucket, 0); err != nil {
+			return err
+		}
+		if err := putHeaderEntry(rootBucket, headerEntry{
+			hash:   *genesisHash,
+			height: 0,
+		}); err != nil {
+			return err
+		}
+
+		return rootBucket.Put(tipKey, genesisHash[:])
 	})
 }
