@@ -793,4 +793,239 @@ func TestWriteHeadersRetryAfterFailedRollbackTruncate(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("block/transient_truncate_and_reopen_failure", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+		store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		bhs := store.(*blockHeaderStore)
+		t.Cleanup(func() { _ = bhs.Close() })
+
+		chain := createTestBlockHeaderChain(4)
+		require.NoError(t, bhs.WriteHeaders(chain[:2]...))
+
+		path := filepath.Join(dir, BlockHeadersFileName)
+		truncErr := errors.New("sharing violation")
+		openErr := errors.New("access denied")
+		failTrunc := true
+		failOpen := true
+
+		bhs.truncateByPath = true
+		bhs.truncatePath = func(p string, size int64) error {
+			if failTrunc {
+				return truncErr
+			}
+			return os.Truncate(p, size)
+		}
+		bhs.openFile = func(name string, flag int, perm os.FileMode) (File, error) {
+			if failOpen {
+				return nil, openErr
+			}
+			f, err := os.OpenFile(name, flag, perm)
+			if err != nil {
+				return nil, err
+			}
+			return f, nil
+		}
+
+		db.failUpdates = true
+		err = bhs.WriteHeaders(chain[2])
+		db.failUpdates = false
+		require.Error(t, err)
+		require.ErrorContains(t, err, truncErr.Error())
+		require.ErrorContains(t, err, openErr.Error())
+		require.EqualValues(t, 4*BlockHeaderSize, fileSize(t, path))
+
+		// Retrying while both faults persist must keep reporting them instead of os.ErrClosed.
+		err = bhs.WriteHeaders(chain[2])
+		require.ErrorIs(t, err, truncErr)
+		require.ErrorIs(t, err, openErr)
+		require.NotErrorIs(t, err, os.ErrClosed)
+		require.EqualValues(t, 4*BlockHeaderSize, fileSize(t, path))
+
+		// Truncation succeeds while reopen still fails: file shrinks to repairSize and stays retryable.
+		failTrunc = false
+		err = bhs.WriteHeaders(chain[2])
+		require.ErrorIs(t, err, openErr)
+		require.NotErrorIs(t, err, os.ErrClosed)
+		require.EqualValues(t, 3*BlockHeaderSize, fileSize(t, path))
+
+		// Once reopen clears, WriteHeaders reopens the handle and commits cleanly.
+		failOpen = false
+		require.NoError(t, bhs.WriteHeaders(chain[2]))
+		requireFileLen(t, path, 3, BlockHeaderSize)
+		require.NoError(t, bhs.CheckConnectivity())
+
+		gotHdr, err := bhs.FetchHeaderByHeight(3)
+		require.NoError(t, err)
+		require.Equal(t, chain[2].BlockHash(), gotHdr.BlockHash())
+
+		// Verify RollbackBlockHeaders also recovers from a transient truncate+reopen failure.
+		require.NoError(t, bhs.WriteHeaders(chain[3]))
+		failTrunc = true
+		failOpen = true
+		_, err = bhs.RollbackBlockHeaders(1)
+		require.ErrorIs(t, err, truncErr)
+		require.ErrorIs(t, err, openErr)
+		require.EqualValues(t, 5*BlockHeaderSize, fileSize(t, path))
+
+		failTrunc = false
+		failOpen = false
+		stamp, err := bhs.RollbackBlockHeaders(1)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, stamp.Height)
+		requireFileLen(t, path, 2, BlockHeaderSize)
+		require.NoError(t, bhs.CheckConnectivity())
+
+		require.NoError(t, bhs.Close())
+		reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		reopenedBHS := reopened.(*blockHeaderStore)
+		t.Cleanup(func() { _ = reopenedBHS.Close() })
+
+		tipHdr, tipHeight, err := reopened.ChainTip()
+		require.NoError(t, err)
+		require.EqualValues(t, 2, tipHeight)
+		require.Equal(t, chain[1].BlockHash(), tipHdr.BlockHash())
+		require.NoError(t, reopenedBHS.CheckConnectivity())
+	})
+
+	t.Run("filter/transient_truncate_and_reopen_failure", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+		fhs, chain := newFilterStoreWithChain(t, dir, db)
+		require.NoError(t, fhs.WriteHeaders(chain[:2]...))
+
+		path := filepath.Join(dir, RegFilterHeadersFileName)
+		truncErr := errors.New("sharing violation")
+		openErr := errors.New("access denied")
+		failTrunc := true
+		failOpen := true
+
+		fhs.truncateByPath = true
+		fhs.truncatePath = func(p string, size int64) error {
+			if failTrunc {
+				return truncErr
+			}
+			return os.Truncate(p, size)
+		}
+		fhs.openFile = func(name string, flag int, perm os.FileMode) (File, error) {
+			if failOpen {
+				return nil, openErr
+			}
+			f, err := os.OpenFile(name, flag, perm)
+			if err != nil {
+				return nil, err
+			}
+			return f, nil
+		}
+
+		db.failUpdates = true
+		err := fhs.WriteHeaders(chain[2])
+		db.failUpdates = false
+		require.Error(t, err)
+		require.ErrorContains(t, err, truncErr.Error())
+		require.ErrorContains(t, err, openErr.Error())
+		require.EqualValues(t, 4*RegularFilterHeaderSize, fileSize(t, path))
+
+		retryHdr := chain[2]
+		retryHdr.FilterHash[0] ^= 0xff
+
+		err = fhs.WriteHeaders(retryHdr)
+		require.ErrorIs(t, err, truncErr)
+		require.ErrorIs(t, err, openErr)
+		require.NotErrorIs(t, err, os.ErrClosed)
+		require.EqualValues(t, 4*RegularFilterHeaderSize, fileSize(t, path))
+
+		failTrunc = false
+		failOpen = false
+		require.NoError(t, fhs.WriteHeaders(retryHdr))
+		requireFileLen(t, path, 3, RegularFilterHeaderSize)
+
+		gotFilter, err := fhs.FetchHeaderByHeight(3)
+		require.NoError(t, err)
+		require.Equal(t, retryHdr.FilterHash, *gotFilter)
+
+		// Verify RollbackLastBlock also recovers after both truncate and reopen fail transiently.
+		failTrunc = true
+		failOpen = true
+		_, err = fhs.RollbackLastBlock(&chain[1].HeaderHash)
+		require.ErrorIs(t, err, truncErr)
+		require.ErrorIs(t, err, openErr)
+		require.EqualValues(t, 4*RegularFilterHeaderSize, fileSize(t, path))
+
+		failTrunc = false
+		failOpen = false
+		stamp, err := fhs.RollbackLastBlock(&chain[0].HeaderHash)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, stamp.Height)
+		require.Equal(t, chain[0].FilterHash, stamp.Hash)
+		requireFileLen(t, path, 1, RegularFilterHeaderSize)
+
+		require.NoError(t, fhs.Close())
+		reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
+
+		tipHash, tipHeight, err := reopened.ChainTip()
+		require.NoError(t, err)
+		require.EqualValues(t, 1, tipHeight)
+		require.Equal(t, chain[0].FilterHash, *tipHash)
+		requireFileLen(t, path, 1, RegularFilterHeaderSize)
+	})
+
+	t.Run("block/closed_store_does_not_reopen_pending", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		db := newFaultyDB(t, dir)
+		store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+		bhs := store.(*blockHeaderStore)
+		t.Cleanup(func() { _ = bhs.Close() })
+
+		chain := createTestBlockHeaderChain(3)
+		require.NoError(t, bhs.WriteHeaders(chain[:2]...))
+
+		failTrunc := true
+		failOpen := true
+		openCalls := 0
+		bhs.truncateByPath = true
+		bhs.truncatePath = func(p string, size int64) error {
+			if failTrunc {
+				return errInjected
+			}
+			return os.Truncate(p, size)
+		}
+		bhs.openFile = func(name string, flag int, perm os.FileMode) (File, error) {
+			openCalls++
+			if failOpen {
+				return nil, errInjected
+			}
+			f, err := os.OpenFile(name, flag, perm)
+			if err != nil {
+				return nil, err
+			}
+			return f, nil
+		}
+
+		db.failUpdates = true
+		require.Error(t, bhs.WriteHeaders(chain[2]))
+		db.failUpdates = false
+		require.Equal(t, 1, openCalls)
+
+		require.NoError(t, bhs.Close())
+		failTrunc = false
+		failOpen = false
+
+		require.ErrorIs(t, bhs.WriteHeaders(chain[2]), os.ErrClosed)
+		_, err = bhs.RollbackBlockHeaders(1)
+		require.ErrorIs(t, err, os.ErrClosed)
+		require.Equal(t, 1, openCalls)
+	})
 }

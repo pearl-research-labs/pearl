@@ -130,6 +130,11 @@ type File interface {
 type headerFile struct {
 	file File
 
+	// Set when truncateReopen closed h.file and could not reopen it yet, so
+	// pending-truncate repair can stat and reopen by path instead of failing
+	// permanently with os.ErrClosed.
+	reopenPending bool
+
 	// Optional per-instance hooks let tests exercise the Windows
 	// close-truncate-reopen path on any OS without mutating package globals.
 	truncateByPath bool
@@ -199,18 +204,15 @@ func (h *headerFile) truncateToSize(newSize int64) error {
 	return h.file.Truncate(newSize)
 }
 
-func (h *headerFile) truncateReopen(newSize int64) error {
-	fileName := h.file.Name()
-	if err := h.file.Close(); err != nil {
-		return err
+func (h *headerFile) truncateFileByPath(fileName string, newSize int64) error {
+	if h.truncatePath != nil {
+		return h.truncatePath(fileName, newSize)
 	}
 
-	truncFn := h.truncatePath
-	if truncFn == nil {
-		truncFn = os.Truncate
-	}
-	truncErr := truncFn(fileName, newSize)
+	return os.Truncate(fileName, newSize)
+}
 
+func (h *headerFile) reopenFile(fileName string) error {
 	openFn := h.openFile
 	if openFn == nil {
 		openFn = func(name string, flag int, perm os.FileMode) (File, error) {
@@ -222,17 +224,32 @@ func (h *headerFile) truncateReopen(newSize int64) error {
 		}
 	}
 
-	// Always try to reopen even if truncation failed so a transient sharing error
-	// does not leave the store stuck with a closed handle. Never overwrite h.file
-	// on reopen failure so it cannot become nil or a typed-nil (*os.File)(nil).
+	// Never overwrite h.file on reopen failure so it cannot become nil or a
+	// typed-nil (*os.File)(nil).
 	fileFlags := os.O_RDWR | os.O_APPEND | os.O_CREATE
 	file, openErr := openFn(fileName, fileFlags, 0644)
 	if openErr == nil && file == nil {
 		openErr = fmt.Errorf("reopen %s returned nil file", fileName)
 	}
-	if openErr == nil {
-		h.file = file
+	if openErr != nil {
+		h.reopenPending = true
+		return openErr
 	}
+
+	h.file = file
+	h.reopenPending = false
+	return nil
+}
+
+func (h *headerFile) truncatePathAndReopen(fileName string, newSize int64, needTruncate bool) error {
+	var truncErr error
+	if needTruncate {
+		truncErr = h.truncateFileByPath(fileName, newSize)
+	}
+
+	// Always try to reopen even if truncation failed so a transient sharing
+	// error does not leave the store stuck with a closed handle.
+	openErr := h.reopenFile(fileName)
 
 	if truncErr != nil && openErr != nil {
 		return fmt.Errorf("%w (reopen failed: %w)", truncErr, openErr)
@@ -242,6 +259,15 @@ func (h *headerFile) truncateReopen(newSize int64) error {
 	}
 
 	return openErr
+}
+
+func (h *headerFile) truncateReopen(newSize int64) error {
+	fileName := h.file.Name()
+	if err := h.file.Close(); err != nil {
+		return err
+	}
+
+	return h.truncatePathAndReopen(fileName, newSize, true)
 }
 
 // classifyHeaderReadErr marks EOF and deserialization failures during startup
@@ -288,11 +314,26 @@ func (h *headerStore) markTruncatePending(wantSize int64) {
 }
 
 func (h *headerStore) repairPendingTruncate() error {
+	if h.closed {
+		return os.ErrClosed
+	}
 	if !h.truncatePending {
 		return nil
 	}
 
-	fileSize, err := h.size()
+	var (
+		fileSize int64
+		err      error
+	)
+	if h.reopenPending {
+		var info os.FileInfo
+		info, err = os.Stat(h.file.Name())
+		if err == nil {
+			fileSize = info.Size()
+		}
+	} else {
+		fileSize, err = h.size()
+	}
 	if err != nil {
 		return err
 	}
@@ -302,7 +343,15 @@ func (h *headerStore) repairPendingTruncate() error {
 			fileSize, h.repairSize,
 		)
 	}
-	if fileSize > h.repairSize {
+
+	switch {
+	case h.reopenPending:
+		if err := h.truncatePathAndReopen(
+			h.file.Name(), h.repairSize, fileSize > h.repairSize,
+		); err != nil {
+			return err
+		}
+	case fileSize > h.repairSize:
 		if err := h.truncateToSize(h.repairSize); err != nil {
 			return err
 		}
@@ -323,6 +372,7 @@ func (h *headerStore) Close() error {
 		return nil
 	}
 	h.closed = true
+	h.reopenPending = false
 
 	// Keep h.file populated so concurrent or post-close readers observe
 	// os.ErrClosed instead of dereferencing nil.
