@@ -97,11 +97,6 @@ pub fn transpose_bitrev<T: Send + Sync + Copy>(matrix: &[Vec<T>]) -> Vec<Vec<T>>
 
 /// Evaluate multiple polynomials at multiple points.
 ///
-/// A polynomial is stored as its coefficients `c`, and its value at `x` is
-/// `c[0] + c[1]*x + c[2]*x^2 + ...`, i.e. the dot product of `c` with `[1, x, x^2, ...]`.
-/// The powers of each point are computed once and reused for every polynomial, and each dot
-/// product is a `lazy_dot`.
-///
 /// Returns `ret: Vec<Vec<F>>` indexed as `ret[point_idx][poly_idx]`.
 pub(crate) fn evaluate_polynomials_at_points<F: RichField>(
     polynomials: &[PolynomialCoeffs<F>],
@@ -111,6 +106,8 @@ pub(crate) fn evaluate_polynomials_at_points<F: RichField>(
         return vec![vec![]; points.len()];
     }
     let len = max_len(polynomials);
+    // p(x) = c[0] + c[1]*x + c[2]*x^2 + ... is the dot product of the coefficients with
+    // [1, x, x^2, ...]. Each point's powers are built once and reused for every polynomial.
     let powers: Vec<Vec<u64>> = points.par_iter().map(|&x| powers_u64(x, len)).collect();
     let evals_per_poly: Vec<Vec<F>> = polynomials
         .par_iter()
@@ -121,36 +118,32 @@ pub(crate) fn evaluate_polynomials_at_points<F: RichField>(
 }
 
 /// Evaluate multiple base-field polynomials at one extension-field point.
-///
-/// An extension element is stored as `D` base-field values; for `D = 2` it is a pair `[a, b]`
-/// meaning `a + b*u`. Adding two elements adds them value by value, and multiplying by a
-/// base-field value scales each value. The coefficients are base-field, so with
-/// `x^i = [a[i], b[i]]`:
-///
-/// `p(x) = sum(c[i] * x^i) = [sum(c[i] * a[i]), sum(c[i] * b[i])]`
-///
-/// So `[1, x, x^2, ...]` is built once (the only extension multiplications) and stored as `D`
-/// arrays: all the `a`s, then all the `b`s. Each polynomial is then `D` independent `lazy_dot`s
-/// instead of one serial chain of extension multiplications.
 pub(crate) fn evaluate_polynomials_at_ext_point<F: RichField + Extendable<D>, const D: usize>(
     polynomials: &[PolynomialCoeffs<F>],
     x: F::Extension,
 ) -> Vec<F::Extension> {
     let len = max_len(polynomials);
-    let mut powers = vec![Vec::with_capacity(len); D];
+    // An extension element is stored as D base-field values; for D = 2, x^i = [a[i], b[i]]
+    // means a[i] + b[i]*u. Build [1, x, x^2, ...] once (the only extension multiplications)
+    // and keep it per component: powers_by_component[j][i] is component j of x^i.
+    let mut powers_by_component = vec![Vec::with_capacity(len); D];
     let mut power = F::Extension::ONE;
     for _ in 0..len {
         let components = power.to_basefield_array();
         for j in 0..D {
-            powers[j].push(components[j].to_noncanonical_u64());
+            powers_by_component[j].push(components[j].to_noncanonical_u64());
         }
         power *= x;
     }
+
+    // The coefficients are base-field, so the components never mix:
+    // p(x) = sum(c[i] * x^i) = [sum(c[i] * a[i]), sum(c[i] * b[i])].
+    // Each component is one lazy_dot, instead of a serial chain of extension multiplications.
     polynomials
         .par_iter()
         .map(|poly| {
             F::Extension::from_basefield_array(core::array::from_fn(|i| {
-                lazy_dot(&poly.coeffs, &powers[i])
+                lazy_dot(&poly.coeffs, &powers_by_component[i])
             }))
         })
         .collect()
