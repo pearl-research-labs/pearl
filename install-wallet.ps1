@@ -10,11 +10,12 @@ $ProgressPreference = 'SilentlyContinue'
 $Repo = 'pearl-research-labs/pearl'
 
 # Wallet releases (pearl-wallet-vX.Y.Z) share this repository with node releases
-# (vX.Y.Z), so GitHub's "latest release" is not necessarily a wallet release.
+# (vX.Y.Z), so GitHub's "latest release" is not necessarily a wallet release. Like the in-app
+# updater, take the highest pearl-wallet-vX.Y.Z that is not marked as a pre-release.
 if (-not $Version) {
-	$Version = (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=100").tag_name |
-		Where-Object { $_ -match '^pearl-wallet-v(\d+\.\d+\.\d+)$' } |
-		ForEach-Object { [version]$_.Substring('pearl-wallet-v'.Length) } |
+	$Version = (Invoke-RestMethod "https://api.github.com/repos/$Repo/releases?per_page=100") |
+		Where-Object { -not $_.prerelease -and $_.tag_name -match '^pearl-wallet-v\d+\.\d+\.\d+$' } |
+		ForEach-Object { [version]$_.tag_name.Substring('pearl-wallet-v'.Length) } |
 		Sort-Object -Descending | Select-Object -First 1
 	if (-not $Version) { throw 'could not find the latest wallet release (GitHub API rate limit?)' }
 }

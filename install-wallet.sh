@@ -21,11 +21,12 @@ sha256() {
 command -v curl > /dev/null || die "curl is required"
 
 # Wallet releases (pearl-wallet-vX.Y.Z) share this repository with node releases
-# (vX.Y.Z), so GitHub's "latest release" is not necessarily a wallet release.
+# (vX.Y.Z), so GitHub's "latest release" is not necessarily a wallet release. Like the in-app
+# updater, take the highest pearl-wallet-vX.Y.Z that is not marked as a pre-release.
 if [ -z "$VERSION" ]; then
-	VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=100" |
-		grep -o '"tag_name": *"pearl-wallet-v[0-9]*\.[0-9]*\.[0-9]*"' | grep -o '[0-9]*\.[0-9]*\.[0-9]*' |
-		sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1) || true
+	VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=100" | tr -d '\n' |
+		grep -o '"tag_name": *"pearl-wallet-v[0-9]*\.[0-9]*\.[0-9]*",[^{}]*"prerelease": *false' |
+		cut -d'"' -f4 | sed 's/^pearl-wallet-v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1) || true
 	[ -n "$VERSION" ] || die "could not find the latest wallet release (GitHub API rate limit?); pass a version: sh -s 3.0.0"
 fi
 VERSION=${VERSION#pearl-wallet-v}

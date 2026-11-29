@@ -220,11 +220,11 @@ resolve_latest_version() {
 		return 0
 	fi
 	# Desktop wallet releases (pearl-wallet-vX.Y.Z) share this repository, so
-	# GitHub's "latest" can point at one of them. Pick the highest vX.Y.Z tag instead.
+	# GitHub's "latest" can point at one of them. Fall back to the highest vX.Y.Z that is not a pre-release.
 	version=$(curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-		"https://api.github.com/repos/${REPO}/releases?per_page=100" |
-		grep -o '"tag_name": *"v[0-9]*\.[0-9]*\.[0-9]*"' | grep -o '[0-9]*\.[0-9]*\.[0-9]*' |
-		sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1) || true
+		"https://api.github.com/repos/${REPO}/releases?per_page=100" | tr -d '\n' |
+		grep -o '"tag_name": *"v[0-9]*\.[0-9]*\.[0-9]*",[^{}]*"prerelease": *false' |
+		cut -d'"' -f4 | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1) || true
 	[ -n "$version" ] || die "could not find the latest release (GitHub API rate limit?); pass --version"
 	printf 'v%s\n' "$version"
 }
