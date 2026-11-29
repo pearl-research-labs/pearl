@@ -50,6 +50,8 @@ class ManagerService implements ManagerApi {
   private walletService: WalletService | null = null;
   private currentWallet: WalletData | null = null;
   private walletProcess: WalletProcess | null = null;
+  private stoppingProcess: { walletProcess: WalletProcess; promise: Promise<void> } | null = null;
+  private lockingPromise: Promise<void> | null = null;
 
   constructor() {
     try {
@@ -96,14 +98,30 @@ class ManagerService implements ManagerApi {
     this.walletProcess = new WalletProcess(config, this.walletService);
   }
 
-  async stopWalletProcess(options: { force?: boolean } = {}) {
-    if (!this.walletProcess) {
-      return;
+  stopWalletProcess(options: { force?: boolean } = {}): Promise<void> {
+    const walletProcess = this.walletProcess;
+    if (!walletProcess) {
+      return Promise.resolve();
     }
-    // Create and import spawn a child that is not the long-running daemon.
-    // Stop it before will-quit wipes wallet-setup.json.
-    await this.walletProcess.stopSetupChild();
-    await this.walletProcess.stop(options);
+    // Share one shutdown across concurrent callers (e.g. Lock racing before-quit) so the second caller cannot re-enter
+    // stopSetupChild/stop while the first is already stopping the daemon.
+    if (this.stoppingProcess?.walletProcess === walletProcess) {
+      return this.stoppingProcess.promise;
+    }
+
+    const promise = (async () => {
+      // Create and import spawn a child that is not the long-running daemon.
+      // Stop it before will-quit wipes wallet-setup.json.
+      await walletProcess.stopSetupChild();
+      await walletProcess.stop(options);
+    })().finally(() => {
+      if (this.stoppingProcess?.walletProcess === walletProcess) {
+        this.stoppingProcess = null;
+      }
+    });
+
+    this.stoppingProcess = { walletProcess, promise };
+    return promise;
   }
 
   async startWalletProcess() {
@@ -119,12 +137,29 @@ class ManagerService implements ManagerApi {
     }
   }
 
-  async lockWallet() {
-    if (this.walletService) {
-      await this.walletService.lockWallet();
+  lockWallet(): Promise<void> {
+    if (this.lockingPromise) {
+      return this.lockingPromise;
     }
-    await this.stopWalletProcess();
-    this.currentWallet = null;
+
+    const promise = (async () => {
+      try {
+        // Skip walletlock if shutdown is already in flight so a concurrent quit is not poked on a closing RPC port.
+        if (this.walletService && !this.stoppingProcess) {
+          await this.walletService.lockWallet();
+        }
+      } finally {
+        await this.stopWalletProcess();
+        this.currentWallet = null;
+      }
+    })().finally(() => {
+      if (this.lockingPromise === promise) {
+        this.lockingPromise = null;
+      }
+    });
+
+    this.lockingPromise = promise;
+    return promise;
   }
 
   // Fast path for the Lock button while the wallet is mid-block-recovery. The `walletlock` RPC would sit on

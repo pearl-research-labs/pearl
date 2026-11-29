@@ -40,6 +40,7 @@ interface WalletProcessConfig {
 
 class WalletProcess {
   private process: ChildProcess | null = null;
+  private stopping: { proc: ChildProcess; promise: Promise<void> } | null = null;
   private setupChild: ChildProcess | null = null;
   private setupFile: string | null = null;
   private isProcessRunning = false;
@@ -436,25 +437,40 @@ class WalletProcess {
     });
   }
 
-  async stop(options: { force?: boolean } = {}) {
+  stop(options: { force?: boolean } = {}): Promise<void> {
     // A process that is still starting up has to be stopped too, or it outlives the app and keeps the wallet files and
     // the RPC port.
     const proc = this.process;
     if (!proc) {
-      return;
+      return Promise.resolve();
+    }
+
+    // Coalesce concurrent callers onto one shutdown; once the first call delivers `stop`, oyster closes its RPC port
+    // while flushing, so a second caller would see ECONNREFUSED and escalate straight to SIGKILL.
+    if (this.stopping?.proc === proc) {
+      return this.stopping.promise;
     }
 
     const stopTimeoutMs = options.force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS;
-    const exited = await shutdownProcess(proc, {
-      requestStop: () => this.walletService.stopDaemon(stopTimeoutMs),
-      stopTimeoutMs,
-      signalTimeoutMs: SIGNAL_TIMEOUT_MS,
-      // A termination request would meet the same slow shutdown as the stop request.
-      skipTerminate: options.force,
+    const promise = (async () => {
+      const exited = await shutdownProcess(proc, {
+        requestStop: () => this.walletService.stopDaemon(stopTimeoutMs),
+        stopTimeoutMs,
+        signalTimeoutMs: SIGNAL_TIMEOUT_MS,
+        // A termination request would meet the same slow shutdown as the stop request.
+        skipTerminate: options.force,
+      });
+      if (!exited) {
+        console.warn(`Wallet process ${proc.pid} did not exit`);
+      }
+    })().finally(() => {
+      if (this.stopping?.proc === proc) {
+        this.stopping = null;
+      }
     });
-    if (!exited) {
-      console.warn(`Wallet process ${proc.pid} did not exit`);
-    }
+
+    this.stopping = { proc, promise };
+    return promise;
   }
 
   async killExistingWalletProcesses() {
