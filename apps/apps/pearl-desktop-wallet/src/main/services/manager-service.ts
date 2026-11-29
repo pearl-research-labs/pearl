@@ -222,12 +222,13 @@ class ManagerService implements ManagerApi {
       return this.shutdownPromise ?? Promise.resolve();
     }
 
+    // Reset before queuing so a forceLockWallet() arriving while lockWallet() is queued is not wiped when it starts.
+    this.forceLockRequested = false;
     const promise = this.runLifecycle(async gen => {
       // Pin the daemon/service pair before awaiting RPC so finally can never stop or clear a newer wallet.
       const targetProcess = this.walletProcess;
       const targetService = this.walletService;
       const lockAbort = new AbortController();
-      this.forceLockRequested = false;
       this.activeCancel = opts => {
         if (opts?.force) {
           this.forceLockRequested = true;
@@ -235,8 +236,14 @@ class ManagerService implements ManagerApi {
         lockAbort.abort();
       };
       try {
-        // Skip walletlock if shutdown is already in flight so a concurrent quit is not poked on a closing RPC port.
-        if (targetService && !this.stoppingProcess && !this.shuttingDown && this.lifecycleGeneration === gen) {
+        // Skip walletlock if shutdown is in flight or forceLockWallet() already upgraded this queued lock.
+        if (
+          targetService &&
+          !this.stoppingProcess &&
+          !this.shuttingDown &&
+          !this.forceLockRequested &&
+          this.lifecycleGeneration === gen
+        ) {
           await targetService.lockWallet(LOCK_RPC_TIMEOUT_MS, lockAbort.signal);
         }
       } finally {
@@ -251,6 +258,7 @@ class ManagerService implements ManagerApi {
     }).finally(() => {
       if (this.lockingPromise === promise) {
         this.lockingPromise = null;
+        this.forceLockRequested = false;
       }
     });
 

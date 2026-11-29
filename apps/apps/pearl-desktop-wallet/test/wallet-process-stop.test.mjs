@@ -737,10 +737,12 @@ function createIntegratedManager({
   existingWallets = ['W1', 'W2'],
   onSpawnDaemon,
   onLockWallet,
+  onStopDaemon,
 } = {}) {
   let currentNetwork = 'mainnet';
   const spawnedDaemons = [];
   const lockCalls = [];
+  const stopDaemonCalls = [];
 
   const spawn = (command, args) => {
     if (command === 'lsof') {
@@ -803,7 +805,11 @@ function createIntegratedManager({
     async getBalance() {
       return 0;
     }
-    async stopDaemon() {
+    async stopDaemon(timeoutMs, signal) {
+      stopDaemonCalls.push({dataDir: this.config.dataDir, timeoutMs, signal});
+      if (onStopDaemon) {
+        return await onStopDaemon(this.config, timeoutMs, signal);
+      }
       const live = spawnedDaemons.findLast(d => !d.isSetup && d.proc.exitCode === null && d.proc.signalCode === null);
       if (live) {
         setImmediate(() => live.proc.exit(0));
@@ -846,8 +852,114 @@ function createIntegratedManager({
   const {ManagerService} = msLoad('src/main/services/manager-service.ts');
   const ms = new ManagerService();
   ms.getExistingWallets = async () => ({walletNames: existingWallets, defaultWallet: existingWallets[0]});
-  return {ms, spawnedDaemons, lockCalls, getNetwork: () => currentNetwork};
+  return {ms, spawnedDaemons, lockCalls, stopDaemonCalls, getNetwork: () => currentNetwork};
 }
+
+test('forceLockWallet upgrades queued and running lockWallet to the short force-stop path', async t => {
+  packagedApp(t);
+
+  // Case 1: forceLockWallet called on the same turn while lockWallet is still queued in lifecycleQueue.
+  {
+    const {ms, spawnedDaemons, lockCalls, stopDaemonCalls} = createIntegratedManager({
+      onStopDaemon: async () => {
+        throw new Error('Cannot connect to RPC server');
+      },
+    });
+    await ms.selectWallet('W1');
+
+    const normalLock = ms.lockWallet();
+    const forceLock = ms.forceLockWallet();
+    await Promise.all([normalLock, forceLock]);
+
+    assert.equal(lockCalls.length, 0);
+    assert.deepEqual(
+      stopDaemonCalls.map(c => c.timeoutMs),
+      [2_000]
+    );
+    assert.deepEqual(spawnedDaemons[0].proc.signals, ['SIGKILL']);
+    assert.equal(ms.getWalletsStats().name, undefined);
+  }
+
+  // Case 2: forceLockWallet called while lockWallet is queued behind an in-flight lifecycle operation.
+  {
+    let validationStarted;
+    const validationReady = new Promise(resolve => {
+      validationStarted = resolve;
+    });
+    const {ms, spawnedDaemons, lockCalls, stopDaemonCalls} = createIntegratedManager({
+      customPeer: {address: '10.0.0.1', port: 44108},
+      onStopDaemon: async () => {
+        throw new Error('Cannot connect to RPC server');
+      },
+    });
+    ms.validatePeerAddress = async () => ({valid: true});
+    await ms.selectWallet('W1');
+
+    ms.validatePeerAddress = (_addr, _port, signal) =>
+      new Promise(resolve => {
+        validationStarted();
+        signal?.addEventListener('abort', () => resolve({valid: false, error: 'cancelled'}), {once: true});
+      });
+
+    const selectingW2 = ms.selectWallet('W2');
+    const selectW2Rejected = assert.rejects(selectingW2, /cancelled/);
+    await validationReady;
+
+    const queuedLock = ms.lockWallet();
+    const forceLock = ms.forceLockWallet();
+    await Promise.all([selectW2Rejected, queuedLock, forceLock]);
+
+    assert.equal(lockCalls.length, 0);
+    assert.deepEqual(
+      stopDaemonCalls.map(c => c.timeoutMs),
+      [2_000]
+    );
+    assert.deepEqual(spawnedDaemons[0].proc.signals, ['SIGKILL']);
+    assert.equal(ms.getWalletsStats().name, undefined);
+  }
+
+  // Case 3: forceLockWallet called while lockWallet is awaiting walletlock RPC aborts it and force-stops.
+  {
+    let resolveLockStarted;
+    const lockStarted = new Promise(resolve => {
+      resolveLockStarted = resolve;
+    });
+    let lockAborted = false;
+    const {ms, spawnedDaemons, stopDaemonCalls} = createIntegratedManager({
+      onLockWallet: (_config, _timeoutMs, signal) =>
+        new Promise((_resolve, reject) => {
+          resolveLockStarted();
+          signal?.addEventListener(
+            'abort',
+            () => {
+              lockAborted = true;
+              reject(new Error('aborted'));
+            },
+            {once: true}
+          );
+        }),
+      onStopDaemon: async () => {
+        throw new Error('Cannot connect to RPC server');
+      },
+    });
+    await ms.selectWallet('W1');
+
+    const locking = ms.lockWallet();
+    const lockRejected = assert.rejects(locking, /aborted/);
+    await lockStarted;
+
+    await ms.forceLockWallet();
+    await lockRejected;
+
+    assert.equal(lockAborted, true);
+    assert.deepEqual(
+      stopDaemonCalls.map(c => c.timeoutMs),
+      [2_000]
+    );
+    assert.deepEqual(spawnedDaemons[0].proc.signals, ['SIGKILL']);
+    assert.equal(ms.getWalletsStats().name, undefined);
+  }
+});
 
 test('ManagerService serializes selectWallet against setNetwork, concurrent selectWallet, create/import, lock, and shutdown', async t => {
   packagedApp(t);
