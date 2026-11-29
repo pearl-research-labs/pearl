@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { Copy, CheckCircle2, ArrowUpRight, ArrowDownLeft, Lock, Key, Loader2 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useWalletStore } from '../store/walletStore';
@@ -26,6 +26,8 @@ export default function WalletDashboard() {
   const { clearWalletData } = useWalletStore();
   const [copiedAddress, setCopiedAddress] = useState<string | null>(null);
   const [walletAddress] = useState<string>('');
+  const [isLocking, setIsLocking] = useState(false);
+  const lockingRef = useRef(false);
 
   const copyToClipboard = async (text: string) => {
     try {
@@ -38,14 +40,20 @@ export default function WalletDashboard() {
   };
 
   const handleLockWallet = async () => {
-    clearWalletData();
+    // Ref guard blocks rapid double-clicks before React disables the button on re-render.
+    if (lockingRef.current) {
+      return;
+    }
+    lockingRef.current = true;
+    setIsLocking(true);
+    const isRecoveringBlocks = syncPhase === 'blocks';
 
     try {
       // During birthday recovery the Go wallet holds a bolt write txn for the duration of the current 2000-block batch,
       // which makes the polite `walletlock` RPC hang for up to a minute. Fall back to a force-stop, which kills the
       // process after a short grace, so the UI stays responsive. bbolt commits are atomic at txn boundaries, so a
       // mid-batch kill just replays the batch on next open.
-      if (syncPhase === 'blocks') {
+      if (isRecoveringBlocks) {
         await window.appBridge.wallet.forceLockWallet();
       } else {
         await window.appBridge.wallet.lockWallet();
@@ -54,6 +62,9 @@ export default function WalletDashboard() {
     } catch (err) {
       console.error('❌ Exception during wallet lock:', err);
     } finally {
+      // Clear store state after shutdown settles so SyncWallet does not treat the reset as an unsynced wallet and
+      // send extra RPC polls while the daemon is closing.
+      clearWalletData();
       // Always navigate — the Go process is either dead or actively dying.
       // Leaving the user on a blank dashboard would be worse than showing the
       // unlock screen while cleanup finishes in the background.
@@ -168,30 +179,37 @@ export default function WalletDashboard() {
                     onClick={() => navigate('/send')}
                     icon={<ArrowUpRight className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
                     label="Send"
-                    disabled={actionsBlocked}
-                    disabledTooltip={blockedTooltip}
+                    disabled={actionsBlocked || isLocking}
+                    disabledTooltip={isLocking ? undefined : blockedTooltip}
                   />
 
                   <ActionTile
                     onClick={() => navigate('/receive')}
                     icon={<ArrowDownLeft className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
                     label="Receive"
-                    disabled={actionsBlocked}
-                    disabledTooltip={blockedTooltip}
+                    disabled={actionsBlocked || isLocking}
+                    disabledTooltip={isLocking ? undefined : blockedTooltip}
                   />
 
                   <ActionTile
                     onClick={() => navigate('/change-password')}
                     icon={<Key className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
                     label="Password"
-                    disabled={actionsBlocked}
-                    disabledTooltip={blockedTooltip}
+                    disabled={actionsBlocked || isLocking}
+                    disabledTooltip={isLocking ? undefined : blockedTooltip}
                   />
 
                   <ActionTile
                     onClick={handleLockWallet}
-                    icon={<Lock className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
-                    label="Lock"
+                    icon={
+                      isLocking ? (
+                        <Loader2 className="h-4 w-4 animate-spin text-white sm:h-5 sm:w-5" />
+                      ) : (
+                        <Lock className="h-4 w-4 text-white sm:h-5 sm:w-5" />
+                      )
+                    }
+                    label={isLocking ? 'Locking...' : 'Lock'}
+                    disabled={isLocking}
                   />
                 </div>
               </TooltipProvider>
@@ -204,7 +222,8 @@ export default function WalletDashboard() {
               <h3 className="text-lg font-medium text-gray-900">Activity</h3>
               <button
                 onClick={() => navigate('/activity')}
-                className="text-brand-green hover:text-brand-green/80 text-sm transition-colors"
+                disabled={isLocking}
+                className="text-brand-green hover:text-brand-green/80 text-sm transition-colors disabled:pointer-events-none disabled:opacity-50"
               >
                 View All
               </button>
