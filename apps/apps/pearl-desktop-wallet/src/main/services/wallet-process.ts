@@ -41,6 +41,11 @@ interface WalletProcessConfig {
 class WalletProcess {
   private process: ChildProcess | null = null;
   private stopping: { proc: ChildProcess; promise: Promise<void> } | null = null;
+  // Incremented on every stop() so an in-flight start() aborts instead of spawning an orphaned daemon.
+  private stopGeneration = 0;
+  private isStarting = false;
+  private cancelPreSpawnWait: (() => void) | null = null;
+  private cancelStartupPolling: ((rejectStart: boolean) => void) | null = null;
   private setupChild: ChildProcess | null = null;
   private setupFile: string | null = null;
   private isProcessRunning = false;
@@ -282,112 +287,173 @@ class WalletProcess {
   }
 
   async start() {
-    if (this.isProcessRunning) {
+    if (this.isProcessRunning || this.process || this.isStarting) {
       return { success: false as const, message: 'Wallet is already running' };
     }
 
-    const binaryPath = this.getBinaryPath();
-
-    if (!fs.existsSync(binaryPath)) {
-      throw new Error(`Wallet binary not found at: ${binaryPath}`);
-    }
+    const startGeneration = this.stopGeneration;
+    this.isStarting = true;
 
     try {
-      await this.killExistingWalletProcesses();
-      await new Promise(resolve => setTimeout(resolve, 500));
-    } catch { }
+      const binaryPath = this.getBinaryPath();
 
-    return new Promise<{ success: true; message: string }>((resolve, reject) => {
+      if (!fs.existsSync(binaryPath)) {
+        throw new Error(`Wallet binary not found at: ${binaryPath}`);
+      }
+
       try {
-        const args = [...this.getWalletArgs()];
+        await this.killExistingWalletProcesses();
+      } catch { }
 
-        this.process = spawn(binaryPath, args, {
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
+      if (this.stopGeneration !== startGeneration) {
+        throw new Error('Wallet start cancelled');
+      }
 
-        let isResolved = false;
-        let pollInterval: NodeJS.Timeout | null = null;
-        let timeoutTimer: NodeJS.Timeout | null = null;
+      await new Promise<void>(resolve => {
+        const finish = () => {
+          clearTimeout(timer);
+          if (this.cancelPreSpawnWait === finish) {
+            this.cancelPreSpawnWait = null;
+          }
+          resolve();
+        };
+        const timer = setTimeout(finish, 500);
+        this.cancelPreSpawnWait = finish;
+      });
 
-        this.process.stdout?.on('data', data => {
-          const output = data.toString();
-          console.log(`### ${output}`);
-        });
+      if (this.stopGeneration !== startGeneration) {
+        throw new Error('Wallet start cancelled');
+      }
 
-        this.process.stderr?.on('data', data => {
-          console.log(`error with data: ${data}`);
-        });
+      return await new Promise<{ success: true; message: string }>((resolve, reject) => {
+        try {
+          const args = [...this.getWalletArgs()];
 
-        function cleanup() {
-          if (pollInterval) clearInterval(pollInterval);
-          if (timeoutTimer) clearTimeout(timeoutTimer);
-        }
+          const proc = spawn(binaryPath, args, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          this.process = proc;
 
-        const startPolling = () => {
-          const maxWaitMs = 60000;
-          const intervalMs = 1000;
-          const startTime = Date.now();
+          let isResolved = false;
+          let pollInterval: NodeJS.Timeout | null = null;
+          let timeoutTimer: NodeJS.Timeout | null = null;
 
-          pollInterval = setInterval(async () => {
-            if (isResolved) return;
+          proc.stdout?.on('data', data => {
+            const output = data.toString();
+            console.log(`### ${output}`);
+          });
 
-            const elapsed = Date.now() - startTime;
+          proc.stderr?.on('data', data => {
+            console.log(`error with data: ${data}`);
+          });
 
-            try {
-              await this.walletService.getBalance('*', 0);
+          const cleanup = () => {
+            if (pollInterval) {
+              clearInterval(pollInterval);
+              pollInterval = null;
+            }
+            if (timeoutTimer) {
+              clearTimeout(timeoutTimer);
+              timeoutTimer = null;
+            }
+            if (this.cancelStartupPolling === cancelPolling) {
+              this.cancelStartupPolling = null;
+            }
+          };
+
+          const cancelPolling = (rejectStart: boolean) => {
+            if (pollInterval) {
+              clearInterval(pollInterval);
+              pollInterval = null;
+            }
+            if (rejectStart && !isResolved) {
+              isResolved = true;
+              cleanup();
+              reject(new Error('Wallet start cancelled'));
+            }
+          };
+          this.cancelStartupPolling = cancelPolling;
+
+          const startPolling = () => {
+            const maxWaitMs = 60000;
+            const intervalMs = 1000;
+            const startTime = Date.now();
+
+            pollInterval = setInterval(async () => {
+              if (isResolved || this.stopGeneration !== startGeneration) return;
+
+              const elapsed = Date.now() - startTime;
+
+              try {
+                await this.walletService.getBalance('*', 0);
+                if (this.stopGeneration !== startGeneration || this.process !== proc) {
+                  cancelPolling(true);
+                  return;
+                }
+                if (!isResolved) {
+                  isResolved = true;
+                  this.isProcessRunning = true;
+                  cleanup();
+                  resolve({ success: true, message: 'Wallet started successfully' });
+                }
+              } catch (e: any) {
+                if (this.stopGeneration !== startGeneration) return;
+                // Wallet not ready yet, keep trying
+                if (elapsed >= maxWaitMs && !isResolved) {
+                  isResolved = true;
+                  cleanup();
+                  reject(
+                    new Error(
+                      `Timed out waiting for wallet to be ready: ${e?.message || 'Unknown error'}`
+                    )
+                  );
+                }
+              }
+            }, intervalMs);
+
+            timeoutTimer = setTimeout(() => {
               if (!isResolved) {
                 isResolved = true;
-                this.isProcessRunning = true;
                 cleanup();
-                resolve({ success: true, message: 'Wallet started successfully' });
+                reject(new Error('Timed out starting wallet'));
               }
-            } catch (e: any) {
-              // Wallet not ready yet, keep trying
-              if (elapsed >= maxWaitMs && !isResolved) {
-                isResolved = true;
-                cleanup();
-                reject(
-                  new Error(
-                    `Timed out waiting for wallet to be ready: ${e?.message || 'Unknown error'}`
-                  )
-                );
-              }
-            }
-          }, intervalMs);
+            }, maxWaitMs + 5000);
+          };
 
-          timeoutTimer = setTimeout(() => {
+          startPolling();
+
+          proc.on('error', error => {
+            // Spawn errors do not emit 'exit', so clear the dead reference here.
+            if (this.process === proc) {
+              this.isProcessRunning = false;
+              this.process = null;
+            }
             if (!isResolved) {
               isResolved = true;
               cleanup();
-              reject(new Error('Timed out starting wallet'));
+              reject(new Error(`Failed to start wallet: ${error.message}`));
             }
-          }, maxWaitMs + 5000);
-        };
+          });
 
-        startPolling();
-
-        this.process.on('error', error => {
-          if (!isResolved) {
-            isResolved = true;
-            if (pollInterval) clearInterval(pollInterval);
-            if (timeoutTimer) clearTimeout(timeoutTimer);
-            reject(new Error(`Failed to start wallet: ${error.message}`));
-          }
-        });
-
-        this.process.on('exit', () => {
-          this.isProcessRunning = false;
-          this.process = null;
-          if (!isResolved) {
-            isResolved = true;
-            cleanup();
-            reject(new Error('Wallet process exited before it was ready'));
-          }
-        });
-      } catch (error) {
-        reject(error);
-      }
-    });
+          proc.on('exit', () => {
+            if (this.process === proc) {
+              this.isProcessRunning = false;
+              this.process = null;
+            }
+            if (!isResolved) {
+              isResolved = true;
+              cleanup();
+              reject(new Error('Wallet process exited before it was ready'));
+            }
+          });
+        } catch (error) {
+          reject(error);
+        }
+      });
+    } finally {
+      this.isStarting = false;
+      this.cancelPreSpawnWait = null;
+    }
   }
 
   async stopSetupChild(): Promise<void> {
@@ -438,6 +504,10 @@ class WalletProcess {
   }
 
   stop(options: { force?: boolean } = {}): Promise<void> {
+    this.stopGeneration++;
+    this.cancelPreSpawnWait?.();
+    this.cancelStartupPolling?.(false);
+
     // A process that is still starting up has to be stopped too, or it outlives the app and keeps the wallet files and
     // the RPC port.
     const proc = this.process;
@@ -462,6 +532,8 @@ class WalletProcess {
       });
       if (!exited) {
         console.warn(`Wallet process ${proc.pid} did not exit`);
+        // Unblock a start() still waiting for 'exit' if the child survived SIGKILL.
+        this.cancelStartupPolling?.(true);
       }
     })().finally(() => {
       if (this.stopping?.proc === proc) {
