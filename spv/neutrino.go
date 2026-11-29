@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -681,7 +682,7 @@ type ChainService struct { // nolint:maligned
 // NewChainService returns a new chain service configured to connect to the
 // network type specified by chainParams.  Use start to begin syncing
 // with peers.
-func NewChainService(cfg Config) (*ChainService, error) {
+func NewChainService(cfg Config) (_ *ChainService, retErr error) {
 	// Use the default broadcast timeout if one isn't provided.
 	if cfg.BroadcastTimeout == 0 {
 		cfg.BroadcastTimeout = DefaultBroadcastTimeout
@@ -792,6 +793,17 @@ func NewChainService(cfg Config) (*ChainService, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// Release opened header files on constructor failure so Windows can move or
+	// remove them immediately.
+	defer func() {
+		if retErr != nil {
+			if closeErr := s.closeHeaderStores(); closeErr != nil {
+				log.Errorf("error closing header stores: %v", closeErr)
+				retErr = errors.Join(retErr, closeErr)
+			}
+		}
+	}()
 	s.RegFilterHeaders, err = headerfs.NewFilterHeaderStore(
 		cfg.DataDir, cfg.Database, headerfs.RegularFilter,
 		&cfg.ChainParams, cfg.AssertFilterHeader,
@@ -1672,32 +1684,58 @@ func (s *ChainService) Stop() error {
 
 	var returnErr error
 	s.connManager.Stop()
-	if err := s.utxoScanner.Stop(); err != nil {
-		log.Errorf("error stopping utxo scanner: %v", err)
-		returnErr = err
-	}
-	if err := s.workManager.Stop(); err != nil {
-		log.Errorf("error stopping work manager: %v", err)
-		returnErr = err
-	}
-	s.blockSubscriptionMgr.Stop()
-	if err := s.blockManager.Stop(); err != nil {
-		log.Errorf("error stopping block manager: %v", err)
-		returnErr = err
-	}
-	if err := s.addrManager.Stop(); err != nil {
-		log.Errorf("error stopping address manager: %v", err)
-		returnErr = err
-	}
 
-	if s.persistToDisk {
-		s.filterBatchWriter.Stop()
+	// Subcomponents other than connManager are only started in Start; stopping
+	// an unstarted UtxoScanner blocks forever waiting for its batch manager.
+	if atomic.LoadInt32(&s.started) != 0 {
+		if err := s.utxoScanner.Stop(); err != nil {
+			log.Errorf("error stopping utxo scanner: %v", err)
+			returnErr = err
+		}
+		if err := s.workManager.Stop(); err != nil {
+			log.Errorf("error stopping work manager: %v", err)
+			returnErr = err
+		}
+		s.blockSubscriptionMgr.Stop()
+		if err := s.blockManager.Stop(); err != nil {
+			log.Errorf("error stopping block manager: %v", err)
+			returnErr = err
+		}
+		if err := s.addrManager.Stop(); err != nil {
+			log.Errorf("error stopping address manager: %v", err)
+			returnErr = err
+		}
+
+		if s.persistToDisk {
+			s.filterBatchWriter.Stop()
+		}
 	}
 
 	// Signal the remaining goroutines to quit.
 	close(s.quit)
 	s.wg.Wait()
+
+	if err := s.closeHeaderStores(); err != nil {
+		log.Errorf("error closing header stores: %v", err)
+		returnErr = errors.Join(returnErr, err)
+	}
+
 	return returnErr
+}
+
+// closeHeaderStores closes any header store that implements io.Closer; mock and
+// in-memory stores do not hold open files.
+func (s *ChainService) closeHeaderStores() error {
+	var errs []error
+	for _, store := range []interface{}{s.BlockHeaders, s.RegFilterHeaders} {
+		if closer, ok := store.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 // IsCurrent lets the caller know whether the chain service's block manager

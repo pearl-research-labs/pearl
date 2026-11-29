@@ -409,6 +409,15 @@ type mockFile struct {
 	syncFn   func() error
 	truncFn  func(int64, string) error
 	readAtFn func([]byte, int64) (int, error)
+	closeFn  func() error
+}
+
+// Close implements io.Closer for mockFile.
+func (m *mockFile) Close() error {
+	if m.closeFn != nil {
+		return m.closeFn()
+	}
+	return m.File.Close()
 }
 
 // ReadAt implements io.ReaderAt for mockFile.

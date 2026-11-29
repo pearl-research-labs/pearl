@@ -270,9 +270,32 @@ func classifyHeaderReadErr(height uint32, err error) error {
 type headerStore struct {
 	mtx sync.RWMutex // nolint:structcheck // false positive because used as embedded struct only
 
+	closed bool
+
 	*headerFile
 
 	*headerIndex
+}
+
+// Close closes the flat header file while holding the store lock. The index
+// database is owned by the caller. Calling Close more than once is a no-op.
+func (h *headerStore) Close() error {
+	h.mtx.Lock()
+	defer h.mtx.Unlock()
+
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+
+	// Keep h.file populated so concurrent or post-close readers observe
+	// os.ErrClosed instead of dereferencing nil.
+	err := h.file.Close()
+	if errors.Is(err, os.ErrClosed) {
+		return nil
+	}
+
+	return err
 }
 
 // newHeaderStore creates a new headerStore given an already open database, a
@@ -326,9 +349,12 @@ type blockHeaderStore struct {
 	*headerStore
 }
 
-// A compile-time check to ensure the blockHeaderStore adheres to the
-// BlockHeaderStore interface.
-var _ BlockHeaderStore = (*blockHeaderStore)(nil)
+// Compile-time checks to ensure blockHeaderStore adheres to BlockHeaderStore
+// and io.Closer.
+var (
+	_ BlockHeaderStore = (*blockHeaderStore)(nil)
+	_ io.Closer        = (*blockHeaderStore)(nil)
+)
 
 // NewBlockHeaderStore creates a new instance of the blockHeaderStore based on
 // a target file path, an open database instance, and finally a set of
@@ -356,7 +382,7 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 	// move or remove the file immediately.
 	defer func() {
 		if err != nil {
-			_ = bhs.file.Close()
+			_ = bhs.Close()
 		}
 	}()
 
@@ -507,6 +533,10 @@ func (h *blockHeaderStore) FetchHeaderByHeight(height uint32) (*wire.BlockHeader
 // NOTE: Part of the BlockHeaderStore interface.
 func (h *blockHeaderStore) FetchHeaderAncestors(numHeaders uint32,
 	stopHash *chainhash.Hash) ([]wire.BlockHeader, uint32, error) {
+
+	// Lock store for read to serialize with Close and Windows truncate-reopen.
+	h.mtx.RLock()
+	defer h.mtx.RUnlock()
 
 	// First, we'll find the final header in the range, this will be the
 	// ending height of our scan.
@@ -911,9 +941,12 @@ type filterHeaderStore struct {
 	*headerStore
 }
 
-// Compile-time assertion to ensure filterHeaderStore implements
-// FilterHeaderStore interface.
-var _ FilterHeaderStore = (*filterHeaderStore)(nil)
+// Compile-time assertions to ensure filterHeaderStore implements
+// FilterHeaderStore and io.Closer.
+var (
+	_ FilterHeaderStore = (*filterHeaderStore)(nil)
+	_ io.Closer         = (*filterHeaderStore)(nil)
+)
 
 // NewFilterHeaderStore returns a new instance of the FilterHeaderStore based
 // on a target file path, filter type, and target net parameters. These
@@ -943,7 +976,7 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 	// move or remove the file immediately.
 	defer func() {
 		if err != nil {
-			_ = fhs.file.Close()
+			_ = fhs.Close()
 		}
 	}()
 
@@ -1194,6 +1227,10 @@ func (f *filterHeaderStore) FetchHeaderByHeight(
 // NOTE: Part of the FilterHeaderStore interface.
 func (f *filterHeaderStore) FetchHeaderAncestors(numHeaders uint32,
 	stopHash *chainhash.Hash) ([]chainhash.Hash, uint32, error) {
+
+	// Lock store for read to serialize with Close and Windows truncate-reopen.
+	f.mtx.RLock()
+	defer f.mtx.RUnlock()
 
 	// First, we'll find the final header in the range, this will be the
 	// ending height of our scan.

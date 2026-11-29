@@ -72,6 +72,7 @@ func newFilterStoreWithChain(t *testing.T, dir string,
 
 	blockStore, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = blockStore.(*blockHeaderStore).Close() })
 	blocks := createTestBlockHeaderChain(3)
 	require.NoError(t, blockStore.WriteHeaders(blocks...))
 
@@ -79,6 +80,7 @@ func newFilterStoreWithChain(t *testing.T, dir string,
 		dir, db, RegularFilter, &chaincfg.SimNetParams, nil,
 	)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.(*filterHeaderStore).Close() })
 
 	chain := createTestFilterHeaderChain(3)
 	for i := range chain {
@@ -149,6 +151,7 @@ func TestWriteHeadersIndexFailure(t *testing.T) {
 		)
 		require.NoError(t, err)
 		bhs := store.(*blockHeaderStore)
+		t.Cleanup(func() { _ = bhs.Close() })
 
 		chain := createTestBlockHeaderChain(3)
 		require.NoError(t, bhs.WriteHeaders(chain[:2]...))
@@ -160,9 +163,11 @@ func TestWriteHeadersIndexFailure(t *testing.T) {
 
 		path := filepath.Join(dir, "block_headers.bin")
 		requireFileLen(t, path, 2, BlockHeaderSize)
+		require.NoError(t, bhs.Close())
 
-		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = reopened.(*blockHeaderStore).Close() })
 		requireFileLen(t, path, 2, BlockHeaderSize)
 	})
 
@@ -179,11 +184,13 @@ func TestWriteHeadersIndexFailure(t *testing.T) {
 
 		path := filepath.Join(dir, "reg_filter_headers.bin")
 		requireFileLen(t, path, 2, RegularFilterHeaderSize)
+		require.NoError(t, fhs.Close())
 
-		_, err = NewFilterHeaderStore(
+		reopened, err := NewFilterHeaderStore(
 			dir, db, RegularFilter, &chaincfg.SimNetParams, nil,
 		)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
 		requireFileLen(t, path, 2, RegularFilterHeaderSize)
 	})
 }
@@ -202,6 +209,7 @@ func TestRollbackIndexFailure(t *testing.T) {
 		)
 		require.NoError(t, err)
 		bhs := store.(*blockHeaderStore)
+		t.Cleanup(func() { _ = bhs.Close() })
 		require.NoError(t, bhs.WriteHeaders(
 			createTestBlockHeaderChain(3)...,
 		))
@@ -215,9 +223,11 @@ func TestRollbackIndexFailure(t *testing.T) {
 		_, tip, err := bhs.ChainTip()
 		require.NoError(t, err)
 		requireFileLen(t, path, tip, BlockHeaderSize)
+		require.NoError(t, bhs.Close())
 
-		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+		reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = reopened.(*blockHeaderStore).Close() })
 		requireFileLen(t, path, tip, BlockHeaderSize)
 	})
 
@@ -236,12 +246,20 @@ func TestRollbackIndexFailure(t *testing.T) {
 		_, tip, err := fhs.ChainTip()
 		require.NoError(t, err)
 		requireFileLen(t, path, tip, RegularFilterHeaderSize)
+		require.NoError(t, fhs.Close())
+
+		reopened, err := NewFilterHeaderStore(
+			dir, db, RegularFilter, &chaincfg.SimNetParams, nil,
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
+		requireFileLen(t, path, tip, RegularFilterHeaderSize)
 	})
 }
 
 // TestReopenReconcilesFile asserts that on startup, a trailing partial record
-// is truncated away, and that a file shorter than the index tip is reported as
-// an error rather than wrapping the height arithmetic.
+// is truncated away, and that a file shorter than the index tip is reconciled
+// in place by rolling the index back to the surviving header.
 func TestReopenReconcilesFile(t *testing.T) {
 	t.Parallel()
 
@@ -249,11 +267,13 @@ func TestReopenReconcilesFile(t *testing.T) {
 	db := newFaultyDB(t, dir)
 	store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.(*blockHeaderStore).Close() })
 	require.NoError(t, store.WriteHeaders(createTestBlockHeaderChain(3)...))
 
 	path := filepath.Join(dir, "block_headers.bin")
 	_, tip, err := store.ChainTip()
 	require.NoError(t, err)
+	require.NoError(t, store.(*blockHeaderStore).Close())
 
 	// Simulate a crash in the middle of a write by leaving a partial
 	// record at the end of the file.
@@ -263,8 +283,9 @@ func TestReopenReconcilesFile(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 
-	_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+	trimmed, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 	require.NoError(t, err)
+	require.NoError(t, trimmed.(*blockHeaderStore).Close())
 	requireFileLen(t, path, tip, BlockHeaderSize)
 
 	// Now cut the file short of the index tip; Pearl recovers in place by
@@ -272,6 +293,7 @@ func TestReopenReconcilesFile(t *testing.T) {
 	require.NoError(t, os.Truncate(path, int64(tip)*BlockHeaderSize))
 	reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.(*blockHeaderStore).Close() })
 	_, gotTip, err := reopened.ChainTip()
 	require.NoError(t, err)
 	require.Equal(t, tip-1, gotTip)
@@ -302,7 +324,7 @@ func TestRollbackCrashInterleavings(t *testing.T) {
 			store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 			require.NoError(t, err)
 			bhs := store.(*blockHeaderStore)
-			t.Cleanup(func() { _ = bhs.file.Close() })
+			t.Cleanup(func() { _ = bhs.Close() })
 
 			chain := createTestBlockHeaderChain(4)
 			require.NoError(t, bhs.WriteHeaders(chain[:3]...))
@@ -328,13 +350,13 @@ func TestRollbackCrashInterleavings(t *testing.T) {
 			path := filepath.Join(dir, BlockHeadersFileName)
 			requireFileLen(t, path, 3, BlockHeaderSize)
 
-			require.NoError(t, bhs.file.Close())
+			require.NoError(t, bhs.Close())
 
 			// Reopening must trim the unindexed tail back to height 1 cleanly.
 			reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 			require.NoError(t, err)
 			reopenedBHS := reopened.(*blockHeaderStore)
-			t.Cleanup(func() { _ = reopenedBHS.file.Close() })
+			t.Cleanup(func() { _ = reopenedBHS.Close() })
 
 			tipHdr, gotTip, err := reopened.ChainTip()
 			require.NoError(t, err)
@@ -357,7 +379,7 @@ func TestRollbackCrashInterleavings(t *testing.T) {
 			dir := t.TempDir()
 			db := newFaultyDB(t, dir)
 			fhs, chain := newFilterStoreWithChain(t, dir, db)
-			t.Cleanup(func() { _ = fhs.file.Close() })
+			t.Cleanup(func() { _ = fhs.Close() })
 			require.NoError(t, fhs.WriteHeaders(chain...))
 
 			fhs.truncateByPath = mode.truncateByPath
@@ -380,11 +402,11 @@ func TestRollbackCrashInterleavings(t *testing.T) {
 			path := filepath.Join(dir, RegFilterHeadersFileName)
 			requireFileLen(t, path, 3, RegularFilterHeaderSize)
 
-			require.NoError(t, fhs.file.Close())
+			require.NoError(t, fhs.Close())
 
 			reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = reopened.(*filterHeaderStore).file.Close() })
+			t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
 
 			tipHash, gotTip, err := reopened.ChainTip()
 			require.NoError(t, err)
@@ -415,7 +437,7 @@ func TestWriteHeadersCrashBetweenFileAndIndex(t *testing.T) {
 		store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 		require.NoError(t, err)
 		bhs := store.(*blockHeaderStore)
-		t.Cleanup(func() { _ = bhs.file.Close() })
+		t.Cleanup(func() { _ = bhs.Close() })
 
 		chain := createTestBlockHeaderChain(3)
 		require.NoError(t, bhs.WriteHeaders(chain[:2]...))
@@ -430,11 +452,11 @@ func TestWriteHeadersCrashBetweenFileAndIndex(t *testing.T) {
 
 		path := filepath.Join(dir, BlockHeadersFileName)
 		requireFileLen(t, path, 3, BlockHeaderSize)
-		require.NoError(t, bhs.file.Close())
+		require.NoError(t, bhs.Close())
 
 		reopened, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = reopened.(*blockHeaderStore).file.Close() })
+		t.Cleanup(func() { _ = reopened.(*blockHeaderStore).Close() })
 
 		_, tip, err := reopened.ChainTip()
 		require.NoError(t, err)
@@ -448,7 +470,7 @@ func TestWriteHeadersCrashBetweenFileAndIndex(t *testing.T) {
 		dir := t.TempDir()
 		db := newFaultyDB(t, dir)
 		fhs, chain := newFilterStoreWithChain(t, dir, db)
-		t.Cleanup(func() { _ = fhs.file.Close() })
+		t.Cleanup(func() { _ = fhs.Close() })
 		require.NoError(t, fhs.WriteHeaders(chain[:2]...))
 
 		fhs.file = &mockFile{
@@ -461,11 +483,11 @@ func TestWriteHeadersCrashBetweenFileAndIndex(t *testing.T) {
 
 		path := filepath.Join(dir, RegFilterHeadersFileName)
 		requireFileLen(t, path, 3, RegularFilterHeaderSize)
-		require.NoError(t, fhs.file.Close())
+		require.NoError(t, fhs.Close())
 
 		reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = reopened.(*filterHeaderStore).file.Close() })
+		t.Cleanup(func() { _ = reopened.(*filterHeaderStore).Close() })
 
 		_, tip, err := reopened.ChainTip()
 		require.NoError(t, err)

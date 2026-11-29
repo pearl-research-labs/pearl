@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"io/ioutil"
 	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,8 +45,9 @@ func createTestBlockHeaderStore() (func(), walletdb.DB, string,
 	}
 
 	cleanUp := func() {
-		os.RemoveAll(tempDir)
-		db.Close()
+		_ = hStore.(io.Closer).Close()
+		_ = db.Close()
+		_ = os.RemoveAll(tempDir)
 	}
 
 	return cleanUp, db, tempDir, hStore.(*blockHeaderStore), nil
@@ -204,6 +207,11 @@ func TestBlockHeaderStoreRecovery(t *testing.T) {
 		}
 	}
 
+	// Close the original store before reopening so Windows can truncate on open.
+	if err := bhs.Close(); err != nil {
+		t.Fatalf("unable to close bhs: %v", err)
+	}
+
 	// Next, we'll re-create the block header store in order to trigger the
 	// recovery logic.
 	hs, err := NewBlockHeaderStore(tempDir, db, &chaincfg.SimNetParams)
@@ -211,6 +219,7 @@ func TestBlockHeaderStoreRecovery(t *testing.T) {
 		t.Fatalf("unable to re-create bhs: %v", err)
 	}
 	bhs = hs.(*blockHeaderStore)
+	defer bhs.Close()
 
 	// The chain tip of this new instance should be of height 5, and match
 	// the 5th to last block header.
@@ -249,8 +258,9 @@ func createTestFilterHeaderStore() (func(), walletdb.DB, string, FilterHeaderSto
 	}
 
 	cleanUp := func() {
-		os.RemoveAll(tempDir)
-		db.Close()
+		_ = hStore.(io.Closer).Close()
+		_ = db.Close()
+		_ = os.RemoveAll(tempDir)
 	}
 
 	return cleanUp, db, tempDir, hStore, nil
@@ -444,6 +454,11 @@ func TestFilterHeaderStoreRecovery(t *testing.T) {
 		}
 	}
 
+	// Close the original store before reopening so Windows can truncate on open.
+	if err := fhs.(io.Closer).Close(); err != nil {
+		t.Fatalf("unable to close fhs: %v", err)
+	}
+
 	// Next, we'll re-create the block header store in order to trigger the
 	// recovery logic.
 	fhs, err = NewFilterHeaderStore(
@@ -452,6 +467,7 @@ func TestFilterHeaderStoreRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unable to re-create bhs: %v", err)
 	}
+	defer fhs.(io.Closer).Close()
 
 	// The chain tip of this new instance should be of height 5, and match
 	// the 5th to last filter header.
@@ -587,6 +603,12 @@ func TestFilterHeaderStateAssertion(t *testing.T) {
 			t.Fatalf("unable to write filter headers: %v", err)
 		}
 
+		// Close before reopening so Windows can delete the file on failed assertion.
+		if err := fhs.(io.Closer).Close(); err != nil {
+			cleanUp()
+			t.Fatalf("unable to close filter header store: %v", err)
+		}
+
 		return cleanUp, tempDir, db
 	}
 
@@ -640,6 +662,7 @@ func TestFilterHeaderStateAssertion(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unable to make new fhs: %v", err)
 			}
+			defer fhs.(io.Closer).Close()
 
 			// If the assertion failed, we should expect the tip of
 			// the chain to no longer exist as the state should've
@@ -826,14 +849,14 @@ func TestBlockHeaderStoreReconcile(t *testing.T) {
 
 			chain := createTestBlockHeaderChain(numHeaders + 2)
 			require.NoError(t, bhs.WriteHeaders(chain[:numHeaders]...))
-			require.NoError(t, bhs.file.Close())
+			require.NoError(t, bhs.Close())
 
 			path := filepath.Join(dir, BlockHeadersFileName)
 			resize(t, path, test.delta)
 
 			store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = store.(*blockHeaderStore).file.Close() })
+			t.Cleanup(func() { _ = store.(*blockHeaderStore).Close() })
 
 			_, tipHeight, err := store.ChainTip()
 			require.NoError(t, err)
@@ -889,14 +912,14 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 			require.NoError(t, fhs.WriteHeaders(chain...))
 			genesis, err := fhs.FetchHeaderByHeight(0)
 			require.NoError(t, err)
-			require.NoError(t, fhs.(*filterHeaderStore).file.Close())
+			require.NoError(t, fhs.(*filterHeaderStore).Close())
 
 			path := filepath.Join(dir, RegFilterHeadersFileName)
 			resize(t, path, test.delta)
 
 			store, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 			require.NoError(t, err)
-			t.Cleanup(func() { _ = store.(*filterHeaderStore).file.Close() })
+			t.Cleanup(func() { _ = store.(*filterHeaderStore).Close() })
 
 			wantTip := *genesis
 			if test.wantHeight > 0 {
@@ -925,7 +948,7 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 		chain := createTestFilterHeaderChain(numHeaders)
 		preloadBlockIndex(t, db, chain)
 		require.NoError(t, fhs.WriteHeaders(chain...))
-		require.NoError(t, fhs.(*filterHeaderStore).file.Close())
+		require.NoError(t, fhs.(*filterHeaderStore).Close())
 
 		// Move blockTip back to height 6 while leaving heights 7..10 in indexBucket
 		// so fhs.chainTip() still resolves regFilterTip to height 10.
@@ -937,7 +960,7 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 
 		store, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = store.(*filterHeaderStore).file.Close() })
+		t.Cleanup(func() { _ = store.(*filterHeaderStore).Close() })
 
 		tip, tipHeight, err := store.ChainTip()
 		require.NoError(t, err)
@@ -958,7 +981,7 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 		chain := createTestFilterHeaderChain(indexedHeight)
 		preloadBlockIndex(t, db, chain)
 		require.NoError(t, fhs.WriteHeaders(chain...))
-		require.NoError(t, fhs.(*filterHeaderStore).file.Close())
+		require.NoError(t, fhs.(*filterHeaderStore).Close())
 
 		// Append one unindexed record at height 6 that disagrees with the assertion.
 		path := filepath.Join(dir, RegFilterHeadersFileName)
@@ -970,7 +993,7 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 		}
 		store, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, assertion)
 		require.NoError(t, err)
-		t.Cleanup(func() { _ = store.(*filterHeaderStore).file.Close() })
+		t.Cleanup(func() { _ = store.(*filterHeaderStore).Close() })
 
 		// Reconciliation must have trimmed the unindexed height before the
 		// assertion ran, so the store remains at indexedHeight instead of resetting.
@@ -993,7 +1016,7 @@ func TestHeaderStoreCorrupt(t *testing.T) {
 		t.Cleanup(cleanUp)
 
 		require.NoError(t, bhs.WriteHeaders(createTestBlockHeaderChain(5)...))
-		require.NoError(t, bhs.file.Close())
+		require.NoError(t, bhs.Close())
 
 		return db, dir
 	}
@@ -1063,7 +1086,7 @@ func TestHeaderStoreCorrupt(t *testing.T) {
 		chain := createTestFilterHeaderChain(5)
 		preloadBlockIndex(t, db, chain)
 		require.NoError(t, fhs.WriteHeaders(chain...))
-		require.NoError(t, fhs.(*filterHeaderStore).file.Close())
+		require.NoError(t, fhs.(*filterHeaderStore).Close())
 
 		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 			return tx.ReadWriteBucket(indexBucket).Delete(regFilterTip)
@@ -1088,7 +1111,7 @@ func TestHeaderStoreTransientErrorsNotCorrupt(t *testing.T) {
 		defer cleanUp()
 
 		require.NoError(t, bhs.WriteHeaders(createTestBlockHeaderChain(3)...))
-		require.NoError(t, bhs.file.Close())
+		require.NoError(t, bhs.Close())
 		require.NoError(t, db.Close())
 
 		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
@@ -1147,11 +1170,11 @@ func TestHeaderStoreTransientErrorsNotCorrupt(t *testing.T) {
 		bhs, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 		require.NoError(t, err)
 		require.NoError(t, bhs.WriteHeaders(createTestBlockHeaderChain(3)...))
-		require.NoError(t, bhs.(*blockHeaderStore).file.Close())
+		require.NoError(t, bhs.(*blockHeaderStore).Close())
 
 		fhs, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 		require.NoError(t, err)
-		require.NoError(t, fhs.(*filterHeaderStore).file.Close())
+		require.NoError(t, fhs.(*filterHeaderStore).Close())
 
 		db.failViews = true
 		_, err = NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
@@ -1185,6 +1208,149 @@ func TestHeaderStoreTransientErrorsNotCorrupt(t *testing.T) {
 		require.Error(t, err)
 		require.ErrorContains(t, err, ioErr.Error())
 		require.NotErrorIs(t, err, ErrHeaderStoreCorrupt)
+	})
+}
+
+// TestHeaderStoreCloseAndLocking verifies that Close is idempotent, propagates
+// close errors, leaves post-close reads returning os.ErrClosed without
+// panicking, and serializes with FetchHeaderAncestors and Windows-style
+// close-truncate-reopen under the race detector.
+func TestHeaderStoreCloseAndLocking(t *testing.T) {
+	t.Parallel()
+
+	t.Run("idempotent close and post-close reads", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, _, _, bhs, err := createTestBlockHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		require.NoError(t, bhs.Close())
+		require.NoError(t, bhs.Close())
+
+		_, err = bhs.FetchHeaderByHeight(0)
+		require.Error(t, err)
+		var notFound *ErrHeaderNotFound
+		require.ErrorAs(t, err, &notFound)
+		require.ErrorIs(t, notFound.error, os.ErrClosed)
+	})
+
+	t.Run("propagates close error once", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, _, _, bhs, err := createTestBlockHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		closeErr := errors.New("close failed")
+		orig := bhs.file.(*os.File)
+		calls := 0
+		bhs.file = &mockFile{
+			File: orig,
+			closeFn: func() error {
+				calls++
+				_ = orig.Close()
+				return closeErr
+			},
+		}
+
+		require.ErrorIs(t, bhs.Close(), closeErr)
+		require.NoError(t, bhs.Close())
+		require.Equal(t, 1, calls)
+	})
+
+	t.Run("block concurrent FetchHeaderAncestors truncateReopen and Close", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, _, _, bhs, err := createTestBlockHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		chain := createTestBlockHeaderChain(6)
+		require.NoError(t, bhs.WriteHeaders(chain[:5]...))
+		bhs.truncateByPath = true
+
+		stopHash := chain[2].BlockHash()
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 40 {
+					_, _, _ = bhs.FetchHeaderAncestors(2, &stopHash)
+				}
+			}()
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 15 {
+				if _, err := bhs.RollbackLastBlock(); err != nil {
+					return
+				}
+				if err := bhs.WriteHeaders(chain[4]); err != nil {
+					return
+				}
+			}
+		}()
+
+		close(start)
+		time.Sleep(time.Millisecond)
+		require.NoError(t, bhs.Close())
+		wg.Wait()
+	})
+
+	t.Run("filter concurrent FetchHeaderAncestors truncateReopen and Close", func(t *testing.T) {
+		t.Parallel()
+
+		cleanUp, db, _, store, err := createTestFilterHeaderStore()
+		require.NoError(t, err)
+		defer cleanUp()
+
+		fhs := store.(*filterHeaderStore)
+		chain := createTestFilterHeaderChain(6)
+		preloadBlockIndex(t, db, chain)
+		require.NoError(t, fhs.WriteHeaders(chain[:5]...))
+		fhs.truncateByPath = true
+
+		stopHash := chain[2].HeaderHash
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				for range 40 {
+					_, _, _ = fhs.FetchHeaderAncestors(2, &stopHash)
+				}
+			}()
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 15 {
+				if _, err := fhs.RollbackLastBlock(&chain[3].HeaderHash); err != nil {
+					return
+				}
+				if err := fhs.WriteHeaders(chain[4]); err != nil {
+					return
+				}
+			}
+		}()
+
+		close(start)
+		time.Sleep(time.Millisecond)
+		require.NoError(t, fhs.Close())
+		wg.Wait()
 	})
 }
 
