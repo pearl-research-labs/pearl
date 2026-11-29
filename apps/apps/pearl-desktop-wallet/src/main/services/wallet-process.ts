@@ -524,7 +524,7 @@ class WalletProcess {
     const stopTimeoutMs = options.force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS;
     const promise = (async () => {
       const exited = await shutdownProcess(proc, {
-        requestStop: () => this.walletService.stopDaemon(stopTimeoutMs),
+        requestStop: signal => this.walletService.stopDaemon(stopTimeoutMs, signal),
         stopTimeoutMs,
         signalTimeoutMs: SIGNAL_TIMEOUT_MS,
         // A termination request would meet the same slow shutdown as the stop request.

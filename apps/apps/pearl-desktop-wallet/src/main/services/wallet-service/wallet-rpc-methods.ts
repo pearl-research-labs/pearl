@@ -67,8 +67,8 @@ class WalletRpcMethods {
     return this.rpc.call<void>('walletlock', []);
   }
 
-  stopDaemon(timeoutMs: number) {
-    return this.rpc.call<string>('stop', [], timeoutMs);
+  stopDaemon(timeoutMs: number, signal?: AbortSignal) {
+    return this.rpc.call<string>('stop', [], timeoutMs, signal);
   }
 
   changeWalletPassphrase(oldPassphrase: string, newPassphrase: string) {

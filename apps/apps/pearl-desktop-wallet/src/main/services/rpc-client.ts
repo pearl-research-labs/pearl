@@ -20,7 +20,12 @@ class RpcError extends Error {
 class RpcClient {
   constructor(private config: RpcConfig) {}
 
-  async call<Result>(method: string, params: unknown[] = [], timeoutMs: number = 60000): Promise<Result> {
+  async call<Result>(
+    method: string,
+    params: unknown[] = [],
+    timeoutMs: number = 60000,
+    signal?: AbortSignal
+  ): Promise<Result> {
     const rpcData = {
       jsonrpc: '2.0',
       method,
@@ -39,6 +44,7 @@ class RpcClient {
         // Methods such as `listalltransactions` walk the full wallet history and can exceed 10s on large wallets.
         // Default to 60s so the dashboard can render, and allow per-call overrides for hot paths.
         timeout: timeoutMs,
+        ...(signal ? {signal} : {}),
       });
 
       if (response.data.error) {
