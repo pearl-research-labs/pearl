@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -1576,6 +1577,117 @@ func TestHeaderStoreCloseAndLocking(t *testing.T) {
 		require.NoError(t, fhs.Close())
 		wg.Wait()
 	})
+}
+
+// TestBlockLocatorConcurrentCloseNoDeadlock verifies that LatestBlockLocator
+// and BlockLocatorFromHash do not recursively re-acquire h.mtx.RLock while a
+// writer (Close) is waiting on h.mtx.Lock, which deadlocks sync.RWMutex.
+func TestBlockLocatorConcurrentCloseNoDeadlock(t *testing.T) {
+	t.Parallel()
+
+	callers := []struct {
+		name string
+		call func(bhs *blockHeaderStore, tipHash *chainhash.Hash) (int, error)
+	}{
+		{
+			name: "LatestBlockLocator",
+			call: func(bhs *blockHeaderStore, _ *chainhash.Hash) (int, error) {
+				loc, err := bhs.LatestBlockLocator()
+				return len(loc), err
+			},
+		},
+		{
+			name: "BlockLocatorFromHash",
+			call: func(bhs *blockHeaderStore, tipHash *chainhash.Hash) (int, error) {
+				loc, err := bhs.BlockLocatorFromHash(tipHash)
+				return len(loc), err
+			},
+		},
+	}
+
+	for _, tc := range callers {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			db := newFaultyDB(t, dir)
+			store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
+			require.NoError(t, err)
+			bhs := store.(*blockHeaderStore)
+
+			chain := createTestBlockHeaderChain(3)
+			require.NoError(t, bhs.WriteHeaders(chain...))
+			tipHash := chain[len(chain)-1].BlockHash()
+
+			orig := bhs.file.(*os.File)
+			inFirstRead := make(chan struct{})
+			stopWait := make(chan struct{})
+			var firstOnce sync.Once
+
+			bhs.file = &mockFile{
+				File: orig,
+				readAtFn: func(p []byte, off int64) (int, error) {
+					firstOnce.Do(func() {
+						close(inFirstRead)
+						// Wait until Close has entered h.mtx.Lock() and marked
+						// a pending writer, which makes TryRLock return false.
+						for {
+							select {
+							case <-stopWait:
+								return
+							default:
+							}
+							if !bhs.mtx.TryRLock() {
+								return
+							}
+							bhs.mtx.RUnlock()
+							runtime.Gosched()
+						}
+					})
+					return orig.ReadAt(p, off)
+				},
+			}
+
+			type locRes struct {
+				n   int
+				err error
+			}
+			locDone := make(chan locRes, 1)
+			closeDone := make(chan error, 1)
+
+			go func() {
+				n, err := tc.call(bhs, &tipHash)
+				locDone <- locRes{n: n, err: err}
+			}()
+			go func() {
+				<-inFirstRead
+				closeDone <- bhs.Close()
+			}()
+
+			deadline := time.NewTimer(2 * time.Second)
+			defer deadline.Stop()
+
+			var (
+				gotLoc   bool
+				gotClose bool
+			)
+			for !gotLoc || !gotClose {
+				select {
+				case res := <-locDone:
+					require.NoError(t, res.err)
+					require.Equal(t, 4, res.n)
+					gotLoc = true
+				case err := <-closeDone:
+					require.NoError(t, err)
+					gotClose = true
+				case <-deadline.C:
+					close(stopWait)
+					_ = orig.Close()
+					t.Fatalf("%s deadlocked against concurrent Close", tc.name)
+				}
+			}
+		})
+	}
 }
 
 // TODO(roasbeef): combined re-org scenarios

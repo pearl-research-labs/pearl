@@ -823,7 +823,10 @@ func (h *blockHeaderStore) blockLocatorFromHash(hash *chainhash.Hash) (
 			height -= decrement
 		}
 
-		blockHeader, err := h.FetchHeaderByHeight(height)
+		// Read directly because callers already hold h.mtx.RLock(); calling
+		// FetchHeaderByHeight would recursively re-lock and deadlock against a
+		// waiting writer or Close.
+		blockHeader, err := h.readHeader(height)
 		if err != nil {
 			return locator, err
 		}
