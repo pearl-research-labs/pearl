@@ -818,6 +818,19 @@ func preloadBlockIndex(t *testing.T, db walletdb.DB, chain []FilterHeader) {
 	require.NoError(t, blockIndex.addHeaders(batch))
 }
 
+// assertClosedBeforeCleanup wraps cleanUp to assert that a reopened store's
+// flat file handle is already closed before cleanUp deletes the temp directory.
+func assertClosedBeforeCleanup(t *testing.T, cleanUp func(), reopened **headerStore) func() {
+	t.Helper()
+	return func() {
+		if *reopened != nil {
+			_, err := (*reopened).file.Stat()
+			require.ErrorIs(t, err, os.ErrClosed)
+		}
+		cleanUp()
+	}
+}
+
 // TestBlockHeaderStoreReconcile covers reopening block header stores whose flat
 // file and index disagree after a crash or incomplete write.
 func TestBlockHeaderStoreReconcile(t *testing.T) {
@@ -846,7 +859,8 @@ func TestBlockHeaderStoreReconcile(t *testing.T) {
 
 			cleanUp, db, dir, bhs, err := createTestBlockHeaderStore()
 			require.NoError(t, err)
-			defer cleanUp()
+			var reopened *headerStore
+			t.Cleanup(assertClosedBeforeCleanup(t, cleanUp, &reopened))
 
 			chain := createTestBlockHeaderChain(numHeaders + 2)
 			require.NoError(t, bhs.WriteHeaders(chain[:numHeaders]...))
@@ -857,6 +871,7 @@ func TestBlockHeaderStoreReconcile(t *testing.T) {
 
 			store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 			require.NoError(t, err)
+			reopened = store.(*blockHeaderStore).headerStore
 			t.Cleanup(func() { _ = store.(*blockHeaderStore).Close() })
 
 			_, tipHeight, err := store.ChainTip()
@@ -906,7 +921,8 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 
 			cleanUp, db, dir, fhs, err := createTestFilterHeaderStore()
 			require.NoError(t, err)
-			defer cleanUp()
+			var reopened *headerStore
+			t.Cleanup(assertClosedBeforeCleanup(t, cleanUp, &reopened))
 
 			chain := createTestFilterHeaderChain(numHeaders)
 			preloadBlockIndex(t, db, chain)
@@ -920,6 +936,7 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 
 			store, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 			require.NoError(t, err)
+			reopened = store.(*filterHeaderStore).headerStore
 			t.Cleanup(func() { _ = store.(*filterHeaderStore).Close() })
 
 			wantTip := *genesis
@@ -944,7 +961,8 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 
 		cleanUp, db, dir, fhs, err := createTestFilterHeaderStore()
 		require.NoError(t, err)
-		defer cleanUp()
+		var reopened *headerStore
+		t.Cleanup(assertClosedBeforeCleanup(t, cleanUp, &reopened))
 
 		chain := createTestFilterHeaderChain(numHeaders)
 		preloadBlockIndex(t, db, chain)
@@ -961,6 +979,7 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 
 		store, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 		require.NoError(t, err)
+		reopened = store.(*filterHeaderStore).headerStore
 		t.Cleanup(func() { _ = store.(*filterHeaderStore).Close() })
 
 		tip, tipHeight, err := store.ChainTip()
@@ -976,7 +995,8 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 
 		cleanUp, db, dir, fhs, err := createTestFilterHeaderStore()
 		require.NoError(t, err)
-		defer cleanUp()
+		var reopened *headerStore
+		t.Cleanup(assertClosedBeforeCleanup(t, cleanUp, &reopened))
 
 		const indexedHeight = 5
 		chain := createTestFilterHeaderChain(indexedHeight)
@@ -994,6 +1014,7 @@ func TestFilterHeaderStoreReconcile(t *testing.T) {
 		}
 		store, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, assertion)
 		require.NoError(t, err)
+		reopened = store.(*filterHeaderStore).headerStore
 		t.Cleanup(func() { _ = store.(*filterHeaderStore).Close() })
 
 		// Reconciliation must have trimmed the unindexed height before the
