@@ -166,7 +166,7 @@ func TestTransactions(t *testing.T) {
 		receives = append(receives, fundWallet(t, w, 100_000+int64(i)).Hash.String())
 	}
 
-	changeAddr, err := w.NewChangeAddress(0, waddrmgr.KeyScopeBIP0086, false)
+	changeAddr, err := w.NewChangeAddress(0, waddrmgr.KeyScopeBIP0086)
 	require.NoError(t, err)
 	changeScript, err := txscript.PayToAddrScript(changeAddr)
 	require.NoError(t, err)
@@ -187,7 +187,7 @@ func TestTransactions(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	laterAddr, err := w.NewAddress(0, waddrmgr.KeyScopeBIP0086, false)
+	laterAddr, err := w.NewAddress(0, waddrmgr.KeyScopeBIP0086)
 	require.NoError(t, err)
 	laterScript, err := txscript.PayToAddrScript(laterAddr)
 	require.NoError(t, err)
