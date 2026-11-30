@@ -86,6 +86,7 @@ else
 	# apt reads local packages as the unprivileged _apt user.
 	chmod 755 "$TMP"
 	chmod 644 "${TMP}/${ASSET}"
-	$SUDO apt-get install -y "${TMP}/${ASSET}"
+	# --allow-downgrades lets a pinned older version replace a newer one, as on macOS and Windows.
+	$SUDO apt-get install -y --allow-downgrades "${TMP}/${ASSET}"
 	info "installed; launch \"Pearl Wallet\" from your applications menu"
 fi
