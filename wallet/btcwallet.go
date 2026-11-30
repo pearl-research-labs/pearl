@@ -94,61 +94,89 @@ func walletMain() error {
 		return err
 	}
 
-	// Create and start chain RPC client so it's ready to connect to
-	// the wallet when loaded later.
+	return runWalletDaemon(
+		defaultInterrupt,
+		rpcServer,
+		loader,
+		func() error {
+			_, err := loader.OpenExistingWallet([]byte(cfg.WalletPass), true)
+			return err
+		},
+		func(ctx context.Context) {
+			rpcClientConnectLoop(ctx, rpcServer, loader)
+		},
+	)
+}
+
+func runWalletDaemon(
+	ih *interruptHandler,
+	rpcServer *jsonrpc.Server,
+	loader *wallet.Loader,
+	openWallet func() error,
+	runChainLoop func(ctx context.Context),
+) error {
+
+	if rpcServer != nil {
+		loader.RunAfterLoad(func(w *wallet.Wallet) {
+			rpcServer.RegisterWallet(w)
+		})
+	}
+
+	// Open the wallet before starting the chain loop so an early startup failure
+	// (such as a wrong passphrase or missing wallet.db) never opens SPV files.
+	if err := openWallet(); err != nil {
+		log.Error(err)
+		if rpcServer != nil {
+			rpcServer.Stop()
+		}
+		return err
+	}
+
 	chainCtx, cancelChain := context.WithCancel(context.Background())
 	defer cancelChain()
 	chainLoopDone := make(chan struct{})
 	go func() {
 		defer close(chainLoopDone)
-		rpcClientConnectLoop(chainCtx, rpcServer, loader)
+		runChainLoop(chainCtx)
 	}()
 
-	loader.RunAfterLoad(func(w *wallet.Wallet) {
-		rpcServer.RegisterWallet(w)
-	})
+	// Register all shutdown handlers atomically before forwarding RPC stop
+	// requests so a stop arriving during startup cannot outrun registration.
+	ih.add(
+		func() {
+			select {
+			case <-chainLoopDone:
+			case <-time.After(chainLoopStopTimeout):
+				log.Warn("Timed out waiting for the chain client to stop")
+			}
+		},
+		func() {
+			err := loader.UnloadWallet()
+			if err != nil && err != wallet.ErrNotLoaded {
+				log.Errorf("Failed to close wallet: %v", err)
+			}
+		},
+		func() {
+			if rpcServer != nil {
+				log.Warn("Stopping RPC server...")
+				rpcServer.Stop()
+				log.Info("RPC server shutdown")
+			}
+		},
+		cancelChain,
+	)
 
-	// Load the wallet database.  It must have been created already
-	// or this will return an appropriate error.
-	_, err = loader.OpenExistingWallet([]byte(cfg.WalletPass), true)
-	if err != nil {
-		log.Error(err)
-		return err
+	if rpcServer != nil {
+		go func() {
+			select {
+			case <-rpcServer.RequestProcessShutdown():
+				ih.simulateInterrupt()
+			case <-ih.doneChan():
+			}
+		}()
 	}
 
-	// Add interrupt handlers to shutdown the various process components
-	// before exiting.  Interrupt handlers run in LIFO order, so the wallet
-	// (which should be closed last) is added first.
-	//
-	// Waiting for the chain client to close the chain database and header files is added before it, as the last step.
-	addInterruptHandler(func() {
-		select {
-		case <-chainLoopDone:
-		case <-time.After(chainLoopStopTimeout):
-			log.Warn("Timed out waiting for the chain client to stop")
-		}
-	})
-	addInterruptHandler(func() {
-		err := loader.UnloadWallet()
-		if err != nil && err != wallet.ErrNotLoaded {
-			log.Errorf("Failed to close wallet: %v", err)
-		}
-	})
-	addInterruptHandler(func() {
-		log.Warn("Stopping RPC server...")
-		rpcServer.Stop()
-		log.Info("RPC server shutdown")
-	})
-	go func() {
-		<-rpcServer.RequestProcessShutdown()
-		simulateInterrupt()
-	}()
-
-	// Added last so it runs first: whatever the wallet still waits for from the chain client, such as a recovery batch,
-	// then ends at once instead of holding up the shutdown.
-	addInterruptHandler(cancelChain)
-
-	<-interruptHandlersDone
+	<-ih.doneChan()
 	log.Info("Shutdown complete")
 	return nil
 }

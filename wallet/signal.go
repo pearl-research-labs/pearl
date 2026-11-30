@@ -7,77 +7,110 @@ package main
 import (
 	"os"
 	"os/signal"
+	"slices"
+	"sync"
 )
 
-// interruptChannel is used to receive SIGINT (Ctrl+C) signals.
-var interruptChannel chan os.Signal
-
-// addHandlerChannel is used to add an interrupt handler to the list of handlers
-// to be invoked on SIGINT (Ctrl+C) signals.
-var addHandlerChannel = make(chan func())
-
-// interruptHandlersDone is closed after all interrupt handlers run the first
-// time an interrupt is signaled.
-var interruptHandlersDone = make(chan struct{})
-
-var simulateInterruptChannel = make(chan struct{}, 1)
-
-// signals defines the signals that are handled to do a clean shutdown.
-// Conditional compilation is used to also include SIGTERM on Unix and Windows.
+// signals defines the signals that trigger a clean shutdown.
+// Conditional compilation adds SIGTERM on Unix and Windows.
 var signals = []os.Signal{os.Interrupt}
 
-// simulateInterrupt requests invoking the clean termination process by an
-// internal component instead of a SIGINT.
-func simulateInterrupt() {
+// interruptHandler coordinates OS signals and internal shutdown requests with
+// LIFO handler registration so a shutdown arriving during startup cannot
+// deadlock late registrations.
+type interruptHandler struct {
+	mu           sync.Mutex
+	started      bool
+	shuttingDown bool
+	handlers     []func()
+	sigChan      chan os.Signal
+	simChan      chan struct{}
+	done         chan struct{}
+	notify       func(c chan<- os.Signal, sig ...os.Signal)
+	stopNotify   func(c chan<- os.Signal)
+}
+
+func newInterruptHandler() *interruptHandler {
+	return &interruptHandler{
+		simChan:    make(chan struct{}, 1),
+		done:       make(chan struct{}),
+		notify:     signal.Notify,
+		stopNotify: signal.Stop,
+	}
+}
+
+func (h *interruptHandler) startLocked() {
+	if h.started {
+		return
+	}
+	h.started = true
+	h.sigChan = make(chan os.Signal, 1)
+	h.notify(h.sigChan, signals...)
+	go h.run()
+}
+
+func (h *interruptHandler) run() {
+	var sig os.Signal
 	select {
-	case simulateInterruptChannel <- struct{}{}:
+	case sig = <-h.sigChan:
+	case <-h.simChan:
+	}
+
+	// Restore default OS signal handling before logging or running callbacks so
+	// a second SIGINT or SIGTERM terminates the process even if log I/O or
+	// shutdown stalls.
+	h.stopNotify(h.sigChan)
+
+	if sig != nil {
+		log.Infof("Received signal (%s).  Shutting down...", sig)
+	} else {
+		log.Info("Received shutdown request.  Shutting down...")
+	}
+
+	h.mu.Lock()
+	h.shuttingDown = true
+	callbacks := slices.Clone(h.handlers)
+	h.handlers = nil
+	h.mu.Unlock()
+
+	for i := len(callbacks) - 1; i >= 0; i-- {
+		callbacks[i]()
+	}
+	close(h.done)
+}
+
+// add registers handlers to run in LIFO order on shutdown. If shutdown has
+// already started, handlers run directly in LIFO order on the caller's
+// goroutine so resources are still released instead of deadlocking.
+func (h *interruptHandler) add(handlers ...func()) {
+	h.mu.Lock()
+	if h.shuttingDown {
+		h.mu.Unlock()
+		for i := len(handlers) - 1; i >= 0; i-- {
+			handlers[i]()
+		}
+		return
+	}
+	h.startLocked()
+	h.handlers = append(h.handlers, handlers...)
+	h.mu.Unlock()
+}
+
+// simulateInterrupt requests clean shutdown from an internal component instead
+// of an OS signal.
+func (h *interruptHandler) simulateInterrupt() {
+	h.mu.Lock()
+	h.startLocked()
+	h.mu.Unlock()
+
+	select {
+	case h.simChan <- struct{}{}:
 	default:
 	}
 }
 
-// mainInterruptHandler listens for SIGINT (Ctrl+C) signals on the
-// interruptChannel and invokes the registered interruptCallbacks accordingly.
-// It also listens for callback registration.  It must be run as a goroutine.
-func mainInterruptHandler() {
-	// interruptCallbacks is a list of callbacks to invoke when a
-	// SIGINT (Ctrl+C) is received.
-	var interruptCallbacks []func()
-	invokeCallbacks := func() {
-		// run handlers in LIFO order.
-		for i := range interruptCallbacks {
-			idx := len(interruptCallbacks) - 1 - i
-			interruptCallbacks[idx]()
-		}
-		close(interruptHandlersDone)
-	}
-
-	for {
-		select {
-		case sig := <-interruptChannel:
-			log.Infof("Received signal (%s).  Shutting down...", sig)
-			invokeCallbacks()
-			return
-		case <-simulateInterruptChannel:
-			log.Info("Received shutdown request.  Shutting down...")
-			invokeCallbacks()
-			return
-
-		case handler := <-addHandlerChannel:
-			interruptCallbacks = append(interruptCallbacks, handler)
-		}
-	}
+func (h *interruptHandler) doneChan() <-chan struct{} {
+	return h.done
 }
 
-// addInterruptHandler adds a handler to call when a SIGINT (Ctrl+C) is
-// received.
-func addInterruptHandler(handler func()) {
-	// Create the channel and start the main interrupt handler which invokes
-	// all other callbacks and exits if not already done.
-	if interruptChannel == nil {
-		interruptChannel = make(chan os.Signal, 1)
-		signal.Notify(interruptChannel, signals...)
-		go mainInterruptHandler()
-	}
-
-	addHandlerChannel <- handler
-}
+var defaultInterrupt = newInterruptHandler()
