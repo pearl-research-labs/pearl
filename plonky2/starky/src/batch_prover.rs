@@ -17,6 +17,7 @@ use plonky2::field::packed::PackedField;
 use plonky2::field::polynomial::{PolynomialCoeffs, PolynomialValues};
 use plonky2::field::types::Field;
 use plonky2::field::zero_poly_coset::ZeroPolyOnCoset;
+use plonky2::fri::prover::proof_of_work;
 use plonky2::hash::hash_types::RichField;
 use plonky2::hash::merkle_tree::MerkleCap;
 use plonky2::iop::challenger::Challenger;
@@ -29,7 +30,7 @@ use plonky2_maybe_rayon::*;
 use crate::batch_proof::{BatchStarkProof, BatchStarkProofWithPublicInputs};
 use crate::batch_stark::{BatchOracle, BatchRole, BatchStark, BatchStarkLayout};
 use crate::batch_verifier::BatchKnownColumns;
-use crate::config::StarkConfig;
+use crate::config::{BatchStarkConfig, StarkConfig};
 use crate::constraint_consumer::ConstraintConsumer;
 use crate::cross_table_lookup::{
     cross_table_lookup_data, take_ctl_auxiliary_polys, CrossTableLookup, CtlCheckVars, CtlData,
@@ -175,7 +176,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
 /// its size.
 pub fn batch_prove<F, C, const D: usize, const N: usize>(
     starks: &[&dyn BatchStark<F, D>; N],
-    config: &StarkConfig,
+    config: &BatchStarkConfig,
     trace_poly_values: [Vec<PolynomialValues<F>>; N],
     public_inputs: &[Vec<F>; N],
     cross_table_lookups: &[CrossTableLookup<F>],
@@ -189,10 +190,10 @@ where
     F: RichField + Extendable<D>,
     C: GenericConfig<D, F = F>,
 {
-    let rate_bits = config.fri_config.rate_bits;
-    let cap_height = config.fri_config.cap_height;
+    let rate_bits = config.stark_config.fri_config.rate_bits;
+    let cap_height = config.stark_config.fri_config.cap_height;
     ensure!(
-        config.preprocessed_columns.is_empty(),
+        config.stark_config.preprocessed_columns.is_empty(),
         "In batch mode, preprocessed columns are described by `BatchStarkPreprocessedData`, \
          not by `StarkConfig::preprocessed_columns`."
     );
@@ -205,7 +206,7 @@ where
     let prep_columns = preprocessed.map_or(&empty_prep, |p| &p.columns_per_table);
     let layout = BatchStarkLayout::new(
         starks.as_slice(),
-        config,
+        &config.stark_config,
         &degree_bits,
         prep_columns,
         cross_table_lookups,
@@ -243,7 +244,7 @@ where
     }
 
     let max_degree_bits = degree_bits.iter().copied().max().unwrap();
-    let fri_params = config.fri_params(max_degree_bits);
+    let fri_params = config.stark_config.fri_params(max_degree_bits);
 
     // In debug mode, check that the preprocessed columns of the traces match
     // the setup-time commitment.
@@ -418,8 +419,10 @@ where
 
     // Draw a single challenge set, shared by the lookups and CTLs of all tables.
     let has_aux = (0..N).any(|t| layout.num_aux_polys(t) > 0);
-    let challenge_set =
-        has_aux.then(|| get_grand_product_challenge_set(&mut challenger, config.num_challenges));
+    let ctl_pow_witness = proof_of_work::<F, C, D>(&mut challenger, config.ctl_proof_of_work_bits);
+    let challenge_set = has_aux.then(|| {
+        get_grand_product_challenge_set(&mut challenger, config.stark_config.num_challenges)
+    });
 
     // Compute the CTL data of every table.
     let mut ctl_data_per_table: Option<[CtlData<F>; N]> =
@@ -549,7 +552,7 @@ where
     // Constraint-binding grind: evaluate all constraints on random dummy
     // openings and absorb the results, so that the quotient challenges
     // `alphas` are bound to the constraints.
-    let alphas_prime = challenger.get_n_challenges(config.num_challenges);
+    let alphas_prime = challenger.get_n_challenges(config.stark_config.num_challenges);
     for t in 0..N {
         let pow_degree = core::cmp::max(2, starks[t].constraint_degree() + 1);
         let dummy_openings = get_dummy_polys::<F, C, D>(
@@ -603,7 +606,7 @@ where
         challenger.observe_extension_elements(&constraint_evals);
     }
 
-    let alphas = challenger.get_n_challenges(config.num_challenges);
+    let alphas = challenger.get_n_challenges(config.stark_config.num_challenges);
 
     // Resolves table `t`'s trace or auxiliary oracle and its position within
     // it: `(oracle, degree index, leaf offset)` — solo oracles hold one table
@@ -656,7 +659,7 @@ where
                         ctl_data_of(t, &ctl_data_per_table),
                         &public_inputs[t],
                         alphas.clone(),
-                        config,
+                        &config.stark_config,
                     )?;
                 Ok(quotient_polys.map(|polys| {
                     let degree = 1 << degree_bits[t];
@@ -757,6 +760,7 @@ where
         }
     }
 
+    let ood_pow_witness = proof_of_work::<F, C, D>(&mut challenger, config.ood_proof_of_work_bits);
     let zeta = challenger.get_extension_challenge::<D>();
     // To avoid leaking witness data, we want to ensure that our opening locations, `zeta` and
     // `g * zeta`, are not in any table's subgroup. It suffices to check the largest subgroup,
@@ -856,6 +860,8 @@ where
         auxiliary_polys_caps,
         quotient_polys_caps,
         openings,
+        ctl_pow_witness,
+        ood_pow_witness,
         opening_proof,
         degree_bits,
     };

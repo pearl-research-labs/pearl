@@ -173,7 +173,7 @@ pub(crate) fn fri_proof_of_work<
 }
 
 /// Grind on the current transcript for the required number of bits.
-pub(crate) fn proof_of_work<
+pub fn proof_of_work<
     F: RichField + Extendable<D>,
     C: GenericConfig<D, F = F>,
     const D: usize,
