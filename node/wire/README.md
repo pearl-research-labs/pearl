@@ -24,11 +24,13 @@ $ go get github.com/pearl-research-labs/pearl/node/wire
 
 ## Pearl Message Overview
 
-The Pearl protocol consists of exchanging messages between peers. Each message
-is preceded by a header which identifies information about it such as which
-Pearl network it is a part of, its type, how big it is, and a checksum to
-verify validity. All encoding and decoding of message headers is handled by this
-package.
+The Pearl protocol consists of exchanging messages between peers over the
+BIP324 v2 encrypted transport. Each message is the contents of one transport
+packet: a message type, which is a one-byte short ID or a zero byte followed by
+the 12-byte command name, and then the payload. The transport frames, encrypts
+and authenticates the packets, so a message carries no network magic, length or
+checksum of its own. All encoding and decoding of the message type is handled by
+this package.
 
 To accomplish this, there is a generic interface for Pearl messages named
 `Message` which allows messages of any type to be read, written, or passed
@@ -40,21 +42,21 @@ concern themselves with the specifics.
 
 ## Reading Messages Example
 
-In order to unmarshal Pearl messages from the wire, use the `ReadMessage`
-function. It accepts any `io.Reader`, but typically this will be a `net.Conn`
-to a remote node running a Pearl peer.  Example syntax is:
+In order to unmarshal Pearl messages from the wire, use the `ReadV2MessageN`
+function. It accepts the decrypted contents of one v2 transport packet.
+Example syntax is:
 
 ```Go
-	// Use the most recent protocol version supported by the package and the
-	// main Pearl network.
+	// Use the most recent protocol version and message encoding supported
+	// by the package.
 	pver := wire.ProtocolVersion
-	prlnet := wire.MainNet
+	enc := wire.LatestEncoding
 
-	// Reads and validates the next Pearl message from conn using the
-	// protocol version pver and the Pearl network prlnet.  The returns
+	// Reads and validates the Pearl message in plaintext using the
+	// protocol version pver and the message encoding enc.  The returns
 	// are a wire.Message, a []byte which contains the unmarshalled
 	// raw payload, and a possible error.
-	msg, rawPayload, err := wire.ReadMessage(conn, pver, prlnet)
+	msg, rawPayload, err := wire.ReadV2MessageN(plaintext, pver, enc)
 	if err != nil {
 		// Log and handle the error
 	}
@@ -64,24 +66,24 @@ See the package documentation for details on determining the message type.
 
 ## Writing Messages Example
 
-In order to marshal Pearl messages to the wire, use the `WriteMessage`
-function. It accepts any `io.Writer`, but typically this will be a `net.Conn`
-to a remote node running a Pearl peer. Example syntax to request addresses
-from a remote peer is:
+In order to marshal Pearl messages to the wire, use the `WriteV2MessageN`
+function. It accepts any `io.Writer`, but typically this will be a buffer whose
+contents are then sent as one v2 transport packet. Example syntax to request
+addresses from a remote peer is:
 
 ```Go
-	// Use the most recent protocol version supported by the package and the
-	// main Pearl network.
+	// Use the most recent protocol version and message encoding supported
+	// by the package.
 	pver := wire.ProtocolVersion
-	prlnet := wire.MainNet
+	enc := wire.LatestEncoding
 
 	// Create a new getaddr Pearl message.
 	msg := wire.NewMsgGetAddr()
 
-	// Writes a Pearl message msg to conn using the protocol version
-	// pver, and the Pearl network prlnet.  The return is a possible
-	// error.
-	err := wire.WriteMessage(conn, msg, pver, prlnet)
+	// Writes a Pearl message msg to buf using the protocol version
+	// pver and the message encoding enc.  The returns are the number
+	// of bytes written and a possible error.
+	_, err := wire.WriteV2MessageN(&buf, msg, pver, enc)
 	if err != nil {
 		// Log and handle the error
 	}

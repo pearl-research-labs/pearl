@@ -30,30 +30,15 @@ const (
 	// SFNodeNetwork is a flag used to indicate a peer is a full node.
 	SFNodeNetwork ServiceFlag = 1 << 0
 
-	// SFNodeGetUTXO is a flag used to indicate a peer supports the
-	// getutxos and utxos commands (BIP0064).
-	SFNodeGetUTXO ServiceFlag = 1 << 1
-
 	// Bit 2 is the BIP0111 bloom filtering flag, which this network does not support.  It stays unassigned.
 
 	// SFNodeWitness is a flag used to indicate a peer supports blocks
 	// and transactions including witness data (BIP0144).
 	SFNodeWitness ServiceFlag = 1 << 3
 
-	// SFNodeXthin is a flag used to indicate a peer supports xthin blocks.
-	SFNodeXthin ServiceFlag = 1 << 4
-
-	// SFNodeBit5 is a flag used to indicate a peer supports a service
-	// defined by bit 5.
-	SFNodeBit5 ServiceFlag = 1 << 5
-
 	// SFNodeCF is a flag used to indicate a peer supports committed
 	// filters (CFs).
 	SFNodeCF ServiceFlag = 1 << 6
-
-	// SFNode2X is a flag used to indicate a peer is running the Segwit2X
-	// software.
-	SFNode2X ServiceFlag = 1 << 7
 
 	// SFNodeNetWorkLimited is a flag used to indicate a peer supports serving
 	// the last 288 blocks.
@@ -67,12 +52,8 @@ const (
 // Map of service flags back to their constant names for pretty printing.
 var sfStrings = map[ServiceFlag]string{
 	SFNodeNetwork:        "SFNodeNetwork",
-	SFNodeGetUTXO:        "SFNodeGetUTXO",
 	SFNodeWitness:        "SFNodeWitness",
-	SFNodeXthin:          "SFNodeXthin",
-	SFNodeBit5:           "SFNodeBit5",
 	SFNodeCF:             "SFNodeCF",
-	SFNode2X:             "SFNode2X",
 	SFNodeNetworkLimited: "SFNodeNetworkLimited",
 	SFNodeP2PV2:          "SFNodeP2PV2",
 }
@@ -81,12 +62,8 @@ var sfStrings = map[ServiceFlag]string{
 // lowest.
 var orderedSFStrings = []ServiceFlag{
 	SFNodeNetwork,
-	SFNodeGetUTXO,
 	SFNodeWitness,
-	SFNodeXthin,
-	SFNodeBit5,
 	SFNodeCF,
-	SFNode2X,
 	SFNodeNetworkLimited,
 	SFNodeP2PV2,
 }
