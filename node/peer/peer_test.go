@@ -317,8 +317,7 @@ func TestPeerListeners(t *testing.T) {
 		break
 	}
 
-	// A zero input count is the segwit marker, so the tx needs an input to
-	// decode.
+	// A zero input count is the segwit marker, so the tx needs an input to decode.
 	tx := wire.NewMsgTx(wire.TxVersion)
 	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
 
@@ -376,8 +375,8 @@ func TestPeerListeners(t *testing.T) {
 	outPeer.Disconnect()
 }
 
-// TestWitnessSurvivesWithoutWitnessService verifies that a witness tx keeps
-// its witness when neither peer advertises any service bits.
+// TestWitnessSurvivesWithoutWitnessService verifies that a witness tx keeps its witness when neither peer advertises
+// any service bits.
 func TestWitnessSurvivesWithoutWitnessService(t *testing.T) {
 	verack := make(chan struct{}, 2)
 	received := make(chan *wire.MsgTx, 1)

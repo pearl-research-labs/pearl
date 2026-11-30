@@ -34,8 +34,7 @@ const (
 	// getutxos and utxos commands (BIP0064).
 	SFNodeGetUTXO ServiceFlag = 1 << 1
 
-	// Bit 2 is the BIP0111 bloom filtering flag, which this network does
-	// not support.  It stays unassigned.
+	// Bit 2 is the BIP0111 bloom filtering flag, which this network does not support.  It stays unassigned.
 
 	// SFNodeWitness is a flag used to indicate a peer supports blocks
 	// and transactions including witness data (BIP0144).

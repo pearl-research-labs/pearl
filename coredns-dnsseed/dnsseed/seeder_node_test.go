@@ -13,8 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSeederAcceptsLiveNode verifies that the seeder completes the handshake
-// with a live pearld, which requires the node to satisfy the serving policy.
+// TestSeederAcceptsLiveNode verifies that the seeder completes the handshake with a live pearld, which requires the
+// node to satisfy the serving policy.
 func TestSeederAcceptsLiveNode(t *testing.T) {
 	h, err := rpctest.New(&chaincfg.SimNetParams, nil, nil, "")
 	require.NoError(t, err)

@@ -17,8 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// MSG_FILTERED_BLOCK and the BIP0111 service bit, neither of which the node
-// supports.
+// MSG_FILTERED_BLOCK and the BIP0111 service bit, neither of which the node supports.
 const (
 	invTypeFilteredBlock = wire.InvType(3)
 	sfNodeBloom          = wire.ServiceFlag(1 << 2)
@@ -38,8 +37,8 @@ func (m retiredMsg) Command() string { return m.command }
 
 func (m retiredMsg) MaxPayloadLength(uint32) uint32 { return 1 }
 
-// TestBloomFilteringRetired verifies that the node does not advertise bloom
-// filtering and answers filtered-block requests with notfound.
+// TestBloomFilteringRetired verifies that the node does not advertise bloom filtering and answers filtered-block
+// requests with notfound.
 func TestBloomFilteringRetired(t *testing.T) {
 	h := startHarness(t, nil)
 
@@ -69,8 +68,8 @@ func TestBloomFilteringRetired(t *testing.T) {
 	}
 }
 
-// TestNoPeerBloomFiltersOptionAccepted verifies that a node configured with the
-// deprecated nopeerbloomfilters option still starts.
+// TestNoPeerBloomFiltersOptionAccepted verifies that a node configured with the deprecated nopeerbloomfilters option
+// still starts.
 func TestNoPeerBloomFiltersOptionAccepted(t *testing.T) {
 	h := startHarness(t, []string{"--nopeerbloomfilters"})
 
@@ -78,9 +77,8 @@ func TestNoPeerBloomFiltersOptionAccepted(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestRetiredMessagesIgnored verifies that the node ignores the BIP0037 and
-// BIP0035 messages like any other unknown message: the peer stays connected
-// and its next request is still answered.
+// TestRetiredMessagesIgnored verifies that the node ignores the BIP0037 and BIP0035 messages like any other unknown
+// message: the peer stays connected and its next request is still answered.
 func TestRetiredMessagesIgnored(t *testing.T) {
 	h := startHarness(t, nil)
 

@@ -22,12 +22,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// rawPeerTimeout bounds every wait on a raw peer: the handshake and each
-// expected reply.
+// rawPeerTimeout bounds every wait on a raw peer: the handshake and each expected reply.
 const rawPeerTimeout = 15 * time.Second
 
-// connectRawPeer dials nodeAddr with cfg and blocks until the version
-// handshake completes. The peer is disconnected on test cleanup.
+// connectRawPeer dials nodeAddr with cfg and blocks until the version handshake completes. The peer is disconnected on
+// test cleanup.
 func connectRawPeer(t *testing.T, nodeAddr string, cfg peer.Config) *peer.Peer {
 	t.Helper()
 
@@ -64,8 +63,7 @@ func connectRawPeer(t *testing.T, nodeAddr string, cfg peer.Config) *peer.Peer {
 	return p
 }
 
-// startHarness starts a simnet node with the given extra arguments and tears
-// it down on test cleanup.
+// startHarness starts a simnet node with the given extra arguments and tears it down on test cleanup.
 func startHarness(t *testing.T, extraArgs []string) *rpctest.Harness {
 	t.Helper()
 
@@ -76,8 +74,7 @@ func startHarness(t *testing.T, extraArgs []string) *rpctest.Harness {
 	return h
 }
 
-// requireRegistered fails the test unless the node lists p as a connected
-// peer.
+// requireRegistered fails the test unless the node lists p as a connected peer.
 func requireRegistered(t *testing.T, h *rpctest.Harness, p *peer.Peer) {
 	t.Helper()
 
@@ -120,8 +117,8 @@ func requestInv(t *testing.T, p *peer.Peer, invType wire.InvType, hash *chainhas
 	p.QueueMessage(getData, nil)
 }
 
-// TestPeersWithoutWitnessServiceConnect verifies that the node accepts and
-// registers peers that do not advertise SFNodeWitness, such as the DNS seeders.
+// TestPeersWithoutWitnessServiceConnect verifies that the node accepts and registers peers that do not advertise
+// SFNodeWitness, such as the DNS seeders.
 func TestPeersWithoutWitnessServiceConnect(t *testing.T) {
 	h := startHarness(t, nil)
 
@@ -135,16 +132,14 @@ func TestPeersWithoutWitnessServiceConnect(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := connectRawPeer(t, h.P2PAddress(), tt.cfg)
-			require.True(t, p.Services().HasFlag(wire.SFNodeWitness),
-				"node must keep advertising witness support")
+			require.True(t, p.Services().HasFlag(wire.SFNodeWitness), "node must keep advertising witness support")
 			requireRegistered(t, h, p)
 		})
 	}
 }
 
-// TestGetDataServesWitnessForBaseInvTypes verifies that getdata for MSG_TX and
-// MSG_BLOCK returns the witness serialization, byte-identical to the
-// MSG_WITNESS_TX and MSG_WITNESS_BLOCK replies, to a peer that advertises no
+// TestGetDataServesWitnessForBaseInvTypes verifies that getdata for MSG_TX and MSG_BLOCK returns the witness
+// serialization, byte-identical to the MSG_WITNESS_TX and MSG_WITNESS_BLOCK replies, to a peer that advertises no
 // services.
 func TestGetDataServesWitnessForBaseInvTypes(t *testing.T) {
 	h, err := rpctest.New(&chaincfg.SimNetParams, nil, nil, "")
