@@ -108,27 +108,25 @@ func TestMessage(t *testing.T) {
 
 		// Ensure the number of bytes written match the expected value.
 		if nw != test.bytes || buf.Len() != test.bytes {
-			t.Errorf("WriteV2MessageN #%d unexpected num bytes "+
-				"written - got %d (buffered %d), want %d", i, nw, buf.Len(), test.bytes)
+			t.Errorf("WriteV2MessageN #%d unexpected num bytes written - got %d (buffered %d), want %d",
+				i, nw, buf.Len(), test.bytes)
 		}
 
 		// Decode from wire format.
 		msg, _, err := ReadV2MessageN(buf.Bytes(), test.pver, BaseEncoding)
 		if err != nil {
-			t.Errorf("ReadV2MessageN #%d error %v, msg %v", i, err,
-				spew.Sdump(msg))
+			t.Errorf("ReadV2MessageN #%d error %v, msg %v", i, err, spew.Sdump(msg))
 			continue
 		}
 		if !reflect.DeepEqual(msg, test.out) {
-			t.Errorf("ReadV2MessageN #%d\n got: %v want: %v", i,
-				spew.Sdump(msg), spew.Sdump(test.out))
+			t.Errorf("ReadV2MessageN #%d\n got: %v want: %v", i, spew.Sdump(msg), spew.Sdump(test.out))
 			continue
 		}
 	}
 }
 
-// TestReadV2MessageWireErrors performs negative tests against wire decoding into
-// concrete messages to confirm error paths work correctly.
+// TestReadV2MessageWireErrors performs negative tests against wire decoding into concrete messages to confirm error
+// paths work correctly.
 func TestReadV2MessageWireErrors(t *testing.T) {
 	pver := ProtocolVersion
 
@@ -161,7 +159,7 @@ func TestReadV2MessageWireErrors(t *testing.T) {
 		{"unassigned short ID", []byte{0xff}, ErrUnknownMessage},
 		{"valid, but unsupported command", makeV2LongForm("bogus"), ErrUnknownMessage},
 		{"exceed max overall message payload length", exceedMaxPayloadBytes, &MessageError{}},
-		{"exceed max allowed payload for a message of a specific type", makeV2LongForm(CmdGetAddr, 0x00), &MessageError{}},
+		{"exceed max allowed payload for a message type", makeV2LongForm(CmdGetAddr, 0x00), &MessageError{}},
 		// An addr starts with a varint of the number of addresses in the message. Claim there are two, but don't
 		// provide them.
 		{"valid command, but wrong format", []byte{v2Messages[CmdAddr], 0x02}, io.EOF},
@@ -219,8 +217,8 @@ func TestReadV2MessageTrailingBytes(t *testing.T) {
 	assert.Contains(t, msgErr.Description, "extra bytes")
 }
 
-// TestWriteV2MessageWireErrors performs negative tests against wire encoding from
-// concrete messages to confirm error paths work correctly.
+// TestWriteV2MessageWireErrors performs negative tests against wire encoding from concrete messages to confirm error
+// paths work correctly.
 func TestWriteV2MessageWireErrors(t *testing.T) {
 	pver := ProtocolVersion
 	wireErr := &MessageError{}
@@ -242,8 +240,7 @@ func TestWriteV2MessageWireErrors(t *testing.T) {
 	exceedPayload := make([]byte, 1)
 	exceedPayloadErrMsg := &fakeMessage{payload: exceedPayload, forceLenErr: true}
 
-	// Fake message that is used to force errors in the message type and
-	// payload writes.
+	// Fake message that is used to force errors in the message type and payload writes.
 	bogusPayload := []byte{0x01, 0x02, 0x03, 0x04}
 	bogusMsg := &fakeMessage{command: "bogus", payload: bogusPayload}
 
@@ -274,24 +271,21 @@ func TestWriteV2MessageWireErrors(t *testing.T) {
 		w := newFixedWriter(test.max)
 		nw, err := WriteV2MessageN(w, test.msg, test.pver, BaseEncoding)
 		if reflect.TypeOf(err) != reflect.TypeOf(test.err) {
-			t.Errorf("WriteV2MessageN #%d wrong error got: %v <%T>, "+
-				"want: %T", i, err, err, test.err)
+			t.Errorf("WriteV2MessageN #%d wrong error got: %v <%T>, want: %T", i, err, err, test.err)
 			continue
 		}
 
 		// Ensure the number of bytes written match the expected value.
 		if nw != test.bytes {
-			t.Errorf("WriteV2MessageN #%d unexpected num bytes "+
-				"written - got %d, want %d", i, nw, test.bytes)
+			t.Errorf("WriteV2MessageN #%d unexpected num bytes written - got %d, want %d", i, nw, test.bytes)
 		}
 
 		// For errors which are not of type MessageError, check them for
 		// equality.
 		if _, ok := err.(*MessageError); !ok {
 			if err != test.err {
-				t.Errorf("WriteV2MessageN #%d wrong error got: %v <%T>, "+
-					"want: %v <%T>", i, err, err,
-					test.err, test.err)
+				t.Errorf("WriteV2MessageN #%d wrong error got: %v <%T>, want: %v <%T>",
+					i, err, err, test.err, test.err)
 				continue
 			}
 		}

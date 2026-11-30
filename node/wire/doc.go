@@ -16,13 +16,11 @@ received.  This provides the caller with a high level of flexibility.
 
 # Message Overview
 
-The protocol consists of exchanging messages between peers over the BIP324 v2
-encrypted transport.  Each message is the contents of one transport packet: a
-message type, which is a one-byte short ID or a zero byte followed by the
-12-byte command name, and then the payload.  The transport frames, encrypts and
-authenticates the packets, so a message carries no network magic, length or
-checksum of its own.  All encoding and decoding of the message type is handled
-by this package.
+The protocol consists of exchanging messages between peers over the BIP324 v2 encrypted transport.  Each message is the
+contents of one transport packet: a message type, which is a one-byte short ID or a zero byte followed by the 12-byte
+command name, and then the payload.  The transport frames, encrypts and authenticates the packets, so a message carries
+no network magic, length or checksum of its own.  All encoding and decoding of the message type is handled by this
+package.
 
 To accomplish this, there is a generic interface for wire messages named
 Message which allows messages of any type to be read, written, or passed around
@@ -81,8 +79,8 @@ negotiated.
 
 # Pearl Network
 
-The network identifier is a magic number which identifies the network a peer
-belongs to.  This package provides the following constants:
+The network identifier is a magic number which identifies the network a peer belongs to.  This package provides the
+following constants:
 
 	wire.MainNet
 	wire.RegTest  (Regression test network)
@@ -110,14 +108,12 @@ switch or type assertion.  An example of a type switch follows:
 
 # Reading Messages
 
-In order to unmarshall wire messages from the network, use the ReadV2MessageN
-function.  It accepts the decrypted contents of one v2 transport packet.
-Example syntax is:
+In order to unmarshall wire messages from the network, use the ReadV2MessageN function.  It accepts the decrypted
+contents of one v2 transport packet.  Example syntax is:
 
-	// Reads and validates the wire message in plaintext using the
-	// protocol version pver and the message encoding enc.  The returns
-	// are a wire.Message, a []byte which contains the unmarshalled
-	// raw payload, and a possible error.
+	// Reads and validates the wire message in plaintext using the protocol version pver and the message
+	// encoding enc.  The returns are a wire.Message, a []byte which contains the unmarshalled raw payload, and
+	// a possible error.
 	msg, rawPayload, err := wire.ReadV2MessageN(plaintext, pver, enc)
 	if err != nil {
 		// Log and handle the error
@@ -125,17 +121,15 @@ Example syntax is:
 
 # Writing Messages
 
-In order to marshall wire messages to the network, use the WriteV2MessageN
-function.  It accepts any io.Writer, but typically this will be a buffer whose
-contents are then sent as one v2 transport packet.  Example syntax to request
+In order to marshall wire messages to the network, use the WriteV2MessageN function.  It accepts any io.Writer, but
+typically this will be a buffer whose contents are then sent as one v2 transport packet.  Example syntax to request
 addresses from a remote peer is:
 
 	// Create a new getaddr wire message.
 	msg := wire.NewMsgGetAddr()
 
-	// Writes a wire message msg to buf using the protocol version
-	// pver and the message encoding enc.  The returns are the number
-	// of bytes written and a possible error.
+	// Writes a wire message msg to buf using the protocol version pver and the message encoding enc.  The
+	// returns are the number of bytes written and a possible error.
 	_, err := wire.WriteV2MessageN(&buf, msg, pver, enc)
 	if err != nil {
 		// Log and handle the error
