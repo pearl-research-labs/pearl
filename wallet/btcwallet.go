@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	_ "net/http/pprof" // nolint:gosec
@@ -30,14 +31,15 @@ var (
 	chainClientRetryMin = time.Second
 	chainClientRetryMax = 30 * time.Second
 
-	// connectChainClient and onConnectRetryWait are test seams for rpcClientConnectLoop.
-	connectChainClient = startChainClient
-	onConnectRetryWait func(time.Duration)
-)
+	// connectChainClient, onConnectRetryWait, and beforeReconnectRestart are test seams for rpcClientConnectLoop.
+	connectChainClient     = startChainClient
+	onConnectRetryWait     func(time.Duration)
+	beforeReconnectRestart func()
 
-// chainLoopStopTimeout bounds how long shutdown waits for the chain client to close its files, so a chain service that
-// is slow to stop can't hold up the exit.
-const chainLoopStopTimeout = 5 * time.Second
+	// chainLoopStopTimeout bounds how long shutdown waits for the chain client to close its files, so a chain service
+	// that is slow to stop can't hold up the exit.
+	chainLoopStopTimeout = 5 * time.Second
+)
 
 func main() {
 	// Use all processor cores.
@@ -106,8 +108,8 @@ func walletMain() error {
 			_, err := loader.OpenExistingWallet([]byte(cfg.WalletPass), true)
 			return err
 		},
-		func(ctx context.Context) {
-			rpcClientConnectLoop(ctx, rpcServer, loader)
+		func(ctx context.Context, usersStopped <-chan struct{}, restartMu *sync.Mutex) {
+			rpcClientConnectLoop(ctx, usersStopped, restartMu, rpcServer, loader)
 		},
 	)
 }
@@ -117,7 +119,7 @@ func runWalletDaemon(
 	rpcServer *jsonrpc.Server,
 	loader *wallet.Loader,
 	openWallet func() error,
-	runChainLoop func(ctx context.Context),
+	runChainLoop func(ctx context.Context, usersStopped <-chan struct{}, restartMu *sync.Mutex),
 ) error {
 
 	if rpcServer != nil {
@@ -138,20 +140,44 @@ func runWalletDaemon(
 
 	chainCtx, cancelChain := context.WithCancel(context.Background())
 	defer cancelChain()
+	usersStopped := make(chan struct{})
+	var closeUsersOnce sync.Once
+	markUsersStopped := func() {
+		closeUsersOnce.Do(func() { close(usersStopped) })
+	}
+	defer markUsersStopped()
+
+	var restartMu sync.Mutex
 	chainLoopDone := make(chan struct{})
 	go func() {
 		defer close(chainLoopDone)
-		runChainLoop(chainCtx)
+		runChainLoop(chainCtx, usersStopped, &restartMu)
 	}()
+
+	var chainStopErr error
 
 	// Register all shutdown handlers atomically before forwarding RPC stop
 	// requests so a stop arriving during startup cannot outrun registration.
+	// LIFO execution enforces: cancel chain context -> stop RPC server ->
+	// unload wallet -> let connect loop release ChainService & SPV DB -> wait.
 	ih.add(
 		func() {
 			select {
 			case <-chainLoopDone:
 			case <-time.After(chainLoopStopTimeout):
-				log.Warn("Timed out waiting for the chain client to stop")
+				if cfg != nil && !cfg.UseSPV {
+					chainStopErr = fmt.Errorf(
+						"timed out after %s waiting for chain client to stop",
+						chainLoopStopTimeout,
+					)
+				} else {
+					chainStopErr = fmt.Errorf(
+						"timed out after %s waiting for chain client to stop; "+
+							"SPV database and header files may not have closed cleanly",
+						chainLoopStopTimeout,
+					)
+				}
+				log.Error(chainStopErr)
 			}
 		},
 		func() {
@@ -159,6 +185,7 @@ func runWalletDaemon(
 			if err != nil && err != wallet.ErrNotLoaded {
 				log.Errorf("Failed to close wallet: %v", err)
 			}
+			markUsersStopped()
 		},
 		func() {
 			if rpcServer != nil {
@@ -167,7 +194,14 @@ func runWalletDaemon(
 				log.Info("RPC server shutdown")
 			}
 		},
-		cancelChain,
+		func() {
+			cancelChain()
+			// Wait for any in-flight reconnect Wallet.Start to finish before
+			// rpcServer.Stop runs wallet.Stop so a late Start cannot swap in a
+			// fresh quit channel between wallet.Stop and wallet.WaitForShutdown.
+			restartMu.Lock()
+			restartMu.Unlock()
+		},
 	)
 
 	if rpcServer != nil {
@@ -181,6 +215,9 @@ func runWalletDaemon(
 	}
 
 	<-ih.doneChan()
+	if chainStopErr != nil {
+		return chainStopErr
+	}
 	log.Info("Shutdown complete")
 	return nil
 }
@@ -190,8 +227,18 @@ func runWalletDaemon(
 // loaded wallet, either immediately or when loaded at a later time.
 //
 // The connected chain RPC client is associated with the wallet RPC server for
-// passthrough and to enable methods that require chain state.
-func rpcClientConnectLoop(ctx context.Context, rpcServer *jsonrpc.Server, loader *wallet.Loader) {
+// passthrough and to enable methods that require chain state. If usersStopped
+// is non-nil, releasing ChainService and the SPV database on context
+// cancellation waits until usersStopped closes so RPC handlers and wallet
+// unload finish before header files and neutrino.db close.
+func rpcClientConnectLoop(
+	ctx context.Context,
+	usersStopped <-chan struct{},
+	restartMu *sync.Mutex,
+	rpcServer *jsonrpc.Server,
+	loader *wallet.Loader,
+) {
+
 	var certs []byte
 	if !cfg.UseSPV {
 		certs = readCAFile()
@@ -264,29 +311,91 @@ func rpcClientConnectLoop(ctx context.Context, rpcServer *jsonrpc.Server, loader
 		associateRPCClient = nil
 		mu.Unlock()
 
-		// The next attempt opens the same files.
-		release()
-		if ctx.Err() != nil {
+		if !teardownChainClient(ctx, usersStopped, restartMu, rpcServer, loader, release) {
 			return
 		}
-
-		loadedWallet, ok := loader.LoadedWallet()
-		if ok {
-			// Do not attempt a reconnect when the wallet was
-			// explicitly stopped.
-			if loadedWallet.ShuttingDown() {
-				return
-			}
-
-			loadedWallet.SetChainSynced(false)
-
-			// TODO: Rework the wallet so changing the RPC client
-			// does not require stopping and restarting everything.
-			loadedWallet.Stop()
-			loadedWallet.WaitForShutdown()
-			loadedWallet.Start()
-		}
 	}
+}
+
+func teardownChainClient(
+	ctx context.Context,
+	usersStopped <-chan struct{},
+	restartMu *sync.Mutex,
+	rpcServer *jsonrpc.Server,
+	loader *wallet.Loader,
+	release func(),
+) bool {
+
+	waitUsersAndRelease := func() {
+		if usersStopped != nil {
+			<-usersStopped
+		}
+		if rpcServer != nil {
+			rpcServer.SetChainServer(nil)
+		}
+		release()
+	}
+
+	if ctx.Err() != nil {
+		waitUsersAndRelease()
+		return false
+	}
+
+	loadedWallet, ok := loader.LoadedWallet()
+	if !ok {
+		if ctx.Err() != nil {
+			waitUsersAndRelease()
+			return false
+		}
+		if rpcServer != nil {
+			rpcServer.SetChainServer(nil)
+		}
+		release()
+		return true
+	}
+	if loadedWallet.ShuttingDown() {
+		if ctx.Err() != nil {
+			waitUsersAndRelease()
+		} else {
+			if rpcServer != nil {
+				rpcServer.SetChainServer(nil)
+			}
+			release()
+		}
+		return false
+	}
+
+	loadedWallet.SetChainSynced(false)
+
+	// TODO: Rework the wallet so changing the RPC client
+	// does not require stopping and restarting everything.
+	loadedWallet.Stop()
+	if rpcServer != nil {
+		rpcServer.SetChainServer(nil)
+	}
+	loadedWallet.WaitForShutdown()
+	if ctx.Err() != nil {
+		waitUsersAndRelease()
+		return false
+	}
+	release()
+
+	return restartWalletIfActive(ctx, restartMu, loadedWallet)
+}
+
+func restartWalletIfActive(ctx context.Context, restartMu *sync.Mutex, w *wallet.Wallet) bool {
+	if restartMu != nil {
+		restartMu.Lock()
+		defer restartMu.Unlock()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if beforeReconnectRestart != nil {
+		beforeReconnectRestart()
+	}
+	w.Start()
+	return true
 }
 
 // startChainClient starts the chain client and returns what releases it once it has shut down. On failure nothing is

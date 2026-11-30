@@ -153,7 +153,7 @@ func runConnectLoop(t *testing.T, loader *wallet.Loader) func() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		rpcClientConnectLoop(ctx, nil, loader)
+		rpcClientConnectLoop(ctx, nil, nil, nil, loader)
 	}()
 
 	stop := func() {
@@ -632,7 +632,7 @@ func TestConnectLoopExitsImmediatelyOnCanceledConnectError(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		rpcClientConnectLoop(ctx, nil, loader)
+		rpcClientConnectLoop(ctx, nil, nil, nil, loader)
 	}()
 
 	select {
@@ -773,7 +773,7 @@ func TestStartChainClientReleasesOnCancelAndError(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			rpcClientConnectLoop(ctx, nil, loader)
+			rpcClientConnectLoop(ctx, nil, nil, nil, loader)
 		}()
 
 		select {
@@ -823,7 +823,7 @@ func TestConnectLoopNonSPVHonorsCancellation(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		rpcClientConnectLoop(ctx, nil, loader)
+		rpcClientConnectLoop(ctx, nil, nil, nil, loader)
 	}()
 
 	select {
@@ -903,4 +903,349 @@ func TestStartChainRPCStopsClientOnNetworkMismatch(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return activeConns.Load() == 0
 	}, 5*time.Second, 10*time.Millisecond, "leaked RPCClient kept a connection open after mismatch")
+}
+
+// TestShutdownReleasesChainAfterUsersStop verifies that daemon shutdown drains
+// active RPC handlers and unloads the wallet before releasing ChainService and
+// closing the SPV database.
+func TestShutdownReleasesChainAfterUsersStop(t *testing.T) {
+	netDir := useTestChain(t, 3*time.Second)
+
+	prevScrypt := waddrmgr.DefaultScryptOptions
+	waddrmgr.DefaultScryptOptions = waddrmgr.FastScryptOptions
+	t.Cleanup(func() { waddrmgr.DefaultScryptOptions = prevScrypt })
+
+	loader := wallet.NewLoader(activeNet.Params, netDir, true, cfg.DBTimeout, 250)
+	srv, addr := startDaemonTestRPCServer(t, loader)
+	ih, _ := newTestInterruptHandler()
+
+	inRPC := make(chan struct{})
+	releaseRPC := make(chan struct{})
+	rpcDone := make(chan struct{})
+	clientStopped := make(chan struct{})
+	released := make(chan struct{})
+
+	var (
+		mu              sync.Mutex
+		events          []string
+		record          = func(e string) { mu.Lock(); events = append(events, e); mu.Unlock() }
+		relCalls        atomic.Int32
+		loadedAtRelease atomic.Bool
+	)
+
+	stub := newStubChainClient()
+	stub.onSyncProg = func() (*chain.SyncProgress, error) {
+		close(inRPC)
+		<-releaseRPC
+		record("rpc_handler_done")
+		return &chain.SyncProgress{}, nil
+	}
+	stub.onStop = func() {
+		record("client_stop")
+		close(clientStopped)
+	}
+
+	prevConnect := connectChainClient
+	connectChainClient = func(context.Context, string, []byte) (chain.Interface, func(), error) {
+		release := func() {
+			_, stillLoaded := loader.LoadedWallet()
+			loadedAtRelease.Store(stillLoaded)
+			relCalls.Add(1)
+			record("release")
+			close(released)
+		}
+		return stub, release, nil
+	}
+	t.Cleanup(func() { connectChainClient = prevConnect })
+
+	daemonErr := make(chan error, 1)
+	go func() {
+		daemonErr <- runWalletDaemon(
+			ih,
+			srv,
+			loader,
+			func() error {
+				_, err := loader.CreateNewWatchingOnlyWallet([]byte("public"), time.Now())
+				return err
+			},
+			func(ctx context.Context, usersStopped <-chan struct{}, restartMu *sync.Mutex) {
+				rpcClientConnectLoop(ctx, usersStopped, restartMu, srv, loader)
+			},
+		)
+	}()
+
+	require.Eventually(t, func() bool {
+		w, ok := loader.LoadedWallet()
+		return ok && w.ChainClient() == stub
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Hold an RPC handler inside ChainClient.SyncProgress during shutdown.
+	go func() {
+		defer close(rpcDone)
+		body := strings.NewReader(`{"jsonrpc":"1.0","id":1,"method":"getsyncprogress"}`)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+"/", body)
+		if err != nil {
+			return
+		}
+		req.SetBasicAuth("user", "pass")
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-inRPC:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RPC handler did not enter SyncProgress")
+	}
+
+	ih.simulateInterrupt()
+
+	select {
+	case <-clientStopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("chain client was not stopped on shutdown")
+	}
+
+	require.Equal(t, int32(0), relCalls.Load(), "release ran while RPC handler was still active")
+
+	close(releaseRPC)
+	select {
+	case <-rpcDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RPC handler did not finish")
+	}
+
+	select {
+	case err := <-daemonErr:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not shut down")
+	}
+
+	select {
+	case <-released:
+	default:
+		t.Fatal("daemon exited before release completed")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"client_stop", "rpc_handler_done", "release"}, events)
+	require.False(t, loadedAtRelease.Load(), "wallet was still loaded when release ran")
+	_, stillLoaded := loader.LoadedWallet()
+	require.False(t, stillLoaded)
+}
+
+// TestShutdownClosesRealSPVFilesBeforeExit verifies that a real SPV daemon
+// shutdown unloads the wallet and closes neutrino.db and both header files
+// before runWalletDaemon returns.
+func TestShutdownClosesRealSPVFilesBeforeExit(t *testing.T) {
+	netDir := useTestChain(t, 3*time.Second)
+
+	prevScrypt := waddrmgr.DefaultScryptOptions
+	waddrmgr.DefaultScryptOptions = waddrmgr.FastScryptOptions
+	t.Cleanup(func() { waddrmgr.DefaultScryptOptions = prevScrypt })
+
+	loader := wallet.NewLoader(activeNet.Params, netDir, true, cfg.DBTimeout, 250)
+	srv, addr := startDaemonTestRPCServer(t, loader)
+	ih, _ := newTestInterruptHandler()
+
+	daemonErr := make(chan error, 1)
+	go func() {
+		daemonErr <- runWalletDaemon(
+			ih,
+			srv,
+			loader,
+			func() error {
+				_, err := loader.CreateNewWatchingOnlyWallet([]byte("public"), time.Now())
+				return err
+			},
+			func(ctx context.Context, usersStopped <-chan struct{}, restartMu *sync.Mutex) {
+				rpcClientConnectLoop(ctx, usersStopped, restartMu, srv, loader)
+			},
+		)
+	}()
+
+	require.Eventually(t, func() bool {
+		w, ok := loader.LoadedWallet()
+		return ok && w.ChainClient() != nil
+	}, 20*time.Second, 20*time.Millisecond)
+
+	start := time.Now()
+	sendStopRPC(t, addr)
+
+	select {
+	case err := <-daemonErr:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("real SPV daemon shutdown stalled")
+	}
+	require.Less(t, time.Since(start), 3*time.Second)
+
+	_, stillLoaded := loader.LoadedWallet()
+	require.False(t, stillLoaded)
+	assertSyncFilesReleased(t, netDir)
+}
+
+// TestShutdownReportsChainLoopTimeout verifies that runWalletDaemon returns an
+// explicit error when the chain loop fails to stop within chainLoopStopTimeout,
+// mentioning SPV files only in SPV mode.
+func TestShutdownReportsChainLoopTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		useSPV     bool
+		wantSPVMsg bool
+	}{
+		{name: "spv", useSPV: true, wantSPVMsg: true},
+		{name: "non_spv", useSPV: false, wantSPVMsg: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = useTestChain(t, time.Second)
+			cfg.UseSPV = tc.useSPV
+
+			prevTimeout := chainLoopStopTimeout
+			chainLoopStopTimeout = 50 * time.Millisecond
+			t.Cleanup(func() { chainLoopStopTimeout = prevTimeout })
+
+			loader := wallet.NewLoader(activeNet.Params, t.TempDir(), true, time.Second, 250)
+			srv, _ := startDaemonTestRPCServer(t, loader)
+			ih, _ := newTestInterruptHandler()
+
+			unblock := make(chan struct{})
+			t.Cleanup(func() { close(unblock) })
+			loopStarted := make(chan struct{})
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- runWalletDaemon(
+					ih,
+					srv,
+					loader,
+					func() error { return nil },
+					func(ctx context.Context, _ <-chan struct{}, _ *sync.Mutex) {
+						close(loopStarted)
+						<-ctx.Done()
+						<-unblock
+					},
+				)
+			}()
+
+			<-loopStarted
+			ih.simulateInterrupt()
+
+			select {
+			case err := <-errCh:
+				require.Error(t, err)
+				require.ErrorContains(t, err, "timed out")
+				if tc.wantSPVMsg {
+					require.ErrorContains(t, err, "SPV database and header files")
+				} else {
+					require.NotContains(t, err.Error(), "SPV database and header files")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("runWalletDaemon did not time out")
+			}
+		})
+	}
+}
+
+// TestShutdownDoesNotDeadlockWithConcurrentReconnectRestart verifies that
+// daemon shutdown racing a reconnect wallet restart does not allow a late
+// Wallet.Start to swap w.quit between rpcServer.Stop's wallet.Stop and
+// wallet.WaitForShutdown.
+func TestShutdownDoesNotDeadlockWithConcurrentReconnectRestart(t *testing.T) {
+	netDir := useTestChain(t, 3*time.Second)
+
+	prevScrypt := waddrmgr.DefaultScryptOptions
+	waddrmgr.DefaultScryptOptions = waddrmgr.FastScryptOptions
+	t.Cleanup(func() { waddrmgr.DefaultScryptOptions = prevScrypt })
+
+	loader := wallet.NewLoader(activeNet.Params, netDir, true, cfg.DBTimeout, 250)
+	srv, _ := startDaemonTestRPCServer(t, loader)
+	ih, _ := newTestInterruptHandler()
+
+	first := newStubChainClient()
+	var attempts atomic.Int32
+	prevConnect := connectChainClient
+	connectChainClient = func(context.Context, string, []byte) (chain.Interface, func(), error) {
+		if attempts.Add(1) == 1 {
+			return first, func() {}, nil
+		}
+		return newStubChainClient(), func() {}, nil
+	}
+	t.Cleanup(func() { connectChainClient = prevConnect })
+
+	atRestart := make(chan struct{})
+	releaseRestart := make(chan struct{})
+	var restartOnce sync.Once
+	prevBeforeRestart := beforeReconnectRestart
+	beforeReconnectRestart = func() {
+		restartOnce.Do(func() { close(atRestart) })
+		<-releaseRestart
+	}
+	t.Cleanup(func() {
+		select {
+		case <-releaseRestart:
+		default:
+			close(releaseRestart)
+		}
+		beforeReconnectRestart = prevBeforeRestart
+	})
+
+	var openedWallet *wallet.Wallet
+	chainCanceled := make(chan struct{})
+	daemonErr := make(chan error, 1)
+	go func() {
+		daemonErr <- runWalletDaemon(
+			ih,
+			srv,
+			loader,
+			func() error {
+				var err error
+				openedWallet, err = loader.CreateNewWatchingOnlyWallet([]byte("public"), time.Now())
+				return err
+			},
+			func(ctx context.Context, usersStopped <-chan struct{}, restartMu *sync.Mutex) {
+				stopWatch := context.AfterFunc(ctx, func() { close(chainCanceled) })
+				defer stopWatch()
+				rpcClientConnectLoop(ctx, usersStopped, restartMu, srv, loader)
+			},
+		)
+	}()
+
+	require.Eventually(t, func() bool {
+		w, ok := loader.LoadedWallet()
+		return ok && w.ChainClient() == first
+	}, 5*time.Second, 10*time.Millisecond)
+
+	// Trigger reconnect and pause right before w.Start() after ctx.Err() == nil.
+	first.Stop()
+	select {
+	case <-atRestart:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconnect did not reach restart point")
+	}
+
+	// Wait until shutdown has canceled chainCtx and is serialized on restartMu
+	// before letting w.Start() proceed.
+	ih.simulateInterrupt()
+	select {
+	case <-chainCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not cancel chainCtx")
+	}
+	close(releaseRestart)
+
+	select {
+	case err := <-daemonErr:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon shutdown deadlocked with concurrent reconnect restart")
+	}
+
+	require.True(t, openedWallet.ShuttingDown(), "unloaded wallet was restarted during shutdown")
+	_, stillLoaded := loader.LoadedWallet()
+	require.False(t, stillLoaded)
 }

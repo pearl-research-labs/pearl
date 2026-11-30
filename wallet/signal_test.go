@@ -193,7 +193,7 @@ func TestRunWalletDaemonStopAtEveryStartupPoint(t *testing.T) {
 				chainStarted := make(chan struct{})
 				chainCanceled := make(chan struct{})
 
-				runChainLoop := func(ctx context.Context) {
+				runChainLoop := func(ctx context.Context, _ <-chan struct{}, _ *sync.Mutex) {
 					close(chainStarted)
 					if point == "on_chain_loop_start" {
 						fire()
@@ -372,7 +372,7 @@ func TestWalletDaemonEarlyExitStopsStartedServices(t *testing.T) {
 		srv,
 		loader,
 		func() error { return openErr },
-		func(ctx context.Context) {
+		func(ctx context.Context, _ <-chan struct{}, _ *sync.Mutex) {
 			chainLoopStarted.Store(true)
 			<-ctx.Done()
 		},
@@ -401,7 +401,7 @@ func TestRunWalletDaemonNilRPCServer(t *testing.T) {
 			nil,
 			loader,
 			func() error { return openErr },
-			func(ctx context.Context) { <-ctx.Done() },
+			func(ctx context.Context, _ <-chan struct{}, _ *sync.Mutex) { <-ctx.Done() },
 		)
 		require.ErrorIs(t, err, openErr)
 	})
@@ -419,7 +419,7 @@ func TestRunWalletDaemonNilRPCServer(t *testing.T) {
 				nil,
 				loader,
 				func() error { return nil },
-				func(ctx context.Context) {
+				func(ctx context.Context, _ <-chan struct{}, _ *sync.Mutex) {
 					close(loopStarted)
 					<-ctx.Done()
 					close(loopCanceled)
