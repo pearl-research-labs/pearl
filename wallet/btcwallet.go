@@ -29,6 +29,10 @@ var (
 	// chainClientRetryMin and chainClientRetryMax bound the delay between attempts to start the chain client.
 	chainClientRetryMin = time.Second
 	chainClientRetryMax = 30 * time.Second
+
+	// connectChainClient and onConnectRetryWait are test seams for rpcClientConnectLoop.
+	connectChainClient = startChainClient
+	onConnectRetryWait func(time.Duration)
 )
 
 // chainLoopStopTimeout bounds how long shutdown waits for the chain client to close its files, so a chain service that
@@ -198,14 +202,20 @@ func rpcClientConnectLoop(ctx context.Context, rpcServer *jsonrpc.Server, loader
 	syncDataReset := false
 
 	for ctx.Err() == nil {
-		chainClient, release, err := startChainClient(ctx, netDir, certs)
+		chainClient, release, err := connectChainClient(ctx, netDir, certs)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			// Resetting more than once can't help and would only throw away the sync progress over and over.
-			if !syncDataReset && isSyncDataCorrupt(err) && resetSyncData(netDir) == nil {
+			if cfg.UseSPV && !syncDataReset && isSyncDataCorrupt(err) && resetSyncData(netDir) == nil {
 				syncDataReset = true
 				continue
 			}
 
+			if onConnectRetryWait != nil {
+				onConnectRetryWait(retryDelay)
+			}
 			select {
 			case <-time.After(retryDelay):
 			case <-ctx.Done():
@@ -287,6 +297,7 @@ func startChainClient(ctx context.Context, netDir string, certs []byte) (chain.I
 
 	spvdb, err := walletdb.Create("bdb", filepath.Join(netDir, neutrinoDBName), true, cfg.DBTimeout, false)
 	if err != nil {
+		err = classifyNeutrinoDBErr(err)
 		log.Errorf("Unable to create Neutrino DB: %s", err)
 		return nil, nil, err
 	}
@@ -299,7 +310,9 @@ func startChainClient(ctx context.Context, netDir string, certs []byte) (chain.I
 	})
 	if err != nil {
 		log.Errorf("Couldn't create Neutrino ChainService: %s", err)
-		_ = spvdb.Close()
+		if closeErr := spvdb.Close(); closeErr != nil {
+			log.Warnf("Couldn't close Neutrino DB: %s", closeErr)
+		}
 		return nil, nil, err
 	}
 
@@ -308,7 +321,9 @@ func startChainClient(ctx context.Context, netDir string, certs []byte) (chain.I
 		if err := chainService.Stop(); err != nil {
 			log.Errorf("Couldn't stop Neutrino ChainService: %s", err)
 		}
-		_ = spvdb.Close()
+		if err := spvdb.Close(); err != nil {
+			log.Warnf("Couldn't close Neutrino DB: %s", err)
+		}
 	}
 
 	chainClient := chain.NewNeutrinoClient(activeNet.Params, chainService)
