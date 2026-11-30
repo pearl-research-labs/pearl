@@ -8,15 +8,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"unicode/utf8"
-
-	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 )
-
-// MessageHeaderSize is the number of bytes in a message header.
-// Pearl network (magic) 4 bytes + command 12 bytes + payload length 4 bytes +
-// checksum 4 bytes.
-const MessageHeaderSize = 24
 
 // CommandSize is the fixed size of all commands in the common message
 // header.  Shorter commands must be zero padded.
@@ -59,7 +51,6 @@ const (
 	CmdCFHeaders    = "cfheaders"
 	CmdCFCheckpt    = "cfcheckpt"
 	CmdSendAddrV2   = "sendaddrv2"
-	CmdWTxIdRelay   = "wtxidrelay"
 )
 
 // The v2 short message IDs follow BIP0324.  IDs 6, 7, 8, 15 and 16 belong to the BIP0037 and BIP0035 messages
@@ -261,75 +252,6 @@ func makeEmptyMessage(command string) (Message, error) {
 	return msg, nil
 }
 
-// messageHeader defines the header structure for all protocol messages.
-type messageHeader struct {
-	magic    PearlNet // 4 bytes
-	command  string   // 12 bytes
-	length   uint32   // 4 bytes
-	checksum [4]byte  // 4 bytes
-}
-
-// readMessageHeader reads a message header from r.
-func readMessageHeader(r io.Reader) (int, *messageHeader, error) {
-	// Since readElements doesn't return the amount of bytes read, attempt
-	// to read the entire header into a buffer first in case there is a
-	// short read so the proper amount of read bytes are known.  This works
-	// since the header is a fixed size.
-	var headerBytes [MessageHeaderSize]byte
-	n, err := io.ReadFull(r, headerBytes[:])
-	if err != nil {
-		return n, nil, err
-	}
-	hr := bytes.NewReader(headerBytes[:])
-
-	// Create and populate a messageHeader struct from the raw header bytes.
-	hdr := messageHeader{}
-	var command [CommandSize]byte
-	readElements(hr, &hdr.magic, &command, &hdr.length, &hdr.checksum)
-
-	// Strip trailing zeros from command string.
-	hdr.command = string(bytes.TrimRight(command[:], "\x00"))
-
-	return n, &hdr, nil
-}
-
-// discardInput reads n bytes from reader r in chunks and discards the read
-// bytes.  This is used to skip payloads when various errors occur and helps
-// prevent rogue nodes from causing massive memory allocation through forging
-// header length.
-func discardInput(r io.Reader, n uint32) {
-	maxSize := uint32(10 * 1024) // 10k at a time
-	numReads := n / maxSize
-	bytesRemaining := n % maxSize
-	if n > 0 {
-		buf := make([]byte, maxSize)
-		for i := uint32(0); i < numReads; i++ {
-			io.ReadFull(r, buf)
-		}
-	}
-	if bytesRemaining > 0 {
-		buf := make([]byte, bytesRemaining)
-		io.ReadFull(r, buf)
-	}
-}
-
-// WriteMessageN writes a Message to w including the necessary header
-// information and returns the number of bytes written.    This function is the
-// same as WriteMessage except it also returns the number of bytes written.
-func WriteMessageN(w io.Writer, msg Message, pver uint32, prlnet PearlNet) (int, error) {
-	return WriteMessageWithEncodingN(w, msg, pver, prlnet, BaseEncoding)
-}
-
-// WriteMessage writes a Message to w including the necessary header
-// information.  This function is the same as WriteMessageN except it doesn't
-// doesn't return the number of bytes written.  This function is mainly provided
-// for backwards compatibility with the original API, but it's also useful for
-// callers that don't care about byte counts.
-func WriteMessage(w io.Writer, msg Message, pver uint32, prlnet PearlNet) error {
-	_, err := WriteMessageN(w, msg, pver, prlnet)
-	return err
-}
-
 // WriteV2MessageN writes a Message to the passed Writer using the bip324
 // v2 encoding.
 func WriteV2MessageN(w io.Writer, msg Message, pver uint32,
@@ -404,82 +326,6 @@ func WriteV2MessageN(w io.Writer, msg Message, pver uint32,
 	return totalBytes, nil
 }
 
-// WriteMessageWithEncodingN writes a Message to w including the
-// necessary header information and returns the number of bytes written.
-// This function is the same as WriteMessageN except it also allows the caller
-// to specify the message encoding format to be used when serializing wire
-// messages.
-func WriteMessageWithEncodingN(w io.Writer, msg Message, pver uint32,
-	prlnet PearlNet, encoding MessageEncoding) (int, error) {
-
-	totalBytes := 0
-
-	// Enforce max command size.
-	var command [CommandSize]byte
-	cmd := msg.Command()
-	if len(cmd) > CommandSize {
-		str := fmt.Sprintf("command [%s] is too long [max %v]",
-			cmd, CommandSize)
-		return totalBytes, messageError("WriteMessage", str)
-	}
-	copy(command[:], []byte(cmd))
-
-	// Encode the message payload.
-	var bw bytes.Buffer
-	err := msg.PrlEncode(&bw, pver, encoding)
-	if err != nil {
-		return totalBytes, err
-	}
-	payload := bw.Bytes()
-	lenp := len(payload)
-
-	// Enforce maximum protocol message payload.
-	if lenp > MaxProtocolMessageLength {
-		str := fmt.Sprintf("message payload is too large - encoded "+
-			"%d bytes, but maximum message payload is %d bytes",
-			lenp, MaxProtocolMessageLength)
-		return totalBytes, messageError("WriteMessage", str)
-	}
-
-	// Enforce maximum message payload based on the message type.
-	mpl := msg.MaxPayloadLength(pver)
-	if uint32(lenp) > mpl {
-		str := fmt.Sprintf("message payload is too large - encoded "+
-			"%d bytes, but maximum message payload size for "+
-			"messages of type [%s] is %d.", lenp, cmd, mpl)
-		return totalBytes, messageError("WriteMessage", str)
-	}
-
-	// Create header for the message.
-	hdr := messageHeader{}
-	hdr.magic = prlnet
-	hdr.command = cmd
-	hdr.length = uint32(lenp)
-	copy(hdr.checksum[:], chainhash.DoubleHashB(payload)[0:4])
-
-	// Encode the header for the message.  This is done to a buffer
-	// rather than directly to the writer since writeElements doesn't
-	// return the number of bytes written.
-	hw := bytes.NewBuffer(make([]byte, 0, MessageHeaderSize))
-	writeElements(hw, hdr.magic, command, hdr.length, hdr.checksum)
-
-	// Write header.
-	n, err := w.Write(hw.Bytes())
-	totalBytes += n
-	if err != nil {
-		return totalBytes, err
-	}
-
-	// Only write the payload if there is one, e.g., verack messages don't
-	// have one.
-	if len(payload) > 0 {
-		n, err = w.Write(payload)
-		totalBytes += n
-	}
-
-	return totalBytes, err
-}
-
 // ReadV2MessageN takes the passed plaintext and attempts to construct a
 // Message from the bytes using the bip324 v2 encoding.
 func ReadV2MessageN(plaintext []byte, pver uint32, enc MessageEncoding) (
@@ -542,130 +388,4 @@ func ReadV2MessageN(plaintext []byte, pver uint32, enc MessageEncoding) (
 	}
 
 	return msg, plaintext, nil
-}
-
-// ReadMessageWithEncodingN reads, validates, and parses the next Message
-// from r for the provided protocol version and network.  It returns the
-// number of bytes read in addition to the parsed Message and raw bytes which
-// comprise the message.  This function is the same as ReadMessageN except it
-// allows the caller to specify which message encoding is to to consult when
-// decoding wire messages.
-func ReadMessageWithEncodingN(r io.Reader, pver uint32, prlnet PearlNet,
-	enc MessageEncoding) (int, Message, []byte, error) {
-
-	totalBytes := 0
-	n, hdr, err := readMessageHeader(r)
-	totalBytes += n
-	if err != nil {
-		return totalBytes, nil, nil, err
-	}
-
-	return readMessageWithEncodingNInternal(
-		r, pver, hdr, prlnet, enc, totalBytes,
-	)
-}
-
-// readMessageWithEncodingNInternal is used to deduplicate the code because we
-// typically parse messages and headers all at once except in the case of a
-// downgraded v2->v1 conncection.
-func readMessageWithEncodingNInternal(r io.Reader, pver uint32,
-	hdr *messageHeader, prlnet PearlNet, enc MessageEncoding,
-	totalBytes int) (int, Message, []byte, error) {
-
-	// Enforce maximum protocol message payload.
-	if hdr.length > MaxProtocolMessageLength {
-		str := fmt.Sprintf("message payload is too large - header "+
-			"indicates %d bytes, but max message payload is %d "+
-			"bytes.", hdr.length, MaxProtocolMessageLength)
-		return totalBytes, nil, nil, messageError("ReadMessage", str)
-
-	}
-
-	// Check for messages from the wrong network.
-	if hdr.magic != prlnet {
-		discardInput(r, hdr.length)
-		str := fmt.Sprintf("message from other network [%v]", hdr.magic)
-		return totalBytes, nil, nil, messageError("ReadMessage", str)
-	}
-
-	// Check for malformed commands.
-	command := hdr.command
-	if !utf8.ValidString(command) {
-		discardInput(r, hdr.length)
-		str := fmt.Sprintf("invalid command %v", []byte(command))
-		return totalBytes, nil, nil, messageError("ReadMessage", str)
-	}
-
-	// Create struct of appropriate message type based on the command.
-	msg, err := makeEmptyMessage(command)
-	if err != nil {
-		// makeEmptyMessage can only return ErrUnknownMessage and it is
-		// important that we bubble it up to the caller.
-		discardInput(r, hdr.length)
-		return totalBytes, nil, nil, err
-	}
-
-	// Check for maximum length based on the message type as a malicious client
-	// could otherwise create a well-formed header and set the length to max
-	// numbers in order to exhaust the machine's memory.
-	mpl := msg.MaxPayloadLength(pver)
-	if hdr.length > mpl {
-		discardInput(r, hdr.length)
-		str := fmt.Sprintf("payload exceeds max length - header "+
-			"indicates %v bytes, but max payload size for "+
-			"messages of type [%v] is %v.", hdr.length, command, mpl)
-		return totalBytes, nil, nil, messageError("ReadMessage", str)
-	}
-
-	// Read payload.
-	payload := make([]byte, hdr.length)
-	n, err := io.ReadFull(r, payload)
-	totalBytes += n
-	if err != nil {
-		return totalBytes, nil, nil, err
-	}
-
-	// Test checksum.
-	checksum := chainhash.DoubleHashB(payload)[0:4]
-	if !bytes.Equal(checksum, hdr.checksum[:]) {
-		str := fmt.Sprintf("payload checksum failed - header "+
-			"indicates %v, but actual checksum is %v.",
-			hdr.checksum, checksum)
-		return totalBytes, nil, nil, messageError("ReadMessage", str)
-	}
-
-	// Unmarshal message.  NOTE: This must be a *bytes.Buffer since the
-	// MsgVersion PrlDecode function requires it.
-	pr := bytes.NewBuffer(payload)
-	err = msg.PrlDecode(pr, pver, enc)
-	if err != nil {
-		return totalBytes, nil, nil, err
-	}
-
-	if pr.Len() > 0 {
-		str := fmt.Sprintf("message payload has %d extra bytes after decode", pr.Len())
-		return totalBytes, nil, nil, messageError("ReadMessage", str)
-	}
-
-	return totalBytes, msg, payload, nil
-}
-
-// ReadMessageN reads, validates, and parses the next Message from r for
-// the provided protocol version and network.  It returns the number of
-// bytes read in addition to the parsed Message and raw bytes which comprise the
-// message.  This function is the same as ReadMessage except it also returns the
-// number of bytes read.
-func ReadMessageN(r io.Reader, pver uint32, prlnet PearlNet) (int, Message, []byte, error) {
-	return ReadMessageWithEncodingN(r, pver, prlnet, BaseEncoding)
-}
-
-// ReadMessage reads, validates, and parses the next Message from r for
-// the provided protocol version and network.  It returns the parsed
-// Message and raw bytes which comprise the message.  This function only differs
-// from ReadMessageN in that it doesn't return the number of bytes read.  This
-// function is mainly provided for backwards compatibility with the original
-// API, but it's also useful for callers that don't care about byte counts.
-func ReadMessage(r io.Reader, pver uint32, prlnet PearlNet) (Message, []byte, error) {
-	_, msg, buf, err := ReadMessageN(r, pver, prlnet)
-	return msg, buf, err
 }

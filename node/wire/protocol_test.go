@@ -18,14 +18,10 @@ func TestServiceFlagStringer(t *testing.T) {
 	}{
 		{0, "0x0"},
 		{SFNodeNetwork, "SFNodeNetwork"},
-		{SFNodeGetUTXO, "SFNodeGetUTXO"},
 		{SFNodeWitness, "SFNodeWitness"},
-		{SFNodeXthin, "SFNodeXthin"},
-		{SFNodeBit5, "SFNodeBit5"},
 		{SFNodeCF, "SFNodeCF"},
-		{SFNode2X, "SFNode2X"},
 		{SFNodeNetworkLimited, "SFNodeNetworkLimited"},
-		{0xffffffff, "SFNodeNetwork|SFNodeGetUTXO|SFNodeWitness|SFNodeXthin|SFNodeBit5|SFNodeCF|SFNode2X|SFNodeNetworkLimited|SFNodeP2PV2|0xfffff304"},
+		{0xffffffff, "SFNodeNetwork|SFNodeWitness|SFNodeCF|SFNodeNetworkLimited|SFNodeP2PV2|0xfffff3b6"},
 	}
 
 	t.Logf("Running %d tests", len(tests))

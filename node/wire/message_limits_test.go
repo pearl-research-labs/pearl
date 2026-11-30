@@ -18,7 +18,6 @@ var allMessageCommands = []string{
 	CmdGetData, CmdNotFound, CmdBlock, CmdTx, CmdGetHeaders, CmdHeaders,
 	CmdPing, CmdPong, CmdReject, CmdSendHeaders, CmdFeeFilter, CmdGetCFilters,
 	CmdGetCFHeaders, CmdGetCFCheckpt, CmdCFilter, CmdCFHeaders, CmdCFCheckpt,
-	CmdWTxIdRelay,
 }
 
 // TestMessageCapsFitProtocolLimit asserts that no message type declares a
