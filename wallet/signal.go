@@ -76,6 +76,8 @@ func (h *interruptHandler) run() {
 }
 
 // add registers handlers in LIFO order; if shutdown already started, they run immediately so resources still close.
+// Callers must register from a single lifecycle goroutine (as runWalletDaemon does) so late handlers cannot run
+// concurrently with callbacks already executing in run() or after done closes.
 func (h *interruptHandler) add(handlers ...func()) {
 	h.mu.Lock()
 	if h.shuttingDown {
