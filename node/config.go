@@ -1201,8 +1201,7 @@ func loadConfig() (*config, []string, error) {
 		prldLog.Warnf("%v", configFileError)
 	}
 	if cfg.NoPeerBloomFilters {
-		prldLog.Warnf("The nopeerbloomfilters option is deprecated and " +
-			"has no effect: bloom filtering is no longer supported")
+		prldLog.Warnf("The nopeerbloomfilters option is deprecated and has no effect: bloom filtering is not supported")
 	}
 
 	return &cfg, remainingArgs, nil

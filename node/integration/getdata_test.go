@@ -130,11 +130,9 @@ func setupGetData(t *testing.T, blocks uint32) (*rpctest.Harness, *replyPeer) {
 	return victim, rp
 }
 
-// TestGetData verifies the getdata reply contract: a known block hash yields
-// one block, unknown tx/block hashes yield a single notfound carrying exactly
-// those hashes plus any request of an unsupported type, such as a BIP0037
-// filtered block. A second getdata afterwards must still be answered, proving
-// the read loop was not parked.
+// TestGetData verifies the getdata reply contract: a known block hash yields one block, unknown tx/block hashes yield a
+// single notfound carrying exactly those hashes plus any request of an unsupported type, such as a BIP0037 filtered
+// block. A second getdata afterwards must still be answered, proving the read loop was not parked.
 func TestGetData(t *testing.T) {
 	victim, rp := setupGetData(t, 1)
 

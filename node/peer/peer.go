@@ -1069,9 +1069,7 @@ func (p *Peer) readMessage() (wire.Message, []byte, error) {
 		return nil, nil, err
 	}
 
-	msg, buf, err := wire.ReadV2MessageN(
-		plaintext, p.ProtocolVersion(), wire.LatestEncoding,
-	)
+	msg, buf, err := wire.ReadV2MessageN(plaintext, p.ProtocolVersion(), wire.LatestEncoding)
 	n := len(plaintext)
 
 	atomic.AddUint64(&p.bytesReceived, uint64(n))

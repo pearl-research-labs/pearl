@@ -30,8 +30,7 @@ const (
 	// SFNodeNetwork is a flag used to indicate a peer is a full node.
 	SFNodeNetwork ServiceFlag = 1 << 0
 
-	// Bit 2 is the BIP0111 bloom filtering flag, which this network does
-	// not support.  It stays unassigned.
+	// Bit 2 is the BIP0111 bloom filtering flag, which this network does not support.  It stays unassigned.
 
 	// SFNodeWitness is a flag used to indicate a peer supports blocks
 	// and transactions including witness data (BIP0144).
