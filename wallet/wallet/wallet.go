@@ -607,21 +607,12 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 	})
 }
 
-// forkPoint returns the highest block at or below start that both the address manager and the chain have recorded.
-// When divergence reaches the verified birthday block on the same chain, it returns the chain's block directly below
-// it so rollbackToChain can rewind under it. start must not be above the chain's tip.
-func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, start int32) (waddrmgr.BlockStamp, error) {
-	for height := start; ; height-- {
+// forkPoint returns the highest block at or below the given height that both the address manager and the chain have
+// recorded. The height must not be above the chain's tip.
+func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, height int32) (waddrmgr.BlockStamp, error) {
+	for {
 		hash, err := w.Manager.BlockHash(ns, height)
-		var missingParent bool
-		if height < start && height > 0 && waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound) {
-			var checkErr error
-			missingParent, checkErr = w.canFallbackMissingParent(ns, chainClient, height)
-			if checkErr != nil {
-				return waddrmgr.BlockStamp{}, checkErr
-			}
-		}
-		if err != nil && !missingParent {
+		if err != nil {
 			return waddrmgr.BlockStamp{}, fmt.Errorf(
 				"unable to read the wallet's block hash at height %d to compare with the chain: %w", height, err)
 		}
@@ -632,61 +623,12 @@ func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, start 
 				"unable to fetch the chain's block at height %d while finding the fork point: %w", height, err)
 		}
 
-		if missingParent {
-			// The wallet starts scanning at its verified birthday block, so the chain's block directly below it is a
-			// safe sync point even when not a proven ancestor.
-			return stamp, nil
-		}
-
 		if *hash == stamp.Hash {
 			return stamp, nil
 		}
-	}
-}
 
-// canFallbackMissingParent reports whether forkPoint may rewind to the chain's block at height when the address
-// manager has no hash there. Only the parent directly below the verified birthday block on the same genesis chain
-// qualifies.
-func (w *Wallet) canFallbackMissingParent(ns walletdb.ReadBucket, chainClient chainConn,
-	height int32) (bool, error) {
-
-	birthday, verified, err := w.Manager.BirthdayBlock(ns)
-	if err != nil {
-		return false, fmt.Errorf(
-			"unable to read the wallet's birthday block while finding the fork point: %w", err)
+		height--
 	}
-	if !verified || height+1 != birthday.Height {
-		return false, nil
-	}
-
-	recordedHash, err := w.Manager.BlockHash(ns, height+1)
-	if err != nil {
-		return false, fmt.Errorf(
-			"unable to read the wallet's block hash at height %d while finding the fork point: %w", height+1, err)
-	}
-	if *recordedHash != birthday.Hash {
-		return false, nil
-	}
-
-	genesisHash, err := w.Manager.BlockHash(ns, 0)
-	if err != nil {
-		return false, fmt.Errorf(
-			"unable to read the wallet's genesis block hash while finding the fork point: %w", err)
-	}
-
-	chainGenesis, err := chainClient.GetBlockHash(0)
-	if err != nil {
-		return false, fmt.Errorf(
-			"unable to fetch the chain's genesis block hash while finding the fork point: %w", err)
-	}
-	if chainGenesis == nil {
-		return false, errors.New("nil genesis block hash")
-	}
-	if *genesisHash != *chainGenesis {
-		return false, nil
-	}
-
-	return true, nil
 }
 
 // canonicalStampAt returns the block stamp the chain has at the given height.
@@ -695,15 +637,9 @@ func canonicalStampAt(chainClient chainConn, height int32) (waddrmgr.BlockStamp,
 	if err != nil {
 		return waddrmgr.BlockStamp{}, err
 	}
-	if hash == nil {
-		return waddrmgr.BlockStamp{}, fmt.Errorf("nil block hash at height %d", height)
-	}
 	header, err := chainClient.GetBlockHeader(hash)
 	if err != nil {
 		return waddrmgr.BlockStamp{}, err
-	}
-	if header == nil {
-		return waddrmgr.BlockStamp{}, fmt.Errorf("nil block header for %v", hash)
 	}
 
 	return waddrmgr.BlockStamp{
@@ -734,9 +670,6 @@ func lowestStaleBlockHeight(chainClient chainConn, blocks []wtxmgr.Block, bestHe
 		hash, err := chainClient.GetBlockHash(int64(b.Height))
 		if err != nil {
 			return 0, err
-		}
-		if hash == nil {
-			return 0, fmt.Errorf("nil block hash at height %d", b.Height)
 		}
 		if *hash == b.Hash {
 			continue

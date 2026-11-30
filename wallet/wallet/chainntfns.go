@@ -595,24 +595,18 @@ func (w *Wallet) disconnectedBlockStamp(ns walletdb.ReadBucket, block *wtxmgr.Bl
 
 	hash, err = w.Manager.BlockHash(ns, height)
 	if waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound) {
-		hash, err = w.disconnectedParentHash(ns, client, block)
+		// The address manager has no hash below the first block it recorded, so take the parent from the
+		// disconnected block's own header.
+		hash, err = parentHash(client, block)
 	}
 
 	if err != nil {
 		return nil, err
-	}
-
-	if hash == nil {
-		return nil, fmt.Errorf("nil block hash at height %d", height)
 	}
 
 	header, err := client.GetBlockHeader(hash)
 	if err != nil {
 		return nil, err
-	}
-
-	if header == nil {
-		return nil, errors.New("nil block header")
 	}
 
 	return &waddrmgr.BlockStamp{
@@ -622,64 +616,18 @@ func (w *Wallet) disconnectedBlockStamp(ns walletdb.ReadBucket, block *wtxmgr.Bl
 	}, nil
 }
 
-// disconnectedParentHash resolves a disconnected block's parent when the address manager did not record height-1.
-// Preferring PrevBlock keeps multi-block reorgs on the orphaned branch when the backend retains rolled-back headers.
-func (w *Wallet) disconnectedParentHash(ns walletdb.ReadBucket, client chainConn,
-	block *wtxmgr.Block) (*chainhash.Hash, error) {
-
+// parentHash returns the hash of the block before the given one, read from the block's header.
+func parentHash(client chainConn, block *wtxmgr.Block) (*chainhash.Hash, error) {
 	header, err := client.GetBlockHeader(&block.Hash)
 	if err != nil {
-		if !isBlockHeaderNotFound(err) {
-			return nil, err
-		}
-
-		birthday, verified, birthdayErr := w.Manager.BirthdayBlock(ns)
-		if birthdayErr != nil {
-			return nil, birthdayErr
-		}
-
-		if !verified || block.Height != birthday.Height || block.Hash != birthday.Hash {
-			return nil, fmt.Errorf(
-				"cannot resolve parent of block %v at height %d (birthday %v at height %d, verified=%t): %w",
-				block.Hash, block.Height, birthday.Hash, birthday.Height, verified, err)
-		}
-
-		// The wallet starts scanning at its verified birthday block, so the chain's block directly below it is a safe
-		// sync point even when the backend no longer has the orphaned header.
-		parentHash, hashErr := client.GetBlockHash(int64(block.Height - 1))
-		if hashErr != nil {
-			return nil, hashErr
-		}
-
-		if parentHash == nil {
-			return nil, fmt.Errorf("nil block hash at height %d", block.Height-1)
-		}
-
-		return parentHash, nil
-	}
-
-	if header == nil {
-		return nil, errors.New("nil block header")
+		return nil, err
 	}
 
 	if got := header.BlockHash(); got != block.Hash {
-		return nil, fmt.Errorf("block header hash %v does not match requested block %v", got, block.Hash)
+		return nil, fmt.Errorf("block header %v does not match the disconnected block %v", got, block.Hash)
 	}
 
-	prev := header.PrevBlock
-
-	return &prev, nil
-}
-
-// isBlockHeaderNotFound reports whether GetBlockHeader answered that the header is unknown, so transport, shutdown,
-// and internal errors abort the disconnect instead of guessing a parent.
-func isBlockHeaderNotFound(err error) bool {
-	var rpcErr *btcjson.RPCError
-	if errors.As(err, &rpcErr) {
-		return rpcErr.Code == btcjson.ErrRPCBlockNotFound
-	}
-
-	return errors.Is(err, headerfs.ErrHashNotFound)
+	return &header.PrevBlock, nil
 }
 
 // chainHasBlock reports whether the chain's block at the given block's height is that block.
