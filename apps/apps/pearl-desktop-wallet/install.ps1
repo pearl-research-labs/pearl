@@ -1,7 +1,7 @@
 # Install the Pearl Desktop Wallet on Windows.
-#   irm https://raw.githubusercontent.com/pearl-research-labs/pearl/master/install-wallet.ps1 | iex
+#   irm https://raw.githubusercontent.com/pearl-research-labs/pearl/master/apps/apps/pearl-desktop-wallet/install.ps1 | iex
 # Install a specific version:
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/pearl-research-labs/pearl/master/install-wallet.ps1))) 3.0.0
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/pearl-research-labs/pearl/master/apps/apps/pearl-desktop-wallet/install.ps1))) 3.0.0
 param([string]$Version)
 
 $ErrorActionPreference = 'Stop'

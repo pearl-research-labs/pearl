@@ -1,8 +1,8 @@
 #!/bin/sh
 # Install the Pearl Desktop Wallet on macOS or Debian/Ubuntu.
-#   curl -fsSL https://raw.githubusercontent.com/pearl-research-labs/pearl/master/install-wallet.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/pearl-research-labs/pearl/master/apps/apps/pearl-desktop-wallet/install.sh | sh
 # Install a specific version:
-#   curl -fsSL https://raw.githubusercontent.com/pearl-research-labs/pearl/master/install-wallet.sh | sh -s 3.0.0
+#   curl -fsSL https://raw.githubusercontent.com/pearl-research-labs/pearl/master/apps/apps/pearl-desktop-wallet/install.sh | sh -s 3.0.0
 set -eu
 
 REPO="pearl-research-labs/pearl"
@@ -49,7 +49,7 @@ case "$(uname -s)" in
 		command -v apt-get > /dev/null || die "only Debian/Ubuntu (apt) is supported; get the .deb from https://github.com/${REPO}/releases"
 		ASSET="pearl-desktop-wallet_${VERSION}_amd64.deb"
 		;;
-	*) die "unsupported OS: $(uname -s) (on Windows, use install-wallet.ps1)" ;;
+	*) die "unsupported OS: $(uname -s) (on Windows, use apps/apps/pearl-desktop-wallet/install.ps1)" ;;
 esac
 
 BASE="https://github.com/${REPO}/releases/download/pearl-wallet-v${VERSION}"
