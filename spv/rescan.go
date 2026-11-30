@@ -610,8 +610,7 @@ rescanLoop:
 					// as we couldn't fetch its filter or
 					// the block itself.
 					case errors.Is(err, errRetryBlock):
-						log.Debugf("Retrying %v after %v",
-							ntfn, blockRetryInterval)
+						log.Warnf("Retrying %v after %v: %v", ntfn, blockRetryInterval, err)
 						blockRetryQueue.push(ntfn)
 						blockRetrySignal = time.After(
 							blockRetryInterval,
@@ -678,9 +677,8 @@ rescanLoop:
 					// as we couldn't fetch its filter or
 					// the block itself.
 					case errors.Is(err, errRetryBlock):
-						log.Debugf("Retrying %v after "+
-							"%v", retryBlock,
-							blockRetryInterval)
+						log.Warnf("Retrying %v after %v: %v", retryBlock,
+							blockRetryInterval, err)
 						blockRetrySignal = time.After(
 							blockRetryInterval,
 						)
