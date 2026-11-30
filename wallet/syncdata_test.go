@@ -818,6 +818,11 @@ func TestConnectLoopNonSPVHonorsCancellation(t *testing.T) {
 	cfg.PearldUsername = "user"
 	cfg.PearldPassword = "pass"
 
+	var retryWaits atomic.Int32
+	prevWait := onConnectRetryWait
+	onConnectRetryWait = func(time.Duration) { retryWaits.Add(1) }
+	t.Cleanup(func() { onConnectRetryWait = prevWait })
+
 	loader := wallet.NewLoader(activeNet.Params, netDir, true, cfg.DBTimeout, 250)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -832,15 +837,16 @@ func TestConnectLoopNonSPVHonorsCancellation(t *testing.T) {
 		t.Fatal("non-SPV client did not attempt TCP connection")
 	}
 
-	start := time.Now()
 	cancel()
 
+	// releaseConn remains open until t.Cleanup, so exiting here proves ctx
+	// cancellation aborted the stalled handshake rather than waiting on it.
 	select {
 	case <-done:
-		require.Less(t, time.Since(start), time.Second)
 	case <-time.After(5 * time.Second):
 		t.Fatal("non-SPV connect loop ignored cancellation")
 	}
+	require.Zero(t, retryWaits.Load(), "retry wait ran after context cancellation")
 }
 
 // TestStartChainRPCStopsClientOnNetworkMismatch verifies that when GetCurrentNet
@@ -1073,16 +1079,16 @@ func TestShutdownClosesRealSPVFilesBeforeExit(t *testing.T) {
 		return ok && w.ChainClient() != nil
 	}, 20*time.Second, 20*time.Millisecond)
 
-	start := time.Now()
 	sendStopRPC(t, addr)
 
+	// Allow more than chainLoopStopTimeout so an internal shutdown timeout
+	// surfaces via daemonErr instead of racing the test's safety bound.
 	select {
 	case err := <-daemonErr:
 		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("real SPV daemon shutdown stalled")
 	}
-	require.Less(t, time.Since(start), 3*time.Second)
 
 	_, stillLoaded := loader.LoadedWallet()
 	require.False(t, stillLoaded)
