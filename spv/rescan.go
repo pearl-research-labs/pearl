@@ -1054,10 +1054,6 @@ func extractBlockMatches(chain ChainSource, ro *rescanOptions,
 	case err != nil:
 		return nil, fmt.Errorf("%w: couldn't get block %d (%s) from network: %w", errRetryBlock, curStamp.Height,
 			curStamp.Hash, err)
-
-	case block == nil:
-		return nil, fmt.Errorf("%w: couldn't get block %d (%s) from network", errRetryBlock, curStamp.Height,
-			curStamp.Hash)
 	}
 
 	// Before we go through the transactions, let's make sure the filter we
