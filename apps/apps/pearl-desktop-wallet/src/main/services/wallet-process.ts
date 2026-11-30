@@ -1,7 +1,6 @@
 import { spawn, ChildProcess } from 'child_process';
 import { join } from 'path';
 import { app } from 'electron';
-import log from 'electron-log';
 import fs from 'fs';
 import path from 'path';
 import { WalletService } from './wallet-service/wallet-service';
