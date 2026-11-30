@@ -1163,7 +1163,7 @@ func TestShutdownDoesNotDeadlockWithConcurrentReconnectRestart(t *testing.T) {
 	t.Cleanup(func() { waddrmgr.DefaultScryptOptions = prevScrypt })
 
 	loader := wallet.NewLoader(activeNet.Params, netDir, true, cfg.DBTimeout, 250)
-	srv, _ := startDaemonTestRPCServer(t, loader)
+	srv, addr := startDaemonTestRPCServer(t, loader)
 	ih, _ := newTestInterruptHandler()
 
 	first := newStubChainClient()
@@ -1179,7 +1179,11 @@ func TestShutdownDoesNotDeadlockWithConcurrentReconnectRestart(t *testing.T) {
 
 	atRestart := make(chan struct{})
 	releaseRestart := make(chan struct{})
-	var restartOnce sync.Once
+	daemonDone := make(chan struct{})
+	var (
+		restartOnce  sync.Once
+		openedWallet *wallet.Wallet
+	)
 	prevBeforeRestart := beforeReconnectRestart
 	beforeReconnectRestart = func() {
 		restartOnce.Do(func() { close(atRestart) })
@@ -1191,13 +1195,23 @@ func TestShutdownDoesNotDeadlockWithConcurrentReconnectRestart(t *testing.T) {
 		default:
 			close(releaseRestart)
 		}
+		select {
+		case <-daemonDone:
+			if openedWallet != nil && !openedWallet.ShuttingDown() {
+				openedWallet.Stop()
+				openedWallet.WaitForShutdown()
+			}
+		case <-time.After(time.Second):
+		}
 		beforeReconnectRestart = prevBeforeRestart
 	})
 
-	var openedWallet *wallet.Wallet
 	chainCanceled := make(chan struct{})
+	usersStoppedCh := make(chan (<-chan struct{}), 1)
+	gateCh := make(chan *restartGate, 1)
 	daemonErr := make(chan error, 1)
 	go func() {
+		defer close(daemonDone)
 		daemonErr <- runWalletDaemon(
 			ih,
 			srv,
@@ -1208,6 +1222,8 @@ func TestShutdownDoesNotDeadlockWithConcurrentReconnectRestart(t *testing.T) {
 				return err
 			},
 			func(ctx context.Context, usersStopped <-chan struct{}, gate *restartGate) {
+				usersStoppedCh <- usersStopped
+				gateCh <- gate
 				stopWatch := context.AfterFunc(ctx, func() { close(chainCanceled) })
 				defer stopWatch()
 				rpcClientConnectLoop(ctx, usersStopped, gate, srv, loader)
@@ -1228,14 +1244,36 @@ func TestShutdownDoesNotDeadlockWithConcurrentReconnectRestart(t *testing.T) {
 		t.Fatal("reconnect did not reach restart point")
 	}
 
-	// Wait until shutdown has canceled chainCtx and is serialized on restartMu
-	// before letting w.Start() proceed.
+	usersStopped := <-usersStoppedCh
+	gate := <-gateCh
+
+	// Keep releaseRestart held after chainCtx is canceled so shutdown must block
+	// in restartGate.close() rather than stopping the RPC server and unloading
+	// the wallet before w.Start() finishes.
 	ih.simulateInterrupt()
 	select {
 	case <-chainCanceled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("shutdown did not cancel chainCtx")
 	}
+	select {
+	case <-usersStopped:
+		t.Fatal("shutdown unloaded wallet while reconnect restart held restartGate")
+	case <-time.After(100 * time.Millisecond):
+	}
+	req, err := http.NewRequestWithContext(
+		t.Context(), http.MethodPost, "http://"+addr+"/", strings.NewReader("{"),
+	)
+	require.NoError(t, err)
+	req.SetBasicAuth("user", "pass")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err, "RPC server closed while reconnect restart held restartGate")
+	_ = resp.Body.Close()
+	require.Equal(
+		t, http.StatusOK, resp.StatusCode,
+		"RPC server began stopping while reconnect restart held restartGate",
+	)
+
 	close(releaseRestart)
 
 	select {
@@ -1248,4 +1286,10 @@ func TestShutdownDoesNotDeadlockWithConcurrentReconnectRestart(t *testing.T) {
 	require.True(t, openedWallet.ShuttingDown(), "unloaded wallet was restarted during shutdown")
 	_, stillLoaded := loader.LoadedWallet()
 	require.False(t, stillLoaded)
+
+	// Exercise the closed-gate fast path directly because beforeReconnectRestart
+	// only runs when restartGate is still open.
+	beforeReconnectRestart = func() { t.Fatal("startWallet bypassed closed restartGate") }
+	require.False(t, gate.startWallet(t.Context(), openedWallet))
+	require.True(t, openedWallet.ShuttingDown())
 }
