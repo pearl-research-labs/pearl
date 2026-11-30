@@ -227,6 +227,13 @@ func rpcClientConnectLoop(ctx context.Context, rpcServer *jsonrpc.Server, loader
 		}
 		retryDelay = chainClientRetryMin
 
+		if ctx.Err() != nil {
+			chainClient.Stop()
+			chainClient.WaitForShutdown()
+			release()
+			return
+		}
+
 		// Rather than inlining this logic directly into the loader
 		// callback, a function variable is used to avoid running any of
 		// this after the client disconnects by setting it to nil.  This
@@ -285,8 +292,12 @@ func rpcClientConnectLoop(ctx context.Context, rpcServer *jsonrpc.Server, loader
 // startChainClient starts the chain client and returns what releases it once it has shut down. On failure nothing is
 // left open, so the next attempt can open the files again or move them aside.
 func startChainClient(ctx context.Context, netDir string, certs []byte) (chain.Interface, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
 	if !cfg.UseSPV {
-		chainClient, err := startChainRPC(certs)
+		chainClient, err := startChainRPC(ctx, certs)
 		if err != nil {
 			log.Errorf("Unable to open connection to consensus RPC server: %v", err)
 			return nil, nil, err
@@ -326,6 +337,11 @@ func startChainClient(ctx context.Context, netDir string, certs []byte) (chain.I
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, nil, err
+	}
+
 	chainClient := chain.NewNeutrinoClient(activeNet.Params, chainService)
 	if err := chainClient.Start(ctx); err != nil {
 		log.Errorf("Couldn't start Neutrino client: %s", err)
@@ -355,17 +371,45 @@ func readCAFile() []byte {
 	return certs
 }
 
-// startChainRPC opens a RPC client connection to a pearld server for blockchain
-// services.  This function uses the RPC options from the global config and
-// there is no recovery in case the server is not available or if there is an
-// authentication error.  Instead, all requests to the client will simply error.
-func startChainRPC(certs []byte) (*chain.RPCClient, error) {
+// startChainRPC makes a single connection attempt so rpcClientConnectLoop owns
+// retries and backoff, honors ctx cancellation, and stops the client on failure
+// so wsReconnectHandler cannot leak.
+func startChainRPC(ctx context.Context, certs []byte) (*chain.RPCClient, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	log.Infof("Attempting RPC client connection to %v", cfg.RPCConnect)
 	rpcc, err := chain.NewRPCClient(activeNet.Params, cfg.RPCConnect,
-		cfg.PearldUsername, cfg.PearldPassword, certs, cfg.DisableClientTLS, 0)
+		cfg.PearldUsername, cfg.PearldPassword, certs, cfg.DisableClientTLS, 1)
 	if err != nil {
 		return nil, err
 	}
-	err = rpcc.Start(context.Background())
-	return rpcc, err
+
+	started := make(chan error, 1)
+	go func() {
+		started <- rpcc.Start(ctx)
+	}()
+
+	select {
+	case err = <-started:
+		if err != nil {
+			rpcc.Stop()
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			rpcc.Stop()
+			return nil, ctx.Err()
+		}
+		return rpcc, nil
+
+	case <-ctx.Done():
+		// Stop the client once the single Connect attempt unwinds so a late
+		// connection or wsReconnectHandler cannot outlive cancellation.
+		go func() {
+			<-started
+			rpcc.Stop()
+		}()
+		return nil, ctx.Err()
+	}
 }

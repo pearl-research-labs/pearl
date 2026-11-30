@@ -6,9 +6,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,6 +24,10 @@ import (
 	"time"
 
 	"github.com/btcsuite/btclog"
+	"github.com/btcsuite/websocket"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
+	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/internal/cfgutil"
@@ -653,4 +661,246 @@ func TestOpenSyncFilesDetectsOpenHeaderFD(t *testing.T) {
 	require.Contains(t, openSyncFiles(t, dir), headerfs.BlockHeadersFileName)
 	require.NoError(t, f.Close())
 	require.Empty(t, openSyncFiles(t, dir))
+}
+
+type stubChainClient struct {
+	chain.Interface
+	ntfns      chan interface{}
+	stopped    chan struct{}
+	stopOnce   sync.Once
+	onSyncProg func() (*chain.SyncProgress, error)
+	onStop     func()
+}
+
+func newStubChainClient() *stubChainClient {
+	return &stubChainClient{
+		ntfns:   make(chan interface{}),
+		stopped: make(chan struct{}),
+	}
+}
+
+func (s *stubChainClient) Start(context.Context) error       { return nil }
+func (s *stubChainClient) BackEnd() string                   { return "neutrino" }
+func (s *stubChainClient) IsCurrent() bool                   { return false }
+func (s *stubChainClient) Notifications() <-chan interface{} { return s.ntfns }
+
+func (s *stubChainClient) Stop() {
+	s.stopOnce.Do(func() {
+		if s.onStop != nil {
+			s.onStop()
+		}
+		close(s.ntfns)
+		close(s.stopped)
+	})
+}
+
+func (s *stubChainClient) WaitForShutdown() { <-s.stopped }
+
+func (s *stubChainClient) SyncProgress() (*chain.SyncProgress, error) {
+	if s.onSyncProg != nil {
+		return s.onSyncProg()
+	}
+
+	return &chain.SyncProgress{Connections: 1}, nil
+}
+
+func (s *stubChainClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
+	select {
+	case <-s.stopped:
+		return nil, errors.New("disconnected")
+	default:
+	}
+
+	return &waddrmgr.BlockStamp{
+		Hash:   *activeNet.Params.GenesisHash,
+		Height: 1,
+	}, nil
+}
+
+func (s *stubChainClient) NotifyReceived([]btcutil.Address) error { return nil }
+func (s *stubChainClient) NotifyBlocks() error                    { return nil }
+func (s *stubChainClient) Rescan(*chainhash.Hash, []btcutil.Address, map[wire.OutPoint]btcutil.Address) error {
+	return nil
+}
+
+// TestStartChainClientReleasesOnCancelAndError verifies that SPV startup
+// releases ChainService and neutrino.db on pre-cancellation, constructor error,
+// and cancellation right after connectChainClient returns.
+func TestStartChainClientReleasesOnCancelAndError(t *testing.T) {
+	t.Run("pre-canceled context", func(t *testing.T) {
+		netDir := useTestChain(t, time.Second)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		client, release, err := startChainClient(ctx, netDir, nil)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, client)
+		require.Nil(t, release)
+		require.NoFileExists(t, filepath.Join(netDir, neutrinoDBName))
+	})
+
+	t.Run("chain service constructor error releases db and header files", func(t *testing.T) {
+		netDir := useTestChain(t, time.Second)
+		writeFiles(t, netDir, map[string]string{
+			headerfs.BlockHeadersFileName: string(make([]byte, 5*headerfs.BlockHeaderSize)),
+		})
+
+		client, release, err := startChainClient(t.Context(), netDir, nil)
+		require.ErrorIs(t, err, headerfs.ErrHeaderStoreCorrupt)
+		require.Nil(t, client)
+		require.Nil(t, release)
+		assertSyncFilesReleased(t, netDir)
+	})
+
+	t.Run("canceled right after connect stops client and releases resources", func(t *testing.T) {
+		netDir := useTestChain(t, time.Second)
+		ctx, cancel := context.WithCancel(t.Context())
+		stub := newStubChainClient()
+		var (
+			stopped  atomic.Bool
+			released atomic.Bool
+		)
+		stub.onStop = func() { stopped.Store(true) }
+
+		prevConnect := connectChainClient
+		connectChainClient = func(context.Context, string, []byte) (chain.Interface, func(), error) {
+			cancel()
+			return stub, func() { released.Store(true) }, nil
+		}
+		t.Cleanup(func() { connectChainClient = prevConnect })
+
+		loader := wallet.NewLoader(activeNet.Params, netDir, true, cfg.DBTimeout, 250)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			rpcClientConnectLoop(ctx, nil, loader)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("connect loop did not exit when canceled right after connect")
+		}
+		require.True(t, stopped.Load(), "chain client was not stopped")
+		require.True(t, released.Load(), "release was not called")
+	})
+}
+
+// TestConnectLoopNonSPVHonorsCancellation verifies that non-SPV mode aborts
+// promptly when its context is canceled while connecting to an unresponsive
+// pearld endpoint.
+func TestConnectLoopNonSPVHonorsCancellation(t *testing.T) {
+	netDir := useTestChain(t, time.Second)
+
+	// Accept the TCP connection and stall the HTTP/websocket handshake so the
+	// test cancels deterministically while startChainRPC is in flight.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	accepted := make(chan struct{})
+	releaseConn := make(chan struct{})
+	go func() {
+		conn, acceptErr := lis.Accept()
+		if acceptErr != nil {
+			return
+		}
+		close(accepted)
+		<-releaseConn
+		_ = conn.Close()
+	}()
+	t.Cleanup(func() {
+		close(releaseConn)
+		_ = lis.Close()
+	})
+
+	cfg.UseSPV = false
+	cfg.DisableClientTLS = true
+	cfg.RPCConnect = lis.Addr().String()
+	cfg.PearldUsername = "user"
+	cfg.PearldPassword = "pass"
+
+	loader := wallet.NewLoader(activeNet.Params, netDir, true, cfg.DBTimeout, 250)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rpcClientConnectLoop(ctx, nil, loader)
+	}()
+
+	select {
+	case <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("non-SPV client did not attempt TCP connection")
+	}
+
+	start := time.Now()
+	cancel()
+
+	select {
+	case <-done:
+		require.Less(t, time.Since(start), time.Second)
+	case <-time.After(5 * time.Second):
+		t.Fatal("non-SPV connect loop ignored cancellation")
+	}
+}
+
+// TestStartChainRPCStopsClientOnNetworkMismatch verifies that when GetCurrentNet
+// fails or mismatches, startChainRPC stops the RPCClient so its auto-reconnect
+// handler does not keep an open connection running in the background.
+func TestStartChainRPCStopsClientOnNetworkMismatch(t *testing.T) {
+	_ = useTestChain(t, time.Second)
+
+	var (
+		activeConns atomic.Int32
+		hadConn     = make(chan struct{})
+		hadConnOnce sync.Once
+		upgrader    = websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		activeConns.Add(1)
+		hadConnOnce.Do(func() { close(hadConn) })
+		defer func() {
+			_ = conn.Close()
+			activeConns.Add(-1)
+		}()
+
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if err := json.Unmarshal(msg, &req); err != nil {
+				return
+			}
+			if req.Method == "getcurrentnet" {
+				resp := fmt.Sprintf(`{"result":%d,"error":null,"id":%s}`, uint32(0xdeadbeef), req.ID)
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(resp)); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg.UseSPV = false
+	cfg.DisableClientTLS = true
+	cfg.RPCConnect = strings.TrimPrefix(srv.URL, "http://")
+	cfg.PearldUsername = "user"
+	cfg.PearldPassword = "pass"
+
+	rpcc, err := startChainRPC(t.Context(), nil)
+	require.ErrorContains(t, err, "mismatched networks")
+	require.Nil(t, rpcc)
+
+	<-hadConn
+	require.Eventually(t, func() bool {
+		return activeConns.Load() == 0
+	}, 5*time.Second, 10*time.Millisecond, "leaked RPCClient kept a connection open after mismatch")
 }
