@@ -32,7 +32,8 @@ func (h *headerStore) appendRaw(header []byte) error {
 		// truncate the file back to its original size to maintain
 		// consistency. This removes the partial/corrupt header.
 		if n > 0 {
-			truncErr := h.file.Truncate(currentPos)
+			// Windows cannot truncate a handle opened for append.
+			truncErr := h.truncateToSize(currentPos)
 			if truncErr != nil {
 				return fmt.Errorf("failed to write header "+
 					"type %s: partial write (%d bytes), "+
