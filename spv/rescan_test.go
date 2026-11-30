@@ -1091,17 +1091,13 @@ func TestRescanShutdownErrorsExit(t *testing.T) {
 			case err := <-ctx.errChan:
 				require.ErrorIs(t, err, tc.shutdownErr)
 			case <-ctx.blocksConnected:
-				require.FailNowf(t, "unexpected block connected",
-					"received block connected instead of exiting on %v", tc.shutdownErr)
+				require.FailNowf(t, "unexpected block connected", "expected rescan to exit on %v", tc.shutdownErr)
 			case <-ctx.blocksDisconnected:
-				require.FailNowf(t, "unexpected block disconnected",
-					"received block disconnected instead of exiting on %v", tc.shutdownErr)
+				require.FailNowf(t, "unexpected block disconnected", "expected rescan to exit on %v", tc.shutdownErr)
 			case <-ctx.chain.filtersQueried:
-				require.FailNowf(t, "unexpected filter query",
-					"rescan retried filter query instead of exiting on %v", tc.shutdownErr)
+				require.FailNowf(t, "rescan retried filter query", "expected rescan to exit on %v", tc.shutdownErr)
 			case <-ctx.chain.blocksQueried:
-				require.FailNowf(t, "unexpected block query",
-					"rescan retried block query instead of exiting on %v", tc.shutdownErr)
+				require.FailNowf(t, "rescan retried block query", "expected rescan to exit on %v", tc.shutdownErr)
 			case <-time.After(time.Second):
 				require.FailNowf(t, "rescan did not exit", "expected rescan to exit on %v", tc.shutdownErr)
 			}
