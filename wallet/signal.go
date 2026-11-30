@@ -11,13 +11,11 @@ import (
 	"sync"
 )
 
-// signals defines the signals that trigger a clean shutdown.
-// Conditional compilation adds SIGTERM on Unix and Windows.
+// signals defines the signals handled for clean shutdown; build tags add SIGTERM on Unix and Windows.
 var signals = []os.Signal{os.Interrupt}
 
-// interruptHandler coordinates OS signals and internal shutdown requests with
-// LIFO handler registration so a shutdown arriving during startup cannot
-// deadlock late registrations.
+// interruptHandler serializes LIFO shutdown handler registration with signal delivery so a shutdown arriving during
+// startup cannot deadlock late registrations.
 type interruptHandler struct {
 	mu           sync.Mutex
 	started      bool
@@ -56,9 +54,7 @@ func (h *interruptHandler) run() {
 	case <-h.simChan:
 	}
 
-	// Restore default OS signal handling before logging or running callbacks so
-	// a second SIGINT or SIGTERM terminates the process even if log I/O or
-	// shutdown stalls.
+	// Restore default signal handling before logging or callbacks so a second signal terminates a stalled shutdown.
 	h.stopNotify(h.sigChan)
 
 	if sig != nil {
@@ -79,9 +75,7 @@ func (h *interruptHandler) run() {
 	close(h.done)
 }
 
-// add registers handlers to run in LIFO order on shutdown. If shutdown has
-// already started, handlers run directly in LIFO order on the caller's
-// goroutine so resources are still released instead of deadlocking.
+// add registers handlers in LIFO order; if shutdown already started, they run immediately so resources still close.
 func (h *interruptHandler) add(handlers ...func()) {
 	h.mu.Lock()
 	if h.shuttingDown {
@@ -96,8 +90,6 @@ func (h *interruptHandler) add(handlers ...func()) {
 	h.mu.Unlock()
 }
 
-// simulateInterrupt requests clean shutdown from an internal component instead
-// of an OS signal.
 func (h *interruptHandler) simulateInterrupt() {
 	h.mu.Lock()
 	h.startLocked()

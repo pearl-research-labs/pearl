@@ -968,8 +968,8 @@ func TestShutdownReleasesChainAfterUsersStop(t *testing.T) {
 				_, err := loader.CreateNewWatchingOnlyWallet([]byte("public"), time.Now())
 				return err
 			},
-			func(ctx context.Context, usersStopped <-chan struct{}, restartMu *sync.Mutex) {
-				rpcClientConnectLoop(ctx, usersStopped, restartMu, srv, loader)
+			func(ctx context.Context, usersStopped <-chan struct{}, gate *restartGate) {
+				rpcClientConnectLoop(ctx, usersStopped, gate, srv, loader)
 			},
 		)
 	}()
@@ -1062,8 +1062,8 @@ func TestShutdownClosesRealSPVFilesBeforeExit(t *testing.T) {
 				_, err := loader.CreateNewWatchingOnlyWallet([]byte("public"), time.Now())
 				return err
 			},
-			func(ctx context.Context, usersStopped <-chan struct{}, restartMu *sync.Mutex) {
-				rpcClientConnectLoop(ctx, usersStopped, restartMu, srv, loader)
+			func(ctx context.Context, usersStopped <-chan struct{}, gate *restartGate) {
+				rpcClientConnectLoop(ctx, usersStopped, gate, srv, loader)
 			},
 		)
 	}()
@@ -1124,7 +1124,7 @@ func TestShutdownReportsChainLoopTimeout(t *testing.T) {
 					srv,
 					loader,
 					func() error { return nil },
-					func(ctx context.Context, _ <-chan struct{}, _ *sync.Mutex) {
+					func(ctx context.Context, _ <-chan struct{}, _ *restartGate) {
 						close(loopStarted)
 						<-ctx.Done()
 						<-unblock
@@ -1207,10 +1207,10 @@ func TestShutdownDoesNotDeadlockWithConcurrentReconnectRestart(t *testing.T) {
 				openedWallet, err = loader.CreateNewWatchingOnlyWallet([]byte("public"), time.Now())
 				return err
 			},
-			func(ctx context.Context, usersStopped <-chan struct{}, restartMu *sync.Mutex) {
+			func(ctx context.Context, usersStopped <-chan struct{}, gate *restartGate) {
 				stopWatch := context.AfterFunc(ctx, func() { close(chainCanceled) })
 				defer stopWatch()
-				rpcClientConnectLoop(ctx, usersStopped, restartMu, srv, loader)
+				rpcClientConnectLoop(ctx, usersStopped, gate, srv, loader)
 			},
 		)
 	}()

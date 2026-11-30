@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,17 +25,16 @@ import (
 const (
 	neutrinoDBName      = "neutrino.db"
 	corruptBackupPrefix = ".corrupt-"
-
-	// maxCorruptBackups bounds quarantine copies so repeated failures across restarts cannot grow disk usage unbounded.
-	maxCorruptBackups = 3
+	maxCorruptBackups   = 3
 )
 
-// errNeutrinoDBCorrupt scopes bbolt corruption errors to neutrino.db open so transient I/O or lock errors elsewhere
-// cannot trigger quarantine.
+// errNeutrinoDBCorrupt scopes bbolt corruption errors to neutrino.db open so
+// transient I/O or lock errors elsewhere cannot trigger quarantine.
 var errNeutrinoDBCorrupt = errors.New("neutrino database is corrupt")
 
-// syncDataFiles hold only re-downloadable SPV chain state. Filter headers go first and neutrino.db goes last so a
-// partial rename failure never leaves a corrupt filter header file behind after block_headers.bin has moved.
+// syncDataFiles hold only re-downloadable SPV chain state. Filter headers go
+// first and neutrino.db goes last so a partial rename failure never leaves a
+// corrupt filter file behind after block_headers.bin has moved.
 var syncDataFiles = []string{
 	headerfs.RegFilterHeadersFileName,
 	headerfs.BlockHeadersFileName,
@@ -46,8 +46,8 @@ var (
 	syncDataRename = os.Rename
 )
 
-// classifyNeutrinoDBErr tags provable bbolt corruption on neutrino.db while leaving lock timeouts and OS I/O errors
-// untouched so healthy sync data is never discarded on transient failures.
+// classifyNeutrinoDBErr tags provable bbolt corruption on neutrino.db while
+// leaving lock timeouts and OS I/O errors untouched.
 func classifyNeutrinoDBErr(err error) error {
 	if err == nil {
 		return nil
@@ -60,7 +60,6 @@ func classifyNeutrinoDBErr(err error) error {
 
 		return fmt.Errorf("%w: %w", errNeutrinoDBCorrupt, err)
 	}
-
 	return err
 }
 
@@ -92,12 +91,20 @@ func resetSyncData(netDir string) error {
 	}
 
 	pruneCorruptBackups(netDir, maxCorruptBackups)
-
 	return nil
 }
 
-// uniqueCorruptSuffix stays strictly monotonic even after older same-timestamp backups are pruned, so retries never
-// overwrite an existing quarantine file.
+func corruptBackupSuffix(entryName string) (string, bool) {
+	for _, base := range syncDataFiles {
+		if suffix, ok := strings.CutPrefix(entryName, base+corruptBackupPrefix); ok && suffix != "" {
+			return suffix, true
+		}
+	}
+	return "", false
+}
+
+// uniqueCorruptSuffix stays strictly monotonic even after older same-timestamp
+// backups are pruned so retries never overwrite an existing quarantine file.
 func uniqueCorruptSuffix(netDir string) (string, error) {
 	baseStamp := syncDataNow().UTC().Format("20060102T150405.000000000Z")
 	entries, err := os.ReadDir(netDir)
@@ -105,29 +112,22 @@ func uniqueCorruptSuffix(netDir string) (string, error) {
 		return "", err
 	}
 
-	found := false
-	maxCounter := 0
+	found, maxCounter := false, 0
 	for _, entry := range entries {
-		entryName := entry.Name()
-		for _, name := range syncDataFiles {
-			prefix := name + corruptBackupPrefix
-			if !strings.HasPrefix(entryName, prefix) {
-				continue
+		suffix, ok := corruptBackupSuffix(entry.Name())
+		if !ok {
+			continue
+		}
+		if stamp, counter := splitSuffixCounter(suffix); stamp == baseStamp {
+			if !found || counter > maxCounter {
+				maxCounter = counter
 			}
-			stamp, counter := splitSuffixCounter(entryName[len(prefix):])
-			if stamp == baseStamp {
-				if !found || counter > maxCounter {
-					maxCounter = counter
-				}
-				found = true
-			}
-			break
+			found = true
 		}
 	}
 	if !found {
 		return corruptBackupPrefix + baseStamp, nil
 	}
-
 	return fmt.Sprintf("%s%s-%d", corruptBackupPrefix, baseStamp, maxCounter+1), nil
 }
 
@@ -146,27 +146,15 @@ func pruneCorruptBackups(netDir string, keep int) {
 		if entry.IsDir() {
 			continue
 		}
-		entryName := entry.Name()
-		for _, base := range syncDataFiles {
-			prefix := base + corruptBackupPrefix
-			if strings.HasPrefix(entryName, prefix) {
-				if suffix := entryName[len(prefix):]; suffix != "" {
-					bySuffix[suffix] = append(bySuffix[suffix], entryName)
-				}
-				break
-			}
+		if suffix, ok := corruptBackupSuffix(entry.Name()); ok {
+			bySuffix[suffix] = append(bySuffix[suffix], entry.Name())
 		}
 	}
 	if len(bySuffix) <= keep {
 		return
 	}
 
-	suffixes := make([]string, 0, len(bySuffix))
-	for suffix := range bySuffix {
-		suffixes = append(suffixes, suffix)
-	}
-	slices.SortFunc(suffixes, compareCorruptSuffix)
-
+	suffixes := slices.SortedFunc(maps.Keys(bySuffix), compareCorruptSuffix)
 	for _, oldSuffix := range suffixes[:len(suffixes)-keep] {
 		for _, name := range bySuffix[oldSuffix] {
 			path := filepath.Join(netDir, name)
@@ -183,7 +171,6 @@ func compareCorruptSuffix(a, b string) int {
 	if c := strings.Compare(aBase, bBase); c != 0 {
 		return c
 	}
-
 	return cmp.Compare(aNum, bNum)
 }
 
@@ -196,6 +183,5 @@ func splitSuffixCounter(s string) (string, int) {
 	if err != nil {
 		return s, 0
 	}
-
 	return s[:idx], n
 }
