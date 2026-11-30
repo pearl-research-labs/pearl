@@ -1,8 +1,10 @@
 package neutrino
 
 import (
+	"context"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -246,6 +248,55 @@ func TestChainServiceStartsWithShortHeaderFiles(t *testing.T) {
 	filterInfo, err := os.Stat(filepath.Join(cfg.DataDir, headerfs.RegFilterHeadersFileName))
 	require.NoError(t, err)
 	require.EqualValues(t, (wantHeight+1)*headerfs.RegularFilterHeaderSize, filterInfo.Size())
+}
+
+// TestChainServiceStopCancelsDialAndResolveContext verifies that Stop cancels
+// the ChainService dialer/resolver context, exits permanent-peer retry loops
+// promptly, and closes header stores.
+func TestChainServiceStopCancelsDialAndResolveContext(t *testing.T) {
+	t.Run("permanent peer retry and default dialer", func(t *testing.T) {
+		cfg := testChainServiceConfig(t)
+		cfg.ConnectPeers = []string{"peer.invalid:8333"}
+
+		lookupFailed := make(chan struct{})
+		var failOnce sync.Once
+		cfg.NameResolver = func(string) ([]net.IP, error) {
+			failOnce.Do(func() { close(lookupFailed) })
+			return nil, errors.New("temporary dns failure")
+		}
+
+		cs, err := NewChainService(cfg)
+		require.NoError(t, err)
+		require.NoError(t, cs.Start(t.Context()))
+
+		select {
+		case <-lookupFailed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("permanent peer lookup did not run")
+		}
+
+		start := time.Now()
+		require.NoError(t, cs.Stop())
+		require.Less(t, time.Since(start), 2*time.Second)
+
+		_, err = cs.dialer(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1})
+		require.ErrorIs(t, err, context.Canceled)
+
+		assertHeaderFilesReleased(t, cfg.DataDir)
+	})
+
+	t.Run("default name resolver", func(t *testing.T) {
+		cfg := testChainServiceConfig(t)
+
+		cs, err := NewChainService(cfg)
+		require.NoError(t, err)
+		require.NoError(t, cs.Start(t.Context()))
+		require.NoError(t, cs.Stop())
+		assertHeaderFilesReleased(t, cfg.DataDir)
+
+		_, err = cs.nameResolver("localhost")
+		require.ErrorIs(t, err, context.Canceled)
+	})
 }
 
 type blockingCloseBlockStore struct {

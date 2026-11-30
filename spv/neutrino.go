@@ -660,6 +660,8 @@ type ChainService struct { // nolint:maligned
 	peerHeightsUpdate    chan updatePeerHeightsMsg
 	wg                   sync.WaitGroup
 	quit                 chan struct{}
+	ctx                  context.Context
+	cancel               context.CancelFunc
 	timeSource           blockchain.MedianTimeSource
 	services             wire.ServiceFlag
 	utxoScanner          *UtxoScanner
@@ -697,6 +699,13 @@ func NewChainService(cfg Config) (_ *ChainService, retErr error) {
 	//
 	// If the dialler was specified, then we'll use that in place of the
 	// default net.Dial function.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		if retErr != nil {
+			cancel()
+		}
+	}()
+
 	var (
 		nameResolver func(string) ([]net.IP, error)
 		dialer       func(net.Addr) (net.Conn, error)
@@ -704,8 +713,9 @@ func NewChainService(cfg Config) (_ *ChainService, retErr error) {
 	if cfg.Dialer != nil {
 		dialer = cfg.Dialer
 	} else {
+		var netDialer net.Dialer
 		dialer = func(addr net.Addr) (net.Conn, error) {
-			return net.Dial(addr.Network(), addr.String())
+			return netDialer.DialContext(ctx, addr.Network(), addr.String())
 		}
 	}
 
@@ -714,7 +724,17 @@ func NewChainService(cfg Config) (_ *ChainService, retErr error) {
 	if cfg.NameResolver != nil {
 		nameResolver = cfg.NameResolver
 	} else {
-		nameResolver = net.LookupIP
+		nameResolver = func(host string) ([]net.IP, error) {
+			ipAddrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			ips := make([]net.IP, len(ipAddrs))
+			for i, ipAddr := range ipAddrs {
+				ips[i] = ipAddr.IP
+			}
+			return ips, nil
+		}
 	}
 
 	// When creating the addr manager, we'll check to see if the user has
@@ -730,6 +750,8 @@ func NewChainService(cfg Config) (_ *ChainService, retErr error) {
 		donePeers:         make(chan *ServerPeer, MaxPeers),
 		query:             make(chan interface{}),
 		quit:              make(chan struct{}),
+		ctx:               ctx,
+		cancel:            cancel,
 		firstPeerConnect:  make(chan struct{}),
 		peerHeightsUpdate: make(chan updatePeerHeightsMsg),
 		timeSource:        blockchain.NewMedianTime(),
@@ -980,11 +1002,21 @@ func NewChainService(cfg Config) (_ *ChainService, retErr error) {
 					case <-time.After(ConnectionRetryInterval):
 					case <-s.quit:
 						return
+					case <-s.ctx.Done():
+						return
 					}
 					continue
 				}
 
 				break
+			}
+
+			select {
+			case <-s.quit:
+				return
+			case <-s.ctx.Done():
+				return
+			default:
 			}
 
 			s.connManager.Connect(&connmgr.ConnReq{
@@ -1694,6 +1726,12 @@ func (s *ChainService) Stop() error {
 	// Make sure this only happens once.
 	if atomic.AddInt32(&s.shutdown, 1) != 1 {
 		return nil
+	}
+
+	// Abort any in-flight DNS lookups or TCP dials in permanentPeers or
+	// connManager so s.wg.Wait does not stall before closeHeaderStores runs.
+	if s.cancel != nil {
+		s.cancel()
 	}
 
 	var returnErr error
