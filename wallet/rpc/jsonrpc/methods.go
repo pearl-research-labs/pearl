@@ -1094,7 +1094,11 @@ func listSinceBlock(icmd interface{}, w *wallet.Wallet, chainClient *chain.RPCCl
 		start = int32(block.Height) + 1
 	}
 
-	txs, err := w.Transactions(wallet.TxQuery{SinceHeight: start, Limit: wallet.NoLimit})
+	txs, err := w.Transactions(wallet.TxQuery{
+		SinceHeight: start,
+		SyncHeight:  &syncBlock.Height,
+		Limit:       wallet.NoLimit,
+	})
 	if err != nil {
 		return nil, err
 	}

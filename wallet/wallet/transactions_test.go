@@ -287,6 +287,20 @@ func TestTransactions(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{changePayment, receives[2]}, txHashes(txs), "paged after matching")
 	})
+
+	t.Run("sync height", func(t *testing.T) {
+		pinned := testBlockHeight + 5
+		txs, err := w.Transactions(TxQuery{SinceHeight: laterBlock.Height, SyncHeight: &pinned, Limit: NoLimit})
+		require.NoError(t, err)
+		require.NotEmpty(t, txs)
+		assert.Equal(t, pinned-laterBlock.Height+1, txs[0].Confirmations)
+
+		zero := int32(0)
+		txs, err = w.Transactions(TxQuery{SinceHeight: laterBlock.Height, SyncHeight: &zero, Limit: NoLimit})
+		require.NoError(t, err)
+		require.NotEmpty(t, txs)
+		assert.Equal(t, int32(0), txs[0].Confirmations, "explicit zero height overrides Manager.SyncedTo")
+	})
 }
 
 // receiveIn records a payment of value to pkScript mined in block, as the chain backend would deliver it.

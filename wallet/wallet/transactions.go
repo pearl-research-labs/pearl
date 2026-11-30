@@ -24,6 +24,10 @@ type TxQuery struct {
 	// SinceHeight excludes transactions mined below it. Unmined transactions are always included.
 	SinceHeight int32
 
+	// SyncHeight pins confirmations and coinbase maturity to a previously read tip height so callers can match a
+	// companion block hash read before an RPC round-trip. Nil uses the wallet's current sync height.
+	SyncHeight *int32
+
 	// NewestFirst lists unmined transactions first, then blocks from the tip down with the last transaction recorded
 	// in each block first. Otherwise blocks come from SinceHeight up and unmined transactions last.
 	NewestFirst bool
@@ -69,6 +73,9 @@ func (w *Wallet) Transactions(q TxQuery) ([]Tx, error) {
 	var page []Tx
 	err := walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
 		syncHeight := w.Manager.SyncedTo().Height
+		if q.SyncHeight != nil {
+			syncHeight = *q.SyncHeight
+		}
 		skipped := 0
 		for details, err := range w.scan(dbtx.ReadBucket(wtxmgrNamespaceKey), q) {
 			if err != nil {
