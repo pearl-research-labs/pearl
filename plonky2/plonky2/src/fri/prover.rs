@@ -173,11 +173,7 @@ pub(crate) fn fri_proof_of_work<
 }
 
 /// Grind on the current transcript for the required number of bits.
-pub fn proof_of_work<
-    F: RichField + Extendable<D>,
-    C: GenericConfig<D, F = F>,
-    const D: usize,
->(
+pub fn proof_of_work<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>(
     challenger: &mut Challenger<F, C::Hasher>,
     proof_of_work_bits: u32,
 ) -> F {
