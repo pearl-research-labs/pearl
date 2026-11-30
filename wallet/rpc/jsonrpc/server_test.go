@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -322,6 +323,9 @@ func TestStopSerializesLateHandlers(t *testing.T) {
 		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
 		_, _, err = conn.ReadMessage()
 		require.Error(t, err, "late websocket connection was not closed")
+		var netErr net.Error
+		require.False(t, errors.As(err, &netErr) && netErr.Timeout(),
+			"late websocket connection timed out instead of being closed: %v", err)
 		srv.wg.Wait()
 	})
 
