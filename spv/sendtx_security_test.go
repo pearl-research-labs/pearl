@@ -269,7 +269,7 @@ func TestSendTransactionGetDataInventoryTypes(t *testing.T) {
 	for _, inventoryType := range []wire.InvType{
 		wire.InvTypeTx, wire.InvTypeWitnessTx,
 		wire.InvTypeError, wire.InvTypeBlock, wire.InvTypeWitnessBlock,
-		wire.InvTypeFilteredBlock, wire.InvTypeFilteredWitnessBlock,
+		wire.InvType(3), wire.InvType(3) | wire.InvWitnessFlag,
 	} {
 		t.Run(inventoryType.String(), func(t *testing.T) {
 			err, peers := broadcastWithTestPeers(t, []broadcastPeerBehavior{{

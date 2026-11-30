@@ -49,11 +49,6 @@ const (
 	CmdHeaders      = "headers"
 	CmdPing         = "ping"
 	CmdPong         = "pong"
-	CmdMemPool      = "mempool"
-	CmdFilterAdd    = "filteradd"
-	CmdFilterClear  = "filterclear"
-	CmdFilterLoad   = "filterload"
-	CmdMerkleBlock  = "merkleblock"
 	CmdReject       = "reject"
 	CmdSendHeaders  = "sendheaders"
 	CmdFeeFilter    = "feefilter"
@@ -67,21 +62,19 @@ const (
 	CmdWTxIdRelay   = "wtxidrelay"
 )
 
+// The v2 short message IDs follow BIP0324.  IDs 6, 7, 8, 15 and 16 belong to the BIP0037 and BIP0035 messages
+// (filteradd, filterclear, filterload, mempool and merkleblock), which this network does not support.  They stay
+// unassigned so that such a message is ignored like any other unknown message.
 var (
 	v2MessageIDs = map[uint8]string{
 		1:  CmdAddr,
 		2:  CmdBlock,
 		5:  CmdFeeFilter,
-		6:  CmdFilterAdd,
-		7:  CmdFilterClear,
-		8:  CmdFilterLoad,
 		9:  CmdGetBlocks,
 		11: CmdGetData,
 		12: CmdGetHeaders,
 		13: CmdHeaders,
 		14: CmdInv,
-		15: CmdMemPool,
-		16: CmdMerkleBlock,
 		17: CmdNotFound,
 		18: CmdPing,
 		19: CmdPong,
@@ -99,16 +92,11 @@ var (
 		CmdAddr:         1,
 		CmdBlock:        2,
 		CmdFeeFilter:    5,
-		CmdFilterAdd:    6,
-		CmdFilterClear:  7,
-		CmdFilterLoad:   8,
 		CmdGetBlocks:    9,
 		CmdGetData:      11,
 		CmdGetHeaders:   12,
 		CmdHeaders:      13,
 		CmdInv:          14,
-		CmdMemPool:      15,
-		CmdMerkleBlock:  16,
 		CmdNotFound:     17,
 		CmdPing:         18,
 		CmdPong:         19,
@@ -239,21 +227,6 @@ func makeEmptyMessage(command string) (Message, error) {
 
 	case CmdHeaders:
 		msg = &MsgHeaders{}
-
-	case CmdMemPool:
-		msg = &MsgMemPool{}
-
-	case CmdFilterAdd:
-		msg = &MsgFilterAdd{}
-
-	case CmdFilterClear:
-		msg = &MsgFilterClear{}
-
-	case CmdFilterLoad:
-		msg = &MsgFilterLoad{}
-
-	case CmdMerkleBlock:
-		msg = &MsgMerkleBlock{}
 
 	case CmdReject:
 		msg = &MsgReject{}

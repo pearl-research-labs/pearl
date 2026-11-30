@@ -8,64 +8,35 @@
 package integration
 
 import (
-	"net"
+	"io"
 	"testing"
-	"time"
 
-	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/peer"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/stretchr/testify/require"
 )
 
-// bloomFilterMsgs returns one of each BIP0037 filter message.
-func bloomFilterMsgs() []wire.Message {
-	return []wire.Message{
-		wire.NewMsgFilterLoad([]byte{0x01}, 1, 0, wire.BloomUpdateNone),
-		wire.NewMsgFilterAdd([]byte{0x01}),
-		wire.NewMsgFilterClear(),
-	}
+// MSG_FILTERED_BLOCK and the BIP0111 service bit, neither of which the node
+// supports.
+const (
+	invTypeFilteredBlock = wire.InvType(3)
+	sfNodeBloom          = wire.ServiceFlag(1 << 2)
+)
+
+// retiredMsg is a message with a command the node does not know.
+type retiredMsg struct{ command string }
+
+func (m retiredMsg) PrlDecode(io.Reader, uint32, wire.MessageEncoding) error { return nil }
+
+func (m retiredMsg) PrlEncode(w io.Writer, _ uint32, _ wire.MessageEncoding) error {
+	_, err := w.Write([]byte{0x01})
+	return err
 }
 
-// requireDisconnected fails the test unless p disconnects within
-// rawPeerTimeout.
-func requireDisconnected(t *testing.T, p *peer.Peer) {
-	t.Helper()
+func (m retiredMsg) Command() string { return m.command }
 
-	done := make(chan struct{})
-	go func() {
-		p.WaitForDisconnect()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(rawPeerTimeout):
-		t.Fatal("node did not disconnect the peer")
-	}
-}
-
-// requireBanned dials the node and fails the test unless it drops the
-// connection, which it does for a banned address once the handshake ends.
-func requireBanned(t *testing.T, nodeAddr string) {
-	t.Helper()
-
-	conn, err := net.DialTimeout("tcp", nodeAddr, rawPeerTimeout)
-	require.NoError(t, err)
-	p, err := peer.NewOutboundPeer(&peer.Config{
-		ChainParams:         &chaincfg.SimNetParams,
-		UserAgentName:       "raw-peer",
-		UserAgentVersion:    "1.0.0",
-		DisableStallHandler: true,
-	}, nodeAddr)
-	if err != nil {
-		conn.Close()
-		require.NoError(t, err)
-	}
-	p.AssociateConnection(conn)
-	t.Cleanup(p.Disconnect)
-
-	requireDisconnected(t, p)
-}
+func (m retiredMsg) MaxPayloadLength(uint32) uint32 { return 1 }
 
 // TestBloomFilteringRetired verifies that the node does not advertise bloom
 // filtering and answers filtered-block requests with notfound.
@@ -73,16 +44,14 @@ func TestBloomFilteringRetired(t *testing.T) {
 	h := startHarness(t, nil)
 
 	notFound := make(chan *wire.MsgNotFound, 1)
-	merkleBlocks := make(chan *wire.MsgMerkleBlock, 1)
 	p := connectRawPeer(t, h.P2PAddress(), peer.Config{
 		Listeners: peer.MessageListeners{
-			OnNotFound:    func(_ *peer.Peer, msg *wire.MsgNotFound) { notFound <- msg },
-			OnMerkleBlock: func(_ *peer.Peer, msg *wire.MsgMerkleBlock) { merkleBlocks <- msg },
+			OnNotFound: func(_ *peer.Peer, msg *wire.MsgNotFound) { notFound <- msg },
 		},
 	})
 
 	services := p.Services()
-	require.False(t, services.HasFlag(wire.SFNodeBloom), "advertised %v", services)
+	require.False(t, services.HasFlag(sfNodeBloom), "advertised %v", services)
 	require.True(t, services.HasFlag(wire.SFNodeNetwork|wire.SFNodeWitness|wire.SFNodeCF|wire.SFNodeP2PV2),
 		"advertised %v", services)
 
@@ -92,16 +61,11 @@ func TestBloomFilteringRetired(t *testing.T) {
 
 	bestHash, _, err := h.Client.GetBestBlock()
 	require.NoError(t, err)
-	for _, invType := range []wire.InvType{wire.InvTypeFilteredBlock, wire.InvTypeFilteredWitnessBlock} {
+	for _, invType := range []wire.InvType{invTypeFilteredBlock, invTypeFilteredBlock | wire.InvWitnessFlag} {
 		requestInv(t, p, invType, bestHash)
 		got := receive(t, notFound)
 		require.Len(t, got.InvList, 1)
 		require.Equal(t, invType, got.InvList[0].Type)
-	}
-	select {
-	case msg := <-merkleBlocks:
-		t.Fatalf("unexpected merkleblock for %v", msg.Header.BlockHash())
-	default:
 	}
 }
 
@@ -114,32 +78,23 @@ func TestNoPeerBloomFiltersOptionAccepted(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestBloomFilterMessagesBanPeer verifies that a peer sending any BIP0037
-// filter message is disconnected and its address banned.
-func TestBloomFilterMessagesBanPeer(t *testing.T) {
-	for _, msg := range bloomFilterMsgs() {
-		t.Run(msg.Command(), func(t *testing.T) {
-			h := startHarness(t, nil)
+// TestRetiredMessagesIgnored verifies that the node ignores the BIP0037 and
+// BIP0035 messages like any other unknown message: the peer stays connected
+// and its next request is still answered.
+func TestRetiredMessagesIgnored(t *testing.T) {
+	h := startHarness(t, nil)
 
-			p := connectRawPeer(t, h.P2PAddress(), peer.Config{})
-			p.QueueMessage(msg, nil)
-			requireDisconnected(t, p)
-
-			requireBanned(t, h.P2PAddress())
-		})
-	}
-}
-
-// TestBloomFilterMessagesWithoutBanning verifies that with banning disabled a
-// peer sending a BIP0037 filter message is disconnected but may reconnect.
-func TestBloomFilterMessagesWithoutBanning(t *testing.T) {
-	h := startHarness(t, []string{"--nobanning"})
-
-	for _, msg := range bloomFilterMsgs() {
-		p := connectRawPeer(t, h.P2PAddress(), peer.Config{})
-		p.QueueMessage(msg, nil)
-		requireDisconnected(t, p)
+	notFound := make(chan *wire.MsgNotFound, 1)
+	p := connectRawPeer(t, h.P2PAddress(), peer.Config{
+		Listeners: peer.MessageListeners{
+			OnNotFound: func(_ *peer.Peer, msg *wire.MsgNotFound) { notFound <- msg },
+		},
+	})
+	for _, command := range []string{"filterload", "filteradd", "filterclear", "mempool", "merkleblock"} {
+		p.QueueMessage(retiredMsg{command: command}, nil)
 	}
 
-	requireRegistered(t, h, connectRawPeer(t, h.P2PAddress(), peer.Config{}))
+	requestInv(t, p, wire.InvTypeTx, &chainhash.Hash{0x01})
+	require.Len(t, receive(t, notFound).InvList, 1)
+	requireRegistered(t, h, p)
 }

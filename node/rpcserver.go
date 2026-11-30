@@ -2420,9 +2420,6 @@ func getLocalServiceNames(services wire.ServiceFlag) []string {
 	if services.HasFlag(wire.SFNodeGetUTXO) {
 		names = append(names, "GETUTXO")
 	}
-	if services.HasFlag(wire.SFNodeBloom) {
-		names = append(names, "BLOOM")
-	}
 	if services.HasFlag(wire.SFNodeWitness) {
 		names = append(names, "WITNESS")
 	}

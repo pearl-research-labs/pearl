@@ -607,14 +607,6 @@ func (sp *serverPeer) sendReply(msg wire.Message) {
 	window.wait()
 }
 
-// OnMemPool is invoked when a peer receives a mempool wire message.  The node
-// does not serve BIP0035 mempool requests, so the peer is disconnected.
-func (sp *serverPeer) OnMemPool(_ *peer.Peer, msg *wire.MsgMemPool) {
-	peerLog.Debugf("peer %v sent an unsupported mempool request -- "+
-		"disconnecting", sp)
-	sp.Disconnect()
-}
-
 // OnTx is invoked when a peer receives a tx wire message.  It blocks
 // until the transaction has been fully processed.  Unlock the block
 // handler this does not serialize all transactions through a single thread
@@ -887,8 +879,8 @@ func (sp *serverPeer) OnGetData(_ *peer.Peer, msg *wire.MsgGetData) {
 // fetchInventory returns the messages that answer the requested inventory.
 func (s *server) fetchInventory(sp *serverPeer, iv *wire.InvVect) ([]wire.Message, error) {
 
-	// Every peer on this network decodes witness data, so base and witness
-	// inv types are answered with the same serialization.
+	// Base and witness inv types are answered with the same witness serialization.  The node always advertises
+	// SFNodeWitness, which is what peers running releases that still chose their decoding per peer key on.
 	switch iv.Type {
 	case wire.InvTypeTx, wire.InvTypeWitnessTx:
 		return s.fetchTx(&iv.Hash)
@@ -897,7 +889,9 @@ func (s *server) fetchInventory(sp *serverPeer, iv *wire.InvVect) ([]wire.Messag
 		return s.fetchBlock(sp, &iv.Hash)
 
 	default:
-		peerLog.Warnf("Unknown type in inventory request %d", iv.Type)
+		// The request is answered with notfound.  This is not logged as a warning: a peer can repeat it at no
+		// ban score cost.
+		peerLog.Debugf("Unknown type %d in inventory request from %s", iv.Type, sp)
 
 		return nil, errors.New("unknown inventory type")
 	}
@@ -1301,18 +1295,6 @@ func (sp *serverPeer) buildCFCheckpt(msg *wire.MsgGetCFCheckpt, blockHashes []ch
 	return checkptMsg
 }
 
-// rejectBloomFilterMsg disconnects a peer that sent a BIP0037 filter message
-// and bans it unless banning is disabled or the peer is whitelisted.  The node
-// never advertises SFNodeBloom, so such a peer is violating BIP0111.
-func (sp *serverPeer) rejectBloomFilterMsg(cmd string) {
-	peerLog.Debugf("%s sent an unsupported %s request -- disconnecting",
-		sp, cmd)
-
-	// Must exceed defaultBanThreshold; addBanScore bans only above it.
-	sp.addBanScore(101, 0, cmd)
-	sp.Disconnect()
-}
-
 // OnFeeFilter is invoked when a peer receives a feefilter wire message and
 // is used by remote peers to request that no transactions which have a fee rate
 // lower than provided value are inventoried to them.  The peer will be
@@ -1327,24 +1309,6 @@ func (sp *serverPeer) OnFeeFilter(_ *peer.Peer, msg *wire.MsgFeeFilter) {
 	}
 
 	atomic.StoreInt64(&sp.feeFilter, msg.MinFee)
-}
-
-// OnFilterAdd is invoked when a peer receives a filteradd wire message.  The
-// peer is rejected as described by rejectBloomFilterMsg.
-func (sp *serverPeer) OnFilterAdd(_ *peer.Peer, msg *wire.MsgFilterAdd) {
-	sp.rejectBloomFilterMsg(msg.Command())
-}
-
-// OnFilterClear is invoked when a peer receives a filterclear wire message.
-// The peer is rejected as described by rejectBloomFilterMsg.
-func (sp *serverPeer) OnFilterClear(_ *peer.Peer, msg *wire.MsgFilterClear) {
-	sp.rejectBloomFilterMsg(msg.Command())
-}
-
-// OnFilterLoad is invoked when a peer receives a filterload wire message.  The
-// peer is rejected as described by rejectBloomFilterMsg.
-func (sp *serverPeer) OnFilterLoad(_ *peer.Peer, msg *wire.MsgFilterLoad) {
-	sp.rejectBloomFilterMsg(msg.Command())
 }
 
 // OnGetAddr is invoked when a peer receives a getaddr wire message
@@ -2139,7 +2103,6 @@ func newPeerConfig(sp *serverPeer) *peer.Config {
 	listeners := peer.MessageListeners{
 		OnVersion:      sp.OnVersion,
 		OnVerAck:       sp.OnVerAck,
-		OnMemPool:      sp.OnMemPool,
 		OnTx:           sp.OnTx,
 		OnBlock:        sp.OnBlock,
 		OnInv:          sp.OnInv,
@@ -2151,9 +2114,6 @@ func newPeerConfig(sp *serverPeer) *peer.Config {
 		OnGetCFHeaders: sp.OnGetCFHeaders,
 		OnGetCFCheckpt: sp.OnGetCFCheckpt,
 		OnFeeFilter:    sp.OnFeeFilter,
-		OnFilterAdd:    sp.OnFilterAdd,
-		OnFilterClear:  sp.OnFilterClear,
-		OnFilterLoad:   sp.OnFilterLoad,
 		OnGetAddr:      sp.OnGetAddr,
 		OnAddr:         sp.OnAddr,
 		OnAddrV2:       sp.OnAddrV2,

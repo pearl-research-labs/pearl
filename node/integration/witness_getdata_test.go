@@ -121,8 +121,7 @@ func requestInv(t *testing.T, p *peer.Peer, invType wire.InvType, hash *chainhas
 }
 
 // TestPeersWithoutWitnessServiceConnect verifies that the node accepts and
-// registers peers configured like the DNS seeders and the wallet's pruned-block
-// dispatcher, neither of which advertises SFNodeWitness.
+// registers peers that do not advertise SFNodeWitness, such as the DNS seeders.
 func TestPeersWithoutWitnessServiceConnect(t *testing.T) {
 	h := startHarness(t, nil)
 
@@ -131,7 +130,7 @@ func TestPeersWithoutWitnessServiceConnect(t *testing.T) {
 		cfg  peer.Config
 	}{
 		{name: "dns seeder", cfg: peer.Config{Services: wire.SFNodeP2PV2}},
-		{name: "pruned block dispatcher", cfg: peer.Config{DisableRelayTx: true}},
+		{name: "no services", cfg: peer.Config{DisableRelayTx: true}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

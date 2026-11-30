@@ -921,9 +921,9 @@ func (s *ChainService) GetBlock(blockHash chainhash.Hash,
 }
 
 // newTransactionInv creates the inventory used to announce a transaction.
-// BIP-144 reserves witness inventory types for getdata, where the requesting
-// peer selects the transaction encoding. The preceding inv therefore always
-// identifies the transaction by its txid using MSG_TX.
+// BIP-144 reserves witness inventory types for getdata, and a getdata of
+// either type is answered with the witness serialization. The preceding inv
+// therefore always identifies the transaction by its txid using MSG_TX.
 func newTransactionInv(tx *wire.MsgTx) *wire.MsgInv {
 	txHash := tx.TxHash()
 	inv := wire.NewMsgInv()
