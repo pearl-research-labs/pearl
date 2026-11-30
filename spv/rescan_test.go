@@ -3,13 +3,11 @@ package neutrino
 import (
 	"errors"
 	"os"
-	"reflect"
 	"runtime/pprof"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/davecgh/go-spew/spew"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs/builder"
@@ -20,6 +18,8 @@ import (
 	"github.com/pearl-research-labs/pearl/spv/blockntfns"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/spv/query"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // mockChainSource is a mock implementation of the ChainSource interface that
@@ -503,7 +503,7 @@ func (ctx *rescanTestContext) start(waitUntilSynced bool) { // nolint:unparam
 	select {
 	case <-signal:
 	case <-time.After(5 * time.Second):
-		ctx.t.Fatal("expected to receive synced signal")
+		require.FailNow(ctx.t, "expected to receive synced signal")
 	}
 
 	// Once done, we can revert to our original subscribe implementation.
@@ -516,25 +516,22 @@ func (ctx *rescanTestContext) stop() {
 
 	select {
 	case err := <-ctx.errChan:
-		if err != ErrRescanExit {
-			ctx.t.Fatalf("expected ErrRescanExit upon shutdown, "+
-				"got %v", err)
-		}
+		require.Equal(ctx.t, ErrRescanExit, err, "expected ErrRescanExit upon shutdown")
 
 	case <-time.After(time.Second):
 		pprof.Lookup("goroutine").WriteTo(os.Stdout, 1)
-		ctx.t.Fatal("rescan did not exit cleanly")
+		require.FailNow(ctx.t, "rescan did not exit cleanly")
 	}
 
 	select {
 	case <-ctx.blocksConnected:
-		ctx.t.Fatalf("received unexpected block connected after shutdown")
+		require.FailNow(ctx.t, "received unexpected block connected after shutdown")
 	case <-ctx.blocksDisconnected:
-		ctx.t.Fatalf("received unexpected block disconnected after shutdown")
+		require.FailNow(ctx.t, "received unexpected block disconnected after shutdown")
 	case <-ctx.chain.filtersQueried:
-		ctx.t.Fatalf("received unexpected filter query after shutdown")
+		require.FailNow(ctx.t, "received unexpected filter query after shutdown")
 	case <-ctx.chain.blocksQueried:
-		ctx.t.Fatalf("received unexpected block query after shutdown")
+		require.FailNow(ctx.t, "received unexpected block query after shutdown")
 	default:
 	}
 }
@@ -546,14 +543,10 @@ func (ctx *rescanTestContext) recvBlockConnected(block headerfs.BlockStamp) {
 
 	select {
 	case recvBlock := <-ctx.blocksConnected:
-		if !reflect.DeepEqual(recvBlock, block) {
-			ctx.t.Fatalf("expected block connected notification "+
-				"for %v, got %v", spew.Sdump(block),
-				spew.Sdump(recvBlock))
-		}
+		require.Equal(ctx.t, block, recvBlock, "unexpected block connected notification")
 	case <-time.After(time.Second):
-		ctx.t.Fatalf("expected to receive block connected "+
-			"notification for %v", spew.Sdump(block))
+		require.FailNowf(ctx.t, "missing notification", "expected to receive block connected notification for %v",
+			block)
 	}
 }
 
@@ -562,15 +555,11 @@ func (ctx *rescanTestContext) recvBlockConnected(block headerfs.BlockStamp) {
 func (ctx *rescanTestContext) assertFilterQueried(hash chainhash.Hash) {
 	ctx.t.Helper()
 
-	var hashQueried chainhash.Hash
 	select {
-	case hashQueried = <-ctx.chain.filtersQueried:
-		if !hashQueried.IsEqual(&hash) {
-			ctx.t.Fatalf("expected to query filter %v, got %v",
-				hash, hashQueried)
-		}
+	case hashQueried := <-ctx.chain.filtersQueried:
+		require.Equal(ctx.t, hash, hashQueried, "unexpected filter queried")
 	case <-time.After(time.Second):
-		ctx.t.Fatal("expected rescan to query for filter")
+		require.FailNow(ctx.t, "expected rescan to query for filter")
 	}
 }
 
@@ -581,12 +570,9 @@ func (ctx *rescanTestContext) assertBlockQueried(hash chainhash.Hash) {
 
 	select {
 	case hashQueried := <-ctx.chain.blocksQueried:
-		if !hashQueried.IsEqual(&hash) {
-			ctx.t.Fatalf("expected to query block %v, got %v",
-				hash, hashQueried)
-		}
+		require.Equal(ctx.t, hash, hashQueried, "unexpected block queried")
 	case <-time.After(time.Second):
-		ctx.t.Fatal("expected rescan to query for block")
+		require.FailNow(ctx.t, "expected rescan to query for block")
 	}
 }
 
@@ -596,7 +582,7 @@ func (ctx *rescanTestContext) assertRunning() {
 
 	select {
 	case err := <-ctx.errChan:
-		ctx.t.Fatalf("rescan exited unexpectedly: %v", err)
+		require.FailNowf(ctx.t, "rescan exited", "rescan exited unexpectedly: %v", err)
 	default:
 	}
 }
@@ -619,27 +605,17 @@ func (ctx *rescanTestContext) updateWhileRetrying(hash chainhash.Hash,
 	for {
 		select {
 		case err := <-updateErr:
-			if err != nil {
-				ctx.t.Fatalf("unable to update rescan while "+
-					"retrying block: %v", err)
-			}
+			require.NoError(ctx.t, err, "unable to update rescan while retrying block")
 			return
 
 		case hashQueried := <-ctx.chain.filtersQueried:
-			if !hashQueried.IsEqual(&hash) {
-				ctx.t.Fatalf("expected to query filter %v, "+
-					"got %v", hash, hashQueried)
-			}
+			require.Equal(ctx.t, hash, hashQueried, "unexpected filter queried")
 
 		case hashQueried := <-ctx.chain.blocksQueried:
-			if !hashQueried.IsEqual(&hash) {
-				ctx.t.Fatalf("expected to query block %v, "+
-					"got %v", hash, hashQueried)
-			}
+			require.Equal(ctx.t, hash, hashQueried, "unexpected block queried")
 
 		case <-timeout:
-			ctx.t.Fatal("expected update to be applied while " +
-				"retrying block")
+			require.FailNow(ctx.t, "expected update to be applied while retrying block")
 		}
 	}
 }
@@ -658,29 +634,18 @@ func (ctx *rescanTestContext) recvBlockConnectedAfterRetries(
 	for {
 		select {
 		case recvBlock := <-ctx.blocksConnected:
-			if !reflect.DeepEqual(recvBlock, block) {
-				ctx.t.Fatalf("expected block connected "+
-					"notification for %v, got %v",
-					spew.Sdump(block),
-					spew.Sdump(recvBlock))
-			}
+			require.Equal(ctx.t, block, recvBlock, "unexpected block connected notification")
 			return
 
 		case hashQueried := <-ctx.chain.filtersQueried:
-			if !hashQueried.IsEqual(&block.Hash) {
-				ctx.t.Fatalf("expected to query filter %v, "+
-					"got %v", block.Hash, hashQueried)
-			}
+			require.Equal(ctx.t, block.Hash, hashQueried, "unexpected filter queried")
 
 		case hashQueried := <-ctx.chain.blocksQueried:
-			if !hashQueried.IsEqual(&block.Hash) {
-				ctx.t.Fatalf("expected to query block %v, "+
-					"got %v", block.Hash, hashQueried)
-			}
+			require.Equal(ctx.t, block.Hash, hashQueried, "unexpected block queried")
 
 		case <-timeout:
-			ctx.t.Fatalf("expected to receive block connected "+
-				"notification for %v", spew.Sdump(block))
+			require.FailNowf(ctx.t, "missing notification",
+				"expected to receive block connected notification for %v", block)
 		}
 	}
 }
@@ -774,9 +739,7 @@ func TestRescanReorgAllRetryBlocks(t *testing.T) {
 
 	// Note the block which we'll revert back to.
 	bestBlock, err := ctx.chain.BestBlock()
-	if err != nil {
-		ctx.t.Fatalf("unable to retrieve best block: %v", err)
-	}
+	require.NoError(t, err, "unable to retrieve best block")
 
 	// Modify the mocked chain such that it fails to retrieve block filters.
 	ctx.chain.setFailGetFilter(true)
@@ -803,18 +766,12 @@ func TestRescanReorgAllRetryBlocks(t *testing.T) {
 	newBlock1 := ctx.chain.addNewBlockWithHeader(
 		&wire.BlockHeader{PrevBlock: bestBlock.Hash}, true,
 	)
-	if newBlock1.Hash == block1.Hash {
-		ctx.t.Fatal("expected different hashes for blocks on " +
-			"different chains")
-	}
+	require.NotEqual(t, block1.Hash, newBlock1.Hash, "expected different hashes for blocks on different chains")
 	ctx.assertFilterQueried(newBlock1.Hash)
 	ctx.recvBlockConnected(newBlock1)
 
 	newBlock2 := ctx.chain.addNewBlock(true)
-	if newBlock2.Hash == block2.Hash {
-		ctx.t.Fatal("expected different hashes for blocks on " +
-			"different chains")
-	}
+	require.NotEqual(t, block2.Hash, newBlock2.Hash, "expected different hashes for blocks on different chains")
 	ctx.assertFilterQueried(newBlock2.Hash)
 	ctx.recvBlockConnected(newBlock2)
 }
@@ -907,9 +864,7 @@ func TestRescanRetryBlockFetchWhenCurrent(t *testing.T) {
 	ctx.recvBlockConnected(block2)
 
 	ctx.assertRunning()
-	if err := ctx.rescan.Update(AddInputs(InputWithScript{})); err != nil {
-		t.Fatalf("unable to update rescan: %v", err)
-	}
+	require.NoError(t, ctx.rescan.Update(AddInputs(InputWithScript{})), "unable to update rescan")
 }
 
 // TestRescanRetryBlockFetchWhileCatchingUp ensures that a failure to fetch a
@@ -955,9 +910,7 @@ func TestRescanRetryBlockFetchWhileCatchingUp(t *testing.T) {
 	ctx.recvBlockConnectedAfterRetries(block)
 
 	ctx.assertRunning()
-	if err := ctx.rescan.Update(AddInputs(InputWithScript{})); err != nil {
-		t.Fatalf("unable to update rescan: %v", err)
-	}
+	require.NoError(t, ctx.rescan.Update(AddInputs(InputWithScript{})), "unable to update rescan")
 }
 
 // TestRescanRetryFilterFetchWhileCatchingUp ensures that a failure to fetch a
@@ -996,9 +949,7 @@ func TestRescanRetryFilterFetchWhileCatchingUp(t *testing.T) {
 	ctx.recvBlockConnectedAfterRetries(block)
 
 	ctx.assertRunning()
-	if err := ctx.rescan.Update(AddInputs(InputWithScript{})); err != nil {
-		t.Fatalf("unable to update rescan: %v", err)
-	}
+	require.NoError(t, ctx.rescan.Update(AddInputs(InputWithScript{})), "unable to update rescan")
 }
 
 // TestWaitForRetryShutdown ensures a retry wait does not delay shutdown.
@@ -1006,9 +957,7 @@ func TestWaitForRetryShutdown(t *testing.T) {
 	quit := make(chan struct{})
 	close(quit)
 	rs := &rescanState{opts: &rescanOptions{quit: quit}}
-	if err := rs.waitForRetry(time.Hour); !errors.Is(err, ErrRescanExit) {
-		t.Fatalf("expected rescan exit, got %v", err)
-	}
+	require.ErrorIs(t, rs.waitForRetry(time.Hour), ErrRescanExit)
 }
 
 // TestRescanShutdownErrorsExit tests both shutdown errors because ChainService.Stop stops workManager before s.quit.
@@ -1122,7 +1071,7 @@ func TestRescanShutdownErrorsExit(t *testing.T) {
 						pprof.Lookup("goroutine").WriteTo(
 							os.Stdout, 1,
 						)
-						t.Errorf("rescan did not exit cleanly")
+						assert.Fail(t, "rescan did not exit cleanly")
 						return
 					}
 				}
@@ -1182,25 +1131,21 @@ func TestRescanShutdownErrorsExit(t *testing.T) {
 
 			select {
 			case err := <-ctx.errChan:
-				if !errors.Is(err, tc.shutdownErr) {
-					t.Fatalf("expected %v, got %v",
-						tc.shutdownErr, err)
-				}
+				require.ErrorIs(t, err, tc.shutdownErr)
 			case <-ctx.blocksConnected:
-				t.Fatalf("received unexpected block connected "+
-					"instead of exiting on %v", tc.shutdownErr)
+				require.FailNowf(t, "unexpected block connected",
+					"received block connected instead of exiting on %v", tc.shutdownErr)
 			case <-ctx.blocksDisconnected:
-				t.Fatalf("received unexpected block disconnected "+
-					"instead of exiting on %v", tc.shutdownErr)
+				require.FailNowf(t, "unexpected block disconnected",
+					"received block disconnected instead of exiting on %v", tc.shutdownErr)
 			case <-ctx.chain.filtersQueried:
-				t.Fatalf("rescan retried filter query instead "+
-					"of exiting on %v", tc.shutdownErr)
+				require.FailNowf(t, "unexpected filter query",
+					"rescan retried filter query instead of exiting on %v", tc.shutdownErr)
 			case <-ctx.chain.blocksQueried:
-				t.Fatalf("rescan retried block query instead "+
-					"of exiting on %v", tc.shutdownErr)
+				require.FailNowf(t, "unexpected block query",
+					"rescan retried block query instead of exiting on %v", tc.shutdownErr)
 			case <-time.After(time.Second):
-				t.Fatalf("expected rescan to exit on %v",
-					tc.shutdownErr)
+				require.FailNowf(t, "rescan did not exit", "expected rescan to exit on %v", tc.shutdownErr)
 			}
 
 			ctx.rescan.WaitForShutdown()
