@@ -8,10 +8,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,26 +158,202 @@ func TestPostHandshakeAuth(t *testing.T) {
 	assert.Equal(t, http.StatusOK, post("user", "pass", true))
 }
 
-// TestStopRequestsProcessShutdown checks that a stop request asks the process to shut down, which the desktop wallet
-// relies on to exit oyster without killing it.
+// TestStopRequestsProcessShutdown checks that authenticated stop requests over
+// HTTP POST and websocket return the expected response and request process
+// shutdown, while unauthenticated stop requests are rejected without signaling
+// shutdown.
 func TestStopRequestsProcessShutdown(t *testing.T) {
 	t.Parallel()
 
-	srv, addr := startTestServer(t)
-	body := strings.NewReader(`{"jsonrpc":"1.0","id":1,"method":"stop"}`)
-	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/", body)
-	require.NoError(t, err)
-	req.SetBasicAuth("user", "pass")
-	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
-	resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
+	t.Run("http post authenticated", func(t *testing.T) {
+		t.Parallel()
 
-	select {
-	case <-srv.RequestProcessShutdown():
-	case <-time.After(5 * time.Second):
-		t.Fatal("shutdown was not requested")
-	}
+		srv, addr := startTestServer(t)
+		body := strings.NewReader(`{"jsonrpc":"1.0","id":1,"method":"stop"}`)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+"/", body)
+		require.NoError(t, err)
+		req.SetBasicAuth("user", "pass")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		raw, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		var got struct {
+			Result string          `json:"result"`
+			Error  json.RawMessage `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &got))
+		require.Equal(t, "oyster stopping", got.Result)
+		require.Equal(t, "null", string(got.Error))
+
+		select {
+		case <-srv.RequestProcessShutdown():
+		case <-time.After(5 * time.Second):
+			t.Fatal("shutdown was not requested")
+		}
+	})
+
+	t.Run("http post unauthenticated rejected", func(t *testing.T) {
+		t.Parallel()
+
+		srv, addr := startTestServer(t)
+		body := strings.NewReader(`{"jsonrpc":"1.0","id":1,"method":"stop"}`)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+"/", body)
+		require.NoError(t, err)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+
+		select {
+		case <-srv.RequestProcessShutdown():
+			t.Fatal("unauthenticated stop must not request shutdown")
+		default:
+		}
+	})
+
+	t.Run("websocket authenticated", func(t *testing.T) {
+		t.Parallel()
+
+		srv, addr := startTestServer(t)
+		h := http.Header{}
+		h.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("user:pass")))
+
+		dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+		conn, resp, err := dialer.Dial("ws://"+addr+"/ws", h)
+		require.NoError(t, err)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		defer conn.Close()
+
+		req := `{"jsonrpc":"1.0","id":2,"method":"stop"}`
+		require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(req)))
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		_, msg, err := conn.ReadMessage()
+		require.NoError(t, err)
+
+		var got struct {
+			Result string          `json:"result"`
+			Error  json.RawMessage `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(msg, &got))
+		require.Equal(t, "oyster stopping.", got.Result)
+		require.Equal(t, "null", string(got.Error))
+
+		select {
+		case <-srv.RequestProcessShutdown():
+		case <-time.After(5 * time.Second):
+			t.Fatal("websocket stop did not request shutdown")
+		}
+	})
+}
+
+// TestStopSerializesLateHandlers verifies that once Server.Stop closes s.quit,
+// late HTTP POST requests, websocket upgrades, and serve calls are rejected
+// without racing s.wg.Add against s.wg.Wait.
+func TestStopSerializesLateHandlers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("late http post returns 503", func(t *testing.T) {
+		t.Parallel()
+
+		srv, _ := startTestServer(t)
+		srv.Stop()
+
+		req := httptest.NewRequest(
+			http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"1.0","id":1,"method":"getinfo"}`),
+		)
+		req.SetBasicAuth("user", "pass")
+		rec := httptest.NewRecorder()
+		srv.httpServer.Handler.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	})
+
+	t.Run("late serve after stop is a no-op", func(t *testing.T) {
+		t.Parallel()
+
+		srv, _ := startTestServer(t)
+		srv.Stop()
+
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer lis.Close()
+
+		srv.serve(lis)
+		srv.wg.Wait()
+	})
+
+	t.Run("late websocket closes without spawning", func(t *testing.T) {
+		t.Parallel()
+
+		srv, _ := startTestServer(t)
+		srv.Stop()
+
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		handlerDone := make(chan struct{})
+		wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(handlerDone)
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			srv.websocketClientRPC(newWebsocketClient(conn, r.RemoteAddr))
+		}))
+		t.Cleanup(wsSrv.Close)
+
+		wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+		dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+		conn, resp, err := dialer.Dial(wsURL, nil)
+		require.NoError(t, err)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		defer conn.Close()
+
+		select {
+		case <-handlerDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("late websocketClientRPC did not return immediately")
+		}
+
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		_, _, err = conn.ReadMessage()
+		require.Error(t, err, "late websocket connection was not closed")
+		srv.wg.Wait()
+	})
+
+	t.Run("concurrent requests racing stop", func(t *testing.T) {
+		t.Parallel()
+
+		srv, _ := startTestServer(t)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				req := httptest.NewRequest(
+					http.MethodPost, "/", strings.NewReader(`{"jsonrpc":"1.0","id":1,"method":"getinfo"}`),
+				)
+				req.SetBasicAuth("user", "pass")
+				rec := httptest.NewRecorder()
+				srv.httpServer.Handler.ServeHTTP(rec, req)
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			srv.Stop()
+		}()
+
+		close(start)
+		wg.Wait()
+	})
 }
 
 func TestThrottle(t *testing.T) {

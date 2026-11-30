@@ -118,9 +118,20 @@ func NewServer(opts *Options, walletLoader *wallet.Loader, listeners []net.Liste
 				jsonAuthFail(w)
 				return
 			}
-			server.wg.Add(1)
+			// Guard wg.Add under quitMtx so a connection accepted just before
+			// listener.Close cannot race Stop's wg.Wait or run after wallet unload.
+			server.quitMtx.Lock()
+			select {
+			case <-server.quit:
+				server.quitMtx.Unlock()
+				http.Error(w, "503 Service Unavailable", http.StatusServiceUnavailable)
+				return
+			default:
+				server.wg.Add(1)
+				server.quitMtx.Unlock()
+			}
+			defer server.wg.Done()
 			server.postClientRPC(w, r)
-			server.wg.Done()
 		}))
 
 	serveMux.Handle("/ws", throttledFn(opts.MaxWebsocketClients,
@@ -158,7 +169,15 @@ func (s *Server) Start() {
 // serve serves HTTP POST and websocket RPC for the JSON-RPC server.
 // This function does not block on lis.Accept.
 func (s *Server) serve(lis net.Listener) {
-	s.wg.Add(1)
+	s.quitMtx.Lock()
+	select {
+	case <-s.quit:
+		s.quitMtx.Unlock()
+		return
+	default:
+		s.wg.Add(1)
+		s.quitMtx.Unlock()
+	}
 	go func() {
 		log.Infof("Listening on %s", lis.Addr())
 		err := s.httpServer.Serve(lis)
@@ -187,6 +206,12 @@ func (s *Server) Stop() {
 	default:
 	}
 
+	// Signal shutdown under quitMtx before stopping listeners or waiting so
+	// late HTTP/websocket handlers cannot call s.wg.Add concurrently with
+	// s.wg.Wait or run after the wallet is unloaded.
+	close(s.quit)
+	s.quitMtx.Unlock()
+
 	// Stop the connected wallet and chain server, if any.
 	s.handlerMu.Lock()
 	wallet := s.wallet
@@ -207,10 +232,6 @@ func (s *Server) Stop() {
 				listener.Addr(), err)
 		}
 	}
-
-	// Signal the remaining goroutines to stop.
-	close(s.quit)
-	s.quitMtx.Unlock()
 
 	// First wait for the wallet and chain server to stop, if they
 	// were ever set.
@@ -452,13 +473,23 @@ func (s *Server) websocketClientRPC(wsc *websocketClient) {
 		log.Warnf("Cannot remove read deadline: %v", err)
 	}
 
+	s.quitMtx.Lock()
+	select {
+	case <-s.quit:
+		s.quitMtx.Unlock()
+		_ = wsc.conn.Close()
+		return
+	default:
+		s.wg.Add(2)
+		s.quitMtx.Unlock()
+	}
+
 	// WebsocketClientRead is intentionally not run with the waitgroup
 	// so it is ignored during shutdown.  This is to prevent a hang during
 	// shutdown where the goroutine is blocked on a read of the
 	// websocket connection if the client is still connected.
 	go s.websocketClientRead(wsc)
 
-	s.wg.Add(2)
 	go s.websocketClientRespond(wsc)
 	go s.websocketClientSend(wsc)
 
