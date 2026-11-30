@@ -27,9 +27,8 @@ import (
 type mockChainSource struct {
 	ntfnChan chan blockntfns.BlockNtfn
 
-	// filtersQueried and blocksQueried report filter and block queries
-	// made by the rescan. Tests must drain these channels, as the sends
-	// block until received.
+	// filtersQueried and blocksQueried report filter and block queries made by the rescan. Tests must drain these
+	// channels, as the sends block until received.
 	filtersQueried chan chainhash.Hash
 	blocksQueried  chan chainhash.Hash
 
@@ -98,17 +97,13 @@ func (c *mockChainSource) addNewBlock(notify bool) headerfs.BlockStamp {
 	return c.addNewBlockWithHeader(c.nextHeader(), notify)
 }
 
-// addNewBlockMatching advances the chain by one block whose filter matches the
-// given script, such that the rescan must fetch the block to process it. The
-// notify boolean can be used to notify the new block.
-func (c *mockChainSource) addNewBlockMatching(script []byte,
-	notify bool) headerfs.BlockStamp {
-
+// addNewBlockMatching advances the chain by one block whose filter matches the given script, such that the rescan
+// must fetch the block to process it. The notify boolean can be used to notify the new block.
+func (c *mockChainSource) addNewBlockMatching(script []byte, notify bool) headerfs.BlockStamp {
 	return c.addNewBlockWithHeaderAndScript(c.nextHeader(), script, notify)
 }
 
-// nextHeader returns a header for the block that would follow the current best
-// block.
+// nextHeader returns a header for the block that would follow the current best block.
 func (c *mockChainSource) nextHeader() *wire.BlockHeader {
 	c.mu.Lock()
 	newHeight := uint32(c.bestBlock.Height + 1)
@@ -135,15 +130,12 @@ func (c *mockChainSource) addNewBlockWithHeader(header *wire.BlockHeader,
 	return c.addNewBlockWithHeaderAndScript(header, nil, notify)
 }
 
-// addNewBlockWithHeaderAndScript advances the chain by one block with the given
-// header. If a script is provided, the block's filter is built to match it,
-// otherwise the filter is empty. The notify boolean can be used to notify the
+// addNewBlockWithHeaderAndScript advances the chain by one block with the given header. If a script is provided, the
+// block's filter is built to match it, otherwise the filter is empty. The notify boolean can be used to notify the
 // new block.
 //
-// NOTE: The header's PrevBlock should properly point to the best block in the
-// chain.
-func (c *mockChainSource) addNewBlockWithHeaderAndScript(
-	header *wire.BlockHeader, script []byte,
+// NOTE: The header's PrevBlock should properly point to the best block in the chain.
+func (c *mockChainSource) addNewBlockWithHeaderAndScript(header *wire.BlockHeader, script []byte,
 	notify bool) headerfs.BlockStamp {
 
 	c.mu.Lock()
@@ -156,12 +148,9 @@ func (c *mockChainSource) addNewBlockWithHeaderAndScript(
 
 	var newFilter *gcs.Filter
 	if script != nil {
-		newFilter, _ = builder.WithKeyHash(&newHash).AddEntry(script).
-			Build()
+		newFilter, _ = builder.WithKeyHash(&newHash).AddEntry(script).Build()
 	} else {
-		newFilter, _ = gcs.FromBytes(
-			0, builder.DefaultP, builder.DefaultM, nil,
-		)
+		newFilter, _ = gcs.FromBytes(0, builder.DefaultP, builder.DefaultM, nil)
 	}
 	c.filters[newHash] = newFilter
 
@@ -545,8 +534,7 @@ func (ctx *rescanTestContext) recvBlockConnected(block headerfs.BlockStamp) {
 	case recvBlock := <-ctx.blocksConnected:
 		require.Equal(ctx.t, block, recvBlock, "unexpected block connected notification")
 	case <-time.After(time.Second):
-		require.FailNowf(ctx.t, "missing notification", "expected to receive block connected notification for %v",
-			block)
+		require.FailNowf(ctx.t, "missing notification", "expected block connected notification for %v", block)
 	}
 }
 
@@ -563,8 +551,7 @@ func (ctx *rescanTestContext) assertFilterQueried(hash chainhash.Hash) {
 	}
 }
 
-// assertBlockQueried asserts that the block with the given hash was queried
-// for.
+// assertBlockQueried asserts that the block with the given hash was queried for.
 func (ctx *rescanTestContext) assertBlockQueried(hash chainhash.Hash) {
 	ctx.t.Helper()
 
@@ -587,13 +574,10 @@ func (ctx *rescanTestContext) assertRunning() {
 	}
 }
 
-// updateWhileRetrying sends an update to the rescan while it is retrying the
-// block with the given hash. Any filter or block queries issued by the rescan
-// in the meantime are serviced so that the update is guaranteed to be
-// delivered without deadlocking the mock chain.
-func (ctx *rescanTestContext) updateWhileRetrying(hash chainhash.Hash,
-	options ...UpdateOption) {
-
+// updateWhileRetrying sends an update to the rescan while it is retrying the block with the given hash. Any filter or
+// block queries issued by the rescan in the meantime are serviced so that the update is guaranteed to be delivered
+// without deadlocking the mock chain.
+func (ctx *rescanTestContext) updateWhileRetrying(hash chainhash.Hash, options ...UpdateOption) {
 	ctx.t.Helper()
 
 	updateErr := make(chan error, 1)
@@ -620,14 +604,10 @@ func (ctx *rescanTestContext) updateWhileRetrying(hash chainhash.Hash,
 	}
 }
 
-// recvBlockConnectedAfterRetries expects a block connected notification for
-// the given block, servicing any filter or block queries the rescan issues
-// for it in the meantime. This is useful once a previously failing fetch has
-// been allowed to succeed, as the exact number of retries in flight is not
-// deterministic.
-func (ctx *rescanTestContext) recvBlockConnectedAfterRetries(
-	block headerfs.BlockStamp) {
-
+// recvBlockConnectedAfterRetries expects a block connected notification for the given block, servicing any filter or
+// block queries the rescan issues for it in the meantime. This is useful once a previously failing fetch has been
+// allowed to succeed, as the exact number of retries in flight is not deterministic.
+func (ctx *rescanTestContext) recvBlockConnectedAfterRetries(block headerfs.BlockStamp) {
 	ctx.t.Helper()
 
 	timeout := time.After(time.Second)
@@ -644,8 +624,7 @@ func (ctx *rescanTestContext) recvBlockConnectedAfterRetries(
 			require.Equal(ctx.t, block.Hash, hashQueried, "unexpected block queried")
 
 		case <-timeout:
-			require.FailNowf(ctx.t, "missing notification",
-				"expected to receive block connected notification for %v", block)
+			require.FailNowf(ctx.t, "missing notification", "expected block connected notification for %v", block)
 		}
 	}
 }
@@ -819,13 +798,12 @@ func TestRescanRetryBlocksAfterCatchingUp(t *testing.T) {
 	ctx.recvBlockConnected(block3)
 }
 
-// testWatchScript is a script watched by the rescan in tests that need blocks
-// whose filters match, forcing the rescan to fetch the block itself.
+// testWatchScript is a script watched by the rescan in tests that need blocks whose filters match, forcing the rescan
+// to fetch the block itself.
 var testWatchScript = []byte{0x51} // OP_TRUE
 
-// TestRescanRetryBlockFetchWhenCurrent ensures that a failure to fetch a
-// matching block while the rescan is current with the chain results in the
-// block being retried rather than the rescan terminating.
+// TestRescanRetryBlockFetchWhenCurrent ensures that a failure to fetch a matching block while the rescan is current
+// with the chain results in the block being retried rather than the rescan terminating.
 func TestRescanRetryBlockFetchWhenCurrent(t *testing.T) {
 	t.Parallel()
 
@@ -839,9 +817,8 @@ func TestRescanRetryBlockFetchWhenCurrent(t *testing.T) {
 	// Modify the mocked chain such that it fails to retrieve blocks.
 	ctx.chain.setFailGetBlock(true)
 
-	// A new block matching our watch list should have its filter and then
-	// its block queried. As the block fetch fails, the rescan should keep
-	// retrying the block.
+	// A new block matching our watch list should have its filter and then its block queried. As the block fetch
+	// fails, the rescan should keep retrying the block.
 	block := ctx.chain.addNewBlockMatching(testWatchScript, true)
 	ctx.assertFilterQueried(block.Hash)
 	ctx.assertBlockQueried(block.Hash)
@@ -849,12 +826,11 @@ func TestRescanRetryBlockFetchWhenCurrent(t *testing.T) {
 	ctx.assertBlockQueried(block.Hash)
 	ctx.assertRunning()
 
-	// Updates must still be applied while the block is being retried, as
-	// wallets rely on this to register new addresses.
+	// Updates must still be applied while the block is being retried, as wallets rely on this to register new
+	// addresses.
 	ctx.updateWhileRetrying(block.Hash, AddInputs(InputWithScript{}))
 
-	// Revert the mocked chain so that blocks can be retrieved successfully.
-	// The block should then be notified.
+	// Revert the mocked chain so that blocks can be retrieved successfully. The block should then be notified.
 	ctx.chain.setFailGetBlock(false)
 	ctx.recvBlockConnectedAfterRetries(block)
 
@@ -867,9 +843,8 @@ func TestRescanRetryBlockFetchWhenCurrent(t *testing.T) {
 	require.NoError(t, ctx.rescan.Update(AddInputs(InputWithScript{})), "unable to update rescan")
 }
 
-// TestRescanRetryBlockFetchWhileCatchingUp ensures that a failure to fetch a
-// matching block while the rescan is catching up with the chain results in the
-// block being retried rather than the rescan terminating.
+// TestRescanRetryBlockFetchWhileCatchingUp ensures that a failure to fetch a matching block while the rescan is
+// catching up with the chain results in the block being retried rather than the rescan terminating.
 func TestRescanRetryBlockFetchWhileCatchingUp(t *testing.T) {
 	t.Parallel()
 
@@ -883,29 +858,24 @@ func TestRescanRetryBlockFetchWhileCatchingUp(t *testing.T) {
 	// Modify the mocked chain such that it fails to retrieve blocks.
 	ctx.chain.setFailGetBlock(true)
 
-	// We'll add a matching block without notifying it and instead notify
-	// an invalid block, which should prompt the rescan to catch up with
-	// the chain manually.
+	// We'll add a matching block without notifying it and instead notify an invalid block, which should prompt the
+	// rescan to catch up with the chain manually.
 	block := ctx.chain.addNewBlockMatching(testWatchScript, false)
-	ctx.chain.ntfnChan <- blockntfns.NewBlockConnected(
-		wire.BlockHeader{}, 0,
-	)
+	ctx.chain.ntfnChan <- blockntfns.NewBlockConnected(wire.BlockHeader{}, 0)
 
-	// While catching up, the block's filter and then the block itself
-	// should be queried. As the block fetch fails, the rescan should keep
-	// retrying the block.
+	// While catching up, the block's filter and then the block itself should be queried. As the block fetch fails, the
+	// rescan should keep retrying the block.
 	ctx.assertFilterQueried(block.Hash)
 	ctx.assertBlockQueried(block.Hash)
 	ctx.assertFilterQueried(block.Hash)
 	ctx.assertBlockQueried(block.Hash)
 	ctx.assertRunning()
 
-	// Updates must still be applied while the block is being retried, as
-	// wallets rely on this to register new addresses.
+	// Updates must still be applied while the block is being retried, as wallets rely on this to register new
+	// addresses.
 	ctx.updateWhileRetrying(block.Hash, AddInputs(InputWithScript{}))
 
-	// Revert the mocked chain so that blocks can be retrieved successfully.
-	// The block should then be notified.
+	// Revert the mocked chain so that blocks can be retrieved successfully. The block should then be notified.
 	ctx.chain.setFailGetBlock(false)
 	ctx.recvBlockConnectedAfterRetries(block)
 
@@ -913,9 +883,8 @@ func TestRescanRetryBlockFetchWhileCatchingUp(t *testing.T) {
 	require.NoError(t, ctx.rescan.Update(AddInputs(InputWithScript{})), "unable to update rescan")
 }
 
-// TestRescanRetryFilterFetchWhileCatchingUp ensures that a failure to fetch a
-// block's filter while the rescan is catching up with the chain results in the
-// block being retried rather than the rescan terminating.
+// TestRescanRetryFilterFetchWhileCatchingUp ensures that a failure to fetch a block's filter while the rescan is
+// catching up with the chain results in the block being retried rather than the rescan terminating.
 func TestRescanRetryFilterFetchWhileCatchingUp(t *testing.T) {
 	t.Parallel()
 
@@ -929,22 +898,17 @@ func TestRescanRetryFilterFetchWhileCatchingUp(t *testing.T) {
 	// Modify the mocked chain such that it fails to retrieve block filters.
 	ctx.chain.setFailGetFilter(true)
 
-	// We'll add a block without notifying it and instead notify an invalid
-	// block, which should prompt the rescan to catch up with the chain
-	// manually.
+	// We'll add a block without notifying it and instead notify an invalid block, which should prompt the rescan to
+	// catch up with the chain manually.
 	block := ctx.chain.addNewBlock(false)
-	ctx.chain.ntfnChan <- blockntfns.NewBlockConnected(
-		wire.BlockHeader{}, 0,
-	)
+	ctx.chain.ntfnChan <- blockntfns.NewBlockConnected(wire.BlockHeader{}, 0)
 
-	// While catching up, the block's filter should be queried until it
-	// succeeds.
+	// While catching up, the block's filter should be queried until it succeeds.
 	ctx.assertFilterQueried(block.Hash)
 	ctx.assertFilterQueried(block.Hash)
 	ctx.assertRunning()
 
-	// Revert the mocked chain so that block filters can be retrieved
-	// successfully. The block should then be notified.
+	// Revert the mocked chain so that block filters can be retrieved successfully. The block should then be notified.
 	ctx.chain.setFailGetFilter(false)
 	ctx.recvBlockConnectedAfterRetries(block)
 
@@ -1068,9 +1032,7 @@ func TestRescanShutdownErrorsExit(t *testing.T) {
 					case <-ctx.chain.filtersQueried:
 					case <-ctx.chain.blocksQueried:
 					case <-timeout:
-						pprof.Lookup("goroutine").WriteTo(
-							os.Stdout, 1,
-						)
+						pprof.Lookup("goroutine").WriteTo(os.Stdout, 1)
 						assert.Fail(t, "rescan did not exit cleanly")
 						return
 					}
@@ -1087,9 +1049,7 @@ func TestRescanShutdownErrorsExit(t *testing.T) {
 
 			addBlock := func(notify bool) headerfs.BlockStamp {
 				if tc.failBlock {
-					return ctx.chain.addNewBlockMatching(
-						testWatchScript, notify,
-					)
+					return ctx.chain.addNewBlockMatching(testWatchScript, notify)
 				}
 				return ctx.chain.addNewBlock(notify)
 			}
@@ -1123,9 +1083,7 @@ func TestRescanShutdownErrorsExit(t *testing.T) {
 			case modeCatchUp:
 				setErrFn(func() error { return tc.shutdownErr })
 				block := addBlock(false)
-				ctx.chain.ntfnChan <- blockntfns.NewBlockConnected(
-					wire.BlockHeader{}, 0,
-				)
+				ctx.chain.ntfnChan <- blockntfns.NewBlockConnected(wire.BlockHeader{}, 0)
 				assertQueried(block.Hash)
 			}
 

@@ -33,20 +33,17 @@ var (
 	// rescan exits.
 	ErrRescanExit = errors.New("rescan exited")
 
-	// errRetryBlock is an internal error used to signal to the rescan
-	// that it should attempt to retry processing a block. It is returned
-	// whenever the block's filter or the block itself could not be fetched
-	// from the network, which is considered a transient failure.
+	// errRetryBlock is an internal error used to signal to the rescan that it should attempt to retry processing a
+	// block. It is returned whenever the block's filter or the block itself could not be fetched from the network,
+	// which is considered a transient failure.
 	errRetryBlock = errors.New("block must be retried")
 )
 
-// isShuttingDown reports whether err indicates ChainService shutdown.
-// ChainService.Stop stops workManager before closing s.quit, so GetCFilter and
-// GetBlock can return query.ErrWorkManagerShuttingDown instead of
-// ErrShuttingDown during teardown.
+// isShuttingDown reports whether err indicates ChainService shutdown. ChainService.Stop stops workManager before
+// closing s.quit, so GetCFilter and GetBlock can return query.ErrWorkManagerShuttingDown instead of ErrShuttingDown
+// during teardown.
 func isShuttingDown(err error) bool {
-	return errors.Is(err, ErrShuttingDown) ||
-		errors.Is(err, query.ErrWorkManagerShuttingDown)
+	return errors.Is(err, ErrShuttingDown) || errors.Is(err, query.ErrWorkManagerShuttingDown)
 }
 
 // ChainSource is an interface that's in charge of retrieving information about
@@ -606,9 +603,7 @@ rescanLoop:
 					case isShuttingDown(err):
 						return err
 
-					// We'll need to retry the block again
-					// as we couldn't fetch its filter or
-					// the block itself.
+					// We'll need to retry the block again as we couldn't fetch its filter or the block itself.
 					case errors.Is(err, errRetryBlock):
 						log.Warnf("Retrying %v after %v: %v", ntfn, blockRetryInterval, err)
 						blockRetryQueue.push(ntfn)
@@ -673,12 +668,9 @@ rescanLoop:
 					case isShuttingDown(err):
 						return err
 
-					// We'll need to retry the block again
-					// as we couldn't fetch its filter or
-					// the block itself.
+					// We'll need to retry the block again as we couldn't fetch its filter or the block itself.
 					case errors.Is(err, errRetryBlock):
-						log.Warnf("Retrying %v after %v: %v", retryBlock,
-							blockRetryInterval, err)
+						log.Warnf("Retrying %v after %v: %v", retryBlock, blockRetryInterval, err)
 						blockRetrySignal = time.After(
 							blockRetryInterval,
 						)
@@ -772,8 +764,7 @@ rescanLoop:
 				return err
 			}
 
-			// Advance our state to the next block, but remember
-			// where we were in case we need to retry it.
+			// Advance our state to the next block, but remember where we were in case we need to retry it.
 			prevHeader, prevStamp := rs.curHeader, rs.curStamp
 			rs.curHeader = *header
 			rs.curStamp.Height++
@@ -789,17 +780,12 @@ rescanLoop:
 			switch {
 			case err == nil:
 
-			// We couldn't fetch the block's filter or the block
-			// itself from the network. This is usually transient,
-			// e.g. we have no peers or they didn't respond, so
-			// rather than terminating the rescan for good we'll
-			// rewind our state and retry the block after a short
-			// delay.
+			// We couldn't fetch the block's filter or the block itself from the network. This is usually
+			// transient, e.g. we have no peers or they didn't respond, so rather than terminating the rescan for
+			// good we'll rewind our state and retry the block after a short delay.
 			case errors.Is(err, errRetryBlock):
-				log.Errorf("Unable to process block %d (%s), "+
-					"retrying after %v: %v",
-					rs.curStamp.Height, rs.curStamp.Hash,
-					blockRetryInterval, err)
+				log.Errorf("Unable to process block %d (%s), retrying after %v: %v", rs.curStamp.Height,
+					rs.curStamp.Hash, blockRetryInterval, err)
 
 				rs.curHeader = prevHeader
 				rs.curStamp = prevStamp
@@ -816,9 +802,8 @@ rescanLoop:
 	}
 }
 
-// waitForRetry waits for the given interval before a block is retried while
-// catching up with the chain. Filter updates received in the meantime are
-// applied immediately so that callers of Update are never blocked by a block
+// waitForRetry waits for the given interval before a block is retried while catching up with the chain. Filter
+// updates received in the meantime are applied immediately so that callers of Update are never blocked by a block
 // we're unable to fetch, in which case the wait is cut short.
 func (rs *rescanState) waitForRetry(interval time.Duration) error {
 	ro := rs.opts
@@ -828,9 +813,7 @@ func (rs *rescanState) waitForRetry(interval time.Duration) error {
 		return ErrRescanExit
 
 	case update := <-ro.update:
-		_, err := ro.updateFilter(
-			rs.chain, update, &rs.curStamp, &rs.curHeader,
-		)
+		_, err := ro.updateFilter(rs.chain, update, &rs.curStamp, &rs.curHeader)
 		return err
 
 	case <-time.After(interval):
@@ -934,13 +917,10 @@ func (rs *rescanState) notifyBlock() error {
 		case isShuttingDown(err):
 			return err
 
-		// If the query failed, then this either means that we don't
-		// have any peers to fetch this filter from, or the peer(s) we
-		// asked didn't respond, so we'll signal the block should be
-		// retried.
+		// If the query failed, then this either means that we don't have any peers to fetch this filter from, or
+		// the peer(s) we asked didn't respond, so we'll signal the block should be retried.
 		case err != nil:
-			return fmt.Errorf("%w: unable to get filter for "+
-				"block %d (%s): %w", errRetryBlock,
+			return fmt.Errorf("%w: unable to get filter for block %d (%s): %w", errRetryBlock,
 				rs.curStamp.Height, rs.curStamp.Hash, err)
 		}
 
@@ -1040,8 +1020,7 @@ func (rs *rescanState) handleBlockConnected(ntfn *blockntfns.Connected) error {
 		return err
 	}
 	if err != nil {
-		return fmt.Errorf("%w: unable to get filter for hash=%v: %w",
-			errRetryBlock, newStamp.Hash, err)
+		return fmt.Errorf("%w: unable to get filter for hash=%v: %w", errRetryBlock, newStamp.Hash, err)
 	}
 
 	err = rs.notifyBlockWithFilter(&header, &newStamp, blockFilter)
@@ -1069,18 +1048,15 @@ func extractBlockMatches(chain ChainSource, ro *rescanOptions,
 	case isShuttingDown(err):
 		return nil, err
 
-	// If we couldn't fetch the block, then this either means that we don't
-	// have any peers to fetch it from, or the peer(s) we asked didn't
-	// respond. This is transient, so we'll signal the block should be
-	// retried rather than terminating the rescan.
+	// If we couldn't fetch the block, then this either means that we don't have any peers to fetch it from, or the
+	// peer(s) we asked didn't respond. This is transient, so we'll signal the block should be retried rather than
+	// terminating the rescan.
 	case err != nil:
-		return nil, fmt.Errorf("%w: couldn't get block %d (%s) from "+
-			"network: %w", errRetryBlock, curStamp.Height,
+		return nil, fmt.Errorf("%w: couldn't get block %d (%s) from network: %w", errRetryBlock, curStamp.Height,
 			curStamp.Hash, err)
 
 	case block == nil:
-		return nil, fmt.Errorf("%w: couldn't get block %d (%s) from "+
-			"network", errRetryBlock, curStamp.Height,
+		return nil, fmt.Errorf("%w: couldn't get block %d (%s) from network", errRetryBlock, curStamp.Height,
 			curStamp.Hash)
 	}
 
