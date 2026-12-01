@@ -5,6 +5,7 @@
 use alloc::{vec, vec::Vec};
 use core::fmt::Debug;
 
+use plonky2_field::packable::Packable;
 use plonky2_field::packed::PackedField;
 use unroll::unroll_for_loops;
 
@@ -13,7 +14,7 @@ use crate::field::types::{Field, PrimeField64};
 use crate::gates::gate::Gate;
 use crate::gates::poseidon::PoseidonGate;
 use crate::gates::poseidon_mds::PoseidonMdsGate;
-use crate::hash::hash_types::{HashOut, RichField};
+use crate::hash::hash_types::{HashOut, RichField, NUM_HASH_OUT_ELTS};
 use crate::hash::hashing::{compress, hash_n_to_hash_no_pad, PlonkyPermutation};
 use crate::iop::ext_target::ExtensionTarget;
 use crate::iop::target::{BoolTarget, Target};
@@ -279,7 +280,7 @@ pub trait Poseidon: PrimeField64 {
         // This is a hacky way of fully unrolling the loop.
         for r in 0..12 {
             if r < SPONGE_WIDTH {
-                let sum = Self::mds_row_shf(r, &state);
+                let sum: u128 = Self::mds_row_shf(r, &state);
                 let sum_lo = sum as u64;
                 let sum_hi = (sum >> 64) as u32;
                 result[r] = Self::from_noncanonical_u96((sum_lo, sum_hi));
@@ -287,6 +288,28 @@ pub trait Poseidon: PrimeField64 {
         }
 
         result
+    }
+
+    /// `mds_layer` takes a packed state and applies mds_layer to each lane (e.g., for AVX2 takes 4 states and apply mds_layer
+    /// on each state one at a time).
+    ///
+    /// TODO: process all lanes at once. Either benchmark `mds_layer_packed_field` against this, or
+    /// port the scalar small-constant MDS to SIMD (32-bit halves, all lanes per instruction).
+    #[inline(always)]
+    fn mds_layer_packed<P: PackedField<Scalar = Self>>(
+        multilane_state: &[P; SPONGE_WIDTH],
+    ) -> [P; SPONGE_WIDTH] {
+        let mut multilane_result = [P::ZEROS; SPONGE_WIDTH];
+        for l in 0..P::WIDTH {
+            // for lane `l` read it into a `state` vector
+            let state = core::array::from_fn(|i| multilane_state[i].as_slice()[l]);
+            // apply mds_layer
+            let mixed = Self::mds_layer(&state);
+            for i in 0..SPONGE_WIDTH {
+                multilane_result[i].as_slice_mut()[l] = mixed[i];
+            }
+        }
+        multilane_result
     }
 
     /// Same as `mds_layer` for field extensions of `Self`.
@@ -375,16 +398,10 @@ pub trait Poseidon: PrimeField64 {
     /// Same as `partial_first_constant_layer` for `PackedField`.
     #[inline(always)]
     #[unroll_for_loops]
-    fn partial_first_constant_layer_packed_field<
-        F: RichField + Extendable<D>,
-        const D: usize,
-        FE,
-        P,
-        const D2: usize,
-    >(
+    fn partial_first_constant_layer_packed_field<FE, P, const D2: usize>(
         state: &mut [P; SPONGE_WIDTH],
     ) where
-        FE: FieldExtension<D2, BaseField = F>,
+        FE: FieldExtension<D2, BaseField = Self>,
         P: PackedField<Scalar = FE>,
     {
         for i in 0..12 {
@@ -443,17 +460,11 @@ pub trait Poseidon: PrimeField64 {
     /// Same as `mds_partial_layer_init` for `PackedField`.
     #[inline(always)]
     #[unroll_for_loops]
-    fn mds_partial_layer_init_packed_field<
-        F: RichField + Extendable<D>,
-        const D: usize,
-        FE,
-        P,
-        const D2: usize,
-    >(
+    fn mds_partial_layer_init_packed_field<FE, P, const D2: usize>(
         state: &[P; SPONGE_WIDTH],
     ) -> [P; SPONGE_WIDTH]
     where
-        FE: FieldExtension<D2, BaseField = F>,
+        FE: FieldExtension<D2, BaseField = Self>,
         P: PackedField<Scalar = FE>,
     {
         let mut result = [P::ZEROS; SPONGE_WIDTH];
@@ -565,18 +576,12 @@ pub trait Poseidon: PrimeField64 {
     }
 
     /// Same as `mds_partial_layer_fast` for `PackedField.
-    fn mds_partial_layer_fast_packed_field<
-        F: RichField + Extendable<D>,
-        const D: usize,
-        FE,
-        P,
-        const D2: usize,
-    >(
+    fn mds_partial_layer_fast_packed_field<FE, P, const D2: usize>(
         state: &[P; SPONGE_WIDTH],
         r: usize,
     ) -> [P; SPONGE_WIDTH]
     where
-        FE: FieldExtension<D2, BaseField = F>,
+        FE: FieldExtension<D2, BaseField = Self>,
         P: PackedField<Scalar = FE>,
     {
         let s0 = state[0];
@@ -651,17 +656,11 @@ pub trait Poseidon: PrimeField64 {
     }
 
     /// Same as `constant_layer` for PackedFields.
-    fn constant_layer_packed_field<
-        F: RichField + Extendable<D>,
-        const D: usize,
-        FE,
-        P,
-        const D2: usize,
-    >(
+    fn constant_layer_packed_field<FE, P, const D2: usize>(
         state: &mut [P; SPONGE_WIDTH],
         round_ctr: usize,
     ) where
-        FE: FieldExtension<D2, BaseField = F>,
+        FE: FieldExtension<D2, BaseField = Self>,
         P: PackedField<Scalar = FE>,
     {
         for i in 0..SPONGE_WIDTH {
@@ -695,6 +694,16 @@ pub trait Poseidon: PrimeField64 {
         x3 * x4
     }
 
+    /// `sbox_monomial` on multiple lanes at once.
+    #[inline(always)]
+    fn sbox_monomial_packed<P: PackedField<Scalar = Self>>(x: P) -> P {
+        // x |--> x^7
+        let x2 = x.square();
+        let x4 = x2.square();
+        let x3 = x * x2;
+        x3 * x4
+    }
+
     /// Recursive version of `sbox_monomial`.
     fn sbox_monomial_circuit<const D: usize>(
         builder: &mut CircuitBuilder<Self, D>,
@@ -713,6 +722,17 @@ pub trait Poseidon: PrimeField64 {
         for i in 0..12 {
             if i < SPONGE_WIDTH {
                 state[i] = Self::sbox_monomial(state[i]);
+            }
+        }
+    }
+
+    /// `sbox_layer` on multiple lanes at once.
+    #[inline(always)]
+    #[unroll_for_loops]
+    fn sbox_layer_packed<P: PackedField<Scalar = Self>>(state: &mut [P; SPONGE_WIDTH]) {
+        for i in 0..12 {
+            if i < SPONGE_WIDTH {
+                state[i] = Self::sbox_monomial_packed(state[i]);
             }
         }
     }
@@ -749,6 +769,19 @@ pub trait Poseidon: PrimeField64 {
     }
 
     #[inline]
+    fn full_rounds_packed<P: PackedField<Scalar = Self>>(
+        multilane_state: &mut [P; SPONGE_WIDTH],
+        round_ctr: &mut usize,
+    ) {
+        for _ in 0..HALF_N_FULL_ROUNDS {
+            Self::constant_layer_packed_field::<Self, P, 1>(multilane_state, *round_ctr);
+            Self::sbox_layer_packed(multilane_state);
+            *multilane_state = Self::mds_layer_packed(multilane_state);
+            *round_ctr += 1;
+        }
+    }
+
+    #[inline]
     fn partial_rounds(state: &mut [Self; SPONGE_WIDTH], round_ctr: &mut usize) {
         Self::partial_first_constant_layer(state);
         *state = Self::mds_partial_layer_init(state);
@@ -764,6 +797,23 @@ pub trait Poseidon: PrimeField64 {
     }
 
     #[inline]
+    fn partial_rounds_packed<P: PackedField<Scalar = Self>>(
+        multilane_state: &mut [P; SPONGE_WIDTH],
+        round_ctr: &mut usize,
+    ) {
+        Self::partial_first_constant_layer_packed_field::<Self, P, 1>(multilane_state);
+        *multilane_state = Self::mds_partial_layer_init_packed_field::<Self, P, 1>(multilane_state);
+
+        for i in 0..N_PARTIAL_ROUNDS {
+            multilane_state[0] = Self::sbox_monomial_packed(multilane_state[0]);
+            multilane_state[0] += Self::from_canonical_u64(Self::FAST_PARTIAL_ROUND_CONSTANTS[i]);
+            *multilane_state =
+                Self::mds_partial_layer_fast_packed_field::<Self, P, 1>(multilane_state, i);
+        }
+        *round_ctr += N_PARTIAL_ROUNDS;
+    }
+
+    #[inline]
     fn poseidon(input: [Self; SPONGE_WIDTH]) -> [Self; SPONGE_WIDTH] {
         let mut state = input;
         let mut round_ctr = 0;
@@ -771,6 +821,22 @@ pub trait Poseidon: PrimeField64 {
         Self::full_rounds(&mut state, &mut round_ctr);
         Self::partial_rounds(&mut state, &mut round_ctr);
         Self::full_rounds(&mut state, &mut round_ctr);
+        debug_assert_eq!(round_ctr, N_ROUNDS);
+
+        state
+    }
+
+    /// `poseidon` on every lane of a packed state, so one call permutes `P::WIDTH` states.
+    #[inline]
+    fn poseidon_packed<P: PackedField<Scalar = Self>>(
+        input: [P; SPONGE_WIDTH],
+    ) -> [P; SPONGE_WIDTH] {
+        let mut state = input;
+        let mut round_ctr = 0;
+
+        Self::full_rounds_packed(&mut state, &mut round_ctr);
+        Self::partial_rounds_packed(&mut state, &mut round_ctr);
+        Self::full_rounds_packed(&mut state, &mut round_ctr);
         debug_assert_eq!(round_ctr, N_ROUNDS);
 
         state
@@ -869,6 +935,43 @@ impl<T: Copy + Debug + Default + Eq + Permuter + Send + Sync> PlonkyPermutation<
     }
 }
 
+/// `hash_n_to_hash_no_pad` with Poseidon for `P::WIDTH` equal-length rows at once, each row hashed
+/// in its own SIMD lane. Same sponge as `hash_n_to_m_no_pad` in `hashing.rs`.
+pub(crate) fn hash_no_pad_lanes<F: RichField, P: PackedField<Scalar = F>>(
+    rows: &[impl AsRef<[F]>],
+    digests: &mut Vec<HashOut<F>>,
+) {
+    assert_eq!(rows.len(), P::WIDTH);
+    let len = rows[0].as_ref().len();
+    debug_assert!(rows.iter().all(|row| row.as_ref().len() == len));
+
+    // `columns[j]` is column `j` of the rows. e.g. with 4 lanes:
+    // columns[j] = [row0[j], row1[j], row2[j], row3[j]].
+    let mut columns = vec![P::ZEROS; len];
+    for j in 0..len {
+        for (lane, row) in rows.iter().enumerate() {
+            columns[j].as_slice_mut()[lane] = row.as_ref()[j];
+        }
+    }
+
+    let mut perm = [P::ZEROS; SPONGE_WIDTH];
+
+    // for input_chunk in inputs.chunks(P::RATE) { perm.set_from_slice(input_chunk, 0); perm.permute(); }
+    // for multi_lanes.
+    for input_chunk in columns.chunks(SPONGE_RATE) {
+        perm[..input_chunk.len()].copy_from_slice(input_chunk);
+        perm = F::poseidon_packed(perm);
+    }
+
+    // Squeeze: `hash_n_to_m_no_pad`'s squeeze `loop` returns before permuting again whenever
+    // `num_outputs <= SPONGE_RATE`. A digest needs `NUM_HASH_OUT_ELTS` (4) <= 8 values, so it is
+    // just the first 4 state values of each lane: lane `l` holds the digest of row `l`.
+    const _: () = assert!(NUM_HASH_OUT_ELTS <= SPONGE_RATE);
+    digests.extend((0..P::WIDTH).map(|l| HashOut {
+        elements: core::array::from_fn(|i| perm[i].as_slice()[l]),
+    }));
+}
+
 /// Poseidon hash function.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PoseidonHash;
@@ -879,6 +982,42 @@ impl<F: RichField> Hasher<F> for PoseidonHash {
 
     fn hash_no_pad(input: &[F]) -> Self::Hash {
         hash_n_to_hash_no_pad::<F, Self::Permutation>(input)
+    }
+
+    fn hash_or_noop_batch(leaves: &[Vec<F>]) -> Vec<Self::Hash> {
+        // AVX2/AVX-512 builds hash several leaves at once, one per SIMD lane; other builds hash one at a time.
+        let lanes = <F as Packable>::Packing::WIDTH;
+        let mut digests = Vec::with_capacity(leaves.len());
+        for group in leaves.chunks(lanes) {
+            let len = group[0].len();
+            // Use SIMD lanes only for a full group of same-length leaves that really get hashed
+            // (i.e., `len * 8 > <Self as Hasher<F>>::HASH_SIZE` is checked since below it `hash_or_noop`
+            // is a noop and turns to padding).
+            let batchable = lanes > 1
+                && group.len() == lanes
+                && len * 8 > <Self as Hasher<F>>::HASH_SIZE
+                && group.iter().all(|leaf| leaf.len() == len);
+            if batchable {
+                hash_no_pad_lanes::<F, <F as Packable>::Packing>(group, &mut digests);
+            } else {
+                digests.extend(group.iter().map(|leaf| Self::hash_or_noop(leaf)));
+            }
+        }
+        digests
+    }
+
+    fn hash_no_pad_batch(inputs: &[&[F]]) -> Vec<Self::Hash> {
+        let lanes = <F as Packable>::Packing::WIDTH;
+        let mut digests = Vec::with_capacity(inputs.len());
+        for group in inputs.chunks(lanes) {
+            let len = group[0].len();
+            if lanes > 1 && group.len() == lanes && group.iter().all(|input| input.len() == len) {
+                hash_no_pad_lanes::<F, <F as Packable>::Packing>(group, &mut digests);
+            } else {
+                digests.extend(group.iter().map(|input| Self::hash_no_pad(input)));
+            }
+        }
+        digests
     }
 
     fn two_to_one(left: Self::Hash, right: Self::Hash) -> Self::Hash {

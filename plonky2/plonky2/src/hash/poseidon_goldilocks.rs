@@ -448,7 +448,7 @@ mod tests {
     use alloc::{vec, vec::Vec};
 
     use crate::field::goldilocks_field::GoldilocksField as F;
-    use crate::field::types::{Field, PrimeField64};
+    use crate::field::types::{Field, PrimeField64, Sample};
     use crate::hash::poseidon::test_helpers::{check_consistency, check_test_vectors};
 
     #[test]
@@ -492,5 +492,105 @@ mod tests {
     #[test]
     fn consistency() {
         check_consistency::<F>();
+    }
+
+    #[test]
+    fn hash_or_noop_batch_matches_hash_or_noop() {
+        use crate::hash::poseidon::PoseidonHash;
+        use crate::plonk::config::Hasher;
+
+        // Group remainders, unequal and short lengths take the fallback; the rest cover partial
+        // last chunks.
+        for num_leaves in 1..=9 {
+            for len in (0..=40).chain([1336]) {
+                for ragged in [false, true] {
+                    let leaves: Vec<Vec<F>> = (0..num_leaves)
+                        .map(|i| F::rand_vec(len + usize::from(ragged && i % 3 == 1)))
+                        .collect();
+                    let actual = PoseidonHash::hash_or_noop_batch(&leaves);
+                    let expected: Vec<_> = leaves
+                        .iter()
+                        .map(|leaf| PoseidonHash::hash_or_noop(leaf))
+                        .collect();
+                    assert_eq!(
+                        actual, expected,
+                        "num_leaves={num_leaves} len={len} ragged={ragged}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hash_no_pad_batch_matches_hash_no_pad() {
+        use crate::hash::poseidon::PoseidonHash;
+        use crate::plonk::config::Hasher;
+
+        // Group remainders and unequal lengths take the fallback; short inputs are still hashed.
+        for num_inputs in 1..=9 {
+            for len in (0..=40).chain([1336]) {
+                for ragged in [false, true] {
+                    let inputs: Vec<Vec<F>> = (0..num_inputs)
+                        .map(|i| F::rand_vec(len + usize::from(ragged && i % 3 == 1)))
+                        .collect();
+                    let slices: Vec<&[F]> = inputs.iter().map(Vec::as_slice).collect();
+                    let actual = PoseidonHash::hash_no_pad_batch(&slices);
+                    let expected: Vec<_> = slices
+                        .iter()
+                        .map(|input| PoseidonHash::hash_no_pad(input))
+                        .collect();
+                    assert_eq!(
+                        actual, expected,
+                        "num_inputs={num_inputs} len={len} ragged={ragged}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn poseidon_packed_matches_poseidon() {
+        use crate::field::packable::Packable;
+        use crate::field::packed::PackedField;
+        use crate::hash::poseidon::{Poseidon, SPONGE_WIDTH};
+        type P = <F as Packable>::Packing;
+
+        for _ in 0..16 {
+            let lanes: Vec<[F; SPONGE_WIDTH]> = (0..P::WIDTH).map(|_| F::rand_array()).collect();
+            let mut packed = [P::ZEROS; SPONGE_WIDTH];
+            for (l, lane) in lanes.iter().enumerate() {
+                for i in 0..SPONGE_WIDTH {
+                    packed[i].as_slice_mut()[l] = lane[i];
+                }
+            }
+            let output = F::poseidon_packed(packed);
+            for (l, lane) in lanes.iter().enumerate() {
+                let expected = F::poseidon(*lane);
+                assert!(
+                    (0..SPONGE_WIDTH).all(|i| output[i].as_slice()[l] == expected[i]),
+                    "lane {l}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hash_no_pad_lanes_matches_hash_no_pad() {
+        use crate::field::packable::Packable;
+        use crate::field::packed::PackedField;
+        use crate::hash::poseidon::{hash_no_pad_lanes, PoseidonHash};
+        use crate::plonk::config::Hasher;
+        type P = <F as Packable>::Packing;
+
+        for len in (1..=40).chain([1336]) {
+            let leaves: Vec<Vec<F>> = (0..P::WIDTH).map(|_| F::rand_vec(len)).collect();
+            let mut actual = Vec::new();
+            hash_no_pad_lanes::<F, P>(&leaves, &mut actual);
+            let expected: Vec<_> = leaves
+                .iter()
+                .map(|leaf| PoseidonHash::hash_no_pad(leaf))
+                .collect();
+            assert_eq!(actual, expected, "len={len}");
+        }
     }
 }
