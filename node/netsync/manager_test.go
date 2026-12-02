@@ -25,6 +25,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 )
 
 // The package logger is nil until the node wires it up; handlers log unconditionally.
@@ -969,4 +970,44 @@ func TestLowQualityFetchesShareOneBudget(t *testing.T) {
 	honest.expectAskedFor(b)
 	honest.deliver(b)
 	assert.Equal(t, *b.Hash(), node.tip())
+}
+
+// TestHeaderBlockFetchesArePaced pins that headers-first block requests stay within the request budget, since peers
+// ban a node whose getdata items outpace their ban-score decay, and that an empty budget arms the retry timer.
+func TestHeaderBlockFetchesArePaced(t *testing.T) {
+	node := newCatchingUpTestNode(t)
+	p := node.outboundPeer()
+	sm := node.sm
+	sm.headerBlockFetches = rate.NewLimiter(rate.Limit(10), 3)
+	sm.syncPeer = p.peer
+	sm.headersFirstMode = true
+	for i := range 5 {
+		sm.headerList.PushBack(&headerNode{height: int32(i + 1), hash: &chainhash.Hash{byte(i + 1)}})
+	}
+	sm.startHeader = sm.headerList.Front()
+
+	expectGetData := func(n int) {
+		t.Helper()
+		select {
+		case msg := <-p.inbox.getData:
+			require.Len(t, msg.InvList, n)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "expected a getdata")
+		}
+	}
+
+	sm.fetchHeaderBlocks()
+	expectGetData(3)
+
+	sm.fetchHeaderBlocks()
+	p.expectNotAsked("getdata beyond the budget")
+
+	select {
+	case <-sm.headerBlockFetchTimer.C:
+		sm.retryHeaderBlockFetch()
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected the retry timer to fire")
+	}
+	expectGetData(2)
+	require.Nil(t, sm.startHeader)
 }

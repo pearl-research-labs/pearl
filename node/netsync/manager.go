@@ -71,6 +71,15 @@ const (
 	// apart, and high-quality peers are not limited.
 	lowQualityFetchRate  = rate.Limit(0.5)
 	lowQualityFetchBurst = 8
+
+	// headerBlockFetchRate (blocks per second) and headerBlockFetchBurst pace headers-first block requests. A peer
+	// adds 99/wire.MaxInvPerMsg to a ban score, halved each minute, for every item in a getdata and bans at 100,
+	// which a steady ~580 blocks/s reaches; small blocks connect faster than that once their certificates are verified.
+	headerBlockFetchRate  = rate.Limit(500)
+	headerBlockFetchBurst = 500
+
+	// headerBlockFetchRetry is how long fetchHeaderBlocks waits for the budget to refill once it runs out.
+	headerBlockFetchRetry = 250 * time.Millisecond
 )
 
 // zeroHash is the zero value hash (all zeros).  It is defined as a convenience.
@@ -292,6 +301,11 @@ type SyncManager struct {
 	// lowQualityFetches is the node-wide budget of blocks fetched on a
 	// low-quality peer's headers.
 	lowQualityFetches *rate.Limiter
+
+	// headerBlockFetches paces headers-first block requests, and headerBlockFetchTimer fires once its budget has
+	// refilled after running out.
+	headerBlockFetches    *rate.Limiter
+	headerBlockFetchTimer *time.Timer
 }
 
 // resetHeaderState sets the headers-first mode state to values appropriate for
@@ -1103,10 +1117,17 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 		return
 	}
 
+	// Request no more blocks than the budget holds, and retry once it refills if it is empty.
+	budget := min(int(sm.headerBlockFetches.Tokens()), wire.MaxInvPerMsg)
+	if budget < 1 {
+		sm.headerBlockFetchTimer.Reset(headerBlockFetchRetry)
+
+		return
+	}
+
 	// Build up a getdata request for the list of blocks the headers
-	// describe.  The size hint will be limited to wire.MaxInvPerMsg by
-	// the function, so no need to double check it here.
-	gdmsg := wire.NewMsgGetDataSizeHint(uint(sm.headerList.Len()))
+	// describe.
+	gdmsg := wire.NewMsgGetDataSizeHint(uint(min(sm.headerList.Len(), budget)))
 	numRequested := 0
 	for e := sm.startHeader; e != nil; e = e.Next() {
 		node, ok := e.Value.(*headerNode)
@@ -1136,12 +1157,21 @@ func (sm *SyncManager) fetchHeaderBlocks() {
 			numRequested++
 		}
 		sm.startHeader = e.Next()
-		if numRequested >= wire.MaxInvPerMsg {
+		if numRequested >= budget {
 			break
 		}
 	}
 	if len(gdmsg.InvList) > 0 {
+		sm.headerBlockFetches.AllowN(time.Now(), len(gdmsg.InvList))
 		sm.syncPeer.QueueMessage(gdmsg, nil)
+	}
+}
+
+// retryHeaderBlockFetch fetches more header blocks once the budget has refilled, unless headers-first sync has
+// moved on since the timer was set.
+func (sm *SyncManager) retryHeaderBlockFetch() {
+	if sm.headersFirstMode && sm.startHeader != nil {
+		sm.fetchHeaderBlocks()
 	}
 }
 
@@ -1753,6 +1783,9 @@ out:
 			case <-stallTicker.C:
 				sm.handleStallSample()
 				continue
+			case <-sm.headerBlockFetchTimer.C:
+				sm.retryHeaderBlockFetch()
+				continue
 			case <-sm.quit:
 				break out
 			}
@@ -1783,6 +1816,8 @@ out:
 		select {
 		case <-stallTicker.C:
 			sm.handleStallSample()
+		case <-sm.headerBlockFetchTimer.C:
+			sm.retryHeaderBlockFetch()
 		case <-sm.quit:
 			break out
 		default:
@@ -2081,7 +2116,11 @@ func New(config *Config) (*SyncManager, error) {
 		feeEstimator:       config.FeeEstimator,
 		recentlyFailedSync: make(map[string]time.Time),
 		lowQualityFetches:  rate.NewLimiter(lowQualityFetchRate, lowQualityFetchBurst),
+		headerBlockFetches: rate.NewLimiter(headerBlockFetchRate, headerBlockFetchBurst),
 	}
+	// Stopped until the block request budget first runs out.
+	sm.headerBlockFetchTimer = time.NewTimer(0)
+	sm.headerBlockFetchTimer.Stop()
 
 	best := sm.chain.BestSnapshot()
 	if !config.DisableCheckpoints {
