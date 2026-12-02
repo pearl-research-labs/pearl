@@ -1,7 +1,7 @@
 import { getCurrentNetwork, type Network } from '../config/network-config';
 
 const BlockbookBaseUrlMap: Record<Network, string> = {
-    testnet: 'https://blockbook.testnet.pearlnetwork.net',
+    testnet: 'https://blockbook.testnet2.pearlnetwork.net',
     mainnet: 'https://blockbook.pearlnetwork.net',
 };
 
