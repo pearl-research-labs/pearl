@@ -19,6 +19,7 @@ mod v1;
 mod v2;
 mod v4;
 
+pub use common::zk_set_single_thread;
 pub use common::{CZKProof, ERROR_MSG_MAX_SIZE, MAX_ZK_PROOF_SIZE, PUBLICDATA_MAX_SIZE};
 pub use zk_pow::v2::api::proof::{IncompleteBlockHeader, MiningConfiguration};
 
