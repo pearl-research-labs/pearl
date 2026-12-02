@@ -108,10 +108,24 @@ pub(crate) fn evaluate_polynomials_at_points<F: RichField>(
     let len = max_len(polynomials);
     // p(x) = c[0] + c[1]*x + c[2]*x^2 + ... is the dot product of the coefficients with
     // [1, x, x^2, ...]. Each point's powers are built once and reused for every polynomial.
-    let powers: Vec<Vec<u64>> = points.par_iter().map(|&x| powers_u64(x, len)).collect();
+    let powers_by_point: Vec<Vec<u64>> = points
+        .par_iter()
+        .map(|point| {
+            point
+                .powers()
+                .take(len)
+                .map(|power| power.to_noncanonical_u64())
+                .collect()
+        })
+        .collect();
     let evals_per_poly: Vec<Vec<F>> = polynomials
         .par_iter()
-        .map(|poly| powers.iter().map(|pw| lazy_dot(&poly.coeffs, pw)).collect())
+        .map(|poly| {
+            powers_by_point
+                .iter()
+                .map(|powers| lazy_dot(&poly.coeffs, powers))
+                .collect()
+        })
         .collect();
 
     transpose(&evals_per_poly)
@@ -149,15 +163,6 @@ pub(crate) fn evaluate_polynomials_at_ext_point<F: RichField + Extendable<D>, co
 
 fn max_len<F: Field>(polynomials: &[PolynomialCoeffs<F>]) -> usize {
     polynomials.iter().map(|p| p.len()).max().unwrap_or(0)
-}
-
-/// `[1, x, ..., x^(n-1)]` as raw u64s. Values may be non-canonical (>= p); `lazy_dot` reduces
-/// at the end.
-fn powers_u64<F: RichField>(x: F, n: usize) -> Vec<u64> {
-    x.powers()
-        .take(n)
-        .map(|power| power.to_noncanonical_u64())
-        .collect()
 }
 
 /// `sum(coeffs[i] * powers[i]) mod p`, reducing once at the end instead of once per term:
