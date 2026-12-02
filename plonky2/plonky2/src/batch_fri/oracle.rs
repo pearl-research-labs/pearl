@@ -46,10 +46,14 @@ where
     let lanes = <F as Packable>::Packing::WIDTH;
     let height = rows.values.len() / rows.width;
     let bits = log2_strict(height);
-    let rows_in_leaf_order: Vec<&[F]> = (0..height)
+    let leaf_rows = (0..height)
         .into_par_iter()
-        .map(|index| rows.row(reverse_bits(index, bits)))
-        .collect();
+        .map(|index| rows.row(reverse_bits(index, bits)));
+    if lanes == 1 {
+        let digests = leaf_rows.map(|row| C::Hasher::hash_no_pad(row).to_vec());
+        return digests.collect();
+    }
+    let rows_in_leaf_order: Vec<_> = leaf_rows.collect();
     rows_in_leaf_order
         // Split rows into groups of `lanes` rows each, e.g. lanes = 4: [[r1, r2, r3, r4], [r5, r6, r7, r8], ...].
         .par_chunks(lanes)
