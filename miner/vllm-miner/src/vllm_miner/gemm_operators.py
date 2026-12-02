@@ -1,6 +1,7 @@
 import torch
 from miner_base.commitment_hash import CommitmentHasher
 from miner_base.gpu_matmul_config import GPUMatmulConfigFactory
+from miner_base.noisy_gemm import inner_hash_per_matmul
 from miner_utils import get_logger
 from pearl_gemm import (
     commitment_hash_from_merkle_roots,
@@ -215,6 +216,8 @@ def pearl_gemm_noisy(
         skip_reduction=False,  # skip_reduction
         skip_denoising=False,  # skip_denoising
     )
+    # ponytail: credited at launch, not completion; fine for a rate over seconds.
+    get_async_manager().increment_inner_hashes(inner_hash_per_matmul(matmul_config, m, n, k))
 
     if submit_block:
         # Record a CUDA event after the kernel launch - will complete when kernel finishes
