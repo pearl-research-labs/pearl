@@ -31,7 +31,24 @@ system, vLLM miner, and supporting tools.
 | [`apps/`](apps/) | Frontend applications (website, desktop wallet — pnpm/Turborepo) |
 | [`tools/`](tools/) | Go development tool dependencies |
 
-## Install (prebuilt binaries)
+## Install the Desktop Wallet
+
+macOS / Linux (Debian, Ubuntu):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pearl-research-labs/pearl/master/apps/apps/pearl-desktop-wallet/install.sh | sh
+```
+
+Windows:
+
+```powershell
+irm https://raw.githubusercontent.com/pearl-research-labs/pearl/master/apps/apps/pearl-desktop-wallet/install.ps1 | iex
+```
+
+Installs the latest Pearl Wallet release: `Pearl Wallet.app` in `/Applications` on macOS, the `.deb`
+package on Linux, or the setup wizard on Windows.
+
+## Install the CLI tools (prebuilt binaries)
 
 macOS / Linux:
 
