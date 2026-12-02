@@ -450,6 +450,8 @@ mod tests {
     use crate::field::goldilocks_field::GoldilocksField as F;
     use crate::field::types::{Field, PrimeField64, Sample};
     use crate::hash::poseidon::test_helpers::{check_consistency, check_test_vectors};
+    use crate::hash::poseidon::PoseidonHash;
+    use crate::plonk::config::Hasher;
 
     #[test]
     fn test_vectors() {
@@ -495,53 +497,31 @@ mod tests {
     }
 
     #[test]
-    fn hash_or_noop_batch_matches_hash_or_noop() {
-        use crate::hash::poseidon::PoseidonHash;
-        use crate::plonk::config::Hasher;
-
-        // Group remainders, unequal and short lengths take the fallback; the rest cover partial
-        // last chunks.
-        for num_leaves in 1..=9 {
+    fn batch_hashes_match_scalar() {
+        for num_leaves in 0..=9 {
             for len in (0..=40).chain([1336]) {
                 for ragged in [false, true] {
                     let leaves: Vec<Vec<F>> = (0..num_leaves)
                         .map(|i| F::rand_vec(len + usize::from(ragged && i % 3 == 1)))
                         .collect();
-                    let actual = PoseidonHash::hash_or_noop_batch(&leaves);
-                    let expected: Vec<_> = leaves
+                    let rows: Vec<_> = leaves.iter().map(Vec::as_slice).collect();
+                    let scalar_noop: Vec<_> = rows
                         .iter()
-                        .map(|leaf| PoseidonHash::hash_or_noop(leaf))
+                        .map(|row| PoseidonHash::hash_or_noop(row))
+                        .collect();
+                    let scalar_no_pad: Vec<_> = rows
+                        .iter()
+                        .map(|row| PoseidonHash::hash_no_pad(row))
                         .collect();
                     assert_eq!(
-                        actual, expected,
-                        "num_leaves={num_leaves} len={len} ragged={ragged}"
+                        PoseidonHash::hash_or_noop_batch(&leaves),
+                        scalar_noop,
+                        "hash_or_noop: {num_leaves} rows, len={len}, ragged={ragged}"
                     );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn hash_no_pad_batch_matches_hash_no_pad() {
-        use crate::hash::poseidon::PoseidonHash;
-        use crate::plonk::config::Hasher;
-
-        // Group remainders and unequal lengths take the fallback; short inputs are still hashed.
-        for num_inputs in 1..=9 {
-            for len in (0..=40).chain([1336]) {
-                for ragged in [false, true] {
-                    let inputs: Vec<Vec<F>> = (0..num_inputs)
-                        .map(|i| F::rand_vec(len + usize::from(ragged && i % 3 == 1)))
-                        .collect();
-                    let slices: Vec<&[F]> = inputs.iter().map(Vec::as_slice).collect();
-                    let actual = PoseidonHash::hash_no_pad_batch(&slices);
-                    let expected: Vec<_> = slices
-                        .iter()
-                        .map(|input| PoseidonHash::hash_no_pad(input))
-                        .collect();
                     assert_eq!(
-                        actual, expected,
-                        "num_inputs={num_inputs} len={len} ragged={ragged}"
+                        PoseidonHash::hash_no_pad_batch(&rows),
+                        scalar_no_pad,
+                        "hash_no_pad: {num_leaves} rows, len={len}, ragged={ragged}"
                     );
                 }
             }
@@ -578,8 +558,7 @@ mod tests {
     fn hash_no_pad_lanes_matches_hash_no_pad() {
         use crate::field::packable::Packable;
         use crate::field::packed::PackedField;
-        use crate::hash::poseidon::{hash_no_pad_lanes, PoseidonHash};
-        use crate::plonk::config::Hasher;
+        use crate::hash::poseidon::hash_no_pad_lanes;
         type P = <F as Packable>::Packing;
 
         for len in (1..=40).chain([1336]) {
