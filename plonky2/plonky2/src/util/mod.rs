@@ -126,14 +126,12 @@ pub(crate) fn evaluate_polynomials_at_ext_point<F: RichField + Extendable<D>, co
     // An extension element is stored as D base-field values; for D = 2, x^i = [a[i], b[i]]
     // means a[i] + b[i]*u. Build [1, x, x^2, ...] once (the only extension multiplications)
     // and keep it per component: powers_by_component[j][i] is component j of x^i.
-    let mut powers_by_component = vec![Vec::with_capacity(len); D];
-    let mut power = F::Extension::ONE;
-    for _ in 0..len {
+    let mut powers_by_component: [_; D] = core::array::from_fn(|_| Vec::with_capacity(len));
+    for power in x.powers().take(len) {
         let components = power.to_basefield_array();
         for j in 0..D {
             powers_by_component[j].push(components[j].to_noncanonical_u64());
         }
-        power *= x;
     }
 
     // The coefficients are base-field, so the components never mix:
@@ -156,13 +154,10 @@ fn max_len<F: Field>(polynomials: &[PolynomialCoeffs<F>]) -> usize {
 /// `[1, x, ..., x^(n-1)]` as raw u64s. Values may be non-canonical (>= p); `lazy_dot` reduces
 /// at the end.
 fn powers_u64<F: RichField>(x: F, n: usize) -> Vec<u64> {
-    let mut out = Vec::with_capacity(n);
-    let mut p = F::ONE;
-    for _ in 0..n {
-        out.push(p.to_noncanonical_u64());
-        p *= x;
-    }
-    out
+    x.powers()
+        .take(n)
+        .map(|power| power.to_noncanonical_u64())
+        .collect()
 }
 
 /// `sum(coeffs[i] * powers[i]) mod p`, reducing once at the end instead of once per term:
@@ -219,57 +214,49 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use crate::field::goldilocks_field::GoldilocksField;
+    use crate::field::goldilocks_field::GoldilocksField as F;
     use crate::field::types::Sample;
 
     #[test]
     fn test_lazy_dot_wraps() {
-        type F = GoldilocksField;
-        // Non-canonical u64::MAX inputs make every 128-bit product wrap the running sum.
+        // With maximal raw inputs, every addition after the first wraps the 128-bit sum.
         let n = 1 << 14;
-        let coeffs = vec![GoldilocksField(u64::MAX); n];
+        let max = F(u64::MAX);
+        let coeffs = vec![max; n];
         let powers = vec![u64::MAX; n];
-        let max = F::from_noncanonical_u64(u64::MAX);
-        let term = max * max;
-        assert_eq!(
-            lazy_dot(&coeffs, &powers),
-            term * F::from_canonical_usize(n)
-        );
+        let expected = max * max * F::from_canonical_usize(n);
+        assert_eq!(lazy_dot(&coeffs, &powers), expected);
+    }
+
+    fn sample_polynomials() -> [PolynomialCoeffs<F>; 4] {
+        [0, 1, 7, 8192].map(|len| PolynomialCoeffs::new(F::rand_vec(len)))
     }
 
     #[test]
     fn test_evaluate_polynomials_at_points() {
-        type F = GoldilocksField;
-        let polys: Vec<PolynomialCoeffs<F>> = [0, 1, 7, 8192]
-            .iter()
-            .map(|&n| PolynomialCoeffs::new(F::rand_vec(n)))
-            .collect();
+        let polys = sample_polynomials();
         let points = F::rand_vec(14);
-        let evals = evaluate_polynomials_at_points(&polys, &points);
-        for (x, row) in points.iter().zip(&evals) {
-            let expected: Vec<F> = polys.iter().map(|p| p.eval(*x)).collect();
-            assert_eq!(row, &expected);
-        }
+        let expected: Vec<Vec<_>> = points
+            .iter()
+            .map(|&x| polys.iter().map(|p| p.eval(x)).collect())
+            .collect();
+        assert_eq!(evaluate_polynomials_at_points(&polys, &points), expected);
         assert_eq!(
             evaluate_polynomials_at_points::<F>(&[], &points),
-            vec![vec![]; 14]
+            vec![vec![]; points.len()]
         );
     }
 
     #[test]
     fn test_evaluate_polynomials_at_ext_point() {
-        type F = GoldilocksField;
-        let polys: Vec<PolynomialCoeffs<F>> = [0, 1, 7, 8192]
-            .iter()
-            .map(|&n| PolynomialCoeffs::new(F::rand_vec(n)))
-            .collect();
+        let polys = sample_polynomials();
         let zeta = <F as Extendable<2>>::Extension::rand();
         let expected: Vec<_> = polys
             .iter()
             .map(|p| p.to_extension::<2>().eval(zeta))
             .collect();
         assert_eq!(
-            evaluate_polynomials_at_ext_point::<F, 2>(&polys, zeta),
+            evaluate_polynomials_at_ext_point::<_, 2>(&polys, zeta),
             expected
         );
     }
