@@ -486,14 +486,12 @@ func existsRawTxRecord(ns walletdb.ReadBucket, k []byte) (v []byte) {
 // existsListedTxRecord returns the record of a transaction that block lists and the block it is filed under. Earlier
 // versions listed a transaction mined in a replacement block under the replaced one, so the exact key can miss.
 func existsListedTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block) (Block, []byte) {
-	if v := existsRawTxRecord(ns, keyTxRecord(txHash, block)); v != nil {
+	recKey := keyTxRecord(txHash, block)
+	if v := existsRawTxRecord(ns, recKey); v != nil {
 		return *block, v
 	}
 
-	prefix := make([]byte, 36)
-	copy(prefix, txHash[:])
-	byteOrder.PutUint32(prefix[32:36], uint32(block.Height))
-
+	prefix := recKey[:36]
 	k, v := ns.NestedReadBucket(bucketTxRecords).ReadCursor().Seek(prefix)
 	if len(k) < 68 || !bytes.HasPrefix(k, prefix) {
 		return *block, nil
