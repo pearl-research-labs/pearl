@@ -139,6 +139,17 @@ func TestLazyApplyHandlerUnhandledMethod(t *testing.T) {
 	}{
 		{name: "wallet method", method: "importprivkey", walletOnly: true},
 		{name: "wallet websocket method", method: "exportwatchingwallet", walletOnly: true},
+		{name: "backupwallet", method: "backupwallet", walletOnly: true},
+		{name: "dumpwallet", method: "dumpwallet", walletOnly: true},
+		{name: "encryptwallet", method: "encryptwallet", walletOnly: true},
+		{name: "getwalletinfo", method: "getwalletinfo", walletOnly: true},
+		{name: "importwallet", method: "importwallet", walletOnly: true},
+		{name: "keypoolrefill", method: "keypoolrefill", walletOnly: true},
+		{name: "listaddressgroupings", method: "listaddressgroupings", walletOnly: true},
+		{name: "move", method: "move", walletOnly: true},
+		{name: "setaccount", method: "setaccount", walletOnly: true},
+		{name: "settxfee", method: "settxfee", walletOnly: true},
+		{name: "signrawtransaction", method: "signrawtransaction", walletOnly: true},
 		{name: "chain method", method: "getblockhash"},
 		// btcjson registers estimatefee as a wallet method, but pearld answers it.
 		{name: "fee estimate method", method: "estimatefee"},

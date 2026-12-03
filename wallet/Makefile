@@ -72,12 +72,11 @@ build:
 	@$(call print, "Compiling oyster.")
 	$(GOBUILD) $(PKG)/...
 
-#? install: Install oyster, dropwtxmgr and sweepaccount, place them in $GOPATH/bin
+#? install: Install oyster and dropwtxmgr, place them in $GOPATH/bin
 install:
 	@$(call print, "Installing oyster.")
 	$(GOINSTALL) $(PKG)
 	$(GOINSTALL) $(PKG)/cmd/dropwtxmgr
-	$(GOINSTALL) $(PKG)/cmd/sweepaccount
 
 # =======
 # TESTING

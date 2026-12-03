@@ -8,22 +8,6 @@
 package rpchelp
 
 var helpDescsEnUS = map[string]string{
-	// AddMultisigAddressCmd help.
-	"addmultisigaddress--synopsis": "Generates and imports a multisig address and redeeming script to the 'imported' account.",
-	"addmultisigaddress-account":   "DEPRECATED -- Unused (all imported addresses belong to the imported account)",
-	"addmultisigaddress-keys":      "Pubkeys and/or pay-to-pubkey-hash addresses to partially control the multisig address",
-	"addmultisigaddress-nrequired": "The number of signatures required to redeem outputs paid to this address",
-	"addmultisigaddress--result0":  "The imported pay-to-script-hash address",
-
-	// CreateMultisigCmd help.
-	"createmultisig--synopsis": "Generate a multisig address and redeem script.",
-	"createmultisig-keys":      "Pubkeys and/or pay-to-pubkey-hash addresses to partially control the multisig address",
-	"createmultisig-nrequired": "The number of signatures required to redeem outputs paid to this address",
-
-	// CreateMultisigResult help.
-	"createmultisigresult-address":      "The generated pay-to-script-hash address",
-	"createmultisigresult-redeemScript": "The script required to redeem outputs paid to the multisig address",
-
 	// DumpPrivKeyCmd help.
 	"dumpprivkey--synopsis": "Returns the private key in WIF encoding that controls some wallet address.",
 	"dumpprivkey-address":   "The address to return a private key for",
@@ -86,13 +70,13 @@ var helpDescsEnUS = map[string]string{
 	// GetNewAddressCmd help.
 	"getnewaddress--synopsis":   "Generates and returns a new payment address.",
 	"getnewaddress-account":     "DEPRECATED -- Account name the new address will belong to (default=\"default\")",
-	"getnewaddress-addresstype": "The address type to use. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\".(default=\"legacy\")",
+	"getnewaddress-addresstype": "The wallet always returns an address of its own address type. \"bech32\" is the only accepted value",
 	"getnewaddress--result0":    "The payment address",
 
 	// GetRawChangeAddressCmd help.
 	"getrawchangeaddress--synopsis":   "Generates and returns a new internal payment address for use as a change address in raw transactions.",
 	"getrawchangeaddress-account":     "Account name the new internal address will belong to (default=\"default\")",
-	"getrawchangeaddress-addresstype": "The address type to use. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\".(default=\"legacy\")",
+	"getrawchangeaddress-addresstype": "The wallet always returns an address of its own address type. \"bech32\" is the only accepted value",
 	"getrawchangeaddress--result0":    "The internal payment address",
 
 	// GetReceivedByAccountCmd help.
@@ -142,10 +126,6 @@ var helpDescsEnUS = map[string]string{
 	"gettransactiondetailsresult-fee":               "The included fee for a sent transaction",
 	"gettransactiondetailsresult-vout":              "The transaction output index",
 	"gettransactiondetailsresult-involveswatchonly": "Unset",
-
-	// KeypoolRefillCmd help.
-	"keypoolrefill--synopsis": "DEPRECATED -- This request does nothing since no keypool is maintained.",
-	"keypoolrefill-newsize":   "Unused",
 
 	// ListAccountsCmd help.
 	"listaccounts--synopsis":       "DEPRECATED -- Returns a JSON object of all accounts and their balances.",
@@ -294,36 +274,11 @@ var helpDescsEnUS = map[string]string{
 	"sendtoaddress-commentto":    "Unused",
 	"sendtoaddress--result0":     "The transaction hash of the sent transaction",
 
-	// SetTxFeeCmd help.
-	"settxfee--synopsis": "Modify the increment used each time more fee is required for an authored transaction.",
-	"settxfee-amount":    "The new fee increment valued in PRL",
-	"settxfee--result0":  "The boolean 'true'",
-
 	// SignMessageCmd help.
 	"signmessage--synopsis": "Signs a message using the private key of a payment address.",
 	"signmessage-address":   "Payment address of private key used to sign the message with",
 	"signmessage-message":   "Message to sign",
 	"signmessage--result0":  "The signed message encoded as a base64 string",
-
-	// SignRawTransactionCmd help.
-	"signrawtransaction--synopsis": "Signs transaction inputs using private keys from this wallet and request.\n" +
-		"The valid flags options are ALL, NONE, SINGLE, ALL|ANYONECANPAY, NONE|ANYONECANPAY, and SINGLE|ANYONECANPAY.",
-	"signrawtransaction-rawtx":    "Unsigned or partially unsigned transaction to sign encoded as a hexadecimal string",
-	"signrawtransaction-inputs":   "Additional data regarding inputs that this wallet may not be tracking",
-	"signrawtransaction-privkeys": "Additional WIF-encoded private keys to use when creating signatures",
-	"signrawtransaction-flags":    "Sighash flags",
-
-	// SignRawTransactionResult help.
-	"signrawtransactionresult-hex":      "The resulting transaction encoded as a hexadecimal string",
-	"signrawtransactionresult-complete": "Whether all input signatures have been created",
-	"signrawtransactionresult-errors":   "Script verification errors (if exists)",
-
-	// SignRawTransactionError help.
-	"signrawtransactionerror-error":     "Verification or signing error related to the input",
-	"signrawtransactionerror-sequence":  "Script sequence number",
-	"signrawtransactionerror-scriptSig": "The hex-encoded signature script",
-	"signrawtransactionerror-txid":      "The transaction hash of the referenced previous output",
-	"signrawtransactionerror-vout":      "The output index of the referenced previous output",
 
 	// ValidateAddressCmd help.
 	"validateaddress--synopsis": "Verify that an address is valid.\n" +
@@ -368,12 +323,6 @@ var helpDescsEnUS = map[string]string{
 	"createnewaccount--synopsis": "Creates a new account.\n" +
 		"The wallet must be unlocked for this request to succeed.",
 	"createnewaccount-account": "Name of the new account",
-
-	// ExportWatchingWalletCmd help.
-	"exportwatchingwallet--synopsis": "Creates and returns a duplicate of the wallet database without any private keys to be used as a watching-only wallet.",
-	"exportwatchingwallet-account":   "Unused (must be unset or \"*\")",
-	"exportwatchingwallet-download":  "Unused",
-	"exportwatchingwallet--result0":  "The watching-only database encoded as a base64 string",
 
 	// GetBestBlockCmd help.
 	"getbestblock--synopsis": "Returns the hash and height of the newest block in the best chain that wallet has finished syncing with.",

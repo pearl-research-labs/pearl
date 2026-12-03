@@ -2851,30 +2851,6 @@ func (w *Wallet) sendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope,
 	return createdTx.Tx, nil
 }
 
-// SignatureError records the underlying error when validating a transaction
-// input signature.
-type SignatureError struct {
-	InputIndex uint32
-	Error      error
-}
-
-// SignTransaction uses secrets of the wallet, as well as additional secrets
-// passed in by the caller, to create and add input signatures to a transaction.
-//
-// Transaction input script validation is used to confirm that all signatures
-// are valid.  For any invalid input, a SignatureError is added to the returns.
-// The final error return is reserved for unexpected or fatal errors, such as
-// being unable to determine a previous output script to redeem.
-//
-// The transaction pointed to by tx is modified by this function.
-func (w *Wallet) SignTransaction(tx *wire.MsgTx, hashType txscript.SigHashType,
-	additionalPrevScripts map[wire.OutPoint][]byte,
-	additionalKeysByAddress map[string]*btcutil.WIF,
-	p2shRedeemScriptsByAddress map[string][]byte) ([]SignatureError, error) {
-
-	return nil, fmt.Errorf("signing arbitrary transactions is not currently implemented")
-}
-
 // ErrDoubleSpend is an error returned from PublishTransaction in case the
 // published transaction failed to propagate since it was double spending a
 // confirmed transaction or a transaction in the mempool.

@@ -67,7 +67,6 @@ These handlers run only when the chain backend is a pearld RPC client. With
 - `help` (once a chain client is connected; a pearld client is required for the chain-aware help text)
 - `listsinceblock`
 - `sendfrom`
-- `signrawtransaction`
 
 A method that Oyster does not implement and that is not a wallet method is
 forwarded to pearld on that same connection. Forwarding has the same
@@ -91,7 +90,6 @@ Parameter and result details come from `help` with the method name.
 - `getaddressesbyaccount`
 - `getnewaddress`
 - `getrawchangeaddress`
-- `keypoolrefill`
 - `renameaccount`
 - `validateaddress`
 
@@ -119,7 +117,6 @@ name does not.
 - `lockunspent`
 - `sendmany`
 - `sendtoaddress`
-- `settxfee`
 
 `sendfrom` and `sendmany` cannot send from the `imported` account and return
 error -8 for it. That account holds private keys imported with earlier
@@ -163,25 +160,6 @@ policy below.
 
 - `stop` shuts the oyster process down. It is not a wallet method; an
   authorized client may call it on POST or the websocket.
-
-## Unimplemented
-
-These names are recognized and return "Method unimplemented":
-
-- `backupwallet`
-- `dumpwallet`
-- `getwalletinfo`
-- `importwallet`
-- `listaddressgroupings`
-
-## Unsupported
-
-These Bitcoin Core methods do not fit Oyster's wallet and return
-"Request unsupported by Oyster":
-
-- `encryptwallet` (wallets are created encrypted)
-- `move`
-- `setaccount`
 
 ## Stability
 
