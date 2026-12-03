@@ -210,7 +210,7 @@ type AccountProperties struct {
 // deriveOnUnlock field in the Manager struct for more details on how this is
 // used.
 type unlockDeriveInfo struct {
-	managedAddr ManagedAddress
+	managedAddr *managedAddress
 	branch      uint32
 	index       uint32
 }
@@ -301,9 +301,6 @@ const (
 	// private keys.
 	CKTPrivate CryptoKeyType = iota
 
-	// CKTScript specifies the key that is used for encryption of scripts.
-	CKTScript
-
 	// CKTPublic specifies the key that is used for encryption of public
 	// key material such as dervied extended public keys and imported public
 	// keys.
@@ -360,11 +357,10 @@ type Manager struct {
 	cryptoKeyPrivEncrypted []byte
 	cryptoKeyPriv          EncryptorDecryptor
 
-	// cryptoKeyScript is the key used to encrypt script data.
-	//
-	// This key will be zeroed when the address manager is locked.
+	// cryptoKeyScriptEncrypted is the encrypted key for script data. The manager stores no script data and
+	// encrypts nothing with the key; Create writes it and ChangePassphrase re-encrypts it so that the database
+	// stays readable by releases that expect it.
 	cryptoKeyScriptEncrypted []byte
-	cryptoKeyScript          EncryptorDecryptor
 
 	// privPassphraseSalt and hashedPrivPassphrase allow for the secure
 	// detection of a correct passphrase on manager unlock when the
@@ -416,7 +412,6 @@ func (m *Manager) lock() {
 	}
 
 	// Zero manager-level crypto keys.
-	m.cryptoKeyScript.Zero()
 	m.cryptoKeyPriv.Zero()
 	m.masterKeyPriv.Zero()
 	zero.Bytea64(&m.hashedPrivPassphrase)
@@ -659,9 +654,7 @@ func (m *Manager) NeuterRootKey(ns walletdb.ReadWriteBucket) error {
 // Address returns a managed address given the passed address if it is known to
 // the address manager. A managed address differs from the passed address in
 // that it also potentially contains extra information needed to sign
-// transactions such as the associated private key for pay-to-pubkey and
-// pay-to-pubkey-hash addresses and the script associated with
-// pay-to-script-hash addresses.
+// transactions such as the associated private key.
 func (m *Manager) Address(ns walletdb.ReadBucket,
 	address btcutil.Address) (ManagedAddress, error) {
 
@@ -850,12 +843,6 @@ func (m *Manager) CryptoKeyPub() EncryptorDecryptor {
 // key material. The underlying key is zeroed when the manager is locked.
 func (m *Manager) CryptoKeyPriv() EncryptorDecryptor {
 	return m.cryptoKeyPriv
-}
-
-// CryptoKeyScript returns the script crypto key used to encrypt/decrypt script
-// data. The underlying key is zeroed when the manager is locked.
-func (m *Manager) CryptoKeyScript() EncryptorDecryptor {
-	return m.cryptoKeyScript
 }
 
 // StartBlockHeight returns the height of the start block for rescanning.
@@ -1182,7 +1169,7 @@ func (m *Manager) LookupAccount(ns walletdb.ReadBucket, name string) (KeyScope,
 //
 // This function MUST be called with the manager lock held for reads.
 func (m *Manager) selectCryptoKey(keyType CryptoKeyType) (EncryptorDecryptor, error) {
-	if keyType == CKTPrivate || keyType == CKTScript {
+	if keyType == CKTPrivate {
 		// The manager must be unlocked to work with the private keys.
 		if m.IsLocked() || m.WatchOnly() {
 			return nil, managerError(ErrLocked, errLocked, nil)
@@ -1193,8 +1180,6 @@ func (m *Manager) selectCryptoKey(keyType CryptoKeyType) (EncryptorDecryptor, er
 	switch keyType {
 	case CKTPrivate:
 		cryptoKey = m.cryptoKeyPriv
-	case CKTScript:
-		cryptoKey = m.cryptoKeyScript
 	case CKTPublic:
 		cryptoKey = m.cryptoKeyPub
 	default:
@@ -1260,7 +1245,6 @@ func newManager(chainParams *chaincfg.Params, masterKeyPub *snacl.SecretKey,
 		cryptoKeyPrivEncrypted:   cryptoKeyPrivEncrypted,
 		cryptoKeyPriv:            &cryptoKey{},
 		cryptoKeyScriptEncrypted: cryptoKeyScriptEncrypted,
-		cryptoKeyScript:          &cryptoKey{},
 		privPassphraseSalt:       privPassphraseSalt,
 		scopedManagers:           scopedManagers,
 		externalAddrSchemas:      make(map[AddressType][]KeyScope),
@@ -1486,6 +1470,11 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 			return err
 		}
 
+		// So must every address of the scope's imported account.
+		if err := checkImportedAddressTypes(ns, &scope); err != nil {
+			return err
+		}
+
 		scopedManagers[scope] = &ScopedKeyManager{
 			scope:      scope,
 			addrSchema: *scopeSchema,
@@ -1706,9 +1695,10 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 		return managerError(ErrCrypto, str, err)
 	}
 
-	// Generate new crypto public, private, and script keys.  These keys are
-	// used to protect the actual public and private data such as addresses,
-	// extended keys, and scripts.
+	// Generate new crypto public, private, and script keys.  The public
+	// and private keys are used to protect the actual public and private
+	// data such as addresses and extended keys.  The script key protects no
+	// data, but it is part of the database layout.
 	cryptoKeyPub, err := newCryptoKey()
 	if err != nil {
 		str := "failed to generate crypto public key"

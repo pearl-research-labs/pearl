@@ -328,10 +328,7 @@ var helpDescsEnUS = map[string]string{
 	// ValidateAddressCmd help.
 	"validateaddress--synopsis": "Verify that an address is valid.\n" +
 		"Extra details are returned if the address is controlled by this wallet.\n" +
-		"The following fields are valid only when the address is controlled by this wallet (ismine=true): isscript, pubkey, iscompressed, account, addresses, hex, and script.\n" +
-		"The following fields are only valid when address has an associated public key: pubkey, iscompressed.\n" +
-		"The following fields are only valid when address is a pay-to-script-hash address: addresses, hex, and script.\n" +
-		"If the address is a multisig address controlled by this wallet, the multisig fields will be left unset if the wallet is locked since the redeem script cannot be decrypted.",
+		"The following fields are valid only when the address is controlled by this wallet (ismine=true): pubkey, iscompressed, and account.",
 	"validateaddress-address": "Address to validate",
 
 	// ValidateAddressWalletResult help.
@@ -339,13 +336,13 @@ var helpDescsEnUS = map[string]string{
 	"validateaddresswalletresult-address":      "The payment address (only when isvalid is true)",
 	"validateaddresswalletresult-ismine":       "Whether this address is controlled by the wallet (only when isvalid is true)",
 	"validateaddresswalletresult-iswatchonly":  "Unset",
-	"validateaddresswalletresult-isscript":     "Whether the payment address is a pay-to-script-hash address (only when isvalid is true)",
+	"validateaddresswalletresult-isscript":     "Unset",
 	"validateaddresswalletresult-pubkey":       "The associated public key of the payment address, if any (only when isvalid is true)",
 	"validateaddresswalletresult-iscompressed": "Whether the address was created by hashing a compressed public key, if any (only when isvalid is true)",
 	"validateaddresswalletresult-account":      "The account this payment address belongs to (only when isvalid is true)",
-	"validateaddresswalletresult-addresses":    "All associated payment addresses of the script if address is a multisig address (only when isvalid is true)",
-	"validateaddresswalletresult-hex":          "The redeem script ",
-	"validateaddresswalletresult-script":       "The class of redeem script for a multisig address",
+	"validateaddresswalletresult-addresses":    "Unset",
+	"validateaddresswalletresult-hex":          "Unset",
+	"validateaddresswalletresult-script":       "Unset",
 
 	// VerifyMessageCmd help.
 	"verifymessage--synopsis": "Verify a message was signed with the associated private key of some address.",

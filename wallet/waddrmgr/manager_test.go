@@ -84,17 +84,15 @@ const (
 // expectedAddr is used to house the expected return values from a managed
 // address.  Not all fields for used for all managed address types.
 type expectedAddr struct {
-	address         string
-	addressHash     []byte
-	internal        bool
-	compressed      bool
-	imported        bool
-	pubKey          []byte
-	privKey         []byte
-	privKeyWIF      string
-	script          []byte
-	derivationInfo  DerivationPath
-	scriptNotSecret bool
+	address        string
+	addressHash    []byte
+	internal       bool
+	compressed     bool
+	imported       bool
+	pubKey         []byte
+	privKey        []byte
+	privKeyWIF     string
+	derivationInfo DerivationPath
 }
 
 // testNamePrefix is a helper to return a prefix to show for test errors based
@@ -217,47 +215,6 @@ func testManagedPubKeyAddress(tc *testContext, prefix string,
 	return true
 }
 
-// testManagedScriptAddress ensures the data returned by all exported functions
-// provided by the passed managed script address matches the corresponding
-// fields in the provided expected address.
-//
-// When the test context indicates the manager is unlocked, the private data
-// will also be tested, otherwise, the functions which deal with private data
-// are checked to ensure they return the correct error.
-func testManagedScriptAddress(tc *testContext, prefix string,
-	gotAddr ManagedScriptAddress, wantAddr *expectedAddr) bool {
-
-	// Ensure script is the expected value for the managed address.
-	// Ensure script is the expected value for the managed address.  Since
-	// this is only available when the manager is unlocked, also check for
-	// the expected error when the manager is locked.
-	gotScript, err := gotAddr.Script()
-	switch {
-	// Either the manger is unlocked or the script is not considered to
-	// be secret and is encrypted with the public key.
-	case tc.unlocked || wantAddr.scriptNotSecret:
-		if err != nil {
-			tc.t.Errorf("%s Script: unexpected error - got %v",
-				prefix, err)
-			return false
-		}
-		if !reflect.DeepEqual(gotScript, wantAddr.script) {
-			tc.t.Errorf("%s Script: unexpected script - got %x, "+
-				"want %x", prefix, gotScript, wantAddr.script)
-			return false
-		}
-
-	default:
-		// Confirm expected locked error.
-		testName := fmt.Sprintf("%s Script", prefix)
-		if !checkManagerError(tc.t, testName, err, ErrLocked) {
-			return false
-		}
-	}
-
-	return true
-}
-
 // testAddress ensures the data returned by all exported functions provided by
 // the passed managed address matches the corresponding fields in the provided
 // expected address.  It also type asserts the managed address to determine its
@@ -308,14 +265,8 @@ func testAddress(tc *testContext, prefix string, gotAddr ManagedAddress,
 		return false
 	}
 
-	switch addr := gotAddr.(type) {
-	case ManagedPubKeyAddress:
+	if addr, ok := gotAddr.(ManagedPubKeyAddress); ok {
 		if !testManagedPubKeyAddress(tc, prefix, addr, wantAddr) {
-			return false
-		}
-
-	case ManagedScriptAddress:
-		if !testManagedScriptAddress(tc, prefix, addr, wantAddr) {
 			return false
 		}
 	}
@@ -755,163 +706,6 @@ func testImportPrivateKey(tc *testContext) bool {
 				failed = true
 				continue
 			}
-			taPrefix := fmt.Sprintf("%s Address #%d (%s)", prefix,
-				i, test.name)
-			var ma ManagedAddress
-			err = walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-				ns := tx.ReadBucket(waddrmgrNamespaceKey)
-				var err error
-				ma, err = tc.manager.Address(ns, utilAddr)
-				return err
-			})
-			if err != nil {
-				tc.t.Errorf("%s: unexpected error: %v", taPrefix,
-					err)
-				failed = true
-				continue
-			}
-			if !testAddress(tc, taPrefix, ma, &test.expected) {
-				failed = true
-				continue
-			}
-		}
-
-		return !failed
-	}
-
-	// The address manager is unlocked here, so this tests that both the
-	// public and private address data are accurate.
-	if !testResults() {
-		return false
-	}
-
-	// Lock the manager and retest all of the addresses to ensure the
-	// private information returns the expected error.
-	if err := tc.rootManager.Lock(); err != nil {
-		tc.t.Errorf("Lock: unexpected error: %v", err)
-		return false
-	}
-	tc.unlocked = false
-	return testResults()
-}
-
-// testImportScript tests that importing scripts works properly.  It ensures
-// they can be retrieved by Address after they have been imported and the
-// addresses give the expected values when the manager is locked and unlocked.
-//
-// This function expects the manager is already locked when called and returns
-// with the manager locked.
-func testImportScript(tc *testContext) bool {
-	tests := []struct {
-		name           string
-		in             []byte
-		witnessVersion byte
-		isSecretScript bool
-		blockstamp     BlockStamp
-		expected       expectedAddr
-	}{
-		{
-			name:           "p2tr tapscript with all tap leaves",
-			witnessVersion: 1, // Taproot uses witness version 1
-			isSecretScript: true,
-			// The encoded *Tapscript struct for a script with all
-			// tap script leaves known.
-			in: hexToBytes(
-				"0101000221c00ef94ee79c07cbd1988fffd6e6aea1e2" +
-					"5c3b033a2fd64fe14a9b955e5355f0c60346" +
-					"1d0101c0021876a914f6c97547d73156abb3" +
-					"00ae059905c4acaadd09dd88270101c00222" +
-					"200ef94ee79c07cbd1988fffd6e6aea1e25c" +
-					"3b033a2fd64fe14a9b955e5355f0c6ac",
-			),
-			expected: expectedAddr{
-				address:     "prl1pu92qt24cl4spyp4rsj9sa3y4ma6a3fszgewcmway9f6f80vgnduqvvxueg",
-				addressHash: hexToBytes("e15405aab8fd601206a3848b0ec495df75d8a602465d8dbba42a7493bd889b78"),
-				internal:    false,
-				imported:    true,
-				compressed:  true,
-				// script is set to the in field during tests.
-			},
-		},
-	}
-
-	// The manager must be unlocked to import a private key and also for
-	// testing private data.
-	err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		return tc.rootManager.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		tc.t.Errorf("Unlock: unexpected error: %v", err)
-		return false
-	}
-	tc.unlocked = true
-
-	// Only import the scripts when in the create phase of testing.
-	tc.internalAccount = ImportedAddrAccount
-	prefix := testNamePrefix(tc)
-	if tc.create {
-		for i, test := range tests {
-			test := test
-			test.expected.script = test.in
-			prefix := fmt.Sprintf("%s ImportScript #%d (%s)", prefix,
-				i, test.name)
-
-			var addr ManagedScriptAddress
-			err := walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-				var err error
-
-				var script *Tapscript
-				script, err = tlvDecodeTaprootTaprootScript(
-					test.in,
-				)
-				require.NoError(tc.t, err)
-				addr, err = tc.manager.ImportTaprootScript(
-					ns, script, &test.blockstamp,
-					test.witnessVersion,
-					test.isSecretScript,
-				)
-				return err
-			})
-			require.NoError(tc.t, err)
-			if !testAddress(tc, prefix, addr, &test.expected) {
-				continue
-			}
-		}
-	}
-
-	// Setup a closure to test the results since the same tests need to be
-	// repeated with the manager unlocked and locked.
-	chainParams := tc.manager.ChainParams()
-	testResults := func() bool {
-		failed := false
-		for i, test := range tests {
-			test.expected.script = test.in
-
-			// Use the Address API to retrieve each of the expected
-			// new addresses and ensure they're accurate.
-			var (
-				utilAddr btcutil.Address
-				err      error
-			)
-			var (
-				script     *Tapscript
-				taprootKey *btcec.PublicKey
-			)
-			script, err = tlvDecodeTaprootTaprootScript(
-				test.in,
-			)
-			require.NoError(tc.t, err)
-			taprootKey, err = script.TaprootKey()
-			require.NoError(tc.t, err)
-
-			utilAddr, err = btcutil.NewAddressTaproot(
-				schnorr.SerializePubKey(taprootKey),
-				chainParams,
-			)
-			require.NoError(tc.t, err)
-
 			taPrefix := fmt.Sprintf("%s Address #%d (%s)", prefix,
 				i, test.name)
 			var ma ManagedAddress
@@ -1415,14 +1209,12 @@ func testForEachAccountAddress(tc *testContext) bool {
 }
 
 // testManagerAPI tests the functions provided by the Manager API as well as
-// the ManagedAddress, ManagedPubKeyAddress, and ManagedScriptAddress
-// interfaces.
+// the ManagedAddress and ManagedPubKeyAddress interfaces.
 func testManagerAPI(tc *testContext) {
 	testLocking(tc)
 	testExternalAddresses(tc)
 	testInternalAddresses(tc)
 	testImportPrivateKey(tc)
-	testImportScript(tc)
 	testChangePassphrase(tc)
 
 	// Reset default account
@@ -1765,7 +1557,6 @@ func TestEncryptDecrypt(t *testing.T) {
 	keyTypes := []CryptoKeyType{
 		CKTPublic,
 		CKTPrivate,
-		CKTScript,
 	}
 
 	for _, keyType := range keyTypes {
@@ -2612,7 +2403,7 @@ func TestManagedAddressValidation(t *testing.T) {
 				})
 				require.NoError(t, err)
 
-				pubKeyAddr := addr.(ValidatableManagedAddress)
+				pubKeyAddr := addr.(*managedAddress)
 
 				privKeyForAddr, err := pubKeyAddr.PrivKey()
 				require.NoError(t, err)
@@ -2859,6 +2650,84 @@ func TestOpenUnsupportedAccountType(t *testing.T) {
 			})
 			require.True(t, IsError(err, ErrUnsupportedAccountType), "unexpected error: %v", err)
 			require.ErrorContains(t, err, "account 1000 of scope m/86'")
+		})
+	}
+}
+
+// TestOpenUnsupportedAddressType tests that opening a manager fails with ErrUnsupportedAddressType when the address
+// index of the imported account holds an address row of a type other than a chained or an imported one.
+func TestOpenUnsupportedAddressType(t *testing.T) {
+	t.Parallel()
+
+	// Every row starts with <addrType><account><addTime><syncStatus><rdlen>, for the imported account.
+	const rowHeader = "ffffff7f" + "0000000000000000" + "00"
+
+	tests := []struct {
+		name string
+
+		// row is the serialized address row: <addrType><account><addTime><syncStatus><rdlen><rawdata>.
+		row []byte
+
+		// wantType is the address type the error reports, or empty if the manager is expected to open.
+		wantType string
+	}{
+		{
+			// Address type 1 with the raw data layout <encpubkeylen><encpubkey><encprivkeylen><encprivkey>.
+			name: "imported key",
+			row:  hexToBytes("01" + rowHeader + "0a000000" + "02000000" + "aabb" + "00000000"),
+		},
+		{
+			// Address type 2 with the raw data layout
+			// <witnessversion><issecretscript><encscripthashlen><encscripthash><encscriptlen><encscript>.
+			name: "taproot script",
+			row: hexToBytes("02" + rowHeader + "0e000000" + "01" + "01" + "02000000" + "aabb" +
+				"02000000" + "ccdd"),
+			wantType: "2",
+		},
+		{
+			name:     "unknown address type",
+			row:      hexToBytes("ff" + rowHeader + "00000000"),
+			wantType: "255",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			teardown, db, _ := setupManager(t)
+			defer teardown()
+
+			// Write the raw row and index it under the imported account.
+			addrHash := bytes.Repeat([]byte{0x11}, 32)
+			err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				scopedBucket, err := fetchWriteScopeBucket(ns, &KeyScopeBIP0086)
+				if err != nil {
+					return err
+				}
+				addrBucket := scopedBucket.NestedReadWriteBucket(addrBucketName)
+				if err := addrBucket.Put(addrHash, test.row); err != nil {
+					return err
+				}
+				return putAddrAccountIndex(ns, &KeyScopeBIP0086, ImportedAddrAccount, addrHash)
+			})
+			require.NoError(t, err)
+
+			var mgr *Manager
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				var err error
+				mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
+				return err
+			})
+			if test.wantType == "" {
+				require.NoError(t, err)
+				mgr.Close()
+				return
+			}
+			require.True(t, IsError(err, ErrUnsupportedAddressType), "unexpected error: %v", err)
+			require.ErrorContains(t, err, "in the imported account of scope m/86'")
+			require.ErrorContains(t, err, "unsupported address type "+test.wantType)
 		})
 	}
 }

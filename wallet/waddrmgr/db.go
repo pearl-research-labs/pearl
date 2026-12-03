@@ -69,9 +69,8 @@ type addressType uint8
 
 // These constants define the various supported address types.
 const (
-	adtChain         addressType = 0
-	adtImport        addressType = 1 // not iota as they need to be stable for db
-	adtTaprootScript addressType = 2
+	adtChain  addressType = 0
+	adtImport addressType = 1 // not iota as they need to be stable for db
 )
 
 // accountType represents a type of address stored in the database.
@@ -126,27 +125,6 @@ type dbImportedAddressRow struct {
 	dbAddressRow
 	encryptedPubKey  []byte
 	encryptedPrivKey []byte
-}
-
-// dbWitnessScriptAddressRow houses additional information stored about a
-// witness script address in the database.
-type dbWitnessScriptAddressRow struct {
-	dbAddressRow
-
-	// witnessVersion is the version of the witness script.
-	witnessVersion byte
-
-	// isSecretScript denotes whether the script is considered to be
-	// "secret" and encrypted with the script encryption key or "public" and
-	// therefore only encrypted with the public encryption key.
-	isSecretScript bool
-	encryptedHash  []byte
-
-	// encryptedScript is the actual payload of the script address and
-	// represents the script itself. The encoding of the script is up to the
-	// actual implementation, it is not parsed or interpreted in any way by
-	// the database code. So it can be a plain script or a TLV encoded MAST.
-	encryptedScript []byte
 }
 
 // Key names for various database fields.
@@ -858,6 +836,49 @@ func checkAccountTypes(ns walletdb.ReadBucket, scope *KeyScope) error {
 	})
 }
 
+// checkImportedAddressTypes returns an error with the ErrUnsupportedAddressType code if the address index of the
+// imported account of the passed scope holds an address row of a type other than adtChain or adtImport.
+func checkImportedAddressTypes(ns walletdb.ReadBucket, scope *KeyScope) error {
+	scopedBucket, err := fetchReadScopeBucket(ns, scope)
+	if err != nil {
+		return err
+	}
+
+	// The index bucket of an account is created along with the first address stored for it.
+	idxBucket := scopedBucket.NestedReadBucket(addrAcctIdxBucketName).
+		NestedReadBucket(uint32ToBytes(ImportedAddrAccount))
+	if idxBucket == nil {
+		return nil
+	}
+
+	addrBucket := scopedBucket.NestedReadBucket(addrBucketName)
+	return idxBucket.ForEach(func(k, v []byte) error {
+		// Skip buckets.
+		if v == nil {
+			return nil
+		}
+
+		// The index is keyed by the same address hash as the address rows.
+		serializedRow := addrBucket.Get(k)
+		if serializedRow == nil {
+			return nil
+		}
+
+		row, err := deserializeAddressRow(serializedRow)
+		if err != nil {
+			return err
+		}
+		switch row.addrType {
+		case adtChain, adtImport:
+			return nil
+		}
+
+		str := fmt.Sprintf("address with hash %x in the imported account of scope %v has unsupported address "+
+			"type %d", k, scope, row.addrType)
+		return managerError(ErrUnsupportedAddressType, str, nil)
+	})
+}
+
 // fetchLastAccount retrieves the last account from the database.
 // If no accounts, returns twos-complement representation of -1, so that the next account is zero
 func fetchLastAccount(ns walletdb.ReadBucket, scope *KeyScope) (uint32, error) {
@@ -1295,74 +1316,6 @@ func serializeImportedAddress(encryptedPubKey, encryptedPrivKey []byte) []byte {
 	return rawData
 }
 
-// deserializeWitnessScriptAddress deserializes the raw data from the passed
-// address row as a witness script address.
-func deserializeWitnessScriptAddress(
-	row *dbAddressRow) (*dbWitnessScriptAddressRow, error) {
-
-	// The serialized witness script address raw data format is:
-	//   <witness_version><is_secret_script><encscripthashlen>
-	//   <encscripthash><encscriptlen><encscript>
-	//
-	// 1 byte witness version + 1 byte boolean + 4 bytes encrypted script
-	// hash len + encrypted script hash + 4 bytes encrypted script len +
-	// encrypted script
-	const minLength = 1 + 1 + 4 + 4
-
-	// Given the above, the length of the entry must be at a minimum
-	// the constant value sizes.
-	if len(row.rawData) < minLength {
-		str := "malformed serialized witness script address"
-		return nil, managerError(ErrDatabase, str, nil)
-	}
-
-	retRow := dbWitnessScriptAddressRow{
-		dbAddressRow:   *row,
-		witnessVersion: row.rawData[0],
-		isSecretScript: row.rawData[1] == 1,
-	}
-
-	hashLen := binary.LittleEndian.Uint32(row.rawData[2:6])
-	retRow.encryptedHash = make([]byte, hashLen)
-	copy(retRow.encryptedHash, row.rawData[6:6+hashLen])
-	offset := 6 + hashLen
-	scriptLen := binary.LittleEndian.Uint32(row.rawData[offset : offset+4])
-	offset += 4
-	retRow.encryptedScript = make([]byte, scriptLen)
-	copy(retRow.encryptedScript, row.rawData[offset:offset+scriptLen])
-
-	return &retRow, nil
-}
-
-// serializeWitnessScriptAddress returns the serialization of the raw data field
-// for a witness script address.
-func serializeWitnessScriptAddress(witnessVersion uint8, isSecretScript bool,
-	encryptedHash, encryptedScript []byte) []byte {
-
-	// The serialized witness script address raw data format is:
-	//   <witness_version><is_secret_script><encscripthashlen>
-	//   <encscripthash><encscriptlen><encscript>
-	//
-	// 1 byte witness version + 1 byte boolean + 4 bytes encrypted script
-	// hash len + encrypted script hash + 4 bytes encrypted script len +
-	// encrypted script
-
-	hashLen := uint32(len(encryptedHash))
-	scriptLen := uint32(len(encryptedScript))
-	rawData := make([]byte, 10+hashLen+scriptLen)
-	rawData[0] = witnessVersion
-	if isSecretScript {
-		rawData[1] = 1
-	}
-	binary.LittleEndian.PutUint32(rawData[2:6], hashLen)
-	copy(rawData[6:6+hashLen], encryptedHash)
-	offset := 6 + hashLen
-	binary.LittleEndian.PutUint32(rawData[offset:offset+4], scriptLen)
-	offset += 4
-	copy(rawData[offset:offset+scriptLen], encryptedScript)
-	return rawData
-}
-
 // fetchAddressByHash loads address information for the provided address hash
 // from the database.  The returned value is one of the address rows for the
 // specific address type.  The caller should use type assertions to ascertain
@@ -1394,11 +1347,6 @@ func fetchAddressByHash(ns walletdb.ReadBucket, scope *KeyScope,
 		return deserializeChainedAddress(row)
 	case adtImport:
 		return deserializeImportedAddress(row)
-	case adtTaprootScript:
-		// A taproot script address is just a normal script address that
-		// TLV encodes more stuff in the raw script part. But in the
-		// database we store the same fields.
-		return deserializeWitnessScriptAddress(row)
 	}
 
 	str := fmt.Sprintf("unsupported address type '%d'", row.addrType)
@@ -1567,30 +1515,6 @@ func putImportedAddress(ns walletdb.ReadWriteBucket, scope *KeyScope,
 		rawData:    rawData,
 	}
 	return putAddress(ns, scope, addressID, &addrRow)
-}
-
-// putWitnessScriptAddress stores the provided witness script address
-// information to the database.
-func putWitnessScriptAddress(ns walletdb.ReadWriteBucket, scope *KeyScope,
-	addressID []byte, account uint32, status syncStatus,
-	isSecretScript bool, encryptedHash, encryptedScript []byte) error {
-
-	rawData := serializeWitnessScriptAddress(
-		witnessVersionV1, isSecretScript, encryptedHash, encryptedScript,
-	)
-
-	addrRow := dbAddressRow{
-		addrType:   adtTaprootScript,
-		account:    account,
-		addTime:    uint64(time.Now().Unix()),
-		syncStatus: status,
-		rawData:    rawData,
-	}
-	if err := putAddress(ns, scope, addressID, &addrRow); err != nil {
-		return err
-	}
-
-	return nil
 }
 
 // existsAddress returns whether or not the address id exists in the database.

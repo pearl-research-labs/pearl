@@ -40,6 +40,7 @@ func TestErrorCodeStringer(t *testing.T) {
 		{waddrmgr.ErrCallBackBreak, "ErrCallBackBreak"},
 		{waddrmgr.ErrEmptyPassphrase, "ErrEmptyPassphrase"},
 		{waddrmgr.ErrUnsupportedAccountType, "ErrUnsupportedAccountType"},
+		{waddrmgr.ErrUnsupportedAddressType, "ErrUnsupportedAddressType"},
 		{0xffff, "Unknown ErrorCode (65535)"},
 	}
 	t.Logf("Running %d tests", len(tests))

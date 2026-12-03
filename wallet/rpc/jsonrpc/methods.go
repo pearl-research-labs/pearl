@@ -1764,10 +1764,6 @@ func validateAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		return result, nil
 	}
 
-	// We could put whether or not the address is a script here,
-	// by checking the type of "addr", however, the reference
-	// implementation only puts that information if the script is
-	// "ismine", and we follow that behaviour.
 	result.Address = addr.EncodeAddress()
 	result.IsValid = true
 
@@ -1791,39 +1787,9 @@ func validateAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	}
 	result.Account = acctName
 
-	switch ma := ainfo.(type) {
-	case waddrmgr.ManagedPubKeyAddress:
+	if ma, ok := ainfo.(waddrmgr.ManagedPubKeyAddress); ok {
 		result.IsCompressed = ma.Compressed()
 		result.PubKey = ma.ExportPubKey()
-
-	case waddrmgr.ManagedScriptAddress:
-		result.IsScript = true
-
-		// The script is only available if the manager is unlocked, so
-		// just break out now if there is an error.
-		script, err := ma.Script()
-		if err != nil {
-			break
-		}
-		result.Hex = hex.EncodeToString(script)
-
-		// This typically shouldn't fail unless an invalid script was
-		// imported.  However, if it fails for any reason, there is no
-		// further information available, so just set the script type
-		// a non-standard and break out now.
-		class, addrs, _, err := txscript.ExtractPkScriptAddrs(
-			script, w.ChainParams())
-		if err != nil {
-			result.Script = txscript.NonStandardTy.String()
-			break
-		}
-
-		addrStrings := make([]string, len(addrs))
-		for i, a := range addrs {
-			addrStrings[i] = a.EncodeAddress()
-		}
-		result.Addresses = addrStrings
-		result.Script = class.String()
 	}
 
 	return result, nil

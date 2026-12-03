@@ -32,13 +32,14 @@ not hard code a password which allows any attacker who gets a copy of your
 address manager database to access your effectively plain text extended public
 keys.
 
-Each master key in turn protects the three real encryption keys (called crypto
-keys) for public, private, and script data.  Some examples include payment
-addresses, extended hd keys, and scripts associated with pay-to-script-hash
-addresses.  This scheme makes changing passphrases more efficient since only the
-crypto keys need to be re-encrypted versus every single piece of information
-(which is what is needed for *rekeying*).  This results in a fully encrypted
-database where access to it does not compromise address, key, or script privacy.
+Each master key in turn protects the real encryption keys (called crypto keys)
+for public and private data.  Some examples include payment addresses and
+extended hd keys.  A third crypto key, for script data, is created and stored as
+part of the database layout, but no data is encrypted with it.  This scheme
+makes changing passphrases more efficient since only the crypto keys need to be
+re-encrypted versus every single piece of information (which is what is needed
+for *rekeying*).  This results in a fully encrypted database where access to it
+does not compromise address or key privacy.
 This differs from the handling by other wallets at the time of this writing in
 that they divulge your addresses, and worse, some even expose the chain code
 which can be used by the attacker to know all future addresses that will be
@@ -46,11 +47,11 @@ used.
 
 The address manager is also hardened against memory scrapers.  This is
 accomplished by typically having the address manager locked meaning no private
-keys or scripts are in memory.  Unlocking the address manager causes the crypto
-private and script keys to be decrypted and loaded in memory which in turn are
-used to decrypt private keys and scripts on demand.  Relocking the address
-manager actively zeros all private material from memory.  In addition, temp
-private key material used internally is zeroed as soon as it's used.
+keys are in memory.  Unlocking the address manager causes the crypto private key
+to be decrypted and loaded in memory which in turn is used to decrypt private
+keys on demand.  Relocking the address manager actively zeros all private
+material from memory.  In addition, temp private key material used internally is
+zeroed as soon as it's used.
 
 # Locking and Unlocking
 
@@ -86,9 +87,9 @@ memory.
 # Managed Addresses
 
 Each address returned by the address manager satisifies the ManagedAddress
-interface as well as either the ManagedPubKeyAddress or ManagedScriptAddress
-interfaces.  These interfaces provide the means to obtain relevant information
-about the addresses such as their private keys and scripts.
+interface as well as the ManagedPubKeyAddress interface.  These interfaces
+provide the means to obtain relevant information about the addresses such as
+their private keys.
 
 # Chained Addresses
 
@@ -116,13 +117,6 @@ and as a result, this package provides the ability to import existing private
 keys in Wallet Import Format (WIF) and hence the associated public key and
 address.
 
-# Importing Scripts
-
-In order to support pay-to-script-hash transactions, the script must be securely
-stored as it is needed to redeem the transaction.  This can be useful for a
-variety of scenarios, however the most common use is currently multi-signature
-transactions.
-
 # Syncing
 
 The address manager also supports storing and retrieving a block hash and height
@@ -133,8 +127,8 @@ provides the storage as a convenience for the caller.
 # Network
 
 The address manager must be associated with a given network in order to provide
-appropriate addresses and reject imported addresses and scripts which don't
-apply to the associated network.
+appropriate addresses and reject imported addresses which don't apply to the
+associated network.
 
 # Errors
 

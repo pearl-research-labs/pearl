@@ -25,7 +25,7 @@ type BlockStamp struct {
 type syncState struct {
 	// startBlock is the first block that can be safely used to start a
 	// rescan.  It is either the block the manager was created with, or the
-	// earliest block provided with imported addresses or scripts.
+	// earliest block provided with imported addresses.
 	startBlock BlockStamp
 
 	// syncedTo is the current block the addresses in the manager are known

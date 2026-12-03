@@ -1514,7 +1514,7 @@ out:
 		// timer expiring.  Lock the manager here.
 
 		// We can't lock the manager if recovery is active because we use
-		// cryptoKeyPriv and cryptoKeyScript in recovery.
+		// cryptoKeyPriv in recovery.
 		<-w.endRecovery()
 
 		timeout = nil

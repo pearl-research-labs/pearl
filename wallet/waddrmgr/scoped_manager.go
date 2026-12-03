@@ -1,7 +1,6 @@
 package waddrmgr
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"sync"
 
@@ -90,31 +89,6 @@ type ScopedIndex struct {
 // by the target key scope.
 func (k KeyScope) String() string {
 	return fmt.Sprintf("m/%v'/%v'", k.Purpose, k.Coin)
-}
-
-// Identity is a closure that returns the identifier of an address.
-type Identity func() []byte
-
-// ScriptHashIdentity returns the identity closure for a p2sh script.
-func ScriptHashIdentity(script []byte) Identity {
-	return func() []byte {
-		return btcutil.Hash160(script)
-	}
-}
-
-// WitnessScriptHashIdentity returns the identity closure for a p2wsh script.
-func WitnessScriptHashIdentity(script []byte) Identity {
-	return func() []byte {
-		digest := sha256.Sum256(script)
-		return digest[:]
-	}
-}
-
-// TaprootIdentity returns the identity closure for a p2tr script.
-func TaprootIdentity(taprootKey *btcec.PublicKey) Identity {
-	return func() []byte {
-		return schnorr.SerializePubKey(taprootKey)
-	}
 }
 
 // ScopeAddrSchema is the address schema of a particular KeyScope. This will be
@@ -206,7 +180,6 @@ type KeyManagerRoot interface {
 	ChainParams() *chaincfg.Params
 	CryptoKeyPub() EncryptorDecryptor
 	CryptoKeyPriv() EncryptorDecryptor
-	CryptoKeyScript() EncryptorDecryptor
 	FetchScopedKeyManager(scope KeyScope) (*ScopedKeyManager, error)
 	StartBlockHeight() int32
 	SetStartBlock(ns walletdb.ReadWriteBucket, bs *BlockStamp) error
@@ -288,10 +261,7 @@ func (s *ScopedKeyManager) zeroPrivKeys() {
 	}
 
 	for _, ma := range s.addrs {
-		switch addr := ma.(type) {
-		case *managedAddress:
-			addr.lock()
-		case *taprootScriptAddress:
+		if addr, ok := ma.(*managedAddress); ok {
 			addr.lock()
 		}
 	}
@@ -365,12 +335,8 @@ func (s *ScopedKeyManager) Unlock(cryptoKeyPriv EncryptorDecryptor,
 			return managerError(ErrCrypto, str, err)
 		}
 
-		switch a := info.managedAddr.(type) {
-		case *managedAddress:
-			a.privKeyEncrypted = privKeyEncrypted
-			a.privKeyCT = privKeyBytes
-		case *taprootScriptAddress:
-		}
+		info.managedAddr.privKeyEncrypted = privKeyEncrypted
+		info.managedAddr.privKeyCT = privKeyBytes
 
 		// Avoid re-deriving this key on subsequent unlocks.
 		s.deriveOnUnlock[0] = nil
@@ -842,29 +808,6 @@ func (s *ScopedKeyManager) importedAddressRowToManaged(row *dbImportedAddressRow
 	return ma, nil
 }
 
-// taprootScriptAddressRowToManaged returns a new managed address based on
-// taproot script address data loaded from the database.
-func (s *ScopedKeyManager) taprootScriptAddressRowToManaged(
-	row *dbWitnessScriptAddressRow) (ManagedAddress, error) {
-
-	// Use the crypto public key to decrypt the imported script hash.
-	scriptHash, err := s.rootManager.CryptoKeyPub().Decrypt(row.encryptedHash)
-	if err != nil {
-		str := "failed to decrypt imported witness script hash"
-		return nil, managerError(ErrCrypto, str, err)
-	}
-
-	// Only support Taproot script addresses now
-	if row.witnessVersion != witnessVersionV1 {
-		return nil, fmt.Errorf("unsupported witness version %d, only Taproot (v1) supported", row.witnessVersion)
-	}
-
-	return newTaprootScriptAddress(
-		s, row.account, scriptHash, row.encryptedScript,
-		row.isSecretScript,
-	)
-}
-
 // rowInterfaceToManaged returns a new managed address based on the given
 // address data loaded from the database. It will automatically select the
 // appropriate type.
@@ -879,9 +822,6 @@ func (s *ScopedKeyManager) rowInterfaceToManaged(ns walletdb.ReadBucket,
 
 	case *dbImportedAddressRow:
 		return s.importedAddressRowToManaged(row)
-
-	case *dbWitnessScriptAddressRow:
-		return s.taprootScriptAddressRowToManaged(row)
 	}
 
 	str := fmt.Sprintf("unsupported address type %T", rowInterface)
@@ -939,9 +879,7 @@ func (s *ScopedKeyManager) existsAddress(ns walletdb.ReadBucket, addressID []byt
 // Address returns a managed address given the passed address if it is known to
 // the address manager.  A managed address differs from the passed address in
 // that it also potentially contains extra information needed to sign
-// transactions such as the associated private key for pay-to-pubkey and
-// pay-to-pubkey-hash addresses and the script associated with
-// pay-to-script-hash addresses.
+// transactions such as the associated private key.
 func (s *ScopedKeyManager) Address(ns walletdb.ReadBucket,
 	address btcutil.Address) (ManagedAddress, error) {
 
@@ -1111,34 +1049,12 @@ func (s *ScopedKeyManager) nextAddresses(ns walletdb.ReadWriteBucket,
 		ma := info.managedAddr
 		addressID := ma.Address().ScriptAddress()
 
-		switch a := ma.(type) {
-		case *managedAddress:
-			err := putChainedAddress(
-				ns, &s.scope, addressID, account, ssFull,
-				info.branch, info.index, adtChain,
-			)
-			if err != nil {
-				return nil, maybeConvertDbError(err)
-			}
-
-		case *taprootScriptAddress:
-			encryptedHash, err := s.rootManager.CryptoKeyPub().Encrypt(
-				a.AddrHash(),
-			)
-			if err != nil {
-				str := fmt.Sprintf("failed to encrypt script hash %x",
-					a.AddrHash())
-				return nil, managerError(ErrCrypto, str, err)
-			}
-
-			err = putWitnessScriptAddress(
-				ns, &s.scope, a.AddrHash(), ImportedAddrAccount,
-				ssNone, a.isSecretScript, encryptedHash, a.scriptEncrypted,
-			)
-			if err != nil {
-				return nil, maybeConvertDbError(err)
-			}
-
+		err := putChainedAddress(
+			ns, &s.scope, addressID, account, ssFull,
+			info.branch, info.index, adtChain,
+		)
+		if err != nil {
+			return nil, maybeConvertDbError(err)
 		}
 
 		// Now that we've written the address, we'll read it back from
@@ -1338,30 +1254,12 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 		ma := info.managedAddr
 		addressID := ma.Address().ScriptAddress()
 
-		switch a := ma.(type) {
-		case *managedAddress:
-			err := putChainedAddress(
-				ns, &s.scope, addressID, account, ssFull,
-				info.branch, info.index, adtChain,
-			)
-			if err != nil {
-				return maybeConvertDbError(err)
-			}
-		case *taprootScriptAddress:
-			encryptedHash, err := s.rootManager.CryptoKeyPub().Encrypt(a.AddrHash())
-			if err != nil {
-				str := fmt.Sprintf("failed to encrypt script hash %x",
-					a.AddrHash())
-				return managerError(ErrCrypto, str, err)
-			}
-
-			err = putWitnessScriptAddress(
-				ns, &s.scope, a.AddrHash(), ImportedAddrAccount,
-				ssNone, a.isSecretScript, encryptedHash, a.scriptEncrypted,
-			)
-			if err != nil {
-				return maybeConvertDbError(err)
-			}
+		err := putChainedAddress(
+			ns, &s.scope, addressID, account, ssFull,
+			info.branch, info.index, adtChain,
+		)
+		if err != nil {
+			return maybeConvertDbError(err)
 		}
 	}
 
@@ -1932,139 +1830,6 @@ func (s *ScopedKeyManager) toImportedPublicManagedAddress(
 	// Add the new managed address to the cache of recent addresses and
 	// return it.
 	s.addrs[addrKey(managedAddr.Address().ScriptAddress())] = managedAddr
-	return managedAddr, nil
-}
-
-// ImportTaprootScript imports a user-provided taproot script into the address
-// manager. The imported script will act as a pay-to-taproot address.
-func (s *ScopedKeyManager) ImportTaprootScript(ns walletdb.ReadWriteBucket,
-	tapscript *Tapscript, bs *BlockStamp, witnessVersion byte,
-	isSecretScript bool) (ManagedTaprootScriptAddress, error) {
-
-	// Make sure we have everything we need to calculate the script root and
-	// tweak the taproot key.
-	taprootKey, err := tapscript.TaprootKey()
-	if err != nil {
-		return nil, fmt.Errorf("error calculating script root: %w", err)
-	}
-
-	script, err := tlvEncodeTaprootScript(tapscript)
-	if err != nil {
-		return nil, fmt.Errorf("error encoding taproot script: %w", err)
-	}
-
-	managedAddr, err := s.importScriptAddress(
-		ns, TaprootIdentity(taprootKey), script, bs,
-		TaprootScript, witnessVersionV1, isSecretScript,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	// We know this is a taproot address at this point.
-	return managedAddr.(ManagedTaprootScriptAddress), nil
-}
-
-// importScriptAddress imports a new pay-to-script or pay-to-witness-script
-// address.
-func (s *ScopedKeyManager) importScriptAddress(ns walletdb.ReadWriteBucket,
-	identity Identity, script []byte, bs *BlockStamp, addrType AddressType,
-	witnessVersion byte, isSecretScript bool) (ManagedScriptAddress,
-	error) {
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	// The manager must be unlocked to encrypt the imported script.
-	if isSecretScript && s.rootManager.IsLocked() {
-		return nil, managerError(ErrLocked, errLocked, nil)
-	}
-
-	// A secret script can only be used with a non-watch only manager. If
-	// a wallet is watch-only then the script must be encrypted with the
-	// public encryption key.
-	if isSecretScript && s.rootManager.WatchOnly() {
-		return nil, managerError(ErrWatchingOnly, errWatchingOnly, nil)
-	}
-
-	// Prevent duplicates.
-	scriptIdent := identity()
-	alreadyExists := s.existsAddress(ns, scriptIdent)
-	if alreadyExists {
-		str := fmt.Sprintf("address for script hash/key %x already "+
-			"exists", scriptIdent)
-		return nil, managerError(ErrDuplicateAddress, str, nil)
-	}
-
-	// Encrypt the script hash/key using the crypto public key, so it is
-	// accessible when the address manager is locked or watching-only.
-	encryptedHash, err := s.rootManager.CryptoKeyPub().Encrypt(scriptIdent)
-	if err != nil {
-		str := fmt.Sprintf("failed to encrypt script hash/key %x",
-			scriptIdent)
-		return nil, managerError(ErrCrypto, str, err)
-	}
-
-	// If a key isn't considered to be "secret", we encrypt it with the
-	// public key, so we can create script addresses that also work in
-	// watch-only mode.
-	cryptoKey := s.rootManager.CryptoKeyScript()
-	if !isSecretScript {
-		cryptoKey = s.rootManager.CryptoKeyPub()
-	}
-
-	// Encrypt the script for storage in database using the selected crypto
-	// key.
-	encryptedScript, err := cryptoKey.Encrypt(script)
-	if err != nil {
-		str := fmt.Sprintf("failed to encrypt script for %x",
-			scriptIdent)
-		return nil, managerError(ErrCrypto, str, err)
-	}
-
-	// Save the new imported address to the db.
-	switch addrType {
-	case TaprootScript:
-		if err := putWitnessScriptAddress(
-			ns, &s.scope, scriptIdent, ImportedAddrAccount, ssNone,
-			isSecretScript, encryptedHash, encryptedScript); err != nil {
-			return nil, maybeConvertDbError(err)
-		}
-
-	default:
-		return nil, fmt.Errorf("legacy script address type %v not supported, "+
-			"only SegWit script addresses are supported", addrType)
-	}
-
-	// Only support Taproot script addresses now.
-	if witnessVersion != witnessVersionV1 {
-		return nil, fmt.Errorf("unsupported witness version %d, only Taproot (v1) supported", witnessVersion)
-	}
-
-	managedAddr, err := newTaprootScriptAddress(
-		s, ImportedAddrAccount, scriptIdent, encryptedScript,
-		isSecretScript,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	// Even if the script is secret, we are currently unlocked, so we keep a
-	// clear text copy of the script around to avoid decrypting it on each
-	// access.
-	if cts, ok := managedAddr.(clearTextScriptSetter); ok {
-		cts.setClearTextScript(script)
-	}
-
-	// Add the new managed address to the cache of recent addresses and
-	// return it.
-	s.addrs[addrKey(scriptIdent)] = managedAddr
-
-	// Update the start block if the imported address is earlier.
-	if err := s.rootManager.SetStartBlock(ns, bs); err != nil {
-		return nil, err
-	}
-
 	return managedAddr, nil
 }
 

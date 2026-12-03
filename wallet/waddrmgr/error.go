@@ -147,6 +147,10 @@ const (
 	// ErrUnsupportedAccountType indicates that the database holds an account of a type this address manager
 	// does not support.
 	ErrUnsupportedAccountType
+
+	// ErrUnsupportedAddressType indicates that the database holds an address of a type this address manager
+	// does not support.
+	ErrUnsupportedAddressType
 )
 
 // Map of ErrorCode values back to their constant names for pretty printing.
@@ -175,6 +179,7 @@ var errorCodeStrings = map[ErrorCode]string{
 	ErrScopeNotFound:          "ErrScopeNotFound",
 	ErrAccountNotCached:       "ErrAccountNotCached",
 	ErrUnsupportedAccountType: "ErrUnsupportedAccountType",
+	ErrUnsupportedAddressType: "ErrUnsupportedAddressType",
 }
 
 // String returns the ErrorCode as a human-readable name.
