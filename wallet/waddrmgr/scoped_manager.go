@@ -2,7 +2,6 @@ package waddrmgr
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"sync"
 
@@ -12,32 +11,9 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/txscript"
-	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/spv/cache/lru"
 	"github.com/pearl-research-labs/pearl/wallet/internal/zero"
-	"github.com/pearl-research-labs/pearl/wallet/netparams"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
-)
-
-// HDVersion represents the different supported schemes of hierarchical
-// derivation.
-type HDVersion uint32
-
-const (
-	// SLIP-132 does not define version bytes for BIP-86 (Taproot)
-	// extended keys, so Pearl reuses BIP-84's `zpub`/`vpub` codepoints
-	// for its account-level Taproot xpubs.
-	//
-	// TODO Or: revisit if a SLIP-132 codepoint is standardized for
-	// BIP-86, or register a Pearl-specific codepoint.
-
-	// HDVersionMainNetBIP0086 is the HDVersion for BIP-0086 on the main
-	// network.
-	HDVersionMainNetBIP0086 HDVersion = 0x04b24746 // zpub
-
-	// HDVersionTestNetBIP0086 is the HDVersion for BIP-0086 on the test
-	// network.
-	HDVersionTestNetBIP0086 HDVersion = 0x045f1cf6 // vpub
 )
 
 const (
@@ -415,30 +391,6 @@ func (s *ScopedKeyManager) Close() {
 	s.zeroSensitivePublicData()
 }
 
-// ConvertToWatchingOnly removes all encrypted private key material from this
-// scoped manager's in-memory state. This is called during wallet conversion to
-// watching-only mode.
-func (s *ScopedKeyManager) ConvertToWatchingOnly() {
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	for _, acctInfo := range s.acctInfo {
-		zero.Bytes(acctInfo.acctKeyEncrypted)
-		acctInfo.acctKeyEncrypted = nil
-	}
-
-	for _, ma := range s.addrs {
-		switch addr := ma.(type) {
-		case *managedAddress:
-			zero.Bytes(addr.privKeyEncrypted)
-			addr.privKeyEncrypted = nil
-		case *taprootScriptAddress:
-			zero.Bytes(addr.scriptEncrypted)
-			addr.scriptEncrypted = nil
-		}
-	}
-}
-
 // keyToManaged returns a new managed address for the provided derived key and
 // its derivation path which consists of the account, branch, and index.
 //
@@ -449,11 +401,9 @@ func (s *ScopedKeyManager) keyToManaged(derivedKey *hdkeychain.ExtendedKey,
 	derivationPath DerivationPath, acctInfo *accountInfo) (
 	ManagedAddress, error) {
 
-	// Choose the appropriate type of address to derive since it's possible
-	// for a watch-only account to have a different schema from the
-	// manager's.
+	// Choose the type of address to derive for the branch.
 	internal := derivationPath.Branch == InternalBranch
-	addrType := s.accountAddrType(acctInfo, internal)
+	addrType := s.branchAddrType(internal)
 
 	// Create a new managed address based on the public or private key
 	// depending on whether the passed key is private.  Also, zero the key
@@ -562,7 +512,6 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 	case *dbDefaultAccountRow:
 		acctInfo = &accountInfo{
 			acctName:          row.name,
-			acctType:          row.acctType,
 			acctKeyEncrypted:  row.privKeyEncrypted,
 			nextExternalIndex: row.nextExternalIndex,
 			nextInternalIndex: row.nextInternalIndex,
@@ -591,29 +540,6 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 				return nil, managerError(ErrCrypto, str, err)
 			}
 		}
-
-	case *dbWatchOnlyAccountRow:
-		acctInfo = &accountInfo{
-			acctName:             row.name,
-			acctType:             row.acctType,
-			nextExternalIndex:    row.nextExternalIndex,
-			nextInternalIndex:    row.nextInternalIndex,
-			addrSchema:           row.addrSchema,
-			masterKeyFingerprint: row.masterKeyFingerprint,
-		}
-
-		// Use the crypto public key to decrypt the account public
-		// extended key.
-		acctInfo.acctKeyPub, err = decryptKey(
-			s.rootManager.CryptoKeyPub(), row.pubKeyEncrypted,
-		)
-		if err != nil {
-			str := fmt.Sprintf("failed to decrypt public key for "+
-				"account %d", account)
-			return nil, managerError(ErrCrypto, str, err)
-		}
-
-		hasPrivateKey = false
 
 	default:
 		str := fmt.Sprintf("unsupported account type %T", row)
@@ -700,28 +626,9 @@ func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 		props.AccountName = acctInfo.acctName
 		props.ExternalKeyCount = acctInfo.nextExternalIndex
 		props.InternalKeyCount = acctInfo.nextInternalIndex
-		props.AccountPubKey = acctInfo.acctKeyPub
 		props.MasterKeyFingerprint = acctInfo.masterKeyFingerprint
 		props.IsWatchOnly = s.rootManager.WatchOnly() ||
 			acctInfo.acctKeyPriv == nil
-		props.AddrSchema = acctInfo.addrSchema
-
-		// Export the account public key with the correct version
-		// corresponding to the manager's key scope for non-watch-only
-		// accounts. This isn't done for watch-only accounts to maintain
-		// the account public key consistent with what the caller
-		// provided. Note that his is only done for the default key
-		// scopes, as we only know the HD versions for those.
-		isDefaultKeyScope := IsDefaultScope(s.scope)
-		if acctInfo.acctType == accountDefault && isDefaultKeyScope {
-			props.AccountPubKey, err = s.cloneKeyWithVersion(
-				acctInfo.acctKeyPub,
-			)
-			if err != nil {
-				return nil, fmt.Errorf("failed to retrieve "+
-					"account public key: %w", err)
-			}
-		}
 	} else {
 		props.AccountName = ImportedAddrAccountName // reserved, nonchangable
 		props.IsWatchOnly = s.rootManager.WatchOnly()
@@ -1071,21 +978,13 @@ func (s *ScopedKeyManager) AddrAccount(ns walletdb.ReadBucket,
 	return account, nil
 }
 
-// accountAddrType determines the type of address that should be generated for
-// an account based on whether it's an internal address or not.
-func (s *ScopedKeyManager) accountAddrType(acctInfo *accountInfo,
-	internal bool) AddressType {
-
-	// If the account has a custom address schema, use it.
-	addrSchema := s.addrSchema
-	if acctInfo.addrSchema != nil {
-		addrSchema = *acctInfo.addrSchema
-	}
-
+// branchAddrType determines the type of address that should be generated based
+// on whether it's an internal address or not, using the manager's address schema.
+func (s *ScopedKeyManager) branchAddrType(internal bool) AddressType {
 	if internal {
-		return addrSchema.InternalAddrType
+		return s.addrSchema.InternalAddrType
 	}
-	return addrSchema.ExternalAddrType
+	return s.addrSchema.ExternalAddrType
 }
 
 // nextAddresses returns the specified number of next chained address from the
@@ -1119,10 +1018,8 @@ func (s *ScopedKeyManager) nextAddresses(ns walletdb.ReadWriteBucket,
 		nextIndex = acctInfo.nextInternalIndex
 	}
 
-	// Choose the appropriate type of address to derive since it's possible
-	// for a watch-only account to have a different schema from the
-	// manager's.
-	addrType := s.accountAddrType(acctInfo, internal)
+	// Choose the type of address to derive for the branch.
+	addrType := s.branchAddrType(internal)
 
 	// Ensure the requested number of addresses doesn't exceed the maximum
 	// allowed for this account.
@@ -1343,10 +1240,8 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 		nextIndex = acctInfo.nextInternalIndex
 	}
 
-	// Choose the appropriate type of address to derive since it's possible
-	// for a watch-only account to have a different schema from the
-	// manager's.
-	addrType := s.accountAddrType(acctInfo, internal)
+	// Choose the type of address to derive for the branch.
+	addrType := s.branchAddrType(internal)
 
 	// If the last index requested is already lower than the next index, we
 	// can return early.
@@ -1659,36 +1554,6 @@ func (s *ScopedKeyManager) NewRawAccount(ns walletdb.ReadWriteBucket, number uin
 	return s.newAccount(ns, number, name)
 }
 
-// NewRawAccountWatchingOnly creates a new watching only account for the scoped
-// manager. This method differs from the NewAccountWatchingOnly method in that
-// this method takes the account number *directly*, rather than taking a string
-// name for the account, then mapping that to the next highest account number.
-//
-// The master key fingerprint denotes the fingerprint of the root key
-// corresponding to the account public key (also known as the key with
-// derivation path m/). This may be required by some hardware wallets for proper
-// identification and signing.
-//
-// An optional address schema may also be provided to override the
-// ScopedKeyManager's address schema. This will affect all addresses derived
-// from the account.
-func (s *ScopedKeyManager) NewRawAccountWatchingOnly(
-	ns walletdb.ReadWriteBucket, number uint32,
-	pubKey *hdkeychain.ExtendedKey, masterKeyFingerprint uint32,
-	addrSchema *ScopeAddrSchema) error {
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	// As this is an ad hoc account that may not follow our normal linear
-	// derivation, we'll create a new name for this account based off of
-	// the account number.
-	name := fmt.Sprintf("act:%v", number)
-	return s.newAccountWatchingOnly(
-		ns, number, name, pubKey, masterKeyFingerprint, addrSchema,
-	)
-}
-
 // NewAccount creates and returns a new account stored in the manager based on
 // the given account name.  If an account with the same name already exists,
 // ErrDuplicateAccount will be returned.  Since creating a new account requires
@@ -1806,95 +1671,6 @@ func (s *ScopedKeyManager) newAccount(ns walletdb.ReadWriteBucket,
 	return putLastAccount(ns, &s.scope, account)
 }
 
-// NewAccountWatchingOnly is similar to NewAccount, but for watch-only wallets.
-//
-// The master key fingerprint denotes the fingerprint of the root key
-// corresponding to the account public key (also known as the key with
-// derivation path m/). This may be required by some hardware wallets for proper
-// identification and signing.
-//
-// An optional address schema may also be provided to override the
-// ScopedKeyManager's address schema. This will affect all addresses derived
-// from the account.
-func (s *ScopedKeyManager) NewAccountWatchingOnly(ns walletdb.ReadWriteBucket,
-	name string, pubKey *hdkeychain.ExtendedKey, masterKeyFingerprint uint32,
-	addrSchema *ScopeAddrSchema) (uint32, error) {
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	// Fetch latest account, and create a new account in the same
-	// transaction Fetch the latest account number to generate the next
-	// account number
-	account, err := fetchLastAccount(ns, &s.scope)
-	if err != nil {
-		return 0, err
-	}
-	account++
-
-	// With the name validated, we'll create a new account for the new
-	// contiguous account.
-	err = s.newAccountWatchingOnly(
-		ns, account, name, pubKey, masterKeyFingerprint, addrSchema,
-	)
-	if err != nil {
-		return 0, err
-	}
-
-	return account, nil
-}
-
-// newAccountWatchingOnly is similar to newAccount, but for watching-only wallets.
-//
-// The master key fingerprint denotes the fingerprint of the root key
-// corresponding to the account public key (also known as the key with
-// derivation path m/). This may be required by some hardware wallets for proper
-// identification and signing.
-//
-// An optional address schema may also be provided to override the
-// ScopedKeyManager's address schema. This will affect all addresses derived
-// from the account.
-//
-// NOTE: This function MUST be called with the manager lock held for writes.
-func (s *ScopedKeyManager) newAccountWatchingOnly(ns walletdb.ReadWriteBucket,
-	account uint32, name string, pubKey *hdkeychain.ExtendedKey,
-	masterKeyFingerprint uint32, addrSchema *ScopeAddrSchema) error {
-
-	// Validate the account name.
-	if err := ValidateAccountName(name); err != nil {
-		return err
-	}
-
-	// Check that account with the same name does not exist
-	_, err := s.lookupAccount(ns, name)
-	if err == nil {
-		str := "account with the same name already exists"
-		return managerError(ErrDuplicateAccount, str, err)
-	}
-
-	// Encrypt the default account keys with the associated crypto keys.
-	acctPubEnc, err := s.rootManager.CryptoKeyPub().Encrypt(
-		[]byte(pubKey.String()),
-	)
-	if err != nil {
-		str := "failed to encrypt public key for account"
-		return managerError(ErrCrypto, str, err)
-	}
-
-	// We have the encrypted account extended keys, so save them to the
-	// database
-	err = putWatchOnlyAccountInfo(
-		ns, &s.scope, account, acctPubEnc, masterKeyFingerprint, 0, 0,
-		name, addrSchema,
-	)
-	if err != nil {
-		return err
-	}
-
-	// Save last account metadata
-	return putLastAccount(ns, &s.scope, account)
-}
-
 // RenameAccount renames an account stored in the manager based on the given
 // account number with the given name.  If an account with the same name
 // already exists, ErrDuplicateAccount will be returned.
@@ -1943,21 +1719,6 @@ func (s *ScopedKeyManager) RenameAccount(ns walletdb.ReadWriteBucket,
 			ns, &s.scope, account, row.pubKeyEncrypted,
 			row.privKeyEncrypted, row.nextExternalIndex,
 			row.nextInternalIndex, name,
-		)
-		if err != nil {
-			return err
-		}
-
-	case *dbWatchOnlyAccountRow:
-		// Remove the old name key from the account name index.
-		if err = deleteAccountNameIndex(ns, &s.scope, row.name); err != nil {
-			return err
-		}
-
-		err = putWatchOnlyAccountInfo(
-			ns, &s.scope, account, row.pubKeyEncrypted,
-			row.masterKeyFingerprint, row.nextExternalIndex,
-			row.nextInternalIndex, name, row.addrSchema,
 		)
 		if err != nil {
 			return err
@@ -2474,37 +2235,6 @@ func (s *ScopedKeyManager) IsWatchOnlyAccount(ns walletdb.ReadBucket,
 	}
 
 	return acctInfo.acctKeyPriv == nil, nil
-}
-
-// cloneKeyWithVersion clones an extended key to use the version corresponding
-// to the manager's key scope. This should only be used for non-watch-only
-// accounts as they are stored within the database using the legacy BIP-0044
-// version by default.
-func (s *ScopedKeyManager) cloneKeyWithVersion(key *hdkeychain.ExtendedKey) (
-	*hdkeychain.ExtendedKey, error) {
-	if s.scope != KeyScopeBIP0086 {
-		return nil, fmt.Errorf("unsupported scope %v", s.scope)
-	}
-
-	// Determine the appropriate version based on the current network.
-	var version HDVersion
-	net := s.rootManager.ChainParams().Net
-	switch net {
-	case wire.MainNet:
-		version = HDVersionMainNetBIP0086
-
-	case wire.RegTest, wire.TestNet, wire.TestNet2, wire.SimNet,
-		netparams.SigNetWire(s.rootManager.ChainParams()):
-		version = HDVersionTestNetBIP0086
-
-	default:
-		return nil, fmt.Errorf("unsupported net %v", net)
-	}
-
-	var versionBytes [4]byte
-	binary.BigEndian.PutUint32(versionBytes[:], uint32(version))
-
-	return key.CloneWithVersion(versionBytes[:])
 }
 
 // InvalidateAccountCache invalidates the cache for the given account, forcing a

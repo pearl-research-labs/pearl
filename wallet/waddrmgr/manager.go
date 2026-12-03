@@ -146,8 +146,6 @@ type addrKey string
 type accountInfo struct {
 	acctName string
 
-	acctType accountType
-
 	// The account key is used to derive the branches which in turn derive
 	// the internal and external addresses.  The accountKeyPriv will be nil
 	// when the address manager is locked.
@@ -164,12 +162,6 @@ type accountInfo struct {
 	// intended for internal wallet use such as change addresses.
 	nextInternalIndex uint32
 	lastInternalAddr  ManagedAddress
-
-	// addrSchema serves as a way for an account to override its
-	// corresponding address schema with a custom one. For example, this
-	// could be used to import accounts that use the traditional BIP-0049
-	// derivation scheme into our KeyScopeBIP-0049Plus manager.
-	addrSchema *ScopeAddrSchema
 
 	// masterKeyFingerprint represents the fingerprint of the root key
 	// corresponding to the master public key (also known as the key with
@@ -199,12 +191,6 @@ type AccountProperties struct {
 	// account.
 	ImportedKeyCount uint32
 
-	// AccountPubKey is the account's public key that can be used to
-	// derive any address relevant to said account.
-	//
-	// NOTE: This may be nil for imported accounts.
-	AccountPubKey *hdkeychain.ExtendedKey
-
 	// MasterKeyFingerprint represents the fingerprint of the root key
 	// corresponding to the master public key (also known as the key with
 	// derivation path m/). This may be required by some hardware wallets
@@ -217,10 +203,6 @@ type AccountProperties struct {
 	// IsWatchOnly indicates whether the is set up as watch-only, i.e., it
 	// doesn't contain any private key information.
 	IsWatchOnly bool
-
-	// AddrSchema, if non-nil, specifies an address schema override for
-	// address generation only applicable to the account.
-	AddrSchema *ScopeAddrSchema
 }
 
 // unlockDeriveInfo houses the information needed to derive a private key for a
@@ -1062,68 +1044,6 @@ func (m *Manager) ChangePassphrase(ns walletdb.ReadWriteBucket, oldPassphrase,
 	return nil
 }
 
-// ConvertToWatchingOnly converts the current address manager to a locked
-// watching-only address manager.
-//
-// WARNING: This function removes private keys from the existing address manager
-// which means they will no longer be available.  Typically the caller will make
-// a copy of the existing wallet database and modify the copy since otherwise it
-// would mean permanent loss of any imported private keys and scripts.
-//
-// Executing this function on a manager that is already watching-only will have
-// no effect.
-func (m *Manager) ConvertToWatchingOnly(ns walletdb.ReadWriteBucket) error {
-	m.mtx.Lock()
-	defer m.mtx.Unlock()
-
-	// Exit now if the manager is already watching-only.
-	if m.WatchOnly() {
-		return nil
-	}
-
-	var err error
-
-	// Remove all private key material and mark the new database as
-	// watching only.
-	if err := deletePrivateKeys(ns); err != nil {
-		return maybeConvertDbError(err)
-	}
-
-	err = putWatchingOnly(ns, true)
-	if err != nil {
-		return maybeConvertDbError(err)
-	}
-
-	// Lock the manager to remove all clear text private key material from
-	// memory if needed.
-	if !m.IsLocked() {
-		m.lock()
-	}
-
-	// Clear encrypted private key material from each scoped manager.
-	for _, manager := range m.scopedManagers {
-		manager.ConvertToWatchingOnly()
-	}
-
-	// Clear and remove encrypted private and script crypto keys.
-	zero.Bytes(m.cryptoKeyScriptEncrypted)
-	m.cryptoKeyScriptEncrypted = nil
-	m.cryptoKeyScript = nil
-	zero.Bytes(m.cryptoKeyPrivEncrypted)
-	m.cryptoKeyPrivEncrypted = nil
-	m.cryptoKeyPriv = nil
-
-	// The master private key is derived from a passphrase when the manager
-	// is unlocked, so there is no encrypted version to zero.  However,
-	// it is no longer needed, so nil it.
-	m.masterKeyPriv = nil
-
-	// Mark the manager watching-only.
-	m.watchingOnly.Store(true)
-	return nil
-
-}
-
 // IsLocked returns whether or not the address managed is locked.  When it is
 // unlocked, the decryption key needed to decrypt private keys used for signing
 // is in memory.
@@ -1561,6 +1481,11 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 			return err
 		}
 
+		// Every account of the scope must be of a type this manager can load.
+		if err := checkAccountTypes(ns, &scope); err != nil {
+			return err
+		}
+
 		scopedManagers[scope] = &ScopedKeyManager{
 			scope:      scope,
 			addrSchema: *scopeSchema,
@@ -1725,12 +1650,7 @@ func createManagerKeyScope(ns walletdb.ReadWriteBucket,
 // hdkeychain.NewMaster and will be used to create the master root
 // node from which all hierarchical deterministic addresses are
 // derived.  This allows all chained addresses in the address manager
-// to be recovered by using the same seed.
-//
-// If the provided seed value is nil the address manager will be
-// created in watchingOnly mode in which case no default accounts or
-// scoped managers are created - it is up to the caller to create a
-// new one with NewAccountWatchingOnly and NewScopedKeyManager.
+// to be recovered by using the same seed.  A nil root key is rejected.
 //
 // All private and public keys and information are protected by secret
 // keys derived from the provided private and public passphrases.  The
@@ -1750,8 +1670,11 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	chainParams *chaincfg.Params, config *ScryptOptions,
 	birthday time.Time) error {
 
-	// If the seed argument is nil we create in watchingOnly mode.
-	isWatchingOnly := rootKey == nil
+	// The root key is what every account and address is derived from.
+	if rootKey == nil {
+		str := "root key may not be nil"
+		return managerError(ErrKeyChain, str, nil)
+	}
 
 	// Return an error if the manager has already been created in
 	// the given database namespace.
@@ -1761,17 +1684,13 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	}
 
 	// Ensure the private passphrase is not empty.
-	if !isWatchingOnly && len(privPassphrase) == 0 {
+	if len(privPassphrase) == 0 {
 		str := "private passphrase may not be empty"
 		return managerError(ErrEmptyPassphrase, str, nil)
 	}
 
 	// Perform the initial bucket creation and database namespace setup.
-	defaultScopes := map[KeyScope]ScopeAddrSchema{}
-	if !isWatchingOnly {
-		defaultScopes = ScopeAddrMap
-	}
-	if err := createManagerNS(ns, defaultScopes); err != nil {
+	if err := createManagerNS(ns, ScopeAddrMap); err != nil {
 		return maybeConvertDbError(err)
 	}
 
@@ -1816,96 +1735,90 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 
 	pubParams := masterKeyPub.Marshal()
 
-	var privParams []byte
-	var masterKeyPriv *snacl.SecretKey
-	var cryptoKeyPrivEnc []byte
-	var cryptoKeyScriptEnc []byte
-	if !isWatchingOnly {
-		masterKeyPriv, err = newSecretKey(&privPassphrase, config)
-		if err != nil {
-			str := "failed to master private key"
-			return managerError(ErrCrypto, str, err)
-		}
-		defer masterKeyPriv.Zero()
-
-		// Generate the private passphrase salt.  This is used when
-		// hashing passwords to detect whether an unlock can be
-		// avoided when the manager is already unlocked.
-		var privPassphraseSalt [saltSize]byte
-		_, err = rand.Read(privPassphraseSalt[:])
-		if err != nil {
-			str := "failed to read random source for passphrase salt"
-			return managerError(ErrCrypto, str, err)
-		}
-
-		cryptoKeyPriv, err := newCryptoKey()
-		if err != nil {
-			str := "failed to generate crypto private key"
-			return managerError(ErrCrypto, str, err)
-		}
-		defer cryptoKeyPriv.Zero()
-		cryptoKeyScript, err := newCryptoKey()
-		if err != nil {
-			str := "failed to generate crypto script key"
-			return managerError(ErrCrypto, str, err)
-		}
-		defer cryptoKeyScript.Zero()
-
-		cryptoKeyPrivEnc, err =
-			masterKeyPriv.Encrypt(cryptoKeyPriv.Bytes())
-		if err != nil {
-			str := "failed to encrypt crypto private key"
-			return managerError(ErrCrypto, str, err)
-		}
-		cryptoKeyScriptEnc, err =
-			masterKeyPriv.Encrypt(cryptoKeyScript.Bytes())
-		if err != nil {
-			str := "failed to encrypt crypto script key"
-			return managerError(ErrCrypto, str, err)
-		}
-
-		// Generate the BIP0044 HD key structure to ensure the
-		// provided seed can generate the required structure with no
-		// issues.
-		rootPubKey, err := rootKey.Neuter()
-		if err != nil {
-			str := "failed to neuter master extended key"
-			return managerError(ErrKeyChain, str, err)
-		}
-
-		// Next, for each registers default manager scope, we'll
-		// create the hardened cointype key for it, as well as the
-		// first default account.
-		for _, defaultScope := range DefaultKeyScopes {
-			err := createManagerKeyScope(
-				ns, defaultScope, rootKey, cryptoKeyPub, cryptoKeyPriv,
-			)
-			if err != nil {
-				return maybeConvertDbError(err)
-			}
-		}
-
-		// Before we proceed, we'll also store the root master private
-		// key within the database in an encrypted format. This is
-		// required as in the future, we may need to create additional
-		// scoped key managers.
-		masterHDPrivKeyEnc, err :=
-			cryptoKeyPriv.Encrypt([]byte(rootKey.String()))
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-		masterHDPubKeyEnc, err :=
-			cryptoKeyPub.Encrypt([]byte(rootPubKey.String()))
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-		err = putMasterHDKeys(ns, masterHDPrivKeyEnc, masterHDPubKeyEnc)
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-
-		privParams = masterKeyPriv.Marshal()
+	masterKeyPriv, err := newSecretKey(&privPassphrase, config)
+	if err != nil {
+		str := "failed to master private key"
+		return managerError(ErrCrypto, str, err)
 	}
+	defer masterKeyPriv.Zero()
+
+	// Generate the private passphrase salt.  This is used when
+	// hashing passwords to detect whether an unlock can be
+	// avoided when the manager is already unlocked.
+	var privPassphraseSalt [saltSize]byte
+	_, err = rand.Read(privPassphraseSalt[:])
+	if err != nil {
+		str := "failed to read random source for passphrase salt"
+		return managerError(ErrCrypto, str, err)
+	}
+
+	cryptoKeyPriv, err := newCryptoKey()
+	if err != nil {
+		str := "failed to generate crypto private key"
+		return managerError(ErrCrypto, str, err)
+	}
+	defer cryptoKeyPriv.Zero()
+	cryptoKeyScript, err := newCryptoKey()
+	if err != nil {
+		str := "failed to generate crypto script key"
+		return managerError(ErrCrypto, str, err)
+	}
+	defer cryptoKeyScript.Zero()
+
+	cryptoKeyPrivEnc, err :=
+		masterKeyPriv.Encrypt(cryptoKeyPriv.Bytes())
+	if err != nil {
+		str := "failed to encrypt crypto private key"
+		return managerError(ErrCrypto, str, err)
+	}
+	cryptoKeyScriptEnc, err :=
+		masterKeyPriv.Encrypt(cryptoKeyScript.Bytes())
+	if err != nil {
+		str := "failed to encrypt crypto script key"
+		return managerError(ErrCrypto, str, err)
+	}
+
+	// Generate the BIP0044 HD key structure to ensure the
+	// provided seed can generate the required structure with no
+	// issues.
+	rootPubKey, err := rootKey.Neuter()
+	if err != nil {
+		str := "failed to neuter master extended key"
+		return managerError(ErrKeyChain, str, err)
+	}
+
+	// Next, for each registers default manager scope, we'll
+	// create the hardened cointype key for it, as well as the
+	// first default account.
+	for _, defaultScope := range DefaultKeyScopes {
+		err := createManagerKeyScope(
+			ns, defaultScope, rootKey, cryptoKeyPub, cryptoKeyPriv,
+		)
+		if err != nil {
+			return maybeConvertDbError(err)
+		}
+	}
+
+	// Before we proceed, we'll also store the root master private
+	// key within the database in an encrypted format. This is
+	// required as in the future, we may need to create additional
+	// scoped key managers.
+	masterHDPrivKeyEnc, err :=
+		cryptoKeyPriv.Encrypt([]byte(rootKey.String()))
+	if err != nil {
+		return maybeConvertDbError(err)
+	}
+	masterHDPubKeyEnc, err :=
+		cryptoKeyPub.Encrypt([]byte(rootPubKey.String()))
+	if err != nil {
+		return maybeConvertDbError(err)
+	}
+	err = putMasterHDKeys(ns, masterHDPrivKeyEnc, masterHDPubKeyEnc)
+	if err != nil {
+		return maybeConvertDbError(err)
+	}
+
+	privParams := masterKeyPriv.Marshal()
 
 	// Save the master key params to the database.
 	err = putMasterKeyParams(ns, pubParams, privParams)
@@ -1922,7 +1835,7 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 
 	// Save the watching-only mode of the address manager to the
 	// database.
-	err = putWatchingOnly(ns, isWatchingOnly)
+	err = putWatchingOnly(ns, false)
 	if err != nil {
 		return maybeConvertDbError(err)
 	}

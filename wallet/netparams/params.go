@@ -6,7 +6,6 @@ package netparams
 
 import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/node/wire"
 )
 
 // Params is used to group parameters for various networks such as the main
@@ -55,18 +54,6 @@ var SigNetParams = Params{
 	Params:        &chaincfg.SigNetParams,
 	RPCClientPort: "38334",
 	RPCServerPort: "38332",
-}
-
-// SigNetWire is a helper function that either returns the given chain
-// parameter's net value if the parameter represents a signet network or 0 if
-// it's not. This is necessary because there can be custom signet networks that
-// have a different net value.
-func SigNetWire(params *chaincfg.Params) wire.PearlNet {
-	if params.Name == chaincfg.SigNetParams.Name {
-		return params.Net
-	}
-
-	return 0
 }
 
 // RegressionNetParams contains parameters specific to the regression test

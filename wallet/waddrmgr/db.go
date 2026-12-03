@@ -6,7 +6,6 @@
 package waddrmgr
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -84,12 +83,6 @@ const (
 	// database. This is an account that re-uses the key derivation schema
 	// of BIP0044-like accounts.
 	accountDefault accountType = 0 // not iota as they need to be stable
-
-	// accountWatchOnly is the account type used for storing watch-only
-	// accounts within the database. This is an account that re-uses the key
-	// derivation schema of BIP0044-like accounts and does not store private
-	// keys.
-	accountWatchOnly accountType = 1
 )
 
 // dbAccountRow houses information stored about an account in the database.
@@ -107,18 +100,6 @@ type dbDefaultAccountRow struct {
 	nextExternalIndex uint32
 	nextInternalIndex uint32
 	name              string
-}
-
-// dbWatchOnlyAccountRow houses additional information stored about a watch-only
-// account in the databse.
-type dbWatchOnlyAccountRow struct {
-	dbAccountRow
-	pubKeyEncrypted      []byte
-	masterKeyFingerprint uint32
-	nextExternalIndex    uint32
-	nextInternalIndex    uint32
-	name                 string
-	addrSchema           *ScopeAddrSchema
 }
 
 // dbAddressRow houses common information stored about an address in the
@@ -808,159 +789,6 @@ func serializeDefaultAccountRow(encryptedPubKey, encryptedPrivKey []byte,
 	return rawData
 }
 
-// deserializeWatchOnlyAccountRow deserializes the raw data from the passed
-// account row as a watch-only account.
-func deserializeWatchOnlyAccountRow(accountID []byte,
-	row *dbAccountRow) (*dbWatchOnlyAccountRow, error) {
-
-	// The serialized BIP0044 watch-only account raw data format is:
-	//   <encpubkeylen><encpubkey><masterkeyfingerprint><nextextidx>
-	//   <nextintidx><namelen><name>
-	//
-	// 4 bytes encrypted pubkey len + encrypted pubkey + 4 bytes master key
-	// fingerprint + 4 bytes next external index + 4 bytes next internal
-	// index + 4 bytes name len + name + 1 byte addr schema exists + 2 bytes
-	// addr schema (if exists)
-
-	// Given the above, the length of the entry must be at a minimum
-	// the constant value sizes.
-	if len(row.rawData) < 21 {
-		str := fmt.Sprintf("malformed serialized watch-only account "+
-			"for key %x", accountID)
-		return nil, managerError(ErrDatabase, str, nil)
-	}
-
-	retRow := dbWatchOnlyAccountRow{
-		dbAccountRow: *row,
-	}
-	r := bytes.NewReader(row.rawData)
-
-	var pubLen uint32
-	err := binary.Read(r, binary.LittleEndian, &pubLen)
-	if err != nil {
-		return nil, err
-	}
-	retRow.pubKeyEncrypted = make([]byte, pubLen)
-	err = binary.Read(r, binary.LittleEndian, &retRow.pubKeyEncrypted)
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Read(r, binary.LittleEndian, &retRow.masterKeyFingerprint)
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Read(r, binary.LittleEndian, &retRow.nextExternalIndex)
-	if err != nil {
-		return nil, err
-	}
-	err = binary.Read(r, binary.LittleEndian, &retRow.nextInternalIndex)
-	if err != nil {
-		return nil, err
-	}
-
-	var nameLen uint32
-	err = binary.Read(r, binary.LittleEndian, &nameLen)
-	if err != nil {
-		return nil, err
-	}
-	name := make([]byte, nameLen)
-	err = binary.Read(r, binary.LittleEndian, &name)
-	if err != nil {
-		return nil, err
-	}
-	retRow.name = string(name)
-
-	var addrSchemaExists bool
-	err = binary.Read(r, binary.LittleEndian, &addrSchemaExists)
-	if err != nil {
-		return nil, err
-	}
-	if addrSchemaExists {
-		var addrSchemaBytes [2]byte
-		err = binary.Read(r, binary.LittleEndian, &addrSchemaBytes)
-		if err != nil {
-			return nil, err
-		}
-		retRow.addrSchema = scopeSchemaFromBytes(addrSchemaBytes[:])
-	}
-
-	return &retRow, nil
-}
-
-// serializeWatchOnlyAccountRow returns the serialization of the raw data field
-// for a watch-only account.
-func serializeWatchOnlyAccountRow(encryptedPubKey []byte, masterKeyFingerprint,
-	nextExternalIndex, nextInternalIndex uint32, name string,
-	addrSchema *ScopeAddrSchema) ([]byte, error) {
-
-	// The serialized BIP0044 account raw data format is:
-	//   <encpubkeylen><encpubkey><masterkeyfingerprint><nextextidx>
-	//   <nextintidx><namelen><name>
-	//
-	// 4 bytes encrypted pubkey len + encrypted pubkey + 4 bytes master key
-	// fingerprint + 4 bytes next external index + 4 bytes next internal
-	// index + 4 bytes name len + name + 1 byte addr schema exists + 2 bytes
-	// addr schema (if exists)
-	pubLen := uint32(len(encryptedPubKey))
-	nameLen := uint32(len(name))
-
-	addrSchemaExists := addrSchema != nil
-	var addrSchemaBytes []byte
-	if addrSchemaExists {
-		addrSchemaBytes = scopeSchemaToBytes(addrSchema)
-	}
-
-	bufLen := 21 + pubLen + nameLen + uint32(len(addrSchemaBytes))
-	buf := bytes.NewBuffer(make([]byte, 0, bufLen))
-
-	err := binary.Write(buf, binary.LittleEndian, pubLen)
-	if err != nil {
-		return nil, err
-	}
-	err = binary.Write(buf, binary.LittleEndian, encryptedPubKey)
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Write(buf, binary.LittleEndian, masterKeyFingerprint)
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Write(buf, binary.LittleEndian, nextExternalIndex)
-	if err != nil {
-		return nil, err
-	}
-	err = binary.Write(buf, binary.LittleEndian, nextInternalIndex)
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Write(buf, binary.LittleEndian, nameLen)
-	if err != nil {
-		return nil, err
-	}
-	err = binary.Write(buf, binary.LittleEndian, []byte(name))
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Write(buf, binary.LittleEndian, addrSchemaExists)
-	if err != nil {
-		return nil, err
-	}
-	if addrSchemaExists {
-		err = binary.Write(buf, binary.LittleEndian, addrSchemaBytes)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return buf.Bytes(), nil
-}
-
 // forEachKeyScope calls the given function for each known manager scope
 // within the set of scopes known by the root manager.
 func forEachKeyScope(ns walletdb.ReadBucket, fn func(KeyScope) error) error {
@@ -998,6 +826,35 @@ func forEachAccount(ns walletdb.ReadBucket, scope *KeyScope,
 			return nil
 		}
 		return fn(binary.LittleEndian.Uint32(k))
+	})
+}
+
+// checkAccountTypes returns an error with the ErrUnsupportedAccountType code if the passed scope holds an account
+// row of a type other than accountDefault.
+func checkAccountTypes(ns walletdb.ReadBucket, scope *KeyScope) error {
+	scopedBucket, err := fetchReadScopeBucket(ns, scope)
+	if err != nil {
+		return err
+	}
+
+	acctBucket := scopedBucket.NestedReadBucket(acctBucketName)
+	return acctBucket.ForEach(func(k, v []byte) error {
+		// Skip buckets.
+		if v == nil {
+			return nil
+		}
+
+		row, err := deserializeAccountRow(k, v)
+		if err != nil {
+			return err
+		}
+		if row.acctType != accountDefault {
+			str := fmt.Sprintf("account %d of scope %v has unsupported account type %d",
+				binary.LittleEndian.Uint32(k), scope, row.acctType)
+			return managerError(ErrUnsupportedAccountType, str, nil)
+		}
+
+		return nil
 	})
 }
 
@@ -1099,8 +956,6 @@ func fetchAccountInfo(ns walletdb.ReadBucket, scope *KeyScope,
 	switch row.acctType {
 	case accountDefault:
 		return deserializeDefaultAccountRow(accountID, row)
-	case accountWatchOnly:
-		return deserializeWatchOnlyAccountRow(accountID, row)
 	}
 
 	str := fmt.Sprintf("unsupported account type '%d'", row.acctType)
@@ -1260,30 +1115,6 @@ func putDefaultAccountInfo(ns walletdb.ReadWriteBucket, scope *KeyScope,
 
 	acctRow := dbAccountRow{
 		acctType: accountDefault,
-		rawData:  rawData,
-	}
-	return putAccountInfo(ns, scope, account, &acctRow, name)
-}
-
-// putWatchOnlyAccountInfo stores the provided watch-only account information to
-// the database.
-func putWatchOnlyAccountInfo(ns walletdb.ReadWriteBucket, scope *KeyScope,
-	account uint32, encryptedPubKey []byte, masterKeyFingerprint,
-	nextExternalIndex, nextInternalIndex uint32, name string,
-	addrSchema *ScopeAddrSchema) error {
-
-	rawData, err := serializeWatchOnlyAccountRow(
-		encryptedPubKey, masterKeyFingerprint, nextExternalIndex,
-		nextInternalIndex, name, addrSchema,
-	)
-	if err != nil {
-		return err
-	}
-
-	// TODO(roasbeef): pass scope bucket directly??
-
-	acctRow := dbAccountRow{
-		acctType: accountWatchOnly,
 		rawData:  rawData,
 	}
 	return putAccountInfo(ns, scope, account, &acctRow, name)
@@ -1709,32 +1540,6 @@ func putChainedAddress(ns walletdb.ReadWriteBucket, scope *KeyScope,
 			arow.pubKeyEncrypted, arow.privKeyEncrypted,
 			nextExternalIndex, nextInternalIndex, arow.name,
 		)
-
-	case accountWatchOnly:
-		arow, err := deserializeWatchOnlyAccountRow(accountID, row)
-		if err != nil {
-			return err
-		}
-
-		// Increment the appropriate next index depending on whether the
-		// branch is internal or external.
-		nextExternalIndex := arow.nextExternalIndex
-		nextInternalIndex := arow.nextInternalIndex
-		if branch == InternalBranch {
-			nextInternalIndex = index + 1
-		} else {
-			nextExternalIndex = index + 1
-		}
-
-		// Reserialize the account with the updated index and store it.
-		row.rawData, err = serializeWatchOnlyAccountRow(
-			arow.pubKeyEncrypted, arow.masterKeyFingerprint,
-			nextExternalIndex, nextInternalIndex, arow.name,
-			arow.addrSchema,
-		)
-		if err != nil {
-			return err
-		}
 	}
 
 	err = bucket.Put(accountID, serializeAccountRow(row))
@@ -1903,174 +1708,6 @@ func forEachActiveAddress(ns walletdb.ReadBucket, scope *KeyScope,
 	if err != nil {
 		return maybeConvertDbError(err)
 	}
-	return nil
-}
-
-// deletePrivateKeys removes all private key material from the database.
-//
-// NOTE: Care should be taken when calling this function.  It is primarily
-// intended for use in converting to a watching-only copy.  Removing the private
-// keys from the main database without also marking it watching-only will result
-// in an unusable database.  It will also make any imported scripts and private
-// keys unrecoverable unless there is a backup copy available.
-func deletePrivateKeys(ns walletdb.ReadWriteBucket) error {
-	bucket := ns.NestedReadWriteBucket(mainBucketName)
-
-	// Delete the master private key params and the crypto private and
-	// script keys.
-	if err := bucket.Delete(masterPrivKeyName); err != nil {
-		str := "failed to delete master private key parameters"
-		return managerError(ErrDatabase, str, err)
-	}
-	if err := bucket.Delete(cryptoPrivKeyName); err != nil {
-		str := "failed to delete crypto private key"
-		return managerError(ErrDatabase, str, err)
-	}
-	if err := bucket.Delete(cryptoScriptKeyName); err != nil {
-		str := "failed to delete crypto script key"
-		return managerError(ErrDatabase, str, err)
-	}
-	if err := bucket.Delete(masterHDPrivName); err != nil {
-		str := "failed to delete master HD priv key"
-		return managerError(ErrDatabase, str, err)
-	}
-
-	// With the master key and meta encryption keys deleted, we'll need to
-	// delete the keys for all known scopes as well.
-	scopeBucket := ns.NestedReadWriteBucket(scopeBucketName)
-	err := scopeBucket.ForEach(func(scopeKey, _ []byte) error {
-		if len(scopeKey) != 8 {
-			return nil
-		}
-
-		managerScopeBucket := scopeBucket.NestedReadWriteBucket(scopeKey)
-
-		if err := managerScopeBucket.Delete(coinTypePrivKeyName); err != nil {
-			str := "failed to delete cointype private key"
-			return managerError(ErrDatabase, str, err)
-		}
-
-		// Delete the account extended private key for all accounts.
-		bucket = managerScopeBucket.NestedReadWriteBucket(acctBucketName)
-		err := bucket.ForEach(func(k, v []byte) error {
-			// Skip buckets.
-			if v == nil {
-				return nil
-			}
-
-			// Deserialize the account row first to determine the type.
-			row, err := deserializeAccountRow(k, v)
-			if err != nil {
-				return err
-			}
-
-			switch row.acctType {
-			case accountDefault:
-				arow, err := deserializeDefaultAccountRow(k, row)
-				if err != nil {
-					return err
-				}
-
-				// Reserialize the account without the private key and
-				// store it.
-				row.rawData = serializeDefaultAccountRow(
-					arow.pubKeyEncrypted, nil,
-					arow.nextExternalIndex, arow.nextInternalIndex,
-					arow.name,
-				)
-				err = bucket.Put(k, serializeAccountRow(row))
-				if err != nil {
-					str := "failed to delete account private key"
-					return managerError(ErrDatabase, str, err)
-				}
-
-			// Watch-only accounts don't contain any private keys.
-			case accountWatchOnly:
-			}
-
-			return nil
-		})
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-
-		// Delete the private key for all imported addresses.
-		bucket = managerScopeBucket.NestedReadWriteBucket(addrBucketName)
-		err = bucket.ForEach(func(k, v []byte) error {
-			// Skip buckets.
-			if v == nil {
-				return nil
-			}
-
-			// Deserialize the address row first to determine the field
-			// values.
-			row, err := deserializeAddressRow(v)
-			if err != nil {
-				return err
-			}
-
-			switch row.addrType {
-			case adtChain:
-				// Chain addresses derive their private keys from the account
-				// private key, so there's no separate private key material
-				// to delete. Nothing to do here.
-
-			case adtImport:
-				irow, err := deserializeImportedAddress(row)
-				if err != nil {
-					return err
-				}
-
-				// Reserialize the imported address without the private
-				// key and store it.
-				row.rawData = serializeImportedAddress(
-					irow.encryptedPubKey, nil)
-				err = bucket.Put(k, serializeAddressRow(row))
-				if err != nil {
-					str := "failed to delete imported private key"
-					return managerError(ErrDatabase, str, err)
-				}
-
-			case adtTaprootScript:
-				srow, err := deserializeWitnessScriptAddress(row)
-				if err != nil {
-					return err
-				}
-
-				// If the script is considered to be public, we
-				// don't need to do anything.
-				if !srow.isSecretScript {
-					return nil
-				}
-
-				// Re-serialize the script address without the
-				// script and store it.
-				row.rawData = serializeWitnessScriptAddress(
-					srow.witnessVersion, srow.isSecretScript,
-					srow.encryptedHash, nil,
-				)
-				err = bucket.Put(k, serializeAddressRow(row))
-				if err != nil {
-					str := "failed to delete imported script"
-					return managerError(ErrDatabase, str, err)
-				}
-
-			default:
-				return fmt.Errorf("unsupported address type: %d", row.addrType)
-			}
-
-			return nil
-		})
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-
-		return nil
-	})
-	if err != nil {
-		return maybeConvertDbError(err)
-	}
-
 	return nil
 }
 

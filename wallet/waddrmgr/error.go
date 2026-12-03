@@ -143,33 +143,38 @@ const (
 	// ErrAccountNotCached is returned when we attempt to perform an
 	// operation that relies on an account begin cached but it isn't.
 	ErrAccountNotCached
+
+	// ErrUnsupportedAccountType indicates that the database holds an account of a type this address manager
+	// does not support.
+	ErrUnsupportedAccountType
 )
 
 // Map of ErrorCode values back to their constant names for pretty printing.
 var errorCodeStrings = map[ErrorCode]string{
-	ErrDatabase:          "ErrDatabase",
-	ErrUpgrade:           "ErrUpgrade",
-	ErrKeyChain:          "ErrKeyChain",
-	ErrCrypto:            "ErrCrypto",
-	ErrInvalidKeyType:    "ErrInvalidKeyType",
-	ErrNoExist:           "ErrNoExist",
-	ErrAlreadyExists:     "ErrAlreadyExists",
-	ErrCoinTypeTooHigh:   "ErrCoinTypeTooHigh",
-	ErrAccountNumTooHigh: "ErrAccountNumTooHigh",
-	ErrLocked:            "ErrLocked",
-	ErrWatchingOnly:      "ErrWatchingOnly",
-	ErrInvalidAccount:    "ErrInvalidAccount",
-	ErrAddressNotFound:   "ErrAddressNotFound",
-	ErrAccountNotFound:   "ErrAccountNotFound",
-	ErrDuplicateAddress:  "ErrDuplicateAddress",
-	ErrDuplicateAccount:  "ErrDuplicateAccount",
-	ErrTooManyAddresses:  "ErrTooManyAddresses",
-	ErrWrongPassphrase:   "ErrWrongPassphrase",
-	ErrWrongNet:          "ErrWrongNet",
-	ErrCallBackBreak:     "ErrCallBackBreak",
-	ErrEmptyPassphrase:   "ErrEmptyPassphrase",
-	ErrScopeNotFound:     "ErrScopeNotFound",
-	ErrAccountNotCached:  "ErrAccountNotCached",
+	ErrDatabase:               "ErrDatabase",
+	ErrUpgrade:                "ErrUpgrade",
+	ErrKeyChain:               "ErrKeyChain",
+	ErrCrypto:                 "ErrCrypto",
+	ErrInvalidKeyType:         "ErrInvalidKeyType",
+	ErrNoExist:                "ErrNoExist",
+	ErrAlreadyExists:          "ErrAlreadyExists",
+	ErrCoinTypeTooHigh:        "ErrCoinTypeTooHigh",
+	ErrAccountNumTooHigh:      "ErrAccountNumTooHigh",
+	ErrLocked:                 "ErrLocked",
+	ErrWatchingOnly:           "ErrWatchingOnly",
+	ErrInvalidAccount:         "ErrInvalidAccount",
+	ErrAddressNotFound:        "ErrAddressNotFound",
+	ErrAccountNotFound:        "ErrAccountNotFound",
+	ErrDuplicateAddress:       "ErrDuplicateAddress",
+	ErrDuplicateAccount:       "ErrDuplicateAccount",
+	ErrTooManyAddresses:       "ErrTooManyAddresses",
+	ErrWrongPassphrase:        "ErrWrongPassphrase",
+	ErrWrongNet:               "ErrWrongNet",
+	ErrCallBackBreak:          "ErrCallBackBreak",
+	ErrEmptyPassphrase:        "ErrEmptyPassphrase",
+	ErrScopeNotFound:          "ErrScopeNotFound",
+	ErrAccountNotCached:       "ErrAccountNotCached",
+	ErrUnsupportedAccountType: "ErrUnsupportedAccountType",
 }
 
 // String returns the ErrorCode as a human-readable name.
