@@ -682,8 +682,7 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 			if blockchain.IsCoinBaseTx(&rec.MsgTx) {
 				op := wire.OutPoint{Hash: rec.Hash}
 				for i := range rec.MsgTx.TxOut {
-					k, v := existsCredit(ns, &rec.Hash,
-						uint32(i), &block)
+					k, v := existsCredit(ns, &rec.Hash, uint32(i), &block)
 					if v == nil {
 						continue
 					}
@@ -724,8 +723,7 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 				// If this input is a debit, remove the debit
 				// record and mark the credit that it spent as
 				// unspent, incrementing the mined balance.
-				debKey, credKey, err := existsDebit(ns,
-					&rec.Hash, uint32(i), &block)
+				debKey, credKey, err := existsDebit(ns, &rec.Hash, uint32(i), &block)
 				if err != nil {
 					return err
 				}
@@ -775,8 +773,7 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 			//
 			// TODO: use a credit iterator
 			for i := range rec.MsgTx.TxOut {
-				k, v := existsCredit(ns, &rec.Hash, uint32(i),
-					&block)
+				k, v := existsCredit(ns, &rec.Hash, uint32(i), &block)
 				if v == nil {
 					continue
 				}
