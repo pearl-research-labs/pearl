@@ -25,8 +25,8 @@ func siblingBlock(b BlockMeta) BlockMeta {
 	return b
 }
 
-// insertAppendedMinedTx records a mined transaction the way earlier versions did when a different block was already
-// recorded at its height: it joins that block's record while its own record is filed under the new block.
+// insertAppendedMinedTx records msgTx in the layout of a store written before one block hash per height was enforced:
+// it joins the existing block record at block.Height while its own record is filed under block.
 func insertAppendedMinedTx(t *testing.T, s *Store, ns walletdb.ReadWriteBucket, msgTx *wire.MsgTx, block *BlockMeta) {
 	t.Helper()
 
@@ -42,8 +42,8 @@ func insertAppendedMinedTx(t *testing.T, s *Store, ns walletdb.ReadWriteBucket, 
 	require.NoError(t, s.AddCredit(ns, rec, block, 0, false))
 }
 
-// TestRollbackRepairsAppendedBlockRecord ensures a store that earlier versions corrupted can still be rolled back, so
-// that the sync which finds the orphaned block is not stuck on it, and takes the canonical block afterwards.
+// TestRollbackRepairsAppendedBlockRecord ensures a store written before one block hash per height was enforced can
+// still be rolled back so sync is not stuck on the orphaned block and accepts the canonical block afterwards.
 func TestRollbackRepairsAppendedBlockRecord(t *testing.T) {
 	t.Parallel()
 

@@ -483,8 +483,9 @@ func existsRawTxRecord(ns walletdb.ReadBucket, k []byte) (v []byte) {
 	return ns.NestedReadBucket(bucketTxRecords).Get(k)
 }
 
-// existsListedTxRecord returns the record of a transaction that block lists and the block it is filed under. Earlier
-// versions listed a transaction mined in a replacement block under the replaced one, so the exact key can miss.
+// existsListedTxRecord returns the record of a transaction that block lists and the block it is filed under. A store
+// written before one block hash per height was enforced can list a replacement block's transaction under the replaced
+// block, so the exact key can miss.
 func existsListedTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block) (Block, []byte) {
 	recKey := keyTxRecord(txHash, block)
 	if v := existsRawTxRecord(ns, recKey); v != nil {
