@@ -68,16 +68,6 @@ var (
 	// down.
 	ErrWalletShuttingDown = errors.New("wallet shutting down")
 
-	// ErrUnknownTransaction is returned when an attempt is made to label
-	// a transaction that is not known to the wallet.
-	ErrUnknownTransaction = errors.New("cannot label transaction not " +
-		"known to wallet")
-
-	// ErrTxLabelExists is returned when a transaction already has a label
-	// and an attempt has been made to label it without setting overwrite
-	// to true.
-	ErrTxLabelExists = errors.New("transaction already labelled")
-
 	// ErrNoTx is returned when a transaction can not be found.
 	ErrNoTx = errors.New("can not find transaction")
 
@@ -356,15 +346,6 @@ func (w *Wallet) activeData(dbtx walletdb.ReadWriteTx) ([]btcutil.Address, []wtx
 			addrs = append(addrs, addr)
 			return nil
 		},
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	// Before requesting the list of spendable UTXOs, we'll delete any
-	// expired output locks.
-	err = w.TxStore.DeleteExpiredLockedOutputs(
-		dbtx.ReadWriteBucket(wtxmgrNamespaceKey),
 	)
 	if err != nil {
 		return nil, nil, err
@@ -1775,56 +1756,6 @@ func (w *Wallet) CurrentAddress(account uint32, scope waddrmgr.KeyScope) (btcuti
 	return addr, nil
 }
 
-// LabelTransaction adds a label to the transaction with the hash provided. The
-// call will fail if the label is too long, or if the transaction already has
-// a label and the overwrite boolean is not set.
-func (w *Wallet) LabelTransaction(hash chainhash.Hash, label string, overwrite bool) error {
-	// Check that the transaction is known to the wallet, and fail if it is
-	// unknown. If the transaction is known, check whether it already has
-	// a label.
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
-
-		dbTx, err := w.TxStore.TxDetails(txmgrNs, &hash)
-		if err != nil {
-			return err
-		}
-
-		// If the transaction looked up is nil, it was not found. We
-		// do not allow labelling of unknown transactions so we fail.
-		if dbTx == nil {
-			return ErrUnknownTransaction
-		}
-
-		_, err = wtxmgr.FetchTxLabel(txmgrNs, hash)
-		return err
-	})
-
-	switch err {
-	// If no labels have been written yet, we can silence the error.
-	// Likewise if there is no label, we do not need to do any overwrite
-	// checks.
-	case wtxmgr.ErrNoLabelBucket:
-	case wtxmgr.ErrTxLabelNotFound:
-
-	// If we successfully looked up a label, fail if the overwrite param
-	// is not set.
-	case nil:
-		if !overwrite {
-			return ErrTxLabelExists
-		}
-
-	// In another unrelated error occurred, return it.
-	default:
-		return err
-	}
-
-	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		txmgrNs := tx.ReadWriteBucket(wtxmgrNamespaceKey)
-		return w.TxStore.PutTxLabel(txmgrNs, hash, label)
-	})
-}
-
 // PrivKeyForAddress looks up the associated private key for a P2PKH or P2PK
 // address.
 func (w *Wallet) PrivKeyForAddress(a btcutil.Address) (*btcec.PrivateKey, error) {
@@ -2447,53 +2378,6 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32, accountName string) ([]*btc
 	return results, err
 }
 
-// ListLeasedOutputResult is a single result for the Wallet.ListLeasedOutputs method.
-// See that method for more details.
-type ListLeasedOutputResult struct {
-	*wtxmgr.LockedOutput
-	Value    int64
-	PkScript []byte
-}
-
-// ListLeasedOutputs returns a list of objects representing the currently locked
-// utxos.
-func (w *Wallet) ListLeasedOutputs() ([]*ListLeasedOutputResult, error) {
-	var results []*ListLeasedOutputResult
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(wtxmgrNamespaceKey)
-		outputs, err := w.TxStore.ListLockedOutputs(ns)
-		if err != nil {
-			return err
-		}
-
-		for _, output := range outputs {
-			details, err := w.TxStore.TxDetails(ns, &output.Outpoint.Hash)
-			if err != nil {
-				return err
-			}
-
-			if details == nil {
-				log.Infof("unable to find tx details for %v:%v", output.Outpoint.Hash,
-					output.Outpoint.Index)
-				continue
-			}
-
-			txOut := details.MsgTx.TxOut[output.Outpoint.Index]
-
-			result := &ListLeasedOutputResult{
-				LockedOutput: output,
-				Value:        txOut.Value,
-				PkScript:     txOut.PkScript,
-			}
-
-			results = append(results, result)
-		}
-
-		return nil
-	})
-	return results, err
-}
-
 // DumpWIFPrivateKey returns the WIF encoded private key for a
 // single wallet address.
 func (w *Wallet) DumpWIFPrivateKey(addr btcutil.Address) (string, error) {
@@ -2575,42 +2459,6 @@ func (w *Wallet) LockedOutpoints() []btcjson.TransactionInput {
 		i++
 	}
 	return locked
-}
-
-// LeaseOutput locks an output to the given ID, preventing it from being
-// available for coin selection. The absolute time of the lock's expiration is
-// returned. The expiration of the lock can be extended by successive
-// invocations of this call.
-//
-// Outputs can be unlocked before their expiration through `UnlockOutput`.
-// Otherwise, they are unlocked lazily through calls which iterate through all
-// known outputs, e.g., `CalculateBalance`, `ListUnspent`.
-//
-// If the output is not known, ErrUnknownOutput is returned. If the output has
-// already been locked to a different ID, then ErrOutputAlreadyLocked is
-// returned.
-//
-// NOTE: This differs from LockOutpoint in that outputs are locked for a limited
-// amount of time and their locks are persisted to disk.
-func (w *Wallet) LeaseOutput(id wtxmgr.LockID, op wire.OutPoint, duration time.Duration) (time.Time, error) {
-	var expiry time.Time
-	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
-		var err error
-		expiry, err = w.TxStore.LockOutput(ns, id, op, duration)
-		return err
-	})
-	return expiry, err
-}
-
-// ReleaseOutput unlocks an output, allowing it to be available for coin
-// selection if it remains unspent. The ID should match the one used to
-// originally lock the output.
-func (w *Wallet) ReleaseOutput(id wtxmgr.LockID, op wire.OutPoint) error {
-	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
-		return w.TxStore.UnlockOutput(ns, id, op)
-	})
 }
 
 // resendUnminedTxs iterates through all transactions that spend from wallet credits that are not known to have been
@@ -2943,14 +2791,14 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 // reject it. Rebroadcast that transaction by txid instead of creating a retry. Sending from the imported account
 // fails with ErrImportedAccountSend.
 func (w *Wallet) SendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope, account uint32, minconf int32,
-	satPerKb btcutil.Amount, coinSelectionStrategy CoinSelectionStrategy, label string) (*wire.MsgTx, error) {
+	satPerKb btcutil.Amount, coinSelectionStrategy CoinSelectionStrategy) (*wire.MsgTx, error) {
 
-	return w.sendOutputs(outputs, keyScope, account, minconf, satPerKb, coinSelectionStrategy, label)
+	return w.sendOutputs(outputs, keyScope, account, minconf, satPerKb, coinSelectionStrategy)
 }
 
 // sendOutputs creates and sends payment transactions. It returns the transaction upon success.
 func (w *Wallet) sendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope, account uint32, minconf int32,
-	satPerKb btcutil.Amount, coinSelectionStrategy CoinSelectionStrategy, label string,
+	satPerKb btcutil.Amount, coinSelectionStrategy CoinSelectionStrategy,
 	selectedUtxos ...wire.OutPoint) (*wire.MsgTx, error) {
 
 	// Reject the imported account up front, so the caller gets this answer whether or not the wallet is unlocked
@@ -2997,7 +2845,7 @@ func (w *Wallet) sendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope,
 		return createdTx.Tx, ErrTxUnsigned
 	}
 
-	txHash, err := w.reliablyPublishTransaction(createdTx.Tx, label)
+	txHash, err := w.reliablyPublishTransaction(createdTx.Tx)
 	if err != nil {
 		return nil, err
 	}
@@ -3113,15 +2961,15 @@ func (e *ErrInMempool) Unwrap() error {
 // verified chain data establishes confirmation or conflict.
 //
 // This function is unstable and will be removed once syncing code is moved out of the wallet.
-func (w *Wallet) PublishTransaction(tx *wire.MsgTx, label string) error {
+func (w *Wallet) PublishTransaction(tx *wire.MsgTx) error {
 	// The caller already has the signed bytes and may have published them elsewhere. A no-peer response cannot
 	// prove they never escaped.
-	_, err := w.reliablyPublishTransaction(tx, label)
+	_, err := w.reliablyPublishTransaction(tx)
 	return err
 }
 
 // reliablyPublishTransaction records a transaction before publishing it.
-func (w *Wallet) reliablyPublishTransaction(tx *wire.MsgTx, label string) (*chainhash.Hash, error) {
+func (w *Wallet) reliablyPublishTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return nil, err
@@ -3157,14 +3005,6 @@ func (w *Wallet) reliablyPublishTransaction(tx *wire.MsgTx, label string) (*chai
 					return err
 				}
 				ourAddrs = append(ourAddrs, addr)
-			}
-		}
-
-		// If there is a label we should write, get the namespace key and record it in the tx store.
-		if len(label) != 0 {
-			txmgrNs := dbTx.ReadWriteBucket(wtxmgrNamespaceKey)
-			if err = w.TxStore.PutTxLabel(txmgrNs, tx.TxHash(), label); err != nil {
-				return err
 			}
 		}
 

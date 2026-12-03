@@ -131,7 +131,7 @@ func sendTo(t *testing.T, w *Wallet, value int64, minconf int32) *wire.MsgTx {
 	t.Helper()
 
 	tx, err := w.SendOutputs(
-		[]*wire.TxOut{externalTaprootOutput(t, value)}, nil, 0, minconf, 1000, CoinSelectionLargest, "",
+		[]*wire.TxOut{externalTaprootOutput(t, value)}, nil, 0, minconf, 1000, CoinSelectionLargest,
 	)
 	require.NoError(t, err)
 	return tx
@@ -189,7 +189,7 @@ func TestGhostPendingSendRegression(t *testing.T) {
 	funding := fundWallet(t, w, 100_000)
 
 	tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, nil,
-		0, 1, 1000, CoinSelectionLargest, "")
+		0, 1, 1000, CoinSelectionLargest)
 	require.ErrorIs(t, err, chain.ErrTxNotRelayed)
 	assert.ErrorContains(t, err, "no connected peers")
 	assert.Nil(t, tx)
@@ -229,7 +229,7 @@ func TestSPVSendPreflight(t *testing.T) {
 				},
 			}
 			tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, nil,
-				0, 1, 1000, CoinSelectionLargest, "")
+				0, 1, 1000, CoinSelectionLargest)
 			require.ErrorIs(t, err, test.wantErr)
 			assert.Nil(t, tx)
 			unmined, unspent := walletTxState(t, w)
@@ -308,7 +308,7 @@ func TestSPVSendRetainsPayment(t *testing.T) {
 			}}
 
 			tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 111_111_100)}, nil,
-				0, 1, 1000, CoinSelectionLargest, "")
+				0, 1, 1000, CoinSelectionLargest)
 			require.NoError(t, err,
 				"an uncertain broadcast must return its txid instead of a fresh-send failure")
 			require.NotNil(t, tx)
@@ -353,7 +353,7 @@ func TestSPVRepublishKeepsPendingDescendants(t *testing.T) {
 			pc.client.backEnd = "neutrino"
 			pc.client.send = func(*wire.MsgTx) error { return verdict }
 
-			require.NoError(t, pc.w.PublishTransaction(pc.parent, ""))
+			require.NoError(t, pc.w.PublishTransaction(pc.parent))
 			unmined, unspent := walletTxState(t, pc.w)
 			require.Len(t, unmined, 2)
 			assert.False(t, hasOutPoint(unspent, pc.funding))
@@ -375,7 +375,7 @@ func TestSPVPublishExternalTransactionNotRelayed(t *testing.T) {
 	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
 		return chain.ErrTxNotRelayed
 	}}
-	require.NoError(t, w.PublishTransaction(created.Tx, ""))
+	require.NoError(t, w.PublishTransaction(created.Tx))
 	unmined, unspent := walletTxState(t, w)
 	require.Len(t, unmined, 1)
 	assert.Equal(t, created.Tx.TxHash(), unmined[0].TxHash())
@@ -390,7 +390,7 @@ func TestFullNodeSendRejection(t *testing.T) {
 		return chain.ErrMissingInputs
 	}}
 	tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, nil,
-		0, 1, 1000, CoinSelectionLargest, "")
+		0, 1, 1000, CoinSelectionLargest)
 	require.ErrorIs(t, err, chain.ErrMissingInputs)
 	assert.Nil(t, tx)
 	unmined, unspent := walletTxState(t, w)
@@ -422,7 +422,7 @@ func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
 	reopened.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
 		return chain.ErrTxNotRelayed
 	}}
-	require.NoError(t, reopened.PublishTransaction(sent, ""))
+	require.NoError(t, reopened.PublishTransaction(sent))
 	unmined, unspent := walletTxState(t, reopened)
 	require.Len(t, unmined, 1)
 	var originalBytes, restoredBytes bytes.Buffer
@@ -453,7 +453,7 @@ func TestSPVRebroadcastDuringInitialSend(t *testing.T) {
 	output := externalTaprootOutput(t, 50_000)
 	sendResult := make(chan error, 1)
 	go func() {
-		_, err := w.SendOutputs([]*wire.TxOut{output}, nil, 0, 1, 1000, CoinSelectionLargest, "")
+		_, err := w.SendOutputs([]*wire.TxOut{output}, nil, 0, 1, 1000, CoinSelectionLargest)
 		sendResult <- err
 	}()
 	var tx *wire.MsgTx
@@ -530,7 +530,7 @@ func TestSPVNotificationRegistrationFailure(t *testing.T) {
 		},
 	}
 	sent, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, nil,
-		0, 1, 1000, CoinSelectionLargest, "")
+		0, 1, 1000, CoinSelectionLargest)
 	require.NoError(t, err)
 	require.NotNil(t, sent)
 	assert.Equal(t, 2, notified)

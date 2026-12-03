@@ -206,7 +206,7 @@ func TestSendFromImportedAccount(t *testing.T) {
 
 	t.Run("SendOutputs", func(t *testing.T) {
 		tx, err := w.SendOutputs(
-			txOuts, &keyScope, waddrmgr.ImportedAddrAccount, 1, 1000, CoinSelectionLargest, "",
+			txOuts, &keyScope, waddrmgr.ImportedAddrAccount, 1, 1000, CoinSelectionLargest,
 		)
 		require.ErrorIs(t, err, ErrImportedAccountSend)
 		require.Nil(t, tx)

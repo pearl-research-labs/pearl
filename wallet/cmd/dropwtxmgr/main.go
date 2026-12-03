@@ -26,10 +26,9 @@ var (
 
 // Flags.
 var opts = struct {
-	Force      bool          `short:"f" description:"Force removal without prompt"`
-	DbPath     string        `long:"db" description:"Path to wallet database"`
-	DropLabels bool          `long:"droplabels" description:"Drop transaction labels"`
-	Timeout    time.Duration `long:"timeout" description:"Timeout value when opening the wallet database"`
+	Force   bool          `short:"f" description:"Force removal without prompt"`
+	DbPath  string        `long:"db" description:"Path to wallet database"`
+	Timeout time.Duration `long:"timeout" description:"Timeout value when opening the wallet database"`
 }{
 	Force:   false,
 	DbPath:  filepath.Join(datadir, defaultNet, wallet.WalletDBName),
@@ -107,7 +106,7 @@ func mainInt() int {
 
 	fmt.Println("Dropping Oyster transaction history")
 
-	err = wallet.DropTransactionHistory(db, !opts.DropLabels)
+	err = wallet.DropTransactionHistory(db)
 	if err != nil {
 		fmt.Println("Failed to drop and re-create namespace:", err)
 		return 1
