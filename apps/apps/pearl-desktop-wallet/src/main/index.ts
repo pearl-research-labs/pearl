@@ -133,27 +133,24 @@ app.on('window-all-closed', async () => {
 
 // Pause quit until daemon shutdown finishes; repeat before-quit events while cleanup is still running must also be
 // prevented so Electron does not exit mid-flush.
-let quitCleanupDone = false;
-let quitCleanup: Promise<void> | null = null;
+let quitState: 'idle' | 'cleaning' | 'done' = 'idle';
 
 app.on('before-quit', event => {
-  if (quitCleanupDone) {
-    return;
-  }
+  if (quitState === 'done') return;
   event.preventDefault();
-  if (!quitCleanup) {
-    quitCleanup = (async () => {
-      try {
-        updateService?.stop();
-        await managerService?.stopWalletProcess();
-      } catch {
-        // swallow errors
-      } finally {
-        quitCleanupDone = true;
-        app.quit();
-      }
-    })();
-  }
+  if (quitState === 'cleaning') return;
+  quitState = 'cleaning';
+  void (async () => {
+    try {
+      updateService?.stop();
+      await managerService?.stopWalletProcess();
+    } catch {
+      // swallow errors
+    } finally {
+      quitState = 'done';
+      app.quit();
+    }
+  })();
 });
 
 app.on('will-quit', removeActiveSetupFiles);

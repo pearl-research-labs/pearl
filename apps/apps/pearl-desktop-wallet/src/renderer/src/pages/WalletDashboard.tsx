@@ -46,14 +46,13 @@ export default function WalletDashboard() {
     }
     lockingRef.current = true;
     setIsLocking(true);
-    const isRecoveringBlocks = syncPhase === 'blocks';
 
     try {
       // During birthday recovery the Go wallet holds a bolt write txn for the duration of the current 2000-block batch,
       // which makes the polite `walletlock` RPC hang for up to a minute. Fall back to a force-stop, which kills the
       // process after a short grace, so the UI stays responsive. bbolt commits are atomic at txn boundaries, so a
       // mid-batch kill just replays the batch on next open.
-      if (isRecoveringBlocks) {
+      if (syncPhase === 'blocks') {
         await window.appBridge.wallet.forceLockWallet();
       } else {
         await window.appBridge.wallet.lockWallet();

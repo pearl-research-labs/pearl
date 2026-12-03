@@ -153,9 +153,7 @@ class ManagerService implements ManagerApi {
         this.currentWallet = null;
       }
     })().finally(() => {
-      if (this.lockingPromise === promise) {
-        this.lockingPromise = null;
-      }
+      this.lockingPromise = null;
     });
 
     this.lockingPromise = promise;
