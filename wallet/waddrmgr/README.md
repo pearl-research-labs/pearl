@@ -25,7 +25,6 @@ report.  Package waddrmgr is licensed under the liberal ISC license.
 - Scalable design:
   - Multi-tier key design to allow instant password changes regardless of the
     number of addresses stored
-  - Import WIF keys
   - Programmatically detectable errors, including encapsulation of errors from
     packages it relies on
   - Address synchronization capabilities

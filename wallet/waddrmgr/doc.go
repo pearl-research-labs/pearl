@@ -108,14 +108,15 @@ In addition to generating new addresses, access to old addresses is often
 required.  Most notably, to sign transactions in order to redeem them.  The
 Address function provides this capability and returns a ManagedAddress.
 
-# Importing Addresses
+# Imported Addresses
 
-While the recommended approach is to use the chained addresses discussed above
-because they can be deterministically regenerated to avoid losing funds as long
-as the user has the master seed, there are many addresses that already exist,
-and as a result, this package provides the ability to import existing private
-keys in Wallet Import Format (WIF) and hence the associated public key and
-address.
+All addresses the address manager creates are chained addresses, which can be
+deterministically regenerated as long as the user has the master seed.  Earlier
+releases could also import existing private keys in Wallet Import Format (WIF).
+An address manager that holds such keys still provides them: they belong to the
+account defined by the ImportedAddrAccount constant, the Address function
+returns them, and their private keys are available while the address manager is
+unlocked.
 
 # Syncing
 
@@ -127,8 +128,7 @@ provides the storage as a convenience for the caller.
 # Network
 
 The address manager must be associated with a given network in order to provide
-appropriate addresses and reject imported addresses which don't apply to the
-associated network.
+appropriate addresses.
 
 # Errors
 

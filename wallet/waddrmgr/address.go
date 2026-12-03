@@ -494,9 +494,9 @@ func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath,
 			"failed: %w", managedAddr.address, err)
 	}
 
-	// If no account information was specified, then this is an
-	// imported key, so we can't actually re-derive it to ensure
-	// things match up. As a result, we'll exit early here.
+	// Without the account's private key, we can't actually re-derive
+	// the key to ensure things match up. As a result, we'll exit early
+	// here.
 	if acctInfo == nil || acctInfo.acctKeyPriv == nil {
 		return managedAddr, nil
 	}

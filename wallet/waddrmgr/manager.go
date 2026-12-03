@@ -845,32 +845,6 @@ func (m *Manager) CryptoKeyPriv() EncryptorDecryptor {
 	return m.cryptoKeyPriv
 }
 
-// StartBlockHeight returns the height of the start block for rescanning.
-func (m *Manager) StartBlockHeight() int32 {
-	m.syncStateMtx.RLock()
-	defer m.syncStateMtx.RUnlock()
-
-	return m.syncState.startBlock.Height
-}
-
-// SetStartBlock updates the start block if the given block is earlier than the
-// current start block. It persists the change to the database and updates
-// the in-memory state atomically.
-func (m *Manager) SetStartBlock(ns walletdb.ReadWriteBucket,
-	bs *BlockStamp) error {
-
-	m.syncStateMtx.Lock()
-	defer m.syncStateMtx.Unlock()
-
-	if bs.Height < m.syncState.startBlock.Height {
-		if err := putStartBlock(ns, bs); err != nil {
-			return err
-		}
-		m.syncState.startBlock = *bs
-	}
-	return nil
-}
-
 // ChangePassphrase changes either the public or private passphrase to the
 // provided value depending on the private flag.  In order to change the
 // private password, the address manager must not be watching-only.  The new

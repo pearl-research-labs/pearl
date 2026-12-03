@@ -102,9 +102,6 @@ const (
 	// the account manager.
 	ErrAccountNotFound
 
-	// ErrDuplicateAddress indicates an address already exists.
-	ErrDuplicateAddress
-
 	// ErrDuplicateAccount indicates an account already exists.
 	ErrDuplicateAccount
 
@@ -115,10 +112,6 @@ const (
 	// ErrWrongPassphrase indicates that the specified passphrase is incorrect.
 	// This could be for either public or private master keys.
 	ErrWrongPassphrase
-
-	// ErrWrongNet indicates that the private key to be imported is not for the
-	// the same network the account manager is configured for.
-	ErrWrongNet
 
 	// ErrCallBackBreak is used to break from a callback function passed
 	// down to the manager.
@@ -169,11 +162,9 @@ var errorCodeStrings = map[ErrorCode]string{
 	ErrInvalidAccount:         "ErrInvalidAccount",
 	ErrAddressNotFound:        "ErrAddressNotFound",
 	ErrAccountNotFound:        "ErrAccountNotFound",
-	ErrDuplicateAddress:       "ErrDuplicateAddress",
 	ErrDuplicateAccount:       "ErrDuplicateAccount",
 	ErrTooManyAddresses:       "ErrTooManyAddresses",
 	ErrWrongPassphrase:        "ErrWrongPassphrase",
-	ErrWrongNet:               "ErrWrongNet",
 	ErrCallBackBreak:          "ErrCallBackBreak",
 	ErrEmptyPassphrase:        "ErrEmptyPassphrase",
 	ErrScopeNotFound:          "ErrScopeNotFound",

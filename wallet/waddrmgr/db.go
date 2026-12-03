@@ -1296,26 +1296,6 @@ func deserializeImportedAddress(row *dbAddressRow) (*dbImportedAddressRow, error
 	return &retRow, nil
 }
 
-// serializeImportedAddress returns the serialization of the raw data field for
-// an imported address.
-func serializeImportedAddress(encryptedPubKey, encryptedPrivKey []byte) []byte {
-	// The serialized imported address raw data format is:
-	//   <encpubkeylen><encpubkey><encprivkeylen><encprivkey>
-	//
-	// 4 bytes encrypted pubkey len + encrypted pubkey + 4 bytes encrypted
-	// privkey len + encrypted privkey
-	pubLen := uint32(len(encryptedPubKey))
-	privLen := uint32(len(encryptedPrivKey))
-	rawData := make([]byte, 8+pubLen+privLen)
-	binary.LittleEndian.PutUint32(rawData[0:4], pubLen)
-	copy(rawData[4:4+pubLen], encryptedPubKey)
-	offset := 4 + pubLen
-	binary.LittleEndian.PutUint32(rawData[offset:offset+4], privLen)
-	offset += 4
-	copy(rawData[offset:offset+privLen], encryptedPrivKey)
-	return rawData
-}
-
 // fetchAddressByHash loads address information for the provided address hash
 // from the database.  The returned value is one of the address rows for the
 // specific address type.  The caller should use type assertions to ascertain
@@ -1498,36 +1478,6 @@ func putChainedAddress(ns walletdb.ReadWriteBucket, scope *KeyScope,
 	}
 
 	return nil
-}
-
-// putImportedAddress stores the provided imported address information to the
-// database.
-func putImportedAddress(ns walletdb.ReadWriteBucket, scope *KeyScope,
-	addressID []byte, account uint32, status syncStatus,
-	encryptedPubKey, encryptedPrivKey []byte) error {
-
-	rawData := serializeImportedAddress(encryptedPubKey, encryptedPrivKey)
-	addrRow := dbAddressRow{
-		addrType:   adtImport,
-		account:    account,
-		addTime:    uint64(time.Now().Unix()),
-		syncStatus: status,
-		rawData:    rawData,
-	}
-	return putAddress(ns, scope, addressID, &addrRow)
-}
-
-// existsAddress returns whether or not the address id exists in the database.
-func existsAddress(ns walletdb.ReadBucket, scope *KeyScope, addressID []byte) bool {
-	scopedBucket, err := fetchReadScopeBucket(ns, scope)
-	if err != nil {
-		return false
-	}
-
-	bucket := scopedBucket.NestedReadBucket(addrBucketName)
-
-	addrHash := sha256.Sum256(addressID)
-	return bucket.Get(addrHash[:]) != nil
 }
 
 // fetchAddrAccount returns the account to which the given address belongs to.

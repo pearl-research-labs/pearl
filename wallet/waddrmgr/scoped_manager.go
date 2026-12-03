@@ -5,11 +5,9 @@ import (
 	"sync"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
-	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/spv/cache/lru"
 	"github.com/pearl-research-labs/pearl/wallet/internal/zero"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -171,9 +169,9 @@ func IsDefaultScope(scope KeyScope) bool {
 // manager will handle the cointype key for a particular key scope
 // KeyManagerRoot is the interface through which ScopedKeyManager accesses
 // the root Manager. It exposes only what is needed: lock state queries,
-// crypto keys for encryption/decryption, chain parameters, sibling scope
-// lookup, and sync state management. This prevents ScopedKeyManager from
-// directly accessing Manager's mutex or internal fields.
+// crypto keys for encryption/decryption, chain parameters, and sibling scope
+// lookup. This prevents ScopedKeyManager from directly accessing Manager's
+// mutex or internal fields.
 type KeyManagerRoot interface {
 	IsLocked() bool
 	WatchOnly() bool
@@ -181,8 +179,6 @@ type KeyManagerRoot interface {
 	CryptoKeyPub() EncryptorDecryptor
 	CryptoKeyPriv() EncryptorDecryptor
 	FetchScopedKeyManager(scope KeyScope) (*ScopedKeyManager, error)
-	StartBlockHeight() int32
-	SetStartBlock(ns walletdb.ReadWriteBucket, bs *BlockStamp) error
 }
 
 // (m/purpose'/cointype'). This abstraction allows higher-level applications
@@ -573,17 +569,16 @@ func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 		KeyScope:      s.scope,
 	}
 
-	// Until keys can be imported into any account, special handling is
-	// required for the imported account.
+	// Special handling is required for the imported account.
 	//
 	// loadAccountInfo errors when using it on the imported account since
 	// the accountInfo struct is filled with a BIP0044 account's extended
 	// keys, and the imported accounts has none.
 	//
-	// Since only the imported account allows imports currently, the number
-	// of imported keys for any other account is zero, and since the
-	// imported account cannot contain non-imported keys, the external and
-	// internal key counts for it are zero.
+	// Since only the imported account holds imported keys, the number of
+	// imported keys for any other account is zero, and since the imported
+	// account cannot contain non-imported keys, the external and internal
+	// key counts for it are zero.
 	if account != ImportedAddrAccount {
 		acctInfo, err := s.loadAccountInfo(ns, account)
 		if err != nil {
@@ -860,20 +855,6 @@ func (s *ScopedKeyManager) loadAndCacheAddress(ns walletdb.ReadBucket,
 	s.addrs[addrKey(managedAddr.Address().ScriptAddress())] = managedAddr
 
 	return managedAddr, nil
-}
-
-// existsAddress returns whether or not the passed address is known to the
-// address manager.
-//
-// This function MUST be called with the manager lock held for reads.
-func (s *ScopedKeyManager) existsAddress(ns walletdb.ReadBucket, addressID []byte) bool {
-	// Check the in-memory map first since it's faster than a db access.
-	if _, ok := s.addrs[addrKey(addressID)]; ok {
-		return true
-	}
-
-	// Check the database if not already found above.
-	return existsAddress(ns, &s.scope, addressID)
 }
 
 // Address returns a managed address given the passed address if it is known to
@@ -1636,201 +1617,6 @@ func (s *ScopedKeyManager) RenameAccount(ns walletdb.ReadWriteBucket,
 	}
 
 	return err
-}
-
-// ImportPrivateKey imports a WIF private key into the address manager.  The
-// imported address is created using either a compressed or uncompressed
-// serialized public key, depending on the CompressPubKey bool of the WIF.
-//
-// All imported addresses will be part of the account defined by the
-// ImportedAddrAccount constant.
-//
-// NOTE: When the address manager is watching-only, the private key itself will
-// not be stored or available since it is private data.  Instead, only the
-// public key will be stored.  This means it is paramount the private key is
-// kept elsewhere as the watching-only address manager will NOT ever have access
-// to it.
-//
-// This function will return an error if the address manager is locked and not
-// watching-only, or not for the same network as the key trying to be imported.
-// It will also return an error if the address already exists.  Any other
-// errors returned are generally unexpected.
-func (s *ScopedKeyManager) ImportPrivateKey(ns walletdb.ReadWriteBucket,
-	wif *btcutil.WIF, bs *BlockStamp) (ManagedPubKeyAddress, error) {
-
-	// Ensure the address is intended for network the address manager is
-	// associated with.
-	if !wif.IsForNet(s.rootManager.ChainParams()) {
-		str := fmt.Sprintf("private key is not for the same network the "+
-			"address manager is configured for (%s)",
-			s.rootManager.ChainParams().Name)
-		return nil, managerError(ErrWrongNet, str, nil)
-	}
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	// The manager must be unlocked to encrypt the imported private key.
-	if s.rootManager.IsLocked() && !s.rootManager.WatchOnly() {
-		return nil, managerError(ErrLocked, errLocked, nil)
-	}
-
-	// Encrypt the private key when not a watching-only address manager.
-	var encryptedPrivKey []byte
-	if !s.rootManager.WatchOnly() {
-		privKeyBytes := wif.PrivKey.Serialize()
-		var err error
-		encryptedPrivKey, err = s.rootManager.CryptoKeyPriv().Encrypt(privKeyBytes)
-		zero.Bytes(privKeyBytes)
-		if err != nil {
-			str := fmt.Sprintf("failed to encrypt private key for %x",
-				wif.PrivKey.PubKey().SerializeCompressed())
-			return nil, managerError(ErrCrypto, str, err)
-		}
-	}
-
-	err := s.importPublicKey(
-		ns, wif.SerializePubKey(), encryptedPrivKey,
-		s.addrSchema.ExternalAddrType, bs,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	// Create a new managed address based on the imported address.
-	if !s.rootManager.WatchOnly() {
-		return s.toImportedPrivateManagedAddress(wif)
-	}
-	pubKey := wif.PrivKey.PubKey()
-	return s.toImportedPublicManagedAddress(pubKey, wif.CompressPubKey)
-}
-
-// ImportPublicKey imports a public key into the address manager.
-//
-// All imported addresses will be part of the account defined by the
-// ImportedAddrAccount constant.
-func (s *ScopedKeyManager) ImportPublicKey(ns walletdb.ReadWriteBucket,
-	pubKey *btcec.PublicKey, bs *BlockStamp) (ManagedAddress, error) {
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	serializedPubKey := pubKey.SerializeCompressed()
-	err := s.importPublicKey(
-		ns, serializedPubKey, nil, s.addrSchema.ExternalAddrType, bs,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	return s.toImportedPublicManagedAddress(pubKey, true)
-}
-
-// importPublicKey imports a public key into the address manager and updates the
-// wallet's start block if necessary. An error is returned if the public key
-// already exists.
-func (s *ScopedKeyManager) importPublicKey(ns walletdb.ReadWriteBucket,
-	serializedPubKey, encryptedPrivKey []byte, addrType AddressType,
-	bs *BlockStamp) error {
-
-	// Compute the addressID for our key based on its address type.
-	var addressID []byte
-	switch addrType {
-	case TaprootPubKey:
-		internalPubKey, err := btcec.ParsePubKey(serializedPubKey)
-		if err != nil {
-			return err
-		}
-		taprootPubKey := txscript.ComputeTaprootKeyNoScript(
-			internalPubKey,
-		)
-		addressID = schnorr.SerializePubKey(taprootPubKey)
-
-	default:
-		return fmt.Errorf("unsupported address type %v, only TaprootPubKey supported", addrType)
-	}
-
-	// Prevent duplicates.
-	alreadyExists := s.existsAddress(ns, addressID)
-	if alreadyExists {
-		str := fmt.Sprintf("address for public key %x already exists",
-			serializedPubKey)
-		return managerError(ErrDuplicateAddress, str, nil)
-	}
-
-	// Encrypt public key.
-	encryptedPubKey, err := s.rootManager.CryptoKeyPub().Encrypt(
-		serializedPubKey,
-	)
-	if err != nil {
-		str := fmt.Sprintf("failed to encrypt public key for %x",
-			serializedPubKey)
-		return managerError(ErrCrypto, str, err)
-	}
-
-	// Save the new imported address to the db.
-	err = putImportedAddress(
-		ns, &s.scope, addressID, ImportedAddrAccount, ssNone,
-		encryptedPubKey, encryptedPrivKey,
-	)
-	if err != nil {
-		return err
-	}
-
-	// Update the start block if the imported address is earlier.
-	if bs != nil {
-		if err := s.rootManager.SetStartBlock(ns, bs); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// toImportedPrivateManagedAddress converts an imported private key to an
-// imported managed address.
-func (s *ScopedKeyManager) toImportedPrivateManagedAddress(
-	wif *btcutil.WIF) (*managedAddress, error) {
-
-	// Create a new managed address based on the imported address.
-	//
-	// TODO: Handle imported key being part of internal branch.
-	managedAddr, err := newManagedAddress(
-		s, ImportedDerivationPath, wif.PrivKey, wif.CompressPubKey,
-		s.addrSchema.ExternalAddrType, nil,
-	)
-	if err != nil {
-		return nil, err
-	}
-	managedAddr.imported = true
-
-	// Add the new managed address to the cache of recent addresses and
-	// return it.
-	s.addrs[addrKey(managedAddr.Address().ScriptAddress())] = managedAddr
-	return managedAddr, nil
-}
-
-// toPublicManagedAddress converts an imported public key to an imported managed
-// address.
-func (s *ScopedKeyManager) toImportedPublicManagedAddress(
-	pubKey *btcec.PublicKey, compressed bool) (*managedAddress, error) {
-
-	// Create a new managed address based on the imported address.
-	//
-	// TODO: Handle imported key being part of internal branch.
-	managedAddr, err := newManagedAddressWithoutPrivKey(
-		s, ImportedDerivationPath, pubKey, compressed,
-		s.addrSchema.ExternalAddrType,
-	)
-	if err != nil {
-		return nil, err
-	}
-	managedAddr.imported = true
-
-	// Add the new managed address to the cache of recent addresses and
-	// return it.
-	s.addrs[addrKey(managedAddr.Address().ScriptAddress())] = managedAddr
-	return managedAddr, nil
 }
 
 // lookupAccount loads account number stored in the manager for the given

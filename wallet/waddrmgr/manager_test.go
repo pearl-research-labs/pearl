@@ -605,19 +605,17 @@ func testLocking(tc *testContext) bool {
 	return true
 }
 
-// testImportPrivateKey tests that importing private keys works properly.  It
-// ensures they can be retrieved by Address after they have been imported and
-// the addresses give the expected values when the manager is locked and
-// unlocked.
+// testImportPrivateKey tests that imported private keys stored in the database are served properly.  It writes the
+// imported address rows directly, ensures they can be retrieved by Address and that the addresses give the expected
+// values when the manager is locked and unlocked.
 //
 // This function expects the manager is already locked when called and returns
 // with the manager locked.
 func testImportPrivateKey(tc *testContext) bool {
 	tests := []struct {
-		name       string
-		in         string
-		blockstamp BlockStamp
-		expected   expectedAddr
+		name     string
+		in       string
+		expected expectedAddr
 	}{
 		{
 			name: "wif for taproot address",
@@ -635,7 +633,7 @@ func testImportPrivateKey(tc *testContext) bool {
 		},
 	}
 
-	// The manager must be unlocked to import a private key.
+	// The manager must be unlocked to encrypt a private key.
 	err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.Unlock(ns, privPassphrase)
@@ -646,38 +644,19 @@ func testImportPrivateKey(tc *testContext) bool {
 	}
 	tc.unlocked = true
 
-	// Only import the private keys when in the create phase of testing.
+	// Only store the private keys when in the create phase of testing.
 	tc.internalAccount = ImportedAddrAccount
 	prefix := testNamePrefix(tc) + " testImportPrivateKey"
 	if tc.create {
 		for i, test := range tests {
-			test := test
-
 			wif, err := btcutil.DecodeWIF(test.in)
 			if err != nil {
 				tc.t.Errorf("%s DecodeWIF #%d (%s): unexpected "+
 					"error: %v", prefix, i, test.name, err)
 				continue
 			}
-			var addr ManagedPubKeyAddress
-			err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-				var err error
-				addr, err = tc.manager.ImportPrivateKey(
-					ns, wif, &test.blockstamp,
-				)
-				return err
-			})
-			if err != nil {
-				tc.t.Errorf("%s ImportPrivateKey #%d (%s): "+
-					"unexpected error: %v", prefix, i,
-					test.name, err)
-				continue
-			}
-			if !testAddress(tc, prefix+" ImportPrivateKey", addr,
-				&test.expected) {
-				continue
-			}
+			scope := tc.manager.Scope()
+			putTestImportedKey(tc.t, tc.db, tc.rootManager, &scope, wif)
 		}
 	}
 
