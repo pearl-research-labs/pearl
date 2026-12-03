@@ -131,7 +131,8 @@ func (s secretSource) GetScript(addr btcutil.Address) ([]byte, error) {
 // given key scope and account. If a key scope is not specified, the address
 // will always be generated from the P2WKH key scope. An appropriate fee is
 // included based on the wallet's current relay fee. The wallet must be
-// unlocked to create the transaction.
+// unlocked to create the transaction. Spending from the imported account is
+// rejected with ErrImportedAccountSend.
 //
 // NOTE: The dryRun argument can be set true to create a tx that doesn't alter
 // the database. A tx created with this set to true will intentionally have no
@@ -143,6 +144,11 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 	selectedUtxos []wire.OutPoint,
 	allowUtxo func(utxo wtxmgr.Credit) bool) (
 	*txauthor.AuthoredTx, error) {
+
+	// The imported account reports as watch-only, so its inputs would be left unsigned.
+	if account == waddrmgr.ImportedAddrAccount {
+		return nil, ErrImportedAccountSend
+	}
 
 	chainClient, err := w.requireChainClient()
 	if err != nil {
@@ -308,15 +314,6 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 			if err != nil {
 				return err
 			}
-		}
-
-		if tx.ChangeIndex >= 0 && account == waddrmgr.ImportedAddrAccount {
-			changeAmount := btcutil.Amount(
-				tx.Tx.TxOut[tx.ChangeIndex].Value,
-			)
-			log.Warnf("Spend from imported account produced "+
-				"change: moving %v from imported account into "+
-				"default account.", changeAmount)
 		}
 
 		// Finally, we'll request the backend to notify us of the

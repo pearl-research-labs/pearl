@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,6 +49,55 @@ func TestRetryNotRelayedSend(t *testing.T) {
 				assert.Contains(t, output, "[Y/n]")
 			} else {
 				assert.Empty(t, output, "generic errors must not claim untouched funds or offer Retry")
+			}
+		})
+	}
+}
+
+func TestSendSourceAccounts(t *testing.T) {
+	tests := []struct {
+		name     string
+		accounts map[string]btcutil.Amount
+		want     []string
+	}{
+		{"default only", map[string]btcutil.Amount{"default": 5}, []string{"default"}},
+		{
+			"imported is left out",
+			map[string]btcutil.Amount{"savings": 1, "imported": 7, "default": 5},
+			[]string{"default", "savings"},
+		},
+		{"no accounts", nil, []string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, sendSourceAccounts(tt.accounts))
+		})
+	}
+}
+
+func TestImportedFundsNotice(t *testing.T) {
+	tests := []struct {
+		name     string
+		accounts map[string]btcutil.Amount
+		want     []string
+	}{
+		{"no imported account", map[string]btcutil.Amount{"default": 5}, nil},
+		{"empty imported account", map[string]btcutil.Amount{"default": 5, "imported": 0}, nil},
+		{
+			"imported account with funds",
+			map[string]btcutil.Amount{"default": 5, "imported": 150_000_000},
+			[]string{"'imported' account", "1.50 PRL", "cannot send", "Reveal private key"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			notice := importedFundsNotice(tt.accounts)
+			if tt.want == nil {
+				assert.Empty(t, notice)
+				return
+			}
+			for _, part := range tt.want {
+				assert.Contains(t, notice, part)
 			}
 		})
 	}

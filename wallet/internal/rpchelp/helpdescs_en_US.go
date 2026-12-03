@@ -143,12 +143,6 @@ var helpDescsEnUS = map[string]string{
 	"gettransactiondetailsresult-vout":              "The transaction output index",
 	"gettransactiondetailsresult-involveswatchonly": "Unset",
 
-	// ImportPrivKeyCmd help.
-	"importprivkey--synopsis": "Imports a WIF-encoded private key to the 'imported' account.",
-	"importprivkey-privkey":   "The WIF-encoded private key",
-	"importprivkey-label":     "Unused (must be unset or 'imported')",
-	"importprivkey-rescan":    "Rescan the blockchain (since the genesis block) for outputs controlled by the imported key",
-
 	// KeypoolRefillCmd help.
 	"keypoolrefill--synopsis": "DEPRECATED -- This request does nothing since no keypool is maintained.",
 	"keypoolrefill-newsize":   "Unused",

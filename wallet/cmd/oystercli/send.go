@@ -29,7 +29,11 @@ func sendScreen(c *client) error {
 		return err
 	}
 
-	names := sortedKeys(accounts)
+	if notice := importedFundsNotice(accounts); notice != "" {
+		printWarn(notice)
+	}
+
+	names := sendSourceAccounts(accounts)
 	fromAccount := "default"
 	if len(names) > 0 {
 		fromAccount = names[0]
@@ -154,6 +158,33 @@ func sendScreen(c *client) error {
 	printWarn("If needed, open Transactions, select this payment, and choose Rebroadcast to the network. " +
 		"Creating another payment could pay the recipient twice.")
 	return nil
+}
+
+// importedAccount is the account that holds private keys imported with earlier oyster releases. oyster does not send
+// from it.
+const importedAccount = "imported"
+
+// sendSourceAccounts returns the accounts a payment can be sent from, in menu order.
+func sendSourceAccounts(accounts map[string]btcutil.Amount) []string {
+	names := make([]string, 0, len(accounts))
+	for _, name := range sortedKeys(accounts) {
+		if name != importedAccount {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// importedFundsNotice explains how to move the balance of the imported account. It is empty when that account holds
+// nothing.
+func importedFundsNotice(accounts map[string]btcutil.Amount) string {
+	balance := accounts[importedAccount]
+	if balance <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("The '%s' account holds %s that this wallet cannot send. To move those funds, open Security, "+
+		"choose Reveal private key for the address that holds them, and spend the key from another wallet.",
+		importedAccount, fmtPRL(balance))
 }
 
 const sendCancelledMessage = "Send cancelled. Nothing was broadcast."

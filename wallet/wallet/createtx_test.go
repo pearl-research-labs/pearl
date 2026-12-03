@@ -168,6 +168,51 @@ func TestTxToOutputsDryRun(t *testing.T) {
 	}
 }
 
+// TestSendFromImportedAccount checks that funding a transaction from the imported account fails with
+// ErrImportedAccountSend, for every way of selecting coins and for a dry run as well.
+func TestSendFromImportedAccount(t *testing.T) {
+	t.Parallel()
+
+	w, cleanup := testWallet(t)
+	defer cleanup()
+
+	keyScope := waddrmgr.KeyScopeBIP0086
+	addr, err := w.CurrentAddress(0, keyScope)
+	require.NoError(t, err)
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	txOuts := []*wire.TxOut{{PkScript: pkScript, Value: 10000}}
+
+	tests := []struct {
+		name     string
+		keyScope *waddrmgr.KeyScope
+		dryRun   bool
+	}{
+		{name: "all key scopes", keyScope: nil, dryRun: false},
+		{name: "taproot key scope", keyScope: &keyScope, dryRun: false},
+		{name: "dry run", keyScope: &keyScope, dryRun: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tx, err := w.txToOutputs(
+				txOuts, tt.keyScope, tt.keyScope, waddrmgr.ImportedAddrAccount, 1, 1000,
+				CoinSelectionLargest, tt.dryRun, nil, alwaysAllowUtxo,
+			)
+			require.ErrorIs(t, err, ErrImportedAccountSend)
+			require.Nil(t, tx)
+		})
+	}
+
+	t.Run("SendOutputs", func(t *testing.T) {
+		tx, err := w.SendOutputs(
+			txOuts, &keyScope, waddrmgr.ImportedAddrAccount, 1, 1000, CoinSelectionLargest, "",
+		)
+		require.ErrorIs(t, err, ErrImportedAccountSend)
+		require.Nil(t, tx)
+	})
+}
+
 // addUtxo add the given transaction to the wallet's database marked as a
 // confirmed UTXO .
 func addUtxo(t *testing.T, w *Wallet, incomingTx *wire.MsgTx) {

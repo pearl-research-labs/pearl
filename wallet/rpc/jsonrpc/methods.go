@@ -87,7 +87,6 @@ var rpcHandlers = map[string]struct {
 	"getreceivedbyaddress":   {handler: getReceivedByAddress},
 	"gettransaction":         {handler: getTransaction},
 	"help":                   {handler: helpNoChainRPC, handlerWithChain: helpWithChainRPC},
-	"importprivkey":          {handler: importPrivKey},
 	"keypoolrefill":          {handler: keypoolRefill},
 	"listaccounts":           {handler: listAccounts},
 	"listlockunspent":        {handler: listLockUnspent},
@@ -165,8 +164,10 @@ type lazyHandler func() (interface{}, *btcjson.RPCError)
 
 // lazyApplyHandler looks up the best request handler func for the method,
 // returning a closure that will execute it with the (required) wallet and
-// (optional) consensus RPC server.  If no handlers are found and the
-// chainClient is not nil, the returned handler performs RPC passthrough.
+// (optional) consensus RPC server.  If no handlers are found, a wallet-only
+// method is answered with btcjson.ErrRPCMethodNotFound, and any other method
+// is passed through to the consensus RPC server when the chainClient is not
+// nil.
 func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient chain.Interface) lazyHandler {
 	handlerData, ok := rpcHandlers[request.Method]
 	if ok && handlerData.handlerWithChain != nil && w != nil && chainClient != nil {
@@ -205,6 +206,14 @@ func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient ch
 		}
 	}
 
+	// A wallet method without a handler is not implemented by this wallet. The consensus RPC server has no wallet
+	// either, so answer here, identically with and without a chain RPC connection.
+	if !ok && isWalletOnlyMethod(request.Method) {
+		return func() (interface{}, *btcjson.RPCError) {
+			return nil, btcjson.ErrRPCMethodNotFound
+		}
+	}
+
 	// Fallback to RPC passthrough
 	return func() (interface{}, *btcjson.RPCError) {
 		if chainClient == nil {
@@ -228,6 +237,17 @@ func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient ch
 			}
 		}
 	}
+}
+
+// isWalletOnlyMethod reports whether btcjson registers the method as one that only a wallet RPC server answers.
+// estimatefee is the exception: btcjson registers it that way, but the consensus RPC server answers it, so it is
+// forwarded like any other chain method.
+func isWalletOnlyMethod(method string) bool {
+	if method == "estimatefee" {
+		return false
+	}
+	flags, err := btcjson.MethodUsageFlags(method)
+	return err == nil && flags&btcjson.UFWalletOnly != 0
 }
 
 // jsonError creates a JSON-RPC error from the Go error.
@@ -403,10 +423,14 @@ func internalError(err error) *btcjson.RPCError {
 
 // sendTxError maps fresh-send failures. Rebroadcast results must not use the pre-signing failure code.
 func sendTxError(err error) *btcjson.RPCError {
-	if errors.Is(err, chain.ErrTxNotRelayed) {
+	switch {
+	case errors.Is(err, chain.ErrTxNotRelayed):
 		return &btcjson.RPCError{Code: btcjson.ErrRPCClientNotConnected, Message: err.Error()}
+	case errors.Is(err, wallet.ErrImportedAccountSend):
+		return &btcjson.RPCError{Code: btcjson.ErrRPCInvalidParameter, Message: err.Error()}
+	default:
+		return internalError(err)
 	}
-	return internalError(err)
 }
 
 // pendingTxError maps the wallet's pending-transaction errors to RPC errors.
@@ -577,45 +601,6 @@ func getUnconfirmedBalance(icmd interface{}, w *wallet.Wallet) (interface{}, err
 	}
 
 	return (bals.Total - bals.Spendable).ToPRL(), nil
-}
-
-// importPrivKey handles an importprivkey request by parsing
-// a WIF-encoded private key and adding it to an account.
-func importPrivKey(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	cmd := icmd.(*btcjson.ImportPrivKeyCmd)
-
-	// Ensure that private keys are only imported to the correct account.
-	//
-	// Yes, Label is the account name.
-	if cmd.Label != nil && *cmd.Label != waddrmgr.ImportedAddrAccountName {
-		return nil, &ErrNotImportedAccount
-	}
-
-	wif, err := btcutil.DecodeWIF(cmd.PrivKey)
-	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInvalidAddressOrKey,
-			Message: "WIF decode failed: " + err.Error(),
-		}
-	}
-	if !wif.IsForNet(w.ChainParams()) {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInvalidAddressOrKey,
-			Message: "Key is not intended for " + w.ChainParams().Name,
-		}
-	}
-
-	// Import the private key, handling any errors.
-	_, err = w.ImportPrivateKey(waddrmgr.KeyScopeBIP0086, wif, nil, *cmd.Rescan)
-	switch {
-	case waddrmgr.IsError(err, waddrmgr.ErrDuplicateAddress):
-		// Do not return duplicate key errors to the client.
-		return nil, nil
-	case waddrmgr.IsError(err, waddrmgr.ErrLocked):
-		return nil, &ErrWalletUnlockNeeded
-	}
-
-	return nil, err
 }
 
 // keypoolRefill handles the keypoolrefill command. Since we handle the keypool

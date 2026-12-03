@@ -69,10 +69,14 @@ These handlers run only when the chain backend is a pearld RPC client. With
 - `sendfrom`
 - `signrawtransaction`
 
-Any method Oyster does not implement itself is forwarded to pearld on that
-same connection. Forwarding has the same requirement. `sendrawtransaction`
-is one of those forwarded methods: Oyster does not implement it, and it is
-not available in SPV mode.
+A method that Oyster does not implement and that is not a wallet method is
+forwarded to pearld on that same connection. Forwarding has the same
+requirement. `sendrawtransaction` is one of those forwarded methods: Oyster
+does not implement it, and it is not available in SPV mode.
+
+A wallet method that Oyster does not implement is never forwarded. It returns
+`Method not found` (-32601) in every mode. `importprivkey` is one of them: a
+wallet is created or restored from its seed only.
 
 ## Methods
 
@@ -87,7 +91,6 @@ Parameter and result details come from `help` with the method name.
 - `getaddressesbyaccount`
 - `getnewaddress`
 - `getrawchangeaddress`
-- `importprivkey`
 - `keypoolrefill`
 - `renameaccount`
 - `validateaddress`
@@ -117,6 +120,10 @@ name does not.
 - `sendmany`
 - `sendtoaddress`
 - `settxfee`
+
+`sendfrom` and `sendmany` cannot send from the `imported` account and return
+error -8 for it. That account holds private keys imported with earlier
+releases. `dumpprivkey` exports such a key.
 
 ### Chain
 
