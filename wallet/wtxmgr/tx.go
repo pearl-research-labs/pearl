@@ -663,15 +663,14 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 		for i := range b.transactions {
 			txHash := &b.transactions[i]
 
-			recKey := keyTxRecord(txHash, &b.Block)
-			recVal := existsRawTxRecord(ns, recKey)
+			block, recVal := existsListedTxRecord(ns, txHash, &b.Block)
 			var rec TxRecord
 			err = readRawTxRecord(txHash, recVal, &rec)
 			if err != nil {
 				return err
 			}
 
-			err = deleteTxRecord(ns, txHash, &b.Block)
+			err = deleteTxRecord(ns, txHash, &block)
 			if err != nil {
 				return err
 			}
@@ -682,9 +681,8 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 			// and the mined balance decremented.
 			if blockchain.IsCoinBaseTx(&rec.MsgTx) {
 				op := wire.OutPoint{Hash: rec.Hash}
-				for i, output := range rec.MsgTx.TxOut {
-					k, v := existsCredit(ns, &rec.Hash,
-						uint32(i), &b.Block)
+				for i := range rec.MsgTx.TxOut {
+					k, v := existsCredit(ns, &rec.Hash, uint32(i), &block)
 					if v == nil {
 						continue
 					}
@@ -692,18 +690,12 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 
 					coinBaseCredits = append(coinBaseCredits, op)
 
-					unspentKey, credKey := existsUnspent(ns, &op)
-					if credKey != nil {
-						minedBalance -= btcutil.Amount(output.Value)
-						err = deleteRawUnspent(ns, unspentKey)
-						if err != nil {
-							return err
-						}
-					}
-					err = deleteRawCredit(ns, k)
+					outPointKey := canonicalOutPoint(&op.Hash, op.Index)
+					amt, err := detachRawCredit(ns, outPointKey, k, v)
 					if err != nil {
 						return err
 					}
+					minedBalance -= amt
 				}
 
 				continue
@@ -731,8 +723,7 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 				// If this input is a debit, remove the debit
 				// record and mark the credit that it spent as
 				// unspent, incrementing the mined balance.
-				debKey, credKey, err := existsDebit(ns,
-					&rec.Hash, uint32(i), &b.Block)
+				debKey, credKey, err := existsDebit(ns, &rec.Hash, uint32(i), &block)
 				if err != nil {
 					return err
 				}
@@ -781,9 +772,8 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 			// mined balance is decremented.
 			//
 			// TODO: use a credit iterator
-			for i, output := range rec.MsgTx.TxOut {
-				k, v := existsCredit(ns, &rec.Hash, uint32(i),
-					&b.Block)
+			for i := range rec.MsgTx.TxOut {
+				k, v := existsCredit(ns, &rec.Hash, uint32(i), &block)
 				if v == nil {
 					continue
 				}
@@ -793,24 +783,16 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 					return err
 				}
 				outPointKey := canonicalOutPoint(&rec.Hash, uint32(i))
+				detached, err := detachRawCredit(ns, outPointKey, k, v)
+				if err != nil {
+					return err
+				}
+				minedBalance -= detached
+
 				unminedCredVal := valueUnminedCredit(amt, change)
 				err = putRawUnminedCredit(ns, outPointKey, unminedCredVal)
 				if err != nil {
 					return err
-				}
-
-				err = deleteRawCredit(ns, k)
-				if err != nil {
-					return err
-				}
-
-				credKey := existsRawUnspent(ns, outPointKey)
-				if credKey != nil {
-					minedBalance -= btcutil.Amount(output.Value)
-					err = deleteRawUnspent(ns, outPointKey)
-					if err != nil {
-						return err
-					}
 				}
 			}
 		}
