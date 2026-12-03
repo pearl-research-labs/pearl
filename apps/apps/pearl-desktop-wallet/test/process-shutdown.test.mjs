@@ -116,3 +116,35 @@ test('on Windows the process is asked to close instead of being sent SIGTERM', a
   assert.ok(Date.now() - started < 5000);
   assert.deepEqual(consoleProgram.signals, ['SIGKILL']);
 });
+
+test('concurrent WalletProcess.stop calls share one shutdown', async () => {
+  const {WalletProcess} = loadSource({
+    child_process: childProcess,
+    electron: {},
+    '../config/network-config': {},
+    './setup-file': {},
+    './wallet-service/wallet-service': {},
+  })('src/main/services/wallet-process.ts');
+
+  const proc = new FakeProcess();
+  let stopCalls = 0;
+  const walletProcess = new WalletProcess(
+    {},
+    {
+      stopDaemon: async () => {
+        stopCalls++;
+        if (stopCalls > 1) throw new Error('connect ECONNREFUSED');
+        setTimeout(() => proc.exit(0), 25);
+      },
+    }
+  );
+  walletProcess.process = proc;
+
+  const first = walletProcess.stop();
+  const second = walletProcess.stop({force: true});
+  assert.equal(first, second);
+  await Promise.all([first, second]);
+  assert.equal(stopCalls, 1);
+  assert.deepEqual(proc.signals, []);
+  assert.equal(proc.exitCode, 0);
+});
