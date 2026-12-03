@@ -101,22 +101,6 @@ type ScryptOptions struct {
 	N, R, P int
 }
 
-// OpenCallbacks houses caller-provided callbacks that may be called when
-// opening an existing manager.  The open blocks on the execution of these
-// functions.
-type OpenCallbacks struct {
-	// ObtainSeed is a callback function that is potentially invoked during
-	// upgrades.  It is intended to be used to request the wallet seed
-	// from the user (or any other mechanism the caller deems fit).
-	ObtainSeed ObtainUserInputFunc
-
-	// ObtainPrivatePass is a callback function that is potentially invoked
-	// during upgrades.  It is intended to be used to request the wallet
-	// private passphrase from the user (or any other mechanism the caller
-	// deems fit).
-	ObtainPrivatePass ObtainUserInputFunc
-}
-
 // DefaultScryptOptions is the default options used with scrypt.
 var DefaultScryptOptions = ScryptOptions{
 	N: 262144, // 2^18
@@ -288,23 +272,6 @@ func defaultNewCryptoKey() (EncryptorDecryptor, error) {
 	}
 	return &cryptoKey{*key}, nil
 }
-
-// CryptoKeyType is used to differentiate between different kinds of
-// crypto keys.
-type CryptoKeyType byte
-
-// Crypto key types.
-const (
-	// CKTPrivate specifies the key that is used for encryption of private
-	// key material such as derived extended private keys and imported
-	// private keys.
-	CKTPrivate CryptoKeyType = iota
-
-	// CKTPublic specifies the key that is used for encryption of public
-	// key material such as dervied extended public keys and imported public
-	// keys.
-	CKTPublic
-)
 
 // newCryptoKey is used as a way to replace the new crypto key generation
 // function used so tests can provide a version that fails for testing error
@@ -649,17 +616,14 @@ func (m *Manager) CryptoKeyPriv() EncryptorDecryptor {
 	return m.cryptoKeyPriv
 }
 
-// ChangePassphrase changes either the public or private passphrase to the
-// provided value depending on the private flag.  In order to change the
-// private password, the address manager must not be watching-only.  The new
-// passphrase keys are derived using the scrypt parameters in the options, so
-// changing the passphrase may be used to bump the computational difficulty
-// needed to brute force the passphrase.
+// ChangePassphrase changes the private passphrase to the provided value.  The address manager must not be
+// watching-only.  The new passphrase key is derived using the scrypt parameters in the options, so changing the
+// passphrase may be used to bump the computational difficulty needed to brute force the passphrase.
 func (m *Manager) ChangePassphrase(ns walletdb.ReadWriteBucket, oldPassphrase,
-	newPassphrase []byte, private bool, config *ScryptOptions) error {
+	newPassphrase []byte, config *ScryptOptions) error {
 
 	// No private passphrase to change for a watching-only address manager.
-	if private && m.WatchOnly() {
+	if m.WatchOnly() {
 		return managerError(ErrWatchingOnly, errWatchingOnly, nil)
 	}
 
@@ -667,26 +631,18 @@ func (m *Manager) ChangePassphrase(ns walletdb.ReadWriteBucket, oldPassphrase,
 	defer m.mtx.Unlock()
 
 	// Ensure the provided old passphrase is correct.  This check is done
-	// using a copy of the appropriate master key depending on the private
-	// flag to ensure the current state is not altered.  The temp key is
-	// cleared when done to avoid leaving a copy in memory.
-	var keyName string
+	// using a copy of the private master key to ensure the current state
+	// is not altered.  The temp key is cleared when done to avoid leaving
+	// a copy in memory.
 	secretKey := snacl.SecretKey{Key: &snacl.CryptoKey{}}
-	if private {
-		keyName = "private"
-		secretKey.Parameters = m.masterKeyPriv.Parameters
-	} else {
-		keyName = "public"
-		secretKey.Parameters = m.masterKeyPub.Parameters
-	}
+	secretKey.Parameters = m.masterKeyPriv.Parameters
 	if err := secretKey.DeriveKey(&oldPassphrase); err != nil {
 		if err == snacl.ErrInvalidPassword {
-			str := fmt.Sprintf("invalid passphrase for %s master "+
-				"key", keyName)
+			str := "invalid passphrase for private master key"
 			return managerError(ErrWrongPassphrase, str, nil)
 		}
 
-		str := fmt.Sprintf("failed to derive %s master key", keyName)
+		str := "failed to derive private master key"
 		return managerError(ErrCrypto, str, err)
 	}
 	defer secretKey.Zero()
@@ -700,111 +656,79 @@ func (m *Manager) ChangePassphrase(ns walletdb.ReadWriteBucket, oldPassphrase,
 	}
 	newKeyParams := newMasterKey.Marshal()
 
-	if private {
-		// Technically, the locked state could be checked here to only
-		// do the decrypts when the address manager is locked as the
-		// clear text keys are already available in memory when it is
-		// unlocked, but this is not a hot path, decryption is quite
-		// fast, and it's less cyclomatic complexity to simply decrypt
-		// in either case.
+	// Technically, the locked state could be checked here to only do the
+	// decrypts when the address manager is locked as the clear text keys
+	// are already available in memory when it is unlocked, but this is not
+	// a hot path, decryption is quite fast, and it's less cyclomatic
+	// complexity to simply decrypt in either case.
 
-		// Create a new salt that will be used for hashing the new
-		// passphrase each unlock.
-		var passphraseSalt [saltSize]byte
-		_, err := rand.Read(passphraseSalt[:])
-		if err != nil {
-			str := "failed to read random source for passhprase salt"
-			return managerError(ErrCrypto, str, err)
-		}
-
-		// Re-encrypt the crypto private key using the new master
-		// private key.
-		decPriv, err := secretKey.Decrypt(m.cryptoKeyPrivEncrypted)
-		if err != nil {
-			str := "failed to decrypt crypto private key"
-			return managerError(ErrCrypto, str, err)
-		}
-		encPriv, err := newMasterKey.Encrypt(decPriv)
-		zero.Bytes(decPriv)
-		if err != nil {
-			str := "failed to encrypt crypto private key"
-			return managerError(ErrCrypto, str, err)
-		}
-
-		// Re-encrypt the crypto script key using the new master
-		// private key.
-		decScript, err := secretKey.Decrypt(m.cryptoKeyScriptEncrypted)
-		if err != nil {
-			str := "failed to decrypt crypto script key"
-			return managerError(ErrCrypto, str, err)
-		}
-		encScript, err := newMasterKey.Encrypt(decScript)
-		zero.Bytes(decScript)
-		if err != nil {
-			str := "failed to encrypt crypto script key"
-			return managerError(ErrCrypto, str, err)
-		}
-
-		// When the manager is locked, ensure the new clear text master
-		// key is cleared from memory now that it is no longer needed.
-		// If unlocked, create the new passphrase hash with the new
-		// passphrase and salt.
-		var hashedPassphrase [sha512.Size]byte
-		if m.IsLocked() {
-			newMasterKey.Zero()
-		} else {
-			saltedPassphrase := append(passphraseSalt[:],
-				newPassphrase...)
-			hashedPassphrase = sha512.Sum512(saltedPassphrase)
-			zero.Bytes(saltedPassphrase)
-		}
-
-		// Save the new keys and params to the db in a single
-		// transaction.
-		err = putCryptoKeys(ns, nil, encPriv, encScript)
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-
-		err = putMasterKeyParams(ns, nil, newKeyParams)
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-
-		// Now that the db has been successfully updated, clear the old
-		// key and set the new one.
-		copy(m.cryptoKeyPrivEncrypted, encPriv)
-		copy(m.cryptoKeyScriptEncrypted, encScript)
-		m.masterKeyPriv.Zero() // Clear the old key.
-		m.masterKeyPriv = newMasterKey
-		m.privPassphraseSalt = passphraseSalt
-		m.hashedPrivPassphrase = hashedPassphrase
-	} else {
-		// Re-encrypt the crypto public key using the new master public
-		// key.
-		encryptedPub, err := newMasterKey.Encrypt(m.cryptoKeyPub.Bytes())
-		if err != nil {
-			str := "failed to encrypt crypto public key"
-			return managerError(ErrCrypto, str, err)
-		}
-
-		// Save the new keys and params to the the db in a single
-		// transaction.
-		err = putCryptoKeys(ns, encryptedPub, nil, nil)
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-
-		err = putMasterKeyParams(ns, newKeyParams, nil)
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-
-		// Now that the db has been successfully updated, clear the old
-		// key and set the new one.
-		m.masterKeyPub.Zero()
-		m.masterKeyPub = newMasterKey
+	// Create a new salt that will be used for hashing the new passphrase
+	// each unlock.
+	var passphraseSalt [saltSize]byte
+	_, err = rand.Read(passphraseSalt[:])
+	if err != nil {
+		str := "failed to read random source for passhprase salt"
+		return managerError(ErrCrypto, str, err)
 	}
+
+	// Re-encrypt the crypto private key using the new master private key.
+	decPriv, err := secretKey.Decrypt(m.cryptoKeyPrivEncrypted)
+	if err != nil {
+		str := "failed to decrypt crypto private key"
+		return managerError(ErrCrypto, str, err)
+	}
+	encPriv, err := newMasterKey.Encrypt(decPriv)
+	zero.Bytes(decPriv)
+	if err != nil {
+		str := "failed to encrypt crypto private key"
+		return managerError(ErrCrypto, str, err)
+	}
+
+	// Re-encrypt the crypto script key using the new master private key.
+	decScript, err := secretKey.Decrypt(m.cryptoKeyScriptEncrypted)
+	if err != nil {
+		str := "failed to decrypt crypto script key"
+		return managerError(ErrCrypto, str, err)
+	}
+	encScript, err := newMasterKey.Encrypt(decScript)
+	zero.Bytes(decScript)
+	if err != nil {
+		str := "failed to encrypt crypto script key"
+		return managerError(ErrCrypto, str, err)
+	}
+
+	// When the manager is locked, ensure the new clear text master key is
+	// cleared from memory now that it is no longer needed.  If unlocked,
+	// create the new passphrase hash with the new passphrase and salt.
+	var hashedPassphrase [sha512.Size]byte
+	if m.IsLocked() {
+		newMasterKey.Zero()
+	} else {
+		saltedPassphrase := append(passphraseSalt[:],
+			newPassphrase...)
+		hashedPassphrase = sha512.Sum512(saltedPassphrase)
+		zero.Bytes(saltedPassphrase)
+	}
+
+	// Save the new keys and params to the db in a single transaction.
+	err = putCryptoKeys(ns, nil, encPriv, encScript)
+	if err != nil {
+		return maybeConvertDbError(err)
+	}
+
+	err = putMasterKeyParams(ns, nil, newKeyParams)
+	if err != nil {
+		return maybeConvertDbError(err)
+	}
+
+	// Now that the db has been successfully updated, clear the old key and
+	// set the new one.
+	copy(m.cryptoKeyPrivEncrypted, encPriv)
+	copy(m.cryptoKeyScriptEncrypted, encScript)
+	m.masterKeyPriv.Zero() // Clear the old key.
+	m.masterKeyPriv = newMasterKey
+	m.privPassphraseSalt = passphraseSalt
+	m.hashedPrivPassphrase = hashedPassphrase
 
 	return nil
 }
@@ -920,71 +844,6 @@ func ValidateAccountName(name string) error {
 		return managerError(ErrInvalidAccount, str, nil)
 	}
 	return nil
-}
-
-// selectCryptoKey selects the appropriate crypto key based on the key type. An
-// error is returned when an invalid key type is specified or the requested key
-// requires the manager to be unlocked when it isn't.
-//
-// This function MUST be called with the manager lock held for reads.
-func (m *Manager) selectCryptoKey(keyType CryptoKeyType) (EncryptorDecryptor, error) {
-	if keyType == CKTPrivate {
-		// The manager must be unlocked to work with the private keys.
-		if m.IsLocked() || m.WatchOnly() {
-			return nil, managerError(ErrLocked, errLocked, nil)
-		}
-	}
-
-	var cryptoKey EncryptorDecryptor
-	switch keyType {
-	case CKTPrivate:
-		cryptoKey = m.cryptoKeyPriv
-	case CKTPublic:
-		cryptoKey = m.cryptoKeyPub
-	default:
-		return nil, managerError(ErrInvalidKeyType, "invalid key type",
-			nil)
-	}
-
-	return cryptoKey, nil
-}
-
-// Encrypt in using the crypto key type specified by keyType.
-func (m *Manager) Encrypt(keyType CryptoKeyType, in []byte) ([]byte, error) {
-	// Encryption must be performed under the manager mutex since the
-	// keys are cleared when the manager is locked.
-	m.mtx.Lock()
-	defer m.mtx.Unlock()
-
-	cryptoKey, err := m.selectCryptoKey(keyType)
-	if err != nil {
-		return nil, err
-	}
-
-	encrypted, err := cryptoKey.Encrypt(in)
-	if err != nil {
-		return nil, managerError(ErrCrypto, "failed to encrypt", err)
-	}
-	return encrypted, nil
-}
-
-// Decrypt in using the crypto key type specified by keyType.
-func (m *Manager) Decrypt(keyType CryptoKeyType, in []byte) ([]byte, error) {
-	// Decryption must be performed under the manager mutex since the keys
-	// are cleared when the manager is locked.
-	m.mtx.Lock()
-	defer m.mtx.Unlock()
-
-	cryptoKey, err := m.selectCryptoKey(keyType)
-	if err != nil {
-		return nil, err
-	}
-
-	decrypted, err := cryptoKey.Decrypt(in)
-	if err != nil {
-		return nil, managerError(ErrCrypto, "failed to decrypt", err)
-	}
-	return decrypted, nil
 }
 
 // newManager returns a new locked address manager with the given parameters.

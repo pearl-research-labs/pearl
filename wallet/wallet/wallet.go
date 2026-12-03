@@ -1413,7 +1413,6 @@ type (
 
 	changePassphraseRequest struct {
 		old, new []byte
-		private  bool
 		err      chan error
 	}
 
@@ -1472,8 +1471,7 @@ out:
 			err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 				addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 				return w.Manager.ChangePassphrase(
-					addrmgrNs, req.old, req.new, req.private,
-					&waddrmgr.DefaultScryptOptions,
+					addrmgrNs, req.old, req.new, &waddrmgr.DefaultScryptOptions,
 				)
 			})
 			req.err <- err
@@ -1588,10 +1586,9 @@ func (c heldUnlock) release() {
 func (w *Wallet) ChangePrivatePassphrase(old, new []byte) error {
 	err := make(chan error, 1)
 	w.changePassphrase <- changePassphraseRequest{
-		old:     old,
-		new:     new,
-		private: true,
-		err:     err,
+		old: old,
+		new: new,
+		err: err,
 	}
 	return <-err
 }
@@ -3168,20 +3165,18 @@ func Create(db walletdb.DB, pubPass, privPass []byte,
 }
 
 // Open loads an already-created wallet from the passed database and namespaces.
-func Open(db walletdb.DB, pubPass []byte, cbs *waddrmgr.OpenCallbacks,
-	params *chaincfg.Params, recoveryWindow uint32) (*Wallet, error) {
+func Open(db walletdb.DB, pubPass []byte, params *chaincfg.Params,
+	recoveryWindow uint32) (*Wallet, error) {
 
 	return OpenWithRetry(
-		db, pubPass, cbs, params, recoveryWindow,
-		defaultSyncRetryInterval,
+		db, pubPass, params, recoveryWindow, defaultSyncRetryInterval,
 	)
 }
 
 // OpenWithRetry loads an already-created wallet from the passed database and
 // namespaces and re-tries on errors during initial sync.
-func OpenWithRetry(db walletdb.DB, pubPass []byte, cbs *waddrmgr.OpenCallbacks,
-	params *chaincfg.Params, recoveryWindow uint32,
-	syncRetryInterval time.Duration) (*Wallet, error) {
+func OpenWithRetry(db walletdb.DB, pubPass []byte, params *chaincfg.Params,
+	recoveryWindow uint32, syncRetryInterval time.Duration) (*Wallet, error) {
 
 	var (
 		addrMgr *waddrmgr.Manager

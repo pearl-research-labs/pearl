@@ -32,11 +32,6 @@ var (
 	latestMgrVersion = LatestMgrVersion
 )
 
-// ObtainUserInputFunc is a function that reads a user input and returns it as
-// a byte stream. It is used to accept data required during upgrades, for e.g.
-// wallet seed and private passphrase.
-type ObtainUserInputFunc func() ([]byte, error)
-
 // maybeConvertDbError converts the passed error to a ManagerError with an
 // error code of ErrDatabase if it is not already a ManagerError.  This is
 // useful for potential errors returned from managed transaction an other parts
@@ -59,9 +54,8 @@ type syncStatus uint8
 // NOTE: These are currently unused but are being defined for the possibility
 // of supporting sync status on a per-address basis.
 const (
-	ssNone    syncStatus = 0 // not iota as they need to be stable for db
-	ssPartial syncStatus = 1 // nolint:varcheck,deadcode
-	ssFull    syncStatus = 2
+	ssNone syncStatus = 0 // not iota as they need to be stable for db
+	ssFull syncStatus = 2
 )
 
 // addressType represents a type of address stored in the database.

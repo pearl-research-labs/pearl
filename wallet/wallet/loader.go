@@ -14,8 +14,6 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/wallet/internal/prompt"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
 
@@ -200,7 +198,7 @@ func (l *Loader) CreateNewWallet(pubPassphrase, privPassphrase, seed []byte,
 
 	// Open the newly-created wallet.
 	w, err := OpenWithRetry(
-		l.db, pubPassphrase, nil, l.chainParams, l.recoveryWindow,
+		l.db, pubPassphrase, l.chainParams, l.recoveryWindow,
 		l.cfg.walletSyncRetryInterval,
 	)
 	if err != nil {
@@ -212,19 +210,9 @@ func (l *Loader) CreateNewWallet(pubPassphrase, privPassphrase, seed []byte,
 	return w, nil
 }
 
-var errNoConsole = errors.New("db upgrade requires console access for additional input")
-
-func noConsole() ([]byte, error) {
-	return nil, errNoConsole
-}
-
 // OpenExistingWallet opens the wallet from the loader's wallet database path
-// and the public passphrase.  If the loader is being called by a context where
-// standard input prompts may be used during wallet upgrades, setting
-// canConsolePrompt will enables these prompts.
-func (l *Loader) OpenExistingWallet(pubPassphrase []byte,
-	canConsolePrompt bool) (*Wallet, error) {
-
+// and the public passphrase.
+func (l *Loader) OpenExistingWallet(pubPassphrase []byte) (*Wallet, error) {
 	defer l.mu.Unlock()
 	l.mu.Lock()
 
@@ -248,20 +236,8 @@ func (l *Loader) OpenExistingWallet(pubPassphrase []byte,
 		return nil, err
 	}
 
-	var cbs *waddrmgr.OpenCallbacks
-	if canConsolePrompt {
-		cbs = &waddrmgr.OpenCallbacks{
-			ObtainSeed:        prompt.ProvideSeed,
-			ObtainPrivatePass: prompt.ProvidePrivPassphrase,
-		}
-	} else {
-		cbs = &waddrmgr.OpenCallbacks{
-			ObtainSeed:        noConsole,
-			ObtainPrivatePass: noConsole,
-		}
-	}
 	w, err := OpenWithRetry(
-		l.db, pubPassphrase, cbs, l.chainParams, l.recoveryWindow,
+		l.db, pubPassphrase, l.chainParams, l.recoveryWindow,
 		l.cfg.walletSyncRetryInterval,
 	)
 	if err != nil {

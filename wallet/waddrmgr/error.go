@@ -63,10 +63,6 @@ const (
 	// error.
 	ErrCrypto
 
-	// ErrInvalidKeyType indicates an error where an invalid crypto
-	// key type has been selected.
-	ErrInvalidKeyType
-
 	// ErrNoExist indicates that the specified database does not exist.
 	ErrNoExist
 
@@ -113,10 +109,6 @@ const (
 	// This could be for either public or private master keys.
 	ErrWrongPassphrase
 
-	// ErrCallBackBreak is used to break from a callback function passed
-	// down to the manager.
-	ErrCallBackBreak
-
 	// ErrEmptyPassphrase indicates that the private passphrase was refused
 	// due to being empty.
 	ErrEmptyPassphrase
@@ -148,7 +140,6 @@ var errorCodeStrings = map[ErrorCode]string{
 	ErrUpgrade:                "ErrUpgrade",
 	ErrKeyChain:               "ErrKeyChain",
 	ErrCrypto:                 "ErrCrypto",
-	ErrInvalidKeyType:         "ErrInvalidKeyType",
 	ErrNoExist:                "ErrNoExist",
 	ErrAlreadyExists:          "ErrAlreadyExists",
 	ErrCoinTypeTooHigh:        "ErrCoinTypeTooHigh",
@@ -161,7 +152,6 @@ var errorCodeStrings = map[ErrorCode]string{
 	ErrDuplicateAccount:       "ErrDuplicateAccount",
 	ErrTooManyAddresses:       "ErrTooManyAddresses",
 	ErrWrongPassphrase:        "ErrWrongPassphrase",
-	ErrCallBackBreak:          "ErrCallBackBreak",
 	ErrEmptyPassphrase:        "ErrEmptyPassphrase",
 	ErrScopeNotFound:          "ErrScopeNotFound",
 	ErrUnsupportedAccountType: "ErrUnsupportedAccountType",
@@ -212,10 +202,6 @@ func (e ManagerError) Unwrap() error {
 func managerError(c ErrorCode, desc string, err error) ManagerError {
 	return ManagerError{ErrorCode: c, Description: desc, Err: err}
 }
-
-// Break is a global err used to signal a break from the callback
-// function by returning an error with the code ErrCallBackBreak
-var Break = managerError(ErrCallBackBreak, "callback break", nil)
 
 // IsError returns whether the error is a ManagerError with a matching error
 // code.

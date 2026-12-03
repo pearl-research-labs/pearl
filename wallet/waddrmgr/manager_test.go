@@ -27,26 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// failingCryptoKey is an implementation of the EncryptorDecryptor interface
-// with intentionally fails when attempting to encrypt or decrypt with it.
-type failingCryptoKey struct {
-	cryptoKey
-}
-
-// Encrypt intenionally returns a failure when invoked to test error paths.
-//
-// This is part of the EncryptorDecryptor interface implementation.
-func (c *failingCryptoKey) Encrypt(in []byte) ([]byte, error) {
-	return nil, errors.New("failed to encrypt")
-}
-
-// Decrypt intenionally returns a failure when invoked to test error paths.
-//
-// This is part of the EncryptorDecryptor interface implementation.
-func (c *failingCryptoKey) Decrypt(in []byte) ([]byte, error) {
-	return nil, errors.New("failed to decrypt")
-}
-
 // failingSecretKeyGen is a SecretKeyGenerator that always returns
 // snacl.ErrDecryptFailed.
 func failingSecretKeyGen(passphrase *[]byte,
@@ -708,80 +688,34 @@ func testImportPrivateKey(tc *testContext) bool {
 
 // TODO Or: add unit test for MarkUsed
 
-// testChangePassphrase ensures changes both the public and private passphrases
-// works as intended.
+// testChangePassphrase ensures changing the private passphrase works as
+// intended.
 func testChangePassphrase(tc *testContext) bool {
 	pfx := fmt.Sprintf("(%s) ", tc.caseName)
 
 	// Force an error when changing the passphrase due to failure to
 	// generate a new secret key by replacing the generation function one
 	// that intentionally errors.
-	testName := pfx + "ChangePassphrase (public) with invalid new secret key"
+	testName := pfx + "ChangePassphrase with invalid new secret key"
 
 	oldKeyGen := SetSecretKeyGen(failingSecretKeyGen)
 	err := walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.ChangePassphrase(
-			ns, pubPassphrase, pubPassphrase2, false, fastScrypt,
+			ns, privPassphrase, privPassphrase2, fastScrypt,
 		)
 	})
+	SetSecretKeyGen(oldKeyGen)
 	if !checkManagerError(tc.t, testName, err, ErrCrypto) {
 		return false
 	}
 
-	// Attempt to change public passphrase with invalid old passphrase.
-	testName = pfx + "ChangePassphrase (public) with invalid old passphrase"
-	SetSecretKeyGen(oldKeyGen)
-	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return tc.rootManager.ChangePassphrase(
-			ns, []byte("bogus"), pubPassphrase2, false, fastScrypt,
-		)
-	})
-	if !checkManagerError(tc.t, testName, err, ErrWrongPassphrase) {
-		return false
-	}
-
-	// Change the public passphrase.
-	testName = pfx + "ChangePassphrase (public)"
-	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return tc.rootManager.ChangePassphrase(
-			ns, pubPassphrase, pubPassphrase2, false, fastScrypt,
-		)
-	})
-	if err != nil {
-		tc.t.Errorf("%s: unexpected error: %v", testName, err)
-		return false
-	}
-
-	// Ensure the public passphrase was successfully changed. We do this by
-	// being able to re-derive the public key with the new passphrase.
-	secretKey := snacl.SecretKey{Key: &snacl.CryptoKey{}}
-	secretKey.Parameters = tc.rootManager.masterKeyPub.Parameters
-	if err := secretKey.DeriveKey(&pubPassphrase2); err != nil {
-		tc.t.Errorf("%s: passphrase does not match", testName)
-		return false
-	}
-
-	// Change the private passphrase back to what it was.
-	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return tc.rootManager.ChangePassphrase(
-			ns, pubPassphrase2, pubPassphrase, false, fastScrypt,
-		)
-	})
-	if err != nil {
-		tc.t.Errorf("%s: unexpected error: %v", testName, err)
-		return false
-	}
-
 	// Attempt to change private passphrase with invalid old passphrase.
-	testName = pfx + "ChangePassphrase (private) with invalid old passphrase"
+	testName = pfx + "ChangePassphrase with invalid old passphrase"
 	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.ChangePassphrase(
-			ns, []byte("bogus"), privPassphrase2, true, fastScrypt,
+			ns, []byte("bogus"), privPassphrase2, fastScrypt,
 		)
 	})
 	if !checkManagerError(tc.t, testName, err, ErrWrongPassphrase) {
@@ -789,11 +723,11 @@ func testChangePassphrase(tc *testContext) bool {
 	}
 
 	// Change the private passphrase.
-	testName = pfx + "ChangePassphrase (private)"
+	testName = pfx + "ChangePassphrase"
 	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.ChangePassphrase(
-			ns, privPassphrase, privPassphrase2, true, fastScrypt,
+			ns, privPassphrase, privPassphrase2, fastScrypt,
 		)
 	})
 	if err != nil {
@@ -819,7 +753,7 @@ func testChangePassphrase(tc *testContext) bool {
 	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.ChangePassphrase(
-			ns, privPassphrase2, privPassphrase, true, fastScrypt,
+			ns, privPassphrase2, privPassphrase, fastScrypt,
 		)
 	})
 	if err != nil {
@@ -1442,100 +1376,6 @@ func TestManagerHigherVersion(t *testing.T) {
 	}
 }
 
-// TestEncryptDecryptErrors ensures that errors which occur while encrypting and
-// decrypting data return the expected errors.
-func TestEncryptDecryptErrors(t *testing.T) {
-	t.Parallel()
-
-	teardown, db, mgr := setupManager(t)
-	defer teardown()
-
-	invalidKeyType := CryptoKeyType(0xff)
-	if _, err := mgr.Encrypt(invalidKeyType, []byte{}); err == nil {
-		t.Fatalf("Encrypt accepted an invalid key type!")
-	}
-
-	if _, err := mgr.Decrypt(invalidKeyType, []byte{}); err == nil {
-		t.Fatalf("Encrypt accepted an invalid key type!")
-	}
-
-	if !mgr.IsLocked() {
-		t.Fatal("Manager should be locked at this point.")
-	}
-
-	var err error
-	// Now the mgr is locked and encrypting/decrypting with private
-	// keys should fail.
-	_, err = mgr.Encrypt(CKTPrivate, []byte{})
-	checkManagerError(t, "encryption with private key fails when manager is locked",
-		err, ErrLocked)
-
-	_, err = mgr.Decrypt(CKTPrivate, []byte{})
-	checkManagerError(t, "decryption with private key fails when manager is locked",
-		err, ErrLocked)
-
-	// Unlock the manager for these tests
-	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		t.Fatal("Attempted to unlock the manager, but failed:", err)
-	}
-
-	// Make sure to cover the ErrCrypto error path in Encrypt and Decrypt.
-	// We'll use a mock private key that will fail upon running these
-	// methods.
-	mgr.cryptoKeyPriv = &failingCryptoKey{}
-
-	_, err = mgr.Encrypt(CKTPrivate, []byte{})
-	checkManagerError(t, "failed encryption", err, ErrCrypto)
-
-	_, err = mgr.Decrypt(CKTPrivate, []byte{})
-	checkManagerError(t, "failed decryption", err, ErrCrypto)
-}
-
-// TestEncryptDecrypt ensures that encrypting and decrypting data with the
-// the various crypto key types works as expected.
-func TestEncryptDecrypt(t *testing.T) {
-	t.Parallel()
-
-	teardown, db, mgr := setupManager(t)
-	defer teardown()
-
-	plainText := []byte("this is a plaintext")
-
-	// Make sure address manager is unlocked
-	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		t.Fatal("Attempted to unlock the manager, but failed:", err)
-	}
-
-	keyTypes := []CryptoKeyType{
-		CKTPublic,
-		CKTPrivate,
-	}
-
-	for _, keyType := range keyTypes {
-		cipherText, err := mgr.Encrypt(keyType, plainText)
-		if err != nil {
-			t.Fatalf("Failed to encrypt plaintext: %v", err)
-		}
-
-		decryptedCipherText, err := mgr.Decrypt(keyType, cipherText)
-		if err != nil {
-			t.Fatalf("Failed to decrypt plaintext: %v", err)
-		}
-
-		if !reflect.DeepEqual(decryptedCipherText, plainText) {
-			t.Fatal("Got:", decryptedCipherText, ", want:", plainText)
-		}
-	}
-}
-
 // TestLegacyScopeOnDisk tests that a database holding the m/222' key scope, which earlier releases created next to the
 // BIP0086 scope, opens and unlocks, that the scope is loaded and derives its keys, and that listing the manager's
 // addresses, which visits every scope, returns the addresses of the BIP0086 scope.
@@ -2104,6 +1944,105 @@ func TestExtendAddressesUnlocked(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want.privKey, privKey.Serialize())
 	})
+}
+
+// TestChangePassphraseReopen tests that a manager whose private passphrase was changed, while locked or unlocked,
+// opens again with the same public passphrase and unlocks with the new private passphrase only, that it then derives
+// the same private keys, and that the stored script crypto key was re-encrypted along with the private one.
+func TestChangePassphraseReopen(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+
+		// unlocked is whether the manager is unlocked while its passphrase is changed.
+		unlocked bool
+	}{
+		{
+			name:     "changed while locked",
+			unlocked: false,
+		},
+		{
+			name:     "changed while unlocked",
+			unlocked: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			teardown, db, mgr := setupManager(t)
+			defer teardown()
+
+			err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				if test.unlocked {
+					if err := mgr.Unlock(ns, privPassphrase); err != nil {
+						return err
+					}
+				}
+				return mgr.ChangePassphrase(ns, privPassphrase, privPassphrase2, fastScrypt)
+			})
+			require.NoError(t, err)
+			require.Equal(t, !test.unlocked, mgr.IsLocked())
+			mgr.Close()
+
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				var err error
+				mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
+				return err
+			})
+			require.NoError(t, err)
+			defer mgr.Close()
+
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				return mgr.Unlock(ns, privPassphrase)
+			})
+			require.True(t, IsError(err, ErrWrongPassphrase), "Unlock with the old passphrase: unexpected error: %v",
+				err)
+			require.True(t, mgr.IsLocked())
+
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				return mgr.Unlock(ns, privPassphrase2)
+			})
+			require.NoError(t, err)
+			require.False(t, mgr.IsLocked())
+
+			// The master private key derived from the new passphrase decrypts the script crypto key.
+			scriptKey, err := mgr.masterKeyPriv.Decrypt(mgr.cryptoKeyScriptEncrypted)
+			require.NoError(t, err)
+			require.Len(t, scriptKey, snacl.KeySize)
+
+			want := expectedExternalAddrs[1]
+			addr, err := btcutil.DecodeAddress(want.address, &chaincfg.MainNetParams)
+			require.NoError(t, err)
+
+			scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
+			require.NoError(t, err)
+
+			var privKey *btcec.PrivateKey
+			err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				err := scopedMgr.ExtendExternalAddresses(ns, DefaultAccountNum, 1)
+				if err != nil {
+					return err
+				}
+
+				ma, err := scopedMgr.Address(ns, addr)
+				if err != nil {
+					return err
+				}
+				privKey, err = ma.(ManagedPubKeyAddress).PrivKey()
+				return err
+			})
+			require.NoError(t, err)
+			require.Equal(t, want.privKey, privKey.Serialize())
+		})
+	}
 }
 
 // TestCreateNilRootKey tests that Create rejects a nil root key.
