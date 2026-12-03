@@ -457,22 +457,6 @@ func fetchTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block)
 	return rec, err
 }
 
-// TODO: This reads more than necessary.  Pass the pkscript location instead to
-// avoid the wire.MsgTx deserialization.
-func fetchRawTxRecordPkScript(k, v []byte, index uint32) ([]byte, error) {
-	var rec TxRecord
-	copy(rec.Hash[:], k) // Silly but need an array
-	err := readRawTxRecord(&rec.Hash, v, &rec)
-	if err != nil {
-		return nil, err
-	}
-	if int(index) >= len(rec.MsgTx.TxOut) {
-		str := "missing transaction output for credit index"
-		return nil, storeError(ErrData, str, nil)
-	}
-	return rec.MsgTx.TxOut[index].PkScript, nil
-}
-
 func existsTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block) (k, v []byte) {
 	k = keyTxRecord(txHash, block)
 	v = ns.NestedReadBucket(bucketTxRecords).Get(k)
@@ -565,14 +549,6 @@ func putUnspentCredit(ns walletdb.ReadWriteBucket, cred *credit) error {
 	k := keyCredit(&cred.outPoint.Hash, cred.outPoint.Index, &cred.block)
 	v := valueUnspentCredit(cred)
 	return putRawCredit(ns, k, v)
-}
-
-func extractRawCreditTxRecordKey(k []byte) []byte {
-	return k[0:68]
-}
-
-func extractRawCreditIndex(k []byte) uint32 {
-	return byteOrder.Uint32(k[68:72])
 }
 
 // fetchRawCreditAmount returns the amount of the credit.
@@ -883,10 +859,6 @@ func putDebit(ns walletdb.ReadWriteBucket, txHash *chainhash.Hash, index uint32,
 		return storeError(ErrDatabase, str, err)
 	}
 	return nil
-}
-
-func extractRawDebitCreditKey(v []byte) []byte {
-	return v[8:80]
 }
 
 // existsDebit checks for the existance of a debit.  If found, the debit and
