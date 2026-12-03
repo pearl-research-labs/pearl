@@ -307,3 +307,14 @@ func blockHeaderToC(header *wire.BlockHeader) C.IncompleteBlockHeader {
 	}
 	return cHeader
 }
+
+// verifySingleThreaded is VerifyCertificate with its rayon work on one thread, so concurrent calls use one core each.
+func verifySingleThreaded(header *wire.BlockHeader, cert wire.BlockCertificate) error {
+	// The single-thread flag is per OS thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	C.zk_set_single_thread(true)
+	defer C.zk_set_single_thread(false)
+
+	return VerifyCertificate(header, cert)
+}

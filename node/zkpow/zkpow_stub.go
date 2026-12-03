@@ -21,6 +21,10 @@ func VerifyCertificate(header *wire.BlockHeader, cert wire.BlockCertificate) err
 	return fmt.Errorf("zkpow: build with -tags zkpow to enable proof verification")
 }
 
+func verifySingleThreaded(header *wire.BlockHeader, cert wire.BlockCertificate) error {
+	return VerifyCertificate(header, cert)
+}
+
 func VerifyZKProofFFI(
 	header *wire.BlockHeader,
 	cert wire.BlockCertificate,

@@ -1,10 +1,12 @@
 //! C-compatible structs and utilities for Go FFI, shared by every version module.
 
+use std::cell::Cell;
 use std::os::raw::c_char;
-use std::panic::AssertUnwindSafe;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 use anyhow::Result;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use zk_pow::v2::api::proof::PublicProofParams;
 use zk_pow::v4::api::public_params::PublicParams;
 
@@ -17,13 +19,43 @@ pub const ERROR_MSG_MAX_SIZE: usize = 128;
 /// Maximum size of a serialized ZK proof blob (excluding IncompleteBlockHeader and MiningConfiguration, including everything else).
 pub const MAX_ZK_PROOF_SIZE: usize = 62000;
 
+thread_local! {
+    static SINGLE_THREAD: Cell<bool> = const { Cell::new(false) };
+    static POOL: ThreadPool = ThreadPoolBuilder::new().num_threads(1).build().expect("failed to start a one-thread pool");
+}
+
+/// Until called with false, FFI calls on this OS thread run their rayon work on one thread.
+#[no_mangle]
+pub extern "C" fn zk_set_single_thread(on: bool) {
+    SINGLE_THREAD.set(on);
+}
+
+/// Lets a job and its result cross to the pool thread. `install` waits for the job, so its borrows stay valid.
+struct AssertSend<T>(T);
+unsafe impl<T> Send for AssertSend<T> {}
+impl<T> AssertSend<T> {
+    fn into_inner(self) -> T {
+        self.0
+    }
+}
+
 /// Catches panics from a closure and returns Ok(result) or Err(panic_message).
 /// The closure is wrapped in AssertUnwindSafe internally.
 pub(crate) fn catch_panic<F, R>(f: F) -> Result<R>
 where
     F: FnOnce() -> R,
 {
-    std::panic::catch_unwind(AssertUnwindSafe(f)).map_err(|e| {
+    // install re-raises the job's panic here, so this also catches a failure to start the pool.
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        if !SINGLE_THREAD.get() {
+            return f();
+        }
+        // Inside a one-thread pool, rayon work stays on that pool's thread.
+        let job = AssertSend(f);
+        POOL.with(|pool| pool.install(move || AssertSend(job.into_inner()())))
+            .into_inner()
+    }));
+    caught.map_err(|e| {
         let msg = e
             .downcast::<String>()
             .map(|s| *s)
@@ -76,4 +108,35 @@ pub(crate) unsafe fn set_error_msg(out: *mut c_char, msg: &str) {
     }
     buf[..end].copy_from_slice(&msg.as_bytes()[..end]);
     buf[end] = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::thread;
+
+    use rayon::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn single_thread_keeps_rayon_work_on_one_thread() {
+        zk_set_single_thread(true);
+        let threads = catch_panic(|| {
+            (0..10_000)
+                .into_par_iter()
+                .map(|_| thread::current().id())
+                .collect::<HashSet<_>>()
+        });
+        zk_set_single_thread(false);
+        assert_eq!(threads.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn single_thread_catches_panics() {
+        zk_set_single_thread(true);
+        let caught = catch_panic(|| panic!("boom"));
+        zk_set_single_thread(false);
+        assert_eq!(caught.unwrap_err().to_string(), "boom");
+    }
 }

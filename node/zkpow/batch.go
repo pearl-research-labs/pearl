@@ -14,8 +14,8 @@ import (
 )
 
 // BatchVerify verifies certs[i] against headers[i], up to GOMAXPROCS at once, and returns nil if all are valid or
-// else the first VerifyCertificate error to occur. Verifying several at once has more throughput than verifying them
-// in turn: one verification gains little from the cores it spreads over.
+// else the first VerifyCertificate error to occur. Each verification runs on one thread: one verification gains little
+// from the cores it spreads over, so one per core has more throughput.
 func BatchVerify(headers []*wire.BlockHeader, certs []wire.BlockCertificate) error {
 	if len(headers) != len(certs) {
 		return fmt.Errorf("BatchVerify: %d headers but %d certificates", len(headers), len(certs))
@@ -30,7 +30,7 @@ func BatchVerify(headers []*wire.BlockHeader, certs []wire.BlockCertificate) err
 				return nil
 			}
 
-			return VerifyCertificate(headers[i], cert)
+			return verifySingleThreaded(headers[i], cert)
 		})
 	}
 

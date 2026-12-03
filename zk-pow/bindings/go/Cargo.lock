@@ -2129,6 +2129,7 @@ dependencies = [
  "primitive-types 0.12.2",
  "rand 0.8.6",
  "rand_chacha 0.9.0",
+ "rayon",
  "sha2",
  "tikv-jemallocator",
  "zk-pow",
