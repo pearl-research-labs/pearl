@@ -484,35 +484,24 @@ func TestSPVRebroadcastDuringInitialSend(t *testing.T) {
 	assert.False(t, hasOutPoint(unspent, funding))
 }
 
-func TestSPVNotificationBeforeRelayResult(t *testing.T) {
+// The signed payment is committed to the transaction store before the backend is asked to relay it, so a relay
+// verdict that arrives afterwards cannot decide whether the payment exists.
+func TestSPVPaymentStoredBeforeRelayResult(t *testing.T) {
 	w, cleanup := testWallet(t)
 	t.Cleanup(cleanup)
 	funding := fundWallet(t, w, 100_000)
+	var storedAtBroadcast []*wire.MsgTx
 	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
+		storedAtBroadcast, _ = walletTxState(t, w)
 		return chain.ErrTxNotRelayed
 	}}
-	client := w.NtfnServer.TransactionNotifications()
-	t.Cleanup(client.Done)
-	output := externalTaprootOutput(t, 50_000)
-	result := make(chan error, 1)
-	go func() {
-		_, err := w.SendOutputs([]*wire.TxOut{output}, nil, 0, 1, 1000, CoinSelectionLargest, "")
-		result <- err
-	}()
-	var notification *TransactionNotifications
-	select {
-	case notification = <-client.C:
-	case <-time.After(5 * time.Second):
-		t.Fatal("pending payment was not notified")
-	}
-	require.Len(t, notification.UnminedTransactions, 1)
-	var exposed wire.MsgTx
-	require.NoError(t, exposed.Deserialize(bytes.NewReader(notification.UnminedTransactions[0].Transaction)))
-	require.NotEmpty(t, exposed.TxIn[0].DecodeWitness(), "a subscriber already has signed bytes it can relay")
-	require.NoError(t, <-result)
+	sent := sendTo(t, w, 50_000, 1)
+	require.Len(t, storedAtBroadcast, 1, "the payment must be stored before its relay result is known")
+	assert.Equal(t, sent.TxHash(), storedAtBroadcast[0].TxHash())
+	assert.NotEmpty(t, storedAtBroadcast[0].TxIn[0].DecodeWitness(), "the stored transaction must be signed")
 	unmined, unspent := walletTxState(t, w)
 	require.Len(t, unmined, 1)
-	assert.Equal(t, exposed.TxHash(), unmined[0].TxHash())
+	assert.Equal(t, sent.TxHash(), unmined[0].TxHash())
 	assert.False(t, hasOutPoint(unspent, funding))
 }
 

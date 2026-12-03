@@ -192,10 +192,6 @@ type Store struct {
 
 	// clock is used to determine when outputs locks have expired.
 	clock clock.Clock
-
-	// Event callbacks.  These execute in the same goroutine as the wtxmgr
-	// caller.
-	NotifyUnspent func(hash *chainhash.Hash, index uint32)
 }
 
 // Open opens the wallet transaction store from a walletdb namespace.  If the
@@ -208,7 +204,7 @@ func Open(ns walletdb.ReadBucket, chainParams *chaincfg.Params) (*Store, error) 
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{chainParams, clock.NewDefaultClock(), nil} // TODO: set callbacks
+	s := &Store{chainParams, clock.NewDefaultClock()}
 	return s, nil
 }
 
@@ -483,17 +479,12 @@ func (s *Store) AddCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 		return storeError(ErrInput, str, nil)
 	}
 
-	isNew, err := s.addCredit(ns, rec, block, index, change)
-	if err == nil && isNew && s.NotifyUnspent != nil {
-		s.NotifyUnspent(&rec.Hash, index)
-	}
-	return err
+	return s.addCredit(ns, rec, block, index, change)
 }
 
-// addCredit is an AddCredit helper that runs in an update transaction.  The
-// bool return specifies whether the unspent output is newly added (true) or a
-// duplicate (false).
-func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *BlockMeta, index uint32, change bool) (bool, error) {
+// addCredit is an AddCredit helper that runs in an update transaction.  A
+// credit that the store already holds is left as it is.
+func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *BlockMeta, index uint32, change bool) error {
 	txOutAmt := btcutil.Amount(rec.MsgTx.TxOut[index].Value)
 
 	if block == nil {
@@ -505,19 +496,19 @@ func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 			log.Tracef("Ignoring credit for outpoint %v:%v",
 				rec.Hash.String(), index)
 
-			return false, nil
+			return nil
 		}
 		if _, tv := latestTxRecord(ns, &rec.Hash); tv != nil {
 			log.Tracef("Ignoring credit for existing confirmed transaction %v",
 				rec.Hash.String())
-			return false, nil
+			return nil
 		}
 		v := valueUnminedCredit(txOutAmt, change)
 
 		log.Debugf("Add unmined credit=%v for outpoint %v:%v", txOutAmt,
 			rec.Hash, index)
 
-		return true, putRawUnminedCredit(ns, k, v)
+		return putRawUnminedCredit(ns, k, v)
 	}
 
 	k, v := existsCredit(ns, &rec.Hash, index, &block.Block)
@@ -525,7 +516,7 @@ func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 		log.Tracef("Ignoring exsiting credit for outpoint %v:%v",
 			rec.Hash.String(), index)
 
-		return false, nil
+		return nil
 	}
 
 	log.Debugf("Add mined credit=%v for outpoint %v:%v", txOutAmt, rec.Hash,
@@ -544,19 +535,19 @@ func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 	v = valueUnspentCredit(&cred)
 	err := putRawCredit(ns, k, v)
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	minedBalance, err := fetchMinedBalance(ns)
 	if err != nil {
-		return false, err
+		return err
 	}
 	err = putMinedBalance(ns, minedBalance+txOutAmt)
 	if err != nil {
-		return false, err
+		return err
 	}
 
-	return true, putUnspent(ns, &cred.outPoint, &block.Block)
+	return putUnspent(ns, &cred.outPoint, &block.Block)
 }
 
 // Rollback removes all blocks at height onwards, moving any transactions within
