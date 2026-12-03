@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -132,6 +133,10 @@ func TestAppendRow(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" && test.truncFn != nil {
+				t.Skip("truncateToSize truncates by path on Windows rather than calling File.Truncate")
+			}
+
 			// Create a temporary file for testing.
 			tmpFile, cleanup := createFile(t, "header_store_test")
 			defer cleanup()
@@ -165,6 +170,9 @@ func TestAppendRow(t *testing.T) {
 				headerFile:  hdrFile,
 				headerIndex: &headerIndex{indexType: Block},
 			}
+			// On Windows truncateToSize replaces h.file with a reopened handle, so close the current handle before
+			// cleanup removes the file.
+			defer func() { _ = h.file.Close() }()
 
 			// Call the function being tested.
 			err = h.appendRaw(test.headerToWrite)
@@ -182,12 +190,12 @@ func TestAppendRow(t *testing.T) {
 			}
 
 			// Reset file position to start for reading.
-			if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			if _, err := h.file.Seek(0, io.SeekStart); err != nil {
 				t.Fatalf("Failed to seek to start: %v", err)
 			}
 
 			// Read the file contents.
-			actualData, err := io.ReadAll(tmpFile)
+			actualData, err := io.ReadAll(h.file)
 			if err != nil {
 				t.Fatalf("Failed to read file: %v", err)
 			}
