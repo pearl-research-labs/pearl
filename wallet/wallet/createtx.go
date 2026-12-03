@@ -114,7 +114,7 @@ func (s secretSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool, err
 // UTXO set and minconf policy. An additional output may be added to return
 // change to the wallet. This output will have an address generated from the
 // given key scope and account. If a key scope is not specified, the address
-// will always be generated from the P2WKH key scope. An appropriate fee is
+// will always be generated from the BIP0086 key scope. An appropriate fee is
 // included based on the wallet's current relay fee. The wallet must be
 // unlocked to create the transaction. Spending from the imported account is
 // rejected with ErrImportedAccountSend.
@@ -270,10 +270,8 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 		// private key information stored, so we'll skip signing such.
 		var watchOnly bool
 		if coinSelectKeyScope == nil {
-			// If a key scope wasn't specified, then coin selection
-			// was performed from the default wallet accounts
-			// (NP2WKH, P2WKH, P2TR), so any key scope provided
-			// doesn't impact the result of this call.
+			// If a key scope wasn't specified, then coin selection covered the account number in every key
+			// scope, and the default BIP0086 scope answers for the account.
 			watchOnly, err = w.Manager.IsWatchOnlyAccount(
 				addrmgrNs, waddrmgr.KeyScopeBIP0086, account,
 			)
@@ -416,7 +414,7 @@ func inputYieldsPositively(credit *wire.TxOut,
 // source that returns change addresses from said address manager. The change
 // addresses will come from the specified key scope and account, unless a key
 // scope is not specified. In that case, change addresses will always come from
-// the P2WKH key scope.
+// the BIP0086 key scope.
 func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx,
 	changeKeyScope *waddrmgr.KeyScope, account uint32) (
 	walletdb.ReadWriteBucket, *txauthor.ChangeSource, error) {
@@ -431,8 +429,6 @@ func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx,
 		return nil, nil, fmt.Errorf("unsupported address type: %v", addrType)
 	}
 
-	// It's possible for the account to have an address schema override, so
-	// prefer that if it exists.
 	addrmgrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
 
 	newChangeScript := func() ([]byte, error) {

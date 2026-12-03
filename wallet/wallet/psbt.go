@@ -29,21 +29,15 @@ import (
 // scope by default. Otherwise, no additional output is created and the
 // index -1 is returned.
 //
-// NOTE: If the packet doesn't contain any inputs, coin selection is performed
-// automatically, only selecting inputs from the account based on the given key
-// scope and account number. If a key scope is not specified, then inputs from
-// accounts matching the account number provided across all key scopes may be
-// selected. This is done to handle the default account case, where a user wants
-// to fund a PSBT with inputs regardless of their type (NP2WKH, P2WKH, etc.). If
-// the packet does contain any inputs, it is assumed that full coin selection
-// happened externally and no additional inputs are added. If the specified
-// inputs aren't enough to fund the outputs with the given fee rate, an error is
-// returned.
+// NOTE: If the packet doesn't contain any inputs, coin selection is performed automatically, only selecting inputs
+// from the account based on the given key scope and account number. If a key scope is not specified, then inputs from
+// accounts matching the account number provided across all key scopes may be selected. If the packet does contain any
+// inputs, it is assumed that full coin selection happened externally and no additional inputs are added. If the
+// specified inputs aren't enough to fund the outputs with the given fee rate, an error is returned.
 //
-// NOTE: A caller of the method should hold the global coin selection lock of
-// the wallet. However, no UTXO specific lock lease is acquired for any of the
-// selected/validated inputs by this method. It is in the caller's
-// responsibility to lock the inputs before handing the partial transaction out.
+// NOTE: A caller of the method should hold the global coin selection lock of the wallet. This method locks none of
+// the selected or validated inputs. It is the caller's responsibility to lock them with Wallet.LockOutpoint before
+// handing the partial transaction out.
 func (w *Wallet) FundPsbt(packet *psbt.Packet, keyScope *waddrmgr.KeyScope,
 	minConfs int32, account uint32, feeSatPerKB btcutil.Amount,
 	coinSelectionStrategy CoinSelectionStrategy,
@@ -416,8 +410,8 @@ func (w *Wallet) FinalizePsbt(keyScope *waddrmgr.KeyScope, account uint32,
 			continue
 		}
 
-		// Find out what UTXO we are signing. Wallets _should_ always provide the full
-		// non-witness UTXO for segwit v0.
+		// Find out what UTXO we are signing. A packet may carry the full previous transaction as the
+		// non-witness UTXO; when it does, it must match the transaction the wallet has.
 		var signOutput *wire.TxOut
 		if in.NonWitnessUtxo != nil {
 			prevIndex := txIn.PreviousOutPoint.Index
@@ -456,11 +450,8 @@ func (w *Wallet) FinalizePsbt(keyScope *waddrmgr.KeyScope, account uint32,
 			ns := tx.ReadBucket(waddrmgrNamespaceKey)
 			var err error
 			if keyScope == nil {
-				// If a key scope wasn't specified, then coin
-				// selection was performed from the default
-				// wallet accounts (NP2WKH, P2WKH, P2TR), so any
-				// key scope provided doesn't impact the result
-				// of this call.
+				// If a key scope wasn't specified, then coin selection covered the account number
+				// in every key scope, and the default BIP0086 scope answers for the account.
 				watchOnly, err = w.Manager.IsWatchOnlyAccount(
 					ns, waddrmgr.KeyScopeBIP0086, account,
 				)

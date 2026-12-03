@@ -770,9 +770,6 @@ func (s *ScopedKeyManager) loadAndCacheAddress(ns walletdb.ReadBucket,
 func (s *ScopedKeyManager) Address(ns walletdb.ReadBucket,
 	address btcutil.Address) (ManagedAddress, error) {
 
-	// Note: Legacy AddressPubKey conversion removed as this project only
-	// supports SegWit address types.
-
 	// Return the address from cache if it's available.
 	//
 	// NOTE: Not using a defer on the lock here since a write lock is

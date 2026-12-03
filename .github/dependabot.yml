@@ -101,7 +101,6 @@ updates:
   - package-ecosystem: "docker"
     directories:
       - "/node"
-      - "/wallet"
       - "/miner/vllm-miner"
     schedule:
       interval: "monthly"

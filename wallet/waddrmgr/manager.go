@@ -56,8 +56,8 @@ const (
 
 	// The hierarchy described by BIP0043 is:
 	//  m/<purpose>'/*
-	// This is further extended by BIP0044 to:
-	//  m/44'/<coin type>'/<account>'/<branch>/<address index>
+	// This is further extended by BIP0044, and by BIP0086 with purpose 86, to:
+	//  m/86'/<coin type>'/<account>'/<branch>/<address index>
 	//
 	// The branch is 0 for external addresses and 1 for internal addresses.
 
@@ -116,9 +116,9 @@ var FastScryptOptions = ScryptOptions{
 	P: 1,
 }
 
-// addrKey is used to uniquely identify an address even when those addresses
-// would end up being the same address (as is the case for
-// pay-to-pubkey and pay-to-pubkey-hash style of addresses).
+// addrKey is the key under which a scoped manager caches a managed address: the
+// script address of the address, which for a pay-to-taproot address is its
+// witness program.
 type addrKey string
 
 // accountInfo houses the current state of the internal and external branches

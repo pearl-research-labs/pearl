@@ -37,10 +37,11 @@ Oyster will not drop transaction history by itself, as this is something that
 should not be necessary under normal wallet operation.  However, a tool,
 `dropwtxmgr`, is provided in the `cmd/dropwtxmgr` directory which may be used to
 drop the wallet transaction manager (wtxmgr) history from a wallet database.
-The tool may already be installed in your PATH, but if not, installing it is easy:
+`task build:blockchain` does not build the tool. Build it from the repository
+root and put it in your PATH:
 
 ```bash
-go run github.com/pearl-research-labs/pearl/wallet/cmd/dropwtxmgr@latest
+go build -o bin/dropwtxmgr ./wallet/cmd/dropwtxmgr
 ```
 
 Dropping transaction history given the default database location can be

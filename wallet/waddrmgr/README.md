@@ -4,15 +4,13 @@ waddrmgr
 Package waddrmgr provides a secure hierarchical deterministic wallet address
 manager.
 
-A suite of tests is provided to ensure proper functionality.  See
-`test_coverage.txt` for the gocov coverage report.  Alternatively, if you are
-running a POSIX OS, you can run the `cov_report.sh` script for a real-time
-report.  Package waddrmgr is licensed under the liberal ISC license.
+A suite of tests is provided to ensure proper functionality.  Package waddrmgr
+is licensed under the liberal ISC license.
 
 ## Feature Overview
 
 - BIP0032 hierarchical deterministic keys
-- BIP0043/BIP0044 multi-account hierarchy
+- BIP0044 multi-account hierarchy under the BIP0086 purpose (pay-to-taproot)
 - Strong focus on security:
   - Fully encrypted database including public information such as addresses as
     well as private information such as private keys

@@ -166,7 +166,7 @@ var (
 	acctBucketName = []byte("acct")
 
 	// addrBucketName is the name of the bucket that stores a mapping of
-	// pubkey hash to address type. This will be used to quickly determine
+	// address hash to address row. This will be used to quickly determine
 	// if a given address is under our control.
 	addrBucketName = []byte("addr")
 
@@ -521,10 +521,10 @@ func putMasterHDKeys(ns walletdb.ReadWriteBucket, masterHDPrivEnc, masterHDPubEn
 	return nil
 }
 
-// fetchCryptoKeys loads the encrypted crypto keys which are in turn used to
-// protect the extended keys, imported keys, and scripts.  Any of the returned
-// values can be nil, but in practice only the crypto private and script keys
-// will be nil for a watching-only database.
+// fetchCryptoKeys loads the encrypted crypto public, private and script keys.  The public and private keys are in
+// turn used to protect the extended keys and imported keys; the script key protects no data.  Any of the returned
+// values can be nil, but in practice only the crypto private and script keys will be nil for a watching-only
+// database.
 func fetchCryptoKeys(ns walletdb.ReadBucket) ([]byte, []byte, []byte, error) {
 	bucket := ns.NestedReadBucket(mainBucketName)
 

@@ -8,14 +8,15 @@ manager.
 
 # Overview
 
-One of the fundamental jobs of a wallet is to manage addresses, private keys,
-and script data associated with them.  At a high level, this package provides
-the facilities to perform this task with a focus on security and also allows
+One of the fundamental jobs of a wallet is to manage addresses and the private
+keys associated with them.  At a high level, this package provides the
+facilities to perform this task with a focus on security and also allows
 recovery through the use of hierarchical deterministic keys (BIP0032) generated
-from a caller provided seed.  The specific structure used is as described in
-BIP0044.  This setup means as long as the user writes the seed down (even better
-is to use a mnemonic for the seed), all their addresses and private keys can be
-regenerated from the seed.
+from a caller provided seed.  The specific structure used is the multi-account
+hierarchy of BIP0044 under the purpose of BIP0086, and every address is a
+pay-to-taproot address.  This setup means as long as the user writes the seed
+down (even better is to use a mnemonic for the seed), all their addresses and
+private keys can be regenerated from the seed.
 
 There are two master keys which are protected by two independent passphrases.
 One is intended for public facing data, while the other is intended for private
@@ -144,5 +145,6 @@ This package includes concepts outlined by the following BIPs:
 	BIP0032 (https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki)
 	BIP0043 (https://github.com/bitcoin/bips/blob/master/bip-0043.mediawiki)
 	BIP0044 (https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki)
+	BIP0086 (https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki)
 */
 package waddrmgr
