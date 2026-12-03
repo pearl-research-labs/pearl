@@ -83,7 +83,7 @@ func constantInputSource(eligible []wtxmgr.Credit) txauthor.InputSource {
 	}
 }
 
-// secretSource is an implementation of txauthor.SecretSource for the wallet's
+// secretSource is an implementation of txauthor.SecretsSource for the wallet's
 // address manager.
 type secretSource struct {
 	*waddrmgr.Manager
@@ -107,21 +107,6 @@ func (s secretSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool, err
 		return nil, false, err
 	}
 	return privKey, ma.Compressed(), nil
-}
-
-func (s secretSource) GetScript(addr btcutil.Address) ([]byte, error) {
-	ma, err := s.Address(s.addrmgrNs, addr)
-	if err != nil {
-		return nil, err
-	}
-
-	msa, ok := ma.(waddrmgr.ManagedScriptAddress)
-	if !ok {
-		e := fmt.Errorf("managed address type for %v is `%T` but "+
-			"want waddrmgr.ManagedScriptAddress", addr, ma)
-		return nil, e
-	}
-	return msa.Script()
 }
 
 // txToOutputs creates a signed transaction which includes each output from

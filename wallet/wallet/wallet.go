@@ -2348,11 +2348,7 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32, accountName string) ([]*btc
 			}
 
 			// TODO Or: we should look up the address and check if it is actually spendable (not watching-only).
-			var spendable bool
-			if sc == txscript.WitnessV1TaprootTy ||
-				sc == txscript.WitnessV2MerkleRootTy {
-				spendable = true
-			}
+			spendable := sc == txscript.WitnessV1TaprootTy
 
 			result := &btcjson.ListUnspentResult{
 				TxID:          output.OutPoint.Hash.String(),
