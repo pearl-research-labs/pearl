@@ -15,6 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const ownAddr = "own"
+
 var (
 	testReceived = time.Unix(1_700_000_000, 0)
 	testBlock    = wtxmgr.BlockMeta{
@@ -31,18 +33,18 @@ func TestListEntries(t *testing.T) {
 		Fee:           1_000,
 		Outputs: []wallet.TxOutput{
 			{Index: 0, Amount: 60_000, Sent: true, Address: "external"},
-			{Index: 2, Amount: 30_000, Sent: true, Received: true, Address: "own", Account: "default"},
+			{Index: 2, Amount: 30_000, Sent: true, Received: true, Address: ownAddr, Account: "default"},
 		},
 	}
 	coinbase := wallet.Tx{
 		TxDetails:       testTxDetails(chainhash.Hash{2}, coinbaseTx(), testBlock),
 		Confirmations:   3,
 		ReceiveCategory: wallet.CreditImmature,
-		Outputs:         []wallet.TxOutput{{Index: 0, Amount: 5_000_000, Received: true, Address: "own"}},
+		Outputs:         []wallet.TxOutput{{Index: 0, Amount: 5_000_000, Received: true, Address: ownAddr}},
 	}
 	pending := wallet.Tx{
 		TxDetails: testTxDetails(chainhash.Hash{3}, wire.MsgTx{}, testUnmined),
-		Outputs:   []wallet.TxOutput{{Index: 1, Amount: 70_000, Received: true, Address: "own", Account: "default"}},
+		Outputs:   []wallet.TxOutput{{Index: 1, Amount: 70_000, Received: true, Address: ownAddr, Account: "default"}},
 	}
 
 	fee := -0.00001
@@ -68,20 +70,20 @@ func TestListEntries(t *testing.T) {
 	sendExternal.Address = "external"
 	sendExternal.Fee = &fee
 	sendOwn := entry(mined, payment, 2, "send", -0.0003)
-	sendOwn.Address = "own"
+	sendOwn.Address = ownAddr
 	sendOwn.Fee = &fee
 	receiveOwn := entry(mined, payment, 2, "receive", 0.0003)
-	receiveOwn.Address = "own"
+	receiveOwn.Address = ownAddr
 	receiveOwn.Account = "default"
 	generated := entry(mined, coinbase, 0, "immature", 0.05)
-	generated.Address = "own"
+	generated.Address = ownAddr
 	generated.Generated = true
 	pendingReceive := entry(btcjson.ListTransactionsResult{
 		Time:            testReceived.Unix(),
 		TimeReceived:    testReceived.Unix(),
 		WalletConflicts: []string{},
 	}, pending, 1, "receive", 0.0007)
-	pendingReceive.Address = "own"
+	pendingReceive.Address = ownAddr
 	pendingReceive.Account = "default"
 
 	assert.Equal(t,
@@ -104,7 +106,7 @@ func TestTransactionResult(t *testing.T) {
 		Confirmations: 3,
 		Fee:           1_000,
 		Outputs: []wallet.TxOutput{
-			{Index: 0, Amount: 50_000, Sent: true, Received: true, Address: "own", Account: "default"},
+			{Index: 0, Amount: 50_000, Sent: true, Received: true, Address: ownAddr, Account: "default"},
 		},
 	}
 	consolidation := selfPayment
@@ -115,7 +117,7 @@ func TestTransactionResult(t *testing.T) {
 	receive.AddTxOut(wire.NewTxOut(70_000, nil))
 	pending := wallet.Tx{
 		TxDetails: testTxDetails(chainhash.Hash{5}, receive, testUnmined),
-		Outputs:   []wallet.TxOutput{{Index: 0, Amount: 70_000, Received: true, Address: "own", Account: "default"}},
+		Outputs:   []wallet.TxOutput{{Index: 0, Amount: 70_000, Received: true, Address: ownAddr, Account: "default"}},
 	}
 
 	fee := 0.00001
@@ -136,7 +138,7 @@ func TestTransactionResult(t *testing.T) {
 				BlockTime:     testBlock.Time.Unix(),
 				Details: []btcjson.GetTransactionDetailsResult{
 					send,
-					{Account: "default", Address: "own", Category: "receive", Amount: 0.0005},
+					{Account: "default", Address: ownAddr, Category: "receive", Amount: 0.0005},
 				},
 			},
 		},
@@ -157,7 +159,7 @@ func TestTransactionResult(t *testing.T) {
 			want: btcjson.GetTransactionResult{
 				Amount: 0.0007,
 				Details: []btcjson.GetTransactionDetailsResult{
-					{Account: "default", Address: "own", Category: "receive", Amount: 0.0007},
+					{Account: "default", Address: ownAddr, Category: "receive", Amount: 0.0007},
 				},
 			},
 		},
