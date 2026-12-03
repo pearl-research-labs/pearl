@@ -16,9 +16,8 @@ import (
 // errInjected is the error returned by the fault injecting test doubles.
 var errInjected = errors.New("injected fault")
 
-// faultyDB wraps a walletdb.DB and fails all read/write transactions while
-// failUpdates is set, which lets a test make an index write fail at an exact
-// point.
+// faultyDB wraps a walletdb.DB and fails all read/write transactions while failUpdates is set, which lets a test make
+// an index write fail at an exact point.
 type faultyDB struct {
 	walletdb.DB
 
@@ -26,9 +25,7 @@ type faultyDB struct {
 }
 
 // Update implements walletdb.DB, failing if failUpdates is set.
-func (f *faultyDB) Update(fn func(tx walletdb.ReadWriteTx) error,
-	reset func()) error {
-
+func (f *faultyDB) Update(fn func(tx walletdb.ReadWriteTx) error, reset func()) error {
 	if f.failUpdates {
 		return errInjected
 	}
@@ -40,10 +37,7 @@ func (f *faultyDB) Update(fn func(tx walletdb.ReadWriteTx) error,
 func newFaultyDB(t *testing.T, dir string) *faultyDB {
 	t.Helper()
 
-	db, err := walletdb.Create(
-		"bdb", filepath.Join(dir, "test.db"), true, time.Second*10,
-		false,
-	)
+	db, err := walletdb.Create("bdb", filepath.Join(dir, "test.db"), true, time.Second*10, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
@@ -57,13 +51,10 @@ func closeOnCleanup(t *testing.T, f *headerFile) {
 	t.Cleanup(func() { _ = f.file.Close() })
 }
 
-// newFilterStoreWithChain creates a block header store holding three headers
-// and a filter header store alongside it in dir, and returns the filter store
-// together with a matching chain of three filter headers. The filter index
-// resolves heights through the block header index, so both are required.
-func newFilterStoreWithChain(t *testing.T, dir string,
-	db walletdb.DB) (*filterHeaderStore, []FilterHeader) {
-
+// newFilterStoreWithChain creates a block header store holding three headers and a filter header store alongside it in
+// dir, and returns the filter store together with a matching chain of three filter headers. The filter index resolves
+// heights through the block header index, so both are required.
+func newFilterStoreWithChain(t *testing.T, dir string, db walletdb.DB) (*filterHeaderStore, []FilterHeader) {
 	t.Helper()
 
 	blockStore, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
@@ -72,9 +63,7 @@ func newFilterStoreWithChain(t *testing.T, dir string,
 	blocks := createTestBlockHeaderChain(3)
 	require.NoError(t, blockStore.WriteHeaders(blocks...))
 
-	store, err := NewFilterHeaderStore(
-		dir, db, RegularFilter, &chaincfg.SimNetParams, nil,
-	)
+	store, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 	require.NoError(t, err)
 	fhs := store.(*filterHeaderStore)
 	closeOnCleanup(t, fhs.headerFile)
@@ -87,11 +76,9 @@ func newFilterStoreWithChain(t *testing.T, dir string,
 	return fhs, chain
 }
 
-// requireFileLen asserts that the flat file at path has exactly the length
-// required to hold the headers up to and including the index tip.
-func requireFileLen(t *testing.T, path string, tipHeight uint32,
-	recordSize int64) {
-
+// requireFileLen asserts that the flat file at path has exactly the length required to hold the headers up to and
+// including the index tip.
+func requireFileLen(t *testing.T, path string, tipHeight uint32, recordSize int64) {
 	t.Helper()
 
 	info, err := os.Stat(path)
@@ -99,9 +86,8 @@ func requireFileLen(t *testing.T, path string, tipHeight uint32,
 	require.Equal(t, (int64(tipHeight)+1)*recordSize, info.Size())
 }
 
-// TestAppendRawPartialWriteAfterReopen asserts that a partial write on a file
-// freshly opened with O_APPEND, where the file offset is still zero, only
-// removes the partially written bytes rather than the entire file.
+// TestAppendRawPartialWriteAfterReopen asserts that a partial write on a file freshly opened with O_APPEND, where the
+// file offset is still zero, only removes the partially written bytes rather than the entire file.
 func TestAppendRawPartialWriteAfterReopen(t *testing.T) {
 	t.Parallel()
 
@@ -134,18 +120,15 @@ func TestAppendRawPartialWriteAfterReopen(t *testing.T) {
 	require.Equal(t, int64(len(existing)), info.Size())
 }
 
-// TestWriteHeadersIndexFailure asserts that if the index write fails after the
-// flat file was written, and even if syncing the file fails as well, no orphan
-// bytes are left in the flat file, both before and after a reopen.
+// TestWriteHeadersIndexFailure asserts that if the index write fails after the flat file was written, and even if
+// syncing the file fails as well, no orphan bytes are left in the flat file, both before and after a reopen.
 func TestWriteHeadersIndexFailure(t *testing.T) {
 	t.Parallel()
 
 	t.Run("block", func(t *testing.T) {
 		dir := t.TempDir()
 		db := newFaultyDB(t, dir)
-		store, err := NewBlockHeaderStore(
-			dir, db, &chaincfg.SimNetParams,
-		)
+		store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 		require.NoError(t, err)
 		bhs := store.(*blockHeaderStore)
 		closeOnCleanup(t, bhs.headerFile)
@@ -188,33 +171,26 @@ func TestWriteHeadersIndexFailure(t *testing.T) {
 		path := filepath.Join(dir, "reg_filter_headers.bin")
 		requireFileLen(t, path, 2, RegularFilterHeaderSize)
 
-		reopened, err := NewFilterHeaderStore(
-			dir, db, RegularFilter, &chaincfg.SimNetParams, nil,
-		)
+		reopened, err := NewFilterHeaderStore(dir, db, RegularFilter, &chaincfg.SimNetParams, nil)
 		require.NoError(t, err)
 		closeOnCleanup(t, reopened.(*filterHeaderStore).headerFile)
 		requireFileLen(t, path, 2, RegularFilterHeaderSize)
 	})
 }
 
-// TestRollbackIndexFailure asserts that if the index update during a rollback
-// fails, the flat file isn't truncated, so the file never ends up shorter than
-// the index tip.
+// TestRollbackIndexFailure asserts that if the index update during a rollback fails, the flat file isn't truncated, so
+// the file never ends up shorter than the index tip.
 func TestRollbackIndexFailure(t *testing.T) {
 	t.Parallel()
 
 	t.Run("block", func(t *testing.T) {
 		dir := t.TempDir()
 		db := newFaultyDB(t, dir)
-		store, err := NewBlockHeaderStore(
-			dir, db, &chaincfg.SimNetParams,
-		)
+		store, err := NewBlockHeaderStore(dir, db, &chaincfg.SimNetParams)
 		require.NoError(t, err)
 		bhs := store.(*blockHeaderStore)
 		closeOnCleanup(t, bhs.headerFile)
-		require.NoError(t, bhs.WriteHeaders(
-			createTestBlockHeaderChain(3)...,
-		))
+		require.NoError(t, bhs.WriteHeaders(createTestBlockHeaderChain(3)...))
 
 		db.failUpdates = true
 		_, err = bhs.RollbackBlockHeaders(2)
@@ -250,9 +226,8 @@ func TestRollbackIndexFailure(t *testing.T) {
 	})
 }
 
-// TestReopenReconcilesFile asserts that on startup, a trailing partial record
-// is truncated away, and that a file shorter than the index tip is reported as
-// an error rather than wrapping the height arithmetic.
+// TestReopenReconcilesFile asserts that on startup, a trailing partial record is truncated away, and that a file
+// shorter than the index tip is reported as an error rather than wrapping the height arithmetic.
 func TestReopenReconcilesFile(t *testing.T) {
 	t.Parallel()
 
@@ -269,8 +244,7 @@ func TestReopenReconcilesFile(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, bhs.file.Close())
 
-	// Simulate a crash in the middle of a write by leaving a partial
-	// record at the end of the file.
+	// Simulate a crash in the middle of a write by leaving a partial record at the end of the file.
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0644)
 	require.NoError(t, err)
 	_, err = f.Write(make([]byte, BlockHeaderSize/2))

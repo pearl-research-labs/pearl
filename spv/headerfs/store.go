@@ -160,10 +160,9 @@ func (h *headerFile) truncateHeaders(numHeaders uint32,
 
 // truncateToSize truncates the header file to exactly newSize bytes.
 //
-// This function handles platform-specific differences in file truncation. On
-// Windows, the file is closed, truncated, and reopened due to Windows
-// limitations on truncating open files. On other platforms, the file is
-// truncated directly without closing.
+// This function handles platform-specific differences in file truncation. On Windows, the file is closed, truncated,
+// and reopened due to Windows limitations on truncating open files. On other platforms, the file is truncated directly
+// without closing.
 func (h *headerFile) truncateToSize(newSize int64) error {
 	// On Windows, we need to close, truncate, and reopen the file.
 	if runtime.GOOS == "windows" {
@@ -189,16 +188,11 @@ func (h *headerFile) truncateToSize(newSize int64) error {
 	return h.file.Truncate(newSize)
 }
 
-// reconcileFile ensures the flat file holds exactly the headers up to and
-// including tipHeight, the tip recorded by the index. Since the file is always
-// written before the index and the index is always rolled back before the
-// file, the file can only be longer than the index tip (never shorter), and
-// any excess, including a partially written trailing record, is truncated
-// away. A file shorter than the index tip can't be repaired here, so an error
-// is returned instead.
-func (h *headerFile) reconcileFile(tipHeight uint32,
-	headerType HeaderType) error {
-
+// reconcileFile ensures the flat file holds exactly the headers up to and including tipHeight, the tip recorded by the
+// index. Since the file is always written before the index and the index is always rolled back before the file, the
+// file can only be longer than the index tip (never shorter), and any excess, including a partially written trailing
+// record, is truncated away. A file shorter than the index tip can't be repaired here, so an error is returned instead.
+func (h *headerFile) reconcileFile(tipHeight uint32, headerType HeaderType) error {
 	headerTypeSize, err := headerType.Size()
 	if err != nil {
 		return err
@@ -212,8 +206,7 @@ func (h *headerFile) reconcileFile(tipHeight uint32,
 
 	switch {
 	case fileInfo.Size() < wantSize:
-		return fmt.Errorf("header file size %d is below the %d bytes "+
-			"required by the index tip at height %d",
+		return fmt.Errorf("header file size %d is below the %d bytes required by the index tip at height %d",
 			fileInfo.Size(), wantSize, tipHeight)
 
 	case fileInfo.Size() > wantSize:
@@ -338,8 +331,7 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 		return nil, err
 	}
 
-	// Truncate any bytes in the file beyond the index tip, as the file is
-	// always written before the index.
+	// Truncate any bytes in the file beyond the index tip, as the file is always written before the index.
 	if err := bhs.reconcileFile(tipHeight, bhs.indexType); err != nil {
 		return nil, err
 	}
@@ -479,10 +471,9 @@ func (h *blockHeaderStore) RollbackBlockHeaders(n uint32) (*BlockStamp, error) {
 		headersToTruncate[i] = &blkHash
 	}
 
-	// The index is rolled back before the file. If we crash in between,
-	// the file is left longer than the index tip, which is repaired on the
-	// next startup, whereas the opposite order would leave an index
-	// pointing past the end of the file.
+	// The index is rolled back before the file. If we crash in between, the file is left longer than the index tip,
+	// which is repaired on the next startup, whereas the opposite order would leave an index pointing past the end of
+	// the file.
 	err = h.truncateIndices(&prevHeaderHash, headersToTruncate, true)
 	if err != nil {
 		return nil, err
@@ -571,11 +562,9 @@ func (h *blockHeaderStore) WriteHeaders(hdrs ...BlockHeader) error {
 	// both the initial operation and the rollback fail, we return
 	// a detailed error explaining both failures to aid in debugging.
 	if err := h.addHeaders(headerLocs); err != nil {
-		// Since the probability of failing to write to the database is
-		// very low, it is mostly worth the cost of file sync operation
-		// to make sure truncate headers does it correctly. A failed
-		// sync must not stop the rollback though, otherwise the
-		// headers just written would be left orphaned in the file.
+		// Since the probability of failing to write to the database is very low, it is mostly worth the cost of file
+		// sync operation to make sure truncate headers does it correctly. A failed sync must not stop the rollback
+		// though, otherwise the headers just written would be left orphaned in the file.
 		syncErr := h.file.Sync()
 
 		headersToRollback := len(hdrs)
@@ -583,10 +572,8 @@ func (h *blockHeaderStore) WriteHeaders(hdrs ...BlockHeader) error {
 			uint32(headersToRollback), h.indexType,
 		)
 		if truncateErr != nil {
-			return fmt.Errorf("failed to rollback block headers "+
-				"from binary file to previous valid state: "+
-				"%v, error writing to database: %v, sync "+
-				"error: %v, headers to rollback: %d",
+			return fmt.Errorf("failed to rollback block headers from binary file to previous valid state: %v, "+
+				"error writing to database: %v, sync error: %v, headers to rollback: %d",
 				truncateErr, err, syncErr, headersToRollback)
 		}
 		return fmt.Errorf("failed to add block headers to db: %v", err)
@@ -903,8 +890,7 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 		return nil, err
 	}
 
-	// Truncate any bytes in the file beyond the index tip, as the file is
-	// always written before the index.
+	// Truncate any bytes in the file beyond the index tip, as the file is always written before the index.
 	if err := fhs.reconcileFile(tipHeight, fhs.indexType); err != nil {
 		return nil, err
 	}
@@ -1092,10 +1078,8 @@ func (f *filterHeaderStore) WriteHeaders(hdrs ...FilterHeader) error {
 			uint32(headersToRollback), f.indexType,
 		)
 		if truncateErr != nil {
-			return fmt.Errorf("failed to rollback filter headers "+
-				"binary file to previous valid state: %v, "+
-				"error writing to database: %v, sync error: "+
-				"%v", truncateErr, err, syncErr)
+			return fmt.Errorf("failed to rollback filter headers binary file to previous valid state: %v, "+
+				"error writing to database: %v, sync error: %v", truncateErr, err, syncErr)
 		}
 		return fmt.Errorf("failed to add filter headers to db: %v", err)
 	}
@@ -1153,11 +1137,9 @@ func (f *filterHeaderStore) RollbackLastBlock(
 		return nil, err
 	}
 
-	// Now that we have the information we need to return from this
-	// function, we can now truncate both the header file and the index.
-	// The index is rolled back before the file so that a crash in between
-	// leaves the file longer than the index tip, which is repaired on the
-	// next startup.
+	// Now that we have the information we need to return from this function, we can now truncate both the header file
+	// and the index. The index is rolled back before the file so that a crash in between leaves the file longer than
+	// the index tip, which is repaired on the next startup.
 	err = f.truncateIndices(newTip, []*chainhash.Hash{}, false)
 	if err != nil {
 		return nil, err

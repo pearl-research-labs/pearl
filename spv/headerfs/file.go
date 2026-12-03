@@ -16,10 +16,9 @@ type ErrHeaderNotFound struct {
 
 // appendRaw appends a new raw header to the end of the flat file.
 func (h *headerStore) appendRaw(header []byte) error {
-	// Get the current file size before writing. We'll use this size to
-	// revert to if the write fails partially. We can't use the file offset
-	// for this, as the file is opened with O_APPEND, so the offset is zero
-	// right after open and only advances on a successful write.
+	// Get the current file size before writing. We'll use this size to revert to if the write fails partially. We can't
+	// use the file offset for this, as the file is opened with O_APPEND, so the offset is zero right after open and
+	// only advances on a successful write.
 	fileInfo, err := h.file.Stat()
 	if err != nil {
 		return err
