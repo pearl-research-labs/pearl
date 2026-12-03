@@ -1457,13 +1457,7 @@ func (s *Store) DeleteExpiredLockedOutputs(ns walletdb.ReadWriteBucket) error {
 // requested release depth. These leases ignore wall-clock expiration throughout their lifetime and otherwise require
 // explicit release.
 func (s *Store) DeleteMaturedLockedOutputs(ns walletdb.ReadWriteBucket, chainHeight int32) error {
-	type maturedOutput struct {
-		op                     wire.OutPoint
-		releaseAfterSpendConfs uint32
-		spendHeight            int32
-	}
-
-	var maturedOutputs []maturedOutput
+	var maturedOutputs []wire.OutPoint
 	lockedOutputs := ns.NestedReadBucket(bucketLockedOutputs)
 	if lockedOutputs == nil {
 		return nil
@@ -1480,11 +1474,16 @@ func (s *Store) DeleteMaturedLockedOutputs(ns walletdb.ReadWriteBucket, chainHei
 			return nil
 		}
 
+		buried, err := s.spendBuried(ns, spendHeight, releaseAfterSpendConfs)
+		if err != nil || !buried {
+			return err
+		}
+
 		var op wire.OutPoint
 		if err := readCanonicalOutPoint(k, &op); err != nil {
 			return err
 		}
-		maturedOutputs = append(maturedOutputs, maturedOutput{op, releaseAfterSpendConfs, spendHeight})
+		maturedOutputs = append(maturedOutputs, op)
 
 		return nil
 	})
@@ -1492,17 +1491,8 @@ func (s *Store) DeleteMaturedLockedOutputs(ns walletdb.ReadWriteBucket, chainHei
 		return err
 	}
 
-	for _, output := range maturedOutputs {
-		buried, err := s.spendBuried(ns, output.spendHeight, output.releaseAfterSpendConfs)
-		if err != nil {
-			return err
-		}
-
-		if !buried {
-			continue
-		}
-
-		if err := unlockOutput(ns, output.op); err != nil {
+	for _, op := range maturedOutputs {
+		if err := unlockOutput(ns, op); err != nil {
 			return err
 		}
 	}
