@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs/builder"
@@ -22,10 +21,6 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
-
-// ErrUnimplemented is returned when a certain method is not implemented for a
-// given interface.
-var ErrUnimplemented = errors.New("unimplemented")
 
 // NeutrinoClient is an implementation of the wallet's chain.Interface interface.
 type NeutrinoClient struct {
@@ -246,16 +241,6 @@ func (s *NeutrinoClient) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool) 
 	}
 	hash := tx.TxHash()
 	return &hash, nil
-}
-
-// TestMempoolAcceptCmd returns result of mempool acceptance tests indicating
-// if raw transaction(s) would be accepted by mempool.
-//
-// NOTE: This is part of the chain.Interface interface.
-func (s *NeutrinoClient) TestMempoolAccept(txns []*wire.MsgTx,
-	maxFeeRate float64) ([]*btcjson.TestMempoolAcceptResult, error) {
-
-	return nil, ErrUnimplemented
 }
 
 // FilterBlocks scans the blocks contained in the FilterBlocksRequest for any
