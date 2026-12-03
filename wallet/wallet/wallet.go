@@ -662,15 +662,14 @@ func lowestStaleBlockHeight(chainClient chainConn, blocks []wtxmgr.Block, bestHe
 			continue
 		}
 
-		// An SPV backend can hold block headers above the tip it reports, and a reorg there must not wait for its
-		// filter headers to catch up.
-		hash, err := chainBlockHash(chainClient, b.Height, bestHeight)
-		if err != nil {
-			return 0, err
-		}
-		if hash == nil {
+		if b.Height > bestHeight {
 			verified = i
 			break
+		}
+
+		hash, err := chainClient.GetBlockHash(int64(b.Height))
+		if err != nil {
+			return 0, err
 		}
 		if *hash == b.Hash {
 			continue

@@ -6,11 +6,11 @@ package wallet
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"testing"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
@@ -79,8 +79,6 @@ func blockMeta(branch byte, height int32) wtxmgr.BlockMeta {
 type reorgChainConn struct {
 	branch byte
 	tip    int32
-	// headerTip is the highest block the backend answers for when that is above the tip it reports.
-	headerTip int32
 
 	blockHashCalls int
 }
@@ -95,8 +93,8 @@ func (c *reorgChainConn) GetBestBlock() (*chainhash.Hash, int32, error) {
 
 func (c *reorgChainConn) GetBlockHash(height int64) (*chainhash.Hash, error) {
 	c.blockHashCalls++
-	if height > int64(max(c.tip, c.headerTip)) {
-		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCOutOfRange, Message: "Block number out of range"}
+	if height > int64(c.tip) {
+		return nil, fmt.Errorf("block height %d is above the chain tip %d", height, c.tip)
 	}
 	hash := branchHash(c.branch, int32(height))
 
@@ -312,7 +310,7 @@ func TestLowestStaleBlockHeight(t *testing.T) {
 			{canonicalBranch, tipHeight + 5},
 		},
 		tip:       tipHeight,
-		wantCalls: 2,
+		wantCalls: 1,
 	}, {
 		name: "stale record deeper than the manager keeps hashes",
 		records: []record{
@@ -481,18 +479,6 @@ func TestRollbackToChainLaggingBackend(t *testing.T) {
 
 	assert.True(t, hasStoredCredit(t, w, coinbase))
 	assert.Equal(t, forkHeight+20, w.Manager.SyncedTo().Height)
-}
-
-// TestLowestStaleBlockHeightAboveReportedTip ensures a stored block is checked against a header the backend holds
-// above the tip it reports.
-func TestLowestStaleBlockHeightAboveReportedTip(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
-
-	mineCoinbase(t, w, orphanedBranch, forkHeight+10)
-
-	conn := &reorgChainConn{branch: canonicalBranch, tip: forkHeight + 5, headerTip: forkHeight + 20}
-	assert.Equal(t, forkHeight+10, lowestStaleHeight(t, w, conn))
 }
 
 // TestRollbackToChainUnverifiableAboveTip ensures a wallet whose block hashes no longer reach down to the chain's tip
