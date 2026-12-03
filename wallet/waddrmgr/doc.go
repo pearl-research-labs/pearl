@@ -98,9 +98,8 @@ Internal addresses are intended for internal wallet uses such as change outputs,
 while external addresses are intended for uses such payment addresses that are
 shared.  The NextInternalAddresses and NextExternalAddresses functions provide
 the means to acquire one or more of the next addresses that have not already
-been provided.  In addition, the LastInternalAddress and LastExternalAddress
-functions can be used to get the most recently provided internal and external
-address, respectively.
+been provided.  In addition, the LastExternalAddress function can be used to
+get the most recently provided external address.
 
 # Requesting Existing Addresses
 

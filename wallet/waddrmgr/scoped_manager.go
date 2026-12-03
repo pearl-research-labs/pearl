@@ -8,17 +8,8 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/spv/cache/lru"
 	"github.com/pearl-research-labs/pearl/wallet/internal/zero"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
-)
-
-const (
-	// defaultPrivKeyCacheSize is the default size of the LRU cache that
-	// we'll use to cache private keys to avoid DB and EC operations within
-	// the wallet. With the default sisize, we'll allocate up to 320 KB to
-	// caching private keys (ignoring pointer overhead, etc).
-	defaultPrivKeyCacheSize = 10_000
 )
 
 // DerivationPath represents a derivation path from a particular key manager's
@@ -114,10 +105,7 @@ var (
 	// DefaultKeyScopes is the set of default key scopes that will be
 	// created by the root manager upon initial creation.
 	DefaultKeyScopes = []KeyScope{
-		// KeyScopeBIP0049Plus,
-		// KeyScopeBIP0084,
 		KeyScopeBIP0086,
-		// KeyScopeBIP0044,
 	}
 
 	// ScopeAddrMap is a map from the default key scopes to the scope
@@ -215,22 +203,12 @@ type ScopedKeyManager struct {
 	// order to encrypt it.
 	deriveOnUnlock []*unlockDeriveInfo
 
-	// privKeyCache stores the set of private keys that have been marked as
-	// items to be cached to allow us to avoid the database and EC
-	// operations each time a key need to be obtained.
-	privKeyCache *lru.Cache[DerivationPath, *cachedKey]
-
 	mtx sync.RWMutex
 }
 
 // Scope returns the exact KeyScope of this scoped key manager.
 func (s *ScopedKeyManager) Scope() KeyScope {
 	return s.scope
-}
-
-// AddrSchema returns the set address schema for the target ScopedKeyManager.
-func (s *ScopedKeyManager) AddrSchema() ScopeAddrSchema {
-	return s.addrSchema
 }
 
 // zeroSensitivePublicData performs a best try effort to remove and zero all
@@ -608,78 +586,6 @@ func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 	}
 
 	return props, nil
-}
-
-// cachedKey is an entry within the LRU map that stores private keys that are
-// to be used frequently. We use this wrapper struct to be able too report the
-// size of a given element to the cache.
-type cachedKey struct {
-	key btcec.PrivateKey
-}
-
-// Size returns the size of this element. Rather than have the cache limit
-// based on bytes, we simply report that each element is of size 1, meaning we
-// can set our cached based on the amount of keys we want to store, rather than
-// the total size of all the keys.
-func (c *cachedKey) Size() (uint64, error) {
-	return 1, nil
-}
-
-// DeriveFromKeyPathCache is identical to DeriveFromKeyPath, however it'll fail
-// if the account refracted in the DerivationPath isn't already in the
-// in-memory cache. Callers looking for faster private key retrieval can opt to
-// call this method, which may fail if things aren't in the cache, then fall
-// back to the normal variant. The account can information can be drawn into
-// the cache if the normal DeriveFromKeyPath method is used, or the account is
-// looked up via any other means.
-func (s *ScopedKeyManager) DeriveFromKeyPathCache(
-	kp DerivationPath) (*btcec.PrivateKey, error) {
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	// First, try to look up the key itself in the proper cache, if the key
-	// is here, then we don't need to do anything further.
-	privKeyVal, err := s.privKeyCache.Get(kp)
-	if err == nil {
-		privKey := privKeyVal.key
-		return &privKey, nil
-	}
-
-	// If the key isn't already in the cache, then we'll try to look up the
-	// account info in the cache, if this fails, then we exit here as we
-	// can't move forward without creating a DB transaction, and the point
-	// of this method is to avoid that.
-	acctInfo, ok := s.acctInfo[kp.InternalAccount]
-	if !ok {
-		return nil, managerError(
-			ErrAccountNotCached,
-			"", fmt.Errorf("acct %v not cached", kp.InternalAccount),
-		)
-	}
-
-	watchOnly := s.rootManager.WatchOnly()
-	private := !s.rootManager.IsLocked() && !watchOnly && acctInfo.acctKeyPriv != nil
-
-	// Now that we have the account information, we can derive the key
-	// directly.
-	addrKey, err := s.deriveKey(acctInfo, kp.Branch, kp.Index, private)
-	if err != nil {
-		return nil, err
-	}
-
-	// Now that we have the key, we'll attempt to insert it into the cache,
-	// and return it as is.
-	privKey, err := addrKey.ECPrivKey()
-	if err != nil {
-		return nil, err
-	}
-	_, err = s.privKeyCache.Put(kp, &cachedKey{key: *privKey})
-	if err != nil {
-		return nil, err
-	}
-
-	return privKey, nil
 }
 
 // DeriveFromKeyPath attempts to derive a maximal child key (under the BIP0044
@@ -1376,63 +1282,6 @@ func (s *ScopedKeyManager) LastExternalAddress(ns walletdb.ReadBucket,
 	return nil, managerError(ErrAddressNotFound, "no previous external address", nil)
 }
 
-// LastInternalAddress returns the most recently requested chained internal
-// address from calling NextInternalAddress for the given account.  The first
-// internal address for the account will be returned if none have been
-// previously requested.
-//
-// This function will return an error if the provided account number is greater
-// than the MaxAccountNum constant or there is no account information for the
-// passed account.  Any other errors returned are generally unexpected.
-func (s *ScopedKeyManager) LastInternalAddress(ns walletdb.ReadBucket,
-	account uint32) (ManagedAddress, error) {
-
-	// Enforce maximum account number.
-	if account > MaxAccountNum {
-		err := managerError(ErrAccountNumTooHigh, errAcctTooHigh, nil)
-		return nil, err
-	}
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	// Load account information for the passed account.  It is typically
-	// cached, but if not it will be loaded from the database.
-	acctInfo, err := s.loadAccountInfo(ns, account)
-	if err != nil {
-		return nil, err
-	}
-
-	if acctInfo.nextInternalIndex > 0 {
-		return acctInfo.lastInternalAddr, nil
-	}
-
-	return nil, managerError(ErrAddressNotFound, "no previous internal address", nil)
-}
-
-// NewRawAccount creates a new account for the scoped manager. This method
-// differs from the NewAccount method in that this method takes the account
-// number *directly*, rather than taking a string name for the account, then
-// mapping that to the next highest account number.
-func (s *ScopedKeyManager) NewRawAccount(ns walletdb.ReadWriteBucket, number uint32) error {
-	if s.rootManager.WatchOnly() {
-		return managerError(ErrWatchingOnly, errWatchingOnly, nil)
-	}
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	if s.rootManager.IsLocked() {
-		return managerError(ErrLocked, errLocked, nil)
-	}
-
-	// As this is an ad hoc account that may not follow our normal linear
-	// derivation, we'll create a new name for this account based off of
-	// the account number.
-	name := fmt.Sprintf("act:%v", number)
-	return s.newAccount(ns, number, name)
-}
-
 // NewAccount creates and returns a new account stored in the manager based on
 // the given account name.  If an account with the same name already exists,
 // ErrDuplicateAccount will be returned.  Since creating a new account requires
@@ -1711,16 +1560,6 @@ func (s *ScopedKeyManager) ForEachAccountAddress(ns walletdb.ReadBucket,
 	return nil
 }
 
-// ForEachActiveAccountAddress calls the given function with each active
-// address of the given account stored in the manager, breaking early on error.
-//
-// TODO(tuxcanfly): actually return only active addresses
-func (s *ScopedKeyManager) ForEachActiveAccountAddress(ns walletdb.ReadBucket, account uint32,
-	fn func(maddr ManagedAddress) error) error {
-
-	return s.ForEachAccountAddress(ns, account, fn)
-}
-
 // ForEachActiveAddress calls the given function with each active address
 // stored in the manager, breaking early on error.
 func (s *ScopedKeyManager) ForEachActiveAddress(ns walletdb.ReadBucket,
@@ -1786,12 +1625,4 @@ func (s *ScopedKeyManager) IsWatchOnlyAccount(ns walletdb.ReadBucket,
 	}
 
 	return acctInfo.acctKeyPriv == nil, nil
-}
-
-// InvalidateAccountCache invalidates the cache for the given account, forcing a
-// database read to retrieve the account information.
-func (s *ScopedKeyManager) InvalidateAccountCache(account uint32) {
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-	delete(s.acctInfo, account)
 }

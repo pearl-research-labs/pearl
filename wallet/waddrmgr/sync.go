@@ -149,17 +149,6 @@ func (m *Manager) Birthday() time.Time {
 	return m.birthday
 }
 
-// SetBirthday sets the birthday, or earliest time a key could have been used,
-// for the manager.
-func (m *Manager) SetBirthday(ns walletdb.ReadWriteBucket,
-	birthday time.Time) error {
-	m.mtx.Lock()
-	defer m.mtx.Unlock()
-
-	m.birthday = birthday
-	return putBirthday(ns, birthday)
-}
-
 // BirthdayBlock returns the birthday block, or earliest block a key could have
 // been used, for the manager. A boolean is also returned to indicate whether
 // the birthday block has been verified as correct.

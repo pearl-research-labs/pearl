@@ -497,8 +497,9 @@ func putCoinTypeKeys(ns walletdb.ReadWriteBucket, scope *KeyScope,
 }
 
 // putMasterHDKeys stores the encrypted master HD keys in the top level main
-// bucket. These are required in order to create any new manager scopes, as
-// those are created via hardened derivation of the children of this key.
+// bucket. The manager does not read them back: Create derives every scope from
+// the root key it is given. They are stored to keep the database layout of
+// earlier releases.
 func putMasterHDKeys(ns walletdb.ReadWriteBucket, masterHDPrivEnc, masterHDPubEnc []byte) error {
 	// As this is the key for the root manager, we don't need to fetch any
 	// particular scope, and can insert directly within the main bucket.
@@ -524,32 +525,6 @@ func putMasterHDKeys(ns walletdb.ReadWriteBucket, masterHDPrivEnc, masterHDPubEn
 	}
 
 	return nil
-}
-
-// fetchMasterHDKeys attempts to fetch both the master HD private and public
-// keys from the database. If this is a watch only wallet, then it's possible
-// that the master private key isn't stored.
-func fetchMasterHDKeys(ns walletdb.ReadBucket) ([]byte, []byte) {
-	bucket := ns.NestedReadBucket(mainBucketName)
-
-	var masterHDPrivEnc, masterHDPubEnc []byte
-
-	// First, we'll try to fetch the master private key. If this database
-	// is watch only, or the master has been neutered, then this won't be
-	// found on disk.
-	key := bucket.Get(masterHDPrivName)
-	if key != nil {
-		masterHDPrivEnc = make([]byte, len(key))
-		copy(masterHDPrivEnc, key)
-	}
-
-	key = bucket.Get(masterHDPubName)
-	if key != nil {
-		masterHDPubEnc = make([]byte, len(key))
-		copy(masterHDPubEnc, key)
-	}
-
-	return masterHDPrivEnc, masterHDPubEnc
 }
 
 // fetchCryptoKeys loads the encrypted crypto keys which are in turn used to

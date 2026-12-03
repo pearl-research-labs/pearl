@@ -15,7 +15,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/spv/cache/lru"
 	"github.com/pearl-research-labs/pearl/wallet/internal/zero"
 	"github.com/pearl-research-labs/pearl/wallet/snacl"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -321,9 +320,6 @@ type Manager struct {
 	// itself loaded into memory.
 	scopedManagers map[KeyScope]*ScopedKeyManager
 
-	externalAddrSchemas map[AddressType][]KeyScope
-	internalAddrSchemas map[AddressType][]KeyScope
-
 	syncStateMtx sync.RWMutex
 	syncState    syncState
 	watchingOnly atomic.Bool
@@ -450,136 +446,6 @@ func (m *Manager) Close() {
 	m.closed = true
 }
 
-// NewScopedKeyManager creates a new scoped key manager from the root manager. A
-// scoped key manager is a sub-manager that only has the coin type key of a
-// particular coin type and BIP0043 purpose. This is useful as it enables
-// callers to create an arbitrary BIP0043 like schema with a stand alone
-// manager. Note that a new scoped manager cannot be created if: the wallet is
-// watch only, the manager hasn't been unlocked, or the root key has been.
-// neutered from the database.
-//
-// TODO(roasbeef): addrtype of raw key means it'll look in scripts to possibly
-// mark as gucci?
-func (m *Manager) NewScopedKeyManager(ns walletdb.ReadWriteBucket,
-	scope KeyScope, addrSchema ScopeAddrSchema) (*ScopedKeyManager, error) {
-
-	m.mtx.Lock()
-	defer m.mtx.Unlock()
-
-	var rootPriv *hdkeychain.ExtendedKey
-	if !m.WatchOnly() {
-		// If the manager is locked, then we can't create a new scoped
-		// manager.
-		if m.IsLocked() {
-			return nil, managerError(ErrLocked, errLocked, nil)
-		}
-
-		// Now that we know the manager is unlocked, we'll need to
-		// fetch the root master HD private key. This is required as
-		// we'll be attempting the following derivation:
-		// m/purpose'/cointype'
-		//
-		// Note that the path to the coin type is requires hardened
-		// derivation, therefore this can only be done if the wallet's
-		// root key hasn't been neutered.
-		masterRootPrivEnc, _ := fetchMasterHDKeys(ns)
-
-		// If the master root private key isn't found within the
-		// database, but we need to bail here as we can't create the
-		// cointype key without the master root private key.
-		if masterRootPrivEnc == nil {
-			return nil, managerError(ErrWatchingOnly, "", nil)
-		}
-
-		// Before we can derive any new scoped managers using this
-		// key, we'll need to fully decrypt it.
-		serializedMasterRootPriv, err :=
-			m.cryptoKeyPriv.Decrypt(masterRootPrivEnc)
-		if err != nil {
-			str := fmt.Sprintf("failed to decrypt master root " +
-				"serialized private key")
-			return nil, managerError(ErrLocked, str, err)
-		}
-
-		// Now that we know the root priv is within the database,
-		// we'll decode it into a usable object.
-		rootPriv, err = hdkeychain.NewKeyFromString(
-			string(serializedMasterRootPriv),
-		)
-		zero.Bytes(serializedMasterRootPriv)
-		if err != nil {
-			str := fmt.Sprintf("failed to create master extended " +
-				"private key")
-			return nil, managerError(ErrKeyChain, str, err)
-		}
-	}
-
-	// Now that we have the root private key, we'll fetch the scope bucket
-	// so we can create the proper internal name spaces.
-	scopeBucket := ns.NestedReadWriteBucket(scopeBucketName)
-
-	// Now that we know it's possible to actually create a new scoped
-	// manager, we'll carve out its bucket space within the database.
-	if err := createScopedManagerNS(scopeBucket, &scope); err != nil {
-		return nil, err
-	}
-
-	// With the database state created, we'll now write down the address
-	// schema of this particular scope type.
-	scopeSchemas := ns.NestedReadWriteBucket(scopeSchemaBucketName)
-	if scopeSchemas == nil {
-		str := "scope schema bucket not found"
-		return nil, managerError(ErrDatabase, str, nil)
-	}
-	scopeKey := scopeToBytes(&scope)
-	schemaBytes := scopeSchemaToBytes(&addrSchema)
-	err := scopeSchemas.Put(scopeKey[:], schemaBytes)
-	if err != nil {
-		return nil, err
-	}
-
-	if !m.WatchOnly() {
-		// With the database state created, we'll now derive the
-		// cointype key using the master HD private key, then encrypt
-		// it along with the first account using our crypto keys.
-		err = createManagerKeyScope(
-			ns, scope, rootPriv, m.cryptoKeyPub, m.cryptoKeyPriv,
-		)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		err := putDefaultAccountInfo(
-			ns, &scope, ImportedAddrAccount, nil, nil, 0, 0,
-			ImportedAddrAccountName,
-		)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// Finally, we'll register this new scoped manager with the root
-	// manager.
-	m.scopedManagers[scope] = &ScopedKeyManager{
-		scope:       scope,
-		addrSchema:  addrSchema,
-		rootManager: m,
-		addrs:       make(map[addrKey]ManagedAddress),
-		acctInfo:    make(map[uint32]*accountInfo),
-		privKeyCache: lru.NewCache[DerivationPath, *cachedKey](
-			defaultPrivKeyCacheSize,
-		),
-	}
-	m.externalAddrSchemas[addrSchema.ExternalAddrType] = append(
-		m.externalAddrSchemas[addrSchema.ExternalAddrType], scope,
-	)
-	m.internalAddrSchemas[addrSchema.InternalAddrType] = append(
-		m.internalAddrSchemas[addrSchema.InternalAddrType], scope,
-	)
-
-	return m.scopedManagers[scope], nil
-}
-
 // FetchScopedKeyManager attempts to fetch an active scoped manager according to
 // its registered scope. If the manger is found, then a nil error is returned
 // along with the active scoped manager. Otherwise, a nil manager and a non-nil
@@ -608,47 +474,6 @@ func (m *Manager) ActiveScopedKeyManagers() []*ScopedKeyManager {
 	}
 
 	return scopedManagers
-}
-
-// ScopesForExternalAddrType returns the set of key scopes that are able to
-// produce the target address type as external addresses.
-func (m *Manager) ScopesForExternalAddrType(addrType AddressType) []KeyScope {
-	m.mtx.RLock()
-	defer m.mtx.RUnlock()
-
-	return m.externalAddrSchemas[addrType]
-}
-
-// ScopesForInternalAddrTypes returns the set of key scopes that are able to
-// produce the target address type as internal addresses.
-func (m *Manager) ScopesForInternalAddrTypes(addrType AddressType) []KeyScope {
-	m.mtx.RLock()
-	defer m.mtx.RUnlock()
-
-	return m.internalAddrSchemas[addrType]
-}
-
-// NeuterRootKey is a special method that should be used once a caller is
-// *certain* that no further scoped managers are to be created. This method
-// will *delete* the encrypted master HD root private key from the database.
-func (m *Manager) NeuterRootKey(ns walletdb.ReadWriteBucket) error {
-	m.mtx.Lock()
-	defer m.mtx.Unlock()
-
-	// First, we'll fetch the current master HD keys from the database.
-	masterRootPrivEnc, _ := fetchMasterHDKeys(ns)
-
-	// If the root master private key is already nil, then we'll return a
-	// nil error here as the root key has already been permanently
-	// neutered.
-	if masterRootPrivEnc == nil {
-		return nil
-	}
-	zero.Bytes(masterRootPrivEnc)
-
-	// Otherwise, we'll neuter the root key permanently by deleting the
-	// encrypted master HD key from the database.
-	return ns.NestedReadWriteBucket(mainBucketName).Delete(masterHDPrivName)
 }
 
 // Address returns a managed address given the passed address if it is known to
@@ -731,27 +556,6 @@ func (m *Manager) AddrAccount(ns walletdb.ReadBucket,
 	// any of the managers, so we'll exit with an error.
 	str := fmt.Sprintf("unable to find key for addr %v", address)
 	return nil, 0, managerError(ErrAddressNotFound, str, nil)
-}
-
-// ForEachActiveAccountAddress calls the given function with each active
-// address of the given account stored in the manager, across all active
-// scopes, breaking early on error.
-//
-// TODO(tuxcanfly): actually return only active addresses
-func (m *Manager) ForEachActiveAccountAddress(ns walletdb.ReadBucket,
-	account uint32, fn func(maddr ManagedAddress) error) error {
-
-	m.mtx.RLock()
-	defer m.mtx.RUnlock()
-
-	for _, scopedMgr := range m.scopedManagers {
-		err := scopedMgr.ForEachActiveAccountAddress(ns, account, fn)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
 }
 
 // ForEachActiveAddress calls the given function with each active address
@@ -1118,25 +922,6 @@ func ValidateAccountName(name string) error {
 	return nil
 }
 
-// LookupAccount returns the corresponding key scope and account number for the
-// account with the given name.
-func (m *Manager) LookupAccount(ns walletdb.ReadBucket, name string) (KeyScope,
-	uint32, error) {
-
-	m.mtx.RLock()
-	defer m.mtx.RUnlock()
-
-	for keyScope, scopedMgr := range m.scopedManagers {
-		acct, err := scopedMgr.LookupAccount(ns, name)
-		if err == nil {
-			return keyScope, acct, nil
-		}
-	}
-
-	str := fmt.Sprintf("account name '%s' not found", name)
-	return KeyScope{}, 0, managerError(ErrAccountNotFound, str, nil)
-}
-
 // selectCryptoKey selects the appropriate crypto key based on the key type. An
 // error is returned when an invalid key type is specified or the requested key
 // requires the manager to be unlocked when it isn't.
@@ -1221,26 +1006,11 @@ func newManager(chainParams *chaincfg.Params, masterKeyPub *snacl.SecretKey,
 		cryptoKeyScriptEncrypted: cryptoKeyScriptEncrypted,
 		privPassphraseSalt:       privPassphraseSalt,
 		scopedManagers:           scopedManagers,
-		externalAddrSchemas:      make(map[AddressType][]KeyScope),
-		internalAddrSchemas:      make(map[AddressType][]KeyScope),
 	}
 
 	// Store the atomic.Bool values for the manager.
 	m.watchingOnly.Store(watchingOnly)
 	m.locked.Store(true)
-
-	for _, sMgr := range m.scopedManagers {
-		externalType := sMgr.AddrSchema().ExternalAddrType
-		internalType := sMgr.AddrSchema().InternalAddrType
-		scope := sMgr.Scope()
-
-		m.externalAddrSchemas[externalType] = append(
-			m.externalAddrSchemas[externalType], scope,
-		)
-		m.internalAddrSchemas[internalType] = append(
-			m.internalAddrSchemas[internalType], scope,
-		)
-	}
 
 	return m
 }
@@ -1454,9 +1224,6 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 			addrSchema: *scopeSchema,
 			addrs:      make(map[addrKey]ManagedAddress),
 			acctInfo:   make(map[uint32]*accountInfo),
-			privKeyCache: lru.NewCache[DerivationPath, *cachedKey](
-				defaultPrivKeyCacheSize,
-			),
 		}
 
 		return nil
@@ -1764,9 +1531,9 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	}
 
 	// Before we proceed, we'll also store the root master private
-	// key within the database in an encrypted format. This is
-	// required as in the future, we may need to create additional
-	// scoped key managers.
+	// key within the database in an encrypted format. The manager
+	// does not read it back; it is stored to keep the database
+	// layout of earlier releases.
 	masterHDPrivKeyEnc, err :=
 		cryptoKeyPriv.Encrypt([]byte(rootKey.String()))
 	if err != nil {

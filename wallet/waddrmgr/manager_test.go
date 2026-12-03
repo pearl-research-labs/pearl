@@ -467,25 +467,6 @@ func testInternalAddresses(tc *testContext) bool {
 			}
 		}
 
-		// Ensure the last internal address is the expected one.
-		liaPrefix := prefix + " LastInternalAddress"
-		var lastAddr ManagedAddress
-		err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-			ns := tx.ReadBucket(waddrmgrNamespaceKey)
-			var err error
-			lastAddr, err = tc.manager.LastInternalAddress(
-				ns, tc.internalAccount,
-			)
-			return err
-		})
-		if err != nil {
-			tc.t.Errorf("%s: unexpected error: %v", liaPrefix, err)
-			return false
-		}
-		if !testAddress(tc, liaPrefix, lastAddr, &expectedInternalAddrs[len(expectedInternalAddrs)-1]) {
-			return false
-		}
-
 		// Now, use the Address API to retrieve each of the expected new
 		// addresses and ensure they're accurate.
 		chainParams := tc.manager.ChainParams()
@@ -1555,18 +1536,25 @@ func TestEncryptDecrypt(t *testing.T) {
 	}
 }
 
-// TestScopedKeyManagerManagement tests that callers are able to properly
-// create, retrieve, and utilize new scoped managers outside the set of default
-// created scopes.
-func TestScopedKeyManagerManagement(t *testing.T) {
+// TestLegacyScopeOnDisk tests that a database holding the m/222' key scope, which earlier releases created next to the
+// BIP0086 scope, opens and unlocks, that the scope is loaded and derives its keys, and that listing the manager's
+// addresses, which visits every scope, returns the addresses of the BIP0086 scope.
+func TestLegacyScopeOnDisk(t *testing.T) {
 	t.Parallel()
 
 	teardown, db := emptyDB(t)
 	defer teardown()
 
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
-	var mgr *Manager
+	legacyScope := KeyScope{Purpose: 222, Coin: KeyScopeBIP0086.Coin}
+	legacySchema := ScopeAddrSchema{ExternalAddrType: TaprootPubKey, InternalAddrType: TaprootPubKey}
+
+	// Create the manager, then store the legacy scope the way those releases stored each of their scopes on creation:
+	// the address schema, the scope's buckets, its last account, and the encrypted coin type and account keys. Also
+	// give the BIP0086 scope a few addresses to list.
+	var (
+		mgr       *Manager
+		wantAddrs []string
+	)
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
 		if err != nil {
@@ -1579,164 +1567,52 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 		if err != nil {
 			return err
 		}
-
 		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
 		if err != nil {
 			return err
 		}
+		if err := mgr.Unlock(ns, privPassphrase); err != nil {
+			return err
+		}
 
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		t.Fatalf("create/open: unexpected error: %v", err)
-	}
-
-	// All the default scopes should have been created and loaded into
-	// memory upon initial opening.
-	for _, scope := range DefaultKeyScopes {
-		_, err := mgr.FetchScopedKeyManager(scope)
+		scopeKey := scopeToBytes(&legacyScope)
+		err = ns.NestedReadWriteBucket(scopeSchemaBucketName).Put(scopeKey[:], scopeSchemaToBytes(&legacySchema))
 		if err != nil {
-			t.Fatalf("unable to fetch scope %v: %v", scope, err)
+			return err
 		}
-	}
-
-	// Next, ensure that if we create an internal and external addrs for
-	// each of the default scope types, then they're derived according to
-	// their schema.
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		for _, scope := range DefaultKeyScopes {
-			sMgr, err := mgr.FetchScopedKeyManager(scope)
-			if err != nil {
-				t.Fatalf("unable to fetch scope %v: %v", scope, err)
-			}
-
-			externalAddr, err := sMgr.NextExternalAddresses(
-				ns, DefaultAccountNum, 1,
-			)
-			if err != nil {
-				t.Fatalf("unable to derive external addr: %v", err)
-			}
-
-			// The external address should match the prescribed
-			// addr schema for this scoped key manager.
-			if externalAddr[0].AddrType() != ScopeAddrMap[scope].ExternalAddrType {
-				t.Fatalf("addr type mismatch: expected %v, got %v",
-					externalAddr[0].AddrType(),
-					ScopeAddrMap[scope].ExternalAddrType)
-			}
-
-			internalAddr, err := sMgr.NextInternalAddresses(
-				ns, DefaultAccountNum, 1,
-			)
-			if err != nil {
-				t.Fatalf("unable to derive internal addr: %v", err)
-			}
-
-			// Similarly, the internal address should match the
-			// prescribed addr schema for this scoped key manager.
-			if internalAddr[0].AddrType() != ScopeAddrMap[scope].InternalAddrType {
-				t.Fatalf("addr type mismatch: expected %v, got %v",
-					internalAddr[0].AddrType(),
-					ScopeAddrMap[scope].InternalAddrType)
-			}
+		err = createScopedManagerNS(ns.NestedReadWriteBucket(scopeBucketName), &legacyScope)
+		if err != nil {
+			return err
 		}
-
-		return err
-	})
-	if err != nil {
-		t.Fatalf("unable to read db: %v", err)
-	}
-
-	// Now that the manager is open, we'll create a "test" scope that we'll
-	// be utilizing for the remainder of the test.
-	testScope := KeyScope{
-		Purpose: 99,
-		Coin:    0,
-	}
-	addrSchema := ScopeAddrSchema{
-		ExternalAddrType: TaprootPubKey,
-		InternalAddrType: TaprootPubKey,
-	}
-	var scopedMgr *ScopedKeyManager
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		scopedMgr, err = mgr.NewScopedKeyManager(ns, testScope, addrSchema)
+		if err := putLastAccount(ns, &legacyScope, DefaultAccountNum); err != nil {
+			return err
+		}
+		err = createManagerKeyScope(ns, legacyScope, rootKey, mgr.CryptoKeyPub(), mgr.CryptoKeyPriv())
 		if err != nil {
 			return err
 		}
 
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unable to read db: %v", err)
-	}
-
-	// The manager was just created, we should be able to look it up within
-	// the root manager.
-	if _, err := mgr.FetchScopedKeyManager(testScope); err != nil {
-		t.Fatalf("attempt to read created mgr failed: %v", err)
-	}
-
-	var externalAddr, internalAddr []ManagedAddress
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		// For this test, since we've fetched the scoped key manager,
-		// we want to check that this runs correctly while the root
-		// manager is locked for another task. This will be possible
-		// with Postgres-backed wallets having multiple connections to
-		// the database backend, executing transactions in parallel.
-		mgr.mtx.Lock()
-		defer mgr.mtx.Unlock()
-
-		// We'll now create a new external address to ensure we
-		// retrieve the proper type.
-		externalAddr, err = scopedMgr.NextExternalAddresses(
-			ns, DefaultAccountNum, 1,
-		)
+		scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
 		if err != nil {
-			t.Fatalf("unable to derive external addr: %v", err)
+			return err
 		}
-
-		internalAddr, err = scopedMgr.NextInternalAddresses(
-			ns, DefaultAccountNum, 1,
-		)
+		addrs, err := scopedMgr.NextExternalAddresses(ns, DefaultAccountNum, 2)
 		if err != nil {
-			t.Fatalf("unable to derive internal addr: %v", err)
+			return err
+		}
+		internalAddrs, err := scopedMgr.NextInternalAddresses(ns, DefaultAccountNum, 1)
+		if err != nil {
+			return err
+		}
+		for _, addr := range append(addrs, internalAddrs...) {
+			wantAddrs = append(wantAddrs, addr.Address().String())
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("open: unexpected error: %v", err)
-	}
-
-	// Ensure that the type of the address matches as expected.
-	if externalAddr[0].AddrType() != TaprootPubKey {
-		t.Fatalf("addr type mismatch: expected %v, got %v",
-			TaprootPubKey, externalAddr[0].AddrType())
-	}
-	_, ok := externalAddr[0].Address().(*btcutil.AddressTaproot)
-	if !ok {
-		t.Fatalf("wrong type: %T", externalAddr[0].Address())
-	}
-
-	// We'll also create an internal address and ensure that the types
-	// match up properly.
-	if internalAddr[0].AddrType() != TaprootPubKey {
-		t.Fatalf("addr type mismatch: expected %v, got %v",
-			TaprootPubKey, internalAddr[0].AddrType())
-	}
-	_, ok = internalAddr[0].Address().(*btcutil.AddressTaproot)
-	if !ok {
-		t.Fatalf("wrong type: %T", externalAddr[0].Address())
-	}
-
-	// We'll now simulate a restart by closing, then restarting the
-	// manager.
+	require.NoError(t, err)
 	mgr.Close()
+
+	// Reopen and unlock the manager.
 	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		var err error
@@ -1744,369 +1620,113 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 		if err != nil {
 			return err
 		}
-
 		return mgr.Unlock(ns, privPassphrase)
 	})
-	if err != nil {
-		t.Fatalf("open: unexpected error: %v", err)
-	}
+	require.NoError(t, err)
 	defer mgr.Close()
 
-	// We should be able to retrieve the new scoped manager that we just
-	// created.
-	scopedMgr, err = mgr.FetchScopedKeyManager(testScope)
-	if err != nil {
-		t.Fatalf("attempt to read created mgr failed: %v", err)
+	// The legacy scope is loaded with its address schema, next to the default scopes.
+	require.Len(t, mgr.ActiveScopedKeyManagers(), len(DefaultKeyScopes)+1)
+	legacyMgr, err := mgr.FetchScopedKeyManager(legacyScope)
+	require.NoError(t, err)
+	require.Equal(t, legacyScope, legacyMgr.Scope())
+	require.Equal(t, legacySchema, legacyMgr.addrSchema)
+	require.False(t, IsDefaultScope(legacyScope))
+
+	// The scope has a default account, whose keys are the children of m/222'/<coin type>'/0'.
+	wantKey := rootKey
+	path := []uint32{
+		hdkeychain.HardenedKeyStart + legacyScope.Purpose,
+		hdkeychain.HardenedKeyStart + legacyScope.Coin,
+		hdkeychain.HardenedKeyStart + DefaultAccountNum,
+		ExternalBranch,
+		0,
 	}
-
-	// If we fetch the last generated external address, it should map
-	// exactly to the address that we just generated.
-	var lastAddr ManagedAddress
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		lastAddr, err = scopedMgr.LastExternalAddress(
-			ns, DefaultAccountNum,
-		)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("open: unexpected error: %v", err)
+	for _, child := range path {
+		wantKey, err = wantKey.DeriveNonStandard(child) // nolint:staticcheck
+		require.NoError(t, err)
 	}
-	if !bytes.Equal(lastAddr.AddrHash(), externalAddr[0].AddrHash()) {
-		t.Fatalf("mismatch addr hashes: expected %x, got %x",
-			externalAddr[0].AddrHash(), lastAddr.AddrHash())
-	}
+	wantPrivKey, err := wantKey.ECPrivKey()
+	require.NoError(t, err)
 
-	// After the restart, all the default scopes should be been re-loaded.
-	for _, scope := range DefaultKeyScopes {
-		_, err := mgr.FetchScopedKeyManager(scope)
-		if err != nil {
-			t.Fatalf("unable to fetch scope %v: %v", scope, err)
-		}
-	}
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 
-	// Finally, if we attempt to query the root manager for this last
-	// address, it should be able to locate the private key, etc.
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		account, err := legacyMgr.LookupAccount(ns, defaultAccountName)
+		require.NoError(t, err)
+		require.Equal(t, uint32(DefaultAccountNum), account)
 
-		_, err := mgr.Address(ns, lastAddr.Address())
-		if err != nil {
-			return fmt.Errorf("unable to find addr: %w", err)
-		}
-
-		err = mgr.MarkUsed(ns, lastAddr.Address())
-		if err != nil {
-			return fmt.Errorf("unable to mark addr as "+
-				"used: %v", err)
-		}
-
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unable to find addr: %v", err)
-	}
-}
-
-// TestRootHDKeyNeutering tests that callers are unable to create new scoped
-// managers once the root HD key has been deleted from the database.
-func TestRootHDKeyNeutering(t *testing.T) {
-	t.Parallel()
-
-	teardown, db := emptyDB(t)
-	defer teardown()
-
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
-	var mgr *Manager
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
-			&chaincfg.MainNetParams, fastScrypt, time.Time{},
-		)
-		if err != nil {
-			return err
-		}
-
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		if err != nil {
-			return err
-		}
-
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		t.Fatalf("create/open: unexpected error: %v", err)
-	}
-	defer mgr.Close()
-
-	// With the root manager open, we'll now create a new scoped manager
-	// for usage within this test.
-	testScope := KeyScope{
-		Purpose: 99,
-		Coin:    0,
-	}
-	addrSchema := ScopeAddrSchema{
-		ExternalAddrType: TaprootPubKey,
-		InternalAddrType: TaprootPubKey,
-	}
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		_, err := mgr.NewScopedKeyManager(ns, testScope, addrSchema)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unable to read db: %v", err)
-	}
-
-	// With the manager created, we'll now neuter the root HD private key.
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		return mgr.NeuterRootKey(ns)
-	})
-	if err != nil {
-		t.Fatalf("unable to read db: %v", err)
-	}
-
-	// If we try to create *another* scope, this should fail, as the root
-	// key is no longer in the database.
-	testScope = KeyScope{
-		Purpose: 100,
-		Coin:    0,
-	}
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		_, err := mgr.NewScopedKeyManager(ns, testScope, addrSchema)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
-	if err == nil {
-		t.Fatalf("new scoped manager creation should have failed")
-	}
-}
-
-// TestNewRawAccount tests that callers are able to properly create, and use
-// raw accounts created with only an account number, and not a string which is
-// eventually mapped to an account number.
-func TestNewRawAccount(t *testing.T) {
-	t.Parallel()
-
-	teardown, db := emptyDB(t)
-	defer teardown()
-
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
-	var mgr *Manager
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
-			&chaincfg.MainNetParams, fastScrypt, time.Time{},
-		)
-		if err != nil {
-			return err
-		}
-
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		if err != nil {
-			return err
-		}
-
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		t.Fatalf("create/open: unexpected error: %v", err)
-	}
-	defer mgr.Close()
-
-	// Now that we have the manager created, we'll fetch one of the default
-	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	if err != nil {
-		t.Fatalf("unable to fetch scope %v: %v", KeyScopeBIP0086, err)
-	}
-
-	// With the scoped manager retrieved, we'll attempt to create a new raw
-	// account by number.
-	const accountNum = 1000
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return scopedMgr.NewRawAccount(ns, accountNum)
-	})
-	if err != nil {
-		t.Fatalf("unable to create new account: %v", err)
-	}
-
-	testNewRawAccount(t, mgr, db, accountNum, scopedMgr)
-}
-
-func testNewRawAccount(t *testing.T, _ *Manager, db walletdb.DB,
-	accountNum uint32, scopedMgr *ScopedKeyManager) {
-	// With the account created, we should be able to derive new addresses
-	// from the account.
-	var accountAddrNext ManagedAddress
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		addrs, err := scopedMgr.NextExternalAddresses(
-			ns, accountNum, 1,
-		)
-		if err != nil {
-			return err
-		}
-
-		accountAddrNext = addrs[0]
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unable to create addr: %v", err)
-	}
-
-	// Additionally, we should be able to manually derive specific target
-	// keys.
-	var accountTargetAddr ManagedAddress
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		keyPath := DerivationPath{
-			InternalAccount: accountNum,
-			Account:         hdkeychain.HardenedKeyStart,
-			Branch:          0,
+		addr, err := legacyMgr.DeriveFromKeyPath(ns, DerivationPath{
+			InternalAccount: DefaultAccountNum,
+			Branch:          ExternalBranch,
 			Index:           0,
-		}
-		accountTargetAddr, err = scopedMgr.DeriveFromKeyPath(
-			ns, keyPath,
-		)
-		return err
-	})
-	if err != nil {
-		t.Fatalf("unable to derive addr: %v", err)
-	}
-
-	// The two keys we just derived should match up perfectly.
-	if accountAddrNext.AddrType() != accountTargetAddr.AddrType() {
-		t.Fatalf("wrong addr type: %v vs %v",
-			accountAddrNext.AddrType(), accountTargetAddr.AddrType())
-	}
-	if !bytes.Equal(accountAddrNext.AddrHash(), accountTargetAddr.AddrHash()) {
-		t.Fatalf("wrong pubkey hash: %x vs %x", accountAddrNext.AddrHash(),
-			accountTargetAddr.AddrHash())
-	}
-}
-
-// TestDeriveFromKeyPathCache tests that the DeriveFromKeyPathCache method will
-// properly cache items in the cache, and return corresponding errors if the
-// account isn't properly cached.
-func TestDeriveFromKeyPathCache(t *testing.T) {
-	t.Parallel()
-
-	teardown, db := emptyDB(t)
-	defer teardown()
-
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
-	var mgr *Manager
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
-			&chaincfg.MainNetParams, fastScrypt, time.Time{},
-		)
-		if err != nil {
-			return err
-		}
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		if err != nil {
-			return err
-		}
-
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	require.NoError(t, err, "create/open: unexpected error: %v", err)
-
-	defer mgr.Close()
-
-	// Now that we have the manager created, we'll fetch one of the default
-	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(
-		t, err, "unable to fetch scope %v: %v", KeyScopeBIP0086, err,
-	)
-
-	keyPath := DerivationPath{
-		InternalAccount: 0,
-		Account:         hdkeychain.HardenedKeyStart,
-		Branch:          10,
-		Index:           1,
-	}
-
-	// Our test starts here, we'll attempt to derive a new key using the
-	// cached method. This should fail at first since the account itself
-	// isn't cached.
-	_, err = scopedMgr.DeriveFromKeyPathCache(keyPath)
-	if !IsError(err, ErrAccountNotCached) {
-		t.Fatalf("didn't get account not cached error: %v", err)
-	}
-
-	// Now we'll attempt to derive the key using the normal method that
-	// requires a database transaction.
-	var derivedKey *btcec.PrivateKey
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		managedAddr, err := scopedMgr.DeriveFromKeyPath(
-			ns, keyPath,
-		)
-		if err != nil {
-			return err
-		}
-
-		derivedKey, err = managedAddr.(ManagedPubKeyAddress).PrivKey()
-		if err != nil {
-			return err
-		}
+		})
+		require.NoError(t, err)
+		privKey, err := addr.(ManagedPubKeyAddress).PrivKey()
+		require.NoError(t, err)
+		require.Equal(t, wantPrivKey.Serialize(), privKey.Serialize())
 
 		return nil
 	})
-	require.NoError(t, err, "unable to derive addr: %v", err)
+	require.NoError(t, err)
 
-	// Next attempt to read the key again from the cache, it should succeed
-	// this time.
-	cachedKey, err := scopedMgr.DeriveFromKeyPathCache(keyPath)
-	require.NoError(t, err, "account wasn't cached")
+	// The legacy scope's account is now cached. Locking and unlocking the manager, which decrypts the key of every
+	// cached account, still succeeds.
+	require.NoError(t, mgr.Lock())
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		return mgr.Unlock(tx.ReadBucket(waddrmgrNamespaceKey), privPassphrase)
+	})
+	require.NoError(t, err)
 
-	// We should be able to read the key again.
-	cachedKey2, err := scopedMgr.DeriveFromKeyPathCache(keyPath)
-	require.NoError(t, err, "account wasn't cached")
+	// Every way of listing the manager's addresses returns the addresses of the BIP0086 scope: the legacy scope has
+	// none.
+	listings := []struct {
+		name string
+		list func(ns walletdb.ReadBucket, fn func(addr btcutil.Address) error) error
+	}{
+		{
+			name: "account addresses",
+			list: func(ns walletdb.ReadBucket, fn func(addr btcutil.Address) error) error {
+				return mgr.ForEachAccountAddress(ns, DefaultAccountNum, func(maddr ManagedAddress) error {
+					return fn(maddr.Address())
+				})
+			},
+		},
+		{name: "active addresses", list: mgr.ForEachActiveAddress},
+		{name: "relevant active addresses", list: mgr.ForEachRelevantActiveAddress},
+	}
+	for _, listing := range listings {
+		t.Run(listing.name, func(t *testing.T) {
+			var gotAddrs []string
+			err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
 
-	// All three keys we have now should match exactly.
-	require.Equal(t, cachedKey.Serialize(), cachedKey2.Serialize())
-	require.Equal(t, derivedKey.Serialize(), cachedKey2.Serialize())
+				var addrs []btcutil.Address
+				err := listing.list(ns, func(addr btcutil.Address) error {
+					addrs = append(addrs, addr)
+					return nil
+				})
+				if err != nil {
+					return err
+				}
+
+				// Each address resolves to its account in the BIP0086 scope.
+				for _, addr := range addrs {
+					scopedMgr, account, err := mgr.AddrAccount(ns, addr)
+					if err != nil {
+						return err
+					}
+					require.Equal(t, KeyScopeBIP0086, scopedMgr.Scope())
+					require.Equal(t, uint32(DefaultAccountNum), account)
+
+					gotAddrs = append(gotAddrs, addr.String())
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			require.ElementsMatch(t, wantAddrs, gotAddrs)
+		})
+	}
 }
 
 // TestTaprootPubKeyDerivation tests that p2tr addresses can be derived from the
@@ -2213,13 +1833,6 @@ func TestTaprootPubKeyDerivation(t *testing.T) {
 				return nil, err
 			}
 			return addrs[0], nil
-		},
-		expectedInternal,
-		scopedMgr,
-	)
-	assertAddressDerivation(
-		t, db, func(ns walletdb.ReadWriteBucket) (ManagedAddress, error) {
-			return scopedMgr.LastInternalAddress(ns, 0)
 		},
 		expectedInternal,
 		scopedMgr,

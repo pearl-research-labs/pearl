@@ -133,10 +133,6 @@ const (
 	// a block that we do not know of.
 	ErrBlockNotFound
 
-	// ErrAccountNotCached is returned when we attempt to perform an
-	// operation that relies on an account begin cached but it isn't.
-	ErrAccountNotCached
-
 	// ErrUnsupportedAccountType indicates that the database holds an account of a type this address manager
 	// does not support.
 	ErrUnsupportedAccountType
@@ -168,7 +164,6 @@ var errorCodeStrings = map[ErrorCode]string{
 	ErrCallBackBreak:          "ErrCallBackBreak",
 	ErrEmptyPassphrase:        "ErrEmptyPassphrase",
 	ErrScopeNotFound:          "ErrScopeNotFound",
-	ErrAccountNotCached:       "ErrAccountNotCached",
 	ErrUnsupportedAccountType: "ErrUnsupportedAccountType",
 	ErrUnsupportedAddressType: "ErrUnsupportedAddressType",
 }
