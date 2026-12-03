@@ -5,11 +5,11 @@
 package wallet
 
 import (
-	"fmt"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
@@ -77,6 +77,8 @@ func blockMeta(branch byte, height int32) wtxmgr.BlockMeta {
 type reorgChainConn struct {
 	branch byte
 	tip    int32
+	// headerTip is the highest block the backend answers for when that is above the tip it reports.
+	headerTip int32
 
 	blockHashCalls int
 }
@@ -91,8 +93,8 @@ func (c *reorgChainConn) GetBestBlock() (*chainhash.Hash, int32, error) {
 
 func (c *reorgChainConn) GetBlockHash(height int64) (*chainhash.Hash, error) {
 	c.blockHashCalls++
-	if height > int64(c.tip) {
-		return nil, fmt.Errorf("block height %d is above the chain tip %d", height, c.tip)
+	if height > int64(max(c.tip, c.headerTip)) {
+		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCOutOfRange, Message: "Block number out of range"}
 	}
 	hash := branchHash(c.branch, int32(height))
 
@@ -308,7 +310,7 @@ func TestLowestStaleBlockHeight(t *testing.T) {
 			{canonicalBranch, tipHeight + 5},
 		},
 		tip:       tipHeight,
-		wantCalls: 1,
+		wantCalls: 2,
 	}, {
 		name: "stale record deeper than the manager keeps hashes",
 		records: []record{
@@ -477,6 +479,66 @@ func TestRollbackToChainLaggingBackend(t *testing.T) {
 
 	assert.True(t, hasStoredCredit(t, w, coinbase))
 	assert.Equal(t, forkHeight+20, w.Manager.SyncedTo().Height)
+}
+
+// TestRollbackToChainAboveReportedTip ensures a stale block found via headers above a backend's reported tip does not
+// drop canonical blocks between the reported tip and the divergence, and still waits when the wallet remains ahead.
+func TestRollbackToChainAboveReportedTip(t *testing.T) {
+	tests := []struct {
+		name         string
+		canonicalEnd int32
+		orphanEnd    int32
+		wantHeight   int32
+		wantBehind   bool
+	}{{
+		name:         "manager diverged above tip",
+		canonicalEnd: forkHeight + 9,
+		orphanEnd:    forkHeight + 15,
+		wantHeight:   forkHeight + 9,
+		wantBehind:   true,
+	}, {
+		name:         "manager canonical past stale block",
+		canonicalEnd: forkHeight + 15,
+		wantHeight:   forkHeight + 9,
+		wantBehind:   true,
+	}, {
+		name:         "manager canonical above tip",
+		canonicalEnd: forkHeight + 9,
+		wantHeight:   forkHeight + 9,
+		wantBehind:   true,
+	}, {
+		name:         "manager at reported tip",
+		canonicalEnd: forkHeight + 5,
+		wantHeight:   forkHeight + 5,
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, cleanup := testWallet(t)
+			defer cleanup()
+
+			canonical := mineCoinbase(t, w, canonicalBranch, forkHeight+8)
+			stale := mineCoinbase(t, w, orphanedBranch, forkHeight+10)
+			syncManagerTo(t, w, canonicalBranch, forkHeight-1, tt.canonicalEnd)
+			if tt.orphanEnd > 0 {
+				syncManagerTo(t, w, orphanedBranch, tt.canonicalEnd+1, tt.orphanEnd)
+			}
+			setBirthdayBlock(t, w)
+
+			conn := &reorgChainConn{branch: canonicalBranch, tip: forkHeight + 5, headerTip: forkHeight + 20}
+			err := w.rollbackToChain(conn)
+			if tt.wantBehind {
+				require.ErrorIs(t, err, errChainBehindWallet)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.True(t, hasStoredCredit(t, w, canonical))
+			assert.False(t, hasStoredCredit(t, w, stale))
+			assert.Equal(t, tt.wantHeight, w.Manager.SyncedTo().Height)
+			assert.Equal(t, branchHash(canonicalBranch, tt.wantHeight), w.Manager.SyncedTo().Hash)
+		})
+	}
 }
 
 // TestRollbackToChainUnverifiableAboveTip ensures a wallet whose block hashes no longer reach down to the chain's tip

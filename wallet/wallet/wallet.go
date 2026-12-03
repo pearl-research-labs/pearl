@@ -85,8 +85,8 @@ var (
 	// watch-only mode where we can select coins but not sign any inputs.
 	ErrTxUnsigned = errors.New("watch-only wallet, transaction not signed")
 
-	// errChainBehindWallet is returned when the chain's tip is below the wallet's and nothing shows a reorg, so the
-	// sync waits for the chain to catch up instead of rolling back history the chain has not reached yet.
+	// errChainBehindWallet is returned when the wallet remains synced above the chain's reported tip, so the sync
+	// waits for the chain to catch up instead of rolling back or rescanning history the backend cannot serve yet.
 	errChainBehindWallet = errors.New("chain is behind the wallet")
 
 	// Namespace bucket keys.
@@ -530,9 +530,8 @@ func (w *Wallet) reconcileWithChain(chainClient chain.Interface, birthdayStamp *
 
 // rollbackToChain compares the blocks the wallet has previously seen against the current chain and rolls back the ones
 // that are no longer part of it, so that the rescan which follows re-applies the canonical chain. A chain whose tip is
-// below the wallet's only proves a reorg through a different block at a height it has. Without one, rollbackToChain
-// fails with errChainBehindWallet and leaves the wallet's history in place, so the sync retries until the chain catches
-// up.
+// below the wallet's only proves a reorg through a different block at a height it has; if the wallet's tip remains
+// above the chain's afterward, rollbackToChain fails with errChainBehindWallet so sync retries until it catches up.
 func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 	// The address manager's hash history is overwritten with canonical
 	// hashes as blocks are connected, so a reorg the wallet never applied
@@ -560,10 +559,11 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 		return fmt.Errorf("unable to verify the wallet's %d recorded blocks against the chain: %w", len(blocks), err)
 	}
 
-	syncedTo := w.Manager.SyncedTo()
-	start := min(syncedTo.Height, bestHeight)
+	// A stale block above bestHeight proves the backend has headers through staleHeight, so include those heights
+	// when searching for the fork point rather than rewinding to bestHeight.
+	start := min(w.Manager.SyncedTo().Height, max(bestHeight, staleHeight))
 
-	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadWriteBucket(wtxmgrNamespaceKey)
 
@@ -582,33 +582,42 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 			}
 		}
 
-		// Nothing diverged, so there is nothing to detach.
-		if target.Height == start && staleHeight == 0 {
-			if start < syncedTo.Height {
-				return fmt.Errorf("%w: the wallet is synced to height %d and the chain's tip is at height %d",
-					errChainBehindWallet, syncedTo.Height, bestHeight)
+		rollbackFrom := staleHeight
+		if target.Height < start {
+			if err := w.Manager.Rollback(addrmgrNs, &target); err != nil {
+				return fmt.Errorf("unable to roll back the address manager to height %d: %w", target.Height, err)
 			}
 
+			// Rollback unconfirms transactions at and beyond the height it is given, so start one above the
+			// wallet's new tip to leave that block's transactions confirmed.
+			rollbackFrom = target.Height + 1
+		}
+
+		if rollbackFrom == 0 {
 			return nil
 		}
 
-		if err := w.Manager.Rollback(addrmgrNs, &target); err != nil {
-			return fmt.Errorf("unable to roll back the address manager to height %d: %w", target.Height, err)
-		}
-
-		// Rollback unconfirms transactions at and beyond the height it
-		// is given, so start one above the wallet's new tip to leave
-		// that block's transactions confirmed.
-		if err := w.TxStore.Rollback(txmgrNs, target.Height+1); err != nil {
-			return fmt.Errorf("unable to roll back the transaction store to height %d: %w", target.Height+1, err)
+		if err := w.TxStore.Rollback(txmgrNs, rollbackFrom); err != nil {
+			return fmt.Errorf("unable to roll back the transaction store to height %d: %w", rollbackFrom, err)
 		}
 
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	// Check after committing so a rollback above bestHeight is kept even while sync waits for the backend to catch up.
+	if tip := w.Manager.SyncedTo().Height; tip > bestHeight {
+		return fmt.Errorf("%w: the wallet is synced to height %d and the chain's tip is at height %d",
+			errChainBehindWallet, tip, bestHeight)
+	}
+
+	return nil
 }
 
 // forkPoint returns the highest block at or below the given height that both the address manager and the chain have
-// recorded. The height must not be above the chain's tip.
+// recorded. The height must be one the backend has a block hash for.
 func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, height int32) (waddrmgr.BlockStamp, error) {
 	for {
 		hash, err := w.Manager.BlockHash(ns, height)
@@ -650,8 +659,8 @@ func canonicalStampAt(chainClient chainConn, height int32) (waddrmgr.BlockStamp,
 }
 
 // lowestStaleBlockHeight returns the height of the lowest given block that the chain has replaced with a different
-// block, or zero when there is none. Blocks above bestHeight count as unverified rather than stale, as a backend that
-// is still catching up may not have them yet. The blocks must be ordered by ascending height.
+// block, or zero when there is none. Blocks above the backend's headers count as unverified rather than stale, as a
+// backend that is still catching up may not have them yet. The blocks must be ordered by ascending height.
 func lowestStaleBlockHeight(chainClient chainConn, blocks []wtxmgr.Block, bestHeight int32) (int32, error) {
 	started := time.Now()
 	verified := len(blocks)
@@ -662,14 +671,15 @@ func lowestStaleBlockHeight(chainClient chainConn, blocks []wtxmgr.Block, bestHe
 			continue
 		}
 
-		if b.Height > bestHeight {
-			verified = i
-			break
-		}
-
-		hash, err := chainClient.GetBlockHash(int64(b.Height))
+		// An SPV backend can hold block headers above the tip it reports, and a reorg there must not wait for its
+		// filter headers to catch up.
+		hash, err := chainBlockHash(chainClient, b.Height, bestHeight)
 		if err != nil {
 			return 0, err
+		}
+		if hash == nil {
+			verified = i
+			break
 		}
 		if *hash == b.Hash {
 			continue
