@@ -7,6 +7,7 @@ import { createMainWindow } from './services/window-service/create-window';
 import { registerWindowIpc } from './ipc/register-window-ipc';
 import { registerManagerIpc } from './ipc/register-manager-ipc';
 import { ManagerService } from './services/manager-service';
+import { createBeforeQuitHandler } from './services/before-quit';
 import { removeActiveSetupFiles } from './services/setup-file';
 import { registerSyncIpc } from './ipc/register-sync-ipc';
 import { SyncService } from './services/sync-service';
@@ -131,23 +132,20 @@ app.on('window-all-closed', async () => {
   }
 });
 
-// Perform async cleanup exactly once before quitting
-let isQuitting = false;
-
-app.on('before-quit', async event => {
-  if (isQuitting) {
-    return; // allow the quit to proceed
-  }
-  event.preventDefault(); // pause the quit
-  isQuitting = true;
-  try {
-    updateService?.stop();
-    await managerService?.stopWalletProcess();
-  } catch {
-    // swallow errors
-  }
-  app.quit(); // resume quit; handler runs again but won't prevent
-});
+app.on(
+  'before-quit',
+  createBeforeQuitHandler(
+    async () => {
+      try {
+        updateService?.stop();
+      } catch {
+        // Keep daemon shutdown independent of update timer cleanup.
+      }
+      await managerService?.stopWalletProcess();
+    },
+    () => app.quit()
+  )
+);
 
 app.on('will-quit', removeActiveSetupFiles);
 process.on('exit', removeActiveSetupFiles);

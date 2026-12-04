@@ -1,12 +1,25 @@
 import { spawn, ChildProcess } from 'child_process';
 import { join } from 'path';
 import { app } from 'electron';
-import log from 'electron-log';
 import fs from 'fs';
 import path from 'path';
 import { WalletService } from './wallet-service/wallet-service';
 import { getCurrentNetworkConfig } from '../config/network-config';
 import { removeSetupFile, setupFileGeneration, untrackSetupFile, writeSetupFile } from './setup-file';
+import { shutdownProcess } from './process-shutdown';
+
+// Oyster exits within moments of being asked to, unless the wallet is in the middle of a recovery batch.
+const STOP_TIMEOUT_MS = 10_000;
+// Locking during recovery can't wait that long.
+const FORCE_STOP_TIMEOUT_MS = 2_000;
+const SIGNAL_TIMEOUT_MS = 5_000;
+const STARTUP_SETTLE_MS = 500;
+const STARTUP_POLL_INTERVAL_MS = 1_000;
+const STARTUP_MAX_WAIT_MS = 60_000;
+const STARTUP_HARD_TIMEOUT_MS = STARTUP_MAX_WAIT_MS + 5_000;
+const SETUP_TIMEOUT_MS = 30_000;
+const SETUP_KILL_DELAY_MS = 2_000;
+const SETUP_GIVE_UP_MS = 5_000;
 
 const binaryNameMap: Record<string, Record<string, string>> = {
   win32: {
@@ -31,20 +44,29 @@ interface WalletProcessConfig {
   peerPort?: number;
 }
 
+type StartResult = { success: true; message: string } | { success: false; message: string };
+
 class WalletProcess {
   private process: ChildProcess | null = null;
   private setupChild: ChildProcess | null = null;
   private setupFile: string | null = null;
   private isProcessRunning = false;
-  private walletPassphrase: string = 'walletpass'; // Default passphrase - Don't delete this line. It's used to create the wallet.
+  // Incremented by stop() so an in-flight start() cannot spawn or mark running after stop() was requested.
+  private startGeneration = 0;
+  private startingPromise: Promise<StartResult> | null = null;
+  private stoppingPromise: Promise<void> | null = null;
 
   constructor(
     private readonly config: WalletProcessConfig,
     private readonly walletService: WalletService
-  ) { }
+  ) {}
 
   isRunning() {
     return this.isProcessRunning;
+  }
+
+  isStopping() {
+    return this.stoppingPromise !== null;
   }
 
   getStatus() {
@@ -54,20 +76,15 @@ class WalletProcess {
     };
   }
 
-  setPassphrase(passphrase: string) {
-    this.walletPassphrase = passphrase;
-  }
-
   getBinaryPath(): string {
     const { platform, arch } = process;
-    let binaryName = binaryNameMap[platform][arch];
+    const binaryName = binaryNameMap[platform]?.[arch];
     if (!binaryName) {
       throw new Error(`Unsupported platform: ${platform} architecture: ${arch}`);
     }
 
     const isDev = !app.isPackaged;
     const basePath = isDev ? join(__dirname, '../../bin') : join(process.resourcesPath, 'bin');
-
     const binaryPath = join(basePath, binaryName);
 
     try {
@@ -96,13 +113,11 @@ class WalletProcess {
       '--noservertls',
     ];
 
-    // Only pass --addpeer when the user has configured a custom peer.
-    // Otherwise the daemon falls back to its built-in DNS seeding.
+    // Only pass --addpeer when the user has configured a custom peer; otherwise the daemon uses DNS seeding.
     if (this.config.peerAddress && this.config.peerPort) {
       args.push(`--addpeer=${this.config.peerAddress}:${this.config.peerPort}`);
     }
 
-    // Add network flag if not mainnet
     if (networkConfig.walletFlag) {
       args.splice(1, 0, networkConfig.walletFlag);
     }
@@ -111,14 +126,14 @@ class WalletProcess {
   }
 
   createWalletAndGetSeed(passphrase?: string) {
-    return this.startWalletProcess(passphrase);
+    return this.runSetupProcess(passphrase);
   }
 
   importWalletFromSeed(seed: string, passphrase?: string) {
-    return this.startWalletProcess(passphrase, seed);
+    return this.runSetupProcess(passphrase, seed);
   }
 
-  private async startWalletProcess(
+  private async runSetupProcess(
     passphrase: string = 'walletpass',
     seed?: string
   ): Promise<{ success: true; message: string; seed?: string } | { success: false; error: string }> {
@@ -151,7 +166,6 @@ class WalletProcess {
       >(resolve => {
         try {
           const args = this.getWalletArgs();
-
           args.push(`--createfromfile=${walletConfigFile}`);
 
           const childProcess = spawn(binaryPath, args, {
@@ -170,9 +184,7 @@ class WalletProcess {
             output += text;
 
             if (!isImport) {
-              // Match a 12-word BIP39 mnemonic on a single line.
-              let seedMatch = text.match(/^([a-z]+(?: [a-z]+){11})$/m);
-
+              const seedMatch = text.match(/^([a-z]+(?: [a-z]+){11})$/m);
               if (seedMatch) {
                 extractedSeed = seedMatch[1] ? seedMatch[1].trim() : seedMatch[0].trim();
               }
@@ -180,8 +192,7 @@ class WalletProcess {
           });
 
           childProcess.stderr?.on('data', data => {
-            const text = data.toString();
-            errorOutput += text;
+            errorOutput += data.toString();
           });
 
           const cleanup = () => {
@@ -189,7 +200,31 @@ class WalletProcess {
             removeSetupFile(walletConfigFile, setupGeneration);
           };
 
+          const setupTimer = setTimeout(() => {
+            if (!hasResolved) {
+              hasResolved = true;
+              try {
+                childProcess.kill('SIGTERM');
+              } catch {}
+
+              setTimeout(() => {
+                if (childProcess.exitCode === null && childProcess.signalCode === null) {
+                  try {
+                    childProcess.kill('SIGKILL');
+                  } catch {}
+                }
+              }, SETUP_KILL_DELAY_MS);
+
+              // Wipe only from the close handler, after the child has exited.
+              resolve({
+                success: false,
+                error: `Wallet ${isImport ? 'import' : 'creation'} timed out after 30 seconds`,
+              });
+            }
+          }, SETUP_TIMEOUT_MS);
+
           childProcess.on('close', code => {
+            clearTimeout(setupTimer);
             if (this.setupChild === childProcess) {
               this.setupChild = null;
               this.setupFile = null;
@@ -223,6 +258,7 @@ class WalletProcess {
           });
 
           childProcess.on('error', error => {
+            clearTimeout(setupTimer);
             // A failed kill emits 'error' while the child is still alive. Wiping
             // here would publish zeros to a process that has not read the file.
             // Spawn failures already have an exit code; their close handler also
@@ -236,29 +272,6 @@ class WalletProcess {
               resolve({ success: false, error: (error as Error).message });
             }
           });
-
-          setTimeout(() => {
-            if (!hasResolved) {
-              hasResolved = true;
-              try {
-                childProcess.kill('SIGTERM');
-              } catch { }
-
-              setTimeout(() => {
-                if (childProcess.exitCode === null && childProcess.signalCode === null) {
-                  try {
-                    childProcess.kill('SIGKILL');
-                  } catch { }
-                }
-              }, 2000);
-
-              // Wipe only from the close handler, after the child has exited.
-              resolve({
-                success: false,
-                error: `Wallet ${isImport ? 'import' : 'creation'} timed out after 30 seconds`,
-              });
-            }
-          }, 30000);
         } catch (error) {
           removeSetupFile(walletConfigFile);
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
@@ -273,107 +286,130 @@ class WalletProcess {
     }
   }
 
-  async start() {
+  start(): Promise<StartResult> {
     if (this.isProcessRunning) {
-      return { success: false as const, message: 'Wallet is already running' };
+      return Promise.resolve({ success: false, message: 'Wallet is already running' });
+    }
+    if (this.startingPromise) {
+      return this.startingPromise;
     }
 
-    const binaryPath = this.getBinaryPath();
+    const generation = ++this.startGeneration;
+    const promise = (async (): Promise<StartResult> => {
+      const binaryPath = this.getBinaryPath();
 
-    if (!fs.existsSync(binaryPath)) {
-      throw new Error(`Wallet binary not found at: ${binaryPath}`);
-    }
-
-    try {
-      await this.killExistingWalletProcesses();
-      await new Promise(resolve => setTimeout(resolve, 500));
-    } catch { }
-
-    return new Promise<{ success: true; message: string }>((resolve, reject) => {
       try {
-        const args = [...this.getWalletArgs()];
+        await this.killExistingWalletProcesses();
+        await new Promise(resolve => setTimeout(resolve, STARTUP_SETTLE_MS));
+      } catch {}
 
-        this.process = spawn(binaryPath, args, {
+      if (generation !== this.startGeneration) {
+        return { success: false, message: 'Wallet start cancelled' };
+      }
+
+      return this.spawnAndWaitForReady(binaryPath, generation);
+    })().finally(() => {
+      if (this.startingPromise === promise) {
+        this.startingPromise = null;
+      }
+    });
+
+    this.startingPromise = promise;
+    return promise;
+  }
+
+  private spawnAndWaitForReady(binaryPath: string, generation: number): Promise<StartResult> {
+    return new Promise<StartResult>((resolve, reject) => {
+      try {
+        if (generation !== this.startGeneration) {
+          resolve({ success: false, message: 'Wallet start cancelled' });
+          return;
+        }
+
+        const proc = spawn(binaryPath, this.getWalletArgs(), {
           stdio: ['ignore', 'pipe', 'pipe'],
         });
+        this.process = proc;
 
-        let isResolved = false;
-        let pollInterval: NodeJS.Timeout | null = null;
-        let timeoutTimer: NodeJS.Timeout | null = null;
+        let isSettled = false;
+        let polling = false;
+        const startTime = Date.now();
 
-        this.process.stdout?.on('data', data => {
-          const output = data.toString();
-          console.log(`### ${output}`);
+        proc.stdout?.on('data', data => {
+          console.log(`### ${data.toString()}`);
         });
 
-        this.process.stderr?.on('data', data => {
+        proc.stderr?.on('data', data => {
           console.log(`error with data: ${data}`);
         });
 
-        function cleanup() {
-          if (pollInterval) clearInterval(pollInterval);
-          if (timeoutTimer) clearTimeout(timeoutTimer);
-        }
-
-        const startPolling = () => {
-          const maxWaitMs = 60000;
-          const intervalMs = 1000;
-          const startTime = Date.now();
-
-          pollInterval = setInterval(async () => {
-            if (isResolved) return;
-
-            const elapsed = Date.now() - startTime;
-
-            try {
-              await this.walletService.getBalance('*', 0);
-              if (!isResolved) {
-                isResolved = true;
-                this.isProcessRunning = true;
-                cleanup();
-                resolve({ success: true, message: 'Wallet started successfully' });
-              }
-            } catch (e: any) {
-              // Wallet not ready yet, keep trying
-              if (elapsed >= maxWaitMs && !isResolved) {
-                isResolved = true;
-                cleanup();
-                reject(
-                  new Error(
-                    `Timed out waiting for wallet to be ready: ${e?.message || 'Unknown error'}`
-                  )
-                );
-              }
-            }
-          }, intervalMs);
-
-          timeoutTimer = setTimeout(() => {
-            if (!isResolved) {
-              isResolved = true;
-              cleanup();
-              reject(new Error('Timed out starting wallet'));
-            }
-          }, maxWaitMs + 5000);
+        const cleanup = () => {
+          clearInterval(pollInterval);
+          clearTimeout(timeoutTimer);
         };
 
-        startPolling();
+        const settleResolve = (result: StartResult) => {
+          if (isSettled) return;
+          isSettled = true;
+          cleanup();
+          resolve(result);
+        };
 
-        this.process.on('error', error => {
-          if (!isResolved) {
-            isResolved = true;
-            if (pollInterval) clearInterval(pollInterval);
-            if (timeoutTimer) clearTimeout(timeoutTimer);
-            reject(new Error(`Failed to start wallet: ${error.message}`));
+        const settleReject = (error: Error) => {
+          if (isSettled) return;
+          isSettled = true;
+          cleanup();
+          reject(error);
+        };
+
+        const pollInterval = setInterval(async () => {
+          if (isSettled || polling) return;
+          if (generation !== this.startGeneration) {
+            settleResolve({ success: false, message: 'Wallet start cancelled' });
+            return;
           }
+
+          polling = true;
+          try {
+            await this.walletService.getBalance('*', 0);
+            if (generation !== this.startGeneration) {
+              settleResolve({ success: false, message: 'Wallet start cancelled' });
+              return;
+            }
+            this.isProcessRunning = true;
+            settleResolve({ success: true, message: 'Wallet started successfully' });
+          } catch (e: unknown) {
+            const elapsed = Date.now() - startTime;
+            if (elapsed >= STARTUP_MAX_WAIT_MS) {
+              const message = e instanceof Error ? e.message : 'Unknown error';
+              settleReject(new Error(`Timed out waiting for wallet to be ready: ${message}`));
+            }
+          } finally {
+            polling = false;
+          }
+        }, STARTUP_POLL_INTERVAL_MS);
+
+        const timeoutTimer = setTimeout(() => {
+          settleReject(new Error('Timed out starting wallet'));
+        }, STARTUP_HARD_TIMEOUT_MS);
+
+        proc.on('error', error => {
+          if (this.process === proc) {
+            this.isProcessRunning = false;
+            this.process = null;
+          }
+          settleReject(new Error(`Failed to start wallet: ${error.message}`));
         });
 
-        this.process.on('exit', () => {
-          this.isProcessRunning = false;
-          this.process = null;
-          if (!isResolved) {
-            isResolved = true;
-            cleanup();
-            reject(new Error('Wallet process exited before it was ready'));
+        proc.on('exit', () => {
+          if (this.process === proc) {
+            this.isProcessRunning = false;
+            this.process = null;
+          }
+          if (generation !== this.startGeneration) {
+            settleResolve({ success: false, message: 'Wallet start cancelled' });
+          } else {
+            settleReject(new Error('Wallet process exited before it was ready'));
           }
         });
       } catch (error) {
@@ -382,7 +418,7 @@ class WalletProcess {
     });
   }
 
-  async stopSetupChild(): Promise<void> {
+  private async stopSetupChild(): Promise<void> {
     const child = this.setupChild;
     if (!child || child.exitCode !== null || child.signalCode !== null) {
       this.setupChild = null;
@@ -419,60 +455,59 @@ class WalletProcess {
         if (child.exitCode === null && child.signalCode === null) {
           try {
             child.kill('SIGKILL');
-          } catch { }
+          } catch {}
         }
-      }, 2000);
-      giveUpTimer = setTimeout(() => finish(true), 5000);
+      }, SETUP_KILL_DELAY_MS);
+      giveUpTimer = setTimeout(() => finish(true), SETUP_GIVE_UP_MS);
       try {
         child.kill('SIGTERM');
-      } catch { }
+      } catch {}
     });
   }
 
-  async stop(options: { force?: boolean } = {}) {
-    if (!this.isProcessRunning || !this.process) {
-      return { success: false as const, message: 'Wallet is not running' };
+  stop(options: { force?: boolean } = {}): Promise<void> {
+    // Invalidate any in-flight start() immediately so it cannot spawn or flip running state after stop().
+    this.startGeneration++;
+
+    // Coalesce concurrent callers onto one shutdown; once the first call delivers `stop`, oyster closes its RPC port
+    // while flushing, so a second caller would see ECONNREFUSED and escalate straight to SIGKILL.
+    if (this.stoppingPromise) {
+      return this.stoppingPromise;
     }
 
-    return new Promise<{ success: true; message: string }>(resolve => {
-      if (!this.process) {
-        resolve({ success: true, message: 'Wallet is not running' });
-        return;
-      }
+    if (!this.setupChild && !this.process) {
+      return Promise.resolve();
+    }
 
+    const promise = (async () => {
+      // Stop any create/import child before will-quit wipes wallet-setup.json.
+      await this.stopSetupChild();
+
+      // Unready daemons still hold the wallet DB and RPC port, so stop by handle rather than isProcessRunning.
       const proc = this.process;
-
-      proc.once('exit', () => {
-        this.isProcessRunning = false;
-        this.process = null;
-        resolve({
-          success: true,
-          message: options.force ? 'Wallet force stopped' : 'Wallet stopped successfully',
-        });
-      });
-
-      // When `force` is set, skip the polite SIGTERM. The Go wallet's Stop()
-      // waits for `<-endRecovery()`, which only returns after the current
-      // 2000-block recovery batch completes; during block scanning that can
-      // take a minute or more. bbolt commits are atomic at txn boundaries, so
-      // a mid-batch SIGKILL is safe to replay on the next launch.
-      if (options.force) {
-        proc.kill('SIGKILL');
+      if (!proc) {
         return;
       }
 
-      proc.kill('SIGTERM');
-
-      // `ChildProcess.killed` flips to true as soon as *any* signal is
-      // dispatched, regardless of whether the process actually died. Use our
-      // own `isProcessRunning` flag (cleared in the 'exit' handler above) to
-      // detect a process that ignored SIGTERM.
-      setTimeout(() => {
-        if (this.isProcessRunning && this.process === proc) {
-          proc.kill('SIGKILL');
-        }
-      }, 5000);
+      const stopTimeoutMs = options.force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS;
+      const exited = await shutdownProcess(proc, {
+        requestStop: () => this.walletService.stopDaemon(stopTimeoutMs),
+        stopTimeoutMs,
+        signalTimeoutMs: SIGNAL_TIMEOUT_MS,
+        // A termination request would meet the same slow shutdown as the stop request.
+        skipTerminate: options.force,
+      });
+      if (!exited) {
+        console.warn(`Wallet process ${proc.pid} did not exit`);
+      }
+    })().finally(() => {
+      if (this.stoppingPromise === promise) {
+        this.stoppingPromise = null;
+      }
     });
+
+    this.stoppingPromise = promise;
+    return promise;
   }
 
   async killExistingWalletProcesses() {
@@ -506,7 +541,7 @@ class WalletProcess {
             for (const pid of pids) {
               try {
                 spawn('kill', ['-9', pid]);
-              } catch { }
+              } catch {}
             }
           }
         }
@@ -521,4 +556,4 @@ class WalletProcess {
 }
 
 export { WalletProcess };
-export type { WalletProcessConfig };
+export type { WalletProcessConfig, StartResult };
