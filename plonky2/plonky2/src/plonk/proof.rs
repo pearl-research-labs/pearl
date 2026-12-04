@@ -31,7 +31,9 @@ use crate::plonk::get_challenges::get_challenges;
 use crate::plonk::plonk_common::PlonkOracle;
 use crate::plonk::verifier::verify_with_challenges;
 use crate::util::serialization::{Buffer, IoError, IoResult, Read, Write};
-use crate::util::{evaluate_polynomials_at_points, lde_coset_point};
+use crate::util::{
+    evaluate_polynomials_at_ext_point, evaluate_polynomials_at_points, lde_coset_point,
+};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 #[serde(bound = "")]
@@ -198,7 +200,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
     ) -> anyhow::Result<ProofWithPublicInputs<F, C, D>> {
         let challenges =
             self.get_challenges(self.get_public_inputs_hash(), circuit_digest, common_data)?;
-        let fri_inferred_elements = self.get_inferred_elements(&challenges, common_data);
+        let fri_inferred_elements = self.get_inferred_elements(&challenges, common_data)?;
         let decompressed_proof =
             self.proof
                 .decompress(&challenges, fri_inferred_elements, &common_data.fri_params);
@@ -223,7 +225,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
             &verifier_data.circuit_digest,
             common_data,
         )?;
-        let fri_inferred_elements = self.get_inferred_elements(&challenges, common_data);
+        let fri_inferred_elements = self.get_inferred_elements(&challenges, common_data)?;
         let decompressed_proof =
             self.proof
                 .decompress(&challenges, fri_inferred_elements, &common_data.fri_params);
@@ -528,6 +530,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
             &proof.opening_proof.commit_phase_merkle_caps,
             &proof.opening_proof.final_poly,
             proof.opening_proof.pow_witness,
+            proof.opening_proof.batching_pow_witness,
             &verifier_data.circuit_digest,
             common_data,
         )?;
@@ -553,10 +556,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         constants_sigmas_polynomials: &[PolynomialCoeffs<F>],
         common_data: &CommonCircuitData<F, D>,
     ) {
-        let cs_evals: Vec<F::Extension> = constants_sigmas_polynomials
-            .iter()
-            .map(|p| p.to_extension::<D>().eval(zeta))
-            .collect();
+        let cs_evals = evaluate_polynomials_at_ext_point(constants_sigmas_polynomials, zeta);
         openings.constants = cs_evals[common_data.constants_range()].to_vec();
         openings.plonk_sigmas = cs_evals[common_data.sigmas_range()].to_vec();
     }

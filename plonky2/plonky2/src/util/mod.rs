@@ -7,11 +7,13 @@ use plonky2_maybe_rayon::*;
 #[doc(inline)]
 pub use plonky2_util::*;
 
+use crate::field::extension::{Extendable, FieldExtension};
 use crate::field::polynomial::{PolynomialCoeffs, PolynomialValues};
 use crate::field::types::Field;
 use crate::hash::hash_types::RichField;
 
 pub(crate) mod context_tree;
+pub mod fft_par;
 pub(crate) mod partial_products;
 pub mod reducing;
 pub mod serialization;
@@ -31,30 +33,153 @@ pub fn transpose<T: Send + Sync + Copy>(matrix: &[Vec<T>]) -> Vec<Vec<T>> {
         .collect()
 }
 
+/// Fused transpose + row bit-reversal:
+/// `out[reverse_bits(j, log2(n))][i] = matrix[i][j]` for `matrix` of shape
+/// `[rows][n]` with `n` a power of two — exactly
+/// `reverse_index_bits_in_place(&mut transpose(matrix))`, as one blocked pass.
+///
+/// The two-step form gathers each output row from `rows` distinct cache lines,
+/// then re-streams the whole matrix for the bit-reversal. Here input point
+/// `j = h*CB + r` maps to output row `rev(r) * (n/CB) + rev(h)`, so each input
+/// block `h` is a run of `CB` *contiguous* elements in every input row and
+/// produces `CB` complete, disjoint output rows: parallel tasks need no
+/// synchronization and the matrix streams through memory exactly once.
+pub fn transpose_bitrev<T: Send + Sync + Copy>(matrix: &[Vec<T>]) -> Vec<Vec<T>> {
+    let rows = matrix.len();
+    debug_assert!(rows > 0);
+    let n = matrix[0].len();
+    debug_assert!(n.is_power_of_two());
+    if rows == 0 || n == 0 {
+        return Vec::new();
+    }
+    let lb = n.trailing_zeros() as usize;
+
+    // Block width: 64 elements = 512B = 8 cache lines per input row chunk.
+    const CB: usize = 64;
+    let cb = CB.min(n);
+    let num_blocks = n / cb;
+    let lb_cb = cb.trailing_zeros() as usize;
+
+    let mut out: Vec<Vec<T>> = (0..n).map(|_| Vec::new()).collect();
+
+    // SAFETY wrapper: the pointer is only used to write disjoint rows. The
+    // method (not a direct field access) makes closures capture the whole
+    // wrapper, so `Sync` applies despite the raw pointer inside.
+    struct OutPtr<T>(*mut Vec<T>);
+    unsafe impl<T> Sync for OutPtr<T> {}
+    impl<T> OutPtr<T> {
+        #[inline]
+        unsafe fn write_row(&self, idx: usize, row: Vec<T>) {
+            *self.0.add(idx) = row;
+        }
+    }
+    let out_ptr = OutPtr(out.as_mut_ptr());
+
+    (0..num_blocks).into_par_iter().for_each(|h| {
+        // Output rows owned by block h:
+        // {rev_cb(r) * num_blocks + rev_hi(h) : r in 0..cb} — a bijective
+        // cover of 0..n, so tasks write disjoint rows.
+        let rev_hi = reverse_bits(h, lb - lb_cb);
+        for r in 0..cb {
+            let out_idx = reverse_bits(r, lb_cb) * num_blocks + rev_hi;
+            let j = h * cb + r;
+            // Gather the j-th element of every input row into this output row.
+            let row: Vec<T> = matrix.iter().map(|m| m[j]).collect();
+            unsafe {
+                // SAFETY: `out_idx` < n and disjoint across tasks; `out`
+                // outlives the parallel scope and is not read until after.
+                out_ptr.write_row(out_idx, row);
+            }
+        }
+    });
+    out
+}
+
 /// Evaluate multiple polynomials at multiple points.
 ///
 /// Returns `ret: Vec<Vec<F>>` indexed as `ret[point_idx][poly_idx]`.
-pub(crate) fn evaluate_polynomials_at_points<F: Field>(
+pub(crate) fn evaluate_polynomials_at_points<F: RichField>(
     polynomials: &[PolynomialCoeffs<F>],
     points: &[F],
 ) -> Vec<Vec<F>> {
     if polynomials.is_empty() {
         return vec![vec![]; points.len()];
     }
+    let len = max_len(polynomials);
+    // p(x) = c[0] + c[1]*x + c[2]*x^2 + ... is the dot product of the coefficients with
+    // [1, x, x^2, ...]. Each point's powers are built once and reused for every polynomial.
+    let powers_by_point: Vec<Vec<u64>> = points
+        .par_iter()
+        .map(|point| {
+            point
+                .powers()
+                .take(len)
+                .map(|power| power.to_noncanonical_u64())
+                .collect()
+        })
+        .collect();
     let evals_per_poly: Vec<Vec<F>> = polynomials
         .par_iter()
         .map(|poly| {
-            let mut accumulators = vec![F::ZERO; points.len()];
-            for &coeff in poly.coeffs.iter().rev() {
-                for (acc, &x) in accumulators.iter_mut().zip(points.iter()) {
-                    *acc = *acc * x + coeff;
-                }
-            }
-            accumulators
+            powers_by_point
+                .iter()
+                .map(|powers| lazy_dot(&poly.coeffs, powers))
+                .collect()
         })
         .collect();
 
     transpose(&evals_per_poly)
+}
+
+/// Evaluate multiple base-field polynomials at one extension-field point.
+pub(crate) fn evaluate_polynomials_at_ext_point<F: RichField + Extendable<D>, const D: usize>(
+    polynomials: &[PolynomialCoeffs<F>],
+    x: F::Extension,
+) -> Vec<F::Extension> {
+    let len = max_len(polynomials);
+    // An extension element is stored as D base-field values; for D = 2, x^i = [a[i], b[i]]
+    // means a[i] + b[i]*u. Build [1, x, x^2, ...] once (the only extension multiplications)
+    // and keep it per component: powers_by_component[j][i] is component j of x^i.
+    let mut powers_by_component: [_; D] = core::array::from_fn(|_| Vec::with_capacity(len));
+    for power in x.powers().take(len) {
+        let components = power.to_basefield_array();
+        for j in 0..D {
+            powers_by_component[j].push(components[j].to_noncanonical_u64());
+        }
+    }
+
+    // The coefficients are base-field, so the components never mix:
+    // p(x) = sum(c[i] * x^i) = [sum(c[i] * a[i]), sum(c[i] * b[i])].
+    // Each component is one lazy_dot, instead of a serial chain of extension multiplications.
+    polynomials
+        .par_iter()
+        .map(|poly| {
+            F::Extension::from_basefield_array(core::array::from_fn(|i| {
+                lazy_dot(&poly.coeffs, &powers_by_component[i])
+            }))
+        })
+        .collect()
+}
+
+fn max_len<F: Field>(polynomials: &[PolynomialCoeffs<F>]) -> usize {
+    polynomials.iter().map(|p| p.len()).max().unwrap_or(0)
+}
+
+/// `sum(coeffs[i] * powers[i]) mod p`, reducing once at the end instead of once per term:
+/// - a u64 * u64 product is below 2^128, so a u128 holds it exactly;
+/// - adding it to the u128 running sum wraps past 2^128 at most once, so `carries` counts the
+///   wraps (+0 or +1 per term);
+/// - the exact sum is `carries * 2^128 + lo`, reduced mod p in the last line.
+#[inline]
+fn lazy_dot<F: RichField>(coeffs: &[F], powers: &[u64]) -> F {
+    let (mut lo, mut carries) = (0u128, 0u64);
+    for (&c, &p) in coeffs.iter().zip(powers) {
+        let (sum, overflow) = lo.overflowing_add(c.to_noncanonical_u64() as u128 * p as u128);
+        lo = sum;
+        carries += overflow as u64;
+    }
+    let two_128 = F::from_noncanonical_u128(1 << 64).square();
+    F::from_noncanonical_u128(lo) + F::from_noncanonical_u64(carries) * two_128
 }
 
 pub(crate) const fn reverse_bits(n: usize, num_bits: usize) -> usize {
@@ -77,12 +202,69 @@ pub(crate) fn lde_coset_point<F: RichField>(x_index: usize, lde_bits: usize) -> 
 }
 
 #[cfg(test)]
+pub(crate) fn in_thread_pools(test: impl Fn(usize) + Sync) {
+    for threads in [1, 4] {
+        plonky2_maybe_rayon::rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| test(threads));
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     #[cfg(not(feature = "std"))]
     use alloc::vec;
 
     use super::*;
+    use crate::field::goldilocks_field::GoldilocksField as F;
+    use crate::field::types::Sample;
+
+    #[test]
+    fn test_lazy_dot_wraps() {
+        // With maximal raw inputs, every addition after the first wraps the 128-bit sum.
+        let n = 1 << 14;
+        let max = F(u64::MAX);
+        let coeffs = vec![max; n];
+        let powers = vec![u64::MAX; n];
+        let expected = max * max * F::from_canonical_usize(n);
+        assert_eq!(lazy_dot(&coeffs, &powers), expected);
+    }
+
+    fn sample_polynomials() -> [PolynomialCoeffs<F>; 4] {
+        [0, 1, 7, 8192].map(|len| PolynomialCoeffs::new(F::rand_vec(len)))
+    }
+
+    #[test]
+    fn test_evaluate_polynomials_at_points() {
+        let polys = sample_polynomials();
+        let points = F::rand_vec(14);
+        let expected: Vec<Vec<_>> = points
+            .iter()
+            .map(|&x| polys.iter().map(|p| p.eval(x)).collect())
+            .collect();
+        assert_eq!(evaluate_polynomials_at_points(&polys, &points), expected);
+        assert_eq!(
+            evaluate_polynomials_at_points::<F>(&[], &points),
+            vec![vec![]; points.len()]
+        );
+    }
+
+    #[test]
+    fn test_evaluate_polynomials_at_ext_point() {
+        let polys = sample_polynomials();
+        let zeta = <F as Extendable<2>>::Extension::rand();
+        let expected: Vec<_> = polys
+            .iter()
+            .map(|p| p.to_extension::<2>().eval(zeta))
+            .collect();
+        assert_eq!(
+            evaluate_polynomials_at_ext_point::<_, 2>(&polys, zeta),
+            expected
+        );
+    }
 
     #[test]
     fn test_reverse_bits() {
@@ -91,6 +273,32 @@ mod tests {
         assert_eq!(reverse_bits(0b1000000000, 10), 0b0000000001);
         assert_eq!(reverse_bits(0b00000, 5), 0b00000);
         assert_eq!(reverse_bits(0b01011, 5), 0b11010);
+    }
+
+    #[test]
+    fn test_transpose_bitrev() {
+        // Must equal transpose() followed by reverse_index_bits_in_place().
+        let check = |m: &[Vec<u64>]| {
+            let mut expected = transpose(m);
+            reverse_index_bits_in_place(&mut expected);
+            assert_eq!(transpose_bitrev(m), expected);
+        };
+        // 1x256: single poly, pure bit-reversal.
+        let m1: Vec<Vec<u64>> = vec![(0..256u64).collect()];
+        check(&m1);
+        // 3x256, 5x1024, 237x4096: odd row counts and non-power-of-two widths.
+        let m3: Vec<Vec<u64>> = (0..3u64)
+            .map(|i| (0..256u64).map(|j| i * 1000 + j).collect())
+            .collect();
+        check(&m3);
+        let m5: Vec<Vec<u64>> = (0..5u64)
+            .map(|i| (0..1024u64).map(|j| i * 4096 + j).collect())
+            .collect();
+        check(&m5);
+        let m237: Vec<Vec<u64>> = (0..237u64)
+            .map(|i| (0..4096u64).map(|j| i * 65536 + j).collect())
+            .collect();
+        check(&m237);
     }
 
     #[test]

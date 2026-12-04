@@ -19,11 +19,9 @@ system, vLLM miner, and supporting tools.
 | Directory | Description |
 |-----------|-------------|
 | [`node/`](node/) | **pearld** — reference implementation of the Pearl Protocol (full node) |
-| [`wallet/`](wallet/) | **Oyster** — HD wallet daemon with JSON-RPC and gRPC interfaces, plus [**oystercli**](wallet/cmd/oystercli/), an interactive terminal client for it |
+| [`wallet/`](wallet/) | **Oyster** — HD wallet daemon with a JSON-RPC interface, plus [**oystercli**](wallet/cmd/oystercli/), an interactive terminal client for it |
 | [`spv/`](spv/) | **Pearl light client** — privacy-preserving SPV client using compact block filters |
-| [`dnsseeder/`](dnsseeder/) | DNS seeder for the Pearl network |
 | [`coredns-dnsseed/`](coredns-dnsseed/) | CoreDNS plugin — production DNS seeder |
-| [`proxy/`](proxy/) | Caddy reverse-proxy sidecar for RPC TLS termination and rate limiting |
 | [`xmss/`](xmss/) | XMSS post-quantum signature scheme (C + Go FFI) |
 | [`zk-pow/`](zk-pow/) | ZK proof-of-work circuit and verifier (Rust, Plonky2/STARKy) |
 | [`pearl-blake3/`](pearl-blake3/) | Blake3 hashing utilities (Rust) |
@@ -33,7 +31,24 @@ system, vLLM miner, and supporting tools.
 | [`apps/`](apps/) | Frontend applications (website, desktop wallet — pnpm/Turborepo) |
 | [`tools/`](tools/) | Go development tool dependencies |
 
-## Install (prebuilt binaries)
+## Install the Desktop Wallet
+
+macOS / Linux (Debian, Ubuntu):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pearl-research-labs/pearl/master/apps/apps/pearl-desktop-wallet/install.sh | sh
+```
+
+Windows:
+
+```powershell
+irm https://raw.githubusercontent.com/pearl-research-labs/pearl/master/apps/apps/pearl-desktop-wallet/install.ps1 | iex
+```
+
+Installs the latest Pearl Wallet release: `Pearl Wallet.app` in `/Applications` on macOS, the `.deb`
+package on Linux, or the setup wizard on Windows.
+
+## Install the CLI tools (prebuilt binaries)
 
 macOS / Linux:
 
@@ -121,8 +136,9 @@ wallet and generate a Taproot mining address:
 ```
 
 Key flags: `--testnet` / `--simnet` for non-mainnet, `--notls` to disable TLS,
-`--debuglevel=debug` for verbose logs. See `node/sample-pearld.conf` for all
-options.
+`--debuglevel=debug` for verbose logs, `--metricslisten=127.0.0.1:9105` to
+serve [Prometheus metrics](node/metrics/). See `node/sample-pearld.conf` for
+all options.
 
 | Network  | RPC   | P2P   | Wallet Server |
 |----------|-------|-------|---------------|

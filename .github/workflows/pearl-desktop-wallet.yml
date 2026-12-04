@@ -23,7 +23,7 @@ permissions:
 env:
   NODE_VERSION: '22'
   PNPM_VERSION: '8.15.6'
-  GO_VERSION: '1.26.6'
+  GO_VERSION: '1.26.10'
   APP_DIR: 'apps/apps/pearl-desktop-wallet'
   PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
@@ -127,7 +127,7 @@ jobs:
             bin_ext: ""
             electron_build_cmd: pnpm -F @pearl/pearl-desktop-wallet run build:linux
           - name: macOS Intel
-            os: macos-15
+            os: macos-15-intel
             goos: darwin
             goarch: amd64
             electron_arch: x64
@@ -191,6 +191,19 @@ jobs:
           mv bin/oyster bin/oyster.exe
           echo "Renamed binaries:"
           ls -lh bin/
+
+      - name: Check binary architecture
+        shell: bash
+        run: |
+          case "${{ matrix.goarch }}" in
+            amd64) re='x86[-_]64' ;;
+            arm64) re='aarch64|arm64' ;;
+            *) echo "error: unsupported goarch '${{ matrix.goarch }}' (want amd64 or arm64)"; exit 1 ;;
+          esac
+          for b in bin/pearld bin/prlctl bin/oyster; do
+            out=$(file -b "$b${{ matrix.bin_ext }}"); echo "$b: $out"
+            grep -Eiq "$re" <<<"$out" || { echo "::error::$b is not ${{ matrix.goarch }}: $out"; exit 1; }
+          done
 
       - name: Package Go binaries (Unix)
         if: matrix.goos != 'windows'
