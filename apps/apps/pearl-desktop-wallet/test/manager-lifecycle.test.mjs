@@ -11,7 +11,7 @@ function createManager() {
     },
     './wallet-service/wallet-service.ts': {WalletService: class {}},
     './wallet-process.ts': {WalletProcess: class {}},
-    '../../utils/filename-utils.ts': {displayToFs: s => s, fsToDisplay: s => s},
+    '../../utils/filename-utils.ts': {displayToFs: s => s, fsToDisplay: s => s, isValidFilename: () => true},
     '../config/network-config': {
       getCurrentNetworkConfig: () => ({name: 'mainnet', rpcPort: 8335, dataSubdir: 'mainnet'}),
       getCurrentNetwork: () => 'mainnet',

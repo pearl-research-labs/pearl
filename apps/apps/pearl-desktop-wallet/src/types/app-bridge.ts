@@ -25,7 +25,6 @@ interface WindowApi {
   showMessageBox: (options: MessageBoxOptions) => Promise<MessageBoxReturnValue>;
   showOpenDialog: (options: OpenDialogOptions) => Promise<OpenDialogReturnValue>;
   showSaveDialog: (options: SaveDialogOptions) => Promise<SaveDialogReturnValue>;
-  openExternal: (url: string) => void;
 }
 
 interface WalletApi {

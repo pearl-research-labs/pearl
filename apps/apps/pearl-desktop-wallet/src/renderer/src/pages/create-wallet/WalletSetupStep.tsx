@@ -33,6 +33,7 @@ export default function WalletSetupStep({ onCreate, onBack }: WalletSetupStepPro
   }
 
   async function validateWalletNameAsync(val: string) {
+    if (!isValidFilename(val)) return;
     const normalized = displayToFs(val);
     const { walletNames } = await window.appBridge.manager.getExistingWallets();
     const equivalentWalletName = walletNames.find(wallet => wallet.toLowerCase() === normalized.toLowerCase());
