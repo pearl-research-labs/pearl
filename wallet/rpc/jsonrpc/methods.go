@@ -376,14 +376,10 @@ func internalError(err error) *btcjson.RPCError {
 
 // sendTxError maps fresh-send failures. Rebroadcast results must not use the pre-signing failure code.
 func sendTxError(err error) *btcjson.RPCError {
-	switch {
-	case errors.Is(err, chain.ErrTxNotRelayed):
+	if errors.Is(err, chain.ErrTxNotRelayed) {
 		return &btcjson.RPCError{Code: btcjson.ErrRPCClientNotConnected, Message: err.Error()}
-	case errors.Is(err, wallet.ErrImportedAccountSend):
-		return &btcjson.RPCError{Code: btcjson.ErrRPCInvalidParameter, Message: err.Error()}
-	default:
-		return internalError(err)
 	}
+	return internalError(err)
 }
 
 // pendingTxError maps the wallet's pending-transaction errors to RPC errors.

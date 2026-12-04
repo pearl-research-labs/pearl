@@ -134,3 +134,32 @@ func TestDeserializeImportedAddress(t *testing.T) {
 		})
 	}
 }
+
+// TestImportedAccountIsNotWatchOnly checks that the imported account does not report as watch-only, whether the manager
+// is locked or unlocked. The wallet signs the inputs of accounts that are not watch-only, and imported addresses carry
+// their own private keys.
+func TestImportedAccountIsNotWatchOnly(t *testing.T) {
+	t.Parallel()
+
+	teardown, db, mgr := setupManager(t)
+	defer teardown()
+
+	check := func(ns walletdb.ReadBucket) {
+		watchOnly, err := mgr.IsWatchOnlyAccount(ns, KeyScopeBIP0086, ImportedAddrAccount)
+		require.NoError(t, err)
+		require.False(t, watchOnly)
+	}
+
+	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		check(ns)
+
+		if err := mgr.Unlock(ns, privPassphrase); err != nil {
+			return err
+		}
+		check(ns)
+
+		return nil
+	})
+	require.NoError(t, err)
+}

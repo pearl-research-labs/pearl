@@ -118,9 +118,9 @@ name does not.
 - `sendmany`
 - `sendtoaddress`
 
-`sendfrom` and `sendmany` cannot send from the `imported` account and return
-error -8 for it. That account holds private keys imported with earlier
-releases. `dumpprivkey` exports such a key.
+The `imported` account holds private keys imported with earlier releases.
+`sendfrom` and `sendmany` can send from it; change goes to the `default`
+account. `dumpprivkey` exports such a key.
 
 ### Chain
 

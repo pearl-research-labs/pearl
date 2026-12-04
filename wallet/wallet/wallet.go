@@ -75,10 +75,6 @@ var (
 	// watch-only mode where we can select coins but not sign any inputs.
 	ErrTxUnsigned = errors.New("watch-only wallet, transaction not signed")
 
-	// ErrImportedAccountSend is returned when a transaction is requested to spend from the imported account. The
-	// wallet does not sign for that account; an imported key leaves the wallet through DumpWIFPrivateKey.
-	ErrImportedAccountSend = errors.New("sending from the imported account is not supported")
-
 	// Namespace bucket keys.
 	waddrmgrNamespaceKey = []byte("waddrmgr")
 	wtxmgrNamespaceKey   = []byte("wtxmgr")
@@ -2781,8 +2777,7 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 // matching the account number provided across all key scopes may be selected. This is done to handle the default
 // account case, where a user wants to fund a PSBT with inputs regardless of their type. It
 // returns the transaction upon success. Under SPV, success means the payment is retained as pending, even if peers
-// reject it. Rebroadcast that transaction by txid instead of creating a retry. Sending from the imported account
-// fails with ErrImportedAccountSend.
+// reject it. Rebroadcast that transaction by txid instead of creating a retry.
 func (w *Wallet) SendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope, account uint32, minconf int32,
 	satPerKb btcutil.Amount, coinSelectionStrategy CoinSelectionStrategy) (*wire.MsgTx, error) {
 
@@ -2793,12 +2788,6 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope,
 func (w *Wallet) sendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope, account uint32, minconf int32,
 	satPerKb btcutil.Amount, coinSelectionStrategy CoinSelectionStrategy,
 	selectedUtxos ...wire.OutPoint) (*wire.MsgTx, error) {
-
-	// Reject the imported account up front, so the caller gets this answer whether or not the wallet is unlocked
-	// or connected.
-	if account == waddrmgr.ImportedAddrAccount {
-		return nil, ErrImportedAccountSend
-	}
 
 	// Ensure the outputs to be created adhere to the network's consensus rules.
 	for _, output := range outputs {

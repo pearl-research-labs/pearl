@@ -25,7 +25,6 @@ func TestSendTxError(t *testing.T) {
 	}{
 		{"preflight", chain.ErrTxNotRelayed, btcjson.ErrRPCClientNotConnected},
 		{"wrapped preflight", wrapped, btcjson.ErrRPCClientNotConnected},
-		{"imported account", wallet.ErrImportedAccountSend, btcjson.ErrRPCInvalidParameter},
 		{"text lookalike", errors.New("peer says not relayed"), btcjson.ErrRPCInternal.Code},
 		{"other", errors.New("db closed"), btcjson.ErrRPCInternal.Code},
 	} {
