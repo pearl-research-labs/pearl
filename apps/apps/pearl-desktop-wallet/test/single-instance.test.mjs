@@ -8,41 +8,86 @@
 //
 // Uses only node:test and the electron devDependency — no additional test
 // framework. Run via `pnpm test` (builds first; the test exercises the real
-// production bundle in out/). Needs a display server: on headless machines
-// run it under xvfb-run (Electron's ozone headless mode cannot render this
-// app's window and crashes, so the test skips itself when no display exists).
+// production bundle in out/). Needs a display: on headless Linux run it under
+// xvfb-run (Electron's ozone headless mode cannot render this app's window and
+// crashes, so the test skips itself on Linux when no display server exists).
+//
+// At startup the app chmods ~/.pearl-wallet and wipes any wallet-setup.json it
+// finds there. It must never see the developer's own wallet, so every launch is
+// sandboxed in a temp dir (see sandbox()), and before the app is launched a
+// probe run of the same Electron binary checks that every path the app writes
+// to resolves inside it.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const electronBinary = require('electron');
-const appDir = join(dirname(fileURLToPath(import.meta.url)), '..');
+const testDir = dirname(fileURLToPath(import.meta.url));
+const appDir = join(testDir, '..');
 const mainBundle = join(appDir, 'out', 'main', 'index.js');
+const pathsProbe = join(testDir, 'electron-paths-probe.cjs');
+const appPackage = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8'));
 
-const STARTUP_BANNER = 'Pearl Desktop Wallet starting...';
+const LOG_LOCATION = /Log file location: (.+?)\r?\n/;
 const DUPLICATE_MESSAGE = 'already running; exiting this duplicate instance';
 
+const PROBE_TIMEOUT_MS = 20_000;
 const STARTUP_TIMEOUT_MS = 20_000;
 const DUPLICATE_EXIT_TIMEOUT_MS = 15_000;
 
-function launchApp(configHome) {
-  // XDG_CONFIG_HOME redirects userData, so the test uses an isolated
-  // single-instance lock and log file and never touches a real wallet profile.
-  const child = spawn(
-    electronBinary,
-    [appDir, '--no-sandbox', '--disable-gpu'],
-    {
-      env: { ...process.env, XDG_CONFIG_HOME: configHome },
-      stdio: ['ignore', 'pipe', 'pipe'],
+// Environment and switches that confine the app to `root`. HOME (USERPROFILE on
+// Windows) moves os.homedir(), which holds the wallet data root and, on macOS,
+// electron-log's ~/Library/Logs directory. --user-data-dir moves Electron's
+// userData on every platform, and with it the single-instance lock and, on
+// Linux and Windows, the log file. macOS Cocoa APIs ignore HOME, so
+// CFFIXED_USER_HOME keeps Electron's own preferences and saved state out of the
+// real ~/Library, and the XDG variables are pinned so inherited values cannot
+// point Chromium outside the sandbox on Linux.
+function sandbox(root) {
+  const home = join(root, 'home');
+  mkdirSync(home);
+  return {
+    env: {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      CFFIXED_USER_HOME: home,
+      XDG_CONFIG_HOME: join(home, '.config'),
+      XDG_CACHE_HOME: join(home, '.cache'),
     },
+    args: ['--no-sandbox', '--disable-gpu', `--user-data-dir=${join(root, 'user-data')}`],
+  };
+}
+
+// Resolves symlinked ancestors (macOS /var -> /private/var) so paths compare
+// reliably whether or not they exist yet.
+function canonicalPath(path) {
+  let existing = resolve(path);
+  const missing = [];
+  while (!existsSync(existing) && dirname(existing) !== existing) {
+    missing.unshift(basename(existing));
+    existing = dirname(existing);
+  }
+  return join(realpathSync(existing), ...missing);
+}
+
+function assertInside(root, label, path) {
+  const rel = relative(canonicalPath(root), canonicalPath(path));
+  assert.ok(
+    rel !== '' && !rel.startsWith('..') && !isAbsolute(rel),
+    `${label} resolves to ${path}, outside the test sandbox ${root}; refusing to launch the app`,
   );
+}
+
+function spawnElectron(args, env) {
+  const child = spawn(electronBinary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
   child.output = '';
   for (const stream of [child.stdout, child.stderr]) {
     stream.setEncoding('utf8');
@@ -53,21 +98,40 @@ function launchApp(configHome) {
   return child;
 }
 
-function waitForOutput(child, needle, timeoutMs, label) {
+// Runs the paths probe under the app's sandbox and returns where the app would write.
+async function probeAppPaths(root, launch) {
+  const out = join(root, 'probe.json');
+  const probe = spawnElectron([pathsProbe, ...launch.args], {
+    ...launch.env,
+    PROBE_APP_NAME: appPackage.productName ?? appPackage.name,
+    PROBE_ELECTRON_LOG: require.resolve('electron-log'),
+    PROBE_OUT: out,
+  });
+  try {
+    const code = await waitForExit(probe, PROBE_TIMEOUT_MS);
+    assert.ok(code === 0 && existsSync(out), `paths probe failed (code ${code}). Output:\n${probe.output}`);
+  } finally {
+    await terminate(probe);
+  }
+  return JSON.parse(readFileSync(out, 'utf8'));
+}
+
+function waitForOutput(child, pattern, timeoutMs, label) {
   return new Promise((resolve, reject) => {
     const check = () => {
-      if (child.output.includes(needle)) {
+      const match = child.output.match(pattern);
+      if (match) {
         cleanup();
-        resolve();
+        resolve(match);
       }
     };
     const onExit = (code) => {
       cleanup();
-      reject(new Error(`${label} exited (code ${code}) before printing ${JSON.stringify(needle)}. Output:\n${child.output}`));
+      reject(new Error(`${label} exited (code ${code}) before printing ${pattern}. Output:\n${child.output}`));
     };
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error(`${label} did not print ${JSON.stringify(needle)} within ${timeoutMs}ms. Output:\n${child.output}`));
+      reject(new Error(`${label} did not print ${pattern} within ${timeoutMs}ms. Output:\n${child.output}`));
     }, timeoutMs);
     const poll = setInterval(check, 50);
     const cleanup = () => {
@@ -82,7 +146,7 @@ function waitForOutput(child, needle, timeoutMs, label) {
 
 function waitForExit(child, timeoutMs) {
   return new Promise((resolve, reject) => {
-    if (child.exitCode !== null) {
+    if (child.exitCode !== null || child.signalCode !== null) {
       resolve(child.exitCode);
       return;
     }
@@ -96,18 +160,20 @@ function waitForExit(child, timeoutMs) {
   });
 }
 
+// Waits for the process to be gone so the sandbox is not deleted under it.
 async function terminate(child) {
-  if (child.exitCode !== null) return;
+  if (child.exitCode !== null || child.signalCode !== null) return;
   child.kill('SIGTERM');
   try {
     await waitForExit(child, 10_000);
   } catch {
     child.kill('SIGKILL');
+    await waitForExit(child, 10_000);
   }
 }
 
 test('duplicate launch exits immediately and leaves the primary instance running', async (t) => {
-  if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+  if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
     t.skip('requires a display server — run under xvfb-run on headless machines');
     return;
   }
@@ -116,17 +182,28 @@ test('duplicate launch exits immediately and leaves the primary instance running
     `missing ${mainBundle} — run \`pnpm build\` first (or run the test via \`pnpm test\`)`,
   );
 
-  const configHome = mkdtempSync(join(tmpdir(), 'pearl-wallet-test-'));
-  const mainLog = join(configHome, '@pearl', 'pearl-desktop-wallet', 'logs', 'main.log');
-  const primary = launchApp(configHome);
+  const root = mkdtempSync(join(tmpdir(), 'pearl-wallet-test-'));
+  const launch = sandbox(root);
+  let primary;
   let duplicate;
   try {
-    await waitForOutput(primary, STARTUP_BANNER, STARTUP_TIMEOUT_MS, 'primary instance');
-    // The banner is logged immediately before the lock is acquired; give the
-    // primary a beat to finish acquiring it before racing a duplicate.
+    const paths = await probeAppPaths(root, launch);
+    for (const [label, path] of Object.entries(paths)) {
+      assertInside(root, label, path);
+    }
+
+    primary = spawnElectron([appDir, ...launch.args], launch.env);
+    // The log location is printed immediately before the lock is acquired;
+    // give the primary a beat to finish acquiring it before racing a duplicate.
+    const [, mainLog] = await waitForOutput(primary, LOG_LOCATION, STARTUP_TIMEOUT_MS, 'primary instance');
+    assert.equal(
+      canonicalPath(mainLog),
+      canonicalPath(paths.logFile),
+      'the app logs somewhere the paths probe did not predict; update electron-paths-probe.cjs',
+    );
     await new Promise((r) => setTimeout(r, 500));
 
-    duplicate = launchApp(configHome);
+    duplicate = spawnElectron([appDir, ...launch.args], launch.env);
     const exitCode = await waitForExit(duplicate, DUPLICATE_EXIT_TIMEOUT_MS);
 
     assert.equal(exitCode, 0, `duplicate should exit cleanly. Output:\n${duplicate.output}`);
@@ -139,8 +216,8 @@ test('duplicate launch exits immediately and leaves the primary instance running
     );
     assert.equal(primary.exitCode, null, 'primary instance must still be running after the duplicate exits');
   } finally {
-    await terminate(primary);
+    if (primary) await terminate(primary);
     if (duplicate) await terminate(duplicate);
-    rmSync(configHome, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   }
 });
