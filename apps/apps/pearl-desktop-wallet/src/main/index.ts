@@ -13,6 +13,8 @@ import { registerSyncIpc } from './ipc/register-sync-ipc';
 import { SyncService } from './services/sync-service';
 import { UpdateService } from './services/update-service/update-service';
 import { registerUpdateIpc } from './ipc/register-update-ipc';
+import { getCurrentNetwork, setCurrentNetwork } from './config/network-config';
+import { loadSavedNetwork } from './config/network-settings';
 import {
   UPDATE_RELEASE_TAG_PREFIX,
   UPDATE_REPO_NAME,
@@ -83,6 +85,10 @@ let managerService: ManagerService | null = null;
 let updateService: UpdateService | null = null;
 
 app.whenReady().then(() => {
+  // Restore the last selected network before any window or service reads it.
+  setCurrentNetwork(loadSavedNetwork());
+  log.info(`Network: ${getCurrentNetwork()}`);
+
   electronApp.setAppUserModelId('com.pearl.wallet');
 
   app.on('browser-window-created', (_, window) => {
