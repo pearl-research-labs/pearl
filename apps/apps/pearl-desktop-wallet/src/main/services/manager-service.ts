@@ -123,15 +123,30 @@ class ManagerService implements ManagerApi {
     }
 
     const promise = (async () => {
+      let lockError: unknown;
       try {
         // Skip walletlock when the daemon is not running or is already stopping so a concurrent quit is not poked on a
         // closing RPC port.
         if (this.walletService && this.walletProcess?.isRunning() && !this.walletProcess.isStopping()) {
           await this.walletService.lockWallet(LOCK_RPC_TIMEOUT_MS);
         }
-      } finally {
+      } catch (error) {
+        lockError = error;
+      }
+
+      try {
         await this.stopWalletProcess();
+      } catch (stopError) {
+        // Preserve an earlier walletlock error rather than masking it with a teardown failure.
+        if (lockError === undefined) {
+          throw stopError;
+        }
+      } finally {
         this.currentWallet = null;
+      }
+
+      if (lockError !== undefined) {
+        throw lockError;
       }
     })().finally(() => {
       if (this.lockingPromise === promise) {

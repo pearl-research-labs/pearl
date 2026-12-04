@@ -118,6 +118,32 @@ test('lockWallet still stops the daemon and clears currentWallet when walletlock
   assert.equal(manager.getWalletsStats().name, undefined);
 });
 
+test('lockWallet clears currentWallet when stop rejects and preserves prior walletlock errors', async () => {
+  const manager = createManager();
+  manager.currentWallet = {name: 'primary'};
+  manager.walletService = {
+    lockWallet: async () => {
+      throw new Error('RPC timeout');
+    },
+  };
+  manager.walletProcess = {
+    isRunning: () => true,
+    isStopping: () => false,
+    stop: async () => {
+      throw new Error('stop boom');
+    },
+  };
+
+  await assert.rejects(manager.lockWallet(), /RPC timeout/);
+  assert.equal(manager.getWalletsStats().name, undefined);
+
+  // When walletlock succeeds, a stop failure still clears currentWallet and propagates.
+  manager.currentWallet = {name: 'primary'};
+  manager.walletService = {lockWallet: async () => {}};
+  await assert.rejects(manager.lockWallet(), /stop boom/);
+  assert.equal(manager.getWalletsStats().name, undefined);
+});
+
 test('forceLockWallet delegates with force=true and clears currentWallet even if stop rejects', async () => {
   const manager = createManager();
   const stopOptions = [];

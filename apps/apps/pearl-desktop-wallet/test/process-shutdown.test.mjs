@@ -190,6 +190,50 @@ test('on Windows shutdown skips SIGTERM and escalates from RPC stop straight to 
   const stubborn = new FakeProcess(['SIGKILL']);
   assert.equal(await shutdown(stubborn, {platform: 'win32', stopTimeoutMs: 10, signalTimeoutMs: 100}), true);
   assert.deepEqual(stubborn.signals, ['SIGKILL']);
+
+  // ECONNREFUSED on Windows does not stall for stopTimeoutMs before escalating.
+  const refused = new FakeProcess(['SIGKILL']);
+  const started = Date.now();
+  assert.equal(
+    await shutdown(refused, {
+      platform: 'win32',
+      requestStop: async () => {
+        throw new Error('Cannot connect to RPC server: http://127.0.0.1:8335');
+      },
+      stopTimeoutMs: 10_000,
+      signalTimeoutMs: 100,
+    }),
+    true
+  );
+  assert.ok(Date.now() - started < 2000);
+  assert.deepEqual(refused.signals, ['SIGKILL']);
+
+  // A socket hang-up while flushing waits out the stop budget instead of hard-killing immediately.
+  const flushing = new FakeProcess();
+  assert.equal(
+    await shutdown(flushing, {
+      platform: 'win32',
+      requestStop: async () => {
+        setTimeout(() => flushing.exit(0), 15);
+        throw new Error('RPC call failed: http://127.0.0.1:8335 socket hang up');
+      },
+      stopTimeoutMs: 500,
+      signalTimeoutMs: 100,
+    }),
+    true
+  );
+  assert.deepEqual(flushing.signals, []);
+});
+
+test('a throwing proc.kill does not reject shutdownProcess', async () => {
+  const proc = new FakeProcess();
+  proc.kill = signal => {
+    proc.signals.push(signal);
+    throw new Error('ESRCH');
+  };
+
+  assert.equal(await shutdown(proc, {stopTimeoutMs: 10, signalTimeoutMs: 20}), false);
+  assert.deepEqual(proc.signals, ['SIGTERM', 'SIGKILL']);
 });
 
 test('concurrent WalletProcess.stop calls share one shutdown and clear state afterward', async () => {
