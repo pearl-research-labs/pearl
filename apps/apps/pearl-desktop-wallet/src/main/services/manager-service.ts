@@ -46,11 +46,13 @@ function getBaseConfig() {
   };
 }
 
+// Keep walletlock short so a stale syncPhase entering block recovery cannot freeze the Lock UI for the 60s RPC default.
+const LOCK_RPC_TIMEOUT_MS = 5_000;
+
 class ManagerService implements ManagerApi {
   private walletService: WalletService | null = null;
   private currentWallet: WalletData | null = null;
   private walletProcess: WalletProcess | null = null;
-  private stoppingProcess: { walletProcess: WalletProcess; promise: Promise<void> } | null = null;
   private lockingPromise: Promise<void> | null = null;
 
   constructor() {
@@ -99,29 +101,7 @@ class ManagerService implements ManagerApi {
   }
 
   stopWalletProcess(options: { force?: boolean } = {}): Promise<void> {
-    const walletProcess = this.walletProcess;
-    if (!walletProcess) {
-      return Promise.resolve();
-    }
-    // Share one shutdown across concurrent callers (e.g. Lock racing before-quit) so the second caller cannot re-enter
-    // stopSetupChild/stop while the first is already stopping the daemon.
-    if (this.stoppingProcess?.walletProcess === walletProcess) {
-      return this.stoppingProcess.promise;
-    }
-
-    const promise = (async () => {
-      // Create and import spawn a child that is not the long-running daemon.
-      // Stop it before will-quit wipes wallet-setup.json.
-      await walletProcess.stopSetupChild();
-      await walletProcess.stop(options);
-    })().finally(() => {
-      if (this.stoppingProcess?.walletProcess === walletProcess) {
-        this.stoppingProcess = null;
-      }
-    });
-
-    this.stoppingProcess = { walletProcess, promise };
-    return promise;
+    return this.walletProcess?.stop(options) ?? Promise.resolve();
   }
 
   async startWalletProcess() {
@@ -144,16 +124,19 @@ class ManagerService implements ManagerApi {
 
     const promise = (async () => {
       try {
-        // Skip walletlock if shutdown is already in flight so a concurrent quit is not poked on a closing RPC port.
-        if (this.walletService && !this.stoppingProcess) {
-          await this.walletService.lockWallet();
+        // Skip walletlock when the daemon is not running or is already stopping so a concurrent quit is not poked on a
+        // closing RPC port.
+        if (this.walletService && this.walletProcess?.isRunning() && !this.walletProcess.isStopping()) {
+          await this.walletService.lockWallet(LOCK_RPC_TIMEOUT_MS);
         }
       } finally {
         await this.stopWalletProcess();
         this.currentWallet = null;
       }
     })().finally(() => {
-      this.lockingPromise = null;
+      if (this.lockingPromise === promise) {
+        this.lockingPromise = null;
+      }
     });
 
     this.lockingPromise = promise;
@@ -165,8 +148,11 @@ class ManagerService implements ManagerApi {
   // to stop before killing it. Safe because bbolt write txns are atomic at commit; a mid-batch kill just replays that
   // batch on the next open.
   async forceLockWallet() {
-    await this.stopWalletProcess({ force: true });
-    this.currentWallet = null;
+    try {
+      await this.stopWalletProcess({ force: true });
+    } finally {
+      this.currentWallet = null;
+    }
   }
 
   ensureWalletService() {

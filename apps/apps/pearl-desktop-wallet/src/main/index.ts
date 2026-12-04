@@ -7,6 +7,7 @@ import { createMainWindow } from './services/window-service/create-window';
 import { registerWindowIpc } from './ipc/register-window-ipc';
 import { registerManagerIpc } from './ipc/register-manager-ipc';
 import { ManagerService } from './services/manager-service';
+import { createBeforeQuitHandler } from './services/before-quit';
 import { removeActiveSetupFiles } from './services/setup-file';
 import { registerSyncIpc } from './ipc/register-sync-ipc';
 import { SyncService } from './services/sync-service';
@@ -131,27 +132,20 @@ app.on('window-all-closed', async () => {
   }
 });
 
-// Pause quit until daemon shutdown finishes; repeat before-quit events while cleanup is still running must also be
-// prevented so Electron does not exit mid-flush.
-let quitState: 'idle' | 'cleaning' | 'done' = 'idle';
-
-app.on('before-quit', event => {
-  if (quitState === 'done') return;
-  event.preventDefault();
-  if (quitState === 'cleaning') return;
-  quitState = 'cleaning';
-  void (async () => {
-    try {
-      updateService?.stop();
+app.on(
+  'before-quit',
+  createBeforeQuitHandler(
+    async () => {
+      try {
+        updateService?.stop();
+      } catch {
+        // Keep daemon shutdown independent of update timer cleanup.
+      }
       await managerService?.stopWalletProcess();
-    } catch {
-      // swallow errors
-    } finally {
-      quitState = 'done';
-      app.quit();
-    }
-  })();
-});
+    },
+    () => app.quit()
+  )
+);
 
 app.on('will-quit', removeActiveSetupFiles);
 process.on('exit', removeActiveSetupFiles);
