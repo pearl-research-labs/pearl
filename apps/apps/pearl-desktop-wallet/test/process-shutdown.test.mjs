@@ -208,21 +208,24 @@ test('on Windows shutdown skips SIGTERM and escalates from RPC stop straight to 
   assert.ok(Date.now() - started < 2000);
   assert.deepEqual(refused.signals, ['SIGKILL']);
 
-  // A socket hang-up while flushing waits out the stop budget instead of hard-killing immediately.
-  const flushing = new FakeProcess();
-  assert.equal(
-    await shutdown(flushing, {
-      platform: 'win32',
-      requestStop: async () => {
-        setTimeout(() => flushing.exit(0), 15);
-        throw new Error('RPC call failed: http://127.0.0.1:8335 socket hang up');
-      },
-      stopTimeoutMs: 500,
-      signalTimeoutMs: 100,
-    }),
-    true
-  );
-  assert.deepEqual(flushing.signals, []);
+  // A socket hang-up while flushing waits out the stop budget instead of hard-killing immediately, even with skipTerminate.
+  for (const skipTerminate of [false, true]) {
+    const flushing = new FakeProcess();
+    assert.equal(
+      await shutdown(flushing, {
+        platform: 'win32',
+        skipTerminate,
+        requestStop: async () => {
+          setTimeout(() => flushing.exit(0), 15);
+          throw new Error('RPC call failed: http://127.0.0.1:8335 socket hang up');
+        },
+        stopTimeoutMs: 500,
+        signalTimeoutMs: 100,
+      }),
+      true
+    );
+    assert.deepEqual(flushing.signals, []);
+  }
 });
 
 test('a throwing proc.kill does not reject shutdownProcess', async () => {

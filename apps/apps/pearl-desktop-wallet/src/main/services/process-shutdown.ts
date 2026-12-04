@@ -110,9 +110,8 @@ async function shutdownProcess(proc: ChildProcess, options: ShutdownOptions): Pr
     return true;
   }
   // A dropped socket after connecting can mean the daemon already began flushing and closed its listener;
-  // wait out the stop budget before escalating so Windows does not TerminateProcess mid-flush.
-  const shouldWaitForStop =
-    stopOutcome === 'delivered' || (stopOutcome === 'connection-dropped' && !options.skipTerminate);
+  // wait out the remaining stop budget before escalating so SIGKILL does not cut off the flush.
+  const shouldWaitForStop = stopOutcome === 'delivered' || stopOutcome === 'connection-dropped';
   if (shouldWaitForStop && (await waitForExit(proc, stopDeadline - Date.now()))) {
     return true;
   }
