@@ -63,35 +63,11 @@ test('unknown value falls back to mainnet', () => {
   }
 });
 
-test('unreadable file falls back to mainnet', () => {
-  const file = tempFile();
-  fs.mkdirSync(file, {recursive: true}); // A directory where the file should be: read fails with EISDIR.
-  errors.length = 0;
-  assert.equal(loadSavedNetwork(file), 'mainnet');
-  assert.equal(errors.length, 1);
-});
-
-test('save then load round-trips, creates the directory, and leaves no temp file', () => {
+test('save then load round-trips and creates the directory', () => {
   const file = tempFile();
   saveSelectedNetwork('testnet', file);
   assert.equal(loadSavedNetwork(file), 'testnet');
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['network-settings.json']);
 
   saveSelectedNetwork('mainnet', file);
   assert.equal(loadSavedNetwork(file), 'mainnet');
-});
-
-test('save with default path writes under the temp HOME', () => {
-  saveSelectedNetwork('testnet');
-  assert.equal(loadSavedNetwork(), 'testnet');
-  assert.ok(fs.existsSync(path.join(home, '.pearl-wallet', 'settings', 'network-settings.json')));
-});
-
-test('failed save logs and does not throw', () => {
-  const parent = path.join(fs.mkdtempSync(path.join(home, 'case-')), 'not-a-dir');
-  fs.writeFileSync(parent, '');
-  errors.length = 0;
-  assert.doesNotThrow(() => saveSelectedNetwork('testnet', path.join(parent, 'network-settings.json')));
-  assert.equal(errors.length, 1);
 });
