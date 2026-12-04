@@ -161,14 +161,17 @@ int xmss_core_sign(const xmss_params *params,
     memcpy(sm + params->sig_bytes, m, mlen);
     *smlen = params->sig_bytes + mlen;
 
-    /* Determine whether this is the last leaf before traversal shifts idx. */
     idx = bytes_to_ull(sk, params->index_bytes);
-    const unsigned long long last_idx = params->full_height == 64
+    unsigned long long last_idx = params->full_height == 64
         ? UINT64_MAX : (1ULL << params->full_height) - 1;
+    /* Reserve all-0xFF for the exhaustion sentinel so it cannot collide with a valid leaf. */
+    if (params->full_height == 8 * params->index_bytes) {
+        last_idx--;
+    }
+    /* Capture before the subtree loop shifts idx to zero. */
     const int is_last_leaf = idx == last_idx;
 
-    /* At height 64, reserve the last index as the exhaustion marker. */
-    if (idx > last_idx || (is_last_leaf && params->full_height == 64)) {
+    if (idx > last_idx) {
         memset(sk, 0xFF, params->index_bytes);
         memset(sk + params->index_bytes, 0, params->sk_bytes - params->index_bytes);
         return -2;
@@ -179,9 +182,10 @@ int xmss_core_sign(const xmss_params *params,
     /*************************************************************************
      * THIS IS WHERE PRODUCTION IMPLEMENTATIONS WOULD UPDATE THE SECRET KEY. *
      *************************************************************************/
-    /* Advance the index when another leaf is available. */
     if (!is_last_leaf) {
         ull_to_bytes(sk, params->index_bytes, idx + 1);
+    } else {
+        memset(sk, 0xFF, params->index_bytes);
     }
 
     /* Compute the digest randomization value. */
@@ -215,9 +219,8 @@ int xmss_core_sign(const xmss_params *params,
         sm += params->tree_height*params->n;
     }
 
-    /* Exhaust and clear the key once the last signature is complete. */
+    /* Zero secret material only after signing finishes reading sk_seed and sk_prf. */
     if (is_last_leaf) {
-        memset(sk, 0xFF, params->index_bytes);
         memset(sk + params->index_bytes, 0, params->sk_bytes - params->index_bytes);
     }
 
