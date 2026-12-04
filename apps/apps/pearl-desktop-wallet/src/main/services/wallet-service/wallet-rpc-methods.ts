@@ -59,8 +59,12 @@ class WalletRpcMethods {
     return this.rpc.call<void>('walletpassphrase', [passphrase, timeout]);
   }
 
-  lockWallet() {
-    return this.rpc.call<void>('walletlock', []);
+  lockWallet(timeoutMs?: number) {
+    return this.rpc.call<void>('walletlock', [], timeoutMs);
+  }
+
+  stopDaemon(timeoutMs: number) {
+    return this.rpc.call<string>('stop', [], timeoutMs);
   }
 
   changeWalletPassphrase(oldPassphrase: string, newPassphrase: string) {
