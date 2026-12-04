@@ -10,6 +10,7 @@ import { WalletProcess } from './wallet-process.ts';
 import { ensureDataDir, removeStaleSetupFiles } from './setup-file.ts';
 import { displayToFs, fsToDisplay } from '../../utils/filename-utils.ts';
 import { getCurrentNetworkConfig, getCurrentNetwork, setCurrentNetwork, getAllNetworks, type Network } from '../config/network-config';
+import { saveSelectedNetwork } from '../config/network-settings';
 import { getCustomPeer, getPeerSettings as getConfigPeerSettings, setCustomPeer, resetToDefaultPeer } from '../config/peer-settings';
 import { randomBytes } from 'crypto';
 
@@ -321,6 +322,7 @@ class ManagerService implements ManagerApi {
 
     // Update network
     setCurrentNetwork(network as Network);
+    saveSelectedNetwork(network as Network);
 
     return { success: true, network };
   }
