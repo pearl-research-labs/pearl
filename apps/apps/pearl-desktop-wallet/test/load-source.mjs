@@ -19,7 +19,10 @@ export function loadSource(mocks = {}) {
     });
     const require = request => {
       if (Object.hasOwn(mocks, request)) return mocks[request];
-      if (request.startsWith('.')) return load(resolve(dirname(filename), `${request}.ts`));
+      if (request.startsWith('.')) {
+        const target = request.endsWith('.ts') ? request : `${request}.ts`;
+        return load(resolve(dirname(filename), target));
+      }
       return createRequire(filename)(request);
     };
     new Function('require', 'module', 'exports', outputText)(require, module, module.exports);

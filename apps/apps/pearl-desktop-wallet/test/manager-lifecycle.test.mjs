@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+
+import {loadSource} from './load-source.mjs';
+
+function createManager() {
+  const {ManagerService} = loadSource({
+    './setup-file.ts': {
+      ensureDataDir: () => {},
+      removeStaleSetupFiles: () => {},
+    },
+    './wallet-service/wallet-service.ts': {WalletService: class {}},
+    './wallet-process.ts': {WalletProcess: class {}},
+    '../../utils/filename-utils.ts': {displayToFs: s => s, fsToDisplay: s => s},
+    '../config/network-config': {
+      getCurrentNetworkConfig: () => ({name: 'mainnet', rpcPort: 8335, dataSubdir: 'mainnet'}),
+      getCurrentNetwork: () => 'mainnet',
+      setCurrentNetwork: () => {},
+      getAllNetworks: () => ['mainnet', 'testnet'],
+    },
+    '../config/peer-settings': {
+      getCustomPeer: () => null,
+      getPeerSettings: () => ({}),
+      setCustomPeer: () => {},
+      resetToDefaultPeer: () => {},
+    },
+  })('src/main/services/manager-service.ts');
+
+  return new ManagerService();
+}
+
+test('lockWallet coalesces concurrent callers, bounds walletlock timeout, and clears currentWallet', async () => {
+  const manager = createManager();
+  const lockTimeouts = [];
+  let stopCalls = 0;
+  let resolveLock;
+
+  manager.currentWallet = {name: 'primary'};
+  manager.walletService = {
+    lockWallet: timeoutMs => {
+      lockTimeouts.push(timeoutMs);
+      return new Promise(resolve => {
+        resolveLock = resolve;
+      });
+    },
+  };
+  manager.walletProcess = {
+    isRunning: () => true,
+    isStopping: () => false,
+    stop: async () => {
+      stopCalls++;
+    },
+  };
+
+  const first = manager.lockWallet();
+  const second = manager.lockWallet();
+  assert.equal(first, second);
+
+  resolveLock();
+  await Promise.all([first, second]);
+
+  assert.equal(lockTimeouts.length, 1);
+  assert.ok(lockTimeouts[0] > 0 && lockTimeouts[0] <= 10_000);
+  assert.equal(stopCalls, 1);
+  assert.equal(manager.getWalletsStats().name, undefined);
+});
+
+test('lockWallet skips walletlock RPC when shutdown is already in flight or daemon is not running', async () => {
+  for (const [isRunning, isStopping] of [
+    [true, true],
+    [false, false],
+  ]) {
+    const manager = createManager();
+    let lockCalls = 0;
+    let stopCalls = 0;
+
+    manager.currentWallet = {name: 'primary'};
+    manager.walletService = {
+      lockWallet: async () => {
+        lockCalls++;
+      },
+    };
+    manager.walletProcess = {
+      isRunning: () => isRunning,
+      isStopping: () => isStopping,
+      stop: async () => {
+        stopCalls++;
+      },
+    };
+
+    await manager.lockWallet();
+    assert.equal(lockCalls, 0);
+    assert.equal(stopCalls, 1);
+    assert.equal(manager.getWalletsStats().name, undefined);
+  }
+});
+
+test('lockWallet still stops the daemon and clears currentWallet when walletlock rejects', async () => {
+  const manager = createManager();
+  let stopCalls = 0;
+
+  manager.currentWallet = {name: 'primary'};
+  manager.walletService = {
+    lockWallet: async () => {
+      throw new Error('RPC timeout');
+    },
+  };
+  manager.walletProcess = {
+    isRunning: () => true,
+    isStopping: () => false,
+    stop: async () => {
+      stopCalls++;
+    },
+  };
+
+  await assert.rejects(manager.lockWallet(), /RPC timeout/);
+  assert.equal(stopCalls, 1);
+  assert.equal(manager.getWalletsStats().name, undefined);
+});
+
+test('forceLockWallet delegates with force=true and clears currentWallet even if stop rejects', async () => {
+  const manager = createManager();
+  const stopOptions = [];
+
+  manager.currentWallet = {name: 'primary'};
+  manager.walletProcess = {
+    stop: async options => {
+      stopOptions.push(options);
+      throw new Error('stop error');
+    },
+  };
+
+  await assert.rejects(manager.forceLockWallet(), /stop error/);
+  assert.deepEqual(stopOptions, [{force: true}]);
+  assert.equal(manager.getWalletsStats().name, undefined);
+});
