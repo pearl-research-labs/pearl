@@ -1357,9 +1357,7 @@ func WithUtxoFilter(allowUtxo func(utxo wtxmgr.Credit) bool) TxCreateOption {
 // at least minconf confirmations spending to any number of address/amount
 // pairs. Only unspent outputs belonging to the given key scope and account will
 // be selected, unless a key scope is not specified. In that case, inputs from all
-// accounts may be selected, no matter what key scope they belong to. This is
-// done to handle the default account case, where a user wants to fund a PSBT
-// with inputs regardless of their type. Change and an
+// accounts may be selected, no matter what key scope they belong to. Change and an
 // appropriate transaction fee are automatically included, if necessary. All
 // transaction creation through this function is serialized to prevent the
 // creation of many transactions which spend the same outputs.
@@ -2826,10 +2824,9 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 
 // SendOutputs creates and sends payment transactions. Coin selection is performed by the wallet, choosing inputs that
 // belong to the given key scope and account, unless a key scope is not specified. In that case, inputs from accounts
-// matching the account number provided across all key scopes may be selected. This is done to handle the default
-// account case, where a user wants to fund a PSBT with inputs regardless of their type. It
-// returns the transaction upon success. Under SPV, success means the payment is retained as pending, even if peers
-// reject it. Rebroadcast that transaction by txid instead of creating a retry.
+// matching the account number provided across all key scopes may be selected. It returns the transaction upon
+// success. Under SPV, success means the payment is retained as pending, even if peers reject it. Rebroadcast that
+// transaction by txid instead of creating a retry.
 func (w *Wallet) SendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope, account uint32, minconf int32,
 	satPerKb btcutil.Amount, coinSelectionStrategy CoinSelectionStrategy) (*wire.MsgTx, error) {
 
