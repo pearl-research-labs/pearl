@@ -19,7 +19,6 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +35,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/database"
 	"github.com/pearl-research-labs/pearl/node/mempool"
+	"github.com/pearl-research-labs/pearl/node/metrics"
 	"github.com/pearl-research-labs/pearl/node/mining"
 	"github.com/pearl-research-labs/pearl/node/mining/cpuminer"
 	"github.com/pearl-research-labs/pearl/node/peer"
@@ -74,11 +74,23 @@ const (
 	gbtRegenerateSeconds = 60
 
 	// maxProtocolVersion is the max protocol version the server supports.
-	maxProtocolVersion = 1
+	maxProtocolVersion = wire.ProtocolVersion
 
 	// defaultMaxFeeRate is the default value to use(0.1 PRL/kvB) when the
 	// `MaxFee` field is not set when calling `testmempoolaccept`.
 	defaultMaxFeeRate = 0.1
+
+	// defaultSearchRawTransactionsCount is used when the client omits
+	// count. Must match SearchRawTransactionsCmd's jsonrpcdefault.
+	defaultSearchRawTransactionsCount = 100
+
+	// maxSearchRawTransactionsCount is the maximum allowed count for
+	// searchrawtransactions. Larger values are rejected.
+	maxSearchRawTransactionsCount = 10000
+
+	// maxRequestSize is the largest JSON-RPC request body size.
+	// larger values are rejected (enough to hold roughly two blocks).
+	maxRequestSize = 4 * wire.MaxBlockPayload
 )
 
 var (
@@ -283,11 +295,7 @@ var rpcLimited = map[string]struct{}{
 	"getrawmempool":         {},
 	"getrawtransaction":     {},
 	"gettxout":              {},
-	"invalidateblock":       {},
-	"reconsiderblock":       {},
 	"searchrawtransactions": {},
-	"sendrawtransaction":    {},
-	"submitblock":           {},
 	"uptime":                {},
 	"validateaddress":       {},
 	"verifymessage":         {},
@@ -638,7 +646,7 @@ func createVinList(mtx *wire.MsgTx) []btcjson.Vin {
 		txIn := mtx.TxIn[0]
 		vinList[0].Coinbase = hex.EncodeToString(txIn.SignatureScript)
 		vinList[0].Sequence = txIn.Sequence
-		vinList[0].Witness = txIn.Witness.ToHexStrings()
+		vinList[0].Witness = txIn.DecodeWitness().ToHexStrings()
 		return vinList
 	}
 
@@ -658,7 +666,7 @@ func createVinList(mtx *wire.MsgTx) []btcjson.Vin {
 		}
 
 		if mtx.HasWitness() {
-			vinEntry.Witness = txIn.Witness.ToHexStrings()
+			vinEntry.Witness = txIn.DecodeWitness().ToHexStrings()
 		}
 	}
 
@@ -667,8 +675,8 @@ func createVinList(mtx *wire.MsgTx) []btcjson.Vin {
 
 // createVoutList returns a slice of JSON objects for the outputs of the passed
 // transaction.
-func createVoutList(mtx *wire.MsgTx, chainParams *chaincfg.Params, filterAddrMap map[string]struct{}) []btcjson.Vout {
-	voutList := make([]btcjson.Vout, 0, len(mtx.TxOut))
+func createVoutList(mtx *wire.MsgTx, chainParams *chaincfg.Params, filterAddrMap map[string]struct{}) []rpcVout {
+	voutList := make([]rpcVout, 0, len(mtx.TxOut))
 	for i, v := range mtx.TxOut {
 		// The disassembled string will contain [error] inline if the
 		// script doesn't fully parse, so ignore the error here.
@@ -702,9 +710,9 @@ func createVoutList(mtx *wire.MsgTx, chainParams *chaincfg.Params, filterAddrMap
 			continue
 		}
 
-		var vout btcjson.Vout
+		var vout rpcVout
 		vout.N = uint32(i)
-		vout.Value = btcutil.Amount(v.Value).ToPRL()
+		vout.Value = rpcAmount(v.Value)
 		vout.ScriptPubKey.Addresses = encodedAddrs
 		vout.ScriptPubKey.Asm = disbuf
 		vout.ScriptPubKey.Hex = hex.EncodeToString(v.PkScript)
@@ -728,23 +736,25 @@ func createVoutList(mtx *wire.MsgTx, chainParams *chaincfg.Params, filterAddrMap
 // to a raw transaction JSON object.
 func createTxRawResult(chainParams *chaincfg.Params, mtx *wire.MsgTx,
 	txHash string, blkHeader *wire.BlockHeader, blkHash string,
-	blkHeight int32, chainHeight int32) (*btcjson.TxRawResult, error) {
+	blkHeight int32, chainHeight int32) (*rpcTxRawResult, error) {
 
 	mtxHex, err := messageToHex(mtx)
 	if err != nil {
 		return nil, err
 	}
 
-	txReply := &btcjson.TxRawResult{
-		Hex:      mtxHex,
-		Txid:     txHash,
-		Hash:     mtx.WitnessHash().String(),
-		Size:     int32(mtx.SerializeSize()),
-		Vsize:    int32(blockchain.GetTransactionVsize(btcutil.NewTx(mtx))),
-		Vin:      createVinList(mtx),
-		Vout:     createVoutList(mtx, chainParams, nil),
-		Version:  uint32(mtx.Version),
-		LockTime: mtx.LockTime,
+	txReply := &rpcTxRawResult{
+		TxRawResult: btcjson.TxRawResult{
+			Hex:      mtxHex,
+			Txid:     txHash,
+			Hash:     mtx.WitnessHash().String(),
+			Size:     int32(mtx.SerializeSize()),
+			Vsize:    int32(blockchain.GetTransactionVsize(btcutil.NewTx(mtx))),
+			Vin:      createVinList(mtx),
+			Version:  uint32(mtx.Version),
+			LockTime: mtx.LockTime,
+		},
+		Vout: createVoutList(mtx, chainParams, nil),
 	}
 
 	if blkHeader != nil {
@@ -771,22 +781,24 @@ func handleDecodeRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan 
 	if err != nil {
 		return nil, rpcDecodeHexError(hexStr)
 	}
-	var mtx wire.MsgTx
-	err = mtx.Deserialize(bytes.NewReader(serializedTx))
+	tx, err := btcutil.NewTxFromBytes(serializedTx)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
 			Message: "TX decode failed: " + err.Error(),
 		}
 	}
+	mtx := tx.MsgTx()
 
 	// Create and return the result.
-	txReply := btcjson.TxRawDecodeResult{
-		Txid:     mtx.TxHash().String(),
-		Version:  mtx.Version,
-		Locktime: mtx.LockTime,
-		Vin:      createVinList(&mtx),
-		Vout:     createVoutList(&mtx, s.cfg.ChainParams, nil),
+	txReply := rpcTxRawDecodeResult{
+		TxRawDecodeResult: btcjson.TxRawDecodeResult{
+			Txid:     mtx.TxHash().String(),
+			Version:  mtx.Version,
+			Locktime: mtx.LockTime,
+			Vin:      createVinList(mtx),
+		},
+		Vout: createVoutList(mtx, s.cfg.ChainParams, nil),
 	}
 	return txReply, nil
 }
@@ -1063,18 +1075,20 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 			Message: "Block not found",
 		}
 	}
-	// If verbosity is 0, return the serialized block as a hex encoded string.
-	if c.Verbosity != nil && *c.Verbosity == 0 {
-		return hex.EncodeToString(blkBytes), nil
-	}
-
-	// Otherwise, generate the JSON object and return it.
-
-	// Deserialize the block.
-	blk, err := btcutil.NewBlockFromBytes(blkBytes)
+	blk, err := blockchain.DBBlockFromBytes(blkBytes, *hash)
 	if err != nil {
 		context := "Failed to deserialize block"
 		return nil, internalRPCError(err.Error(), context)
+	}
+	blkBytes, err = blk.Bytes()
+	if err != nil {
+		context := "Failed to serialize block"
+		return nil, internalRPCError(err.Error(), context)
+	}
+
+	// If verbosity is 0, return the serialized block as a hex encoded string.
+	if c.Verbosity != nil && *c.Verbosity == 0 {
+		return hex.EncodeToString(blkBytes), nil
 	}
 
 	// Get the block height from chain.
@@ -1099,21 +1113,24 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 
 	params := s.cfg.ChainParams
 	blockHeader := blk.MsgBlock().BlockHeader()
-	blockReply := btcjson.GetBlockVerboseResult{
-		Hash:          c.Hash,
-		Version:       blockHeader.Version,
-		VersionHex:    fmt.Sprintf("%08x", blockHeader.Version),
-		MerkleRoot:    blockHeader.MerkleRoot.String(),
-		PreviousHash:  blockHeader.PrevBlock.String(),
-		Time:          blockHeader.Timestamp.Unix(),
-		Confirmations: int64(1 + best.Height - blockHeight),
-		Height:        int64(blockHeight),
-		Size:          int32(len(blkBytes)),
-		Vsize:         int32(blockchain.GetBlockVsize(blk)),
-		StrippedSize:  int32(blk.MsgBlock().SerializeSizeStripped()),
-		Bits:          strconv.FormatInt(int64(blockHeader.Bits), 16),
-		Difficulty:    getDifficultyRatio(blockHeader.Bits, params),
-		NextHash:      nextHashString,
+	blockReply := rpcGetBlockVerboseResult{
+		GetBlockVerboseResult: btcjson.GetBlockVerboseResult{
+			Hash:            c.Hash,
+			Version:         blockHeader.Version,
+			VersionHex:      fmt.Sprintf("%08x", blockHeader.Version),
+			MerkleRoot:      blockHeader.MerkleRoot.String(),
+			PreviousHash:    blockHeader.PrevBlock.String(),
+			Time:            blockHeader.Timestamp.Unix(),
+			Confirmations:   int64(1 + best.Height - blockHeight),
+			Height:          int64(blockHeight),
+			Size:            int32(len(blkBytes)),
+			Vsize:           int32(blockchain.GetBlockVsize(blk)),
+			StrippedSize:    int32(blk.MsgBlock().SerializeSizeStripped()),
+			Bits:            strconv.FormatInt(int64(blockHeader.Bits), 16),
+			Difficulty:      getDifficultyRatio(blockHeader.Bits, params),
+			NextHash:        nextHashString,
+			ProofCommitment: blockHeader.ProofCommitment.String(),
+		},
 	}
 
 	if *c.Verbosity == 1 {
@@ -1126,7 +1143,7 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		blockReply.Tx = txNames
 	} else {
 		txns := blk.Transactions()
-		rawTxns := make([]btcjson.TxRawResult, len(txns))
+		rawTxns := make([]rpcTxRawResult, len(txns))
 		for i, tx := range txns {
 			rawTxn, err := createTxRawResult(params, tx.MsgTx(),
 				tx.Hash().String(), blockHeader, hash.String(),
@@ -1353,17 +1370,18 @@ func handleGetBlockHeader(s *rpcServer, cmd interface{}, closeChan <-chan struct
 
 	params := s.cfg.ChainParams
 	blockHeaderReply := btcjson.GetBlockHeaderVerboseResult{
-		Hash:          c.Hash,
-		Confirmations: int64(1 + best.Height - blockHeight),
-		Height:        blockHeight,
-		Version:       blockHeader.Version,
-		VersionHex:    fmt.Sprintf("%08x", blockHeader.Version),
-		MerkleRoot:    blockHeader.MerkleRoot.String(),
-		NextHash:      nextHashString,
-		PreviousHash:  blockHeader.PrevBlock.String(),
-		Time:          blockHeader.Timestamp.Unix(),
-		Bits:          strconv.FormatInt(int64(blockHeader.Bits), 16),
-		Difficulty:    getDifficultyRatio(blockHeader.Bits, params),
+		Hash:            c.Hash,
+		Confirmations:   int64(1 + best.Height - blockHeight),
+		Height:          blockHeight,
+		Version:         blockHeader.Version,
+		VersionHex:      fmt.Sprintf("%08x", blockHeader.Version),
+		MerkleRoot:      blockHeader.MerkleRoot.String(),
+		NextHash:        nextHashString,
+		PreviousHash:    blockHeader.PrevBlock.String(),
+		Time:            blockHeader.Timestamp.Unix(),
+		Bits:            strconv.FormatInt(int64(blockHeader.Bits), 16),
+		Difficulty:      getDifficultyRatio(blockHeader.Bits, params),
+		ProofCommitment: blockHeader.ProofCommitment.String(),
 	}
 	return blockHeaderReply, nil
 }
@@ -1745,6 +1763,14 @@ func (state *gbtWorkState) blockTemplateResult(useCoinbaseValue bool, submitOld 
 	if cert := msgBlock.BlockCertificate(); cert != nil {
 		reply.RequiredCertVersion = uint32(cert.Version())
 	}
+	for i := range template.AncestorHeaders {
+		var buf bytes.Buffer
+		if err := template.AncestorHeaders[i].Serialize(&buf); err != nil {
+			context := "Failed to serialize ancestor header"
+			return nil, internalRPCError(err.Error(), context)
+		}
+		reply.AncestorHeaders = append(reply.AncestorHeaders, hex.EncodeToString(buf.Bytes()))
+	}
 	// SegWit is always active; include the witness commitment in the GBT result.
 	if template.WitnessCommitment != nil {
 		reply.DefaultWitnessCommitment = hex.EncodeToString(template.WitnessCommitment)
@@ -2095,14 +2121,13 @@ func handleGetBlockTemplateProposal(s *rpcServer, request *btcjson.TemplateReque
 				"hexadecimal string (not %q)", hexData),
 		}
 	}
-	var msgBlock wire.MsgBlock
-	if err := msgBlock.Deserialize(bytes.NewReader(dataBytes)); err != nil {
+	block, err := btcutil.NewBlockFromBytes(dataBytes)
+	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
 			Message: "Block decode failed: " + err.Error(),
 		}
 	}
-	block := btcutil.NewBlock(&msgBlock)
 
 	// Ensure the block is building from the expected previous block.
 	expectedPrevHash := s.cfg.Chain.BestSnapshot().Hash
@@ -2913,19 +2938,21 @@ func handleGetTxOut(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		address = addresses[0]
 	}
 
-	txOutReply := &btcjson.GetTxOutResult{
-		BestBlock:     bestBlockHash,
-		Confirmations: int64(confirmations),
-		Value:         btcutil.Amount(value).ToPRL(),
-		ScriptPubKey: btcjson.ScriptPubKeyResult{
-			Asm:       disbuf,
-			Hex:       hex.EncodeToString(pkScript),
-			ReqSigs:   int32(reqSigs),
-			Type:      scriptClass.String(),
-			Address:   address,
-			Addresses: addresses,
+	txOutReply := &rpcGetTxOutResult{
+		Value: rpcAmount(value),
+		GetTxOutResult: btcjson.GetTxOutResult{
+			BestBlock:     bestBlockHash,
+			Confirmations: int64(confirmations),
+			ScriptPubKey: btcjson.ScriptPubKeyResult{
+				Asm:       disbuf,
+				Hex:       hex.EncodeToString(pkScript),
+				ReqSigs:   int32(reqSigs),
+				Type:      scriptClass.String(),
+				Address:   address,
+				Addresses: addresses,
+			},
+			Coinbase: isCoinbase,
 		},
-		Coinbase: isCoinbase,
 	}
 
 	return txOutReply, nil
@@ -3081,7 +3108,8 @@ func fetchInputTxos(s *rpcServer, tx *wire.MsgTx) (map[wire.OutPoint]wire.TxOut,
 
 // createVinListPrevOut returns a slice of JSON objects for the inputs of the
 // passed transaction.
-func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.Params, vinExtra bool, filterAddrMap map[string]struct{}) ([]btcjson.VinPrevOut, error) {
+func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.Params,
+	vinExtra bool, filterAddrMap map[string]struct{}) ([]rpcVinPrevOut, error) {
 	// Coinbase transactions only have a single txin by definition.
 	if blockchain.IsCoinBaseTx(mtx) {
 		// Only include the transaction if the filter map is empty
@@ -3092,14 +3120,14 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 		}
 
 		txIn := mtx.TxIn[0]
-		vinList := make([]btcjson.VinPrevOut, 1)
+		vinList := make([]rpcVinPrevOut, 1)
 		vinList[0].Coinbase = hex.EncodeToString(txIn.SignatureScript)
 		vinList[0].Sequence = txIn.Sequence
 		return vinList, nil
 	}
 
 	// Use a dynamically sized list to accommodate the address filter.
-	vinList := make([]btcjson.VinPrevOut, 0, len(mtx.TxIn))
+	vinList := make([]rpcVinPrevOut, 0, len(mtx.TxIn))
 
 	// Lookup all of the referenced transaction outputs needed to populate
 	// the previous output information if requested.
@@ -3122,7 +3150,7 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 		// previous output details which will be added later if
 		// requested and available.
 		prevOut := &txIn.PreviousOutPoint
-		vinEntry := btcjson.VinPrevOut{
+		vinEntry := rpcVinPrevOut{
 			Txid:     prevOut.Hash.String(),
 			Vout:     prevOut.Index,
 			Sequence: txIn.Sequence,
@@ -3132,8 +3160,8 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 			},
 		}
 
-		if len(txIn.Witness) != 0 {
-			vinEntry.Witness = txIn.Witness.ToHexStrings()
+		if txIn.HasWitness() {
+			vinEntry.Witness = txIn.DecodeWitness().ToHexStrings()
 		}
 
 		// Add the entry to the list now if it already passed the filter
@@ -3190,9 +3218,9 @@ func createVinListPrevOut(s *rpcServer, mtx *wire.MsgTx, chainParams *chaincfg.P
 		// requested.
 		if vinExtra {
 			vinListEntry := &vinList[len(vinList)-1]
-			vinListEntry.PrevOut = &btcjson.PrevOut{
-				Addresses: encodedAddrs,
-				Value:     btcutil.Amount(originTxOut.Value).ToPRL(),
+			vinListEntry.PrevOut = &rpcPrevOut{
+				PrevOut: btcjson.PrevOut{Addresses: encodedAddrs},
+				Value:   rpcAmount(originTxOut.Value),
 			}
 		}
 	}
@@ -3240,6 +3268,23 @@ func handleReconsiderBlock(s *rpcServer, cmd interface{}, closeChan <-chan struc
 
 // handleSearchRawTransactions implements the searchrawtransactions command.
 func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (interface{}, error) {
+	c := cmd.(*btcjson.SearchRawTransactionsCmd)
+
+	numRequested := defaultSearchRawTransactionsCount
+	if c.Count != nil {
+		numRequested = *c.Count
+	}
+	if numRequested > maxSearchRawTransactionsCount {
+		return nil, &btcjson.RPCError{
+			Code: btcjson.ErrRPCInvalidParameter,
+			Message: fmt.Sprintf("Count exceeds maximum allowed (%d)",
+				maxSearchRawTransactionsCount),
+		}
+	}
+	if numRequested < 0 {
+		numRequested = 1
+	}
+
 	// Respond with an error if the address index is not enabled.
 	addrIndex := s.cfg.AddrIndex
 	if addrIndex == nil {
@@ -3251,7 +3296,6 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 
 	// Override the flag for including extra previous output information in
 	// each input if needed.
-	c := cmd.(*btcjson.SearchRawTransactionsCmd)
 	vinExtra := false
 	if c.VinExtra != nil {
 		vinExtra = *c.VinExtra != 0
@@ -3278,16 +3322,6 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 		}
 	}
 
-	// Override the default number of requested entries if needed.  Also,
-	// just return now if the number of requested entries is zero to avoid
-	// extra work.
-	numRequested := 100
-	if c.Count != nil {
-		numRequested = *c.Count
-		if numRequested < 0 {
-			numRequested = 1
-		}
-	}
 	if numRequested == 0 {
 		return nil, nil
 	}
@@ -3426,7 +3460,7 @@ func handleSearchRawTransactions(s *rpcServer, cmd interface{}, closeChan <-chan
 
 	// The verbose flag is set, so generate the JSON object and return it.
 	best := s.cfg.Chain.BestSnapshot()
-	srtList := make([]btcjson.SearchRawTransactionsResult, len(addressTxns))
+	srtList := make([]rpcSearchRawTransactionsResult, len(addressTxns))
 	for i := range addressTxns {
 		// The deserialized transaction is needed, so deserialize the
 		// retrieved transaction if it's in serialized form (which will
@@ -3514,8 +3548,7 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 	if err != nil {
 		return nil, rpcDecodeHexError(hexStr)
 	}
-	var msgTx wire.MsgTx
-	err = msgTx.Deserialize(bytes.NewReader(serializedTx))
+	tx, err := btcutil.NewTxFromBytes(serializedTx)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCDeserialization,
@@ -3524,9 +3557,12 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 	}
 
 	// Use 0 for the tag to represent local node.
-	tx := btcutil.NewTx(&msgTx)
+	start := time.Now()
 	acceptedTxs, err := s.cfg.TxMemPool.ProcessTransaction(tx, false, false, 0)
 	if err != nil {
+		rejectCode, _ := mempool.ErrToRejectErr(err)
+		metrics.RecordTxRejected(rejectCode)
+
 		// When the error is a rule error, it means the transaction was
 		// simply rejected as opposed to something actually going wrong,
 		// so log it as such. Otherwise, something really did go wrong,
@@ -3585,6 +3621,7 @@ func handleSendRawTransaction(s *rpcServer, cmd interface{}, closeChan <-chan st
 			tx.Hash())
 		return nil, internalRPCError(errStr, "")
 	}
+	metrics.RecordTxProcessed(time.Since(start))
 
 	// Generate and relay inventory vectors for all newly accepted
 	// transactions into the memory pool due to the original being
@@ -4043,8 +4080,8 @@ type rpcServer struct {
 	started                int32
 	shutdown               int32
 	cfg                    rpcserverConfig
-	authsha                [sha256.Size]byte
-	limitauthsha           [sha256.Size]byte
+	adminCredHash          [sha256.Size]byte
+	limitCredHash          [sha256.Size]byte
 	ntfnMgr                *wsNotificationManager
 	numClients             int32
 	statusLines            map[int]string
@@ -4200,35 +4237,42 @@ func (s *rpcServer) decrementClients() {
 // of the server (true) or whether the user is limited (false). The second is
 // always false if the first is.
 func (s *rpcServer) checkAuth(r *http.Request, require bool) (bool, bool, error) {
-	authhdr := r.Header["Authorization"]
-	if len(authhdr) <= 0 {
+	user, pass, ok := r.BasicAuth()
+	if !ok {
 		if require {
 			rpcsLog.Warnf("RPC authentication failure from %s",
 				r.RemoteAddr)
+			metrics.RecordRPCAuthFailure()
 			return false, false, errors.New("auth failure")
 		}
 
 		return false, false, nil
 	}
 
-	authsha := sha256.Sum256([]byte(authhdr[0]))
-
-	// Check for limited auth first as in environments with limited users, those
-	// are probably expected to have a higher volume of calls
-	limitcmp := subtle.ConstantTimeCompare(authsha[:], s.limitauthsha[:])
-	if limitcmp == 1 {
-		return true, false, nil
+	authenticated, isAdmin := s.checkCredentials(user, pass)
+	if !authenticated {
+		rpcsLog.Warnf("RPC authentication failure from %s", r.RemoteAddr)
+		metrics.RecordRPCAuthFailure()
+		return false, false, errors.New("auth failure")
 	}
 
-	// Check for admin-level auth
-	cmp := subtle.ConstantTimeCompare(authsha[:], s.authsha[:])
-	if cmp == 1 {
-		return true, true, nil
-	}
+	return true, isAdmin, nil
+}
 
-	// Request's auth doesn't match either user
-	rpcsLog.Warnf("RPC authentication failure from %s", r.RemoteAddr)
-	return false, false, errors.New("auth failure")
+// checkCredentials reports whether the supplied username and passphrase match
+// the configured admin or limited RPC credentials.  The second return value is
+// true only for the admin user.  Each comparison is constant time.
+func (s *rpcServer) checkCredentials(user, pass string) (authenticated, isAdmin bool) {
+	h := sha256.Sum256([]byte(user + ":" + pass))
+	// Check limited credentials first: in high-traffic deployments limited
+	// users typically issue more requests than admins.
+	if subtle.ConstantTimeCompare(h[:], s.limitCredHash[:]) == 1 {
+		return true, false
+	}
+	if subtle.ConstantTimeCompare(h[:], s.adminCredHash[:]) == 1 {
+		return true, true
+	}
+	return false, false
 }
 
 // parsedRPCCmd represents a JSON-RPC request object that has been parsed into
@@ -4242,29 +4286,36 @@ type parsedRPCCmd struct {
 	err     *btcjson.RPCError
 }
 
+// rpcHandlerForMethod returns the handler for the given JSON-RPC method, or nil
+// if the method is not registered.
+func rpcHandlerForMethod(method string) commandHandler {
+	if handler, ok := rpcHandlers[method]; ok {
+		return handler
+	}
+	if _, ok := rpcAskWallet[method]; ok {
+		return handleAskWallet
+	}
+	if _, ok := rpcUnimplemented[method]; ok {
+		return handleUnimplemented
+	}
+	return nil
+}
+
 // standardCmdResult checks that a parsed command is a standard JSON-RPC
 // command and runs the appropriate handler to reply to the command.  Any
 // commands which are not recognized or not implemented will return an error
 // suitable for use in replies.
 func (s *rpcServer) standardCmdResult(cmd *parsedRPCCmd, closeChan <-chan struct{}) (interface{}, error) {
-	handler, ok := rpcHandlers[cmd.method]
-	if ok {
-		goto handled
+	handler := rpcHandlerForMethod(cmd.method)
+	if handler == nil {
+		metrics.RecordRPCMethodNotFound(cmd.method)
+		return nil, btcjson.ErrRPCMethodNotFound
 	}
-	_, ok = rpcAskWallet[cmd.method]
-	if ok {
-		handler = handleAskWallet
-		goto handled
-	}
-	_, ok = rpcUnimplemented[cmd.method]
-	if ok {
-		handler = handleUnimplemented
-		goto handled
-	}
-	return nil, btcjson.ErrRPCMethodNotFound
-handled:
 
-	return handler(s, cmd.cmd, closeChan)
+	start := time.Now()
+	res, err := handler(s, cmd.cmd, closeChan)
+	metrics.RecordRPCRequest(cmd.method, time.Since(start), err)
+	return res, err
 }
 
 // parseCmd parses a JSON-RPC request object into known concrete command.  The
@@ -4355,6 +4406,11 @@ func (s *rpcServer) processRequest(request *btcjson.Request, isAdmin bool, close
 		parsedCmd := parseCmd(request)
 		if parsedCmd.err != nil {
 			jsonErr = parsedCmd.err
+			// Record metric for method not found errors that happen
+			// during parsing (e.g., unregistered methods).
+			if jsonErr == btcjson.ErrRPCMethodNotFound {
+				metrics.RecordRPCMethodNotFound(request.Method)
+			}
 		} else {
 			result, err = s.standardCmdResult(parsedCmd,
 				closeChan)
@@ -4386,13 +4442,20 @@ func (s *rpcServer) jsonRPCRead(w http.ResponseWriter, r *http.Request, isAdmin 
 		return
 	}
 
-	// Read and close the JSON-RPC request body from the caller.
-	body, err := io.ReadAll(r.Body)
-	r.Body.Close()
+	limitedBody := http.MaxBytesReader(w, r.Body, maxRequestSize)
+
+	body, err := io.ReadAll(limitedBody)
+	limitedBody.Close()
+
 	if err != nil {
 		errCode := http.StatusBadRequest
-		http.Error(w, fmt.Sprintf("%d error reading JSON message: %v",
-			errCode, err), errCode)
+
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			errCode = http.StatusRequestEntityTooLarge
+		}
+
+		http.Error(w, fmt.Sprintf("%d error reading JSON message: %v", errCode, err), errCode)
 		return
 	}
 
@@ -4699,30 +4762,6 @@ func (s *rpcServer) Start() {
 	s.ntfnMgr.Start()
 }
 
-// genCertPair generates a key/cert pair to the paths provided.
-func genCertPair(certFile, keyFile string) error {
-	rpcsLog.Infof("Generating TLS certificates...")
-
-	org := "pearld autogenerated cert"
-	validUntil := time.Now().Add(10 * 365 * 24 * time.Hour)
-	cert, key, err := btcutil.NewTLSCertPair(org, validUntil, nil)
-	if err != nil {
-		return err
-	}
-
-	// Write cert and key files.
-	if err = os.WriteFile(certFile, cert, 0666); err != nil {
-		return err
-	}
-	if err = os.WriteFile(keyFile, key, 0600); err != nil {
-		os.Remove(certFile)
-		return err
-	}
-
-	rpcsLog.Infof("Done generating TLS certificates")
-	return nil
-}
-
 // rpcserverPeer represents a peer for use with the RPC server.
 //
 // The interface contract requires that all of these methods are safe for
@@ -4899,14 +4938,10 @@ func newRPCServer(config *rpcserverConfig) (*rpcServer, error) {
 		quit:                   make(chan int),
 	}
 	if cfg.RPCUser != "" && cfg.RPCPass != "" {
-		login := cfg.RPCUser + ":" + cfg.RPCPass
-		auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(login))
-		rpc.authsha = sha256.Sum256([]byte(auth))
+		rpc.adminCredHash = sha256.Sum256([]byte(cfg.RPCUser + ":" + cfg.RPCPass))
 	}
 	if cfg.RPCLimitUser != "" && cfg.RPCLimitPass != "" {
-		login := cfg.RPCLimitUser + ":" + cfg.RPCLimitPass
-		auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(login))
-		rpc.limitauthsha = sha256.Sum256([]byte(auth))
+		rpc.limitCredHash = sha256.Sum256([]byte(cfg.RPCLimitUser + ":" + cfg.RPCLimitPass))
 	}
 	rpc.ntfnMgr = newWsNotificationManager(&rpc)
 	rpc.cfg.Chain.Subscribe(rpc.handleBlockchainNotification)
@@ -4955,4 +4990,21 @@ func (s *rpcServer) handleBlockchainNotification(notification *blockchain.Notifi
 func init() {
 	rpcHandlers = rpcHandlersBeforeInit
 	rand.Seed(time.Now().UnixNano())
+
+	knownMethods := make([]string, 0, len(rpcHandlers)+len(rpcAskWallet)+len(rpcUnimplemented)+
+		len(wsHandlersBeforeInit))
+	for m := range rpcHandlers {
+		knownMethods = append(knownMethods, m)
+	}
+	for m := range rpcAskWallet {
+		knownMethods = append(knownMethods, m)
+	}
+	for m := range rpcUnimplemented {
+		knownMethods = append(knownMethods, m)
+	}
+	// wsHandlers is assigned by rpcwebsocket.go's init, which may not have run yet.
+	for m := range wsHandlersBeforeInit {
+		knownMethods = append(knownMethods, m)
+	}
+	metrics.InitKnownRPCMethods(knownMethods)
 }

@@ -10,7 +10,6 @@ function registerWindowIpc(was: WindowService) {
   ipcMain.handle('window-maximize', () => was.maximizeWindow());
   ipcMain.handle('window-close', () => was.closeWindow());
   ipcMain.handle('window-is-maximized', () => was.isMaximized());
-  ipcMain.handle('open-external', (_, url: string) => was.openExternal(url));
 }
 
 export {registerWindowIpc};

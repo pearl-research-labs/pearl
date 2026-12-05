@@ -1,61 +1,21 @@
-//! C-compatible structs and utilities for Go FFI.
+//! C-compatible structs and utilities for Go FFI, shared by every version module.
 
-use anyhow::Result;
 use std::os::raw::c_char;
 use std::panic::AssertUnwindSafe;
 use std::slice;
-use std::sync::Mutex;
 
-use zk_pow::api::proof::{MiningConfiguration, PublicProofParams};
-use zk_pow::circuit::pearl_circuit::{PearlRecursion, RecursionCircuit};
+use anyhow::Result;
+use zk_pow::v2::api::proof::PublicProofParams;
+use zk_pow::v4::api::public_params::PublicParams;
 
-/// Size of reserved field in MiningConfiguration (exported to C header).
-pub const MINING_CONFIG_RESERVED_SIZE: usize = 32;
-
-/// Size of serialized MiningConfiguration in bytes (exported to C header).
-/// Note: IncompleteBlockHeader (76) + MiningConfiguration (52) = 128 bytes = 2 blake3 blocks.
-pub const MINING_CONFIG_SERIALIZED_SIZE: usize = 52;
+/// The C-facing block header (the v2 struct) that every version's header-taking entry point accepts.
+pub use zk_pow::v2::api::proof::IncompleteBlockHeader;
 
 /// Maximum size of the error message buffer passed from Go (exported to C header).
 pub const ERROR_MSG_MAX_SIZE: usize = 128;
 
 /// Maximum size of a serialized ZK proof blob (excluding IncompleteBlockHeader and MiningConfiguration, including everything else).
-pub const MAX_ZK_PROOF_SIZE: usize = 60000;
-
-// Compile-time assertions to ensure constants stay in sync
-const _: () = assert!(MINING_CONFIG_RESERVED_SIZE == MiningConfiguration::RESERVED_SIZE);
-const _: () = assert!(MINING_CONFIG_SERIALIZED_SIZE == MiningConfiguration::SERIALIZED_SIZE);
-
-type CircuitCache = <PearlRecursion as RecursionCircuit>::CircuitCache;
-type V1CircuitCache = zk_pow::v1::circuit::circuit_utils::CircuitCache;
-
-lazy_static::lazy_static! {
-    /// Global circuit cache shared across Go FFI functions (verify and prove).
-    /// Protected by a Mutex for thread-safe access from multiple Go goroutines.
-    pub static ref CIRCUIT_CACHE: Mutex<CircuitCache> = {
-        use zk_pow::circuit::embedded_cache;
-        Mutex::new(CircuitCache::from_bytes(embedded_cache::CACHE_DATA)
-            .expect("V2 circuit cache is missing or corrupt; cannot verify proofs"))
-    };
-
-    /// V1 circuit cache for verifying version-1 (master-format) proofs.
-    pub static ref V1_CIRCUIT_CACHE: Mutex<V1CircuitCache> = {
-        use zk_pow::v1::embedded_cache;
-        Mutex::new(V1CircuitCache::from_bytes(embedded_cache::CACHE_DATA)
-            .expect("V1 circuit cache is missing or corrupt; cannot verify V1 proofs"))
-    };
-}
-
-/// Acquires the circuit cache. Recovers from poisoned mutex if a prior panic occurred.
-/// The cache data is still valid for verifier after a panic, since the CircuitCache is read only.
-pub(crate) fn acquire_cache() -> std::sync::MutexGuard<'static, CircuitCache> {
-    CIRCUIT_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Acquires the V1 circuit cache for version-1 proof verification.
-pub(crate) fn acquire_v1_cache() -> std::sync::MutexGuard<'static, V1CircuitCache> {
-    V1_CIRCUIT_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+pub const MAX_ZK_PROOF_SIZE: usize = 62000;
 
 /// Catches panics from a closure and returns Ok(result) or Err(panic_message).
 /// The closure is wrapped in AssertUnwindSafe internally.
@@ -74,13 +34,20 @@ where
     })
 }
 
-/// Size of the committed public data in bytes for a standard (non-MoE) ZK proof (exported to C header).
-pub const PUBLICDATA_SIZE: usize = 164;
-const _: () = assert!(PUBLICDATA_SIZE == PublicProofParams::WIRE_SIZE);
-
-/// Maximum `public_data` buffer length, sized for largest MoE proofs (exported to C header).
+/// Maximum `public_data` buffer length over all schemes. Equal to the v2 MoE
+/// maximum (`PublicProofParams::MAX_WIRE_SIZE`); the v4/fp8 maximum
+/// (`PublicParams::MAX_WIRE_SIZE`) must fit inside it. `CZKProof.public_data` is
+/// shared by the v2 and fp8 paths, so it must fit both. Exported to C and
+/// mirrored as the FFI statement buffer; the Go node's `wire.PublicDataMaxSizeV2`
+/// caps v2 certificates separately.
+///
+/// Kept literal so cbindgen can emit a `#define`. The compile-time assertions
+/// below guard the value against drift.
 pub const PUBLICDATA_MAX_SIZE: usize = 4807;
-const _: () = assert!(PUBLICDATA_MAX_SIZE == PublicProofParams::MAX_WIRE_SIZE);
+const _: () = {
+    assert!(PUBLICDATA_MAX_SIZE >= PublicParams::MAX_WIRE_SIZE);
+    assert!(PUBLICDATA_MAX_SIZE == PublicProofParams::MAX_WIRE_SIZE);
+};
 
 /// Go-owned ZK proof structure. Buffer is sized for the largest MoE proof;
 /// `public_data_len` indicates how many bytes are actually used.
@@ -100,7 +67,7 @@ pub(crate) unsafe fn set_error_msg(out: *mut c_char, msg: &str) {
     if out.is_null() {
         return;
     }
-    let buf = slice::from_raw_parts_mut(out as *mut u8, ERROR_MSG_MAX_SIZE);
+    let buf = slice::from_raw_parts_mut(out.cast::<u8>(), ERROR_MSG_MAX_SIZE);
     // Truncate at a UTF-8 char boundary that fits in ERROR_MSG_MAX_SIZE-1 bytes (reserve 1 for null)
     let max_len = ERROR_MSG_MAX_SIZE - 1;
     let mut end = msg.len().min(max_len);

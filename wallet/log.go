@@ -15,8 +15,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
-	"github.com/pearl-research-labs/pearl/wallet/rpc/legacyrpc"
-	"github.com/pearl-research-labs/pearl/wallet/rpc/rpcserver"
+	"github.com/pearl-research-labs/pearl/wallet/rpc/jsonrpc"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
@@ -53,13 +52,12 @@ var (
 	// is written to by the Write method of the logWriter type.
 	logRotatorPipe *io.PipeWriter
 
-	log          = backendLog.Logger("PRLW")
-	walletLog    = backendLog.Logger("WLLT")
-	txmgrLog     = backendLog.Logger("TMGR")
-	chainLog     = backendLog.Logger("CHNS")
-	grpcLog      = backendLog.Logger("GRPC")
-	legacyRPCLog = backendLog.Logger("RPCS")
-	prlnLog      = backendLog.Logger("PRLN")
+	log       = backendLog.Logger("PRLW")
+	walletLog = backendLog.Logger("WLLT")
+	txmgrLog  = backendLog.Logger("TMGR")
+	chainLog  = backendLog.Logger("CHNS")
+	rpcLog    = backendLog.Logger("RPCS")
+	prlnLog   = backendLog.Logger("PRLN")
 )
 
 // Initialize package-global logger variables.
@@ -68,8 +66,7 @@ func init() {
 	wtxmgr.UseLogger(txmgrLog)
 	chain.UseLogger(chainLog)
 	rpcclient.UseLogger(chainLog)
-	rpcserver.UseLogger(grpcLog)
-	legacyrpc.UseLogger(legacyRPCLog)
+	jsonrpc.UseLogger(rpcLog)
 	neutrino.UseLogger(prlnLog)
 }
 
@@ -79,22 +76,22 @@ var subsystemLoggers = map[string]btclog.Logger{
 	"WLLT": walletLog,
 	"TMGR": txmgrLog,
 	"CHNS": chainLog,
-	"GRPC": grpcLog,
-	"RPCS": legacyRPCLog,
+	"RPCS": rpcLog,
 	"PRLN": prlnLog,
 }
 
 // initLogRotator initializes the logging rotater to write logs to logFile and
-// create roll files in the same directory.  It must be called before the
-// package-global log rotater variables are used.
-func initLogRotator(logFile string) {
+// create roll files in the same directory.  The log file is rotated once it
+// exceeds thresholdKB kilobytes.  It must be called before the package-global
+// log rotater variables are used.
+func initLogRotator(logFile string, thresholdKB int64) {
 	logDir, _ := filepath.Split(logFile)
 	err := os.MkdirAll(logDir, 0700)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create log directory: %v\n", err)
 		os.Exit(1)
 	}
-	r, err := rotator.New(logFile, 10*1024, false, 3)
+	r, err := rotator.New(logFile, thresholdKB, false, 3)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create file rotator: %v\n", err)
 		os.Exit(1)

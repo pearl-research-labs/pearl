@@ -42,6 +42,7 @@ const (
 	defaultLogLevel                 = "info"
 	defaultLogDirname               = "logs"
 	defaultLogFilename              = "pearld.log"
+	defaultLogSizeKB                = 10 * 1024
 	defaultMaxPeers                 = 125
 	defaultBanDuration              = time.Hour * 24
 	defaultBanThreshold             = 100
@@ -49,6 +50,7 @@ const (
 	defaultMaxRPCClients            = 10
 	defaultMaxRPCWebsockets         = 25
 	defaultMaxRPCConcurrentReqs     = 20
+	defaultMetricsPort              = "9105"
 	defaultDbType                   = "ffldb"
 	defaultFreeTxRelayLimit         = 15.0
 	defaultTrickleInterval          = peer.DefaultTrickleInterval
@@ -91,6 +93,14 @@ func minUint32(a, b uint32) uint32 {
 	return b
 }
 
+func validateMaxPeers(maxPeers int) error {
+	if maxPeers <= 0 {
+		return fmt.Errorf("maxpeers must be greater than zero: %d", maxPeers)
+	}
+
+	return nil
+}
+
 // config defines the configuration options for pearld.
 //
 // See loadConfig for details on the configuration load process.
@@ -121,9 +131,11 @@ type config struct {
 	FreeTxRelayLimit         float64       `long:"limitfreerelay" description:"Limit relay of transactions with no transaction fee to the given amount in thousands of bytes per minute"`
 	Listeners                []string      `long:"listen" description:"Add an interface/port to listen for connections (default all interfaces port: 44108, testnet: 44110)"`
 	LogDir                   string        `long:"logdir" description:"Directory to log output."`
+	LogSize                  uint32        `long:"logsize" description:"Maximum size in KB of the log file before it is rotated (default: 10240, ~10MB)"`
 	MaxMempool               uint64        `long:"maxmempool" description:"Maximum mempool size in MB (default: 300)"`
 	MaxOrphanTxs             int           `long:"maxorphantx" description:"Max number of orphan transactions to keep in memory"`
-	MaxPeers                 int           `long:"maxpeers" description:"Max number of inbound and outbound peers"`
+	MaxPeers                 int           `long:"maxpeers" description:"Max number of inbound and outbound peers. Must be greater than zero"`
+	MetricsListeners         []string      `long:"metricslisten" description:"Add an interface/port to listen for Prometheus metrics (default port: 9105)"`
 	MiningAddrs              []string      `long:"miningaddr" description:"Add the specified payment address to the list of addresses to use for generated blocks -- At least one address is required if the generate option is set"`
 	MinRelayTxFee            float64       `long:"minrelaytxfee" description:"The minimum transaction fee in PRL/kB to be considered a non-zero fee."`
 	DisableBanning           bool          `long:"nobanning" description:"Disable banning of misbehaving peers"`
@@ -167,7 +179,7 @@ type config struct {
 	SigNetChallenge          string        `long:"signetchallenge" description:"Connect to a custom signet network defined by this challenge instead of using the global default signet test network -- Can be specified multiple times"`
 	SigNetSeedNode           []string      `long:"signetseednode" description:"Specify a seed node for the signet network instead of using the global default signet network seed nodes"`
 	TestNet                  bool          `long:"testnet" description:"Use the test network"`
-	TestNet2                 bool          `long:"testnet2" description:"Use the test network v2 (fresh genesis)"`
+	TestNet2                 bool          `long:"testnet2" description:"Use the test network v2"`
 	TorIsolation             bool          `long:"torisolation" description:"Enable Tor stream isolation by randomizing user credentials for each connection."`
 	TrickleInterval          time.Duration `long:"trickleinterval" description:"Minimum time between attempts to send new inventory to a connected peer"`
 	UtxoCacheMaxSizeMiB      uint          `long:"utxocachemaxsize" description:"The maximum size in MiB of the UTXO cache"`
@@ -319,6 +331,18 @@ func normalizeAddress(addr, defaultPort string) string {
 	return addr
 }
 
+// isLoopbackHost reports whether host refers to the local machine only.  An
+// empty host means the wildcard address, which is not loopback.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
 // normalizeAddresses returns a new slice with all the passed peer addresses
 // normalized with the given default port, and all duplicates removed.
 func normalizeAddresses(addrs []string, defaultPort string) []string {
@@ -421,6 +445,7 @@ func loadConfig() (*config, []string, error) {
 		RPCMaxConcurrentReqs:     defaultMaxRPCConcurrentReqs,
 		DataDir:                  defaultDataDir,
 		LogDir:                   defaultLogDir,
+		LogSize:                  defaultLogSizeKB,
 		DbType:                   defaultDbType,
 		RPCKey:                   defaultRPCKeyFile,
 		RPCCert:                  defaultRPCCertFile,
@@ -606,6 +631,13 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
+	if err := validateMaxPeers(cfg.MaxPeers); err != nil {
+		err := fmt.Errorf("%s: %w", funcName, err)
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, usageMessage)
+		return nil, nil, err
+	}
+
 	// If mainnet is active, then we won't allow the stall handler to be
 	// disabled.
 	if activeNetParams.Params.Net == wire.MainNet && cfg.DisableStallHandler {
@@ -656,9 +688,18 @@ func loadConfig() (*config, []string, error) {
 		os.Exit(0)
 	}
 
+	// The log file size threshold must be positive.  A zero threshold would
+	// cause the log to rotate on every write.
+	if cfg.LogSize == 0 {
+		err := fmt.Errorf("%s: the logsize option may not be 0", funcName)
+		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(os.Stderr, usageMessage)
+		return nil, nil, err
+	}
+
 	// Initialize log rotation.  After log rotation has been initialized, the
 	// logger variables may be used.
-	initLogRotator(filepath.Join(cfg.LogDir, defaultLogFilename))
+	initLogRotator(filepath.Join(cfg.LogDir, defaultLogFilename), int64(cfg.LogSize))
 
 	// Parse, validate, and set debug log level(s).
 	if err := parseAndSetDebugLevels(cfg.DebugLevel); err != nil {
@@ -688,6 +729,14 @@ func loadConfig() (*config, []string, error) {
 			fmt.Fprintln(os.Stderr, usageMessage)
 			return nil, nil, err
 		}
+
+		// The profile server takes a port rather than an address, so it always
+		// binds every interface.  net/http/pprof also serves
+		// /debug/pprof/cmdline, which discloses the process arguments, and
+		// those commonly include --rpcpass.
+		prldLog.Warnf("Profile server on port %s binds all interfaces and is "+
+			"unauthenticated -- it exposes heap dumps and the process command "+
+			"line, so restrict access with a firewall", cfg.Profile)
 	}
 
 	// Don't allow ban durations that are too short.
@@ -914,13 +963,6 @@ func loadConfig() (*config, []string, error) {
 			fmt.Fprintln(os.Stderr, usageMessage)
 			return nil, nil, err
 		}
-		if !addr.IsForNet(activeNetParams.Params) {
-			str := "%s: mining address '%s' is on the wrong network"
-			err := fmt.Errorf(str, funcName, strAddr)
-			fmt.Fprintln(os.Stderr, err)
-			fmt.Fprintln(os.Stderr, usageMessage)
-			return nil, nil, err
-		}
 		cfg.miningAddrs = append(cfg.miningAddrs, addr)
 	}
 
@@ -945,13 +987,31 @@ func loadConfig() (*config, []string, error) {
 	cfg.RPCListeners = normalizeAddresses(cfg.RPCListeners,
 		activeNetParams.rpcPort)
 
+	// Add default port to all metrics listener addresses if needed and remove
+	// duplicate addresses.
+	cfg.MetricsListeners = normalizeAddresses(cfg.MetricsListeners,
+		defaultMetricsPort)
+
+	// Remote scrapers (a central Prometheus, or a PodMonitor hitting the pod
+	// IP) require a routable bind address, so this is expected in most
+	// deployments rather than a misconfiguration. The endpoint is
+	// unauthenticated either way, hence the reminder.
+	for _, addr := range cfg.MetricsListeners {
+		host, _, err := net.SplitHostPort(addr)
+		if err == nil && !isLoopbackHost(host) {
+			prldLog.Warnf("Metrics endpoint %s is reachable beyond localhost "+
+				"and is unauthenticated -- restrict access with a firewall or "+
+				"network policy", addr)
+		}
+	}
+
 	if !cfg.DisableRPC && cfg.DisableTLS {
 		if activeNetParams.Params.Net == wire.MainNet {
 			rpcsLog.Warnf("Running on mainnet with --notls is not recommended")
 		}
 
 		for _, addr := range cfg.RPCListeners {
-			_, _, err := net.SplitHostPort(addr)
+			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
 				str := "%s: RPC listen interface '%s' is " +
 					"invalid: %v"
@@ -959,6 +1019,13 @@ func loadConfig() (*config, []string, error) {
 				fmt.Fprintln(os.Stderr, err)
 				fmt.Fprintln(os.Stderr, usageMessage)
 				return nil, nil, err
+			}
+
+			// Basic-auth credentials cross the network in the clear here
+			// regardless of which chain the node follows.
+			if !isLoopbackHost(host) {
+				rpcsLog.Warnf("RPC listener %s has TLS disabled -- "+
+					"credentials will be sent in cleartext", addr)
 			}
 		}
 	}

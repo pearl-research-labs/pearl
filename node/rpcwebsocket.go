@@ -8,15 +8,13 @@ package main
 import (
 	"bytes"
 	"container/list"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -27,6 +25,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/database"
+	"github.com/pearl-research-labs/pearl/node/metrics"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"golang.org/x/crypto/ripemd160"
@@ -39,6 +38,12 @@ const (
 	// handler since notifications have their own queuing mechanism
 	// independent of the send channel buffer.
 	websocketSendBufferSize = 50
+
+	// wsPreAuthReadLimit is the largest message accepted from a websocket
+	// client that has not yet authenticated.  The only message such a
+	// client may send is an authenticate command, so this is far below
+	// maxRequestSize.
+	wsPreAuthReadLimit = 64 * 1024
 )
 
 type semaphore chan struct{}
@@ -149,17 +154,18 @@ type wsNotificationManager struct {
 // in or quit channels are closed, and closes out before returning, without
 // waiting to send any variables still remaining in the queue.
 func queueHandler(in <-chan interface{}, out chan<- interface{}, quit <-chan struct{}) {
+	defer close(out)
+
 	var q []interface{}
 	var dequeue chan<- interface{}
 	skipQueue := out
 	var next interface{}
-out:
 	for {
 		select {
 		case n, ok := <-in:
 			if !ok {
 				// Sender closed input channel.
-				break out
+				return
 			}
 
 			// Either send to out immediately if skipQueue is
@@ -186,10 +192,9 @@ out:
 			}
 
 		case <-quit:
-			break out
+			return
 		}
 	}
-	close(out)
 }
 
 // queueHandler maintains a queue of notifications and notification handler
@@ -406,6 +411,12 @@ type notificationUnregisterAddr struct {
 func (m *wsNotificationManager) notificationHandler() {
 	// clients is a map of all currently connected websocket clients.
 	clients := make(map[chan struct{}]*wsClient)
+	defer func() {
+		for _, c := range clients {
+			c.Disconnect()
+		}
+		m.wg.Done()
+	}()
 
 	// Maps used to hold lists of websocket clients to be notified on
 	// certain events.  Each websocket client also keeps maps for the events
@@ -419,13 +430,12 @@ func (m *wsNotificationManager) notificationHandler() {
 	watchedOutPoints := make(map[wire.OutPoint]map[chan struct{}]*wsClient)
 	watchedAddrs := make(map[string]map[chan struct{}]*wsClient)
 
-out:
 	for {
 		select {
 		case n, ok := <-m.notificationMsgs:
 			if !ok {
 				// queueHandler quit.
-				break out
+				return
 			}
 			switch n := n.(type) {
 			case *notificationBlockConnected:
@@ -519,14 +529,9 @@ out:
 
 		case <-m.quit:
 			// RPC server shutting down.
-			break out
+			return
 		}
 	}
-
-	for _, c := range clients {
-		c.Disconnect()
-	}
-	m.wg.Done()
 }
 
 // NumClients returns the number of clients actively being served.
@@ -565,9 +570,9 @@ func (m *wsNotificationManager) subscribedClients(tx *btcutil.Tx,
 	msgTx := tx.MsgTx()
 	for _, input := range msgTx.TxIn {
 		for quitChan, wsc := range clients {
-			wsc.Lock()
+			wsc.mtx.Lock()
 			filter := wsc.filterData
-			wsc.Unlock()
+			wsc.mtx.Unlock()
 			if filter == nil {
 				continue
 			}
@@ -588,9 +593,9 @@ func (m *wsNotificationManager) subscribedClients(tx *btcutil.Tx,
 			continue
 		}
 		for quitChan, wsc := range clients {
-			wsc.Lock()
+			wsc.mtx.Lock()
 			filter := wsc.filterData
-			wsc.Unlock()
+			wsc.mtx.Unlock()
 			if filter == nil {
 				continue
 			}
@@ -744,6 +749,17 @@ func (m *wsNotificationManager) UnregisterNewMempoolTxsUpdates(wsc *wsClient) {
 	m.queueNotification <- (*notificationUnregisterNewMempoolTxs)(wsc)
 }
 
+// marshalTxNotification encodes transaction notifications with exact amounts.
+func marshalTxNotification(method string, params ...interface{}) ([]byte, error) {
+	// Use the exact server response types instead of the public notification
+	// structs, whose float64 amounts are retained for Go client compatibility.
+	request, err := btcjson.NewRequest(btcjson.RpcVersion1, nil, method, params)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(request)
+}
+
 // notifyForNewTx notifies websocket clients that have registered for updates
 // when a new transaction is added to the memory pool.
 func (m *wsNotificationManager) notifyForNewTx(clients map[chan struct{}]*wsClient, tx *btcutil.Tx) {
@@ -755,14 +771,13 @@ func (m *wsNotificationManager) notifyForNewTx(clients map[chan struct{}]*wsClie
 		amount += txOut.Value
 	}
 
-	ntfn := btcjson.NewTxAcceptedNtfn(txHashStr, btcutil.Amount(amount).ToPRL())
-	marshalledJSON, err := btcjson.MarshalCmd(btcjson.RpcVersion1, nil, ntfn)
+	marshalledJSON, err := marshalTxNotification(btcjson.TxAcceptedNtfnMethod,
+		txHashStr, rpcAmount(amount))
 	if err != nil {
 		rpcsLog.Errorf("Failed to marshal tx notification: %s", err.Error())
 		return
 	}
 
-	var verboseNtfn *btcjson.TxAcceptedVerboseNtfn
 	var marshalledJSONVerbose []byte
 	for _, wsc := range clients {
 		if wsc.verboseTxUpdates {
@@ -778,9 +793,8 @@ func (m *wsNotificationManager) notifyForNewTx(clients map[chan struct{}]*wsClie
 				return
 			}
 
-			verboseNtfn = btcjson.NewTxAcceptedVerboseNtfn(*rawTx)
-			marshalledJSONVerbose, err = btcjson.MarshalCmd(btcjson.RpcVersion1, nil,
-				verboseNtfn)
+			marshalledJSONVerbose, err = marshalTxNotification(
+				btcjson.TxAcceptedVerboseNtfnMethod, rawTx)
 			if err != nil {
 				rpcsLog.Errorf("Failed to marshal verbose tx "+
 					"notification: %s", err.Error())
@@ -1103,12 +1117,14 @@ func (*wsNotificationManager) removeAddrRequest(addrs map[string]map[chan struct
 
 // AddClient adds the passed websocket client to the notification manager.
 func (m *wsNotificationManager) AddClient(wsc *wsClient) {
+	metrics.AddWSClient()
 	m.queueNotification <- (*notificationRegisterClient)(wsc)
 }
 
 // RemoveClient removes the passed websocket client and all notifications
 // registered for it.
 func (m *wsNotificationManager) RemoveClient(wsc *wsClient) {
+	metrics.RemoveWSClient()
 	select {
 	case m.queueNotification <- (*notificationUnregisterClient)(wsc):
 	case <-m.quit:
@@ -1154,23 +1170,16 @@ type wsResponse struct {
 	doneChan chan bool
 }
 
-// wsClient provides an abstraction for handling a websocket client.  The
-// overall data flow is split into 3 main goroutines, a possible 4th goroutine
-// for long-running operations (only started if request is made), and a
-// websocket manager which is used to allow things such as broadcasting
-// requested notifications to all connected websocket clients.   Inbound
-// messages are read via the inHandler goroutine and generally dispatched to
-// their own handler.  However, certain potentially long-running operations such
-// as rescans, are sent to the asyncHandler goroutine and are limited to one at a
-// time.  There are two outbound message types - one for responding to client
-// requests and another for async notifications.  Responses to client requests
-// use SendMessage which employs a buffered channel thereby limiting the number
-// of outstanding requests that can be made.  Notifications are sent via
-// QueueNotification which implements a queue via notificationQueueHandler to
-// ensure sending notifications from other subsystems can't block.  Ultimately,
-// all messages are sent via the outHandler.
+// wsClient provides an abstraction for handling a websocket client.  The main
+// data flow is split into three goroutines: inHandler reads inbound requests,
+// notificationQueueHandler queues async notifications, and outHandler
+// serializes all outbound messages.  Individual non-batched requests may be
+// handled by short-lived goroutines, limited by serviceRequestSem.  The
+// websocket manager broadcasts requested notifications to
+// connected clients.  Responses use SendMessage, while async notifications use
+// QueueNotification so other subsystems are not blocked by slow clients.
 type wsClient struct {
-	sync.Mutex
+	mtx sync.Mutex
 
 	// server is the RPC server that is servicing the client.
 	server *rpcServer
@@ -1192,6 +1201,10 @@ type wsClient struct {
 	// isAdmin specifies whether a client may change the state of the server;
 	// false means its access is only to the limited set of RPC calls.
 	isAdmin bool
+
+	// authTimeout is how long an unauthenticated client may stay connected
+	// before it must complete in-band authentication.
+	authTimeout time.Duration
 
 	// sessionID is a random ID generated for each client when connected.
 	// These IDs may be queried by a client using the session RPC.  A change
@@ -1225,490 +1238,322 @@ type wsClient struct {
 	wg                sync.WaitGroup
 }
 
+// requestOutcome is the result of validating and authorizing one parsed
+// request.  At most one field is set: reply is an immediate response to emit,
+// cmd is a command ready to dispatch, and disconnect tears the client down.
+// The zero value means no response is needed (e.g. a notification).
+type requestOutcome struct {
+	disconnect bool
+	reply      json.RawMessage
+	cmd        *parsedRPCCmd
+}
+
+// marshalReply marshals a JSON-RPC response.  A nil replyErr produces a success
+// response; otherwise the error is included.  If marshalling fails it logs the
+// failure and returns nil; callers must check.
+func marshalReply(version btcjson.RPCVersion, id interface{}, replyErr error) json.RawMessage {
+	reply, err := createMarshalledReply(version, id, nil, replyErr)
+	if err != nil {
+		rpcsLog.Errorf("Failed to marshal reply: %v", err)
+		return nil
+	}
+	return reply
+}
+
+// authorizeRequest validates req, runs the in-band authenticate state machine,
+// and enforces the limited-user method allowlist.  Sets the client's
+// authenticated/isAdmin state on a successful authenticate.  Disconnects the
+// client if its first message is not a valid authenticate, if it authenticates
+// while already authenticated, or if credentials are incorrect.
+func (c *wsClient) authorizeRequest(req *btcjson.Request) requestOutcome {
+	if req.Method == "" || req.Params == nil {
+		if !c.authenticated {
+			return requestOutcome{disconnect: true}
+		}
+		jsonErr := &btcjson.RPCError{
+			Code:    btcjson.ErrRPCInvalidRequest.Code,
+			Message: "Invalid request: malformed",
+		}
+		return requestOutcome{reply: marshalReply(req.Jsonrpc, req.ID, jsonErr)}
+	}
+
+	// Valid requests with no ID (notifications) must not have a response
+	// per the JSON-RPC spec.
+	if req.ID == nil {
+		return requestOutcome{disconnect: !c.authenticated}
+	}
+
+	// Keep this ahead of parseCmd so that no decoder except authenticate's runs
+	// on unauthenticated input.
+	if !c.authenticated && req.Method != "authenticate" {
+		rpcsLog.Warnf("Unauthenticated websocket message received")
+		return requestOutcome{disconnect: true}
+	}
+
+	cmd := parseCmd(req)
+	if cmd.err != nil {
+		// Only process requests from authenticated clients.
+		if !c.authenticated {
+			return requestOutcome{disconnect: true}
+		}
+		// Record metric for method not found errors that happen
+		// during parsing (e.g., unregistered methods).
+		if cmd.err == btcjson.ErrRPCMethodNotFound {
+			metrics.RecordRPCMethodNotFound(req.Method)
+		}
+		return requestOutcome{reply: marshalReply(cmd.jsonrpc, cmd.id, cmd.err)}
+	}
+
+	rpcsLog.Debugf("Received command <%s> from %s", cmd.method, c.addr)
+
+	// In-band authenticate state machine.
+	switch authCmd, ok := cmd.cmd.(*btcjson.AuthenticateCmd); {
+	case c.authenticated && ok:
+		rpcsLog.Warnf("Websocket client %s is already authenticated", c.addr)
+		return requestOutcome{disconnect: true}
+	case !c.authenticated && !ok:
+		rpcsLog.Warnf("Unauthenticated websocket message received")
+		return requestOutcome{disconnect: true}
+	case !c.authenticated:
+		authenticated, isAdmin := c.server.checkCredentials(
+			authCmd.Username, authCmd.Passphrase)
+		if !authenticated {
+			rpcsLog.Warnf("Auth failure.")
+			metrics.RecordRPCAuthFailure()
+			return requestOutcome{disconnect: true}
+		}
+		c.authenticated = true
+		c.isAdmin = isAdmin
+
+		return requestOutcome{reply: marshalReply(cmd.jsonrpc, cmd.id, nil)}
+	}
+
+	// Authenticated and not an authenticate command: enforce the limited
+	// user's method allowlist.
+	if !c.isAdmin {
+		if _, ok := rpcLimited[req.Method]; !ok {
+			jsonErr := &btcjson.RPCError{
+				Code:    btcjson.ErrRPCInvalidParams.Code,
+				Message: "limited user not authorized for this method",
+			}
+			return requestOutcome{reply: marshalReply(cmd.jsonrpc, cmd.id, jsonErr)}
+		}
+	}
+
+	return requestOutcome{cmd: cmd}
+}
+
 // inHandler handles all incoming messages for the websocket connection.  It
 // must be run as a goroutine.
 func (c *wsClient) inHandler() {
-out:
+	defer func() {
+		// inHandler decodes untrusted frames: a decoder panic must cost this
+		// client its connection, not the process.
+		if r := recover(); r != nil {
+			rpcsLog.Errorf("Recovered panic in websocket client %s: %v\n%s", c.addr, r, debug.Stack())
+		}
+		rpcsLog.Tracef("Websocket client input handler done for %s", c.addr)
+		c.Disconnect()
+		c.wg.Done()
+	}()
+
+	// Until the client authenticates in-band, cap both how long it may hold
+	// a websocket slot and how large a message it may make us read.
+	preAuth := !c.authenticated
+	if preAuth {
+		c.conn.SetReadLimit(wsPreAuthReadLimit)
+		c.conn.SetReadDeadline(time.Now().Add(c.authTimeout))
+	}
+
 	for {
-		// Break out of the loop once the quit channel has been closed.
-		// Use a non-blocking select here so we fall through otherwise.
+		// Stop once the quit channel has been closed.  A non-blocking
+		// select is used so we fall through and read otherwise.
 		select {
 		case <-c.quit:
-			break out
+			return
 		default:
+		}
+
+		// Lift the pre-auth restrictions once the previous message
+		// authenticated the client.
+		if preAuth && c.authenticated {
+			preAuth = false
+			c.conn.SetReadLimit(maxRequestSize)
+			c.conn.SetReadDeadline(timeZeroVal)
 		}
 
 		_, msg, err := c.conn.ReadMessage()
 		if err != nil {
-			// Log the error if it's not due to disconnecting.
 			if err != io.EOF {
 				rpcsLog.Errorf("Websocket receive error from "+
 					"%s: %v", c.addr, err)
 			}
-			break out
+			return
 		}
 
-		var batchedRequest bool
-
-		// Determine request type
 		if bytes.HasPrefix(msg, batchedRequestPrefix) {
-			batchedRequest = true
-		}
-
-		if !batchedRequest {
+			c.handleBatchedMsg(msg)
+		} else {
 			var req btcjson.Request
-			var reply json.RawMessage
-			err = json.Unmarshal(msg, &req)
-			if err != nil {
-				// only process requests from authenticated clients
+			if err := json.Unmarshal(msg, &req); err != nil {
 				if !c.authenticated {
-					break out
+					return // unauthenticated clients sending garbage are disconnected
 				}
-
 				jsonErr := &btcjson.RPCError{
 					Code:    btcjson.ErrRPCParse.Code,
 					Message: "Failed to parse request: " + err.Error(),
 				}
-				reply, err = createMarshalledReply(btcjson.RpcVersion1, nil, nil, jsonErr)
+				reply, err := createMarshalledReply(btcjson.RpcVersion1, nil, nil, jsonErr)
 				if err != nil {
 					rpcsLog.Errorf("Failed to marshal reply: %v", err)
-					continue
+					continue // can't send a reply, skip this message
 				}
 				c.SendMessage(reply, nil)
-				continue
+				continue // skip authorizeRequest — there's no valid req to authorize
 			}
 
-			if req.Method == "" || req.Params == nil {
-				jsonErr := &btcjson.RPCError{
-					Code:    btcjson.ErrRPCInvalidRequest.Code,
-					Message: "Invalid request: malformed",
-				}
-				reply, err := createMarshalledReply(req.Jsonrpc, req.ID, nil, jsonErr)
-				if err != nil {
-					rpcsLog.Errorf("Failed to marshal reply: %v", err)
-					continue
-				}
-				c.SendMessage(reply, nil)
-				continue
-			}
-
-			// Valid requests with no ID (notifications) must not have a response
-			// per the JSON-RPC spec.
-			if req.ID == nil {
-				if !c.authenticated {
-					break out
-				}
-				continue
-			}
-
-			cmd := parseCmd(&req)
-			if cmd.err != nil {
-				// Only process requests from authenticated clients
-				if !c.authenticated {
-					break out
-				}
-
-				reply, err = createMarshalledReply(cmd.jsonrpc, cmd.id, nil, cmd.err)
-				if err != nil {
-					rpcsLog.Errorf("Failed to marshal reply: %v", err)
-					continue
-				}
-				c.SendMessage(reply, nil)
-				continue
-			}
-
-			rpcsLog.Debugf("Received command <%s> from %s", cmd.method, c.addr)
-
-			// Check auth.  The client is immediately disconnected if the
-			// first request of an unauthentiated websocket client is not
-			// the authenticate request, an authenticate request is received
-			// when the client is already authenticated, or incorrect
-			// authentication credentials are provided in the request.
-			switch authCmd, ok := cmd.cmd.(*btcjson.AuthenticateCmd); {
-			case c.authenticated && ok:
-				rpcsLog.Warnf("Websocket client %s is already authenticated",
-					c.addr)
-				break out
-			case !c.authenticated && !ok:
-				rpcsLog.Warnf("Unauthenticated websocket message " +
-					"received")
-				break out
-			case !c.authenticated:
-				// Check credentials.
-				login := authCmd.Username + ":" + authCmd.Passphrase
-				auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(login))
-				authSha := sha256.Sum256([]byte(auth))
-				cmp := subtle.ConstantTimeCompare(authSha[:], c.server.authsha[:])
-				limitcmp := subtle.ConstantTimeCompare(authSha[:], c.server.limitauthsha[:])
-				if cmp != 1 && limitcmp != 1 {
-					rpcsLog.Warnf("Auth failure.")
-					break out
-				}
-				c.authenticated = true
-				c.isAdmin = cmp == 1
-
-				// Marshal and send response.
-				reply, err = createMarshalledReply(cmd.jsonrpc, cmd.id, nil, nil)
-				if err != nil {
-					rpcsLog.Errorf("Failed to marshal authenticate reply: "+
-						"%v", err.Error())
-					continue
-				}
-				c.SendMessage(reply, nil)
-				continue
-			}
-
-			// Check if the client is using limited RPC credentials and
-			// error when not authorized to call the supplied RPC.
-			if !c.isAdmin {
-				if _, ok := rpcLimited[req.Method]; !ok {
-					jsonErr := &btcjson.RPCError{
-						Code:    btcjson.ErrRPCInvalidParams.Code,
-						Message: "limited user not authorized for this method",
+			switch outcome := c.authorizeRequest(&req); {
+			case outcome.disconnect:
+				return
+			case outcome.reply != nil:
+				c.SendMessage(outcome.reply, nil)
+			case outcome.cmd != nil:
+				cmd := outcome.cmd
+				c.serviceRequestSem.acquire()
+				go func() {
+					if reply := c.runCommand(cmd); reply != nil {
+						c.SendMessage(reply, nil)
 					}
-					// Marshal and send response.
-					reply, err = createMarshalledReply("", req.ID, nil, jsonErr)
-					if err != nil {
-						rpcsLog.Errorf("Failed to marshal parse failure "+
-							"reply: %v", err)
-						continue
-					}
-					c.SendMessage(reply, nil)
-					continue
-				}
+					c.serviceRequestSem.release()
+				}()
 			}
+		}
+	}
+}
 
-			// Asynchronously handle the request.  A semaphore is used to
-			// limit the number of concurrent requests currently being
-			// serviced.  If the semaphore can not be acquired, simply wait
-			// until a request finished before reading the next RPC request
-			// from the websocket client.
-			//
-			// This could be a little fancier by timing out and erroring
-			// when it takes too long to service the request, but if that is
-			// done, the read of the next request should not be blocked by
-			// this semaphore, otherwise the next request will be read and
-			// will probably sit here for another few seconds before timing
-			// out as well.  This will cause the total timeout duration for
-			// later requests to be much longer than the check here would
-			// imply.
-			//
-			// If a timeout is added, the semaphore acquiring should be
-			// moved inside of the new goroutine with a select statement
-			// that also reads a time.After channel.  This will unblock the
-			// read of the next request from the websocket client and allow
-			// many requests to be waited on concurrently.
-			c.serviceRequestSem.acquire()
-			go func() {
-				c.serviceRequest(cmd)
-				c.serviceRequestSem.release()
-			}()
+// handleBatchedMsg processes a JSON-RPC batch message, running each request
+// synchronously and sending the assembled reply. The service semaphore is held
+// for the duration. On authentication or command failure the client is
+// disconnected; inHandler will exit on the next iteration's quit check.
+func (c *wsClient) handleBatchedMsg(msg []byte) {
+	c.serviceRequestSem.acquire()
+	defer c.serviceRequestSem.release()
+
+	// Decode directly as []json.RawMessage to avoid a marshal round-trip
+	// per entry.
+	var requests []json.RawMessage
+	if err := json.Unmarshal(msg, &requests); err != nil {
+		c.rejectBatch(&btcjson.RPCError{
+			Code:    btcjson.ErrRPCParse.Code,
+			Message: fmt.Sprintf("Failed to parse request: %v", err),
+		})
+		return
+	}
+
+	if len(requests) == 0 {
+		c.rejectBatch(&btcjson.RPCError{
+			Code:    btcjson.ErrRPCInvalidRequest.Code,
+			Message: "Invalid request: empty batch",
+		})
+		return
+	}
+
+	var results []json.RawMessage
+	for _, rawReq := range requests {
+		var req btcjson.Request
+		if err := json.Unmarshal(rawReq, &req); err != nil {
+			if !c.authenticated {
+				c.Disconnect()
+				return
+			}
+			jsonErr := &btcjson.RPCError{
+				Code:    btcjson.ErrRPCInvalidRequest.Code,
+				Message: fmt.Sprintf("Invalid request: %v", err),
+			}
+			reply, err := btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
+			if err != nil {
+				rpcsLog.Errorf("Failed to create reply: %v", err)
+			} else {
+				results = append(results, reply)
+			}
+			continue
 		}
 
-		// Process a batched request
-		if batchedRequest {
-			var batchedRequests []interface{}
-			var results []json.RawMessage
-			var batchSize int
-			var reply json.RawMessage
-			c.serviceRequestSem.acquire()
-			err = json.Unmarshal(msg, &batchedRequests)
-			if err != nil {
-				// Only process requests from authenticated clients
-				if !c.authenticated {
-					break out
-				}
-
-				jsonErr := &btcjson.RPCError{
-					Code: btcjson.ErrRPCParse.Code,
-					Message: fmt.Sprintf("Failed to parse request: %v",
-						err),
-				}
-				reply, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
-				if err != nil {
-					rpcsLog.Errorf("Failed to create reply: %v", err)
-				}
-
-				if reply != nil {
-					results = append(results, reply)
-				}
+		switch outcome := c.authorizeRequest(&req); {
+		case outcome.disconnect:
+			c.Disconnect()
+			return
+		case outcome.reply != nil:
+			results = append(results, outcome.reply)
+		case outcome.cmd != nil:
+			reply := c.runCommand(outcome.cmd)
+			if reply == nil {
+				c.Disconnect()
+				return
 			}
-
-			if err == nil {
-				// Response with an empty batch error if the batch size is zero
-				if len(batchedRequests) == 0 {
-					if !c.authenticated {
-						break out
-					}
-
-					jsonErr := &btcjson.RPCError{
-						Code:    btcjson.ErrRPCInvalidRequest.Code,
-						Message: "Invalid request: empty batch",
-					}
-					reply, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
-					if err != nil {
-						rpcsLog.Errorf("Failed to marshal reply: %v", err)
-					}
-
-					if reply != nil {
-						results = append(results, reply)
-					}
-				}
-
-				// Process each batch entry individually
-				if len(batchedRequests) > 0 {
-					batchSize = len(batchedRequests)
-					for _, entry := range batchedRequests {
-						var reqBytes []byte
-						reqBytes, err = json.Marshal(entry)
-						if err != nil {
-							// Only process requests from authenticated clients
-							if !c.authenticated {
-								break out
-							}
-
-							jsonErr := &btcjson.RPCError{
-								Code: btcjson.ErrRPCInvalidRequest.Code,
-								Message: fmt.Sprintf("Invalid request: %v",
-									err),
-							}
-							reply, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
-							if err != nil {
-								rpcsLog.Errorf("Failed to create reply: %v", err)
-								continue
-							}
-
-							if reply != nil {
-								results = append(results, reply)
-							}
-							continue
-						}
-
-						var req btcjson.Request
-						err := json.Unmarshal(reqBytes, &req)
-						if err != nil {
-							// Only process requests from authenticated clients
-							if !c.authenticated {
-								break out
-							}
-
-							jsonErr := &btcjson.RPCError{
-								Code: btcjson.ErrRPCInvalidRequest.Code,
-								Message: fmt.Sprintf("Invalid request: %v",
-									err),
-							}
-							reply, err = btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
-							if err != nil {
-								rpcsLog.Errorf("Failed to create reply: %v", err)
-								continue
-							}
-
-							if reply != nil {
-								results = append(results, reply)
-							}
-							continue
-						}
-
-						if req.Method == "" || req.Params == nil {
-							jsonErr := &btcjson.RPCError{
-								Code:    btcjson.ErrRPCInvalidRequest.Code,
-								Message: "Invalid request: malformed",
-							}
-							reply, err := createMarshalledReply(req.Jsonrpc, req.ID, nil, jsonErr)
-							if err != nil {
-								rpcsLog.Errorf("Failed to marshal reply: %v", err)
-								continue
-							}
-
-							if reply != nil {
-								results = append(results, reply)
-							}
-							continue
-						}
-
-						// Valid requests with no ID (notifications) must not have a response
-						// per the JSON-RPC spec.
-						if req.ID == nil {
-							if !c.authenticated {
-								break out
-							}
-							continue
-						}
-
-						cmd := parseCmd(&req)
-						if cmd.err != nil {
-							// Only process requests from authenticated clients
-							if !c.authenticated {
-								break out
-							}
-
-							reply, err = createMarshalledReply(cmd.jsonrpc, cmd.id, nil, cmd.err)
-							if err != nil {
-								rpcsLog.Errorf("Failed to marshal reply: %v", err)
-								continue
-							}
-
-							if reply != nil {
-								results = append(results, reply)
-							}
-							continue
-						}
-
-						rpcsLog.Debugf("Received command <%s> from %s", cmd.method, c.addr)
-
-						// Check auth.  The client is immediately disconnected if the
-						// first request of an unauthentiated websocket client is not
-						// the authenticate request, an authenticate request is received
-						// when the client is already authenticated, or incorrect
-						// authentication credentials are provided in the request.
-						switch authCmd, ok := cmd.cmd.(*btcjson.AuthenticateCmd); {
-						case c.authenticated && ok:
-							rpcsLog.Warnf("Websocket client %s is already authenticated",
-								c.addr)
-							break out
-						case !c.authenticated && !ok:
-							rpcsLog.Warnf("Unauthenticated websocket message " +
-								"received")
-							break out
-						case !c.authenticated:
-							// Check credentials.
-							login := authCmd.Username + ":" + authCmd.Passphrase
-							auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(login))
-							authSha := sha256.Sum256([]byte(auth))
-							cmp := subtle.ConstantTimeCompare(authSha[:], c.server.authsha[:])
-							limitcmp := subtle.ConstantTimeCompare(authSha[:], c.server.limitauthsha[:])
-							if cmp != 1 && limitcmp != 1 {
-								rpcsLog.Warnf("Auth failure.")
-								break out
-							}
-
-							c.authenticated = true
-							c.isAdmin = cmp == 1
-
-							// Marshal and send response.
-							reply, err = createMarshalledReply(cmd.jsonrpc, cmd.id, nil, nil)
-							if err != nil {
-								rpcsLog.Errorf("Failed to marshal authenticate reply: "+
-									"%v", err.Error())
-								continue
-							}
-
-							if reply != nil {
-								results = append(results, reply)
-							}
-							continue
-						}
-
-						// Check if the client is using limited RPC credentials and
-						// error when not authorized to call the supplied RPC.
-						if !c.isAdmin {
-							if _, ok := rpcLimited[req.Method]; !ok {
-								jsonErr := &btcjson.RPCError{
-									Code:    btcjson.ErrRPCInvalidParams.Code,
-									Message: "limited user not authorized for this method",
-								}
-								// Marshal and send response.
-								reply, err = createMarshalledReply(req.Jsonrpc, req.ID, nil, jsonErr)
-								if err != nil {
-									rpcsLog.Errorf("Failed to marshal parse failure "+
-										"reply: %v", err)
-									continue
-								}
-
-								if reply != nil {
-									results = append(results, reply)
-								}
-								continue
-							}
-						}
-
-						// Lookup the websocket extension for the command, if it doesn't
-						// exist fallback to handling the command as a standard command.
-						var resp interface{}
-						wsHandler, ok := wsHandlers[cmd.method]
-						if ok {
-							resp, err = wsHandler(c, cmd.cmd)
-						} else {
-							resp, err = c.server.standardCmdResult(cmd, nil)
-						}
-
-						// Marshal request output.
-						reply, err := createMarshalledReply(cmd.jsonrpc, cmd.id, resp, err)
-						if err != nil {
-							rpcsLog.Errorf("Failed to marshal reply for <%s> "+
-								"command: %v", cmd.method, err)
-							return
-						}
-
-						if reply != nil {
-							results = append(results, reply)
-						}
-					}
-				}
-			}
-
-			// generate reply
-			var payload = []byte{}
-			if batchedRequest && batchSize > 0 {
-				if len(results) > 0 {
-					// Form the batched response json
-					var buffer bytes.Buffer
-					buffer.WriteByte('[')
-					for idx, marshalledReply := range results {
-						if idx == len(results)-1 {
-							buffer.Write(marshalledReply)
-							buffer.WriteByte(']')
-							break
-						}
-						buffer.Write(marshalledReply)
-						buffer.WriteByte(',')
-					}
-					payload = buffer.Bytes()
-				}
-			}
-
-			if !batchedRequest || batchSize == 0 {
-				// Respond with the first results entry for single requests
-				if len(results) > 0 {
-					payload = results[0]
-				}
-			}
-
-			c.SendMessage(payload, nil)
-			c.serviceRequestSem.release()
+			results = append(results, reply)
 		}
 	}
 
-	// Ensure the connection is closed.
-	c.Disconnect()
-	c.wg.Done()
-	rpcsLog.Tracef("Websocket client input handler done for %s", c.addr)
+	if len(results) == 0 {
+		return
+	}
+
+	payload, err := json.Marshal(results)
+	if err != nil {
+		rpcsLog.Errorf("Failed to marshal batch response: %v", err)
+		return
+	}
+	c.SendMessage(payload, nil)
 }
 
-// serviceRequest services a parsed RPC request by looking up and executing the
-// appropriate RPC handler.  The response is marshalled and sent to the
-// websocket client.
-func (c *wsClient) serviceRequest(r *parsedRPCCmd) {
+// rejectBatch handles a batch-level error: disconnects the client if it is not
+// yet authenticated, or sends a single JSON-RPC error reply otherwise.
+func (c *wsClient) rejectBatch(jsonErr *btcjson.RPCError) {
+	if !c.authenticated {
+		c.Disconnect()
+		return
+	}
+	reply, err := btcjson.MarshalResponse(btcjson.RpcVersion2, nil, nil, jsonErr)
+	if err != nil {
+		rpcsLog.Errorf("Failed to marshal batch error: %v", err)
+		return
+	}
+	c.SendMessage(reply, nil)
+}
+
+// runCommand executes the handler for a parsed command and returns its
+// marshalled reply.  If the reply cannot be marshalled it logs the failure and
+// returns a nil reply, leaving delivery and failure policy to the caller.
+func (c *wsClient) runCommand(cmd *parsedRPCCmd) (reply json.RawMessage) {
+	// WebSocket commands run outside net/http's panic recovery.
+	defer func() {
+		if r := recover(); r != nil {
+			rpcsLog.Errorf("Panic processing websocket command <%s> from %s: %v",
+				cmd.method, c.addr, r)
+			reply = marshalReply(cmd.jsonrpc, cmd.id, btcjson.ErrRPCInternal)
+		}
+	}()
+
 	var (
 		result interface{}
 		err    error
 	)
-
-	// Lookup the websocket extension for the command and if it doesn't
-	// exist fallback to handling the command as a standard command.
-	wsHandler, ok := wsHandlers[r.method]
-	if ok {
-		result, err = wsHandler(c, r.cmd)
+	if wsHandler, ok := wsHandlers[cmd.method]; ok {
+		start := time.Now()
+		result, err = wsHandler(c, cmd.cmd)
+		metrics.RecordRPCRequest(cmd.method, time.Since(start), err)
 	} else {
-		result, err = c.server.standardCmdResult(r, nil)
+		result, err = c.server.standardCmdResult(cmd, nil)
 	}
-	reply, err := createMarshalledReply(r.jsonrpc, r.id, result, err)
+
+	reply, err = createMarshalledReply(cmd.jsonrpc, cmd.id, result, err)
 	if err != nil {
-		rpcsLog.Errorf("Failed to marshal reply for <%s> "+
-			"command: %v", r.method, err)
-		return
+		rpcsLog.Errorf("Failed to marshal reply for <%s> command: %v",
+			cmd.method, err)
+		return nil
 	}
-	c.SendMessage(reply, nil)
+	return reply
 }
 
 // notificationQueueHandler handles the queuing of outgoing notifications for
@@ -1718,6 +1563,12 @@ func (c *wsClient) serviceRequest(r *parsedRPCCmd) {
 // manager) which are queuing the data.  The data is passed on to outHandler to
 // actually be written.  It must be run as a goroutine.
 func (c *wsClient) notificationQueueHandler() {
+	defer func() {
+		rpcsLog.Tracef("Websocket client notification queue handler done "+
+			"for %s", c.addr)
+		c.wg.Done()
+	}()
+
 	ntfnSentChan := make(chan bool, 1) // nonblocking sync
 
 	// pendingNtfns is used as a queue for notifications that are ready to
@@ -1731,7 +1582,6 @@ func (c *wsClient) notificationQueueHandler() {
 	// problematic without using this approach.
 	pendingNtfns := list.New()
 	waiting := false
-out:
 	for {
 		select {
 		// This channel is notified when a message is being queued to
@@ -1764,24 +1614,18 @@ out:
 			c.SendMessage(msg, ntfnSentChan)
 
 		case <-c.quit:
-			break out
+			// Drain any wait channels before exiting so nothing is left
+			// waiting around to send.
+			for {
+				select {
+				case <-c.ntfnChan:
+				case <-ntfnSentChan:
+				default:
+					return
+				}
+			}
 		}
 	}
-
-	// Drain any wait channels before exiting so nothing is left waiting
-	// around to send.
-cleanup:
-	for {
-		select {
-		case <-c.ntfnChan:
-		case <-ntfnSentChan:
-		default:
-			break cleanup
-		}
-	}
-	c.wg.Done()
-	rpcsLog.Tracef("Websocket client notification queue handler done "+
-		"for %s", c.addr)
 }
 
 // outHandler handles all outgoing messages for the websocket connection.  It
@@ -1789,7 +1633,11 @@ cleanup:
 // messages while allowing the sender to continue running asynchronously.  It
 // must be run as a goroutine.
 func (c *wsClient) outHandler() {
-out:
+	defer func() {
+		rpcsLog.Tracef("Websocket client output handler done for %s", c.addr)
+		c.wg.Done()
+	}()
+
 	for {
 		// Send any messages ready for send until the quit channel is
 		// closed.
@@ -1798,32 +1646,36 @@ out:
 			err := c.conn.WriteMessage(websocket.TextMessage, r.msg)
 			if err != nil {
 				c.Disconnect()
-				break out
+				for {
+					select {
+					case r := <-c.sendChan:
+						if r.doneChan != nil {
+							r.doneChan <- false
+						}
+					default:
+						return
+					}
+				}
 			}
 			if r.doneChan != nil {
 				r.doneChan <- true
 			}
 
 		case <-c.quit:
-			break out
-		}
-	}
-
-	// Drain any wait channels before exiting so nothing is left waiting
-	// around to send.
-cleanup:
-	for {
-		select {
-		case r := <-c.sendChan:
-			if r.doneChan != nil {
-				r.doneChan <- false
+			// Drain any wait channels before exiting so nothing is left
+			// waiting around to send.
+			for {
+				select {
+				case r := <-c.sendChan:
+					if r.doneChan != nil {
+						r.doneChan <- false
+					}
+				default:
+					return
+				}
 			}
-		default:
-			break cleanup
 		}
 	}
-	c.wg.Done()
-	rpcsLog.Tracef("Websocket client output handler done for %s", c.addr)
 }
 
 // SendMessage sends the passed json to the websocket client.  It is backed
@@ -1869,17 +1721,17 @@ func (c *wsClient) QueueNotification(marshalledJSON []byte) error {
 
 // Disconnected returns whether or not the websocket client is disconnected.
 func (c *wsClient) Disconnected() bool {
-	c.Lock()
+	c.mtx.Lock()
 	isDisconnected := c.disconnected
-	c.Unlock()
+	c.mtx.Unlock()
 
 	return isDisconnected
 }
 
 // Disconnect disconnects the websocket client.
 func (c *wsClient) Disconnect() {
-	c.Lock()
-	defer c.Unlock()
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
 
 	// Nothing to do if already disconnected.
 	if c.disconnected {
@@ -1923,11 +1775,18 @@ func newWebsocketClient(server *rpcServer, conn *websocket.Conn,
 		return nil, err
 	}
 
+	// Bound inbound message size the same as the JSON-RPC POST body, so an
+	// authenticated websocket client cannot force unbounded allocation via
+	// an oversized message.  inHandler tightens this further until an
+	// unauthenticated client completes in-band authentication.
+	conn.SetReadLimit(maxRequestSize)
+
 	client := &wsClient{
 		conn:              conn,
 		addr:              remoteAddr,
 		authenticated:     authenticated,
 		isAdmin:           isAdmin,
+		authTimeout:       time.Second * rpcAuthTimeoutSeconds,
 		sessionID:         sessionID,
 		server:            server,
 		addrRequests:      make(map[string]struct{}),
@@ -2011,13 +1870,13 @@ func handleLoadTxFilter(wsc *wsClient, icmd interface{}) (interface{}, error) {
 
 	params := wsc.server.cfg.ChainParams
 
-	wsc.Lock()
+	wsc.mtx.Lock()
 	if cmd.Reload || wsc.filterData == nil {
 		wsc.filterData = newWSClientFilter(cmd.Addresses, outPoints,
 			params)
-		wsc.Unlock()
+		wsc.mtx.Unlock()
 	} else {
-		wsc.Unlock()
+		wsc.mtx.Unlock()
 
 		wsc.filterData.mu.Lock()
 		for _, a := range cmd.Addresses {
@@ -2272,7 +2131,7 @@ func rescanBlock(wsc *wsClient, lookups *rescanKeys, blk *btcutil.Block) {
 			// attempting to spend to determine whether it is
 			// relevant to us.
 			pkScript, err := txscript.ComputePkScript(
-				txin.SignatureScript, txin.Witness,
+				txin.SignatureScript, txin.DecodeWitness(),
 			)
 			if err != nil {
 				continue
@@ -2424,9 +2283,9 @@ func handleRescanBlocks(wsc *wsClient, icmd interface{}) (interface{}, error) {
 	}
 
 	// Load client's transaction filter.  Must exist in order to continue.
-	wsc.Lock()
+	wsc.mtx.Lock()
 	filter := wsc.filterData
-	wsc.Unlock()
+	wsc.mtx.Unlock()
 	if filter == nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCMisc,

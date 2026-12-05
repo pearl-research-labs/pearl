@@ -7,10 +7,14 @@ import { createMainWindow } from './services/window-service/create-window';
 import { registerWindowIpc } from './ipc/register-window-ipc';
 import { registerManagerIpc } from './ipc/register-manager-ipc';
 import { ManagerService } from './services/manager-service';
+import { createBeforeQuitHandler } from './services/before-quit';
+import { removeActiveSetupFiles } from './services/setup-file';
 import { registerSyncIpc } from './ipc/register-sync-ipc';
 import { SyncService } from './services/sync-service';
 import { UpdateService } from './services/update-service/update-service';
 import { registerUpdateIpc } from './ipc/register-update-ipc';
+import { getCurrentNetwork, setCurrentNetwork } from './config/network-config';
+import { loadSavedNetwork } from './config/network-settings';
 import {
   UPDATE_RELEASE_TAG_PREFIX,
   UPDATE_REPO_NAME,
@@ -58,10 +62,33 @@ log.info(`Platform: ${process.platform}`);
 log.info(`Log file location: ${log.transports.file.getFile().path}`);
 log.info('====================================');
 
+// Enforce a single running instance. Each instance generates its own RPC
+// credentials, so a duplicate launch spawns a wallet process that cannot bind
+// the RPC port and every call to the surviving listener fails with 401.
+if (!app.requestSingleInstanceLock()) {
+  log.info('Pearl Wallet is already running; exiting this duplicate instance.');
+  app.exit(0);
+} else {
+  app.on('second-instance', () => {
+    const existingWindow = BrowserWindow.getAllWindows()[0];
+    if (existingWindow) {
+      if (existingWindow.isMinimized()) {
+        existingWindow.restore();
+      }
+      existingWindow.show();
+      existingWindow.focus();
+    }
+  });
+}
+
 let managerService: ManagerService | null = null;
 let updateService: UpdateService | null = null;
 
 app.whenReady().then(() => {
+  // Restore the last selected network before any window or service reads it.
+  setCurrentNetwork(loadSavedNetwork());
+  log.info(`Network: ${getCurrentNetwork()}`);
+
   electronApp.setAppUserModelId('com.pearl.wallet');
 
   app.on('browser-window-created', (_, window) => {
@@ -111,20 +138,20 @@ app.on('window-all-closed', async () => {
   }
 });
 
-// Perform async cleanup exactly once before quitting
-let isQuitting = false;
+app.on(
+  'before-quit',
+  createBeforeQuitHandler(
+    async () => {
+      try {
+        updateService?.stop();
+      } catch {
+        // Keep daemon shutdown independent of update timer cleanup.
+      }
+      await managerService?.stopWalletProcess();
+    },
+    () => app.quit()
+  )
+);
 
-app.on('before-quit', async event => {
-  if (isQuitting) {
-    return; // allow the quit to proceed
-  }
-  event.preventDefault(); // pause the quit
-  isQuitting = true;
-  try {
-    updateService?.stop();
-    await managerService?.stopWalletProcess();
-  } catch {
-    // swallow errors
-  }
-  app.quit(); // resume quit; handler runs again but won't prevent
-});
+app.on('will-quit', removeActiveSetupFiles);
+process.on('exit', removeActiveSetupFiles);

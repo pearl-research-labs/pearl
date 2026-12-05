@@ -351,8 +351,7 @@ func CheckProofOfWork(block *btcutil.Block, powLimit *big.Int) error {
 // ensure it is sane before continuing with processing.  These checks are
 // context free.
 //
-// The flags do not modify the behavior of this function directly, however they
-// are needed to pass along to checkProofOfWork.
+// BFNoPoWCheck skips proof verification and certificate ancestor checks.
 func CheckBlockHeaderSanity(header *wire.BlockHeader, cert wire.BlockCertificate, powLimit *big.Int,
 	timeSource MedianTimeSource, maxTimeOffsetMinutes int64, flags BehaviorFlags) error {
 
@@ -361,8 +360,8 @@ func CheckBlockHeaderSanity(header *wire.BlockHeader, cert wire.BlockCertificate
 		return ruleError(ErrCertificateMissing, "block has no certificate")
 	}
 
-	// Verify certificate is not too large (4 bytes for version + certificate payload).
-	certSize := 4 + cert.SerializedSize()
+	// Verify certificate is not too large (version prefix + certificate payload).
+	certSize := wire.CertificateVersionSize + cert.SerializedSize()
 	if certSize > wire.CertificateMaxSize {
 		str := fmt.Sprintf("certificate too large: %d bytes (max %d)",
 			certSize, wire.CertificateMaxSize)
@@ -417,15 +416,7 @@ func checkBlockSanity(block *btcutil.Block, chainParams *chaincfg.Params, timeSo
 	header := msgBlock.BlockHeader()
 	cert := msgBlock.BlockCertificate()
 
-	// Skip proof of work verification on simnet, to enable fast no-op mining in tests.
-	if chainParams.Net == wire.SimNet {
-		flags |= BFNoPoWCheck
-	}
-
-	err := CheckBlockHeaderSanity(header, cert, chainParams.PowLimit, timeSource, chainParams.MaxTimeOffsetMinutes, flags)
-	if err != nil {
-		return err
-	}
+	flags |= NetBehaviorFlags(chainParams)
 
 	// A block must have at least one transaction.
 	numTx := len(msgBlock.Transactions)
@@ -503,7 +494,16 @@ func checkBlockSanity(block *btcutil.Block, chainParams *chaincfg.Params, timeSo
 		existingTxHashes[*hash] = struct{}{}
 	}
 
-	return nil
+	// A V4 certificate can never be valid on a network with no FP8 fork height. These checks do not know the block
+	// height, so reject it here: otherwise the V4 verifier runs on the block before CheckCertificateRules rejects it.
+	if cert != nil && cert.Version() == wire.CertificateVersionV4 && chainParams.Fp8ForkHeight == 0 {
+		str := fmt.Sprintf("certificate version %d is not allowed: the FP8 fork is not scheduled on %s",
+			cert.Version(), chainParams.Name)
+		return ruleError(ErrDisallowedCertVersion, str)
+	}
+
+	// certificate verification is compute intensive, so we ensure it is performed last.
+	return CheckBlockHeaderSanity(header, cert, chainParams.PowLimit, timeSource, chainParams.MaxTimeOffsetMinutes, flags)
 }
 
 // CheckBlockSanity performs some preliminary checks on a block to ensure it is
@@ -512,19 +512,87 @@ func CheckBlockSanity(block *btcutil.Block, chainParams *chaincfg.Params, timeSo
 	return checkBlockSanity(block, chainParams, timeSource, BFNone)
 }
 
-// CheckCertificateVersion enforces the MoE certificate fork:
-//   - At and after MoEForkHeight: only V2 accepted
-//   - Before MoEForkHeight (or fork disabled): only V1 accepted
-func CheckCertificateVersion(cert wire.BlockCertificate, height int32, params *chaincfg.Params) error {
-	if cert == nil {
-		return ruleError(ErrCertificateMissing, "block has no certificate")
-	}
+// checkCertVersionAtHeight enforces the certificate version that the height requires. It reads only the version, so
+// it is safe to run on a certificate that has not been verified yet.
+func checkCertVersionAtHeight(cert wire.BlockCertificate, height int32, params *chaincfg.Params) error {
 	want := params.RequiredCertVersion(height)
 	if cert.Version() != want {
 		str := fmt.Sprintf("certificate version %d is not allowed at height %d "+
 			"(require version %d)", cert.Version(), height, want)
 		return ruleError(ErrDisallowedCertVersion, str)
 	}
+	return nil
+}
+
+// checkV4CertHeight rejects a V4 certificate on a block whose parent is known and whose height is below the FP8 fork
+// height. ProcessBlock runs it ahead of checkBlockSanity, which verifies the certificate without knowing the height:
+// CheckCertificateRules rejects such a block anyway, but only after the V4 verifier has run on it.
+//
+// Two cases are left to the later checks. On a network with no FP8 fork height, checkBlockSanity rejects every V4
+// certificate. A block whose parent is unknown has no height yet, so it is still verified before it is kept as an
+// orphan.
+func (b *BlockChain) checkV4CertHeight(msgBlock *wire.MsgBlock) error {
+	cert := msgBlock.BlockCertificate()
+	if cert == nil || cert.Version() != wire.CertificateVersionV4 || b.chainParams.Fp8ForkHeight == 0 {
+		return nil
+	}
+	prevNode := b.index.LookupNode(&msgBlock.BlockHeader().PrevBlock)
+	if prevNode == nil {
+		return nil
+	}
+	return checkCertVersionAtHeight(cert, prevNode.height+1, b.chainParams)
+}
+
+// CheckCertificateRules enforces the height-gated rules a block certificate
+// must satisfy:
+//   - Before MoEForkHeight (or with the fork disabled): only V1 accepted
+//   - At and after MoEForkHeight (hardfork): only V2 accepted
+//   - At and after SaltedSeedForkHeight (hardfork): only V3 accepted
+//   - At and after Fp8ForkHeight (hardfork): only V4 accepted
+//   - At and after DenseOnlyForkHeight (softfork): V2/V3 certificates must
+//     carry a dense (non-MoE) proof
+//   - At and after RankPenaltyForkHeight (softfork): the proof's noise rank
+//     must meet a minimum and its jackpot must meet a difficulty bound scaled
+//     for that rank. V4 fp8 public data is a different encoding, so this
+//     rule is not applied to V4.
+//
+// These rules run here rather than alongside the proof verification in
+// checkProofOfWork because activation depends on the block height, which the
+// context-free sanity checks do not have. Reading the certificate apart from
+// its proof is sound: the header's proof commitment covers the certificate
+// version and public data, so the proof verified there binds everything these
+// rules read.
+//
+// The rank-penalty rule reads the proof's public data, so it is skipped
+// whenever proof of work is not verified (BFNoPoWCheck), which covers block
+// templates and the networks NetBehaviorFlags exempts.
+func CheckCertificateRules(header *wire.BlockHeader, cert wire.BlockCertificate,
+	height int32, params *chaincfg.Params, flags BehaviorFlags) error {
+
+	if cert == nil {
+		return ruleError(ErrCertificateMissing, "block has no certificate")
+	}
+	if err := checkCertVersionAtHeight(cert, height, params); err != nil {
+		return err
+	}
+
+	if cert.IsMoE() && params.IsDenseOnlyForkActive(height) {
+		str := fmt.Sprintf("MoE certificate is not allowed at height %d "+
+			"(dense-only fork active from height %d)",
+			height, params.DenseOnlyForkHeight)
+		return ruleError(ErrDisallowedCertVersion, str)
+	}
+
+	if cert.Version() != wire.CertificateVersionV4 &&
+		params.IsRankPenaltyForkActive(height) && flags&BFNoPoWCheck != BFNoPoWCheck {
+		if err := zkpow.CheckRankPenalty(header.Bits, cert.PublicDataBytes()); err != nil {
+			str := fmt.Sprintf("certificate fails the rank penalty rule at "+
+				"height %d (fork active from height %d): %v",
+				height, params.RankPenaltyForkHeight, err)
+			return ruleError(ErrRankPenalty, str)
+		}
+	}
+
 	return nil
 }
 
@@ -710,6 +778,8 @@ func CheckBlockHeaderContext(header *wire.BlockHeader, prevNode chaincfg.HeaderC
 //
 // This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) checkBlockContext(block *btcutil.Block, prevNode *blockNode, flags BehaviorFlags) error {
+	flags |= NetBehaviorFlags(b.chainParams)
+
 	// Perform all block header related validation checks.
 	header := block.MsgBlock().BlockHeader()
 	err := CheckBlockHeaderContext(header, prevNode, flags, b, false)
@@ -717,11 +787,19 @@ func (b *BlockChain) checkBlockContext(block *btcutil.Block, prevNode *blockNode
 		return err
 	}
 
-	// Enforce the V1/V2 certificate version policy (consensus-critical,
-	// runs regardless of BFFastAdd).
+	// Enforce the height-gated certificate rules (consensus-critical, run
+	// regardless of BFFastAdd).
 	blockHeight := prevNode.height + 1
-	if err := CheckCertificateVersion(block.MsgBlock().BlockCertificate(),
-		blockHeight, b.chainParams); err != nil {
+	cert := block.MsgBlock().BlockCertificate()
+	if err := CheckCertificateRules(
+		header, cert, blockHeight, b.chainParams, flags,
+	); err != nil {
+		return err
+	}
+
+	// Witness data is outside the header's merkle root, so checkpoints cannot
+	// authenticate it (runs regardless of BFFastAdd).
+	if err := ValidateWitnessCommitment(block); err != nil {
 		return err
 	}
 
@@ -743,17 +821,6 @@ func (b *BlockChain) checkBlockContext(block *btcutil.Block, prevNode *blockNode
 		coinbaseTx := block.Transactions()[0]
 		// BIP-34 is enforced for all blocks; this validates correct height encoding.
 		if err := CheckSerializedHeight(coinbaseTx, blockHeight); err != nil {
-			return err
-		}
-
-		// Validate the witness commitment (if any) within the
-		// block.  This involves asserting that if the coinbase
-		// contains the special commitment output, then this
-		// merkle root matches a computed merkle root of all
-		// the wtxid's of the transactions within the block. In
-		// addition, various other checks against the
-		// coinbase's witness stack.
-		if err := ValidateWitnessCommitment(block); err != nil {
 			return err
 		}
 
@@ -781,7 +848,7 @@ func (b *BlockChain) checkBlockContext(block *btcutil.Block, prevNode *blockNode
 // https://github.com/bitcoin/bips/blob/master/bip-0030.mediawiki and
 // http://r6.ca/blog/20120206T005236Z.html.
 //
-// This function MUST be called with the chain state lock held (for reads).
+// This function MUST be called with the chain state lock held (for writes).
 func (b *BlockChain) checkBIP0030(node *blockNode, block *btcutil.Block, view *UtxoViewpoint) error {
 	// Fetch utxos for all of the transaction outputs in this block.
 	// Typically, there will not be any utxos for any of the outputs.
@@ -810,6 +877,32 @@ func (b *BlockChain) checkBIP0030(node *blockNode, block *btcutil.Block, view *U
 		}
 	}
 
+	return nil
+}
+
+// checkBlockTransactionOrder ensures that inputs referencing transactions in
+// this block only spend outputs of earlier transactions.  Check this before
+// connecting even previously validated blocks, since older versions could
+// incorrectly mark blocks with forward references as valid.
+func checkBlockTransactionOrder(block *btcutil.Block) error {
+	transactions := block.Transactions()
+	positions := make(map[chainhash.Hash]int, len(transactions))
+	for i, tx := range transactions {
+		positions[*tx.Hash()] = i
+	}
+	for i, tx := range transactions {
+		if IsCoinBase(tx) {
+			continue
+		}
+		for _, txIn := range tx.MsgTx().TxIn {
+			outpoint := txIn.PreviousOutPoint
+			if parent, ok := positions[outpoint.Hash]; ok && parent >= i {
+				str := fmt.Sprintf("output %v referenced from transaction %s "+
+					"is not from an earlier transaction in the block", outpoint, tx.Hash())
+				return ruleError(ErrMissingTxOut, str)
+			}
+		}
+	}
 	return nil
 }
 
@@ -1028,18 +1121,6 @@ func (b *BlockChain) checkConnectBlock(node *blockNode, block *btcutil.Block, vi
 		return ruleError(ErrBadCoinbaseValue, str)
 	}
 
-	// Don't run scripts if this node is before the latest known good
-	// checkpoint since the validity is verified via the checkpoints (all
-	// transactions are included in the merkle root hash and any changes
-	// will therefore be detected by the next checkpoint).  This is a huge
-	// optimization because running the scripts is the most time consuming
-	// portion of block handling.
-	checkpoint := b.LatestCheckpoint()
-	runScripts := true
-	if checkpoint != nil && node.height <= checkpoint.Height {
-		runScripts = false
-	}
-
 	// All script validation behaviors are unconditional in Pearl.
 	var scriptFlags txscript.ScriptFlags
 
@@ -1071,12 +1152,12 @@ func (b *BlockChain) checkConnectBlock(node *blockNode, block *btcutil.Block, vi
 	// transactions are actually allowed to spend the coins by running the
 	// expensive ECDSA signature check scripts.  Doing this last helps
 	// prevent CPU exhaustion attacks.
-	if runScripts {
-		err := checkBlockScripts(block, view, scriptFlags, b.sigCache,
-			b.hashCache)
-		if err != nil {
-			return err
-		}
+	//
+	// Scripts run below the latest checkpoint too: blocks matched against the checkpointed header list are fast-added
+	// and skip this check when they extend the tip, so a block reaching it there need not be on the checkpointed chain.
+	err = checkBlockScripts(block, view, scriptFlags, b.sigCache, b.hashCache)
+	if err != nil {
+		return err
 	}
 
 	// Update the best hash for view to include this block since all of its
@@ -1135,24 +1216,16 @@ func (b *BlockChain) ChainParams() *chaincfg.Params {
 }
 
 // CheckHeaderSanity is the header-only equivalent of CheckBlockSanity,
-// wired with the chain's own time source and chain parameters. It mirrors
-// checkBlockSanity's SimNet special-case so that headers-only validation
-// stays consistent with full-block validation: SimNet uses dummy
-// certificates from SolveBlock and depends on PoW verification being
-// skipped at the validation layer.
+// wired with the chain's own time source and chain parameters.
 func (b *BlockChain) CheckHeaderSanity(header *wire.BlockHeader,
 	cert wire.BlockCertificate) error {
 
-	flags := BFNone
-	if b.chainParams.Net == wire.SimNet {
-		flags |= BFNoPoWCheck
-	}
 	return CheckBlockHeaderSanity(
 		header, cert,
 		b.chainParams.PowLimit,
 		b.timeSource,
 		b.chainParams.MaxTimeOffsetMinutes,
-		flags,
+		NetBehaviorFlags(b.chainParams),
 	)
 }
 

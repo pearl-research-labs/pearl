@@ -21,7 +21,7 @@ from pearl_gateway.comm.dataclasses import (
     OpenedBlockInfo,
 )
 from pearl_gateway.config import MinerRpcConfig, PearlConfig
-from pearl_mining import MatrixMerkleProof, MerkleProof, PlainProof, ZKProof
+from pearl_mining import MatrixMerkleProof, MerkleProof, PlainProof, ZKProof, penalized_target_bound
 
 
 @pytest.fixture(scope="session")
@@ -77,9 +77,23 @@ def sample_block_template_data():
     }
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def sample_block_template(sample_block_template_data, mining_address):
-    """Create a sample BlockTemplate for testing."""
+    """Create a sample BlockTemplate for testing.
+
+    Function-scoped so tests that mutate fields (e.g. ``share_target``) get a
+    fresh instance per test.
+    """
+    return _build_sample_block_template(sample_block_template_data, mining_address)
+
+
+@pytest.fixture(scope="session")
+def session_sample_block_template(sample_block_template_data, mining_address):
+    """Session-scoped sample BlockTemplate for session fixtures; do not mutate."""
+    return _build_sample_block_template(sample_block_template_data, mining_address)
+
+
+def _build_sample_block_template(sample_block_template_data, mining_address):
     from pearl_gateway.rpc_types import GetBlockTemplateResponse
 
     return BlockTemplate.from_get_block_template(
@@ -343,8 +357,15 @@ def _adjust_mining_job_target(
     mining_config: MiningConfiguration,
     target: int,
 ) -> MiningJob:
-    target //= MiningJob._get_difficulty_adjustment_factor(mining_config)
-    return MiningJob(incomplete_header_bytes=incomplete_header_bytes, target=target)
+    bound = penalized_target_bound(1, mining_config)
+    if bound is None:
+        raise ValueError("degenerate mining config in test scaffolding")
+    target //= bound
+    return MiningJob(
+        incomplete_header_bytes=incomplete_header_bytes,
+        target=target,
+        cert_version=CertificateVersion.ZK_MOE,
+    )
 
 
 @pytest.fixture

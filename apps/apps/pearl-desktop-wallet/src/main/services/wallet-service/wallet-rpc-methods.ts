@@ -63,8 +63,12 @@ class WalletRpcMethods {
     return this.rpc.call<void>('walletpassphrase', [passphrase, timeout]);
   }
 
-  lockWallet() {
-    return this.rpc.call<void>('walletlock', []);
+  lockWallet(timeoutMs?: number) {
+    return this.rpc.call<void>('walletlock', [], timeoutMs);
+  }
+
+  stopDaemon(timeoutMs: number) {
+    return this.rpc.call<string>('stop', [], timeoutMs);
   }
 
   changeWalletPassphrase(oldPassphrase: string, newPassphrase: string) {
@@ -74,6 +78,14 @@ class WalletRpcMethods {
   sendFromDefaultAccount(toAddress: string, amount: number, feeRate: number, minconf: number = 0) {
     const outputs = { [toAddress]: amount };
     return this.rpc.call<string>('sendmany', ['default', outputs, feeRate, minconf]);
+  }
+
+  removeTransaction(txid: string) {
+    return this.rpc.call<{ removed: string[] }>('removetransaction', [txid]).then(r => r.removed);
+  }
+
+  rebroadcastTransaction(txid: string) {
+    return this.rpc.call<{ announced: string[] }>('rebroadcasttransaction', [txid]).then(r => r.announced);
   }
 
   async validateAddress(address: string) {

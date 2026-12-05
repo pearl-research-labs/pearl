@@ -6,7 +6,6 @@ package wire
 
 import (
 	"encoding/binary"
-	"fmt"
 	"io"
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
@@ -35,6 +34,21 @@ func (c *CertificateV1) BlockHash() chainhash.Hash {
 	return c.Hash
 }
 
+// PublicDataBytes returns the public data bytes for V1 certificates.
+func (c *CertificateV1) PublicDataBytes() []byte {
+	return c.PublicData[:]
+}
+
+// ProofBytes returns the raw ZK proof bytes.
+func (c *CertificateV1) ProofBytes() []byte {
+	return c.ProofData
+}
+
+// IsMoE reports whether the certificate carries a MoE proof (always false for V1).
+func (c *CertificateV1) IsMoE() bool {
+	return false
+}
+
 // ProofCommitment computes SHA256d(CertificateVersion_LE(4) || PublicData(164)).
 func (c *CertificateV1) ProofCommitment() chainhash.Hash {
 	var buf [4 + PublicDataSizeV1]byte
@@ -46,6 +60,9 @@ func (c *CertificateV1) ProofCommitment() chainhash.Hash {
 // Serialize: BlockHash(32) + PublicData(164) + ProofLen(4) + ProofData
 // Version excluded - handled by MsgCertificate.
 func (c *CertificateV1) Serialize(w io.Writer) error {
+	if err := checkBlobLen("proof_data", len(c.ProofData), MaxZKProofSize); err != nil {
+		return err
+	}
 	if _, err := w.Write(c.Hash[:]); err != nil {
 		return err
 	}
@@ -75,8 +92,8 @@ func (c *CertificateV1) Deserialize(r io.Reader) error {
 	if err := binary.Read(r, binary.LittleEndian, &proofLen); err != nil {
 		return err
 	}
-	if proofLen > MaxZKProofSize {
-		return fmt.Errorf("proof data too large: %d bytes (max %d)", proofLen, MaxZKProofSize)
+	if err := checkBlobLen("proof_data", proofLen, MaxZKProofSize); err != nil {
+		return err
 	}
 	c.ProofData = make([]byte, proofLen)
 	if _, err := io.ReadFull(r, c.ProofData); err != nil {

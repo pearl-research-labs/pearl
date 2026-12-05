@@ -140,6 +140,10 @@ type Client struct {
 	// POST mode.
 	httpClient *http.Client
 
+	// httpURL is the request URL used for every HTTP POST. Host and DisableTLS are immutable after New, so it is
+	// computed once.
+	httpURL string
+
 	// backendVersion is the version of the backend the client is currently
 	// connected to. This should be retrieved through GetVersion.
 	backendVersionMu sync.Mutex
@@ -177,6 +181,12 @@ type Client struct {
 	disconnect      chan struct{}
 	shutdown        chan struct{}
 	wg              sync.WaitGroup
+
+	// connHandlers counts the input and output handlers of the current
+	// websocket connection. They read wsConn and the disconnect channel on
+	// every pass, so one still running after a reconnect would use the
+	// replacement connection alongside its own handlers.
+	connHandlers sync.WaitGroup
 }
 
 // NextID returns the next id to be used when sending a JSON-RPC message.  This
@@ -494,6 +504,7 @@ out:
 
 	// Ensure the connection is closed.
 	c.Disconnect()
+	c.connHandlers.Done()
 	c.wg.Done()
 	log.Tracef("RPC client input handler done for %s", c.config.Host)
 }
@@ -539,6 +550,7 @@ cleanup:
 			break cleanup
 		}
 	}
+	c.connHandlers.Done()
 	c.wg.Done()
 	log.Tracef("RPC client output handler done for %s", c.config.Host)
 }
@@ -699,6 +711,11 @@ out:
 			break out
 		}
 
+		// Replacing wsConn while the old connection's handlers still
+		// run would hand them the new connection. doDisconnect closed
+		// the old one, so they are already returning.
+		c.connHandlers.Wait()
+
 	reconnect:
 		for {
 			select {
@@ -766,59 +783,55 @@ out:
 // handleSendPostMessage handles performing the passed HTTP request, reading the
 // result, unmarshalling it, and delivering the unmarshalled result to the
 // provided response channel.
-func (c *Client) handleSendPostMessage(jReq *jsonRequest) {
+func (c *Client) handleSendPostMessage(ctx context.Context, jReq *jsonRequest) {
+	tries := c.config.HTTPPostTries
+	if tries < 1 {
+		tries = 10
+	}
+	c.sendPostRequestAndRespond(ctx, jReq, tries)
+}
+
+func sendPostRequestWithRetry(ctx context.Context, jReq *jsonRequest, tries int, httpClient *http.Client,
+	config *ConnConfig, httpURL string, batch bool) ([]byte, error) {
+
 	var (
 		lastErr      error
 		backoff      time.Duration
 		httpResponse *http.Response
+		err          error
 	)
 
-	httpURL, err := c.config.httpURL()
-	if err != nil {
-		jReq.responseChan <- &Response{
-			err: fmt.Errorf("failed to parse address %v", err),
-		}
-		return
-	}
-
-	tries := 10
+retryloop:
 	for i := 0; i < tries; i++ {
 		var httpReq *http.Request
 
 		bodyReader := bytes.NewReader(jReq.marshalledJSON)
-		httpReq, err = http.NewRequest("POST", httpURL, bodyReader)
+		httpReq, err = http.NewRequestWithContext(ctx, "POST", httpURL, bodyReader)
 		if err != nil {
-			jReq.responseChan <- &Response{result: nil, err: err}
-			return
+			return nil, err
 		}
 		httpReq.Close = true
 		httpReq.Header.Set("Content-Type", "application/json")
-		for key, value := range c.config.ExtraHeaders {
+		for key, value := range config.ExtraHeaders {
 			httpReq.Header.Set(key, value)
 		}
 
-		// Configure basic access authorization.
-		user, pass, err := c.config.getAuth()
-		if err != nil {
-			jReq.responseChan <- &Response{result: nil, err: err}
-			return
+		if !config.DisableAuth {
+			user, pass, authErr := config.getAuth()
+			if authErr != nil {
+				return nil, authErr
+			}
+			httpReq.SetBasicAuth(user, pass)
 		}
-		httpReq.SetBasicAuth(user, pass)
 
-		httpResponse, err = c.httpClient.Do(httpReq)
+		httpResponse, err = httpClient.Do(httpReq)
 
-		// Quit the retry loop on success or if we can't retry anymore.
 		if err == nil || i == tries-1 {
 			break
 		}
 
-		// Save the last error for the case where we backoff further,
-		// retry and get an invalid response but no error. If this
-		// happens the saved last error will be used to enrich the error
-		// message that we pass back to the caller.
 		lastErr = err
 
-		// Backoff sleep otherwise.
 		backoff = requestRetryInterval * time.Duration(i+1)
 		if backoff > time.Minute {
 			backoff = time.Minute
@@ -830,60 +843,51 @@ func (c *Client) handleSendPostMessage(jReq *jsonRequest) {
 		select {
 		case <-time.After(backoff):
 
-		case <-c.shutdown:
-			return
+		case <-ctx.Done():
+			err = ctx.Err()
+			break retryloop
 		}
 	}
 	if err != nil {
-		jReq.responseChan <- &Response{err: err}
-		return
+		return nil, err
 	}
 
-	// We still want to return an error if for any reason the response
-	// remains empty.
 	if httpResponse == nil {
-		jReq.responseChan <- &Response{
-			err: fmt.Errorf("invalid http POST response (nil), "+
-				"method: %s, id: %d, last error=%v",
-				jReq.method, jReq.id, lastErr),
-		}
-		return
+		return nil, fmt.Errorf("invalid http POST response (nil), method: %s, id: %d, last error=%v",
+			jReq.method, jReq.id, lastErr)
 	}
 
-	// Read the raw bytes and close the response.
 	respBytes, err := io.ReadAll(httpResponse.Body)
 	httpResponse.Body.Close()
 	if err != nil {
-		err = fmt.Errorf("error reading json reply: %v", err)
-		jReq.responseChan <- &Response{err: err}
-		return
+		return nil, fmt.Errorf("error reading json reply: %w", err)
 	}
 
-	// Try to unmarshal the response as a regular JSON-RPC response.
 	var resp rawResponse
 	var batchResponse json.RawMessage
-	if c.batch {
+	if batch {
 		err = json.Unmarshal(respBytes, &batchResponse)
 	} else {
 		err = json.Unmarshal(respBytes, &resp)
 	}
 	if err != nil {
-		// When the response itself isn't a valid JSON-RPC response
-		// return an error which includes the HTTP status code and raw
-		// response bytes.
-		err = fmt.Errorf("status code: %d, response: %q",
-			httpResponse.StatusCode, string(respBytes))
-		jReq.responseChan <- &Response{err: err}
-		return
+		return nil, fmt.Errorf("status code: %d, response: %q", httpResponse.StatusCode, string(respBytes))
 	}
-	var res []byte
-	if c.batch {
-		// errors must be dealt with downstream since a whole request cannot
-		// "error out" other than through the status code error handled above
-		res, err = batchResponse, nil
-	} else {
-		res, err = resp.result()
+
+	if batch {
+		return batchResponse, nil
 	}
+
+	return resp.result()
+}
+
+func (c *Client) sendPostRequestAndRespond(ctx context.Context, jReq *jsonRequest, tries int) {
+	res, err := sendPostRequestWithRetry(ctx, jReq, tries, c.httpClient, c.config, c.httpURL, c.batch)
+
+	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), ErrClientShutdown) {
+		err = ErrClientShutdown
+	}
+
 	jReq.responseChan <- &Response{result: res, err: err}
 }
 
@@ -891,30 +895,25 @@ func (c *Client) handleSendPostMessage(jReq *jsonRequest) {
 // in HTTP POST mode.  It uses a buffered channel to serialize output messages
 // while allowing the sender to continue running asynchronously.  It must be run
 // as a goroutine.
-func (c *Client) sendPostHandler() {
+func (c *Client) sendPostHandler(ctx context.Context) {
 out:
 	for {
-		// Send any messages ready for send until the shutdown channel
-		// is closed.
 		select {
 		case jReq := <-c.sendPostChan:
-			c.handleSendPostMessage(jReq)
+			c.handleSendPostMessage(ctx, jReq)
 
-		case <-c.shutdown:
+		case <-ctx.Done():
 			break out
 		}
 	}
 
-	// Drain any wait channels before exiting so nothing is left waiting
-	// around to send.
+	err := context.Cause(ctx)
+
 cleanup:
 	for {
 		select {
 		case jReq := <-c.sendPostChan:
-			jReq.responseChan <- &Response{
-				result: nil,
-				err:    ErrClientShutdown,
-			}
+			jReq.responseChan <- &Response{result: nil, err: err}
 
 		default:
 			break cleanup
@@ -928,10 +927,11 @@ cleanup:
 // HTTP client associated with the client.  It is backed by a buffered channel,
 // so it will not block until the send channel is full.
 func (c *Client) sendPostRequest(jReq *jsonRequest) {
-	// Don't send the message if shutting down.
 	select {
 	case <-c.shutdown:
 		jReq.responseChan <- &Response{result: nil, err: ErrClientShutdown}
+		return
+
 	default:
 	}
 
@@ -940,7 +940,7 @@ func (c *Client) sendPostRequest(jReq *jsonRequest) {
 		log.Tracef("Sent command [%s] with id %d", jReq.method, jReq.id)
 
 	case <-c.shutdown:
-		return
+		jReq.responseChan <- &Response{result: nil, err: ErrClientShutdown}
 	}
 }
 
@@ -1178,10 +1178,16 @@ func (c *Client) start() {
 	// Start the I/O processing handlers depending on whether the client is
 	// in HTTP POST mode or the default websocket mode.
 	if c.config.HTTPPostMode {
+		ctx, cancel := context.WithCancelCause(context.Background())
 		c.wg.Add(1)
-		go c.sendPostHandler()
+		go c.sendPostHandler(ctx)
+		go func() {
+			<-c.shutdown
+			cancel(ErrClientShutdown)
+		}()
 	} else {
 		c.wg.Add(3)
+		c.connHandlers.Add(2)
 		go func() {
 			if c.ntfnHandlers != nil {
 				if c.ntfnHandlers.OnClientConnected != nil {
@@ -1232,6 +1238,10 @@ type ConnConfig struct {
 	// Params is the string representing the network that the server
 	// is running. If there is no parameter set in the config, then
 	// mainnet will be used by default.
+	//
+	// It must be set for any other network: the methods that return
+	// addresses fail with btcutil.ErrWrongNetwork for addresses that
+	// belong to a different network.
 	Params string
 
 	// DisableTLS specifies whether transport layer security should be
@@ -1244,6 +1254,11 @@ type ConnConfig struct {
 	// for the TLS connection.  It has no effect if the DisableTLS parameter
 	// is true.
 	Certificates []byte
+
+	// TLSSkipVerify disables verification of the server's certificate chain
+	// and host name when set.  It has no effect if DisableTLS is true.  This
+	// is insecure and intended only for testing.
+	TLSSkipVerify bool
 
 	// Proxy specifies to connect through a SOCKS 5 proxy server.  It may
 	// be an empty string if a proxy is not required.
@@ -1277,6 +1292,12 @@ type ConnConfig struct {
 	// flag can be set to true to use basic HTTP POST requests instead.
 	HTTPPostMode bool
 
+	// HTTPPostTries is the number of times an HTTP POST request is attempted
+	// before giving up.  Values less than one fall back to the default of
+	// 10.  A value of one disables retries, which is appropriate for
+	// one-shot clients that prefer to fail fast.
+	HTTPPostTries int
+
 	// ExtraHeaders specifies the extra headers when perform request. It's
 	// useful when RPC provider need customized headers.
 	ExtraHeaders map[string]string
@@ -1284,6 +1305,11 @@ type ConnConfig struct {
 	// EnableBCInfoHacks is an option provided to enable compatibility hacks
 	// when connecting to blockchain.info RPC server
 	EnableBCInfoHacks bool
+
+	// DisableAuth instructs the client to skip generating a Basic Authorization header for RPC requests.
+	// Caller-provided Authorization values in ExtraHeaders are still sent. Providers that authenticate through
+	// the URL reject requests carrying a second Authorization header.
+	DisableAuth bool
 }
 
 // getAuth returns the username and passphrase that will actually be used for
@@ -1326,45 +1352,61 @@ func (config *ConnConfig) retrieveCookie() (username, passphrase string, err err
 // newHTTPClient returns a new http client that is configured according to the
 // proxy and TLS settings in the associated connection configuration.
 func newHTTPClient(config *ConnConfig) (*http.Client, error) {
-	// Set proxy function if there is a proxy configured.
-	var proxyFunc func(*http.Request) (*url.URL, error)
+	// Set up the SOCKS5 proxy if one is configured.
+	var proxy *socks.Proxy
 	if config.Proxy != "" {
-		proxyURL, err := url.Parse(config.Proxy)
-		if err != nil {
-			return nil, err
+		proxy = &socks.Proxy{
+			Addr:     config.Proxy,
+			Username: config.ProxyUser,
+			Password: config.ProxyPass,
 		}
-		proxyFunc = http.ProxyURL(proxyURL)
 	}
 
 	// Configure TLS if needed.
 	var tlsConfig *tls.Config
 	if !config.DisableTLS {
+		tlsConfig = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: config.TLSSkipVerify,
+		}
 		if len(config.Certificates) > 0 {
 			pool := x509.NewCertPool()
 			pool.AppendCertsFromPEM(config.Certificates)
-			tlsConfig = &tls.Config{
-				RootCAs: pool,
-			}
+			tlsConfig.RootCAs = pool
 		}
 	}
 
-	parsedDialAddr, err := ParseAddressString(config.Host)
-	if err != nil {
-		return nil, err
+	var dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	if proxy != nil {
+		// Hand the SOCKS proxy the unresolved host so the proxy performs
+		// name resolution. This mirrors the websocket dial path, supports
+		// .onion / proxy-only hostnames, and avoids leaking a local DNS
+		// query for the destination.
+		host, err := hostPort(config.Host)
+		if err != nil {
+			return nil, err
+		}
+		dialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			// go-socks has no context-aware dial, but net/http abandons
+			// the dial (and closes any late connection) once ctx is done,
+			// so the request still honors the client timeout.
+			return proxy.Dial("tcp", host)
+		}
+	} else {
+		parsedDialAddr, err := ParseAddressString(config.Host)
+		if err != nil {
+			return nil, err
+		}
+		dialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			d := &net.Dialer{}
+			return d.DialContext(ctx, parsedDialAddr.Network(),
+				parsedDialAddr.String())
+		}
 	}
 	client := http.Client{
 		Transport: &http.Transport{
-			Proxy:           proxyFunc,
 			TLSClientConfig: tlsConfig,
-			DialContext: func(ctx context.Context, _,
-				_ string) (net.Conn, error) {
-				d := &net.Dialer{}
-				return d.DialContext(
-					ctx,
-					parsedDialAddr.Network(),
-					parsedDialAddr.String(),
-				)
-			},
+			DialContext:     dialContext,
 		},
 		Timeout: defaultHTTPTimeout,
 	}
@@ -1373,29 +1415,22 @@ func newHTTPClient(config *ConnConfig) (*http.Client, error) {
 }
 
 // httpURL returns the URL to use for HTTP POST requests.
-func (config *ConnConfig) httpURL() (string, error) {
+func (config *ConnConfig) httpURL() string {
 	protocol := "http"
 	if !config.DisableTLS {
 		protocol = "https"
 	}
 
-	parsedAddr, err := ParseAddressString(config.Host)
-	if err != nil {
-		return "", fmt.Errorf("error parsing host '%v': %v",
-			config.Host, err)
-	}
-
-	var httpURL string
-	switch parsedAddr.Network() {
-	case "unix", "unixpacket":
+	// Detect unix sockets by scheme prefix rather than resolving the host,
+	// so proxy-only / .onion destinations are not looked up locally.
+	if strings.HasPrefix(config.Host, "unix://") ||
+		strings.HasPrefix(config.Host, "unixpacket://") {
 		// Using a placeholder URL because a non-empty URL is required.
 		// The Unix domain socket is specified in the DialContext.
-		httpURL = protocol + "://unix"
-	default:
-		httpURL = protocol + "://" + config.Host
+		return protocol + "://unix"
 	}
 
-	return httpURL, nil
+	return protocol + "://" + config.Host
 }
 
 // dial opens a websocket connection using the passed connection configuration
@@ -1406,7 +1441,8 @@ func dial(config *ConnConfig) (*websocket.Conn, error) {
 	var scheme = "ws"
 	if !config.DisableTLS {
 		tlsConfig = &tls.Config{
-			MinVersion: tls.VersionTLS12,
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: config.TLSSkipVerify,
 		}
 		if len(config.Certificates) > 0 {
 			pool := x509.NewCertPool()
@@ -1430,16 +1466,16 @@ func dial(config *ConnConfig) (*websocket.Conn, error) {
 		dialer.NetDial = proxy.Dial
 	}
 
-	// The RPC server requires basic authorization, so create a custom
-	// request header with the Authorization header set.
-	user, pass, err := config.getAuth()
-	if err != nil {
-		return nil, err
-	}
-	login := user + ":" + pass
-	auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(login))
 	requestHeader := make(http.Header)
-	requestHeader.Add("Authorization", auth)
+	if !config.DisableAuth {
+		user, pass, err := config.getAuth()
+		if err != nil {
+			return nil, err
+		}
+		login := user + ":" + pass
+		auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(login))
+		requestHeader.Add("Authorization", auth)
+	}
 	for key, value := range config.ExtraHeaders {
 		requestHeader.Add(key, value)
 	}
@@ -1482,6 +1518,7 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 	// when running in HTTP POST mode.
 	var wsConn *websocket.Conn
 	var httpClient *http.Client
+	var httpURL string
 	connEstablished := make(chan struct{})
 	var start bool
 	if config.HTTPPostMode {
@@ -1493,6 +1530,7 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 		if err != nil {
 			return nil, err
 		}
+		httpURL = config.httpURL()
 	} else {
 		if !config.DisableConnectOnNew {
 			var err error
@@ -1508,6 +1546,7 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 		config:          config,
 		wsConn:          wsConn,
 		httpClient:      httpClient,
+		httpURL:         httpURL,
 		requestMap:      make(map[uint64]*list.Element),
 		requestList:     list.New(),
 		batch:           false,
@@ -1530,6 +1569,8 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 		client.chainParams = &chaincfg.MainNetParams
 	case chaincfg.TestNetParams.Name:
 		client.chainParams = &chaincfg.TestNetParams
+	case chaincfg.TestNet2Params.Name:
+		client.chainParams = &chaincfg.TestNet2Params
 	case chaincfg.RegressionNetParams.Name:
 		client.chainParams = &chaincfg.RegressionNetParams
 	case chaincfg.SigNetParams.Name:
@@ -1567,8 +1608,9 @@ func NewBatch(config *ConnConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client.batch = true //copy the client with changed batch setting
-	client.start()
+	// New() already started the HTTP handlers.
+	client.batch = true
+
 	return client, nil
 }
 
@@ -1680,20 +1722,24 @@ func (c *Client) BackendVersion() (BackendVersion, error) {
 	return c.backendVersion, nil
 }
 
-func (c *Client) sendAsync() (FutureGetBulkResult, error) {
+// sendAsync posts every queued batch request and returns the ids it submitted alongside the response future; a
+// failed Send must fail exactly those, since requests queued by a concurrent batch share batchList.
+func (c *Client) sendAsync() (FutureGetBulkResult, []uint64, error) {
 	c.batchLock.Lock()
 	defer c.batchLock.Unlock()
 
 	// If batchList is empty, there's nothing to send.
 	if c.batchList.Len() == 0 {
-		return nil, ErrEmptyBatch
+		return nil, nil, ErrEmptyBatch
 	}
 
 	// convert the array of marshalled json requests to a single request we can send
 	responseChan := make(chan *Response, 1)
 	marshalledRequest := []byte("[")
+	ids := make([]uint64, 0, c.batchList.Len())
 	for iter := c.batchList.Front(); iter != nil; iter = iter.Next() {
 		request := iter.Value.(*jsonRequest)
+		ids = append(ids, request.id)
 		marshalledRequest = append(marshalledRequest, request.marshalledJSON...)
 		marshalledRequest = append(marshalledRequest, []byte(",")...)
 	}
@@ -1710,25 +1756,31 @@ func (c *Client) sendAsync() (FutureGetBulkResult, error) {
 		responseChan:   responseChan,
 	}
 	c.sendPostRequest(&request)
-	return responseChan, nil
+	return responseChan, ids, nil
+}
+
+// failBatchRequests resolves the futures of the given submitted requests with err. Batch futures would otherwise
+// wait forever after a failed Send. Requests are claimed through removeRequest so a request already answered by
+// another batch's response is skipped rather than written twice.
+func (c *Client) failBatchRequests(ids []uint64, err error) {
+	for _, id := range ids {
+		if req := c.removeRequest(id); req != nil {
+			req.responseChan <- &Response{err: err}
+		}
+	}
 }
 
 // Marshall's bulk requests and sends to the server
 // creates a response channel to receive the response
 func (c *Client) Send() error {
-	future, err := c.sendAsync()
+	future, ids, err := c.sendAsync()
 	if err != nil {
 		return err
 	}
 
 	batchResp, err := future.Receive()
 	if err != nil {
-		// Clear batchlist in case of an error.
-
-		c.batchLock.Lock()
-		c.batchList = list.New()
-		c.batchLock.Unlock()
-
+		c.failBatchRequests(ids, err)
 		return err
 	}
 
@@ -1780,22 +1832,12 @@ func cutPrefix(s, prefix string) (after string, found bool) {
 	return s[len(prefix):], true
 }
 
-// ParseAddressString converts an address in string format to a net.Addr that is
-// compatible with pearld. UDP is not supported because the node needs reliable
-// connections.
-func ParseAddressString(strAddress string) (net.Addr, error) {
-	// Addresses can either be in unix://address, unixpacket://address URL
-	// format, or just address:port host format for tcp.
-	if after, ok := cutPrefix(strAddress, "unix://"); ok {
-		return net.ResolveUnixAddr("unix", after)
-	}
-	if after, ok := cutPrefix(strAddress, "unixpacket://"); ok {
-		return net.ResolveUnixAddr("unixpacket", after)
-	}
-
+// hostPort normalizes a tcp address to host:port form without resolving it.
+// URL-scheme addresses (unix://, etc.) are rejected.
+func hostPort(strAddress string) (string, error) {
 	if strings.Contains(strAddress, "://") {
 		// Not supporting :// anywhere in the host or path.
-		return nil, fmt.Errorf("unsupported protocol in address: %s",
+		return "", fmt.Errorf("unsupported protocol in address: %s",
 			strAddress)
 	}
 
@@ -1809,9 +1851,29 @@ func ParseAddressString(strAddress string) (net.Addr, error) {
 	// Parse it as a dummy URL to get the host and port.
 	u, err := url.Parse("dummy://" + addr)
 	if err != nil {
+		return "", err
+	}
+	return verifyPort(u.Host), nil
+}
+
+// ParseAddressString converts an address in string format to a net.Addr that is
+// compatible with pearld. UDP is not supported because the node needs reliable
+// connections.
+func ParseAddressString(strAddress string) (net.Addr, error) {
+	// Addresses can either be in unix://address, unixpacket://address URL
+	// format, or just address:port host format for tcp.
+	if after, ok := cutPrefix(strAddress, "unix://"); ok {
+		return net.ResolveUnixAddr("unix", after)
+	}
+	if after, ok := cutPrefix(strAddress, "unixpacket://"); ok {
+		return net.ResolveUnixAddr("unixpacket", after)
+	}
+
+	hp, err := hostPort(strAddress)
+	if err != nil {
 		return nil, err
 	}
-	return net.ResolveTCPAddr("tcp", verifyPort(u.Host))
+	return net.ResolveTCPAddr("tcp", hp)
 }
 
 // verifyPort makes sure that an address string has both a host and a port.

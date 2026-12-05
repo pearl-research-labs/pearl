@@ -3,14 +3,16 @@ Tests for the pearl_mining Python API (PyO3 bindings).
 """
 
 import base64
+import hashlib
 
 import pearl_mining
 import pytest
 
 # --- Constants ---
 DEFAULT_NBITS = 0x1D2FFFFF
-DEFAULT_K = 1024
-DEFAULT_RANK = 32
+# k must be a multiple of 64 with k >= 16 * rank (sanity check).
+DEFAULT_K = 2048
+DEFAULT_RANK = 128
 
 ROWS_PATTERN_LIST = [0, 8, 64, 72]
 COLS_PATTERN_LIST = [0, 1, 8, 9, 32, 33, 40, 41]
@@ -54,6 +56,7 @@ def generate_plain_proof(
     rank: int = DEFAULT_RANK,
     signal_range: tuple[int, int] | None = None,
     wrong_jackpot_hash: bool = False,
+    cert_version: int = pearl_mining.CERT_VERSION_ZK_V3,
 ) -> pearl_mining.PlainProof:
     """Generate a PlainProof using mine()."""
     mining_config = create_default_mining_config(k, rank=rank)
@@ -65,6 +68,7 @@ def generate_plain_proof(
         mining_config,
         signal_range=signal_range,
         wrong_jackpot_hash=wrong_jackpot_hash,
+        cert_version=cert_version,
     )
 
 
@@ -78,8 +82,9 @@ def generate_moe_plain_proof(
     rank: int = DEFAULT_RANK,
     signal_range: tuple[int, int] | None = None,
     wrong_jackpot_hash: bool = False,
+    cert_version: int = pearl_mining.CERT_VERSION_ZK_V3,
 ) -> pearl_mining.PlainProof:
-    """Generate a PlainProof using mine_moe()."""
+    """Generate an MoE PlainProof with the current V3 derivation."""
     mining_config = create_default_mining_config(k, rank=rank, e=e, top_k=top_k)
     return pearl_mining.mine_moe(
         m,
@@ -89,6 +94,7 @@ def generate_moe_plain_proof(
         mining_config,
         signal_range=signal_range,
         wrong_jackpot_hash=wrong_jackpot_hash,
+        cert_version=cert_version,
     )
 
 
@@ -98,9 +104,9 @@ def prove_and_verify(
     *,
     expect_valid: bool = True,
 ) -> tuple[pearl_mining.ZKProof, bool, str]:
-    """Generate a ZK proof and verify it. Asserts the expected outcome."""
-    proof = pearl_mining.generate_proof_v2(block_header, plain_proof)
-    is_valid, message = pearl_mining.verify_proof_v2(block_header, proof)
+    """Generate a V3 ZK proof and verify it. Asserts the expected outcome."""
+    proof = pearl_mining.generate_proof_v3(block_header, plain_proof)
+    is_valid, message = pearl_mining.verify_proof_v3(block_header, proof)
     if expect_valid:
         assert is_valid, f"Verification unexpectedly failed: {message}"
     else:
@@ -114,9 +120,9 @@ def moe_prove_and_verify(
     *,
     expect_valid: bool = True,
 ) -> tuple[pearl_mining.ZKProof, bool, str]:
-    """Generate a ZK proof from an MoE mining solution and verify it."""
-    proof = pearl_mining.generate_proof_v2(block_header, moe_proof)
-    is_valid, message = pearl_mining.verify_proof_v2(block_header, proof)
+    """Generate a V3 ZK proof from an MoE mining solution and verify it."""
+    proof = pearl_mining.generate_proof_v3(block_header, moe_proof)
+    is_valid, message = pearl_mining.verify_proof_v3(block_header, proof)
     if expect_valid:
         assert is_valid, f"MoE verification unexpectedly failed: {message}"
     else:
@@ -130,7 +136,7 @@ class TestTileConfiguration:
     """Test the 4x16 tile configuration (4 row indices, 8+8 col pattern)."""
 
     def test_4x16_tile(self):
-        m, n, k = 256, 128, 1024
+        m, n, k = 256, 128, DEFAULT_K
         block_header = create_test_block_header()
         plain_proof = generate_plain_proof(m, n, k, block_header)
 
@@ -159,14 +165,14 @@ class TestDifferentDimensions:
 
 
 class TestVerifyPlainProof:
-    """Tests for verify_plain_proof_v2(), which checks the mining solution without ZK proving."""
+    """Test V3 plain-proof verification without ZK proving."""
 
     def test_valid_plain_proof(self):
         m, n, k = 256, 128, DEFAULT_K
         block_header = create_test_block_header()
         plain_proof = generate_plain_proof(m, n, k, block_header)
 
-        is_valid, message = pearl_mining.verify_plain_proof_v2(block_header, plain_proof)
+        is_valid, message = pearl_mining.verify_plain_proof_v3(block_header, plain_proof)
         assert is_valid, f"verify_plain_proof failed on valid proof: {message}"
 
     def test_wrong_range_plain_proof(self):
@@ -181,7 +187,7 @@ class TestVerifyPlainProof:
             signal_range=OUT_OF_RANGE_SIGNAL_RANGE,
         )
 
-        is_valid, message = pearl_mining.verify_plain_proof_v2(block_header, plain_proof)
+        is_valid, message = pearl_mining.verify_plain_proof_v3(block_header, plain_proof)
         assert not is_valid, "verify_plain_proof accepted out-of-range matrices -- soundness issue!"
 
 
@@ -204,7 +210,7 @@ class TestSoundness:
 
     def test_wrong_jackpot_hash(self):
         """Incorrect jackpot hash should fail verification."""
-        m, n, k = 256, 128, 1024
+        m, n, k = 256, 128, DEFAULT_K
         block_header = create_test_block_header(DEFAULT_NBITS)
         plain_proof = generate_plain_proof(
             m,
@@ -227,15 +233,16 @@ DEFAULT_TOP_K = 2
 DEFAULT_MOE_M = 1024
 DEFAULT_MOE_N = 256
 
+# k must satisfy the prover's sanity check: k >= 16 * rank (and k % 64 == 0).
 MOE_DIMENSION_CASES = [
-    pytest.param(1024, 256, 1024, 4, 2, 32, id="1024x1024_1024x256_e4_top2_r32"),
-    pytest.param(1024, 256, 1088, 4, 2, 32, id="1024x1088_1088x256_e4_top2_r32"),
-    pytest.param(1024, 384, 1024, 4, 2, 32, id="1024x1024_1024x384_e4_top2_r32"),
+    pytest.param(1024, 256, 2048, 4, 2, 128, id="1024x2048_2048x256_e4_top2_r128"),
+    pytest.param(1024, 256, 2176, 4, 2, 128, id="1024x2176_2176x256_e4_top2_r128"),
+    pytest.param(1024, 384, 2048, 4, 2, 128, id="1024x2048_2048x384_e4_top2_r128"),
 ]
 
 
 class TestMoEMineProveVerify:
-    """End-to-end MoE: mine -> verify plain -> ZK prove -> ZK verify."""
+    """End-to-end MoE: mine -> ZK prove -> ZK verify."""
 
     def test_basic_moe(self):
         block_header = create_test_block_header()
@@ -248,9 +255,6 @@ class TestMoEMineProveVerify:
             block_header,
         )
 
-        is_valid, msg = pearl_mining.verify_plain_proof_v2(block_header, moe_proof)
-        assert is_valid, f"MoE plain proof verification failed: {msg}"
-
         moe_prove_and_verify(block_header, moe_proof)
 
     @pytest.mark.parametrize("m, n, k, e, top_k, rank", MOE_DIMENSION_CASES)
@@ -258,16 +262,14 @@ class TestMoEMineProveVerify:
         block_header = create_test_block_header()
         moe_proof = generate_moe_plain_proof(m, n, k, e, top_k, block_header, rank=rank)
 
-        is_valid, msg = pearl_mining.verify_plain_proof_v2(block_header, moe_proof)
-        assert is_valid, f"MoE plain proof verification failed: {msg}"
-
         moe_prove_and_verify(block_header, moe_proof)
 
 
 class TestMoEVerifyPlainProof:
-    """Tests for verify_plain_proof_v2() in the MoE context, which checks the MoE mining solution without ZK proving."""
+    """Test V3 plain-proof verification for MoE solutions."""
 
-    def test_valid_moe_plain_proof(self):
+    def test_moe_plain_proof_rejected(self):
+        """Plain verification accepts dense proofs only."""
         block_header = create_test_block_header()
         moe_proof = generate_moe_plain_proof(
             DEFAULT_MOE_M,
@@ -278,24 +280,9 @@ class TestMoEVerifyPlainProof:
             block_header,
         )
 
-        is_valid, msg = pearl_mining.verify_plain_proof_v2(block_header, moe_proof)
-        assert is_valid, f"verify_plain_proof failed on valid proof: {msg}"
-
-    def test_wrong_range_moe_plain_proof(self):
-        """Out-of-range signal values should fail MoE plain proof verification."""
-        block_header = create_test_block_header()
-        moe_proof = generate_moe_plain_proof(
-            DEFAULT_MOE_M,
-            DEFAULT_MOE_N,
-            DEFAULT_K,
-            DEFAULT_E,
-            DEFAULT_TOP_K,
-            block_header,
-            signal_range=OUT_OF_RANGE_SIGNAL_RANGE,
-        )
-
-        is_valid, msg = pearl_mining.verify_plain_proof_v2(block_header, moe_proof)
-        assert not is_valid, "verify_plain_proof accepted out-of-range matrices -- soundness issue!"
+        is_valid, msg = pearl_mining.verify_plain_proof_v3(block_header, moe_proof)
+        assert not is_valid, "plain verify accepted an MoE proof"
+        assert "dense-only" in msg, f"unexpected rejection reason: {msg}"
 
 
 class TestMoESoundness:
@@ -349,9 +336,8 @@ class TestMoESerialization:
         encoded = moe_proof.to_base64()
         restored = pearl_mining.PlainProof.from_base64(encoded)
 
-        is_valid_original, _ = pearl_mining.verify_plain_proof_v2(block_header, moe_proof)
-        is_valid_restored, _ = pearl_mining.verify_plain_proof_v2(block_header, restored)
-        assert is_valid_original and is_valid_restored, "Round-trip serialization broke the proof"
+        # Round-trip fidelity: serialization must be lossless.
+        assert restored.to_base64() == encoded, "Round-trip serialization broke the proof"
 
 
 # --- Certificate-version dispatch (MoE fork crossover) ---
@@ -366,6 +352,13 @@ HARD_NBITS = 0x10FFFFFF
 VALID_CERT_VERSIONS = [
     pearl_mining.CERT_VERSION_ZK_DENSE,
     pearl_mining.CERT_VERSION_ZK_MOE,
+    pearl_mining.CERT_VERSION_ZK_V3,
+]
+
+# Versions using the legacy (unsalted) noise-seed derivation.
+LEGACY_CERT_VERSIONS = [
+    pearl_mining.CERT_VERSION_ZK_DENSE,
+    pearl_mining.CERT_VERSION_ZK_MOE,
 ]
 
 _DUMMY_LEAF_SIZE_BYTES = 1024
@@ -376,15 +369,19 @@ _DUMMY_EXPERT_COUNT = 2
 _DUMMY_TOP_K = 1
 
 
-def make_dummy_plain_proof(*, moe: bool) -> pearl_mining.PlainProof:
-    """Lightweight (non-verifiable) PlainProof for eligibility checks only."""
-    merkle_proof = pearl_mining.MerkleProof(
+def _dummy_merkle_proof() -> pearl_mining.MerkleProof:
+    return pearl_mining.MerkleProof(
         total_leaves=1,
         leaf_data=[b"\x00" * _DUMMY_LEAF_SIZE_BYTES],
         leaf_indices=[0],
         root=b"\x00" * _DUMMY_HASH_SIZE_BYTES,
         siblings=[],
     )
+
+
+def make_dummy_plain_proof(*, moe: bool) -> pearl_mining.PlainProof:
+    """Lightweight (non-verifiable) PlainProof for eligibility checks only."""
+    merkle_proof = _dummy_merkle_proof()
     matrix_proof = pearl_mining.MatrixMerkleProof(proof=merkle_proof, row_indices=[0])
     moe_params = (
         pearl_mining.MoEProofParams(
@@ -409,13 +406,83 @@ def make_dummy_plain_proof(*, moe: bool) -> pearl_mining.PlainProof:
     )
 
 
+def make_dummy_plain_proof_v4(
+    ancestor_chain: list[pearl_mining.BlockHeader] | None = None,
+) -> pearl_mining.PlainProofV4:
+    """Lightweight (non-verifiable) PlainProofV4 for eligibility checks only."""
+    matrix_proof = pearl_mining.MatrixMerkleProof(proof=_dummy_merkle_proof(), row_indices=[0])
+    header = pearl_mining.BlockHeader(
+        pearl_mining.IncompleteBlockHeader(
+            version=0,
+            prev_block=b"\x00" * 32,
+            merkle_root=b"\x00" * 32,
+            timestamp=0,
+            nbits=DEFAULT_NBITS,
+        ),
+        b"\x00" * 32,
+    )
+    common = pearl_mining.CommonParams(
+        2048,
+        32,
+        pearl_mining.Quant.Fp8E4M3Prequant,
+        pearl_mining.Device.B200,
+    )
+    a = pearl_mining.OperandParams(32, pearl_mining.HashId.Blake3Chunk1024, 16)
+    b = pearl_mining.OperandParams(32, pearl_mining.HashId.Blake3Chunk1024, 16)
+    return pearl_mining.PlainProofV4(
+        header,
+        common,
+        a,
+        b,
+        values_a=matrix_proof,
+        values_b=matrix_proof,
+        scales_a=matrix_proof,
+        scales_b=matrix_proof,
+        ancestor_chain=ancestor_chain,
+    )
+
+
+class TestBlockHeader:
+    """The complete 108-byte header that keys B and links the ancestor chain."""
+
+    def test_wire_round_trip_and_hash(self):
+        raw = bytes(range(108))
+        header = pearl_mining.BlockHeader.from_bytes(raw)
+        assert pearl_mining.BlockHeader.SERIALIZED_SIZE == 108
+        assert bytes(header.to_bytes()) == raw
+        assert bytes(header.incomplete.to_bytes()) == raw[:76]
+        assert bytes(header.proof_commitment) == raw[76:]
+        # SHA256d of the wire bytes, reversed into prev_block's display order.
+        expected = hashlib.sha256(hashlib.sha256(raw).digest()).digest()[::-1]
+        assert bytes(header.block_hash()) == expected
+
+    def test_rejects_partial_headers(self):
+        with pytest.raises(ValueError):
+            pearl_mining.BlockHeader.from_bytes(bytes(76))
+        with pytest.raises(ValueError, match="32 bytes"):
+            pearl_mining.BlockHeader(create_test_block_header(), b"\x00" * 31)
+
+    def test_plain_proof_v4_carries_the_ancestor_chain(self):
+        assert make_dummy_plain_proof_v4().ancestor_chain == []
+        chain = [pearl_mining.BlockHeader.from_bytes(bytes([i]) * 108) for i in (1, 2)]
+        proof = make_dummy_plain_proof_v4(ancestor_chain=chain)
+        restored = pearl_mining.PlainProofV4.from_base64(proof.to_base64())
+        assert [bytes(h.to_bytes()) for h in restored.ancestor_chain] == [
+            bytes(h.to_bytes()) for h in chain
+        ]
+        assert bytes(restored.ancestor_header.to_bytes()) == bytes(proof.ancestor_header.to_bytes())
+
+
 class TestLegacyV1Deserialization:
     """from_base64() must accept blobs from old miners (no trailing `moe` Option tag)."""
 
     def test_accepts_legacy_v1_blob(self):
-        m, n, k = 256, 128, DEFAULT_K
+        m, n, k = 256, 128, 1024
         block_header = create_test_block_header()
-        plain_proof = generate_plain_proof(m, n, k, block_header)
+        # Old V1 miners used the legacy derivation and rank-32 fixtures.
+        plain_proof = generate_plain_proof(
+            m, n, k, block_header, rank=32, cert_version=pearl_mining.CERT_VERSION_ZK_DENSE
+        )
 
         raw = base64.b64decode(plain_proof.to_base64())
         assert raw[-1] == BINCODE_OPTION_NONE_TAG
@@ -423,7 +490,8 @@ class TestLegacyV1Deserialization:
 
         restored = pearl_mining.PlainProof.from_base64(legacy_blob)
         assert restored.min_cert_version == pearl_mining.CERT_VERSION_ZK_DENSE
-        is_valid, msg = pearl_mining.verify_plain_proof_v2(block_header, restored)
+        # A legacy V1 blob is verified on the V1 path.
+        is_valid, msg = pearl_mining.verify_plain_proof_v1(block_header, restored)
         assert is_valid, f"restored legacy proof failed verification: {msg}"
 
     def test_rejects_garbage(self):
@@ -453,8 +521,10 @@ class TestCertVersionEligibility:
             pearl_mining.check_cert_version_eligible(pearl_mining.CERT_VERSION_ZK_DENSE, moe)
 
     def test_unknown_versions_rejected(self):
+        # Valid certificate versions are 1..=3 (ZK dense, ZK MoE, plain FP8),
+        # mirroring the Rust `unknown_cert_versions_rejected` test.
         dense = make_dummy_plain_proof(moe=False)
-        for version in (0, 3):
+        for version in (0, 5, 2**32 - 1):
             with pytest.raises(ValueError, match="unknown certificate version"):
                 pearl_mining.check_cert_version_eligible(version, dense)
 
@@ -462,11 +532,15 @@ class TestCertVersionEligibility:
 class TestCertVersionDispatchers:
     """The *_for_cert_version entry points pick the circuit from the block's version."""
 
-    @pytest.mark.parametrize("cert_version", VALID_CERT_VERSIONS)
+    @pytest.mark.parametrize("cert_version", LEGACY_CERT_VERSIONS)
     def test_dense_proof_round_trip_under_both_versions(self, cert_version):
         m, n, k = 256, 128, DEFAULT_K
         block_header = create_test_block_header()
-        plain_proof = generate_plain_proof(m, n, k, block_header)
+        # Both legacy versions share a derivation, so the same dense proof must
+        # verify under either dispatcher.
+        plain_proof = generate_plain_proof(
+            m, n, k, block_header, cert_version=pearl_mining.CERT_VERSION_ZK_DENSE
+        )
 
         is_valid, msg = pearl_mining.verify_plain_proof_for_cert_version(
             cert_version, block_header, plain_proof
@@ -490,13 +564,91 @@ class TestCertVersionDispatchers:
             )
 
 
-class TestV1NbitsOverride:
-    """verify_plain_proof_v1() supports pool share-difficulty overrides like v2."""
+class TestPlainFP8CertVersion:
+    """Cert v4 rejects Int7 proofs; FP8 uses PlainProofV4. Int7 ZK dispatchers fail closed."""
 
-    def test_share_difficulty_override(self):
+    def test_cert_version_exported(self):
+        assert pearl_mining.CERT_VERSION_PLAIN_FP8 == 4
+
+    def test_int7_rejected_at_v4(self):
+        dense = make_dummy_plain_proof(moe=False)
+        v4 = pearl_mining.CERT_VERSION_PLAIN_FP8
+        header = create_test_block_header()
+        with pytest.raises(TypeError, match="PlainProofV4"):
+            pearl_mining.check_cert_version_eligible(v4, dense)
+        with pytest.raises(TypeError, match="PlainProofV4"):
+            pearl_mining.verify_plain_proof_for_cert_version(v4, header, dense)
+
+    def test_v4_eligible_only_at_cert_4(self):
+        v4 = make_dummy_plain_proof_v4()
+        assert v4.min_cert_version == pearl_mining.CERT_VERSION_PLAIN_FP8
+        pearl_mining.check_cert_version_eligible(pearl_mining.CERT_VERSION_PLAIN_FP8, v4)
+        for cert_version in VALID_CERT_VERSIONS:
+            with pytest.raises(TypeError, match="PlainProof"):
+                pearl_mining.check_cert_version_eligible(cert_version, v4)
+
+    def test_zk_entry_points_not_implemented(self):
+        block_header = create_test_block_header()
+        dense = make_dummy_plain_proof(moe=False)
+        with pytest.raises(ValueError, match="PlainProofV4"):
+            pearl_mining.generate_proof_for_cert_version(
+                pearl_mining.CERT_VERSION_PLAIN_FP8, block_header, dense
+            )
+        proof = pearl_mining.ZKProof(b"\x00" * pearl_mining.PUBLICDATA_SIZE, b"")
+        with pytest.raises(NotImplementedError, match="PlainFP8"):
+            pearl_mining.verify_proof_for_cert_version(
+                pearl_mining.CERT_VERSION_PLAIN_FP8, block_header, proof
+            )
+
+
+class TestSaltedCertVersion:
+    """V3 (salted noise-seed) mining, verification, and cross-derivation rejection."""
+
+    def test_salted_round_trip(self):
         m, n, k = 256, 128, DEFAULT_K
         block_header = create_test_block_header()
         plain_proof = generate_plain_proof(m, n, k, block_header)
+
+        is_valid, msg = pearl_mining.verify_plain_proof_for_cert_version(
+            pearl_mining.CERT_VERSION_ZK_V3, block_header, plain_proof
+        )
+        assert is_valid, f"salted plain proof verification failed: {msg}"
+
+        proof = pearl_mining.generate_proof_for_cert_version(
+            pearl_mining.CERT_VERSION_ZK_V3, block_header, plain_proof
+        )
+        is_valid, msg = pearl_mining.verify_proof_for_cert_version(
+            pearl_mining.CERT_VERSION_ZK_V3, block_header, proof
+        )
+        assert is_valid, f"salted ZK verification failed: {msg}"
+
+    def test_cross_derivation_rejected(self):
+        """A proof mined under one derivation must fail under the other."""
+        m, n, k = 256, 128, DEFAULT_K
+        block_header = create_test_block_header()
+
+        legacy_proof = generate_plain_proof(
+            m, n, k, block_header, cert_version=pearl_mining.CERT_VERSION_ZK_MOE
+        )
+        is_valid, _ = pearl_mining.verify_plain_proof_v3(block_header, legacy_proof)
+        assert not is_valid, "legacy-derived proof accepted under the salted derivation"
+
+        salted_proof = generate_plain_proof(m, n, k, block_header)
+        is_valid, _ = pearl_mining.verify_plain_proof_v2(block_header, salted_proof)
+        assert not is_valid, "salted-derived proof accepted under the legacy derivation"
+
+
+class TestV1NbitsOverride:
+    """verify_plain_proof_v1() supports pool share-difficulty overrides."""
+
+    def test_share_difficulty_override(self):
+        # V1 fixtures use the legacy rank-32 baseline.
+        m, n, k = 256, 128, 1024
+        block_header = create_test_block_header()
+        # V1 verification uses the legacy derivation.
+        plain_proof = generate_plain_proof(
+            m, n, k, block_header, rank=32, cert_version=pearl_mining.CERT_VERSION_ZK_DENSE
+        )
 
         is_valid, msg = pearl_mining.verify_plain_proof_v1(
             block_header, plain_proof, nbits_override=DEFAULT_NBITS

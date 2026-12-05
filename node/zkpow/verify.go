@@ -9,7 +9,7 @@ package zkpow
 /*
 #cgo linux LDFLAGS: ${SRCDIR}/../../zk-pow/bindings/go/target/release/libzk_pow_ffi.a -ldl -lpthread -lm -lgcc_s
 #cgo darwin LDFLAGS: ${SRCDIR}/../../zk-pow/bindings/go/target/release/libzk_pow_ffi.a -framework Security -lpthread -lm
-#cgo windows LDFLAGS: ${SRCDIR}/../../zk-pow/bindings/go/target/x86_64-pc-windows-gnu/release/libzk_pow_ffi.a -lws2_32 -luserenv -lbcrypt -lntdll
+#cgo windows LDFLAGS: ${SRCDIR}/../../zk-pow/bindings/go/target/x86_64-pc-windows-gnu/release/libzk_pow_ffi.a -lws2_32 -luserenv -lbcrypt -lntdll -lsynchronization
 #include "../../zk-pow/bindings/go/zk_pow_ffi.h"
 #include <stdlib.h>
 #include <string.h>
@@ -17,13 +17,22 @@ package zkpow
 import "C"
 
 import (
+	"bytes"
 	"fmt"
 	"runtime"
 	"unsafe"
 
-	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 )
+
+// MinNoiseRank is the minimum accepted by the rank-penalty rule, taken from the
+// Rust implementation of the rule, which asserts at compile time that the value it
+// exports matches the one it enforces.
+const MinNoiseRank = C.MIN_NOISE_RANK
+
+// Legacy proof-format checks already reject larger blobs. Retain the old limit
+// explicitly so raising the receipt limit is trivially consensus-neutral.
+const legacyMaxZKProofSize = 60000
 
 // ================================================================================
 // CERTIFICATE VERIFICATION
@@ -31,10 +40,19 @@ import (
 
 // VerifyCertificate performs sanity checks followed by cryptographic proof verification.
 // It returns an error if the certificate is invalid or does not match the header.
+// V4 certificates are verified with complete headers by the Rust verifier.
+// V3 certificates (CertificateV3) share the V2 layout but use the salted noise-seed derivation.
 // V2 certificates (CertificateV2) handle both MoE and non-MoE new proofs.
 // V1 certificates (CertificateV1) are verified using the V1 proof format.
 func VerifyCertificate(header *wire.BlockHeader, cert wire.BlockCertificate) error {
+	if err := checkProofSize(cert); err != nil {
+		return err
+	}
 	switch c := cert.(type) {
+	case *wire.CertificateV4:
+		return verifyCertificateV4(header, c)
+	case *wire.CertificateV3:
+		return verifyCertificateV3(header, c)
 	case *wire.CertificateV2:
 		return verifyCertificateV2(header, c)
 	case *wire.CertificateV1:
@@ -42,6 +60,15 @@ func VerifyCertificate(header *wire.BlockHeader, cert wire.BlockCertificate) err
 	default:
 		return fmt.Errorf("unknown certificate type: %T", cert)
 	}
+}
+
+// checkProofSize preserves the historical size bound for versions before V4.
+func checkProofSize(cert wire.BlockCertificate) error {
+	if cert != nil && cert.Version() < wire.CertificateVersionV4 && len(cert.ProofBytes()) > legacyMaxZKProofSize {
+		return fmt.Errorf("v%d proof rejected: legacy proof data too large: %d bytes (max %d)",
+			cert.Version(), len(cert.ProofBytes()), legacyMaxZKProofSize)
+	}
+	return nil
 }
 
 // ================================================================================
@@ -92,55 +119,56 @@ func verifyCertificateV1(header *wire.BlockHeader, c *wire.CertificateV1) error 
 }
 
 // ================================================================================
-// V2 CERTIFICATE VERIFICATION
+// V2/V3 CERTIFICATE VERIFICATION
 // ================================================================================
 
 func verifyCertificateV2(header *wire.BlockHeader, c *wire.CertificateV2) error {
-	// Guard against directly-constructed structs that bypassed Deserialize.
-	if c.PublicDataLen > wire.PublicDataMaxSizeV2 {
-		return fmt.Errorf("invalid public_data_len %d (max %d)", c.PublicDataLen, wire.PublicDataMaxSizeV2)
-	}
-	publicData := c.PublicData[:c.PublicDataLen]
-	if len(publicData) < 24 {
-		return fmt.Errorf("public_data too short for mining config: %d bytes", len(publicData))
-	}
-	// MiningConfiguration trailer: e is at bytes 20-21 (u16 LE), top_k at bytes 22-23 (u16 LE).
-	// If e == 0 (non-MoE), top_k must also be 0.
-	e := uint16(publicData[20]) | uint16(publicData[21])<<8
-	topK := uint16(publicData[22]) | uint16(publicData[23])<<8
-	if e == 0 && topK != 0 {
-		return fmt.Errorf("invalid mining config: e=0 but top_k=%d (must be 0 for non-MoE)", topK)
-	}
-	return verifyZKProofFFI(header, c.Hash, c.ProofCommitment(), publicData, c.ProofData, nil)
+	return VerifyZKProofFFI(header, c, nil)
 }
 
-func verifyZKProofFFI(
+func verifyCertificateV3(header *wire.BlockHeader, c *wire.CertificateV3) error {
+	return VerifyZKProofFFI(header, c, nil)
+}
+
+func verifyCertificateV4(header *wire.BlockHeader, cert *wire.CertificateV4) error {
+	return VerifyZKProofFFI(header, cert, nil)
+}
+
+// VerifyZKProofFFI verifies a ZK proof via the Rust FFI. nbitsOverride, when
+// set, is the difficulty the proof is judged against. Consensus passes nil and
+// the header's own bits are used. A pool passes its share target: the block
+// hash covers the header, so that target cannot be written into the header.
+func VerifyZKProofFFI(
 	header *wire.BlockHeader,
-	certHash chainhash.Hash,
-	proofCommitment chainhash.Hash,
-	publicData []byte,
-	proofData []byte,
+	cert wire.BlockCertificate,
 	nbitsOverride *uint32,
 ) error {
+	certHash := cert.BlockHash()
 	blockHash := header.BlockHash()
 	if !certHash.IsEqual(&blockHash) {
 		return fmt.Errorf("block hash mismatch: certificate has %s, header has %s",
 			certHash, blockHash)
 	}
 
+	proofCommitment := cert.ProofCommitment()
 	if header.ProofCommitment != proofCommitment {
 		return fmt.Errorf("proof commitment mismatch: header has %s, certificate has %s",
 			header.ProofCommitment, proofCommitment)
 	}
 
+	publicData := cert.PublicDataBytes()
 	if len(publicData) == 0 { // avoid publicData[0] index below
 		return fmt.Errorf("empty public data")
 	}
+	if cert.Version() == wire.CertificateVersionV4 && len(publicData) > C.PUBLICDATA_MAX_SIZE {
+		return fmt.Errorf("fp8 public data too large: %d bytes (max %d)",
+			len(publicData), C.PUBLICDATA_MAX_SIZE)
+	}
+
+	proofData := cert.ProofBytes()
 	if len(proofData) == 0 { // avoid proofData[0] index below
 		return fmt.Errorf("empty proof data")
 	}
-
-	cBlockHeader := blockHeaderToC(header)
 
 	var cZKProof C.CZKProof
 	cZKProof.public_data_len = C.uintptr_t(len(publicData))
@@ -155,13 +183,33 @@ func verifyZKProofFFI(
 	cZKProof.proof_blob_len = C.uintptr_t(len(proofData))
 	cZKProof.proof_blob = proofBlobPtr
 
+	if v4, ok := cert.(*wire.CertificateV4); ok {
+		nbits := header.Bits
+		if nbitsOverride != nil {
+			nbits = *nbitsOverride
+		}
+		return verifyV4FFI(header, v4, &cZKProof, nbits)
+	}
+
 	// Call Rust FFI
+	cBlockHeader := blockHeaderToC(header)
 	var errorBuf [C.ERROR_MSG_MAX_SIZE]C.char
 	var result C.int32_t
-	if nbitsOverride != nil {
-		result = C.verify_zk_proof_v2_with_nbits(&cBlockHeader, &cZKProof, C.uint32_t(*nbitsOverride), &errorBuf[0])
-	} else {
-		result = C.verify_zk_proof_v2(&cBlockHeader, &cZKProof, &errorBuf[0])
+	switch cert.Version() {
+	case wire.CertificateVersionV2:
+		if nbitsOverride != nil {
+			result = C.verify_zk_proof_v2_with_nbits(&cBlockHeader, &cZKProof, C.uint32_t(*nbitsOverride), &errorBuf[0])
+		} else {
+			result = C.verify_zk_proof_v2(&cBlockHeader, &cZKProof, &errorBuf[0])
+		}
+	case wire.CertificateVersionV3:
+		if nbitsOverride != nil {
+			result = C.verify_zk_proof_v3_with_nbits(&cBlockHeader, &cZKProof, C.uint32_t(*nbitsOverride), &errorBuf[0])
+		} else {
+			result = C.verify_zk_proof_v3(&cBlockHeader, &cZKProof, &errorBuf[0])
+		}
+	default:
+		return fmt.Errorf("unsupported certificate version %d for FFI verification", cert.Version())
 	}
 	msg := C.GoString(&errorBuf[0])
 
@@ -174,6 +222,68 @@ func verifyZKProofFFI(
 		return fmt.Errorf("verification system error: %s", msg)
 	default:
 		return fmt.Errorf("unknown verification result %d: %s", result, msg)
+	}
+}
+
+// verifyV4FFI judges an already-checked V4 proof at nbits. The Rust verifier
+// authenticates the ancestor headers itself.
+func verifyV4FFI(header *wire.BlockHeader, cert *wire.CertificateV4, proof *C.CZKProof, nbits uint32) error {
+	var headers bytes.Buffer
+	headers.Grow((1 + len(cert.AncestorHeaders)) * wire.MaxBlockHeaderPayload)
+	if err := header.Serialize(&headers); err != nil {
+		return err
+	}
+	for i := range cert.AncestorHeaders {
+		if err := cert.AncestorHeaders[i].Serialize(&headers); err != nil {
+			return err
+		}
+	}
+	headerBytes := headers.Bytes()
+
+	var errorBuf [C.ERROR_MSG_MAX_SIZE]C.char
+	result := C.verify_zk_proof_v4(
+		(*C.uint8_t)(unsafe.Pointer(&headerBytes[0])), C.uintptr_t(len(headerBytes)),
+		proof, C.uint32_t(nbits), &errorBuf[0])
+	msg := C.GoString(&errorBuf[0])
+
+	switch result {
+	case 0:
+		return nil
+	case 1:
+		return fmt.Errorf("v4 proof rejected: %s", msg)
+	case 2:
+		return fmt.Errorf("v4 verification system error: %s", msg)
+	default:
+		return fmt.Errorf("unknown v4 verification result %d: %s", result, msg)
+	}
+}
+
+// CheckRankPenalty checks public data against the rank-penalty rule, measuring the
+// jackpot against bits: a block header's Bits for consensus, or a share target for
+// pool accounting. Callers decide whether the height-gated rule is active.
+func CheckRankPenalty(bits uint32, publicData []byte) error {
+	if len(publicData) == 0 { // avoid publicData[0] index below
+		return fmt.Errorf("empty public data")
+	}
+
+	var errorBuf [C.ERROR_MSG_MAX_SIZE]C.char
+	result := C.check_rank_penalty(
+		C.uint32_t(bits),
+		(*C.uint8_t)(unsafe.Pointer(&publicData[0])),
+		C.uintptr_t(len(publicData)),
+		&errorBuf[0],
+	)
+	msg := C.GoString(&errorBuf[0])
+
+	switch result {
+	case 0:
+		return nil
+	case 1:
+		return fmt.Errorf("rank penalty rule violated: %s", msg)
+	case 2:
+		return fmt.Errorf("rank penalty check system error: %s", msg)
+	default:
+		return fmt.Errorf("unknown rank penalty check result %d: %s", result, msg)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/database"
+	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 )
 
@@ -72,10 +73,10 @@ func (bi *blockImporter) readBlock() ([]byte, error) {
 	if err := binary.Read(bi.r, binary.LittleEndian, &blockLen); err != nil {
 		return nil, err
 	}
-	if blockLen > wire.MaxBlockPayload {
+	if blockLen > wire.MaxBlockPayload+wire.CertificateMaxSize {
 		return nil, fmt.Errorf("block payload of %d bytes is larger "+
 			"than the max allowed %d bytes", blockLen,
-			wire.MaxBlockPayload)
+			wire.MaxBlockPayload+wire.CertificateMaxSize)
 	}
 
 	serializedBlock := make([]byte, blockLen)
@@ -345,6 +346,8 @@ func newBlockImporter(db database.DB, r io.ReadSeeker) (*blockImporter, error) {
 		ChainParams:  activeNetParams,
 		TimeSource:   blockchain.NewMedianTime(),
 		IndexManager: indexManager,
+		SigCache:     txscript.NewSigCache(0),
+		HashCache:    txscript.NewHashCache(0),
 	})
 	if err != nil {
 		return nil, err
