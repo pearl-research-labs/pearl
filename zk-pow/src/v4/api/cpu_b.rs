@@ -155,7 +155,8 @@ const STRIP_COIN_SHIFT: u32 = 8;
 const STRIP_COIN_THRESHOLD: u32 = 112;
 
 /// A row's strip: the magnitude bound `|e4m3(g * s)|` and the safe exponent
-/// already in code position, for `s = alpha * l2`.
+/// already in code position, for `s = alpha * l2`. The safe exponent field
+/// floors at 0: it is negative for `s < 4`, a row the verifier rejects.
 #[derive(Clone, Copy)]
 struct Strip {
     bound: u32,
@@ -165,7 +166,8 @@ struct Strip {
 fn strip_of(alpha: f32, l2: f32, (strip_g, strip_g_small_rms): (f32, f32)) -> Strip {
     let s = alpha * l2;
     let g = if s < STRIP_SMALL_RMS { strip_g_small_rms } else { strip_g };
-    let field = ((s.to_bits() >> 23) & 0xFF).wrapping_sub(127 + STRIP_EXP_OFFSET - 7);
+    let biased_exp = (s.to_bits() >> 23) & 0xff;
+    let field = biased_exp.saturating_sub(127 - 7 + STRIP_EXP_OFFSET);
     Strip {
         bound: u32::from(e4m3_bits(g * s) & 0x7F),
         code: ((field & 0xF) << 3) | 1,
@@ -1153,6 +1155,55 @@ mod tests {
                     let error = relative_error(&mid, &peel_mid);
                     assert!(error < 1.0 / 128.0, "{device:?} {n}x{k} {name} mid half off by {error}");
                 }
+            }
+        }
+    }
+
+    /// The safe exponent field of a rewritten cell is `floor(log2 s) - 2` from
+    /// `s = 4` up and 0 below it, on every path.
+    #[test]
+    fn strip_safe_exponent_saturates_below_s_4() {
+        const SCALED_RMS: [f32; 16] = [
+            0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 3.984375, 4.0, 4.03125, 5.0, 7.9375, 8.0, 31.0, 64.0, 128.0, 159.0,
+        ];
+        let (n, k) = (SCALED_RMS.len(), 1024);
+        let (codes, scales) = planes(n, k, 5);
+        let noise = job_noise(n, k);
+        let (f_a, f_b) = (transposed(&noise.a.f), transposed(&noise.b.f));
+        let bf16 = |x: f32| f32_to_bf16(x).unwrap();
+        let alpha = vec![bf16(1.0 / 256.0); n];
+        let beta = vec![bf16(1e-6); n];
+        let l2: Vec<u16> = SCALED_RMS.iter().map(|&s| bf16(s * 256.0)).collect();
+        let rows = BRows {
+            codes: &codes,
+            scales: &scales,
+            alpha: &alpha,
+            beta: &beta,
+            l2: &l2,
+            e_b: &noise.b.e,
+            f_a: &f_a,
+            f_b: &f_b,
+        };
+        let device = arithmetic(Device::B200);
+        let no_strip = DeviceArithmetic {
+            strip_g: (0.0, 0.0),
+            ..device
+        };
+        for (name, isa) in [("scalar", Isa::SCALAR), ("detected", Isa::detect())] {
+            let plain = prepare(isa, false, &rows, no_strip).b_prime;
+            let stripped = prepare(isa, false, &rows, device).b_prime;
+            for (r, &s) in SCALED_RMS.iter().enumerate() {
+                let field = ((s.to_bits() >> 23) as i32 - 127 - 2).max(0) as u8;
+                let code = (field << 3) | 1;
+                let (plain, stripped) = (&plain[r * k..][..k], &stripped[r * k..][..k]);
+                let mut rewritten = 0;
+                for (c, (&p, &q)) in plain.iter().zip(stripped).enumerate() {
+                    if q != p {
+                        assert_eq!(q, (p & 0x87) | code, "{name} s = {s} column {c}");
+                        rewritten += 1;
+                    }
+                }
+                assert!(rewritten > 0, "{name} s = {s}: no cell takes the rewrite");
             }
         }
     }
