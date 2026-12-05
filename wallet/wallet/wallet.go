@@ -152,6 +152,10 @@ type Wallet struct {
 	lockState          chan bool
 	changePassphrase   chan changePassphraseRequest
 
+	// pendingLock carries a timed unlock's relock timeout from a stopped walletLocker to the next one, since the
+	// address manager stays unlocked across Stop and Start.
+	pendingLock <-chan time.Time
+
 	chainParams *chaincfg.Params
 	wg          sync.WaitGroup
 
@@ -1439,7 +1443,9 @@ func (w *Wallet) endRecovery() <-chan struct{} {
 
 // walletLocker manages the locked/unlocked state of a wallet.
 func (w *Wallet) walletLocker() {
-	var timeout <-chan time.Time
+	// Resume the relock timeout a previous run left pending. Start runs this goroutine only after the previous one
+	// has exited.
+	timeout := w.pendingLock
 	holdChan := make(heldUnlock)
 	quit := w.quitChan()
 out:
@@ -1498,6 +1504,7 @@ out:
 			continue
 
 		case <-quit:
+			w.pendingLock = timeout
 			break out
 
 		case <-w.lockRequests:

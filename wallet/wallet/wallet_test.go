@@ -423,3 +423,41 @@ func listedTxids(entries []btcjson.ListTransactionsResult) []string {
 	}
 	return slices.Compact(txids)
 }
+
+// TestTimedUnlockSurvivesRestart checks that a timed unlock still relocks the wallet when the wallet is stopped and
+// started again in between, as the daemon does when its chain client shuts down. The timeout may expire either while
+// the wallet is stopped or after it has started again.
+func TestTimedUnlockSurvivesRestart(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		stoppedFor  time.Duration
+		lockTimeout time.Duration
+	}{
+		{name: "expires after restart", lockTimeout: 200 * time.Millisecond},
+		{name: "expires while stopped", stoppedFor: 300 * time.Millisecond, lockTimeout: 100 * time.Millisecond},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			w, _ := testWallet(t)
+			require.NoError(t, w.Unlock([]byte("world"), time.After(test.lockTimeout)))
+			require.False(t, w.Locked())
+
+			w.Stop()
+			w.WaitForShutdown()
+			time.Sleep(test.stoppedFor)
+			w.Start()
+			t.Cleanup(func() {
+				w.Stop()
+				w.WaitForShutdown()
+			})
+
+			require.Eventually(t, w.Locked, 5*time.Second, 10*time.Millisecond,
+				"timed unlock did not expire after the wallet restarted")
+			require.True(t, w.Manager.IsLocked())
+		})
+	}
+}
