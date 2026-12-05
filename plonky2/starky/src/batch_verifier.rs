@@ -9,6 +9,7 @@ use plonky2::batch_fri::verifier::verify_batch_fri_proof_with_leaves;
 use plonky2::field::extension::Extendable;
 use plonky2::field::polynomial::PolynomialValues;
 use plonky2::field::types::Field;
+use plonky2::fri::verifier::verify_proof_of_work;
 use plonky2::hash::hash_types::{HashOut, RichField};
 use plonky2::iop::challenger::Challenger;
 use plonky2::plonk::config::{GenericConfig, GenericHashOut, Hasher};
@@ -17,7 +18,7 @@ use plonky2::plonk::plonk_common::reduce_with_powers;
 use crate::batch_proof::BatchStarkProofWithPublicInputs;
 use crate::batch_prover::BatchStarkPreprocessedVerifierData;
 use crate::batch_stark::{BatchOracle, BatchRole, BatchStark, BatchStarkLayout};
-use crate::config::StarkConfig;
+use crate::config::{BatchStarkConfig, StarkConfig};
 use crate::cross_table_lookup::{verify_cross_table_lookups, CrossTableLookup, CtlCheckVars};
 use crate::get_challenges::get_dummy_polys;
 use crate::lookup::get_grand_product_challenge_set;
@@ -130,7 +131,7 @@ impl<F: RichField> BatchKnownColumns<F> {
 /// associated with any table.
 pub fn batch_verify<F, C, const D: usize, const N: usize>(
     starks: &[&dyn BatchStark<F, D>; N],
-    config: &StarkConfig,
+    config: &BatchStarkConfig,
     proof_with_pis: &BatchStarkProofWithPublicInputs<F, C, D>,
     cross_table_lookups: &[CrossTableLookup<F>],
     grouped_tables: &[usize],
@@ -149,7 +150,7 @@ where
     ensure!(proof.degree_bits.len() == N);
     ensure!(public_inputs.len() == N);
     ensure!(
-        config.preprocessed_columns.is_empty(),
+        config.stark_config.preprocessed_columns.is_empty(),
         "In batch mode, preprocessed columns are described by \
          `BatchStarkPreprocessedVerifierData`, not by `StarkConfig::preprocessed_columns`."
     );
@@ -158,7 +159,7 @@ where
     let prep_columns = preprocessed.map_or(&empty_prep, |p| &p.columns_per_table);
     let layout = BatchStarkLayout::new(
         starks.as_slice(),
-        config,
+        &config.stark_config,
         &proof.degree_bits,
         prep_columns,
         cross_table_lookups,
@@ -166,7 +167,13 @@ where
         merged,
     )?;
 
-    validate_proof_shape(starks, &layout, proof_with_pis, preprocessed, config)?;
+    validate_proof_shape(
+        starks,
+        &layout,
+        proof_with_pis,
+        preprocessed,
+        &config.stark_config,
+    )?;
     if let Some(known) = known_columns {
         known.validate(&layout.num_columns, &proof.degree_bits, prep_columns)?;
     }
@@ -189,8 +196,11 @@ where
     }
 
     let has_aux = (0..N).any(|t| layout.num_aux_polys(t) > 0);
-    let challenge_set =
-        has_aux.then(|| get_grand_product_challenge_set(&mut challenger, config.num_challenges));
+    challenger.observe_element(proof.ctl_pow_witness);
+    verify_proof_of_work::<F, D>(challenger.get_challenge(), config.ctl_proof_of_work_bits)?;
+    let challenge_set = has_aux.then(|| {
+        get_grand_product_challenge_set(&mut challenger, config.stark_config.num_challenges)
+    });
     if let Some(caps) = &proof.auxiliary_polys_caps {
         for cap in caps {
             challenger.observe_cap(cap);
@@ -225,7 +235,7 @@ where
         .collect();
 
     // Constraint-binding grind: mirror the prover's transcript.
-    let alphas_prime = challenger.get_n_challenges(config.num_challenges);
+    let alphas_prime = challenger.get_n_challenges(config.stark_config.num_challenges);
     for t in 0..N {
         let pow_degree = core::cmp::max(2, starks[t].constraint_degree() + 1);
         let dummy_openings = get_dummy_polys::<F, C, D>(
@@ -278,12 +288,14 @@ where
         challenger.observe_extension_elements(&constraint_evals);
     }
 
-    let alphas = challenger.get_n_challenges(config.num_challenges);
+    let alphas = challenger.get_n_challenges(config.stark_config.num_challenges);
     if let Some(caps) = &proof.quotient_polys_caps {
         for cap in caps {
             challenger.observe_cap(cap);
         }
     }
+    challenger.observe_element(proof.ood_pow_witness);
+    verify_proof_of_work::<F, D>(challenger.get_challenge(), config.ood_proof_of_work_bits)?;
     let zeta = challenger.get_extension_challenge::<D>();
 
     // Observe the openings table by table (canonical, profile-independent order).
@@ -299,7 +311,7 @@ where
         proof.opening_proof.pow_witness,
         proof.opening_proof.batching_pow_witness,
         max_degree_bits,
-        &config.fri_config,
+        &config.stark_config.fri_config,
         None,
         None,
     );
@@ -372,7 +384,7 @@ where
         cross_table_lookups,
         ctl_zs_first,
         ctl_extra_looking_sums,
-        config,
+        &config.stark_config,
     )?;
 
     // Check all the openings with a single batched FRI argument. Caps are
@@ -426,7 +438,7 @@ where
     // prover; the proof cannot choose widths, heights or injection order.
     let initial_leaves = |oracle_index: usize, evals: &[F]| {
         if let BatchOracle::Merged(role) = layout.oracles[oracle_index] {
-            let groups = layout.merged_leaf_groups(role, config.fri_config.rate_bits);
+            let groups = layout.merged_leaf_groups(role, config.stark_config.fri_config.rate_bits);
             let leaves = groups
                 .iter()
                 .map(|(_, range)| C::Hasher::hash_no_pad(&evals[range.clone()]).to_vec())
@@ -441,7 +453,7 @@ where
                 let len = inst.oracles[oracle_index].num_polys;
                 if len > 0 {
                     leaves.push(evals[start..start + len].to_vec());
-                    heights.push(db + config.fri_config.rate_bits);
+                    heights.push(db + config.stark_config.fri_config.rate_bits);
                     start += len;
                 }
             }
@@ -456,7 +468,7 @@ where
         &caps,
         &initial_leaves,
         &proof.opening_proof,
-        &config.fri_params(max_degree_bits),
+        &config.stark_config.fri_params(max_degree_bits),
     )?;
 
     Ok(())

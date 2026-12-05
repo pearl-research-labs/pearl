@@ -72,7 +72,7 @@ use starky::batch_prover::{BatchStarkPreprocessedData, BatchStarkPreprocessedVer
 use starky::batch_stark::BatchStark;
 use starky::batch_universal::UniversalVerifierEnvelope;
 use starky::batch_verifier::{BatchKnownColumns, batch_verify};
-use starky::config::StarkConfig;
+use starky::config::BatchStarkConfig;
 use starky::cross_table_lookup::CrossTableLookup;
 
 use super::blake3_stark::columns::{NUM_BLAKE3_COLUMNS, NUM_BLAKE3_PUBLIC_INPUTS, PI_HASH_JACKPOT};
@@ -379,7 +379,7 @@ pub struct Fp8System<F: RichField + Extendable<D>, const D: usize> {
     /// heights internally.
     degree_bits: Vec<usize>,
     /// The consensus config for this job's degree profile.
-    config: StarkConfig,
+    config: BatchStarkConfig,
     /// Class (a) columns in canonical table order. The digest slot is empty until
     /// `bind_statement_digest` fills it.
     known: BatchKnownColumns<F>,
@@ -527,7 +527,7 @@ impl<F: RichField + Extendable<D>, const D: usize> Fp8System<F, D> {
     }
 
     /// The consensus config of this job's degree profile.
-    pub fn config(&self) -> &StarkConfig {
+    pub fn config(&self) -> &BatchStarkConfig {
         &self.config
     }
 
@@ -582,7 +582,7 @@ impl<F: RichField + Extendable<D>, const D: usize> Fp8System<F, D> {
             self.degree_bits.len(),
             &self.lut_positions(),
             &self.lut_tables,
-            &self.config,
+            &self.config.stark_config,
             timing,
         )
     }
@@ -1159,7 +1159,7 @@ mod tests {
         let config = v4_stark_config();
         let max = *degree_bits.iter().max().unwrap();
         let mut reached = vec![max];
-        for a in config.fri_params(max).reduction_arity_bits {
+        for a in config.stark_config.fri_params(max).reduction_arity_bits {
             assert!((1..=3).contains(&a), "arity steps stay <= 3 bits");
             reached.push(reached.last().unwrap() - a);
         }
@@ -1206,10 +1206,11 @@ mod tests {
     }
 
     /// The consensus parameters meet their configured security target: the batch prove/verify path
-    /// never calls [`StarkConfig::check_config`] at runtime, so enforce it here.
+    /// never calls [`starky::config::StarkConfig::check_config`] at runtime, so enforce it here.
     #[test]
     fn consensus_config_meets_the_security_target() {
         v4_stark_config()
+            .stark_config
             .check_config::<F, D>()
             .expect("consensus FRI parameters must meet the security target");
     }
@@ -1231,7 +1232,7 @@ mod tests {
             let envelope = fp8_universal_envelope(device);
             let mut builder = CircuitBuilder::<F, D>::new(v4_recursion_config(1));
             // Only the cap shape matters when constructing the verifier gates.
-            let cap = MerkleCap(vec![HashOut::ZERO; 1 << config.fri_config.cap_height]);
+            let cap = MerkleCap(vec![HashOut::ZERO; 1 << config.stark_config.fri_config.cap_height]);
             let prep = system.preprocessed_verifier_data::<C>(&cap).constant_target(&mut builder);
             let columns = &system.known().columns_per_table;
             let known = BatchKnownColumnsTarget {
@@ -1404,7 +1405,7 @@ mod tests {
             let tables = system.batch_starks();
             assert_eq!(tables.len(), num_all_tables(device));
             assert_eq!(system.ctls.len(), num_ctl_channels(device));
-            let num_challenges = system.config.num_challenges;
+            let num_challenges = system.config.stark_config.num_challenges;
             assert_eq!(num_challenges, 3);
             let (mut helpers, mut sums, mut width) = (0, 0, 0);
             let (mut input_quant, mut scale) = (None, None);
@@ -1415,7 +1416,7 @@ mod tests {
                 sums += table_sums;
                 width += table.num_columns();
                 assert_eq!(table.constraint_degree(), 3);
-                assert_eq!(table.num_quotient_polys(system.config()), 2 * num_challenges);
+                assert_eq!(table.num_quotient_polys(&system.config().stark_config), 2 * num_challenges);
                 if index == Table::InputQuant as usize {
                     input_quant = Some((table.num_columns(), table_helpers, table_sums));
                 }
@@ -1510,7 +1511,7 @@ mod tests {
         let system = Fp8System::<F, D>::new(data);
         let starks = system.batch_starks();
         let matmul = Table::Matmul as usize;
-        let config = system.config();
+        let config = &system.config().stark_config;
         assert_eq!(config.num_challenges, 3);
         assert_eq!(config.fri_config.rate_bits, 1);
         assert_eq!(starks[matmul].constraint_degree(), 3);

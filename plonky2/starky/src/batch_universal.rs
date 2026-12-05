@@ -67,7 +67,7 @@ use crate::batch_recursive_verifier::{
     BatchStarkPreprocessedVerifierDataTarget,
 };
 use crate::batch_stark::{BatchOracle, BatchRole, BatchStark, BatchStarkLayout};
-use crate::config::StarkConfig;
+use crate::config::BatchStarkConfig;
 use crate::cross_table_lookup::{
     verify_cross_table_lookups_circuit, CrossTableLookup, CtlCheckVarsTarget,
 };
@@ -157,7 +157,7 @@ struct CombineTerm {
 pub fn verify_universal_batch_stark_proof_circuit<F, C, const D: usize, const N: usize>(
     builder: &mut CircuitBuilder<F, D>,
     starks: &[&dyn BatchStark<F, D>; N],
-    config: &StarkConfig,
+    config: &BatchStarkConfig,
     envelope: &UniversalVerifierEnvelope,
     cross_table_lookups: &[CrossTableLookup<F>],
     preprocessed: Option<&BatchStarkPreprocessedVerifierDataTarget>,
@@ -169,8 +169,8 @@ where
     C: GenericConfig<D, F = F>,
     C::Hasher: AlgebraicHasher<F>,
 {
-    let rate_bits = config.fri_config.rate_bits;
-    let cap_height = config.fri_config.cap_height;
+    let rate_bits = config.stark_config.fri_config.rate_bits;
+    let cap_height = config.stark_config.fri_config.cap_height;
     let ladder = &envelope.ladder;
     ensure!(envelope.degree_ranges.len() == N);
     ensure!(
@@ -178,7 +178,7 @@ where
         "ladder must be strictly descending"
     );
     ensure!(
-        config.preprocessed_columns.is_empty(),
+        config.stark_config.preprocessed_columns.is_empty(),
         "In batch mode, preprocessed columns are described by \
          `BatchStarkPreprocessedVerifierDataTarget`, not by `StarkConfig::preprocessed_columns`."
     );
@@ -203,7 +203,7 @@ where
 
     // The fold schedule must walk exactly the ladder: layer `i` folds
     // `ladder[i] -> ladder[i+1]`.
-    let fri_params = config.fri_params(ladder[0]);
+    let fri_params = config.stark_config.fri_params(ladder[0]);
     let arities = fri_params.reduction_arity_bits.clone();
     {
         let mut reached = vec![ladder[0]];
@@ -238,7 +238,7 @@ where
     }
     let layout = BatchStarkLayout::new(
         starks.as_slice(),
-        config,
+        &config.stark_config,
         &max_degree_bits,
         prep_columns,
         cross_table_lookups,
@@ -337,8 +337,15 @@ where
     }
 
     let has_aux = (0..N).any(|t| layout.num_aux_polys(t) > 0);
+    challenger.observe_element(proof.ctl_pow_witness);
+    let ctl_pow_response = challenger.get_challenge(builder);
+    builder.verify_proof_of_work(ctl_pow_response, config.ctl_proof_of_work_bits);
     let challenge_set = has_aux.then(|| {
-        get_grand_product_challenge_set_target(builder, &mut challenger, config.num_challenges)
+        get_grand_product_challenge_set_target(
+            builder,
+            &mut challenger,
+            config.stark_config.num_challenges,
+        )
     });
     if let Some(caps) = &proof.auxiliary_polys_caps {
         for cap in caps {
@@ -374,7 +381,7 @@ where
     // Constraint-binding grind: identical to the monolithic verifier; the
     // usize degree parameter is only a bit-width bound, so the envelope
     // maximum stands in for every profile.
-    let alphas_prime = challenger.get_n_challenges(builder, config.num_challenges);
+    let alphas_prime = challenger.get_n_challenges(builder, config.stark_config.num_challenges);
     for t in 0..N {
         let pow_degree = core::cmp::max(2, starks[t].constraint_degree() + 1);
         let dummy_openings = get_dummy_polys_circuit::<F, C, D>(
@@ -434,12 +441,15 @@ where
         challenger.observe_extension_elements(&constraint_evals);
     }
 
-    let alphas = challenger.get_n_challenges(builder, config.num_challenges);
+    let alphas = challenger.get_n_challenges(builder, config.stark_config.num_challenges);
     if let Some(caps) = &proof.quotient_polys_caps {
         for cap in caps {
             challenger.observe_cap(cap);
         }
     }
+    challenger.observe_element(proof.ood_pow_witness);
+    let ood_pow_response = challenger.get_challenge(builder);
+    builder.verify_proof_of_work(ood_pow_response, config.ood_proof_of_work_bits);
     let zeta = challenger.get_extension_challenge(builder);
 
     // Observe the openings table by table (canonical, profile-independent order).
@@ -504,12 +514,12 @@ where
         builder,
         &mut challenger,
         proof.opening_proof.batching_pow_witness,
-        &config.fri_config,
+        &config.stark_config.fri_config,
     );
     plonky2::fri::batching_pow::verify_batching_pow_target(
         builder,
         batching_pow_response,
-        &config.fri_config,
+        &config.stark_config.fri_config,
     );
     let fri_alpha = challenger.get_extension_challenge(builder);
     let mut fri_betas: Vec<ExtensionTarget<D>> = Vec::with_capacity(num_layers);
@@ -540,13 +550,14 @@ where
     challenger.observe_extension_elements(&proof.opening_proof.final_poly.0);
     challenger.observe_element(proof.opening_proof.pow_witness);
     let fri_pow_response = challenger.get_challenge(builder);
-    let query_challenges = challenger.get_n_challenges(builder, config.fri_config.num_query_rounds);
+    let query_challenges =
+        challenger.get_n_challenges(builder, config.stark_config.fri_config.num_query_rounds);
     with_context!(
         builder,
         "check FRI proof-of-work",
-        builder.fri_verify_proof_of_work(fri_pow_response, &config.fri_config)
+        builder.fri_verify_proof_of_work(fri_pow_response, &config.stark_config.fri_config)
     );
-    CircuitBuilder::<F, D>::assert_noncanonical_indices_ok(&config.fri_config);
+    CircuitBuilder::<F, D>::assert_noncanonical_indices_ok(&config.stark_config.fri_config);
 
     // ==========================================================================
     // Per-table geometry: `vanishing(ζ) = Z_H(ζ)·quotient(ζ)`, with
@@ -641,7 +652,7 @@ where
         cross_table_lookups.to_vec(),
         ctl_zs_first,
         ctl_extra_looking_sums,
-        config,
+        &config.stark_config,
     );
 
     // ==========================================================================
@@ -853,7 +864,7 @@ where
     // ==========================================================================
     // Query rounds.
     // ==========================================================================
-    let num_queries = config.fri_config.num_query_rounds;
+    let num_queries = config.stark_config.fri_config.num_query_rounds;
     for (q, &challenge) in query_challenges.iter().enumerate() {
         let level = if q == 1 {
             log::Level::Debug
@@ -1279,7 +1290,7 @@ pub fn set_universal_batch_stark_proof_with_pis_target<F, C, W, const D: usize>(
     target: &UniversalBatchStarkVerifierTarget<D>,
     proof_with_pis: &BatchStarkProofWithPublicInputs<F, C, D>,
     envelope: &UniversalVerifierEnvelope,
-    config: &StarkConfig,
+    config: &BatchStarkConfig,
 ) -> Result<()>
 where
     F: RichField + Extendable<D>,
@@ -1355,6 +1366,8 @@ where
         _ => bail!("quotient caps presence mismatch"),
     }
 
+    witness.set_target(target_proof.ctl_pow_witness, proof.ctl_pow_witness)?;
+    witness.set_target(target_proof.ood_pow_witness, proof.ood_pow_witness)?;
     ensure!(target_proof.openings.len() == proof.openings.len());
     for (ot, os) in target_proof.openings.iter().zip(&proof.openings) {
         for (&t, &v) in ot.local_values.iter().zip_eq(&os.local_values) {
@@ -1403,9 +1416,12 @@ where
 
     // The FRI proof, padded to the envelope's fold schedule.
     let ladder = &envelope.ladder;
-    let arities = config.fri_params(ladder[0]).reduction_arity_bits;
-    let rate_bits = config.fri_config.rate_bits;
-    let cap_height = config.fri_config.cap_height;
+    let arities = config
+        .stark_config
+        .fri_params(ladder[0])
+        .reduction_arity_bits;
+    let rate_bits = config.stark_config.fri_config.rate_bits;
+    let cap_height = config.stark_config.fri_config.cap_height;
     let rt = &proof.opening_proof;
     let tt = &target_proof.opening_proof;
     match (tt.batching_pow_witness, rt.batching_pow_witness) {
@@ -1571,6 +1587,7 @@ mod tests {
         BatchLookedStark, BatchLookingStark, SquareStark, NUM_LOOKED_SLOTS,
     };
     use crate::batch_verifier::{batch_verify, BatchKnownColumns};
+    use crate::config::StarkConfig;
     use crate::cross_table_lookup::TableWithColumns;
     use crate::lookup::{Column, Filter};
 
@@ -1584,7 +1601,7 @@ mod tests {
 
     /// Arity-1 folds from any degree down to 4, so every job's fold schedule
     /// is a suffix of the envelope ladder's.
-    fn test_config() -> StarkConfig {
+    fn test_config() -> BatchStarkConfig {
         StarkConfig::new(
             40,
             2,
@@ -1597,6 +1614,7 @@ mod tests {
                 num_query_rounds: 40,
             },
         )
+        .into()
     }
 
     /// The CTL of [`crate::batch_stark_testing`]: filtered looking values
@@ -1647,7 +1665,9 @@ mod tests {
     }
     fn full_system(batching_bits: u32) -> Result<()> {
         let mut config = test_config();
-        config.fri_config.batching_proof_of_work_bits = batching_bits;
+        config.stark_config.fri_config.batching_proof_of_work_bits = batching_bits;
+        config.ctl_proof_of_work_bits = batching_bits;
+        config.ood_proof_of_work_bits = batching_bits;
         let stark_a = BatchLookingStark::<F, D>::new();
         let stark_b = BatchLookedStark::<F, D>::new(true);
         let stark_c = SquareStark::<F, D>::new();
@@ -1677,7 +1697,7 @@ mod tests {
                 vec![],
             ],
             prep_columns.clone(),
-            &config,
+            &config.stark_config,
             &mut TimingTree::default(),
         );
         let known_values = vec![
@@ -1825,7 +1845,7 @@ mod tests {
     fn test_universal_batch_stark_deep_conditional() -> Result<()> {
         for arity_bits in [1, 2] {
             let mut config = test_config();
-            config.fri_config.reduction_strategy =
+            config.stark_config.fri_config.reduction_strategy =
                 FriReductionStrategy::ConstantArityBits(arity_bits, 4);
             let stark_a = SquareStark::<F, D>::new();
             let stark_b = SquareStark::<F, D>::new();
@@ -1909,7 +1929,7 @@ mod tests {
         // The larger cap also exercises a table injected directly at the cap.
         for cap_height in [2, 5] {
             let mut config = test_config();
-            config.fri_config.cap_height = cap_height;
+            config.stark_config.fri_config.cap_height = cap_height;
             let mut builder =
                 CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
             let universal = verify_universal_batch_stark_proof_circuit::<F, C, D, 2>(
