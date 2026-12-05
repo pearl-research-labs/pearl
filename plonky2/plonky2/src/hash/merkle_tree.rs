@@ -130,17 +130,28 @@ fn fill_subtree_serial<F: RichField, H: Hasher<F>>(
     digests_buf: &mut [MaybeUninit<H::Hash>],
     leaves: &[Vec<F>],
 ) -> H::Hash {
+    // Hash all leaves first, so the hasher can batch them.
+    let leaf_digests = H::hash_or_noop_batch(leaves);
+    fill_subtree_from_leaf_digests::<F, H>(digests_buf, &leaf_digests)
+}
+
+/// Builds the subtree over `leaf_digests` recursively, children before parents, into
+/// `fill_subtree_serial`'s layout; returns the subtree root.
+fn fill_subtree_from_leaf_digests<F: RichField, H: Hasher<F>>(
+    digests_buf: &mut [MaybeUninit<H::Hash>],
+    leaf_digests: &[H::Hash],
+) -> H::Hash {
     if digests_buf.is_empty() {
         // Base case: single leaf
-        H::hash_or_noop(&leaves[0])
+        leaf_digests[0]
     } else {
         let (left_digests_buf, right_digests_buf) = digests_buf.split_at_mut(digests_buf.len() / 2);
         let (left_digest_mem, left_digests_buf) = left_digests_buf.split_last_mut().unwrap();
         let (right_digest_mem, right_digests_buf) = right_digests_buf.split_first_mut().unwrap();
-        let (left_leaves, right_leaves) = leaves.split_at(leaves.len() / 2);
+        let (left_leaves, right_leaves) = leaf_digests.split_at(leaf_digests.len() / 2);
 
-        let left_digest = fill_subtree_serial::<F, H>(left_digests_buf, left_leaves);
-        let right_digest = fill_subtree_serial::<F, H>(right_digests_buf, right_leaves);
+        let left_digest = fill_subtree_from_leaf_digests::<F, H>(left_digests_buf, left_leaves);
+        let right_digest = fill_subtree_from_leaf_digests::<F, H>(right_digests_buf, right_leaves);
 
         left_digest_mem.write(left_digest);
         right_digest_mem.write(right_digest);

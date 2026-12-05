@@ -74,6 +74,35 @@ pub trait Hasher<F: RichField>: Sized + Copy + Debug + Eq + PartialEq {
         }
     }
 
+    /// Hashes each row (leaf) of `leaves` separately: for N rows returns N digests, digest `i` =
+    /// `hash_or_noop(leaves[i])`. Hashers that can hash several rows at once (e.g. one row per
+    /// SIMD lane) override this.
+    ///
+    /// ```text
+    /// one row     (1 x 12): [[a0 .. a11]]             -> [hash(a0 .. a11)]
+    /// one column  (4 x 1):  [[a], [b], [c], [d]]      -> [a, b, c, d], each copied zero-padded (no hashing)
+    /// matrix      (4 x 12): [row0, row1, row2, row3]  -> [hash(row0), hash(row1), hash(row2), hash(row3)]
+    /// ```
+    fn hash_or_noop_batch(leaves: &[Vec<F>]) -> Vec<Self::Hash> {
+        leaves.iter().map(|leaf| Self::hash_or_noop(leaf)).collect()
+    }
+
+    /// Hashes each row of `inputs` separately: for N rows returns N digests, digest `i` =
+    /// `hash_no_pad(inputs[i])`. Hashers that can hash several rows at once (e.g. one row per
+    /// SIMD lane) override this.
+    ///
+    /// ```text
+    /// one row     (1 x 12): [[a0 .. a11]]             -> [hash(a0 .. a11)]
+    /// one column  (4 x 1):  [[a], [b], [c], [d]]      -> [hash(a), hash(b), hash(c), hash(d)]
+    /// matrix      (4 x 12): [row0, row1, row2, row3]  -> [hash(row0), hash(row1), hash(row2), hash(row3)]
+    /// ```
+    fn hash_no_pad_batch(inputs: &[&[F]]) -> Vec<Self::Hash> {
+        inputs
+            .iter()
+            .map(|input| Self::hash_no_pad(input))
+            .collect()
+    }
+
     fn two_to_one(left: Self::Hash, right: Self::Hash) -> Self::Hash;
 }
 
