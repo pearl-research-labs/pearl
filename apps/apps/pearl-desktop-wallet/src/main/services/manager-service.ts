@@ -8,7 +8,8 @@ import { ManagerApi } from '../../types/app-bridge.ts';
 import { WalletService } from './wallet-service/wallet-service.ts';
 import { WalletProcess } from './wallet-process.ts';
 import { ensureDataDir, removeStaleSetupFiles } from './setup-file.ts';
-import { displayToFs, fsToDisplay } from '../../utils/filename-utils.ts';
+import { fsToDisplay, isValidFilename } from '../../utils/filename-utils.ts';
+import { assertPathContained, resolveWalletDataDir } from './wallet-paths.ts';
 import { getCurrentNetworkConfig, getCurrentNetwork, setCurrentNetwork, getAllNetworks, type Network } from '../config/network-config';
 import { saveSelectedNetwork } from '../config/network-settings';
 import { getCustomPeer, getPeerSettings as getConfigPeerSettings, setCustomPeer, resetToDefaultPeer } from '../config/peer-settings';
@@ -56,20 +57,35 @@ class ManagerService implements ManagerApi {
   private walletProcess: WalletProcess | null = null;
   private lockingPromise: Promise<void> | null = null;
 
-  constructor() {
+  constructor(private readonly walletBaseDir: string = baseWalletDir) {
     try {
-      ensureDataDir(path.dirname(baseWalletDir));
-      ensureDataDir(baseWalletDir);
+      ensureDataDir(path.dirname(this.walletBaseDir));
+      ensureDataDir(this.walletBaseDir);
     } catch (error) {
       console.log('Failed to prepare wallet data directory:', error);
     }
-    removeStaleSetupFiles(baseWalletDir);
+    removeStaleSetupFiles(this.walletBaseDir);
+  }
+
+  private resolveWalletDir(walletName: string): string {
+    const walletDataDir = resolveWalletDataDir(this.walletBaseDir, walletName);
+    try {
+      if (fs.lstatSync(walletDataDir).isSymbolicLink()) {
+        throw new Error('Wallet data directory must not be a symbolic link');
+      }
+    } catch (error) {
+      if (!(error instanceof Error && (error as NodeJS.ErrnoException).code === 'ENOENT')) {
+        throw error;
+      }
+    }
+    return walletDataDir;
   }
 
   private async loadWallet(walletName: string, mode: 'create' | 'open') {
-    const walletDataDir = path.join(baseWalletDir, displayToFs(walletName));
+    const walletDataDir = this.resolveWalletDir(walletName);
+    const normalizedName = path.basename(walletDataDir);
     const existingWallets = await this.getExistingWallets();
-    const isValidWalletExist = existingWallets.walletNames.includes(walletName);
+    const isValidWalletExist = existingWallets.walletNames.includes(normalizedName);
     const isInvalidSeedWalletCreated = fs.existsSync(walletDataDir) && !isValidWalletExist;
 
     if (isValidWalletExist && mode === 'create') {
@@ -78,6 +94,7 @@ class ManagerService implements ManagerApi {
       throw new Error('Wallet data directory does not exist, please use a different wallet name');
     }
 
+    assertPathContained(this.walletBaseDir, walletDataDir);
     try {
       ensureDataDir(walletDataDir);
     } catch (error) {
@@ -94,6 +111,7 @@ class ManagerService implements ManagerApi {
 
     const config = {
       ...getBaseConfig(),
+      baseWalletDir: this.walletBaseDir,
       dataDir: walletDataDir,
     };
 
@@ -186,6 +204,8 @@ class ManagerService implements ManagerApi {
   }
 
   async selectWallet(walletName: string) {
+    this.resolveWalletDir(walletName);
+
     // Validate custom peer before starting wallet (if one is configured).
     // When no custom peer is set the daemon falls back to DNS seeding, so
     // there is nothing to pre-validate here. If a custom peer is set but
@@ -230,6 +250,8 @@ class ManagerService implements ManagerApi {
   async create(options: { name: string; password: string }) {
     const { name, password } = options;
 
+    this.resolveWalletDir(name);
+
     await this.stopWalletProcess();
 
     await this.loadWallet(name, 'create');
@@ -260,6 +282,8 @@ class ManagerService implements ManagerApi {
     if (!seed) {
       throw new Error('Seed phrase is required');
     }
+    this.resolveWalletDir(name);
+
     await this.stopWalletProcess();
 
     await this.loadWallet(name, 'create');
@@ -284,15 +308,20 @@ class ManagerService implements ManagerApi {
     let walletNames: string[] = [];
     const networkConfig = getCurrentNetworkConfig();
 
-    if (fs.existsSync(baseWalletDir)) {
-      const entries = await fs.promises.readdir(baseWalletDir, { withFileTypes: true });
+    if (fs.existsSync(this.walletBaseDir)) {
+      const entries = await fs.promises.readdir(this.walletBaseDir, { withFileTypes: true });
       walletNames = entries
-        .filter(entry => entry.isDirectory())
-        .map(entry => fsToDisplay(entry.name))
-        .filter(name => {
-          const walletDbPath = path.join(baseWalletDir, name, networkConfig.dataSubdir, 'wallet.db');
-          return fs.existsSync(walletDbPath);
-        });
+        .filter(entry => entry.isDirectory() && isValidFilename(entry.name))
+        .filter(entry => {
+          try {
+            const walletDir = resolveWalletDataDir(this.walletBaseDir, entry.name);
+            const walletDbPath = path.join(walletDir, networkConfig.dataSubdir, 'wallet.db');
+            return fs.existsSync(walletDbPath);
+          } catch {
+            return false;
+          }
+        })
+        .map(entry => fsToDisplay(entry.name));
     }
 
     return { walletNames, defaultWallet: walletNames.length > 0 ? walletNames[0] : undefined };
