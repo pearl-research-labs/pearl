@@ -293,12 +293,6 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 			}
 		}
 
-		if tx.ChangeIndex >= 0 && account == waddrmgr.ImportedAddrAccount {
-			changeAmount := btcutil.Amount(tx.Tx.TxOut[tx.ChangeIndex].Value)
-			log.Warnf("Spend from imported account produced change: moving %v from imported account into "+
-				"default account.", changeAmount)
-		}
-
 		// Finally, we'll request the backend to notify us of the
 		// transaction that pays to the change address, if there is one,
 		// when it confirms.
@@ -432,22 +426,8 @@ func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx,
 	addrmgrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
 
 	newChangeScript := func() ([]byte, error) {
-		// Derive the change output script. As a hack to allow spending
-		// from the imported account, change addresses are created from
-		// account 0.
-		var (
-			changeAddr btcutil.Address
-			err        error
-		)
-		if account == waddrmgr.ImportedAddrAccount {
-			changeAddr, err = w.newChangeAddress(
-				addrmgrNs, 0, *changeKeyScope,
-			)
-		} else {
-			changeAddr, err = w.newChangeAddress(
-				addrmgrNs, account, *changeKeyScope,
-			)
-		}
+		// Derive the change output script.
+		changeAddr, err := w.newChangeAddress(addrmgrNs, account, *changeKeyScope)
 		if err != nil {
 			return nil, err
 		}

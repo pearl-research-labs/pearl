@@ -423,6 +423,11 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 		return acctInfo, nil
 	}
 
+	// The row of the reserved imported account holds no account keys, so no key can be derived or signed for it.
+	if isReservedAccountNum(account) {
+		return nil, managerError(ErrAccountNotFound, fmt.Sprintf("account %d not found", account), nil)
+	}
+
 	// The account is either invalid or just wasn't cached, so attempt to
 	// load the information from the database.
 	rowInterface, err := fetchAccountInfo(ns, &s.scope, account)

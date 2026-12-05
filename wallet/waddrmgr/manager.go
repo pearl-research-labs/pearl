@@ -347,13 +347,6 @@ func (m *Manager) IsWatchOnlyAccount(ns walletdb.ReadBucket, keyScope KeyScope,
 		return true, nil
 	}
 
-	// The imported account has no account key: each imported address stores its own private key. So the account
-	// is not watch-only, and signing for an imported address that was stored without a private key fails at that
-	// address.
-	if account == ImportedAddrAccount {
-		return false, nil
-	}
-
 	scopedMgr, err := m.FetchScopedKeyManager(keyScope)
 	if err != nil {
 		return false, err
