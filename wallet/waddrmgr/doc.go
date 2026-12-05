@@ -111,12 +111,12 @@ Address function provides this capability and returns a ManagedAddress.
 # Imported Addresses
 
 All addresses the address manager creates are chained addresses, which can be
-deterministically regenerated as long as the user has the master seed.  Earlier
-releases could also import existing private keys in Wallet Import Format (WIF).
-An address manager that holds such keys still provides them: they belong to the
-account defined by the ImportedAddrAccount constant, the Address function
-returns them, and their private keys are available while the address manager is
-unlocked.
+deterministically regenerated as long as the user has the master seed.  A
+database can also hold private keys that earlier releases imported in Wallet
+Import Format (WIF), stored in the account defined by the ImportedAddrAccount
+constant.  The address manager does not support them: it leaves their rows in
+the database as they are and treats their addresses and the imported account as
+unknown.  The name and number of the imported account stay reserved.
 
 # Syncing
 

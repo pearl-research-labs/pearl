@@ -514,9 +514,9 @@ func putMasterHDKeys(ns walletdb.ReadWriteBucket, masterHDPrivEnc, masterHDPubEn
 }
 
 // fetchCryptoKeys loads the encrypted crypto public, private and script keys.  The public and private keys are in
-// turn used to protect the extended keys and imported keys; the script key protects no data.  Any of the returned
-// values can be nil, but in practice only the crypto private and script keys will be nil for a watching-only
-// database.
+// turn used to protect the extended keys, and the stored imported keys are encrypted with them; the script key
+// protects no data.  Any of the returned values can be nil, but in practice only the crypto private and script keys
+// will be nil for a watching-only database.
 func fetchCryptoKeys(ns walletdb.ReadBucket) ([]byte, []byte, []byte, error) {
 	bucket := ns.NestedReadBucket(mainBucketName)
 
@@ -549,8 +549,8 @@ func fetchCryptoKeys(ns walletdb.ReadBucket) ([]byte, []byte, []byte, error) {
 }
 
 // putCryptoKeys stores the encrypted crypto keys which are in turn used to
-// protect the extended and imported keys.  Either parameter can be nil in
-// which case no value is written for the parameter.
+// protect the extended keys and which encrypt the stored imported keys.  Either
+// parameter can be nil in which case no value is written for the parameter.
 func putCryptoKeys(ns walletdb.ReadWriteBucket, pubKeyEncrypted, privKeyEncrypted,
 	scriptKeyEncrypted []byte) error {
 

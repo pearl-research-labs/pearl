@@ -24,8 +24,7 @@ const (
 	// MaxAccountNum is the maximum allowed account number.  This value was
 	// chosen because accounts are hardened children and therefore must not
 	// exceed the hardened child range of extended keys and it provides a
-	// reserved account at the top of the range for supporting imported
-	// addresses.
+	// reserved account at the top of the range for the imported account.
 	MaxAccountNum = hdkeychain.HardenedKeyStart - 2 // 2^31 - 2
 
 	// MaxAddressesPerAccount is the maximum allowed number of addresses
@@ -33,10 +32,10 @@ const (
 	// underlying hierarchical deterministic key derivation.
 	MaxAddressesPerAccount = hdkeychain.HardenedKeyStart - 1
 
-	// ImportedAddrAccount is the account number to use for all imported
-	// addresses.  This is useful since normal accounts are derived from
-	// the root hierarchical deterministic key and imported addresses do
-	// not fit into that model.
+	// ImportedAddrAccount is the number of the reserved imported account,
+	// which holds the private keys that earlier releases imported.  The
+	// address manager does not serve it as an account, but a new database
+	// still stores its row, so its number and name stay reserved.
 	ImportedAddrAccount = MaxAccountNum + 1 // 2^31 - 1
 
 	// ImportedAddrAccountName is the name of the imported account.
