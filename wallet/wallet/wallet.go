@@ -1613,13 +1613,62 @@ func (w *Wallet) AccountAddresses(account uint32) (addrs []btcutil.Address, err 
 func (w *Wallet) CalculateBalance(confirms int32) (btcutil.Amount, error) {
 	var balance btcutil.Amount
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 		var err error
 		blk := w.Manager.SyncedTo()
-		balance, err = w.TxStore.Balance(txmgrNs, confirms, blk.Height)
+		balance, err = w.knownBalance(addrmgrNs, txmgrNs, confirms, blk.Height)
 		return err
 	})
 	return balance, err
+}
+
+// knownBalance returns the total of the unspent outputs that pay an address the address manager knows. Outputs to
+// other addresses, such as those of imported keys, and outputs without an address are left out. It counts the same
+// outputs as wtxmgr.Store.Balance: an output spent by an unmined transaction is left out, an unmined output counts
+// only when minConf is 0, and a mined output counts when it has at least minConf confirmations at syncHeight and, if
+// it is a coinbase output, has reached coinbase maturity.
+func (w *Wallet) knownBalance(addrmgrNs, txmgrNs walletdb.ReadBucket, minConf, syncHeight int32) (btcutil.Amount,
+	error) {
+
+	unspent, err := w.TxStore.UnspentOutputs(txmgrNs)
+	if err != nil {
+		return 0, err
+	}
+
+	coinbaseMaturity := int32(w.chainParams.CoinbaseMaturity)
+	var balance btcutil.Amount
+	for i := range unspent {
+		output := &unspent[i]
+
+		if output.Height == -1 {
+			if minConf != 0 {
+				continue
+			}
+		} else {
+			// Unlike calcConf, this gives a block above syncHeight zero or fewer confirmations, as
+			// wtxmgr.Store.Balance does.
+			confs := syncHeight - output.Height + 1
+			if confs < minConf || (output.FromCoinBase && confs < coinbaseMaturity) {
+				continue
+			}
+		}
+
+		_, addrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript, w.chainParams)
+		if err != nil || len(addrs) == 0 {
+			continue
+		}
+		_, _, err = w.Manager.AddrAccount(addrmgrNs, addrs[0])
+		if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+
+		balance += output.Amount
+	}
+	return balance, nil
 }
 
 // Balances records total, spendable (by policy), and immature coinbase
@@ -2170,8 +2219,8 @@ func (w *Wallet) AccountBalances(scope waddrmgr.KeyScope, requiredConfs int32) (
 		if err != nil {
 			return err
 		}
-		results = make([]AccountBalanceResult, lastAcct+2)
-		for i := range results[:len(results)-1] {
+		results = make([]AccountBalanceResult, lastAcct+1)
+		for i := range results {
 			accountName, err := manager.AccountName(addrmgrNs, uint32(i))
 			if err != nil {
 				return err
@@ -2179,8 +2228,6 @@ func (w *Wallet) AccountBalances(scope waddrmgr.KeyScope, requiredConfs int32) (
 			results[i].AccountNumber = uint32(i)
 			results[i].AccountName = accountName
 		}
-		results[len(results)-1].AccountNumber = waddrmgr.ImportedAddrAccount
-		results[len(results)-1].AccountName = waddrmgr.ImportedAddrAccountName
 
 		// Fetch all unspent outputs, and iterate over them tallying each
 		// account's balance where the output script pays to an account address
@@ -2214,8 +2261,6 @@ func (w *Wallet) AccountBalances(scope waddrmgr.KeyScope, requiredConfs int32) (
 				continue
 			}
 			switch {
-			case outputAcct == waddrmgr.ImportedAddrAccount:
-				results[len(results)-1].AccountBalance += output.Amount
 			case outputAcct > lastAcct:
 				return errors.New("waddrmgr.Manager.AddrAccount returned account " +
 					"beyond recorded last account")
@@ -2328,6 +2373,10 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32, accountName string) ([]*btc
 			}
 			if len(addrs) > 0 {
 				smgr, acct, err := w.Manager.AddrAccount(addrmgrNs, addrs[0])
+				if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
+					// Skip outputs to addresses the address manager does not know, such as those of imported keys.
+					continue
+				}
 				if err == nil {
 					s, err := smgr.AccountName(addrmgrNs, acct)
 					if err == nil {
@@ -2703,11 +2752,7 @@ func (w *Wallet) TotalReceivedForAccounts(scope waddrmgr.KeyScope,
 						_, outputAcct, err = w.Manager.AddrAccount(addrmgrNs, addrs[0])
 					}
 					if err == nil {
-						acctIndex := int(outputAcct)
-						if outputAcct == waddrmgr.ImportedAddrAccount {
-							acctIndex = len(results) - 1
-						}
-						res := &results[acctIndex]
+						res := &results[outputAcct]
 						res.TotalReceived += cred.Amount
 
 						confs := calcConf(

@@ -68,7 +68,6 @@ type expectedAddr struct {
 	addressHash    []byte
 	internal       bool
 	compressed     bool
-	imported       bool
 	pubKey         []byte
 	privKey        []byte
 	privKeyWIF     string
@@ -121,12 +120,7 @@ func testManagedPubKeyAddress(tc *testContext, prefix string,
 
 	// Ensure that the derivation path has been properly re-set after the
 	// address was read from disk.
-	_, gotAddrPath, ok := gotAddr.DerivationInfo()
-	if !ok && !gotAddr.Imported() {
-		tc.t.Errorf("%s PubKey: non-imported address has empty "+
-			"derivation info", prefix)
-		return false
-	}
+	_, gotAddrPath := gotAddr.DerivationInfo()
 	expectedDerivationInfo := wantAddr.derivationInfo
 	if gotAddrPath != expectedDerivationInfo {
 		tc.t.Errorf("%s PubKey: wrong derivation info: expected %v, "+
@@ -186,12 +180,6 @@ func testManagedPubKeyAddress(tc *testContext, prefix string,
 		}
 	}
 
-	// Imported addresses should return a nil derivation info.
-	if _, _, ok := gotAddr.DerivationInfo(); gotAddr.Imported() && ok {
-		tc.t.Errorf("%s Imported: expected nil derivation info", prefix)
-		return false
-	}
-
 	return true
 }
 
@@ -236,12 +224,6 @@ func testAddress(tc *testContext, prefix string, gotAddr ManagedAddress,
 		tc.t.Errorf("%s Compressed: unexpected compressed flag - got "+
 			"%v, want %v", prefix, gotAddr.Compressed(),
 			wantAddr.compressed)
-		return false
-	}
-
-	if gotAddr.Imported() != wantAddr.imported {
-		tc.t.Errorf("%s Imported: unexpected imported flag - got %v, "+
-			"want %v", prefix, gotAddr.Imported(), wantAddr.imported)
 		return false
 	}
 
@@ -566,126 +548,6 @@ func testLocking(tc *testContext) bool {
 	return true
 }
 
-// testImportPrivateKey tests that imported private keys stored in the database are served properly.  It writes the
-// imported address rows directly, ensures they can be retrieved by Address and that the addresses give the expected
-// values when the manager is locked and unlocked.
-//
-// This function expects the manager is already locked when called and returns
-// with the manager locked.
-func testImportPrivateKey(tc *testContext) bool {
-	tests := []struct {
-		name     string
-		in       string
-		expected expectedAddr
-	}{
-		{
-			name: "wif for taproot address",
-			in:   "KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617",
-			expected: expectedAddr{
-				address:     "prl1pdj78vjhv4wukfzfu3qyvwclcewrsyfq8fyx2gvs8s850smsgw0yqlhrctn",
-				addressHash: hexToBytes("6cbc764aecabb964893c8808c763f8cb87022407490ca4320781e8f86e0873c8"),
-				internal:    false,
-				imported:    true,
-				compressed:  true, // Taproot always uses compressed keys
-				pubKey:      hexToBytes("02d0de0aaeaefad02b8bdc8a01a1b8b11c696bd3d66a2c5f10780d95b7df42645c"),
-				privKey:     hexToBytes("0c28fca386c7a227600b2fe50b7cae11ec86d3bf1fbe471be89827e19d72aa1d"),
-				privKeyWIF:  "KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617", // Updated for Taproot
-			},
-		},
-	}
-
-	// The manager must be unlocked to encrypt a private key.
-	err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		return tc.rootManager.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		tc.t.Errorf("Unlock: unexpected error: %v", err)
-		return false
-	}
-	tc.unlocked = true
-
-	// Only store the private keys when in the create phase of testing.
-	tc.internalAccount = ImportedAddrAccount
-	prefix := testNamePrefix(tc) + " testImportPrivateKey"
-	if tc.create {
-		for i, test := range tests {
-			wif, err := btcutil.DecodeWIF(test.in)
-			if err != nil {
-				tc.t.Errorf("%s DecodeWIF #%d (%s): unexpected "+
-					"error: %v", prefix, i, test.name, err)
-				continue
-			}
-			scope := tc.manager.Scope()
-			putTestImportedKey(tc.t, tc.db, tc.rootManager, &scope, wif)
-		}
-	}
-
-	// Setup a closure to test the results since the same tests need to be
-	// repeated with the manager unlocked and locked.
-	chainParams := tc.manager.ChainParams()
-	testResults := func() bool {
-		failed := false
-		for i, test := range tests {
-
-			// Use the Address API to retrieve each of the expected
-			// new addresses and ensure they're accurate.
-			pubKey, err := btcec.ParsePubKey(test.expected.pubKey)
-			if err != nil {
-				tc.t.Errorf("%s ParsePubKey #%d (%s): unexpected error: %v", prefix, i, test.name, err)
-				failed = true
-				continue
-			}
-			tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
-			utilAddr, err := btcutil.NewAddressTaproot(
-				schnorr.SerializePubKey(tapKey), chainParams)
-			if err != nil {
-				tc.t.Errorf("%s NewAddressPubKeyHash #%d (%s): "+
-					"unexpected error: %v", prefix, i,
-					test.name, err)
-				failed = true
-				continue
-			}
-			taPrefix := fmt.Sprintf("%s Address #%d (%s)", prefix,
-				i, test.name)
-			var ma ManagedAddress
-			err = walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-				ns := tx.ReadBucket(waddrmgrNamespaceKey)
-				var err error
-				ma, err = tc.manager.Address(ns, utilAddr)
-				return err
-			})
-			if err != nil {
-				tc.t.Errorf("%s: unexpected error: %v", taPrefix,
-					err)
-				failed = true
-				continue
-			}
-			if !testAddress(tc, taPrefix, ma, &test.expected) {
-				failed = true
-				continue
-			}
-		}
-
-		return !failed
-	}
-
-	// The address manager is unlocked here, so this tests that both the
-	// public and private address data are accurate.
-	if !testResults() {
-		return false
-	}
-
-	// Lock the manager and retest all of the addresses to ensure the
-	// private information returns the expected error.
-	if err := tc.rootManager.Lock(); err != nil {
-		tc.t.Errorf("Lock: unexpected error: %v", err)
-		return false
-	}
-	tc.unlocked = false
-	return testResults()
-}
-
 // TODO Or: add unit test for MarkUsed
 
 // testChangePassphrase ensures changing the private passphrase works as
@@ -864,8 +726,7 @@ func testNewAccount(tc *testContext) bool {
 func testLookupAccount(tc *testContext) bool {
 	// Lookup accounts created earlier in testNewAccount
 	expectedAccounts := map[string]uint32{
-		defaultAccountName:      DefaultAccountNum,
-		ImportedAddrAccountName: ImportedAddrAccount,
+		defaultAccountName: DefaultAccountNum,
 	}
 
 	var expectedLastAccount uint32 = 1
@@ -1029,8 +890,6 @@ func testForEachAccount(tc *testContext) bool {
 		// Existing wallet manager will have 3 accounts
 		expectedAccounts = append(expectedAccounts, 2)
 	}
-	// Imported account
-	expectedAccounts = append(expectedAccounts, ImportedAddrAccount)
 	var accounts []uint32
 	err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
@@ -1108,7 +967,6 @@ func testManagerAPI(tc *testContext) {
 	testLocking(tc)
 	testExternalAddresses(tc)
 	testInternalAddresses(tc)
-	testImportPrivateKey(tc)
 	testChangePassphrase(tc)
 
 	// Reset default account

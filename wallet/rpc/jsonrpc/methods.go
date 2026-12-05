@@ -673,11 +673,7 @@ func getReceivedByAccount(icmd interface{}, w *wallet.Wallet) (interface{}, erro
 	if err != nil {
 		return nil, err
 	}
-	acctIndex := int(account)
-	if account == waddrmgr.ImportedAddrAccount {
-		acctIndex = len(results) - 1
-	}
-	return results[acctIndex].TotalReceived.ToPRL(), nil
+	return results[account].TotalReceived.ToPRL(), nil
 }
 
 // getReceivedByAddress handles a getreceivedbyaddress request by returning

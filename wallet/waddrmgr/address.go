@@ -75,10 +75,6 @@ type ManagedAddress interface {
 	// pay-to-taproot address is the 32-byte output key.
 	AddrHash() []byte
 
-	// Imported returns true if the backing address was imported instead
-	// of being part of an address chain.
-	Imported() bool
-
 	// Internal returns true if the backing address was created for internal
 	// use such as a change output of a transaction.
 	Internal() bool
@@ -117,10 +113,8 @@ type ManagedPubKeyAddress interface {
 	ExportPrivKey() (*btcutil.WIF, error)
 
 	// DerivationInfo contains the information required to derive the key
-	// that backs the address via traditional methods from the HD root. For
-	// imported keys, the first value will be set to false to indicate that
-	// we don't know exactly how the key was derived.
-	DerivationInfo() (KeyScope, DerivationPath, bool)
+	// that backs the address via traditional methods from the HD root.
+	DerivationInfo() (KeyScope, DerivationPath)
 }
 
 // managedAddress represents a public key address.  It also may or may not have
@@ -129,7 +123,6 @@ type managedAddress struct {
 	manager          *ScopedKeyManager
 	derivationPath   DerivationPath
 	address          btcutil.Address
-	imported         bool
 	internal         bool
 	compressed       bool
 	addrType         AddressType
@@ -217,14 +210,6 @@ func (a *managedAddress) AddrHash() []byte {
 	}
 
 	return nil
-}
-
-// Imported returns true if the address was imported instead of being part of an
-// address chain.
-//
-// This is part of the ManagedAddress interface implementation.
-func (a *managedAddress) Imported() bool {
-	return a.imported
 }
 
 // Internal returns true if the address was created for internal use such as a
@@ -316,24 +301,11 @@ func (a *managedAddress) ExportPrivKey() (*btcutil.WIF, error) {
 }
 
 // DerivationInfo contains the information required to derive the key that
-// backs the address via traditional methods from the HD root. For imported
-// keys, the first value will be set to false to indicate that we don't know
-// exactly how the key was derived.
+// backs the address via traditional methods from the HD root.
 //
 // This is part of the ManagedPubKeyAddress interface implementation.
-func (a *managedAddress) DerivationInfo() (KeyScope, DerivationPath, bool) {
-	var (
-		scope KeyScope
-		path  DerivationPath
-	)
-
-	// If this key is imported, then we can't return any information as we
-	// don't know precisely how the key was derived.
-	if a.imported {
-		return scope, path, false
-	}
-
-	return a.manager.Scope(), a.derivationPath, true
+func (a *managedAddress) DerivationInfo() (KeyScope, DerivationPath) {
+	return a.manager.Scope(), a.derivationPath
 }
 
 // signature abstracts over a signature that can be verified given a message
@@ -437,7 +409,6 @@ func newManagedAddressWithoutPrivKey(m *ScopedKeyManager,
 		manager:          m,
 		address:          address,
 		derivationPath:   derivationPath,
-		imported:         false,
 		internal:         false,
 		addrType:         addrType,
 		compressed:       true, // Taproot always uses compressed keys

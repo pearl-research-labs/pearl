@@ -154,7 +154,7 @@ type accountInfo struct {
 }
 
 // AccountProperties contains properties associated with each account, such as
-// the account name, number, and the nubmer of derived and imported keys.
+// the account name, number, and the number of derived keys.
 type AccountProperties struct {
 	// AccountNumber is the internal number used to reference the account.
 	AccountNumber uint32
@@ -169,10 +169,6 @@ type AccountProperties struct {
 	// InternalKeyCount is the number of internal keys that have been
 	// derived for the account.
 	InternalKeyCount uint32
-
-	// ImportedKeyCount is the number of imported keys found within the
-	// account.
-	ImportedKeyCount uint32
 
 	// MasterKeyFingerprint represents the fingerprint of the root key
 	// corresponding to the master public key (also known as the key with
@@ -1055,6 +1051,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	// Next, we'll need to load all known manager scopes from disk. Each
 	// scope is on a distinct top-level path within our HD key chain.
 	scopedManagers := make(map[KeyScope]*ScopedKeyManager)
+	var numImported int
 	err = forEachKeyScope(ns, func(scope KeyScope) error {
 		scopeSchema, err := fetchScopeAddrSchema(ns, &scope)
 		if err != nil {
@@ -1066,10 +1063,12 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 			return err
 		}
 
-		// So must every address of the scope's imported account.
-		if err := checkImportedAddressTypes(ns, &scope); err != nil {
+		// So must every address of the scope's imported account. The manager ignores the imported keys.
+		n, err := checkImportedAddressTypes(ns, &scope)
+		if err != nil {
 			return err
 		}
+		numImported += n
 
 		scopedManagers[scope] = &ScopedKeyManager{
 			scope:      scope,
@@ -1082,6 +1081,11 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if numImported > 0 {
+		log.Warnf("Ignoring %d imported key(s): imported keys are not supported. The wallet does not watch their "+
+			"addresses or count or spend their coins; earlier payments to them stay in the transaction history. "+
+			"The keys remain in wallet.db, where oyster v1.6.0 or earlier can still read them.", numImported)
 	}
 
 	// Create new address manager with the given parameters.  Also,

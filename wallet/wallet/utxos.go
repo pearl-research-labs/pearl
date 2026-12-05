@@ -136,7 +136,7 @@ func (w *Wallet) FetchDerivationInfo(pkScript []byte) (*psbt.Bip32Derivation,
 	if !ok {
 		return nil, ErrNotMine
 	}
-	keyScope, derivationPath, _ := pubKeyAddr.DerivationInfo()
+	keyScope, derivationPath := pubKeyAddr.DerivationInfo()
 
 	derivation := &psbt.Bip32Derivation{
 		PubKey:               pubKeyAddr.PubKey().SerializeCompressed(),

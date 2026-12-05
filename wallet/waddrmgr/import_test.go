@@ -6,7 +6,6 @@ package waddrmgr
 
 import (
 	"encoding/binary"
-	"strings"
 	"testing"
 	"time"
 
@@ -68,69 +67,118 @@ func putTestImportedKey(t *testing.T, db walletdb.DB, mgr *Manager, scope *KeySc
 	require.NoError(t, err)
 }
 
-// TestDeserializeImportedAddress ensures imported address rows, as written by releases that could import keys, still
-// parse, with and without a private key.
-func TestDeserializeImportedAddress(t *testing.T) {
-	t.Parallel()
+// dumpNamespace returns every key/value pair under the waddrmgr namespace of db, keyed by bucket path and key.
+func dumpNamespace(t *testing.T, db walletdb.DB) map[string][]byte {
+	t.Helper()
 
-	// Every row starts with <addrType><account><addTime><syncStatus>, for an imported key in the imported account.
-	const rowHeader = "01" + "ffffff7f" + "f1a2536900000000" + "00"
-
-	// An encrypted compressed public key takes 73 bytes and an encrypted private key 72 bytes.
-	encPubKey := strings.Repeat("a1", 73)
-	encPrivKey := strings.Repeat("b2", 72)
-
-	tests := []struct {
-		name string
-
-		// row is the serialized address row: <addrType><account><addTime><syncStatus><rdlen><rawdata>, where the raw
-		// data is <encpubkeylen><encpubkey><encprivkeylen><encprivkey>.
-		row []byte
-
-		wantPubKey  []byte
-		wantPrivKey []byte
-		wantErr     bool
-	}{
-		{
-			name:        "public and private key",
-			row:         hexToBytes(rowHeader + "99000000" + "49000000" + encPubKey + "48000000" + encPrivKey),
-			wantPubKey:  hexToBytes(encPubKey),
-			wantPrivKey: hexToBytes(encPrivKey),
-		},
-		{
-			name:        "public key only",
-			row:         hexToBytes(rowHeader + "51000000" + "49000000" + encPubKey + "00000000"),
-			wantPubKey:  hexToBytes(encPubKey),
-			wantPrivKey: []byte{},
-		},
-		{
-			name:    "truncated",
-			row:     hexToBytes(rowHeader + "07000000" + "49000000" + "a1a1a1"),
-			wantErr: true,
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-
-			addrRow, err := deserializeAddressRow(test.row)
-			require.NoError(t, err)
-			require.Equal(t, adtImport, addrRow.addrType)
-			require.Equal(t, uint32(ImportedAddrAccount), addrRow.account)
-			require.Equal(t, uint64(0x6953a2f1), addrRow.addTime)
-			require.Equal(t, ssNone, addrRow.syncStatus)
-
-			row, err := deserializeImportedAddress(addrRow)
-			if test.wantErr {
-				require.True(t, IsError(err, ErrDatabase), "unexpected error: %v", err)
-				return
+	rows := make(map[string][]byte)
+	var walk func(path string, b walletdb.ReadBucket) error
+	walk = func(path string, b walletdb.ReadBucket) error {
+		return b.ForEach(func(k, v []byte) error {
+			if v == nil {
+				return walk(path+"/"+string(k), b.NestedReadBucket(k))
 			}
-			require.NoError(t, err)
-			require.Equal(t, test.wantPubKey, row.encryptedPubKey)
-			require.Equal(t, test.wantPrivKey, row.encryptedPrivKey)
-
-			// The serializer the tests store imported keys with writes the same raw data.
-			require.Equal(t, addrRow.rawData, serializeImportedAddress(row.encryptedPubKey, row.encryptedPrivKey))
+			rows[path+"/"+string(k)] = append([]byte(nil), v...)
+			return nil
 		})
 	}
+	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+		return walk("", tx.ReadBucket(waddrmgrNamespaceKey))
+	})
+	require.NoError(t, err)
+	return rows
+}
+
+// TestImportedKeysIgnored checks that a manager whose database holds an imported key, stored the way releases that
+// could import keys stored it, opens and treats the imported address and the imported account as unknown, keeps the
+// name and number of the imported account reserved, and leaves every stored row as it was.
+func TestImportedKeysIgnored(t *testing.T) {
+	t.Parallel()
+
+	teardown, db, mgr := setupManager(t)
+	defer teardown()
+
+	scope := KeyScopeBIP0086
+	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+		return mgr.Unlock(tx.ReadBucket(waddrmgrNamespaceKey), privPassphrase)
+	})
+	require.NoError(t, err)
+
+	wif, err := btcutil.DecodeWIF("KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617")
+	require.NoError(t, err)
+	putTestImportedKey(t, db, mgr, &scope, wif)
+	tapKey := txscript.ComputeTaprootKeyNoScript(wif.PrivKey.PubKey())
+	addr, err := btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), mgr.ChainParams())
+	require.NoError(t, err)
+
+	scopedMgr, err := mgr.FetchScopedKeyManager(scope)
+	require.NoError(t, err)
+
+	before := dumpNamespace(t, db)
+
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+		// The address is unknown.
+		_, err := mgr.Address(ns, addr)
+		require.True(t, IsError(err, ErrAddressNotFound), "Address: %v", err)
+		_, err = scopedMgr.Address(ns, addr)
+		require.True(t, IsError(err, ErrAddressNotFound), "scoped Address: %v", err)
+		_, _, err = mgr.AddrAccount(ns, addr)
+		require.True(t, IsError(err, ErrAddressNotFound), "AddrAccount: %v", err)
+		_, err = scopedMgr.AddrAccount(ns, addr)
+		require.True(t, IsError(err, ErrAddressNotFound), "scoped AddrAccount: %v", err)
+		err = mgr.MarkUsed(ns, addr)
+		require.True(t, IsError(err, ErrAddressNotFound), "MarkUsed: %v", err)
+
+		// The address iterators skip it.
+		require.NoError(t, mgr.ForEachActiveAddress(ns, func(a btcutil.Address) error {
+			require.NotEqual(t, addr.String(), a.String())
+			return nil
+		}))
+		require.NoError(t, mgr.ForEachRelevantActiveAddress(ns, func(a btcutil.Address) error {
+			require.NotEqual(t, addr.String(), a.String())
+			return nil
+		}))
+		require.NoError(t, mgr.ForEachAccountAddress(ns, ImportedAddrAccount, func(ManagedAddress) error {
+			t.Fatal("ForEachAccountAddress returned an address of the imported account")
+			return nil
+		}))
+
+		// The imported account is unknown.
+		var accounts []uint32
+		require.NoError(t, scopedMgr.ForEachAccount(ns, func(a uint32) error {
+			accounts = append(accounts, a)
+			return nil
+		}))
+		require.Equal(t, []uint32{DefaultAccountNum}, accounts)
+		_, err = scopedMgr.LookupAccount(ns, ImportedAddrAccountName)
+		require.True(t, IsError(err, ErrAccountNotFound), "LookupAccount: %v", err)
+		_, err = scopedMgr.AccountName(ns, ImportedAddrAccount)
+		require.True(t, IsError(err, ErrAccountNotFound), "AccountName: %v", err)
+		_, err = scopedMgr.AccountProperties(ns, ImportedAddrAccount)
+		require.True(t, IsError(err, ErrAccountNotFound), "AccountProperties: %v", err)
+		_, err = mgr.IsWatchOnlyAccount(ns, scope, ImportedAddrAccount)
+		require.True(t, IsError(err, ErrAccountNotFound), "IsWatchOnlyAccount: %v", err)
+		_, err = scopedMgr.NextExternalAddresses(ns, ImportedAddrAccount, 1)
+		require.Error(t, err)
+
+		// The name and number stay reserved, because the imported account row stays on disk.
+		_, err = scopedMgr.NewAccount(ns, ImportedAddrAccountName)
+		require.True(t, IsError(err, ErrInvalidAccount), "NewAccount: %v", err)
+		err = scopedMgr.RenameAccount(ns, ImportedAddrAccount, "other")
+		require.True(t, IsError(err, ErrInvalidAccount), "RenameAccount: %v", err)
+		err = scopedMgr.RenameAccount(ns, DefaultAccountNum, ImportedAddrAccountName)
+		require.True(t, IsError(err, ErrDuplicateAccount), "RenameAccount to imported: %v", err)
+
+		// The manager opens again and counts the imported key for its warning.
+		numImported, err := checkImportedAddressTypes(ns, &scope)
+		require.NoError(t, err)
+		require.Equal(t, 1, numImported)
+		_, err = Open(ns, pubPassphrase, mgr.ChainParams())
+		return err
+	})
+	require.NoError(t, err)
+
+	require.Equal(t, before, dumpNamespace(t, db))
 }

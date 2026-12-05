@@ -315,15 +315,7 @@ func addInputInfoSegWitV1(in *psbt.PInput, utxo *wire.TxOut,
 func createOutputInfo(txOut *wire.TxOut,
 	addr waddrmgr.ManagedPubKeyAddress) (*psbt.POutput, error) {
 
-	// We don't know the derivation path for imported keys. Those shouldn't
-	// be selected as change outputs in the first place, but just to make
-	// sure we don't run into an issue, we return early for imported keys.
-	keyScope, derivationPath, isKnown := addr.DerivationInfo()
-	if !isKnown {
-		return nil, fmt.Errorf("error adding output info to PSBT, " +
-			"change addr is an imported addr with unknown " +
-			"derivation path")
-	}
+	keyScope, derivationPath := addr.DerivationInfo()
 
 	if !txscript.IsPayToTaproot(txOut.PkScript) {
 		return nil, fmt.Errorf("script is not a p2tr address")

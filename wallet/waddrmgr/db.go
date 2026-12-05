@@ -113,14 +113,6 @@ type dbChainAddressRow struct {
 	index  uint32
 }
 
-// dbImportedAddressRow houses additional information stored about an imported
-// public key address in the database.
-type dbImportedAddressRow struct {
-	dbAddressRow
-	encryptedPubKey  []byte
-	encryptedPrivKey []byte
-}
-
 // Key names for various database fields.
 var (
 	// nullVall is null byte used as a flag value in a bucket entry
@@ -805,23 +797,25 @@ func checkAccountTypes(ns walletdb.ReadBucket, scope *KeyScope) error {
 	})
 }
 
-// checkImportedAddressTypes returns an error with the ErrUnsupportedAddressType code if the address index of the
-// imported account of the passed scope holds an address row of a type other than adtChain or adtImport.
-func checkImportedAddressTypes(ns walletdb.ReadBucket, scope *KeyScope) error {
+// checkImportedAddressTypes returns the number of imported key rows in the address index of the imported account of
+// the passed scope. It returns an error with the ErrUnsupportedAddressType code if that index holds an address row of a
+// type other than adtChain or adtImport.
+func checkImportedAddressTypes(ns walletdb.ReadBucket, scope *KeyScope) (int, error) {
 	scopedBucket, err := fetchReadScopeBucket(ns, scope)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	// The index bucket of an account is created along with the first address stored for it.
 	idxBucket := scopedBucket.NestedReadBucket(addrAcctIdxBucketName).
 		NestedReadBucket(uint32ToBytes(ImportedAddrAccount))
 	if idxBucket == nil {
-		return nil
+		return 0, nil
 	}
 
+	var numImported int
 	addrBucket := scopedBucket.NestedReadBucket(addrBucketName)
-	return idxBucket.ForEach(func(k, v []byte) error {
+	err = idxBucket.ForEach(func(k, v []byte) error {
 		// Skip buckets.
 		if v == nil {
 			return nil
@@ -838,7 +832,10 @@ func checkImportedAddressTypes(ns walletdb.ReadBucket, scope *KeyScope) error {
 			return err
 		}
 		switch row.addrType {
-		case adtChain, adtImport:
+		case adtImport:
+			numImported++
+			return nil
+		case adtChain:
 			return nil
 		}
 
@@ -846,6 +843,7 @@ func checkImportedAddressTypes(ns walletdb.ReadBucket, scope *KeyScope) error {
 			"type %d", k, scope, row.addrType)
 		return managerError(ErrUnsupportedAddressType, str, nil)
 	})
+	return numImported, err
 }
 
 // fetchLastAccount retrieves the last account from the database.
@@ -1233,38 +1231,6 @@ func serializeChainedAddress(branch, index uint32) []byte {
 	return rawData
 }
 
-// deserializeImportedAddress deserializes the raw data from the passed address
-// row as an imported address.
-func deserializeImportedAddress(row *dbAddressRow) (*dbImportedAddressRow, error) {
-	// The serialized imported address raw data format is:
-	//   <encpubkeylen><encpubkey><encprivkeylen><encprivkey>
-	//
-	// 4 bytes encrypted pubkey len + encrypted pubkey + 4 bytes encrypted
-	// privkey len + encrypted privkey
-
-	// Given the above, the length of the entry must be at a minimum
-	// the constant value sizes.
-	if len(row.rawData) < 8 {
-		str := "malformed serialized imported address"
-		return nil, managerError(ErrDatabase, str, nil)
-	}
-
-	retRow := dbImportedAddressRow{
-		dbAddressRow: *row,
-	}
-
-	pubLen := binary.LittleEndian.Uint32(row.rawData[0:4])
-	retRow.encryptedPubKey = make([]byte, pubLen)
-	copy(retRow.encryptedPubKey, row.rawData[4:4+pubLen])
-	offset := 4 + pubLen
-	privLen := binary.LittleEndian.Uint32(row.rawData[offset : offset+4])
-	offset += 4
-	retRow.encryptedPrivKey = make([]byte, privLen)
-	copy(retRow.encryptedPrivKey, row.rawData[offset:offset+privLen])
-
-	return &retRow, nil
-}
-
 // fetchAddressByHash loads address information for the provided address hash
 // from the database.  The returned value is one of the address rows for the
 // specific address type.  The caller should use type assertions to ascertain
@@ -1295,12 +1261,17 @@ func fetchAddressByHash(ns walletdb.ReadBucket, scope *KeyScope,
 	case adtChain:
 		return deserializeChainedAddress(row)
 	case adtImport:
-		return deserializeImportedAddress(row)
+		// The manager ignores the rows of imported keys and leaves them on disk as they are.
+		return nil, managerError(ErrAddressNotFound, "imported addresses are not supported", errImportedAddress)
 	}
 
 	str := fmt.Sprintf("unsupported address type '%d'", row.addrType)
 	return nil, managerError(ErrDatabase, str, nil)
 }
+
+// errImportedAddress is the underlying error of the ErrAddressNotFound error returned for the address row of an
+// imported key. The address iterators skip such rows.
+var errImportedAddress = errors.New("imported address")
 
 // fetchAddressUsed returns true if the provided address id was flagged as used.
 func fetchAddressUsed(ns walletdb.ReadBucket, scope *KeyScope,
@@ -1497,6 +1468,9 @@ func forEachAccountAddress(ns walletdb.ReadBucket, scope *KeyScope,
 		}
 
 		addrRow, err := fetchAddressByHash(ns, scope, k)
+		if errors.Is(err, errImportedAddress) {
+			return nil
+		}
 		if err != nil {
 			if merr, ok := err.(*ManagerError); ok {
 				desc := fmt.Sprintf("failed to fetch address hash '%s': %v",
@@ -1536,6 +1510,9 @@ func forEachActiveAddress(ns walletdb.ReadBucket, scope *KeyScope,
 		// Deserialize the address row first to determine the field
 		// values.
 		addrRow, err := fetchAddressByHash(ns, scope, k)
+		if errors.Is(err, errImportedAddress) {
+			return nil
+		}
 		if merr, ok := err.(*ManagerError); ok {
 			desc := fmt.Sprintf("failed to fetch address hash '%s': %v",
 				k, merr.Description)

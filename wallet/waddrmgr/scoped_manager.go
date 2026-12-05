@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
@@ -116,13 +115,6 @@ var (
 			ExternalAddrType: TaprootPubKey,
 			InternalAddrType: TaprootPubKey,
 		},
-	}
-
-	// ImportedDerivationPath is the derivation path for an imported
-	// address. The Account, Branch, and Index members are not known, so
-	// they are left blank.
-	ImportedDerivationPath = DerivationPath{
-		InternalAccount: ImportedAddrAccount,
 	}
 )
 
@@ -540,7 +532,7 @@ func (s *ScopedKeyManager) deriveLastAddress(account uint32,
 }
 
 // AccountProperties returns properties associated with the account, such as
-// the account number, name, and the number of derived and imported keys.
+// the account number, name, and the number of derived keys.
 func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 	account uint32) (*AccountProperties, error) {
 
@@ -552,43 +544,15 @@ func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 		KeyScope:      s.scope,
 	}
 
-	// Special handling is required for the imported account.
-	//
-	// loadAccountInfo errors when using it on the imported account since
-	// the accountInfo struct is filled with a BIP0044 account's extended
-	// keys, and the imported accounts has none.
-	//
-	// Since only the imported account holds imported keys, the number of
-	// imported keys for any other account is zero, and since the imported
-	// account cannot contain non-imported keys, the external and internal
-	// key counts for it are zero.
-	if account != ImportedAddrAccount {
-		acctInfo, err := s.loadAccountInfo(ns, account)
-		if err != nil {
-			return nil, err
-		}
-		props.AccountName = acctInfo.acctName
-		props.ExternalKeyCount = acctInfo.nextExternalIndex
-		props.InternalKeyCount = acctInfo.nextInternalIndex
-		props.MasterKeyFingerprint = acctInfo.masterKeyFingerprint
-		props.IsWatchOnly = s.rootManager.WatchOnly() ||
-			acctInfo.acctKeyPriv == nil
-	} else {
-		props.AccountName = ImportedAddrAccountName // reserved, nonchangable
-		props.IsWatchOnly = s.rootManager.WatchOnly()
-
-		// Could be more efficient if this was tracked by the db.
-		var importedKeyCount uint32
-		count := func(interface{}) error {
-			importedKeyCount++
-			return nil
-		}
-		err := forEachAccountAddress(ns, &s.scope, ImportedAddrAccount, count)
-		if err != nil {
-			return nil, err
-		}
-		props.ImportedKeyCount = importedKeyCount
+	acctInfo, err := s.loadAccountInfo(ns, account)
+	if err != nil {
+		return nil, err
 	}
+	props.AccountName = acctInfo.acctName
+	props.ExternalKeyCount = acctInfo.nextExternalIndex
+	props.InternalKeyCount = acctInfo.nextInternalIndex
+	props.MasterKeyFingerprint = acctInfo.masterKeyFingerprint
+	props.IsWatchOnly = s.rootManager.WatchOnly() || acctInfo.acctKeyPriv == nil
 
 	return props, nil
 }
@@ -682,38 +646,6 @@ func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
 	)
 }
 
-// importedAddressRowToManaged returns a new managed address based on imported
-// address data loaded from the database.
-func (s *ScopedKeyManager) importedAddressRowToManaged(row *dbImportedAddressRow) (ManagedAddress, error) {
-
-	// Use the crypto public key to decrypt the imported public key.
-	pubBytes, err := s.rootManager.CryptoKeyPub().Decrypt(row.encryptedPubKey)
-	if err != nil {
-		str := "failed to decrypt public key for imported address"
-		return nil, managerError(ErrCrypto, str, err)
-	}
-
-	pubKey, err := btcec.ParsePubKey(pubBytes)
-	if err != nil {
-		str := "invalid public key for imported address"
-		return nil, managerError(ErrCrypto, str, err)
-	}
-
-	// TODO: Handle imported key being part of internal branch.
-	compressed := len(pubBytes) == btcec.PubKeyBytesLenCompressed
-	ma, err := newManagedAddressWithoutPrivKey(
-		s, ImportedDerivationPath, pubKey, compressed,
-		s.addrSchema.ExternalAddrType,
-	)
-	if err != nil {
-		return nil, err
-	}
-	ma.privKeyEncrypted = row.encryptedPrivKey
-	ma.imported = true
-
-	return ma, nil
-}
-
 // rowInterfaceToManaged returns a new managed address based on the given
 // address data loaded from the database. It will automatically select the
 // appropriate type.
@@ -725,9 +657,6 @@ func (s *ScopedKeyManager) rowInterfaceToManaged(ns walletdb.ReadBucket,
 	switch row := rowInterface.(type) {
 	case *dbChainAddressRow:
 		return s.chainAddressRowToManaged(ns, row)
-
-	case *dbImportedAddressRow:
-		return s.importedAddressRowToManaged(row)
 	}
 
 	str := fmt.Sprintf("unsupported address type %T", rowInterface)
@@ -800,6 +729,10 @@ func (s *ScopedKeyManager) AddrAccount(ns walletdb.ReadBucket,
 	account, err := fetchAddrAccount(ns, &s.scope, address.ScriptAddress())
 	if err != nil {
 		return 0, maybeConvertDbError(err)
+	}
+	// The manager ignores the addresses of the imported account.
+	if account == ImportedAddrAccount {
+		return 0, managerError(ErrAddressNotFound, "imported addresses are not supported", errImportedAddress)
 	}
 
 	return account, nil
@@ -1484,6 +1417,10 @@ func (s *ScopedKeyManager) LookupAccount(ns walletdb.ReadBucket, name string) (u
 	s.mtx.RLock()
 	defer s.mtx.RUnlock()
 
+	// The reserved imported account has a row on disk, but the manager does not serve it as an account.
+	if isReservedAccountName(name) {
+		return 0, managerError(ErrAccountNotFound, fmt.Sprintf("account name '%s' not found", name), nil)
+	}
 	return s.lookupAccount(ns, name)
 }
 
@@ -1522,6 +1459,10 @@ func (s *ScopedKeyManager) ChainParams() *chaincfg.Params {
 // AccountName returns the account name for the given account number stored in
 // the manager.
 func (s *ScopedKeyManager) AccountName(ns walletdb.ReadBucket, account uint32) (string, error) {
+	// The reserved imported account has a row on disk, but the manager does not serve it as an account.
+	if isReservedAccountNum(account) {
+		return "", managerError(ErrAccountNotFound, fmt.Sprintf("account %d not found", account), nil)
+	}
 	return fetchAccountName(ns, &s.scope, account)
 }
 
@@ -1530,7 +1471,13 @@ func (s *ScopedKeyManager) AccountName(ns walletdb.ReadBucket, account uint32) (
 func (s *ScopedKeyManager) ForEachAccount(ns walletdb.ReadBucket,
 	fn func(account uint32) error) error {
 
-	return forEachAccount(ns, &s.scope, fn)
+	return forEachAccount(ns, &s.scope, func(account uint32) error {
+		// Skip the reserved imported account.
+		if isReservedAccountNum(account) {
+			return nil
+		}
+		return fn(account)
+	})
 }
 
 // LastAccount returns the last account stored in the manager.

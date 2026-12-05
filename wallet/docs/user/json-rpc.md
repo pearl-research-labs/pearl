@@ -118,12 +118,12 @@ name does not.
 - `sendmany`
 - `sendtoaddress`
 
-The `imported` account is deprecated. It holds private keys imported with
-earlier releases, and no key can be added to it. Move its funds to the
-`default` account: `sendfrom` and `sendmany` can send from it, and change
-goes to the `default` account. `dumpprivkey` exports such a key. Do not
-receive on an imported address: a payment that confirms while the wallet is
-stopped is not found.
+Keys imported with earlier releases are not supported. The wallet ignores
+them: it has no `imported` account, does not watch their addresses, and does
+not count or spend coins on them. Earlier payments to them stay in the
+transaction history. The keys stay in `wallet.db`. To get such a key, run
+oyster v1.6.0 on a copy of the wallet directory, unlock the wallet with
+`walletpassphrase`, and use `dumpprivkey`.
 
 ### Chain
 
