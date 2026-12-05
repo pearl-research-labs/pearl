@@ -72,11 +72,6 @@ var (
 		Message: "Enter the wallet passphrase with walletpassphrase first",
 	}
 
-	ErrNotImportedAccount = btcjson.RPCError{
-		Code:    btcjson.ErrRPCWallet,
-		Message: "imported addresses must belong to the imported account",
-	}
-
 	ErrNoTransactionInfo = btcjson.RPCError{
 		Code:    btcjson.ErrRPCNoTxInfo,
 		Message: "No information for transaction",

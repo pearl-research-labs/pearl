@@ -103,9 +103,6 @@ func createAccountFlow(c *client) error {
 func renameAccountFlow(c *client, names []string) error {
 	opts := make([]huh.Option[string], 0, len(names))
 	for _, n := range names {
-		if n == "imported" {
-			continue
-		}
 		opts = append(opts, huh.NewOption(n, n))
 	}
 	var oldName, newName string

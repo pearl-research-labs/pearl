@@ -8,14 +8,15 @@ manager.
 
 # Overview
 
-One of the fundamental jobs of a wallet is to manage addresses, private keys,
-and script data associated with them.  At a high level, this package provides
-the facilities to perform this task with a focus on security and also allows
+One of the fundamental jobs of a wallet is to manage addresses and the private
+keys associated with them.  At a high level, this package provides the
+facilities to perform this task with a focus on security and also allows
 recovery through the use of hierarchical deterministic keys (BIP0032) generated
-from a caller provided seed.  The specific structure used is as described in
-BIP0044.  This setup means as long as the user writes the seed down (even better
-is to use a mnemonic for the seed), all their addresses and private keys can be
-regenerated from the seed.
+from a caller provided seed.  The specific structure used is the multi-account
+hierarchy of BIP0044 under the purpose of BIP0086, and every address is a
+pay-to-taproot address.  This setup means as long as the user writes the seed
+down (even better is to use a mnemonic for the seed), all their addresses and
+private keys can be regenerated from the seed.
 
 There are two master keys which are protected by two independent passphrases.
 One is intended for public facing data, while the other is intended for private
@@ -32,13 +33,14 @@ not hard code a password which allows any attacker who gets a copy of your
 address manager database to access your effectively plain text extended public
 keys.
 
-Each master key in turn protects the three real encryption keys (called crypto
-keys) for public, private, and script data.  Some examples include payment
-addresses, extended hd keys, and scripts associated with pay-to-script-hash
-addresses.  This scheme makes changing passphrases more efficient since only the
-crypto keys need to be re-encrypted versus every single piece of information
-(which is what is needed for *rekeying*).  This results in a fully encrypted
-database where access to it does not compromise address, key, or script privacy.
+Each master key in turn protects the real encryption keys (called crypto keys)
+for public and private data.  Some examples include payment addresses and
+extended hd keys.  A third crypto key, for script data, is created and stored as
+part of the database layout, but no data is encrypted with it.  This scheme
+makes changing passphrases more efficient since only the crypto keys need to be
+re-encrypted versus every single piece of information (which is what is needed
+for *rekeying*).  This results in a fully encrypted database where access to it
+does not compromise address or key privacy.
 This differs from the handling by other wallets at the time of this writing in
 that they divulge your addresses, and worse, some even expose the chain code
 which can be used by the attacker to know all future addresses that will be
@@ -46,11 +48,11 @@ used.
 
 The address manager is also hardened against memory scrapers.  This is
 accomplished by typically having the address manager locked meaning no private
-keys or scripts are in memory.  Unlocking the address manager causes the crypto
-private and script keys to be decrypted and loaded in memory which in turn are
-used to decrypt private keys and scripts on demand.  Relocking the address
-manager actively zeros all private material from memory.  In addition, temp
-private key material used internally is zeroed as soon as it's used.
+keys are in memory.  Unlocking the address manager causes the crypto private key
+to be decrypted and loaded in memory which in turn is used to decrypt private
+keys on demand.  Relocking the address manager actively zeros all private
+material from memory.  In addition, temp private key material used internally is
+zeroed as soon as it's used.
 
 # Locking and Unlocking
 
@@ -86,9 +88,9 @@ memory.
 # Managed Addresses
 
 Each address returned by the address manager satisifies the ManagedAddress
-interface as well as either the ManagedPubKeyAddress or ManagedScriptAddress
-interfaces.  These interfaces provide the means to obtain relevant information
-about the addresses such as their private keys and scripts.
+interface as well as the ManagedPubKeyAddress interface.  These interfaces
+provide the means to obtain relevant information about the addresses such as
+their private keys.
 
 # Chained Addresses
 
@@ -97,9 +99,8 @@ Internal addresses are intended for internal wallet uses such as change outputs,
 while external addresses are intended for uses such payment addresses that are
 shared.  The NextInternalAddresses and NextExternalAddresses functions provide
 the means to acquire one or more of the next addresses that have not already
-been provided.  In addition, the LastInternalAddress and LastExternalAddress
-functions can be used to get the most recently provided internal and external
-address, respectively.
+been provided.  In addition, the LastExternalAddress function can be used to
+get the most recently provided external address.
 
 # Requesting Existing Addresses
 
@@ -107,21 +108,15 @@ In addition to generating new addresses, access to old addresses is often
 required.  Most notably, to sign transactions in order to redeem them.  The
 Address function provides this capability and returns a ManagedAddress.
 
-# Importing Addresses
+# Imported Addresses
 
-While the recommended approach is to use the chained addresses discussed above
-because they can be deterministically regenerated to avoid losing funds as long
-as the user has the master seed, there are many addresses that already exist,
-and as a result, this package provides the ability to import existing private
-keys in Wallet Import Format (WIF) and hence the associated public key and
-address.
-
-# Importing Scripts
-
-In order to support pay-to-script-hash transactions, the script must be securely
-stored as it is needed to redeem the transaction.  This can be useful for a
-variety of scenarios, however the most common use is currently multi-signature
-transactions.
+All addresses the address manager creates are chained addresses, which can be
+deterministically regenerated as long as the user has the master seed.  A
+database can also hold private keys that earlier releases imported in Wallet
+Import Format (WIF), stored in the account defined by the ImportedAddrAccount
+constant.  The address manager does not support them: it leaves their rows in
+the database as they are and treats their addresses and the imported account as
+unknown.  The name and number of the imported account stay reserved.
 
 # Syncing
 
@@ -133,8 +128,7 @@ provides the storage as a convenience for the caller.
 # Network
 
 The address manager must be associated with a given network in order to provide
-appropriate addresses and reject imported addresses and scripts which don't
-apply to the associated network.
+appropriate addresses.
 
 # Errors
 
@@ -151,5 +145,6 @@ This package includes concepts outlined by the following BIPs:
 	BIP0032 (https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki)
 	BIP0043 (https://github.com/bitcoin/bips/blob/master/bip-0043.mediawiki)
 	BIP0044 (https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki)
+	BIP0086 (https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki)
 */
 package waddrmgr

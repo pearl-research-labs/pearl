@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"sync"
 	"testing"
@@ -27,26 +26,6 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/require"
 )
-
-// failingCryptoKey is an implementation of the EncryptorDecryptor interface
-// with intentionally fails when attempting to encrypt or decrypt with it.
-type failingCryptoKey struct {
-	cryptoKey
-}
-
-// Encrypt intenionally returns a failure when invoked to test error paths.
-//
-// This is part of the EncryptorDecryptor interface implementation.
-func (c *failingCryptoKey) Encrypt(in []byte) ([]byte, error) {
-	return nil, errors.New("failed to encrypt")
-}
-
-// Decrypt intenionally returns a failure when invoked to test error paths.
-//
-// This is part of the EncryptorDecryptor interface implementation.
-func (c *failingCryptoKey) Decrypt(in []byte) ([]byte, error) {
-	return nil, errors.New("failed to decrypt")
-}
 
 // failingSecretKeyGen is a SecretKeyGenerator that always returns
 // snacl.ErrDecryptFailed.
@@ -72,7 +51,6 @@ type testContext struct {
 	internalAccount uint32
 	create          bool
 	unlocked        bool
-	watchingOnly    bool
 }
 
 // addrType is the type of address being tested
@@ -86,17 +64,14 @@ const (
 // expectedAddr is used to house the expected return values from a managed
 // address.  Not all fields for used for all managed address types.
 type expectedAddr struct {
-	address         string
-	addressHash     []byte
-	internal        bool
-	compressed      bool
-	imported        bool
-	pubKey          []byte
-	privKey         []byte
-	privKeyWIF      string
-	script          []byte
-	derivationInfo  DerivationPath
-	scriptNotSecret bool
+	address        string
+	addressHash    []byte
+	internal       bool
+	compressed     bool
+	pubKey         []byte
+	privKey        []byte
+	privKeyWIF     string
+	derivationInfo DerivationPath
 }
 
 // testNamePrefix is a helper to return a prefix to show for test errors based
@@ -145,12 +120,7 @@ func testManagedPubKeyAddress(tc *testContext, prefix string,
 
 	// Ensure that the derivation path has been properly re-set after the
 	// address was read from disk.
-	_, gotAddrPath, ok := gotAddr.DerivationInfo()
-	if !ok && !gotAddr.Imported() {
-		tc.t.Errorf("%s PubKey: non-imported address has empty "+
-			"derivation info", prefix)
-		return false
-	}
+	_, gotAddrPath := gotAddr.DerivationInfo()
 	expectedDerivationInfo := wantAddr.derivationInfo
 	if gotAddrPath != expectedDerivationInfo {
 		tc.t.Errorf("%s PubKey: wrong derivation info: expected %v, "+
@@ -164,12 +134,6 @@ func testManagedPubKeyAddress(tc *testContext, prefix string,
 	// for the expected error when the manager is locked.
 	gotPrivKey, err := gotAddr.PrivKey()
 	switch {
-	case tc.watchingOnly:
-		// Confirm expected watching-only error.
-		testName := fmt.Sprintf("%s PrivKey", prefix)
-		if !checkManagerError(tc.t, testName, err, ErrWatchingOnly) {
-			return false
-		}
 	case tc.unlocked:
 		if err != nil {
 			tc.t.Errorf("%s PrivKey: unexpected error - got %v",
@@ -196,12 +160,6 @@ func testManagedPubKeyAddress(tc *testContext, prefix string,
 	// the manager is locked.
 	gotWIF, err := gotAddr.ExportPrivKey()
 	switch {
-	case tc.watchingOnly:
-		// Confirm expected watching-only error.
-		testName := fmt.Sprintf("%s ExportPrivKey", prefix)
-		if !checkManagerError(tc.t, testName, err, ErrWatchingOnly) {
-			return false
-		}
 	case tc.unlocked:
 		if err != nil {
 			tc.t.Errorf("%s ExportPrivKey: unexpected error - "+
@@ -217,60 +175,6 @@ func testManagedPubKeyAddress(tc *testContext, prefix string,
 	default:
 		// Confirm expected locked error.
 		testName := fmt.Sprintf("%s ExportPrivKey", prefix)
-		if !checkManagerError(tc.t, testName, err, ErrLocked) {
-			return false
-		}
-	}
-
-	// Imported addresses should return a nil derivation info.
-	if _, _, ok := gotAddr.DerivationInfo(); gotAddr.Imported() && ok {
-		tc.t.Errorf("%s Imported: expected nil derivation info", prefix)
-		return false
-	}
-
-	return true
-}
-
-// testManagedScriptAddress ensures the data returned by all exported functions
-// provided by the passed managed script address matches the corresponding
-// fields in the provided expected address.
-//
-// When the test context indicates the manager is unlocked, the private data
-// will also be tested, otherwise, the functions which deal with private data
-// are checked to ensure they return the correct error.
-func testManagedScriptAddress(tc *testContext, prefix string,
-	gotAddr ManagedScriptAddress, wantAddr *expectedAddr) bool {
-
-	// Ensure script is the expected value for the managed address.
-	// Ensure script is the expected value for the managed address.  Since
-	// this is only available when the manager is unlocked, also check for
-	// the expected error when the manager is locked.
-	gotScript, err := gotAddr.Script()
-	switch {
-	case tc.watchingOnly && !wantAddr.scriptNotSecret:
-		// Confirm expected watching-only error.
-		testName := fmt.Sprintf("%s Script", prefix)
-		if !checkManagerError(tc.t, testName, err, ErrWatchingOnly) {
-			return false
-		}
-
-	// Either the manger is unlocked or the script is not considered to
-	// be secret and is encrypted with the public key.
-	case tc.unlocked || wantAddr.scriptNotSecret:
-		if err != nil {
-			tc.t.Errorf("%s Script: unexpected error - got %v",
-				prefix, err)
-			return false
-		}
-		if !reflect.DeepEqual(gotScript, wantAddr.script) {
-			tc.t.Errorf("%s Script: unexpected script - got %x, "+
-				"want %x", prefix, gotScript, wantAddr.script)
-			return false
-		}
-
-	default:
-		// Confirm expected locked error.
-		testName := fmt.Sprintf("%s Script", prefix)
 		if !checkManagerError(tc.t, testName, err, ErrLocked) {
 			return false
 		}
@@ -323,20 +227,8 @@ func testAddress(tc *testContext, prefix string, gotAddr ManagedAddress,
 		return false
 	}
 
-	if gotAddr.Imported() != wantAddr.imported {
-		tc.t.Errorf("%s Imported: unexpected imported flag - got %v, "+
-			"want %v", prefix, gotAddr.Imported(), wantAddr.imported)
-		return false
-	}
-
-	switch addr := gotAddr.(type) {
-	case ManagedPubKeyAddress:
+	if addr, ok := gotAddr.(ManagedPubKeyAddress); ok {
 		if !testManagedPubKeyAddress(tc, prefix, addr, wantAddr) {
-			return false
-		}
-
-	case ManagedScriptAddress:
-		if !testManagedScriptAddress(tc, prefix, addr, wantAddr) {
 			return false
 		}
 	}
@@ -455,13 +347,6 @@ func testExternalAddresses(tc *testContext) bool {
 		return false
 	}
 
-	// Everything after this point involves retesting with an unlocked
-	// address manager which is not possible for watching-only mode, so
-	// just exit now in that case.
-	if tc.watchingOnly {
-		return true
-	}
-
 	// Unlock the manager and retest all of the addresses to ensure the
 	// private information is valid as well.
 	err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
@@ -492,24 +377,19 @@ func testExternalAddresses(tc *testContext) bool {
 // retrieved by Address, and that they work properly when the manager is locked
 // and unlocked.
 func testInternalAddresses(tc *testContext) bool {
-	// When the address manager is not in watching-only mode, unlocked it
-	// first to ensure that address generation works correctly when the
-	// address manager is unlocked and then locked later.  These tests
-	// reverse the order done in the external tests which starts with a
-	// locked manager and unlock it afterwards.
-	if !tc.watchingOnly {
-		// Unlock the manager and retest all of the addresses to ensure the
-		// private information is valid as well.
-		err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-			ns := tx.ReadBucket(waddrmgrNamespaceKey)
-			return tc.rootManager.Unlock(ns, privPassphrase)
-		})
-		if err != nil {
-			tc.t.Errorf("Unlock: unexpected error: %v", err)
-			return false
-		}
-		tc.unlocked = true
+	// Unlock the address manager first to ensure that address generation
+	// works correctly when the address manager is unlocked and then locked
+	// later.  These tests reverse the order done in the external tests which
+	// starts with a locked manager and unlock it afterwards.
+	err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		return tc.rootManager.Unlock(ns, privPassphrase)
+	})
+	if err != nil {
+		tc.t.Errorf("Unlock: unexpected error: %v", err)
+		return false
 	}
+	tc.unlocked = true
 
 	prefix := testNamePrefix(tc) + " testInternalAddresses"
 	var addrs []ManagedAddress
@@ -549,25 +429,6 @@ func testInternalAddresses(tc *testContext) bool {
 			}
 		}
 
-		// Ensure the last internal address is the expected one.
-		liaPrefix := prefix + " LastInternalAddress"
-		var lastAddr ManagedAddress
-		err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-			ns := tx.ReadBucket(waddrmgrNamespaceKey)
-			var err error
-			lastAddr, err = tc.manager.LastInternalAddress(
-				ns, tc.internalAccount,
-			)
-			return err
-		})
-		if err != nil {
-			tc.t.Errorf("%s: unexpected error: %v", liaPrefix, err)
-			return false
-		}
-		if !testAddress(tc, liaPrefix, lastAddr, &expectedInternalAddrs[len(expectedInternalAddrs)-1]) {
-			return false
-		}
-
 		// Now, use the Address API to retrieve each of the expected new
 		// addresses and ensure they're accurate.
 		chainParams := tc.manager.ChainParams()
@@ -604,22 +465,10 @@ func testInternalAddresses(tc *testContext) bool {
 		return true
 	}
 
-	// The address manager could either be locked or unlocked here depending
-	// on whether or not it's a watching-only manager.  When it's unlocked,
-	// this will test both the public and private address data are accurate.
-	// When it's locked, it must be watching-only, so only the public
-	// address information is tested and the private functions are checked
-	// to ensure they return the expected ErrWatchingOnly error.
+	// The address manager is unlocked here, so this tests that both the
+	// public and private address data are accurate.
 	if !testResults() {
 		return false
-	}
-
-	// Everything after this point involves locking the address manager and
-	// retesting the addresses with a locked manager.  However, for
-	// watching-only mode, this has already happened, so just exit now in
-	// that case.
-	if tc.watchingOnly {
-		return true
 	}
 
 	// Lock the manager and retest all of the addresses to ensure the
@@ -646,55 +495,37 @@ func testLocking(tc *testContext) bool {
 		return false
 	}
 
-	// Locking an already lock manager should return an error.  The error
-	// should be ErrLocked or ErrWatchingOnly depending on the type of the
-	// address manager.
+	// Locking an already lock manager should return an error.
 	err := tc.rootManager.Lock()
-	wantErrCode := ErrLocked
-	if tc.watchingOnly {
-		wantErrCode = ErrWatchingOnly
-	}
-	if !checkManagerError(tc.t, "Lock", err, wantErrCode) {
+	if !checkManagerError(tc.t, "Lock", err, ErrLocked) {
 		return false
 	}
 
 	// Ensure unlocking with the correct passphrase doesn't return any
 	// unexpected errors and the manager properly reports it is unlocked.
-	// Since watching-only address managers can't be unlocked, also ensure
-	// the correct error for that case.
 	err = walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.Unlock(ns, privPassphrase)
 	})
-	if tc.watchingOnly {
-		if !checkManagerError(tc.t, "Unlock", err, ErrWatchingOnly) {
-			return false
-		}
-	} else if err != nil {
+	if err != nil {
 		tc.t.Errorf("Unlock: unexpected error: %v", err)
 		return false
 	}
-	if !tc.watchingOnly && tc.rootManager.IsLocked() {
+	if tc.rootManager.IsLocked() {
 		tc.t.Error("IsLocked: returned true on unlocked manager")
 		return false
 	}
 
-	// Unlocking the manager again is allowed.  Since watching-only address
-	// managers can't be unlocked, also ensure the correct error for that
-	// case.
+	// Unlocking the manager again is allowed.
 	err = walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.Unlock(ns, privPassphrase)
 	})
-	if tc.watchingOnly {
-		if !checkManagerError(tc.t, "Unlock2", err, ErrWatchingOnly) {
-			return false
-		}
-	} else if err != nil {
+	if err != nil {
 		tc.t.Errorf("Unlock: unexpected error: %v", err)
 		return false
 	}
-	if !tc.watchingOnly && tc.rootManager.IsLocked() {
+	if tc.rootManager.IsLocked() {
 		tc.t.Error("IsLocked: returned true on unlocked manager")
 		return false
 	}
@@ -705,11 +536,7 @@ func testLocking(tc *testContext) bool {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.Unlock(ns, []byte("invalidpassphrase"))
 	})
-	wantErrCode = ErrWrongPassphrase
-	if tc.watchingOnly {
-		wantErrCode = ErrWatchingOnly
-	}
-	if !checkManagerError(tc.t, "Unlock", err, wantErrCode) {
+	if !checkManagerError(tc.t, "Unlock", err, ErrWrongPassphrase) {
 		return false
 	}
 	if !tc.rootManager.IsLocked() {
@@ -721,436 +548,48 @@ func testLocking(tc *testContext) bool {
 	return true
 }
 
-// testImportPrivateKey tests that importing private keys works properly.  It
-// ensures they can be retrieved by Address after they have been imported and
-// the addresses give the expected values when the manager is locked and
-// unlocked.
-//
-// This function expects the manager is already locked when called and returns
-// with the manager locked.
-func testImportPrivateKey(tc *testContext) bool {
-	tests := []struct {
-		name       string
-		in         string
-		blockstamp BlockStamp
-		expected   expectedAddr
-	}{
-		{
-			name: "wif for taproot address",
-			in:   "KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617",
-			expected: expectedAddr{
-				address:     "prl1pdj78vjhv4wukfzfu3qyvwclcewrsyfq8fyx2gvs8s850smsgw0yqlhrctn",
-				addressHash: hexToBytes("6cbc764aecabb964893c8808c763f8cb87022407490ca4320781e8f86e0873c8"),
-				internal:    false,
-				imported:    true,
-				compressed:  true, // Taproot always uses compressed keys
-				pubKey:      hexToBytes("02d0de0aaeaefad02b8bdc8a01a1b8b11c696bd3d66a2c5f10780d95b7df42645c"),
-				privKey:     hexToBytes("0c28fca386c7a227600b2fe50b7cae11ec86d3bf1fbe471be89827e19d72aa1d"),
-				privKeyWIF:  "KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617", // Updated for Taproot
-			},
-		},
-	}
-
-	// The manager must be unlocked to import a private key, however a
-	// watching-only manager can't be unlocked.
-	if !tc.watchingOnly {
-		err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-			ns := tx.ReadBucket(waddrmgrNamespaceKey)
-			return tc.rootManager.Unlock(ns, privPassphrase)
-		})
-		if err != nil {
-			tc.t.Errorf("Unlock: unexpected error: %v", err)
-			return false
-		}
-		tc.unlocked = true
-	}
-
-	// Only import the private keys when in the create phase of testing.
-	tc.internalAccount = ImportedAddrAccount
-	prefix := testNamePrefix(tc) + " testImportPrivateKey"
-	if tc.create {
-		for i, test := range tests {
-			test := test
-
-			wif, err := btcutil.DecodeWIF(test.in)
-			if err != nil {
-				tc.t.Errorf("%s DecodeWIF #%d (%s): unexpected "+
-					"error: %v", prefix, i, test.name, err)
-				continue
-			}
-			var addr ManagedPubKeyAddress
-			err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-				var err error
-				addr, err = tc.manager.ImportPrivateKey(
-					ns, wif, &test.blockstamp,
-				)
-				return err
-			})
-			if err != nil {
-				tc.t.Errorf("%s ImportPrivateKey #%d (%s): "+
-					"unexpected error: %v", prefix, i,
-					test.name, err)
-				continue
-			}
-			if !testAddress(tc, prefix+" ImportPrivateKey", addr,
-				&test.expected) {
-				continue
-			}
-		}
-	}
-
-	// Setup a closure to test the results since the same tests need to be
-	// repeated with the manager unlocked and locked.
-	chainParams := tc.manager.ChainParams()
-	testResults := func() bool {
-		failed := false
-		for i, test := range tests {
-
-			// Use the Address API to retrieve each of the expected
-			// new addresses and ensure they're accurate.
-			pubKey, err := btcec.ParsePubKey(test.expected.pubKey)
-			if err != nil {
-				tc.t.Errorf("%s ParsePubKey #%d (%s): unexpected error: %v", prefix, i, test.name, err)
-				failed = true
-				continue
-			}
-			tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
-			utilAddr, err := btcutil.NewAddressTaproot(
-				schnorr.SerializePubKey(tapKey), chainParams)
-			if err != nil {
-				tc.t.Errorf("%s NewAddressPubKeyHash #%d (%s): "+
-					"unexpected error: %v", prefix, i,
-					test.name, err)
-				failed = true
-				continue
-			}
-			taPrefix := fmt.Sprintf("%s Address #%d (%s)", prefix,
-				i, test.name)
-			var ma ManagedAddress
-			err = walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-				ns := tx.ReadBucket(waddrmgrNamespaceKey)
-				var err error
-				ma, err = tc.manager.Address(ns, utilAddr)
-				return err
-			})
-			if err != nil {
-				tc.t.Errorf("%s: unexpected error: %v", taPrefix,
-					err)
-				failed = true
-				continue
-			}
-			if !testAddress(tc, taPrefix, ma, &test.expected) {
-				failed = true
-				continue
-			}
-		}
-
-		return !failed
-	}
-
-	// The address manager could either be locked or unlocked here depending
-	// on whether or not it's a watching-only manager.  When it's unlocked,
-	// this will test both the public and private address data are accurate.
-	// When it's locked, it must be watching-only, so only the public
-	// address  information is tested and the private functions are checked
-	// to ensure they return the expected ErrWatchingOnly error.
-	if !testResults() {
-		return false
-	}
-
-	// Everything after this point involves locking the address manager and
-	// retesting the addresses with a locked manager.  However, for
-	// watching-only mode, this has already happened, so just exit now in
-	// that case.
-	if tc.watchingOnly {
-		return true
-	}
-
-	// Lock the manager and retest all of the addresses to ensure the
-	// private information returns the expected error.
-	if err := tc.rootManager.Lock(); err != nil {
-		tc.t.Errorf("Lock: unexpected error: %v", err)
-		return false
-	}
-	tc.unlocked = false
-	return testResults()
-}
-
-// testImportScript tests that importing scripts works properly.  It ensures
-// they can be retrieved by Address after they have been imported and the
-// addresses give the expected values when the manager is locked and unlocked.
-//
-// This function expects the manager is already locked when called and returns
-// with the manager locked.
-func testImportScript(tc *testContext) bool {
-	tests := []struct {
-		name           string
-		in             []byte
-		witnessVersion byte
-		isSecretScript bool
-		blockstamp     BlockStamp
-		expected       expectedAddr
-	}{
-		{
-			name:           "p2tr tapscript with all tap leaves",
-			witnessVersion: 1, // Taproot uses witness version 1
-			isSecretScript: true,
-			// The encoded *Tapscript struct for a script with all
-			// tap script leaves known.
-			in: hexToBytes(
-				"0101000221c00ef94ee79c07cbd1988fffd6e6aea1e2" +
-					"5c3b033a2fd64fe14a9b955e5355f0c60346" +
-					"1d0101c0021876a914f6c97547d73156abb3" +
-					"00ae059905c4acaadd09dd88270101c00222" +
-					"200ef94ee79c07cbd1988fffd6e6aea1e25c" +
-					"3b033a2fd64fe14a9b955e5355f0c6ac",
-			),
-			expected: expectedAddr{
-				address:     "prl1pu92qt24cl4spyp4rsj9sa3y4ma6a3fszgewcmway9f6f80vgnduqvvxueg",
-				addressHash: hexToBytes("e15405aab8fd601206a3848b0ec495df75d8a602465d8dbba42a7493bd889b78"),
-				internal:    false,
-				imported:    true,
-				compressed:  true,
-				// script is set to the in field during tests.
-			},
-		},
-	}
-
-	// The manager must be unlocked to import a private key and also for
-	// testing private data.  However, a watching-only manager can't be
-	// unlocked.
-	if !tc.watchingOnly {
-		err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-			ns := tx.ReadBucket(waddrmgrNamespaceKey)
-			return tc.rootManager.Unlock(ns, privPassphrase)
-		})
-		if err != nil {
-			tc.t.Errorf("Unlock: unexpected error: %v", err)
-			return false
-		}
-		tc.unlocked = true
-	}
-
-	// Only import the scripts when in the create phase of testing.
-	tc.internalAccount = ImportedAddrAccount
-	prefix := testNamePrefix(tc)
-	if tc.create {
-		for i, test := range tests {
-			test := test
-			test.expected.script = test.in
-			prefix := fmt.Sprintf("%s ImportScript #%d (%s)", prefix,
-				i, test.name)
-
-			var addr ManagedScriptAddress
-			err := walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-				var err error
-
-				var script *Tapscript
-				script, err = tlvDecodeTaprootTaprootScript(
-					test.in,
-				)
-				require.NoError(tc.t, err)
-				addr, err = tc.manager.ImportTaprootScript(
-					ns, script, &test.blockstamp,
-					test.witnessVersion,
-					test.isSecretScript,
-				)
-				return err
-			})
-			require.NoError(tc.t, err)
-			if !testAddress(tc, prefix, addr, &test.expected) {
-				continue
-			}
-		}
-	}
-
-	// Setup a closure to test the results since the same tests need to be
-	// repeated with the manager unlocked and locked.
-	chainParams := tc.manager.ChainParams()
-	testResults := func() bool {
-		failed := false
-		for i, test := range tests {
-			test.expected.script = test.in
-
-			// Use the Address API to retrieve each of the expected
-			// new addresses and ensure they're accurate.
-			var (
-				utilAddr btcutil.Address
-				err      error
-			)
-			var (
-				script     *Tapscript
-				taprootKey *btcec.PublicKey
-			)
-			script, err = tlvDecodeTaprootTaprootScript(
-				test.in,
-			)
-			require.NoError(tc.t, err)
-			taprootKey, err = script.TaprootKey()
-			require.NoError(tc.t, err)
-
-			utilAddr, err = btcutil.NewAddressTaproot(
-				schnorr.SerializePubKey(taprootKey),
-				chainParams,
-			)
-			require.NoError(tc.t, err)
-
-			taPrefix := fmt.Sprintf("%s Address #%d (%s)", prefix,
-				i, test.name)
-			var ma ManagedAddress
-			err = walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
-				ns := tx.ReadBucket(waddrmgrNamespaceKey)
-				var err error
-				ma, err = tc.manager.Address(ns, utilAddr)
-				return err
-			})
-			if err != nil {
-				tc.t.Errorf("%s: unexpected error: %v", taPrefix,
-					err)
-				failed = true
-				continue
-			}
-			if !testAddress(tc, taPrefix, ma, &test.expected) {
-				failed = true
-				continue
-			}
-		}
-
-		return !failed
-	}
-
-	// The address manager could either be locked or unlocked here depending
-	// on whether or not it's a watching-only manager.  When it's unlocked,
-	// this will test both the public and private address data are accurate.
-	// When it's locked, it must be watching-only, so only the public
-	// address information is tested and the private functions are checked
-	// to ensure they return the expected ErrWatchingOnly error.
-	if !testResults() {
-		return false
-	}
-
-	// Everything after this point involves locking the address manager and
-	// retesting the addresses with a locked manager.  However, for
-	// watching-only mode, this has already happened, so just exit now in
-	// that case.
-	if tc.watchingOnly {
-		return true
-	}
-
-	// Lock the manager and retest all of the addresses to ensure the
-	// private information returns the expected error.
-	if err := tc.rootManager.Lock(); err != nil {
-		tc.t.Errorf("Lock: unexpected error: %v", err)
-		return false
-	}
-	tc.unlocked = false
-	return testResults()
-}
-
 // TODO Or: add unit test for MarkUsed
 
-// testChangePassphrase ensures changes both the public and private passphrases
-// works as intended.
+// testChangePassphrase ensures changing the private passphrase works as
+// intended.
 func testChangePassphrase(tc *testContext) bool {
 	pfx := fmt.Sprintf("(%s) ", tc.caseName)
 
 	// Force an error when changing the passphrase due to failure to
 	// generate a new secret key by replacing the generation function one
 	// that intentionally errors.
-	testName := pfx + "ChangePassphrase (public) with invalid new secret key"
+	testName := pfx + "ChangePassphrase with invalid new secret key"
 
 	oldKeyGen := SetSecretKeyGen(failingSecretKeyGen)
 	err := walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.ChangePassphrase(
-			ns, pubPassphrase, pubPassphrase2, false, fastScrypt,
+			ns, privPassphrase, privPassphrase2, fastScrypt,
 		)
 	})
+	SetSecretKeyGen(oldKeyGen)
 	if !checkManagerError(tc.t, testName, err, ErrCrypto) {
 		return false
 	}
 
-	// Attempt to change public passphrase with invalid old passphrase.
-	testName = pfx + "ChangePassphrase (public) with invalid old passphrase"
-	SetSecretKeyGen(oldKeyGen)
+	// Attempt to change private passphrase with invalid old passphrase.
+	testName = pfx + "ChangePassphrase with invalid old passphrase"
 	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.ChangePassphrase(
-			ns, []byte("bogus"), pubPassphrase2, false, fastScrypt,
+			ns, []byte("bogus"), privPassphrase2, fastScrypt,
 		)
 	})
 	if !checkManagerError(tc.t, testName, err, ErrWrongPassphrase) {
 		return false
 	}
 
-	// Change the public passphrase.
-	testName = pfx + "ChangePassphrase (public)"
-	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return tc.rootManager.ChangePassphrase(
-			ns, pubPassphrase, pubPassphrase2, false, fastScrypt,
-		)
-	})
-	if err != nil {
-		tc.t.Errorf("%s: unexpected error: %v", testName, err)
-		return false
-	}
-
-	// Ensure the public passphrase was successfully changed. We do this by
-	// being able to re-derive the public key with the new passphrase.
-	secretKey := snacl.SecretKey{Key: &snacl.CryptoKey{}}
-	secretKey.Parameters = tc.rootManager.masterKeyPub.Parameters
-	if err := secretKey.DeriveKey(&pubPassphrase2); err != nil {
-		tc.t.Errorf("%s: passphrase does not match", testName)
-		return false
-	}
-
-	// Change the private passphrase back to what it was.
-	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return tc.rootManager.ChangePassphrase(
-			ns, pubPassphrase2, pubPassphrase, false, fastScrypt,
-		)
-	})
-	if err != nil {
-		tc.t.Errorf("%s: unexpected error: %v", testName, err)
-		return false
-	}
-
-	// Attempt to change private passphrase with invalid old passphrase.
-	// The error should be ErrWrongPassphrase or ErrWatchingOnly depending
-	// on the type of the address manager.
-	testName = pfx + "ChangePassphrase (private) with invalid old passphrase"
-	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return tc.rootManager.ChangePassphrase(
-			ns, []byte("bogus"), privPassphrase2, true, fastScrypt,
-		)
-	})
-	wantErrCode := ErrWrongPassphrase
-	if tc.watchingOnly {
-		wantErrCode = ErrWatchingOnly
-	}
-	if !checkManagerError(tc.t, testName, err, wantErrCode) {
-		return false
-	}
-
-	// Everything after this point involves testing that the private
-	// passphrase for the address manager can be changed successfully.
-	// This is not possible for watching-only mode, so just exit now in that
-	// case.
-	if tc.watchingOnly {
-		return true
-	}
-
 	// Change the private passphrase.
-	testName = pfx + "ChangePassphrase (private)"
+	testName = pfx + "ChangePassphrase"
 	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.ChangePassphrase(
-			ns, privPassphrase, privPassphrase2, true, fastScrypt,
+			ns, privPassphrase, privPassphrase2, fastScrypt,
 		)
 	})
 	if err != nil {
@@ -1176,7 +615,7 @@ func testChangePassphrase(tc *testContext) bool {
 	err = walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		return tc.rootManager.ChangePassphrase(
-			ns, privPassphrase2, privPassphrase, true, fastScrypt,
+			ns, privPassphrase2, privPassphrase, fastScrypt,
 		)
 	})
 	if err != nil {
@@ -1201,22 +640,6 @@ func testChangePassphrase(tc *testContext) bool {
 // testNewAccount tests the new account creation func of the address manager works
 // as expected.
 func testNewAccount(tc *testContext) bool {
-	if tc.watchingOnly {
-		// Creating new accounts in watching-only mode should return ErrWatchingOnly
-		err := walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
-			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-			_, err := tc.manager.NewAccount(ns, "test")
-			return err
-		})
-		if !checkManagerError(
-			tc.t, "Create account in watching-only mode", err,
-			ErrWatchingOnly,
-		) {
-			tc.manager.Close()
-			return false
-		}
-		return true
-	}
 	// Creating new accounts when wallet is locked should return ErrLocked
 	err := walletdb.Update(tc.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
@@ -1303,8 +726,7 @@ func testNewAccount(tc *testContext) bool {
 func testLookupAccount(tc *testContext) bool {
 	// Lookup accounts created earlier in testNewAccount
 	expectedAccounts := map[string]uint32{
-		defaultAccountName:      DefaultAccountNum,
-		ImportedAddrAccountName: ImportedAddrAccount,
+		defaultAccountName: DefaultAccountNum,
 	}
 
 	var expectedLastAccount uint32 = 1
@@ -1468,8 +890,6 @@ func testForEachAccount(tc *testContext) bool {
 		// Existing wallet manager will have 3 accounts
 		expectedAccounts = append(expectedAccounts, 2)
 	}
-	// Imported account
-	expectedAccounts = append(expectedAccounts, ImportedAddrAccount)
 	var accounts []uint32
 	err := walletdb.View(tc.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
@@ -1542,150 +962,23 @@ func testForEachAccountAddress(tc *testContext) bool {
 }
 
 // testManagerAPI tests the functions provided by the Manager API as well as
-// the ManagedAddress, ManagedPubKeyAddress, and ManagedScriptAddress
-// interfaces.
-func testManagerAPI(tc *testContext, caseCreatedWatchingOnly bool) {
-	if !caseCreatedWatchingOnly {
-		// Test API for normal create (w/ seed) case.
-		testLocking(tc)
-		testExternalAddresses(tc)
-		testInternalAddresses(tc)
-		testImportPrivateKey(tc)
-		testImportScript(tc)
-		testChangePassphrase(tc)
+// the ManagedAddress and ManagedPubKeyAddress interfaces.
+func testManagerAPI(tc *testContext) {
+	testLocking(tc)
+	testExternalAddresses(tc)
+	testInternalAddresses(tc)
+	testChangePassphrase(tc)
 
-		// Reset default account
-		tc.internalAccount = 0
-		testNewAccount(tc)
-		testLookupAccount(tc)
-		testForEachAccount(tc)
-		testForEachAccountAddress(tc)
+	// Reset default account
+	tc.internalAccount = 0
+	testNewAccount(tc)
+	testLookupAccount(tc)
+	testForEachAccount(tc)
+	testForEachAccountAddress(tc)
 
-		// Rename account 1 "acct-create"
-		tc.internalAccount = 1
-		testRenameAccount(tc)
-	} else {
-		// Test API for created watch-only case.
-		testExternalAddresses(tc)
-		testInternalAddresses(tc)
-		testChangePassphrase(tc)
-
-		testNewAccount(tc)
-		expectedAccounts := map[string]uint32{
-			defaultAccountName: DefaultAccountNum,
-		}
-		testLookupExpectedAccount(tc, expectedAccounts, 0)
-		//testForEachAccount(tc)
-		testForEachAccountAddress(tc)
-	}
-}
-
-// testConvertWatchingOnly tests various facets of a watching-only address
-// manager such as running the full set of API tests against a newly converted
-// copy as well as when it is opened from an existing namespace.
-func testConvertWatchingOnly(tc *testContext) bool {
-	// These tests check the case where the manager was not initially
-	// created watch-only, but converted to watch only ...
-
-	// Make a copy of the current database so the copy can be converted to
-	// watching only.
-	woMgrName := "mgrtestwo.bin"
-	_ = os.Remove(woMgrName)
-	fi, err := os.OpenFile(woMgrName, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		tc.t.Errorf("%v", err)
-		return false
-	}
-	if err := tc.db.Copy(fi); err != nil {
-		fi.Close()
-		tc.t.Errorf("%v", err)
-		return false
-	}
-	fi.Close()
-	defer os.Remove(woMgrName)
-
-	// Open the new database copy and get the address manager namespace.
-	db, err := walletdb.Open(
-		"bdb", woMgrName, true, defaultDBTimeout, false,
-	)
-	if err != nil {
-		tc.t.Errorf("openDbNamespace: unexpected error: %v", err)
-		return false
-	}
-	defer db.Close()
-
-	// Open the manager using the namespace and convert it to watching-only.
-	var mgr *Manager
-	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		var err error
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		return err
-	})
-	if err != nil {
-		tc.t.Errorf("%v", err)
-		return false
-	}
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return mgr.ConvertToWatchingOnly(ns)
-	})
-	if err != nil {
-		tc.t.Errorf("%v", err)
-		return false
-	}
-
-	// Run all of the manager API tests against the converted manager and
-	// close it. We'll also retrieve the default scope (BIP0086 - Taproot) from the
-	// manager in order to use.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	if err != nil {
-		tc.t.Errorf("unable to fetch bip 86 scope %v", err)
-		return false
-	}
-	testManagerAPI(&testContext{
-		t:               tc.t,
-		caseName:        tc.caseName,
-		db:              db,
-		rootManager:     mgr,
-		manager:         scopedMgr,
-		internalAccount: 0,
-		create:          false,
-		watchingOnly:    true,
-	}, false)
-	mgr.Close()
-
-	// Open the watching-only manager and run all the tests again.
-	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		var err error
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		return err
-	})
-	if err != nil {
-		tc.t.Errorf("Open Watching-Only: unexpected error: %v", err)
-		return false
-	}
-	defer mgr.Close()
-
-	scopedMgr, err = mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	if err != nil {
-		tc.t.Errorf("unable to fetch bip 86 scope %v", err)
-		return false
-	}
-
-	testManagerAPI(&testContext{
-		t:               tc.t,
-		caseName:        tc.caseName,
-		db:              db,
-		rootManager:     mgr,
-		manager:         scopedMgr,
-		internalAccount: 0,
-		create:          false,
-		watchingOnly:    true,
-	}, false)
-
-	return true
+	// Rename account 1 "acct-create"
+	tc.internalAccount = 1
+	testRenameAccount(tc)
 }
 
 // testSync tests various facets of setting the manager sync state.
@@ -1747,57 +1040,45 @@ func testSync(tc *testContext) bool {
 // much of the testing involves having specific state.
 func TestManager(t *testing.T) {
 	tests := []struct {
-		name                string
-		createdWatchingOnly bool
-		rootKey             *hdkeychain.ExtendedKey
-		privPassphrase      []byte
+		name           string
+		rootKey        *hdkeychain.ExtendedKey
+		privPassphrase []byte
 	}{
 		{
-			name:                "created with seed",
-			createdWatchingOnly: false,
-			rootKey:             rootKey,
-			privPassphrase:      privPassphrase,
-		},
-		{
-			name:                "created watch-only",
-			createdWatchingOnly: true,
-			rootKey:             nil,
-			privPassphrase:      nil,
+			name:           "created with seed",
+			rootKey:        rootKey,
+			privPassphrase: privPassphrase,
 		},
 	}
 
 	for _, test := range tests {
 		// Need to wrap in a call so the defers work correctly.
 		testManagerCase(
-			t, test.name, test.createdWatchingOnly,
-			test.privPassphrase, test.rootKey,
+			t, test.name, test.privPassphrase, test.rootKey,
 		)
 	}
 }
 
 func testManagerCase(t *testing.T, caseName string,
-	caseCreatedWatchingOnly bool, casePrivPassphrase []byte,
-	caseKey *hdkeychain.ExtendedKey) {
+	casePrivPassphrase []byte, caseKey *hdkeychain.ExtendedKey) {
 
 	teardown, db := emptyDB(t)
 	defer teardown()
 
-	if !caseCreatedWatchingOnly {
-		// Open manager that does not exist to ensure the expected error is
-		// returned.
-		err := walletdb.View(db, func(tx walletdb.ReadTx) error {
-			ns := tx.ReadBucket(waddrmgrNamespaceKey)
-			_, err := Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-			return err
-		})
-		if !checkManagerError(t, "Open non-existent", err, ErrNoExist) {
-			return
-		}
+	// Open manager that does not exist to ensure the expected error is
+	// returned.
+	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		_, err := Open(ns, pubPassphrase, &chaincfg.MainNetParams)
+		return err
+	})
+	if !checkManagerError(t, "Open non-existent", err, ErrNoExist) {
+		return
 	}
 
 	// Create a new manager.
 	var mgr *Manager
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
 		if err != nil {
 			return err
@@ -1810,14 +1091,6 @@ func testManagerCase(t *testing.T, caseName string,
 			return err
 		}
 		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		if err != nil {
-			return err
-		}
-
-		if caseCreatedWatchingOnly {
-			_, err = mgr.NewScopedKeyManager(
-				ns, KeyScopeBIP0086, ScopeAddrMap[KeyScopeBIP0086])
-		}
 		return err
 	})
 	if err != nil {
@@ -1848,32 +1121,6 @@ func testManagerCase(t *testing.T, caseName string,
 		t.Fatalf("(%s) unable to fetch default scope: %v", caseName, err)
 	}
 
-	if caseCreatedWatchingOnly {
-		accountKey := deriveTestAccountKey(t)
-		if accountKey == nil {
-			return
-		}
-
-		acctKeyPub, err := accountKey.Neuter()
-		if err != nil {
-			t.Errorf("(%s) Neuter: unexpected error: %v", caseName, err)
-			return
-		}
-
-		// Create the default account
-		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-			_, err = scopedMgr.NewAccountWatchingOnly(
-				ns, defaultAccountName, acctKeyPub, 0, nil,
-			)
-			return err
-		})
-		if err != nil {
-			t.Errorf("NewAccountWatchingOnly: unexpected error: %v", err)
-			return
-		}
-	}
-
 	// Run all of the manager API tests in create mode and close the
 	// manager after they've completed
 	testManagerAPI(&testContext{
@@ -1884,8 +1131,7 @@ func testManagerCase(t *testing.T, caseName string,
 		rootManager:     mgr,
 		internalAccount: 0,
 		create:          true,
-		watchingOnly:    caseCreatedWatchingOnly,
-	}, caseCreatedWatchingOnly)
+	})
 	mgr.Close()
 
 	// Open the manager and run all the tests again in open mode which
@@ -1914,49 +1160,21 @@ func testManagerCase(t *testing.T, caseName string,
 		rootManager:     mgr,
 		internalAccount: 0,
 		create:          false,
-		watchingOnly:    caseCreatedWatchingOnly,
 	}
-	testManagerAPI(tc, caseCreatedWatchingOnly)
-
-	if !caseCreatedWatchingOnly {
-		// Now that the address manager has been tested in both the newly
-		// created and opened modes, test a watching-only version.
-		testConvertWatchingOnly(tc)
-	}
+	testManagerAPI(tc)
 
 	// Ensure that the manager sync state functionality works as expected.
 	testSync(tc)
 
-	if !caseCreatedWatchingOnly {
-		// Unlock the manager so it can be closed with it unlocked to ensure
-		// it works without issue.
-		err = walletdb.View(db, func(tx walletdb.ReadTx) error {
-			ns := tx.ReadBucket(waddrmgrNamespaceKey)
-			return mgr.Unlock(ns, casePrivPassphrase)
-		})
-		if err != nil {
-			t.Errorf("Unlock: unexpected error: %v", err)
-		}
-	}
-}
-
-func deriveTestAccountKey(t *testing.T) *hdkeychain.ExtendedKey {
-	masterKey, err := hdkeychain.NewMaster(seed, &chaincfg.MainNetParams)
+	// Unlock the manager so it can be closed with it unlocked to ensure
+	// it works without issue.
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		return mgr.Unlock(ns, casePrivPassphrase)
+	})
 	if err != nil {
-		t.Errorf("NewMaster: unexpected error: %v", err)
-		return nil
+		t.Errorf("Unlock: unexpected error: %v", err)
 	}
-	scopeKey, err := deriveCoinTypeKey(masterKey, KeyScopeBIP0086)
-	if err != nil {
-		t.Errorf("derive: unexpected error: %v", err)
-		return nil
-	}
-	accountKey, err := deriveAccountKey(scopeKey, 0)
-	if err != nil {
-		t.Errorf("derive: unexpected error: %v", err)
-		return nil
-	}
-	return accountKey
 }
 
 // TestManagerIncorrectVersion ensures that that the manager cannot be accessed
@@ -2016,113 +1234,25 @@ func TestManagerHigherVersion(t *testing.T) {
 	}
 }
 
-// TestEncryptDecryptErrors ensures that errors which occur while encrypting and
-// decrypting data return the expected errors.
-func TestEncryptDecryptErrors(t *testing.T) {
-	t.Parallel()
-
-	teardown, db, mgr := setupManager(t)
-	defer teardown()
-
-	invalidKeyType := CryptoKeyType(0xff)
-	if _, err := mgr.Encrypt(invalidKeyType, []byte{}); err == nil {
-		t.Fatalf("Encrypt accepted an invalid key type!")
-	}
-
-	if _, err := mgr.Decrypt(invalidKeyType, []byte{}); err == nil {
-		t.Fatalf("Encrypt accepted an invalid key type!")
-	}
-
-	if !mgr.IsLocked() {
-		t.Fatal("Manager should be locked at this point.")
-	}
-
-	var err error
-	// Now the mgr is locked and encrypting/decrypting with private
-	// keys should fail.
-	_, err = mgr.Encrypt(CKTPrivate, []byte{})
-	checkManagerError(t, "encryption with private key fails when manager is locked",
-		err, ErrLocked)
-
-	_, err = mgr.Decrypt(CKTPrivate, []byte{})
-	checkManagerError(t, "decryption with private key fails when manager is locked",
-		err, ErrLocked)
-
-	// Unlock the manager for these tests
-	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		t.Fatal("Attempted to unlock the manager, but failed:", err)
-	}
-
-	// Make sure to cover the ErrCrypto error path in Encrypt and Decrypt.
-	// We'll use a mock private key that will fail upon running these
-	// methods.
-	mgr.cryptoKeyPriv = &failingCryptoKey{}
-
-	_, err = mgr.Encrypt(CKTPrivate, []byte{})
-	checkManagerError(t, "failed encryption", err, ErrCrypto)
-
-	_, err = mgr.Decrypt(CKTPrivate, []byte{})
-	checkManagerError(t, "failed decryption", err, ErrCrypto)
-}
-
-// TestEncryptDecrypt ensures that encrypting and decrypting data with the
-// the various crypto key types works as expected.
-func TestEncryptDecrypt(t *testing.T) {
-	t.Parallel()
-
-	teardown, db, mgr := setupManager(t)
-	defer teardown()
-
-	plainText := []byte("this is a plaintext")
-
-	// Make sure address manager is unlocked
-	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		t.Fatal("Attempted to unlock the manager, but failed:", err)
-	}
-
-	keyTypes := []CryptoKeyType{
-		CKTPublic,
-		CKTPrivate,
-		CKTScript,
-	}
-
-	for _, keyType := range keyTypes {
-		cipherText, err := mgr.Encrypt(keyType, plainText)
-		if err != nil {
-			t.Fatalf("Failed to encrypt plaintext: %v", err)
-		}
-
-		decryptedCipherText, err := mgr.Decrypt(keyType, cipherText)
-		if err != nil {
-			t.Fatalf("Failed to decrypt plaintext: %v", err)
-		}
-
-		if !reflect.DeepEqual(decryptedCipherText, plainText) {
-			t.Fatal("Got:", decryptedCipherText, ", want:", plainText)
-		}
-	}
-}
-
-// TestScopedKeyManagerManagement tests that callers are able to properly
-// create, retrieve, and utilize new scoped managers outside the set of default
-// created scopes.
-func TestScopedKeyManagerManagement(t *testing.T) {
+// TestLegacyScopeOnDisk tests that a database holding the m/222' key scope, which earlier releases created next to the
+// BIP0086 scope, opens and unlocks, that the scope is loaded and derives its keys, and that listing the manager's
+// addresses, which visits every scope, returns the addresses of the BIP0086 scope.
+func TestLegacyScopeOnDisk(t *testing.T) {
 	t.Parallel()
 
 	teardown, db := emptyDB(t)
 	defer teardown()
 
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
-	var mgr *Manager
+	legacyScope := KeyScope{Purpose: 222, Coin: KeyScopeBIP0086.Coin}
+	legacySchema := ScopeAddrSchema{ExternalAddrType: TaprootPubKey, InternalAddrType: TaprootPubKey}
+
+	// Create the manager, then store the legacy scope the way those releases stored each of their scopes on creation:
+	// the address schema, the scope's buckets, its last account, and the encrypted coin type and account keys. Also
+	// give the BIP0086 scope a few addresses to list.
+	var (
+		mgr       *Manager
+		wantAddrs []string
+	)
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
 		if err != nil {
@@ -2135,164 +1265,52 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 		if err != nil {
 			return err
 		}
-
 		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
 		if err != nil {
 			return err
 		}
+		if err := mgr.Unlock(ns, privPassphrase); err != nil {
+			return err
+		}
 
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		t.Fatalf("create/open: unexpected error: %v", err)
-	}
-
-	// All the default scopes should have been created and loaded into
-	// memory upon initial opening.
-	for _, scope := range DefaultKeyScopes {
-		_, err := mgr.FetchScopedKeyManager(scope)
+		scopeKey := scopeToBytes(&legacyScope)
+		err = ns.NestedReadWriteBucket(scopeSchemaBucketName).Put(scopeKey[:], scopeSchemaToBytes(&legacySchema))
 		if err != nil {
-			t.Fatalf("unable to fetch scope %v: %v", scope, err)
+			return err
 		}
-	}
-
-	// Next, ensure that if we create an internal and external addrs for
-	// each of the default scope types, then they're derived according to
-	// their schema.
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		for _, scope := range DefaultKeyScopes {
-			sMgr, err := mgr.FetchScopedKeyManager(scope)
-			if err != nil {
-				t.Fatalf("unable to fetch scope %v: %v", scope, err)
-			}
-
-			externalAddr, err := sMgr.NextExternalAddresses(
-				ns, DefaultAccountNum, 1,
-			)
-			if err != nil {
-				t.Fatalf("unable to derive external addr: %v", err)
-			}
-
-			// The external address should match the prescribed
-			// addr schema for this scoped key manager.
-			if externalAddr[0].AddrType() != ScopeAddrMap[scope].ExternalAddrType {
-				t.Fatalf("addr type mismatch: expected %v, got %v",
-					externalAddr[0].AddrType(),
-					ScopeAddrMap[scope].ExternalAddrType)
-			}
-
-			internalAddr, err := sMgr.NextInternalAddresses(
-				ns, DefaultAccountNum, 1,
-			)
-			if err != nil {
-				t.Fatalf("unable to derive internal addr: %v", err)
-			}
-
-			// Similarly, the internal address should match the
-			// prescribed addr schema for this scoped key manager.
-			if internalAddr[0].AddrType() != ScopeAddrMap[scope].InternalAddrType {
-				t.Fatalf("addr type mismatch: expected %v, got %v",
-					internalAddr[0].AddrType(),
-					ScopeAddrMap[scope].InternalAddrType)
-			}
+		err = createScopedManagerNS(ns.NestedReadWriteBucket(scopeBucketName), &legacyScope)
+		if err != nil {
+			return err
 		}
-
-		return err
-	})
-	if err != nil {
-		t.Fatalf("unable to read db: %v", err)
-	}
-
-	// Now that the manager is open, we'll create a "test" scope that we'll
-	// be utilizing for the remainder of the test.
-	testScope := KeyScope{
-		Purpose: 99,
-		Coin:    0,
-	}
-	addrSchema := ScopeAddrSchema{
-		ExternalAddrType: TaprootPubKey,
-		InternalAddrType: TaprootPubKey,
-	}
-	var scopedMgr *ScopedKeyManager
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		scopedMgr, err = mgr.NewScopedKeyManager(ns, testScope, addrSchema)
+		if err := putLastAccount(ns, &legacyScope, DefaultAccountNum); err != nil {
+			return err
+		}
+		err = createManagerKeyScope(ns, legacyScope, rootKey, mgr.CryptoKeyPub(), mgr.CryptoKeyPriv())
 		if err != nil {
 			return err
 		}
 
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unable to read db: %v", err)
-	}
-
-	// The manager was just created, we should be able to look it up within
-	// the root manager.
-	if _, err := mgr.FetchScopedKeyManager(testScope); err != nil {
-		t.Fatalf("attempt to read created mgr failed: %v", err)
-	}
-
-	var externalAddr, internalAddr []ManagedAddress
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		// For this test, since we've fetched the scoped key manager,
-		// we want to check that this runs correctly while the root
-		// manager is locked for another task. This will be possible
-		// with Postgres-backed wallets having multiple connections to
-		// the database backend, executing transactions in parallel.
-		mgr.mtx.Lock()
-		defer mgr.mtx.Unlock()
-
-		// We'll now create a new external address to ensure we
-		// retrieve the proper type.
-		externalAddr, err = scopedMgr.NextExternalAddresses(
-			ns, DefaultAccountNum, 1,
-		)
+		scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
 		if err != nil {
-			t.Fatalf("unable to derive external addr: %v", err)
+			return err
 		}
-
-		internalAddr, err = scopedMgr.NextInternalAddresses(
-			ns, DefaultAccountNum, 1,
-		)
+		addrs, err := scopedMgr.NextExternalAddresses(ns, DefaultAccountNum, 2)
 		if err != nil {
-			t.Fatalf("unable to derive internal addr: %v", err)
+			return err
+		}
+		internalAddrs, err := scopedMgr.NextInternalAddresses(ns, DefaultAccountNum, 1)
+		if err != nil {
+			return err
+		}
+		for _, addr := range append(addrs, internalAddrs...) {
+			wantAddrs = append(wantAddrs, addr.Address().String())
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatalf("open: unexpected error: %v", err)
-	}
-
-	// Ensure that the type of the address matches as expected.
-	if externalAddr[0].AddrType() != TaprootPubKey {
-		t.Fatalf("addr type mismatch: expected %v, got %v",
-			TaprootPubKey, externalAddr[0].AddrType())
-	}
-	_, ok := externalAddr[0].Address().(*btcutil.AddressTaproot)
-	if !ok {
-		t.Fatalf("wrong type: %T", externalAddr[0].Address())
-	}
-
-	// We'll also create an internal address and ensure that the types
-	// match up properly.
-	if internalAddr[0].AddrType() != TaprootPubKey {
-		t.Fatalf("addr type mismatch: expected %v, got %v",
-			TaprootPubKey, internalAddr[0].AddrType())
-	}
-	_, ok = internalAddr[0].Address().(*btcutil.AddressTaproot)
-	if !ok {
-		t.Fatalf("wrong type: %T", externalAddr[0].Address())
-	}
-
-	// We'll now simulate a restart by closing, then restarting the
-	// manager.
+	require.NoError(t, err)
 	mgr.Close()
+
+	// Reopen and unlock the manager.
 	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		var err error
@@ -2300,503 +1318,113 @@ func TestScopedKeyManagerManagement(t *testing.T) {
 		if err != nil {
 			return err
 		}
-
 		return mgr.Unlock(ns, privPassphrase)
 	})
-	if err != nil {
-		t.Fatalf("open: unexpected error: %v", err)
-	}
+	require.NoError(t, err)
 	defer mgr.Close()
 
-	// We should be able to retrieve the new scoped manager that we just
-	// created.
-	scopedMgr, err = mgr.FetchScopedKeyManager(testScope)
-	if err != nil {
-		t.Fatalf("attempt to read created mgr failed: %v", err)
+	// The legacy scope is loaded with its address schema, next to the default scopes.
+	require.Len(t, mgr.ActiveScopedKeyManagers(), len(DefaultKeyScopes)+1)
+	legacyMgr, err := mgr.FetchScopedKeyManager(legacyScope)
+	require.NoError(t, err)
+	require.Equal(t, legacyScope, legacyMgr.Scope())
+	require.Equal(t, legacySchema, legacyMgr.addrSchema)
+	require.False(t, IsDefaultScope(legacyScope))
+
+	// The scope has a default account, whose keys are the children of m/222'/<coin type>'/0'.
+	wantKey := rootKey
+	path := []uint32{
+		hdkeychain.HardenedKeyStart + legacyScope.Purpose,
+		hdkeychain.HardenedKeyStart + legacyScope.Coin,
+		hdkeychain.HardenedKeyStart + DefaultAccountNum,
+		ExternalBranch,
+		0,
 	}
-
-	// If we fetch the last generated external address, it should map
-	// exactly to the address that we just generated.
-	var lastAddr ManagedAddress
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		lastAddr, err = scopedMgr.LastExternalAddress(
-			ns, DefaultAccountNum,
-		)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("open: unexpected error: %v", err)
+	for _, child := range path {
+		wantKey, err = wantKey.DeriveNonStandard(child) // nolint:staticcheck
+		require.NoError(t, err)
 	}
-	if !bytes.Equal(lastAddr.AddrHash(), externalAddr[0].AddrHash()) {
-		t.Fatalf("mismatch addr hashes: expected %x, got %x",
-			externalAddr[0].AddrHash(), lastAddr.AddrHash())
-	}
+	wantPrivKey, err := wantKey.ECPrivKey()
+	require.NoError(t, err)
 
-	// After the restart, all the default scopes should be been re-loaded.
-	for _, scope := range DefaultKeyScopes {
-		_, err := mgr.FetchScopedKeyManager(scope)
-		if err != nil {
-			t.Fatalf("unable to fetch scope %v: %v", scope, err)
-		}
-	}
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 
-	// Finally, if we attempt to query the root manager for this last
-	// address, it should be able to locate the private key, etc.
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		account, err := legacyMgr.LookupAccount(ns, defaultAccountName)
+		require.NoError(t, err)
+		require.Equal(t, uint32(DefaultAccountNum), account)
 
-		_, err := mgr.Address(ns, lastAddr.Address())
-		if err != nil {
-			return fmt.Errorf("unable to find addr: %w", err)
-		}
-
-		err = mgr.MarkUsed(ns, lastAddr.Address())
-		if err != nil {
-			return fmt.Errorf("unable to mark addr as "+
-				"used: %v", err)
-		}
-
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unable to find addr: %v", err)
-	}
-}
-
-// TestRootHDKeyNeutering tests that callers are unable to create new scoped
-// managers once the root HD key has been deleted from the database.
-func TestRootHDKeyNeutering(t *testing.T) {
-	t.Parallel()
-
-	teardown, db := emptyDB(t)
-	defer teardown()
-
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
-	var mgr *Manager
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
-			&chaincfg.MainNetParams, fastScrypt, time.Time{},
-		)
-		if err != nil {
-			return err
-		}
-
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		if err != nil {
-			return err
-		}
-
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		t.Fatalf("create/open: unexpected error: %v", err)
-	}
-	defer mgr.Close()
-
-	// With the root manager open, we'll now create a new scoped manager
-	// for usage within this test.
-	testScope := KeyScope{
-		Purpose: 99,
-		Coin:    0,
-	}
-	addrSchema := ScopeAddrSchema{
-		ExternalAddrType: TaprootPubKey,
-		InternalAddrType: TaprootPubKey,
-	}
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		_, err := mgr.NewScopedKeyManager(ns, testScope, addrSchema)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unable to read db: %v", err)
-	}
-
-	// With the manager created, we'll now neuter the root HD private key.
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		return mgr.NeuterRootKey(ns)
-	})
-	if err != nil {
-		t.Fatalf("unable to read db: %v", err)
-	}
-
-	// If we try to create *another* scope, this should fail, as the root
-	// key is no longer in the database.
-	testScope = KeyScope{
-		Purpose: 100,
-		Coin:    0,
-	}
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		_, err := mgr.NewScopedKeyManager(ns, testScope, addrSchema)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
-	if err == nil {
-		t.Fatalf("new scoped manager creation should have failed")
-	}
-}
-
-// TestNewRawAccount tests that callers are able to properly create, and use
-// raw accounts created with only an account number, and not a string which is
-// eventually mapped to an account number.
-func TestNewRawAccount(t *testing.T) {
-	t.Parallel()
-
-	teardown, db := emptyDB(t)
-	defer teardown()
-
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
-	var mgr *Manager
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
-			&chaincfg.MainNetParams, fastScrypt, time.Time{},
-		)
-		if err != nil {
-			return err
-		}
-
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		if err != nil {
-			return err
-		}
-
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	if err != nil {
-		t.Fatalf("create/open: unexpected error: %v", err)
-	}
-	defer mgr.Close()
-
-	// Now that we have the manager created, we'll fetch one of the default
-	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	if err != nil {
-		t.Fatalf("unable to fetch scope %v: %v", KeyScopeBIP0086, err)
-	}
-
-	// With the scoped manager retrieved, we'll attempt to create a new raw
-	// account by number.
-	const accountNum = 1000
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return scopedMgr.NewRawAccount(ns, accountNum)
-	})
-	if err != nil {
-		t.Fatalf("unable to create new account: %v", err)
-	}
-
-	testNewRawAccount(t, mgr, db, accountNum, scopedMgr)
-}
-
-// TestNewRawAccountWatchingOnly tests that callers are able to
-// properly create, and use watching-only raw accounts created with
-// only an account number, and not a string which is eventually mapped
-// to an account number.
-func TestNewRawAccountWatchingOnly(t *testing.T) {
-	t.Parallel()
-
-	teardown, db := emptyDB(t)
-	defer teardown()
-
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
-	var mgr *Manager
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		err = Create(
-			ns, nil, pubPassphrase, nil,
-			&chaincfg.MainNetParams, fastScrypt, time.Time{},
-		)
-		if err != nil {
-			return err
-		}
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		if err != nil {
-			return err
-		}
-
-		_, err = mgr.NewScopedKeyManager(
-			ns, KeyScopeBIP0086, ScopeAddrMap[KeyScopeBIP0086])
-		return err
-	})
-	if err != nil {
-		t.Fatalf("create/open: unexpected error: %v", err)
-	}
-	defer mgr.Close()
-
-	// Now that we have the manager created, we'll fetch one of the default
-	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	if err != nil {
-		t.Fatalf("unable to fetch scope %v: %v", KeyScopeBIP0086, err)
-	}
-
-	accountKey := deriveTestAccountKey(t)
-	if accountKey == nil {
-		return
-	}
-
-	// With the scoped manager retrieved, we'll attempt to create a new raw
-	// account by number.
-	const accountNum = 1000
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return scopedMgr.NewRawAccountWatchingOnly(
-			ns, accountNum, accountKey, 0, nil,
-		)
-	})
-	if err != nil {
-		t.Fatalf("unable to create new account: %v", err)
-	}
-
-	testNewRawAccount(t, mgr, db, accountNum, scopedMgr)
-}
-
-// TestNewRawAccountHybrid is similar to TestNewRawAccountWatchingOnly
-// except that the manager is created normally with a seed. This test
-// shows that watch-only accounts can be added to managers with
-// non-watch-only accounts.
-func TestNewRawAccountHybrid(t *testing.T) {
-	t.Parallel()
-
-	teardown, db := emptyDB(t)
-	defer teardown()
-
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
-	var mgr *Manager
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
-			&chaincfg.MainNetParams, fastScrypt, time.Time{},
-		)
-		if err != nil {
-			return err
-		}
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		return err
-	})
-	if err != nil {
-		t.Fatalf("create/open: unexpected error: %v", err)
-	}
-	defer mgr.Close()
-
-	// Now that we have the manager created, we'll fetch one of the default
-	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	if err != nil {
-		t.Fatalf("unable to fetch scope %v: %v", KeyScopeBIP0086, err)
-	}
-
-	accountKey := deriveTestAccountKey(t)
-	if accountKey == nil {
-		return
-	}
-
-	acctKeyPub, err := accountKey.Neuter()
-	if err != nil {
-		t.Errorf("Neuter: unexpected error: %v", err)
-		return
-	}
-
-	// With the scoped manager retrieved, we'll attempt to create a new raw
-	// account by number.
-	const accountNum = 1000
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return scopedMgr.NewRawAccountWatchingOnly(
-			ns, accountNum, acctKeyPub, 0, nil,
-		)
-	})
-	if err != nil {
-		t.Fatalf("unable to create new account: %v", err)
-	}
-
-	testNewRawAccount(t, mgr, db, accountNum, scopedMgr)
-}
-
-func testNewRawAccount(t *testing.T, _ *Manager, db walletdb.DB,
-	accountNum uint32, scopedMgr *ScopedKeyManager) {
-	// With the account created, we should be able to derive new addresses
-	// from the account.
-	var accountAddrNext ManagedAddress
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		addrs, err := scopedMgr.NextExternalAddresses(
-			ns, accountNum, 1,
-		)
-		if err != nil {
-			return err
-		}
-
-		accountAddrNext = addrs[0]
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unable to create addr: %v", err)
-	}
-
-	// Additionally, we should be able to manually derive specific target
-	// keys.
-	var accountTargetAddr ManagedAddress
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		keyPath := DerivationPath{
-			InternalAccount: accountNum,
-			Account:         hdkeychain.HardenedKeyStart,
-			Branch:          0,
+		addr, err := legacyMgr.DeriveFromKeyPath(ns, DerivationPath{
+			InternalAccount: DefaultAccountNum,
+			Branch:          ExternalBranch,
 			Index:           0,
-		}
-		accountTargetAddr, err = scopedMgr.DeriveFromKeyPath(
-			ns, keyPath,
-		)
-		return err
-	})
-	if err != nil {
-		t.Fatalf("unable to derive addr: %v", err)
-	}
-
-	// The two keys we just derived should match up perfectly.
-	if accountAddrNext.AddrType() != accountTargetAddr.AddrType() {
-		t.Fatalf("wrong addr type: %v vs %v",
-			accountAddrNext.AddrType(), accountTargetAddr.AddrType())
-	}
-	if !bytes.Equal(accountAddrNext.AddrHash(), accountTargetAddr.AddrHash()) {
-		t.Fatalf("wrong pubkey hash: %x vs %x", accountAddrNext.AddrHash(),
-			accountTargetAddr.AddrHash())
-	}
-}
-
-// TestDeriveFromKeyPathCache tests that the DeriveFromKeyPathCache method will
-// properly cache items in the cache, and return corresponding errors if the
-// account isn't properly cached.
-func TestDeriveFromKeyPathCache(t *testing.T) {
-	t.Parallel()
-
-	teardown, db := emptyDB(t)
-	defer teardown()
-
-	// We'll start the test by creating a new root manager that will be
-	// used for the duration of the test.
-	var mgr *Manager
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
-			&chaincfg.MainNetParams, fastScrypt, time.Time{},
-		)
-		if err != nil {
-			return err
-		}
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		if err != nil {
-			return err
-		}
-
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	require.NoError(t, err, "create/open: unexpected error: %v", err)
-
-	defer mgr.Close()
-
-	// Now that we have the manager created, we'll fetch one of the default
-	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(
-		t, err, "unable to fetch scope %v: %v", KeyScopeBIP0086, err,
-	)
-
-	keyPath := DerivationPath{
-		InternalAccount: 0,
-		Account:         hdkeychain.HardenedKeyStart,
-		Branch:          10,
-		Index:           1,
-	}
-
-	// Our test starts here, we'll attempt to derive a new key using the
-	// cached method. This should fail at first since the account itself
-	// isn't cached.
-	_, err = scopedMgr.DeriveFromKeyPathCache(keyPath)
-	if !IsError(err, ErrAccountNotCached) {
-		t.Fatalf("didn't get account not cached error: %v", err)
-	}
-
-	// Now we'll attempt to derive the key using the normal method that
-	// requires a database transaction.
-	var derivedKey *btcec.PrivateKey
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		managedAddr, err := scopedMgr.DeriveFromKeyPath(
-			ns, keyPath,
-		)
-		if err != nil {
-			return err
-		}
-
-		derivedKey, err = managedAddr.(ManagedPubKeyAddress).PrivKey()
-		if err != nil {
-			return err
-		}
+		})
+		require.NoError(t, err)
+		privKey, err := addr.(ManagedPubKeyAddress).PrivKey()
+		require.NoError(t, err)
+		require.Equal(t, wantPrivKey.Serialize(), privKey.Serialize())
 
 		return nil
 	})
-	require.NoError(t, err, "unable to derive addr: %v", err)
+	require.NoError(t, err)
 
-	// Next attempt to read the key again from the cache, it should succeed
-	// this time.
-	cachedKey, err := scopedMgr.DeriveFromKeyPathCache(keyPath)
-	require.NoError(t, err, "account wasn't cached")
+	// The legacy scope's account is now cached. Locking and unlocking the manager, which decrypts the key of every
+	// cached account, still succeeds.
+	require.NoError(t, mgr.Lock())
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		return mgr.Unlock(tx.ReadBucket(waddrmgrNamespaceKey), privPassphrase)
+	})
+	require.NoError(t, err)
 
-	// We should be able to read the key again.
-	cachedKey2, err := scopedMgr.DeriveFromKeyPathCache(keyPath)
-	require.NoError(t, err, "account wasn't cached")
+	// Every way of listing the manager's addresses returns the addresses of the BIP0086 scope: the legacy scope has
+	// none.
+	listings := []struct {
+		name string
+		list func(ns walletdb.ReadBucket, fn func(addr btcutil.Address) error) error
+	}{
+		{
+			name: "account addresses",
+			list: func(ns walletdb.ReadBucket, fn func(addr btcutil.Address) error) error {
+				return mgr.ForEachAccountAddress(ns, DefaultAccountNum, func(maddr ManagedAddress) error {
+					return fn(maddr.Address())
+				})
+			},
+		},
+		{name: "active addresses", list: mgr.ForEachActiveAddress},
+		{name: "relevant active addresses", list: mgr.ForEachRelevantActiveAddress},
+	}
+	for _, listing := range listings {
+		t.Run(listing.name, func(t *testing.T) {
+			var gotAddrs []string
+			err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
 
-	// All three keys we have now should match exactly.
-	require.Equal(t, cachedKey.Serialize(), cachedKey2.Serialize())
-	require.Equal(t, derivedKey.Serialize(), cachedKey2.Serialize())
+				var addrs []btcutil.Address
+				err := listing.list(ns, func(addr btcutil.Address) error {
+					addrs = append(addrs, addr)
+					return nil
+				})
+				if err != nil {
+					return err
+				}
+
+				// Each address resolves to its account in the BIP0086 scope.
+				for _, addr := range addrs {
+					scopedMgr, account, err := mgr.AddrAccount(ns, addr)
+					if err != nil {
+						return err
+					}
+					require.Equal(t, KeyScopeBIP0086, scopedMgr.Scope())
+					require.Equal(t, uint32(DefaultAccountNum), account)
+
+					gotAddrs = append(gotAddrs, addr.String())
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			require.ElementsMatch(t, wantAddrs, gotAddrs)
+		})
+	}
 }
 
 // TestTaprootPubKeyDerivation tests that p2tr addresses can be derived from the
@@ -2903,13 +1531,6 @@ func TestTaprootPubKeyDerivation(t *testing.T) {
 				return nil, err
 			}
 			return addrs[0], nil
-		},
-		expectedInternal,
-		scopedMgr,
-	)
-	assertAddressDerivation(
-		t, db, func(ns walletdb.ReadWriteBucket) (ManagedAddress, error) {
-			return scopedMgr.LastInternalAddress(ns, 0)
 		},
 		expectedInternal,
 		scopedMgr,
@@ -3072,7 +1693,7 @@ func TestManagedAddressValidation(t *testing.T) {
 				})
 				require.NoError(t, err)
 
-				pubKeyAddr := addr.(ValidatableManagedAddress)
+				pubKeyAddr := addr.(*managedAddress)
 
 				privKeyForAddr, err := pubKeyAddr.PrivKey()
 				require.NoError(t, err)
@@ -3141,8 +1762,7 @@ func TestLockUnlockRace(t *testing.T) {
 }
 
 // TestExtendAddressesUnlocked tests that addresses extended while the manager
-// is unlocked keep their private keys, and that a watch-only account in the
-// same manager is extended from its public key.
+// is unlocked keep their private keys.
 func TestExtendAddressesUnlocked(t *testing.T) {
 	t.Parallel()
 
@@ -3182,88 +1802,321 @@ func TestExtendAddressesUnlocked(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want.privKey, privKey.Serialize())
 	})
-
-	t.Run("watch-only account", func(t *testing.T) {
-		accountKey := deriveTestAccountKey(t)
-		require.NotNil(t, accountKey)
-		acctKeyPub, err := accountKey.Neuter()
-		require.NoError(t, err)
-
-		const watchOnlyAccount = 1000
-		err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-			err := scopedMgr.NewRawAccountWatchingOnly(
-				ns, watchOnlyAccount, acctKeyPub, 0, nil,
-			)
-			if err != nil {
-				return err
-			}
-
-			return scopedMgr.ExtendExternalAddresses(ns, watchOnlyAccount, 0)
-		})
-		require.NoError(t, err)
-	})
 }
 
-// TestUnlockWithWatchOnlyAccount tests that a manager holding a cached
-// watch-only account can be unlocked, and that unlocking still derives the
-// pending private keys of its other accounts.
-func TestUnlockWithWatchOnlyAccount(t *testing.T) {
+// TestChangePassphraseReopen tests that a manager whose private passphrase was changed, while locked or unlocked,
+// opens again with the same public passphrase and unlocks with the new private passphrase only, that it then derives
+// the same private keys, and that the stored script crypto key was re-encrypted along with the private one.
+func TestChangePassphraseReopen(t *testing.T) {
 	t.Parallel()
 
-	teardown, db, mgr := setupManager(t)
-	defer teardown()
+	tests := []struct {
+		name string
 
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(t, err)
-
-	accountKey := deriveTestAccountKey(t)
-	require.NotNil(t, accountKey)
-	acctKeyPub, err := accountKey.Neuter()
-	require.NoError(t, err)
-
-	const watchOnlyAccount = 1000
-	watchOnlyPath := DerivationPath{
-		InternalAccount: watchOnlyAccount,
-		Account:         hdkeychain.HardenedKeyStart,
-		Branch:          ExternalBranch,
-		Index:           0,
+		// unlocked is whether the manager is unlocked while its passphrase is changed.
+		unlocked bool
+	}{
+		{
+			name:     "changed while locked",
+			unlocked: false,
+		},
+		{
+			name:     "changed while unlocked",
+			unlocked: true,
+		},
 	}
 
-	var lockedAddr ManagedAddress
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			teardown, db, mgr := setupManager(t)
+			defer teardown()
 
-		err := scopedMgr.NewRawAccountWatchingOnly(
-			ns, watchOnlyAccount, acctKeyPub, 0, nil,
+			err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				if test.unlocked {
+					if err := mgr.Unlock(ns, privPassphrase); err != nil {
+						return err
+					}
+				}
+				return mgr.ChangePassphrase(ns, privPassphrase, privPassphrase2, fastScrypt)
+			})
+			require.NoError(t, err)
+			require.Equal(t, !test.unlocked, mgr.IsLocked())
+			mgr.Close()
+
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				var err error
+				mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
+				return err
+			})
+			require.NoError(t, err)
+			defer mgr.Close()
+
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				return mgr.Unlock(ns, privPassphrase)
+			})
+			require.True(t, IsError(err, ErrWrongPassphrase), "Unlock with the old passphrase: unexpected error: %v",
+				err)
+			require.True(t, mgr.IsLocked())
+
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				return mgr.Unlock(ns, privPassphrase2)
+			})
+			require.NoError(t, err)
+			require.False(t, mgr.IsLocked())
+
+			// The master private key derived from the new passphrase decrypts the script crypto key.
+			scriptKey, err := mgr.masterKeyPriv.Decrypt(mgr.cryptoKeyScriptEncrypted)
+			require.NoError(t, err)
+			require.Len(t, scriptKey, snacl.KeySize)
+
+			want := expectedExternalAddrs[1]
+			addr, err := btcutil.DecodeAddress(want.address, &chaincfg.MainNetParams)
+			require.NoError(t, err)
+
+			scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
+			require.NoError(t, err)
+
+			var privKey *btcec.PrivateKey
+			err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				err := scopedMgr.ExtendExternalAddresses(ns, DefaultAccountNum, 1)
+				if err != nil {
+					return err
+				}
+
+				ma, err := scopedMgr.Address(ns, addr)
+				if err != nil {
+					return err
+				}
+				privKey, err = ma.(ManagedPubKeyAddress).PrivKey()
+				return err
+			})
+			require.NoError(t, err)
+			require.Equal(t, want.privKey, privKey.Serialize())
+		})
+	}
+}
+
+// TestCreateNilRootKey tests that Create rejects a nil root key.
+func TestCreateNilRootKey(t *testing.T) {
+	t.Parallel()
+
+	teardown, db := emptyDB(t)
+	defer teardown()
+
+	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
+		if err != nil {
+			return err
+		}
+		return Create(
+			ns, nil, pubPassphrase, privPassphrase, &chaincfg.MainNetParams, fastScrypt, time.Time{},
 		)
-		if err != nil {
-			return err
-		}
-		if _, err := scopedMgr.DeriveFromKeyPath(ns, watchOnlyPath); err != nil {
-			return err
-		}
-
-		addrs, err := scopedMgr.NextExternalAddresses(ns, DefaultAccountNum, 1)
-		if err != nil {
-			return err
-		}
-		lockedAddr = addrs[0]
-		return nil
 	})
-	require.NoError(t, err)
+	require.True(t, IsError(err, ErrKeyChain), "unexpected error: %v", err)
+}
 
-	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	require.NoError(t, err)
+// TestOpenWatchOnlyFlag tests that the watching-only flag byte stored in the database is read when the manager
+// is opened, and that a manager opened with the flag set cannot be unlocked or locked.
+func TestOpenWatchOnlyFlag(t *testing.T) {
+	t.Parallel()
 
-	privKey, err := lockedAddr.(ManagedPubKeyAddress).PrivKey()
-	require.NoError(t, err)
-	require.Equal(t, expectedExternalAddrs[0].privKey, privKey.Serialize())
+	tests := []struct {
+		name          string
+		flag          []byte
+		wantWatchOnly bool
+	}{
+		{
+			name:          "flag clear",
+			flag:          []byte{0x00},
+			wantWatchOnly: false,
+		},
+		{
+			name:          "flag set",
+			flag:          []byte{0x01},
+			wantWatchOnly: true,
+		},
+	}
 
-	_, err = scopedMgr.DeriveFromKeyPathCache(watchOnlyPath)
-	require.ErrorIs(t, err, hdkeychain.ErrNotPrivExtKey)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			teardown, db, _ := setupManager(t)
+			defer teardown()
+
+			// Store the raw flag byte and open the manager again.
+			var mgr *Manager
+			err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				mainBucket := ns.NestedReadWriteBucket(mainBucketName)
+				if err := mainBucket.Put(watchingOnlyName, test.flag); err != nil {
+					return err
+				}
+
+				var err error
+				mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
+				return err
+			})
+			require.NoError(t, err)
+			defer mgr.Close()
+
+			require.Equal(t, test.wantWatchOnly, mgr.WatchOnly())
+
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				return mgr.Unlock(ns, privPassphrase)
+			})
+			if !test.wantWatchOnly {
+				require.NoError(t, err)
+				require.False(t, mgr.IsLocked())
+				require.NoError(t, mgr.Lock())
+				return
+			}
+
+			require.True(t, IsError(err, ErrWatchingOnly), "Unlock: unexpected error: %v", err)
+			require.True(t, mgr.IsLocked())
+
+			err = mgr.Lock()
+			require.True(t, IsError(err, ErrWatchingOnly), "Lock: unexpected error: %v", err)
+		})
+	}
+}
+
+// TestOpenUnsupportedAccountType tests that opening a manager fails with ErrUnsupportedAccountType when a scope
+// holds an account row of a type other than the default one.
+func TestOpenUnsupportedAccountType(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+
+		// row is the serialized account row: <acctType><rdlen><rawdata>.
+		row []byte
+	}{
+		{
+			// Account type 1 with the raw data layout
+			// <encpubkeylen><encpubkey><masterkeyfingerprint><nextextidx><nextintidx><namelen><name>
+			// <addrschemaexists>, holding an empty public key and the name "test".
+			name: "watch-only account",
+			row: hexToBytes("01" + "19000000" + "00000000" + "00000000" + "00000000" + "00000000" +
+				"04000000" + "74657374" + "00"),
+		},
+		{
+			name: "unknown account type",
+			row:  hexToBytes("ff" + "00000000"),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			teardown, db, _ := setupManager(t)
+			defer teardown()
+
+			// Write the raw row next to the accounts Create stored.
+			const account = 1000
+			err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				scopedBucket, err := fetchWriteScopeBucket(ns, &KeyScopeBIP0086)
+				if err != nil {
+					return err
+				}
+				acctBucket := scopedBucket.NestedReadWriteBucket(acctBucketName)
+				return acctBucket.Put(uint32ToBytes(account), test.row)
+			})
+			require.NoError(t, err)
+
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				_, err := Open(ns, pubPassphrase, &chaincfg.MainNetParams)
+				return err
+			})
+			require.True(t, IsError(err, ErrUnsupportedAccountType), "unexpected error: %v", err)
+			require.ErrorContains(t, err, "account 1000 of scope m/86'")
+		})
+	}
+}
+
+// TestOpenUnsupportedAddressType tests that opening a manager fails with ErrUnsupportedAddressType when the address
+// index of the imported account holds an address row of a type other than a chained or an imported one.
+func TestOpenUnsupportedAddressType(t *testing.T) {
+	t.Parallel()
+
+	// Every row starts with <addrType><account><addTime><syncStatus><rdlen>, for the imported account.
+	const rowHeader = "ffffff7f" + "0000000000000000" + "00"
+
+	tests := []struct {
+		name string
+
+		// row is the serialized address row: <addrType><account><addTime><syncStatus><rdlen><rawdata>.
+		row []byte
+
+		// wantType is the address type the error reports, or empty if the manager is expected to open.
+		wantType string
+	}{
+		{
+			// Address type 1 with the raw data layout <encpubkeylen><encpubkey><encprivkeylen><encprivkey>.
+			name: "imported key",
+			row:  hexToBytes("01" + rowHeader + "0a000000" + "02000000" + "aabb" + "00000000"),
+		},
+		{
+			// Address type 2 with the raw data layout
+			// <witnessversion><issecretscript><encscripthashlen><encscripthash><encscriptlen><encscript>.
+			name: "taproot script",
+			row: hexToBytes("02" + rowHeader + "0e000000" + "01" + "01" + "02000000" + "aabb" +
+				"02000000" + "ccdd"),
+			wantType: "2",
+		},
+		{
+			name:     "unknown address type",
+			row:      hexToBytes("ff" + rowHeader + "00000000"),
+			wantType: "255",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			teardown, db, _ := setupManager(t)
+			defer teardown()
+
+			// Write the raw row and index it under the imported account.
+			addrHash := bytes.Repeat([]byte{0x11}, 32)
+			err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+				scopedBucket, err := fetchWriteScopeBucket(ns, &KeyScopeBIP0086)
+				if err != nil {
+					return err
+				}
+				addrBucket := scopedBucket.NestedReadWriteBucket(addrBucketName)
+				if err := addrBucket.Put(addrHash, test.row); err != nil {
+					return err
+				}
+				return putAddrAccountIndex(ns, &KeyScopeBIP0086, ImportedAddrAccount, addrHash)
+			})
+			require.NoError(t, err)
+
+			var mgr *Manager
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				var err error
+				mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
+				return err
+			})
+			if test.wantType == "" {
+				require.NoError(t, err)
+				mgr.Close()
+				return
+			}
+			require.True(t, IsError(err, ErrUnsupportedAddressType), "unexpected error: %v", err)
+			require.ErrorContains(t, err, "in the imported account of scope m/86'")
+			require.ErrorContains(t, err, "unsupported address type "+test.wantType)
+		})
+	}
 }

@@ -83,7 +83,7 @@ func constantInputSource(eligible []wtxmgr.Credit) txauthor.InputSource {
 	}
 }
 
-// secretSource is an implementation of txauthor.SecretSource for the wallet's
+// secretSource is an implementation of txauthor.SecretsSource for the wallet's
 // address manager.
 type secretSource struct {
 	*waddrmgr.Manager
@@ -109,27 +109,12 @@ func (s secretSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool, err
 	return privKey, ma.Compressed(), nil
 }
 
-func (s secretSource) GetScript(addr btcutil.Address) ([]byte, error) {
-	ma, err := s.Address(s.addrmgrNs, addr)
-	if err != nil {
-		return nil, err
-	}
-
-	msa, ok := ma.(waddrmgr.ManagedScriptAddress)
-	if !ok {
-		e := fmt.Errorf("managed address type for %v is `%T` but "+
-			"want waddrmgr.ManagedScriptAddress", addr, ma)
-		return nil, e
-	}
-	return msa.Script()
-}
-
 // txToOutputs creates a signed transaction which includes each output from
 // outputs. Previous outputs to redeem are chosen from the passed account's
 // UTXO set and minconf policy. An additional output may be added to return
 // change to the wallet. This output will have an address generated from the
 // given key scope and account. If a key scope is not specified, the address
-// will always be generated from the P2WKH key scope. An appropriate fee is
+// will always be generated from the BIP0086 key scope. An appropriate fee is
 // included based on the wallet's current relay fee. The wallet must be
 // unlocked to create the transaction.
 //
@@ -279,10 +264,8 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 		// private key information stored, so we'll skip signing such.
 		var watchOnly bool
 		if coinSelectKeyScope == nil {
-			// If a key scope wasn't specified, then coin selection
-			// was performed from the default wallet accounts
-			// (NP2WKH, P2WKH, P2TR), so any key scope provided
-			// doesn't impact the result of this call.
+			// If a key scope wasn't specified, then coin selection covered the account number in every key
+			// scope, and the default BIP0086 scope answers for the account.
 			watchOnly, err = w.Manager.IsWatchOnlyAccount(
 				addrmgrNs, waddrmgr.KeyScopeBIP0086, account,
 			)
@@ -308,15 +291,6 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 			if err != nil {
 				return err
 			}
-		}
-
-		if tx.ChangeIndex >= 0 && account == waddrmgr.ImportedAddrAccount {
-			changeAmount := btcutil.Amount(
-				tx.Tx.TxOut[tx.ChangeIndex].Value,
-			)
-			log.Warnf("Spend from imported account produced "+
-				"change: moving %v from imported account into "+
-				"default account.", changeAmount)
 		}
 
 		// Finally, we'll request the backend to notify us of the
@@ -434,7 +408,7 @@ func inputYieldsPositively(credit *wire.TxOut,
 // source that returns change addresses from said address manager. The change
 // addresses will come from the specified key scope and account, unless a key
 // scope is not specified. In that case, change addresses will always come from
-// the P2WKH key scope.
+// the BIP0086 key scope.
 func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx,
 	changeKeyScope *waddrmgr.KeyScope, account uint32) (
 	walletdb.ReadWriteBucket, *txauthor.ChangeSource, error) {
@@ -449,27 +423,11 @@ func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx,
 		return nil, nil, fmt.Errorf("unsupported address type: %v", addrType)
 	}
 
-	// It's possible for the account to have an address schema override, so
-	// prefer that if it exists.
 	addrmgrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
 
 	newChangeScript := func() ([]byte, error) {
-		// Derive the change output script. As a hack to allow spending
-		// from the imported account, change addresses are created from
-		// account 0.
-		var (
-			changeAddr btcutil.Address
-			err        error
-		)
-		if account == waddrmgr.ImportedAddrAccount {
-			changeAddr, err = w.newChangeAddress(
-				addrmgrNs, 0, *changeKeyScope,
-			)
-		} else {
-			changeAddr, err = w.newChangeAddress(
-				addrmgrNs, account, *changeKeyScope,
-			)
-		}
+		// Derive the change output script.
+		changeAddr, err := w.newChangeAddress(addrmgrNs, account, *changeKeyScope)
 		if err != nil {
 			return nil, err
 		}

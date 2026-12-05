@@ -8,7 +8,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/snacl"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
-	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
 
 // defaultDBTimeout specifies the timeout value when opening the wallet
@@ -63,44 +62,6 @@ func testWalletWithParams(t *testing.T, params *chaincfg.Params) (*Wallet, func(
 	w.chainClient = chainClient
 	if err := w.Unlock(privPass, time.After(10*time.Minute)); err != nil {
 		t.Fatalf("unable to unlock wallet: %v", err)
-	}
-
-	return w, func() {}
-}
-
-// testWalletWatchingOnly creates a test watch only wallet and unlocks it.
-func testWalletWatchingOnly(t *testing.T) (*Wallet, func()) {
-	t.Cleanup(useFastScrypt())
-	// Set up a wallet.
-	dir := t.TempDir()
-
-	pubPass := []byte("hello")
-	loader := NewLoader(
-		&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250,
-		WithWalletSyncRetryInterval(10*time.Millisecond),
-	)
-	w, err := loader.CreateNewWatchingOnlyWallet(pubPass, time.Now())
-	if err != nil {
-		t.Fatalf("unable to create wallet: %v", err)
-	}
-	chainClient := &mockChainClient{}
-	w.chainClient = chainClient
-
-	err = walletdb.Update(w.Database(), func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		for scope, schema := range waddrmgr.ScopeAddrMap {
-			_, err := w.Manager.NewScopedKeyManager(
-				ns, scope, schema,
-			)
-			if err != nil {
-				return err
-			}
-		}
-
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("unable to create default scopes: %v", err)
 	}
 
 	return w, func() {}

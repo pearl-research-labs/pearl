@@ -34,10 +34,6 @@ class WalletRpcMethods {
     return this.rpc.call<string[]>('getaddressesbyaccount', [account]);
   }
 
-  importPrivateKey(privateKey: string, label: string = '', rescan: boolean = false) {
-    return this.rpc.call<void>('importprivkey', [privateKey, label, rescan]);
-  }
-
   getNewAddress(account: string = 'default') {
     return this.rpc.call<string>('getnewaddress', [account]);
   }

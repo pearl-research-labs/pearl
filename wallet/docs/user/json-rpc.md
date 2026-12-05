@@ -67,12 +67,15 @@ These handlers run only when the chain backend is a pearld RPC client. With
 - `help` (once a chain client is connected; a pearld client is required for the chain-aware help text)
 - `listsinceblock`
 - `sendfrom`
-- `signrawtransaction`
 
-Any method Oyster does not implement itself is forwarded to pearld on that
-same connection. Forwarding has the same requirement. `sendrawtransaction`
-is one of those forwarded methods: Oyster does not implement it, and it is
-not available in SPV mode.
+A method that Oyster does not implement and that is not a wallet method is
+forwarded to pearld on that same connection. Forwarding has the same
+requirement. `sendrawtransaction` is one of those forwarded methods: Oyster
+does not implement it, and it is not available in SPV mode.
+
+A wallet method that Oyster does not implement is never forwarded. It returns
+`Method not found` (-32601) in every mode. `importprivkey` is one of them: a
+wallet is created or restored from its seed only.
 
 ## Methods
 
@@ -87,8 +90,6 @@ Parameter and result details come from `help` with the method name.
 - `getaddressesbyaccount`
 - `getnewaddress`
 - `getrawchangeaddress`
-- `importprivkey`
-- `keypoolrefill`
 - `renameaccount`
 - `validateaddress`
 
@@ -116,7 +117,13 @@ name does not.
 - `lockunspent`
 - `sendmany`
 - `sendtoaddress`
-- `settxfee`
+
+Keys imported with earlier releases are not supported. The wallet ignores
+them: it has no `imported` account, does not watch their addresses, and does
+not count or spend coins on them. Earlier payments to them stay in the
+transaction history. The keys stay in `wallet.db`. To get such a key, run
+oyster v1.6.0 on a copy of the wallet directory, unlock the wallet with
+`walletpassphrase`, and use `dumpprivkey`.
 
 ### Chain
 
@@ -156,25 +163,6 @@ policy below.
 
 - `stop` shuts the oyster process down. It is not a wallet method; an
   authorized client may call it on POST or the websocket.
-
-## Unimplemented
-
-These names are recognized and return "Method unimplemented":
-
-- `backupwallet`
-- `dumpwallet`
-- `getwalletinfo`
-- `importwallet`
-- `listaddressgroupings`
-
-## Unsupported
-
-These Bitcoin Core methods do not fit Oyster's wallet and return
-"Request unsupported by Oyster":
-
-- `encryptwallet` (wallets are created encrypted)
-- `move`
-- `setaccount`
 
 ## Stability
 

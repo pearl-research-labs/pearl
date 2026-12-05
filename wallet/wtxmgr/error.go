@@ -93,10 +93,3 @@ func (e Error) Unwrap() error {
 func storeError(c ErrorCode, desc string, err error) Error {
 	return Error{Code: c, Desc: desc, Err: err}
 }
-
-// IsNoExists returns whether an error is a Error with the ErrNoExists error
-// code.
-func IsNoExists(err error) bool {
-	serr, ok := err.(Error)
-	return ok && serr.Code == ErrNoExists
-}
