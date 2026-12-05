@@ -28,8 +28,8 @@ for its exact location — point them at the built `oyster`, or pass
 - **Send** — guided flow with address/amount validation, a review step, and automatic unlock prompting; the fee rate
   defaults to the network's minimum relay fee (0.00001 PRL/kB). Under SPV, an offline send is rejected before signing.
   Once a payment is stored, the daemon returns its txid and keeps it pending even if peers reject it or do not request
-  it. A send from the `imported` account, which holds keys imported with earlier oyster releases, returns its change to
-  the `default` account.
+  it. The `imported` account, which holds keys imported with earlier oyster releases, is deprecated: send its funds to
+  an address of the `default` account. A send from it returns its change to the `default` account.
 - **Receive** — fresh or current addresses, rendered with a scannable QR code.
 - **Transactions** — paged history browser, newest first, with page filtering
   and a full detail view. Pages are sized to the terminal, so the **Older** and

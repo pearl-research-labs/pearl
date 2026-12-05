@@ -118,9 +118,12 @@ name does not.
 - `sendmany`
 - `sendtoaddress`
 
-The `imported` account holds private keys imported with earlier releases.
-`sendfrom` and `sendmany` can send from it; change goes to the `default`
-account. `dumpprivkey` exports such a key.
+The `imported` account is deprecated. It holds private keys imported with
+earlier releases, and no key can be added to it. Move its funds to the
+`default` account: `sendfrom` and `sendmany` can send from it, and change
+goes to the `default` account. `dumpprivkey` exports such a key. Do not
+receive on an imported address: a payment that confirms while the wallet is
+stopped is not found.
 
 ### Chain
 
