@@ -10,6 +10,7 @@ import tempfile
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pearl_gateway import metrics
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob, MiningPausedError
 from pearl_gateway.config import MinerRpcConfig
@@ -287,6 +288,23 @@ class TestMinerRpcServerJsonRpc:
     def mock_client(self):
         """Create a mock ClientInfo for testing."""
         return ClientInfo(client_id=0, writer=MagicMock())
+
+    async def test_increment_inner_hash_counter(self, server, mock_client):
+        """Reported inner hashes land in the Prometheus counter, in TH."""
+        before = metrics.total_hash_count._value.get()
+
+        def request(params):
+            return json.dumps(
+                {"jsonrpc": "2.0", "method": "incrementInnerHashCounter", "params": params, "id": 7}
+            )
+
+        response = await server._process_request(request({"amount": 3 * 10**12}), mock_client)
+        assert response["result"] == "reported"
+        assert metrics.total_hash_count._value.get() == pytest.approx(before + 3)
+
+        response = await server._process_request(request({"amount": -1}), mock_client)
+        assert response["error"]["code"] == -32602
+        assert metrics.total_hash_count._value.get() == pytest.approx(before + 3)
 
     async def test_valid_get_mining_info_request(self, server, sample_mining_job, mock_client):
         """Test valid getMiningInfo JSON-RPC request."""

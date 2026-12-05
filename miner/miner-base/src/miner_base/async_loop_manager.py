@@ -72,6 +72,11 @@ class AsyncLoopManager:
         # Counter for submitted blocks
         self.blocks_submitted = 0
 
+        # Inner hashes done but not yet reported to the gateway. Incremented from
+        # inference threads, drained by the async loop.
+        self._unreported_hashes = 0
+        self._hash_lock = threading.Lock()
+
         # Tracks CUDA events that have been scheduled but not yet fully processed
         # (i.e. the callback hasn't fired yet). Used by wait_until_done_submitting_blocks
         # to avoid returning before in-flight events have a chance to call handle_submit_block.
@@ -180,6 +185,24 @@ class AsyncLoopManager:
     def register_mining_job_changed_callback(self, callback: Callable[[], None]) -> None:
         self._mining_job_changed_callbacks.append(callback)
 
+    def increment_inner_hashes(self, count: int) -> None:
+        """Count inner hashes for the next report to the gateway."""
+        with self._hash_lock:
+            self._unreported_hashes += count
+
+    async def _report_inner_hashes(self) -> None:
+        with self._hash_lock:
+            amount, self._unreported_hashes = self._unreported_hashes, 0
+        if amount <= 0:
+            return
+        try:
+            await asyncio.to_thread(self._client.increment_inner_hash_counter, amount)
+        except Exception:
+            # Keep the count for the next attempt.
+            with self._hash_lock:
+                self._unreported_hashes += amount
+            _LOGGER.exception("Failed to report inner hashes")
+
     def _run_async_loop(self) -> None:
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
@@ -220,6 +243,7 @@ class AsyncLoopManager:
                 self._mining_job = new_mining_job
             except Exception:
                 _LOGGER.exception("Failed to get mining info")
+            await self._report_inner_hashes()
             await asyncio.sleep(1.0)  # Update every second
 
     async def _process_cuda_events_loop(self) -> None:

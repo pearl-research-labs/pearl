@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any
 from miner_utils import get_logger
 from pearl_mining import PlainProof, check_cert_version_eligible
 
+from pearl_gateway import metrics
 from pearl_gateway.comm.dataclasses import BlockTemplate
 from pearl_gateway.pearl_client import PearlNodeClient
 from pearl_gateway.proof_generator import ProofGenerator
@@ -73,14 +74,17 @@ class SubmissionService:
 
             # Submit to the Pearl node
             self.submitted_blocks += 1
+            metrics.blocks_submitted.inc()
             result = await self.pearl_client.submit_block(block.serialize().hex())
             # Update counters based on result
             if result == "accepted":
                 self.accepted_blocks += 1
+                metrics.blocks_accepted.inc()
                 self.submission_log.add(template.header.serialize_without_proof_commitment())
                 logger.info("Block accepted by node!")
             else:
                 self.rejected_blocks += 1
+                metrics.blocks_rejected.inc()
                 logger.warning(f"Block rejected: {result}")
 
             # Return result to miner
@@ -140,6 +144,7 @@ class PoolSubmissionService(SubmissionService):
                 return {"status": "skipped: stale job"}
 
             self.submitted_blocks += 1
+            metrics.blocks_submitted.inc()
             accepted = await self.pool_client.submit_zk_cert(
                 job_id=template.job_id,
                 ntime_hex=f"{template.header.timestamp:08x}",
@@ -151,9 +156,11 @@ class PoolSubmissionService(SubmissionService):
 
             if accepted:
                 self.accepted_blocks += 1
+                metrics.blocks_accepted.inc()
                 logger.info("Share accepted by pool")
                 return {"status": "accepted"}
             self.rejected_blocks += 1
+            metrics.blocks_rejected.inc()
             logger.warning("Share rejected by pool")
             return {"status": "rejected"}
 
