@@ -171,8 +171,7 @@ test('renderer index.html enforces strict CSP without unsafe-eval, inline script
   for (const file of htmlFiles) {
     if (!fs.existsSync(file)) continue;
     const html = fs.readFileSync(file, 'utf8');
-    assert.equal(html.includes('fonts.googleapis.com'), false, `${file} must not reference fonts.googleapis.com`);
-    assert.equal(html.includes('fonts.gstatic.com'), false, `${file} must not reference fonts.gstatic.com`);
+    assert.doesNotMatch(html, /https?:\/\//i, `${file} must not reference external HTTP(S) origins`);
     assert.equal(html.includes("'unsafe-eval'"), false, `${file} must not allow unsafe-eval`);
 
     const cspMatch = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
