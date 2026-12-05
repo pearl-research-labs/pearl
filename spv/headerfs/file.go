@@ -3,7 +3,6 @@ package headerfs
 import (
 	"bytes"
 	"fmt"
-	"io"
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -17,12 +16,14 @@ type ErrHeaderNotFound struct {
 
 // appendRaw appends a new raw header to the end of the flat file.
 func (h *headerStore) appendRaw(header []byte) error {
-	// Get current file position before writing. We'll use this position to
-	// revert to if the write fails partially.
-	currentPos, err := h.file.Seek(0, io.SeekCurrent)
+	// Get the current file size before writing. We'll use this size to revert to if the write fails partially. We can't
+	// use the file offset for this, as the file is opened with O_APPEND, so the offset is zero right after open and
+	// only advances on a successful write.
+	fileInfo, err := h.file.Stat()
 	if err != nil {
 		return err
 	}
+	currentPos := fileInfo.Size()
 
 	n, err := h.file.Write(header)
 	if err != nil {
@@ -30,7 +31,8 @@ func (h *headerStore) appendRaw(header []byte) error {
 		// truncate the file back to its original size to maintain
 		// consistency. This removes the partial/corrupt header.
 		if n > 0 {
-			truncErr := h.file.Truncate(currentPos)
+			// Windows cannot truncate a handle opened for append.
+			truncErr := h.truncateToSize(currentPos)
 			if truncErr != nil {
 				return fmt.Errorf("failed to write header "+
 					"type %s: partial write (%d bytes), "+
