@@ -36,6 +36,7 @@ jobs:
               - 'coredns-dnsseed/**'
               - 'zk-pow/**'
               - 'plonky2/**'
+              - 'xmss/**'
               - 'Taskfile.yml'
               - 'go.mod'
               - '.github/workflows/blockchain_ci.yml'
