@@ -5,7 +5,17 @@ import fs from 'fs';
 import path from 'path';
 import { WalletService } from './wallet-service/wallet-service';
 import { getCurrentNetworkConfig } from '../config/network-config';
-import { removeSetupFile, setupFileGeneration, untrackSetupFile, writeSetupFile } from './setup-file';
+import {
+  removeRpcConfigFile,
+  removeSetupFile,
+  rpcConfigFileGeneration,
+  setupFileGeneration,
+  untrackRpcConfigFile,
+  untrackSetupFile,
+  writeRpcConfigFile,
+  writeSetupFile,
+} from './setup-file';
+import { assertPathContained } from './wallet-paths';
 import { shutdownProcess } from './process-shutdown';
 
 // Oyster exits within moments of being asked to, unless the wallet is in the middle of a recovery batch.
@@ -38,6 +48,7 @@ const binaryNameMap: Record<string, Record<string, string>> = {
 
 interface WalletProcessConfig {
   dataDir: string;
+  baseWalletDir?: string;
   rpcUser: string;
   rpcPassword: string;
   peerAddress?: string;
@@ -50,6 +61,7 @@ class WalletProcess {
   private process: ChildProcess | null = null;
   private setupChild: ChildProcess | null = null;
   private setupFile: string | null = null;
+  private setupRpcConfigFile: string | null = null;
   private isProcessRunning = false;
   // Incremented by stop() so an in-flight start() cannot spawn or mark running after stop() was requested.
   private startGeneration = 0;
@@ -60,6 +72,13 @@ class WalletProcess {
     private readonly config: WalletProcessConfig,
     private readonly walletService: WalletService
   ) {}
+
+  private assertDataDirContained(): string {
+    if (this.config.baseWalletDir) {
+      return assertPathContained(this.config.baseWalletDir, this.config.dataDir);
+    }
+    return path.resolve(this.config.dataDir);
+  }
 
   isRunning() {
     return this.isProcessRunning;
@@ -102,13 +121,12 @@ class WalletProcess {
     return binaryPath;
   }
 
-  getWalletArgs(): string[] {
+  getWalletArgs(configFilePath: string): string[] {
     const networkConfig = getCurrentNetworkConfig();
     const args = [
       '--usespv',
       `--appdata=${this.config.dataDir}`,
-      `--username=${this.config.rpcUser}`,
-      `--password=${this.config.rpcPassword}`,
+      `--configfile=${configFilePath}`,
       `--rpclisten=127.0.0.1:${networkConfig.rpcPort}`,
       '--noservertls',
     ];
@@ -140,13 +158,14 @@ class WalletProcess {
     const binaryPath = this.getBinaryPath();
 
     try {
+      const safeDataDir = this.assertDataDirContained();
       const networkConfig = getCurrentNetworkConfig();
-      const networkDir = path.join(this.config.dataDir, networkConfig.dataSubdir);
+      const networkDir = assertPathContained(safeDataDir, path.join(safeDataDir, networkConfig.dataSubdir));
       if (fs.existsSync(networkDir)) {
         fs.rmSync(networkDir, { recursive: true, force: true });
       }
 
-      const walletDbPath = path.join(this.config.dataDir, 'wallet.db');
+      const walletDbPath = assertPathContained(safeDataDir, path.join(safeDataDir, 'wallet.db'));
       if (fs.existsSync(walletDbPath)) {
         fs.unlinkSync(walletDbPath);
       }
@@ -158,14 +177,29 @@ class WalletProcess {
         bday: isImport ? '1724644369' : undefined,
       };
 
-      const walletConfigFile = writeSetupFile(this.config.dataDir, JSON.stringify(walletConfig, null, 2));
+      const walletConfigFile = writeSetupFile(safeDataDir, JSON.stringify(walletConfig, null, 2));
       const setupGeneration = setupFileGeneration(walletConfigFile);
+      let rpcConfigFile: string;
+      let rpcConfigGeneration: number;
+      try {
+        rpcConfigFile = writeRpcConfigFile(safeDataDir, this.config.rpcUser, this.config.rpcPassword);
+        rpcConfigGeneration = rpcConfigFileGeneration(rpcConfigFile);
+      } catch (error) {
+        removeSetupFile(walletConfigFile, setupGeneration);
+        throw error;
+      }
 
       return new Promise<
         { success: true; message: string; seed?: string } | { success: false; error: string }
       >(resolve => {
+        const cleanup = () => {
+          // Ignore a close that arrives after a retry has rewritten these paths.
+          removeSetupFile(walletConfigFile, setupGeneration);
+          removeRpcConfigFile(rpcConfigFile, rpcConfigGeneration);
+        };
+
         try {
-          const args = this.getWalletArgs();
+          const args = this.getWalletArgs(rpcConfigFile);
           args.push(`--createfromfile=${walletConfigFile}`);
 
           const childProcess = spawn(binaryPath, args, {
@@ -173,6 +207,7 @@ class WalletProcess {
           });
           this.setupChild = childProcess;
           this.setupFile = walletConfigFile;
+          this.setupRpcConfigFile = rpcConfigFile;
 
           let output = '';
           let errorOutput = '';
@@ -194,11 +229,6 @@ class WalletProcess {
           childProcess.stderr?.on('data', data => {
             errorOutput += data.toString();
           });
-
-          const cleanup = () => {
-            // Ignore a close that arrives after a retry has rewritten this path.
-            removeSetupFile(walletConfigFile, setupGeneration);
-          };
 
           const setupTimer = setTimeout(() => {
             if (!hasResolved) {
@@ -228,6 +258,7 @@ class WalletProcess {
             if (this.setupChild === childProcess) {
               this.setupChild = null;
               this.setupFile = null;
+              this.setupRpcConfigFile = null;
             }
             cleanup();
 
@@ -261,9 +292,12 @@ class WalletProcess {
             clearTimeout(setupTimer);
             // A failed kill emits 'error' while the child is still alive. Wiping
             // here would publish zeros to a process that has not read the file.
-            // Spawn failures already have an exit code; their close handler also
-            // removes the file.
-            if (childProcess.exitCode !== null || childProcess.signalCode !== null) {
+            // Spawn failures have pid === undefined or an exit/signal code.
+            if (
+              childProcess.pid === undefined ||
+              childProcess.exitCode !== null ||
+              childProcess.signalCode !== null
+            ) {
               cleanup();
             }
 
@@ -273,7 +307,7 @@ class WalletProcess {
             }
           });
         } catch (error) {
-          removeSetupFile(walletConfigFile);
+          cleanup();
           const errorMessage = error instanceof Error ? error.message : 'Unknown error';
           resolve({ success: false, error: errorMessage });
         }
@@ -320,13 +354,25 @@ class WalletProcess {
 
   private spawnAndWaitForReady(binaryPath: string, generation: number): Promise<StartResult> {
     return new Promise<StartResult>((resolve, reject) => {
+      let rpcConfigFile: string | null = null;
+      let rpcConfigGeneration = 0;
+      const cleanupRpcConfig = () => {
+        if (rpcConfigFile) {
+          removeRpcConfigFile(rpcConfigFile, rpcConfigGeneration);
+        }
+      };
+
       try {
         if (generation !== this.startGeneration) {
           resolve({ success: false, message: 'Wallet start cancelled' });
           return;
         }
 
-        const proc = spawn(binaryPath, this.getWalletArgs(), {
+        const safeDataDir = this.assertDataDirContained();
+        rpcConfigFile = writeRpcConfigFile(safeDataDir, this.config.rpcUser, this.config.rpcPassword);
+        rpcConfigGeneration = rpcConfigFileGeneration(rpcConfigFile);
+
+        const proc = spawn(binaryPath, this.getWalletArgs(rpcConfigFile), {
           stdio: ['ignore', 'pipe', 'pipe'],
         });
         this.process = proc;
@@ -343,7 +389,7 @@ class WalletProcess {
           console.log(`error with data: ${data}`);
         });
 
-        const cleanup = () => {
+        const cleanupTimers = () => {
           clearInterval(pollInterval);
           clearTimeout(timeoutTimer);
         };
@@ -351,14 +397,14 @@ class WalletProcess {
         const settleResolve = (result: StartResult) => {
           if (isSettled) return;
           isSettled = true;
-          cleanup();
+          cleanupTimers();
           resolve(result);
         };
 
         const settleReject = (error: Error) => {
           if (isSettled) return;
           isSettled = true;
-          cleanup();
+          cleanupTimers();
           reject(error);
         };
 
@@ -398,6 +444,9 @@ class WalletProcess {
             this.isProcessRunning = false;
             this.process = null;
           }
+          if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) {
+            cleanupRpcConfig();
+          }
           settleReject(new Error(`Failed to start wallet: ${error.message}`));
         });
 
@@ -406,13 +455,19 @@ class WalletProcess {
             this.isProcessRunning = false;
             this.process = null;
           }
+          cleanupRpcConfig();
           if (generation !== this.startGeneration) {
             settleResolve({ success: false, message: 'Wallet start cancelled' });
           } else {
             settleReject(new Error('Wallet process exited before it was ready'));
           }
         });
+
+        proc.on('close', () => {
+          cleanupRpcConfig();
+        });
       } catch (error) {
+        cleanupRpcConfig();
         reject(error);
       }
     });
@@ -423,10 +478,12 @@ class WalletProcess {
     if (!child || child.exitCode !== null || child.signalCode !== null) {
       this.setupChild = null;
       this.setupFile = null;
+      this.setupRpcConfigFile = null;
       return;
     }
 
     const file = this.setupFile;
+    const rpcFile = this.setupRpcConfigFile;
     await new Promise<void>(resolve => {
       let settled = false;
       let killTimer: NodeJS.Timeout | undefined;
@@ -438,14 +495,20 @@ class WalletProcess {
         settled = true;
         clearTimeout(killTimer);
         clearTimeout(giveUpTimer);
-        if (giveUp && file && child.exitCode === null && child.signalCode === null) {
-          // Quit is proceeding and the child is still alive. Drop the path so
-          // will-quit does not zero a file oyster may still read.
-          untrackSetupFile(file);
+        if (giveUp && child.exitCode === null && child.signalCode === null) {
+          // Quit is proceeding and the child is still alive. Drop the paths so
+          // will-quit does not zero files oyster may still read.
+          if (file) {
+            untrackSetupFile(file);
+          }
+          if (rpcFile) {
+            untrackRpcConfigFile(rpcFile);
+          }
         }
         if (this.setupChild === child) {
           this.setupChild = null;
           this.setupFile = null;
+          this.setupRpcConfigFile = null;
         }
         resolve();
       };
@@ -480,7 +543,7 @@ class WalletProcess {
     }
 
     const promise = (async () => {
-      // Stop any create/import child before will-quit wipes wallet-setup.json.
+      // Stop any create/import child before will-quit wipes secret files.
       await this.stopSetupChild();
 
       // Unready daemons still hold the wallet DB and RPC port, so stop by handle rather than isProcessRunning.

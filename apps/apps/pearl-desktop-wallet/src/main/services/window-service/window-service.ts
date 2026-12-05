@@ -5,7 +5,6 @@ import {
   MessageBoxOptions,
   OpenDialogOptions,
   SaveDialogOptions,
-  shell,
 } from 'electron';
 import {WindowApi} from '../../../types/app-bridge.ts';
 
@@ -51,12 +50,6 @@ class WindowService implements WindowApi {
   showSaveDialog(options: SaveDialogOptions) {
     return dialog.showSaveDialog(this.mainWindow, options);
   }
-
-  openExternal(url: string) {
-    shell.openExternal(url);
-  }
-  //   platform: process.platform;
-  //   isElectron: true;
 }
 
 export {WindowService};

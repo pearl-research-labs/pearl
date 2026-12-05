@@ -25,7 +25,13 @@ export function loadSource(mocks = {}) {
       }
       return createRequire(filename)(request);
     };
-    new Function('require', 'module', 'exports', outputText)(require, module, module.exports);
+    new Function('require', 'module', 'exports', '__filename', '__dirname', outputText)(
+      require,
+      module,
+      module.exports,
+      filename,
+      dirname(filename)
+    );
     return module.exports;
   };
   return path => load(resolve(appDir, path));
