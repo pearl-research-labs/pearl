@@ -37,7 +37,7 @@ func (w *Wallet) handleChainNotifications() {
 		height int32) error {
 		// TODO(aakselrod): There's a race condition here, which
 		// happens when a reorg occurs between the
-		// rescanProgress notification and the last GetBlockHash
+		// RescanProgress notification and the last GetBlockHash
 		// call. The solution when using pearld is to make pearld
 		// send blockconnected notifications with each block
 		// the way Neutrino does, and get rid of the loop. The
@@ -185,25 +185,17 @@ func (w *Wallet) handleChainNotifications() {
 				}
 				notificationName = "filtered block connected"
 
-			// The following require some database maintenance, but also
-			// need to be reported to the wallet's rescan goroutine.
 			case *chain.RescanProgress:
 				err = catchUpHashes(w, chainClient, n.Height)
 				notificationName = "rescan progress"
-				select {
-				case w.rescanNotifications <- n:
-				case <-w.quitChan():
-					return
-				}
+				log.Infof("Rescanned through block %v (height %d)", n.Hash, n.Height)
 			case *chain.RescanFinished:
 				err = catchUpHashes(w, chainClient, n.Height)
 				notificationName = "rescan finished"
 				w.SetChainSynced(true)
-				select {
-				case w.rescanNotifications <- n:
-				case <-w.quitChan():
-					return
-				}
+				log.Infof("Finished rescan (synced to block %s, height %d)", n.Hash, n.Height)
+
+				go w.resendUnminedTxsAfterRescan()
 			}
 			if err != nil {
 				// If we received a block connected notification

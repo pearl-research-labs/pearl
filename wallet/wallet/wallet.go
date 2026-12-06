@@ -100,15 +100,6 @@ type Wallet struct {
 	recovering     atomic.Value
 	recoveryWindow uint32
 
-	// Channels for rescan processing.  Requests are added and merged with
-	// any waiting requests, before being sent to another goroutine to
-	// call the rescan RPC.
-	rescanAddJob        chan *RescanJob
-	rescanBatch         chan *rescanBatch
-	rescanNotifications chan interface{} // From chain server
-	rescanProgress      chan *RescanProgressMsg
-	rescanFinished      chan *RescanFinishedMsg
-
 	// Channel for transaction creation requests.
 	createTxRequests chan createTxRequest
 
@@ -191,15 +182,11 @@ func (w *Wallet) SynchronizeRPC(chainClient chain.Interface) {
 
 	w.chainClientLock.Unlock()
 
-	// TODO: It would be preferable to either run these goroutines
-	// separately from the wallet (use wallet mutator functions to
-	// make changes from the RPC client) and not have to stop and
-	// restart them each time the client disconnects and reconnets.
-	w.wg.Add(4)
+	// TODO: It would be preferable to run this goroutine separately from the wallet (use wallet mutator functions to
+	// make changes from the RPC client) and not have to stop and restart it each time the client disconnects and
+	// reconnects.
+	w.wg.Add(1)
 	go w.handleChainNotifications()
-	go w.rescanBatchHandler()
-	go w.rescanProgressHandler()
-	go w.rescanRPCHandler()
 }
 
 // requireChainClient marks that a wallet method can only be completed when the
@@ -442,7 +429,27 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		return err
 	}
 
-	return w.rescanWithTarget(addrs, unspent, nil)
+	outpoints := make(map[wire.OutPoint]btcutil.Address, len(unspent))
+	for _, output := range unspent {
+		_, outputAddrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript, w.chainParams)
+		if err != nil {
+			return err
+		}
+
+		outpoints[output.OutPoint] = outputAddrs[0]
+	}
+
+	// The rescan starts at the manager's sync tip. The RescanProgress and RescanFinished notifications it produces
+	// are handled by handleChainNotifications once this call returns.
+	startStamp := w.Manager.SyncedTo()
+	log.Infof("Started rescan from block %v (height %d) for %d addrs, %d outpoints", startStamp.Hash,
+		startStamp.Height, len(addrs), len(outpoints))
+
+	err = chainClient.Rescan(&startStamp.Hash, addrs, outpoints)
+	if err != nil {
+		log.Errorf("Rescan for %d addrs, %d outpoints failed: %v", len(addrs), len(outpoints), err)
+	}
+	return err
 }
 
 // rollbackToChain compares the blocks the wallet has previously seen against
@@ -2377,6 +2384,18 @@ func (w *Wallet) LockedOutpoints() []btcjson.TransactionInput {
 	return locked
 }
 
+// resendUnminedTxsAfterRescan refills a full node's mempool, which forgets pending transactions across restarts. Under
+// SPV there is no mempool to refill and every announcement is the user's explicit call (rebroadcasttransaction), so
+// nothing is resent there.
+func (w *Wallet) resendUnminedTxsAfterRescan() {
+	chainClient := w.ChainClient()
+	if chainClient == nil || chainClient.BackEnd() == "neutrino" {
+		return
+	}
+
+	w.resendUnminedTxs()
+}
+
 // resendUnminedTxs iterates through all transactions that spend from wallet credits that are not known to have been
 // mined into a block, and attempts to send each to the chain server for relay.
 func (w *Wallet) resendUnminedTxs() {
@@ -3095,26 +3114,21 @@ func OpenWithRetry(db walletdb.DB, pubPass []byte, params *chaincfg.Params,
 	log.Infof("Opened wallet") // TODO: log balance? last sync height?
 
 	w := &Wallet{
-		publicPassphrase:    pubPass,
-		db:                  db,
-		Manager:             addrMgr,
-		TxStore:             txMgr,
-		lockedOutpoints:     map[wire.OutPoint]struct{}{},
-		recoveryWindow:      recoveryWindow,
-		rescanAddJob:        make(chan *RescanJob),
-		rescanBatch:         make(chan *rescanBatch),
-		rescanNotifications: make(chan interface{}),
-		rescanProgress:      make(chan *RescanProgressMsg),
-		rescanFinished:      make(chan *RescanFinishedMsg),
-		createTxRequests:    make(chan createTxRequest),
-		unlockRequests:      make(chan unlockRequest),
-		lockRequests:        make(chan struct{}),
-		holdUnlockRequests:  make(chan chan heldUnlock),
-		lockState:           make(chan bool),
-		changePassphrase:    make(chan changePassphraseRequest),
-		chainParams:         params,
-		quit:                make(chan struct{}),
-		syncRetryInterval:   syncRetryInterval,
+		publicPassphrase:   pubPass,
+		db:                 db,
+		Manager:            addrMgr,
+		TxStore:            txMgr,
+		lockedOutpoints:    map[wire.OutPoint]struct{}{},
+		recoveryWindow:     recoveryWindow,
+		createTxRequests:   make(chan createTxRequest),
+		unlockRequests:     make(chan unlockRequest),
+		lockRequests:       make(chan struct{}),
+		holdUnlockRequests: make(chan chan heldUnlock),
+		lockState:          make(chan bool),
+		changePassphrase:   make(chan changePassphraseRequest),
+		chainParams:        params,
+		quit:               make(chan struct{}),
+		syncRetryInterval:  syncRetryInterval,
 	}
 
 	return w, nil
