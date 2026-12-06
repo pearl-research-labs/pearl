@@ -198,7 +198,7 @@ func (w *Wallet) requireChainClient() (chain.Interface, error) {
 	chainClient := w.chainClient
 	w.chainClientLock.Unlock()
 	if chainClient == nil {
-		return nil, errors.New("blockchain RPC is inactive")
+		return nil, errors.New("wallet is not connected to a chain backend")
 	}
 	return chainClient, nil
 }

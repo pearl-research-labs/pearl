@@ -381,7 +381,10 @@ func TestSendFromWithAnyChainClient(t *testing.T) {
 		addr, err := createTaprootAddress(pubKey, &chaincfg.SimNetParams)
 		require.NoError(t, err)
 
-		want := &btcjson.RPCError{Code: btcjson.ErrRPCInternal.Code, Message: "blockchain RPC is inactive"}
+		want := &btcjson.RPCError{
+			Code:    btcjson.ErrRPCInternal.Code,
+			Message: "wallet is not connected to a chain backend",
+		}
 
 		resp, rpcErr := callHandler(t, w, "sendfrom", defaultAccountName, addr.EncodeAddress(), 1, 0)
 		require.Nil(t, resp)
