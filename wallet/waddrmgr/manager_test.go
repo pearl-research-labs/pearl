@@ -1645,18 +1645,6 @@ func TestManagedAddressValidation(t *testing.T) {
 			},
 			expectedErr: ErrAddrMismatch,
 		},
-		{
-			// In this final case, we'll have the signature generator
-			// return a signature that's actually invalid for the public
-			// key.
-			name: "wrong priv key",
-			mutator: func(addr *managedAddress) {
-				// To trigger an invalid private key, we'll
-				// modify the internal decrypted private key.
-				addr.privKeyCT[0] ^= 0x01
-			},
-			expectedErr: ErrInvalidSignature,
-		},
 	}
 
 	// We'll run the tests for all the scopes we generate addresses for.
@@ -1713,6 +1701,69 @@ func TestManagedAddressValidation(t *testing.T) {
 
 }
 
+// TestPrivKeyCreatedWhileLocked tests that an address created while the manager is locked has no private key until
+// the manager is unlocked, then yields the expected one, loses it again on Lock, and gets it back on the next Unlock.
+func TestPrivKeyCreatedWhileLocked(t *testing.T) {
+	t.Parallel()
+
+	teardown, db, mgr := setupManager(t)
+	defer teardown()
+
+	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
+	require.NoError(t, err)
+
+	var addr *managedAddress
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		addrs, err := scopedMgr.NextExternalAddresses(ns, DefaultAccountNum, 1)
+		if err != nil {
+			return err
+		}
+		addr = addrs[0].(*managedAddress)
+		return nil
+	})
+	require.NoError(t, err)
+
+	want := expectedExternalAddrs[0]
+	require.Equal(t, want.address, addr.Address().String())
+
+	unlock := func() {
+		err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			return mgr.Unlock(tx.ReadBucket(waddrmgrNamespaceKey), privPassphrase)
+		})
+		require.NoError(t, err)
+	}
+	requireLocked := func() {
+		_, err := addr.PrivKey()
+		require.True(t, IsError(err, ErrLocked), "PrivKey: got %v, want ErrLocked", err)
+		_, err = addr.ExportPrivKey()
+		require.True(t, IsError(err, ErrLocked), "ExportPrivKey: got %v, want ErrLocked", err)
+	}
+	requirePrivKey := func() {
+		privKey, err := addr.PrivKey()
+		require.NoError(t, err)
+		require.Equal(t, want.privKey, privKey.Serialize())
+		wif, err := addr.ExportPrivKey()
+		require.NoError(t, err)
+		require.Equal(t, want.privKeyWIF, wif.String())
+	}
+
+	requireLocked()
+	unlock()
+	requirePrivKey()
+	require.NoError(t, mgr.Lock())
+	requireLocked()
+	unlock()
+	requirePrivKey()
+
+	// A private key that does not match the address's public key is refused.
+	otherKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	addr.pubKey = otherKey.PubKey()
+	_, err = addr.PrivKey()
+	require.ErrorIs(t, err, ErrPubKeyMismatch)
+}
+
 // TestLockUnlockRace verifies there is no data race between Manager.Lock()
 // and concurrent ScopedKeyManager.NextExternalAddresses calls.
 func TestLockUnlockRace(t *testing.T) {
@@ -1762,7 +1813,7 @@ func TestLockUnlockRace(t *testing.T) {
 }
 
 // TestExtendAddressesUnlocked tests that addresses extended while the manager
-// is unlocked keep their private keys.
+// is unlocked yield their private keys.
 func TestExtendAddressesUnlocked(t *testing.T) {
 	t.Parallel()
 

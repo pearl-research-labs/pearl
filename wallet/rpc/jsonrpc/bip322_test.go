@@ -299,7 +299,7 @@ func BenchmarkBIP322VerifyOnly(b *testing.B) {
 
 // Helper function to create a Taproot address from a public key
 func createTaprootAddress(pubKey *btcec.PublicKey, params *chaincfg.Params) (*btcutil.AddressTaproot, error) {
-	// This mimics what the wallet does in newManagedAddressWithoutPrivKey
+	// This mimics what the wallet does in newManagedAddress
 	// We need to compute the Taproot output key (tweaked key) from the internal key
 
 	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)

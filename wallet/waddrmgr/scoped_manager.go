@@ -1,6 +1,7 @@
 package waddrmgr
 
 import (
+	"crypto/rand"
 	"fmt"
 	"sync"
 
@@ -187,13 +188,6 @@ type ScopedKeyManager struct {
 	// to generate deterministic chained keys for each created account.
 	acctInfo map[uint32]*accountInfo
 
-	// deriveOnUnlock is a list of private keys which needs to be derived
-	// on the next unlock.  This occurs when a public address is derived
-	// while the address manager is locked since it does not have access to
-	// the private extended key (hence nor the underlying private key) in
-	// order to encrypt it.
-	deriveOnUnlock []*unlockDeriveInfo
-
 	mtx sync.RWMutex
 }
 
@@ -213,8 +207,7 @@ func (s *ScopedKeyManager) zeroSensitivePublicData() {
 	}
 }
 
-// zeroPrivKeys zeroes all private key material: account private keys and
-// clear-text private keys in managed addresses.
+// zeroPrivKeys zeroes the account private keys, the only private key material the scoped manager holds.
 //
 // This function MUST be called with s.mtx held for writes.
 func (s *ScopedKeyManager) zeroPrivKeys() {
@@ -223,12 +216,6 @@ func (s *ScopedKeyManager) zeroPrivKeys() {
 			acctInfo.acctKeyPriv.Zero()
 		}
 		acctInfo.acctKeyPriv = nil
-	}
-
-	for _, ma := range s.addrs {
-		if addr, ok := ma.(*managedAddress); ok {
-			addr.lock()
-		}
 	}
 }
 
@@ -241,12 +228,9 @@ func (s *ScopedKeyManager) Lock() {
 	s.zeroPrivKeys()
 }
 
-// Unlock decrypts and restores all account private keys, and derives any
-// private keys that were pending from when the manager was locked. It is the
-// inverse of Lock.
-func (s *ScopedKeyManager) Unlock(cryptoKeyPriv EncryptorDecryptor,
-	ns walletdb.ReadBucket) error {
-
+// Unlock decrypts and restores all account private keys. It is the inverse of
+// Lock.
+func (s *ScopedKeyManager) Unlock(cryptoKeyPriv EncryptorDecryptor) error {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
@@ -272,38 +256,6 @@ func (s *ScopedKeyManager) Unlock(cryptoKeyPriv EncryptorDecryptor,
 		acctInfo.acctKeyPriv = acctKeyPriv
 	}
 
-	// Derive any private keys that are pending due to being created
-	// while the address manager was locked.
-	for _, info := range s.deriveOnUnlock {
-		addressKey, _, _, err := s.deriveKeyFromPath(
-			ns, info.managedAddr.InternalAccount(),
-			info.branch, info.index, true,
-		)
-		if err != nil {
-			return err
-		}
-
-		privKey, _ := addressKey.ECPrivKey()
-		addressKey.Zero()
-
-		privKeyBytes := privKey.Serialize()
-		privKeyEncrypted, err := cryptoKeyPriv.Encrypt(privKeyBytes)
-		privKey.Zero()
-		if err != nil {
-			str := fmt.Sprintf("failed to encrypt private "+
-				"key for address %s",
-				info.managedAddr.Address())
-			return managerError(ErrCrypto, str, err)
-		}
-
-		info.managedAddr.privKeyEncrypted = privKeyEncrypted
-		info.managedAddr.privKeyCT = privKeyBytes
-
-		// Avoid re-deriving this key on subsequent unlocks.
-		s.deriveOnUnlock[0] = nil
-		s.deriveOnUnlock = s.deriveOnUnlock[1:]
-	}
-
 	return nil
 }
 
@@ -318,41 +270,28 @@ func (s *ScopedKeyManager) Close() {
 	s.zeroSensitivePublicData()
 }
 
-// keyToManaged returns a new managed address for the provided derived key and
-// its derivation path which consists of the account, branch, and index.
+// keyToManaged returns a new managed address for the provided derived public
+// key and its derivation path which consists of the account, branch, and index.
 //
 // The passed derivedKey is zeroed after the new address is created.
 //
 // This function MUST be called with the manager lock held for writes.
 func (s *ScopedKeyManager) keyToManaged(derivedKey *hdkeychain.ExtendedKey,
-	derivationPath DerivationPath, acctInfo *accountInfo) (
-	ManagedAddress, error) {
+	derivationPath DerivationPath) (ManagedAddress, error) {
+
+	defer derivedKey.Zero()
 
 	// Choose the type of address to derive for the branch.
 	internal := derivationPath.Branch == InternalBranch
 	addrType := s.branchAddrType(internal)
 
-	// Create a new managed address based on the public or private key
-	// depending on whether the passed key is private.  Also, zero the key
-	// after creating the managed address from it.
-	ma, err := newManagedAddressFromExtKey(
-		s, derivationPath, derivedKey, addrType, acctInfo,
-	)
-	defer derivedKey.Zero()
+	pubKey, err := derivedKey.ECPubKey()
 	if err != nil {
 		return nil, err
 	}
-
-	if !derivedKey.IsPrivate() {
-		// Add the managed address to the list of addresses that need
-		// their private keys derived when the address manager is next
-		// unlocked.
-		info := unlockDeriveInfo{
-			managedAddr: ma,
-			branch:      derivationPath.Branch,
-			index:       derivationPath.Index,
-		}
-		s.deriveOnUnlock = append(s.deriveOnUnlock, &info)
+	ma, err := newManagedAddress(s, derivationPath, pubKey, addrType)
+	if err != nil {
+		return nil, err
 	}
 
 	if derivationPath.Branch == InternalBranch {
@@ -362,18 +301,39 @@ func (s *ScopedKeyManager) keyToManaged(derivedKey *hdkeychain.ExtendedKey,
 	return ma, nil
 }
 
-// deriveKey returns either a public or private derived extended key based on
-// the private flag for the given an account info, branch, and index.
-func (s *ScopedKeyManager) deriveKey(acctInfo *accountInfo, branch,
-	index uint32, private bool) (*hdkeychain.ExtendedKey, error) {
-
-	// Choose the public or private extended key based on whether or not
-	// the private flag was specified.  This, in turn, allows for public or
-	// private child derivation.
-	acctKey := acctInfo.acctKeyPub
-	if private {
-		acctKey = acctInfo.acctKeyPriv
+// validateNewAddress checks a newly derived address against its private key, which is derived independently from the
+// account private key: the keys must match, the public key must map back to the address, and a signature made with
+// the private key must verify. This catches a faulty derivation, such as from a hardware fault, before the address is
+// stored. It is skipped while the manager is locked, when there is no account private key to derive from.
+//
+// This function MUST be called with the manager lock held for writes.
+func (s *ScopedKeyManager) validateNewAddress(acctInfo *accountInfo, addr *managedAddress) error {
+	if acctInfo.acctKeyPriv == nil {
+		return nil
 	}
+
+	privKey, err := addr.derivePrivKey(acctInfo.acctKeyPriv)
+	if err != nil {
+		return fmt.Errorf("addr validation for addr=%v failed: %w", addr.address, err)
+	}
+	defer privKey.Zero()
+
+	var msg [32]byte
+	if _, err := rand.Read(msg[:]); err != nil {
+		return fmt.Errorf("unable to read random challenge for addr validation: %w", err)
+	}
+	if err := addr.Validate(msg, privKey); err != nil {
+		return fmt.Errorf("addr validation for addr=%v failed: %w", addr.address, err)
+	}
+
+	return nil
+}
+
+// deriveKey returns the extended key derived from the passed account key along
+// the given branch and index. The result is a private key if acctKey is
+// private, and a public key otherwise.
+func (s *ScopedKeyManager) deriveKey(acctKey *hdkeychain.ExtendedKey, branch,
+	index uint32) (*hdkeychain.ExtendedKey, error) {
 
 	// Derive and return the key.
 	branchKey, err := acctKey.DeriveNonStandard(branch) // nolint:staticcheck
@@ -484,14 +444,12 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 
 	acctInfo.lastExternalAddr, err = s.deriveLastAddress(
 		account, acctInfo, ExternalBranch, acctInfo.nextExternalIndex,
-		hasPrivateKey,
 	)
 	if err != nil {
 		return nil, err
 	}
 	acctInfo.lastInternalAddr, err = s.deriveLastAddress(
 		account, acctInfo, InternalBranch, acctInfo.nextInternalIndex,
-		hasPrivateKey,
 	)
 	if err != nil {
 		return nil, err
@@ -507,15 +465,14 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 //
 // This function MUST be called with the manager lock held for writes.
 func (s *ScopedKeyManager) deriveLastAddress(account uint32,
-	acctInfo *accountInfo, branch, nextIndex uint32,
-	private bool) (ManagedAddress, error) {
+	acctInfo *accountInfo, branch, nextIndex uint32) (ManagedAddress, error) {
 
 	if nextIndex == 0 {
 		return nil, nil
 	}
 
 	index := nextIndex - 1
-	key, err := s.deriveKey(acctInfo, branch, index, private)
+	key, err := s.deriveKey(acctInfo.acctKeyPub, branch, index)
 	if err != nil {
 		return nil, err
 	}
@@ -527,7 +484,7 @@ func (s *ScopedKeyManager) deriveLastAddress(account uint32,
 		Index:                index,
 		MasterKeyFingerprint: acctInfo.masterKeyFingerprint,
 	}
-	return s.keyToManaged(key, path, acctInfo)
+	return s.keyToManaged(key, path)
 }
 
 // AccountProperties returns properties associated with the account, such as
@@ -567,49 +524,17 @@ func (s *ScopedKeyManager) DeriveFromKeyPath(ns walletdb.ReadBucket,
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
-	private := !s.rootManager.IsLocked()
-
-	addrKey, _, _, err := s.deriveKeyFromPath(
-		ns, kp.InternalAccount, kp.Branch, kp.Index, private,
-	)
-	if err != nil {
-		return nil, err
-	}
-
 	acctInfo, err := s.loadAccountInfo(ns, kp.InternalAccount)
 	if err != nil {
 		return nil, err
 	}
-	return s.keyToManaged(addrKey, kp, acctInfo)
-}
 
-// deriveKeyFromPath returns either a public or private derived extended key
-// based on the private flag for an address given an account, branch, and index.
-// The account master key is also returned.
-//
-// This function MUST be called with the manager lock held for writes.
-func (s *ScopedKeyManager) deriveKeyFromPath(ns walletdb.ReadBucket,
-	internalAccount, branch, index uint32, private bool) (
-	*hdkeychain.ExtendedKey, *hdkeychain.ExtendedKey, uint32, error) {
-
-	// Look up the account key information.
-	acctInfo, err := s.loadAccountInfo(ns, internalAccount)
+	addrKey, err := s.deriveKey(acctInfo.acctKeyPub, kp.Branch, kp.Index)
 	if err != nil {
-		return nil, nil, 0, err
-	}
-	private = private && acctInfo.acctKeyPriv != nil
-
-	addrKey, err := s.deriveKey(acctInfo, branch, index, private)
-	if err != nil {
-		return nil, nil, 0, err
+		return nil, err
 	}
 
-	acctKey := acctInfo.acctKeyPub
-	if private {
-		acctKey = acctInfo.acctKeyPriv
-	}
-
-	return addrKey, acctKey, acctInfo.masterKeyFingerprint, nil
+	return s.keyToManaged(addrKey, kp)
 }
 
 // chainAddressRowToManaged returns a new managed address based on chained
@@ -619,27 +544,24 @@ func (s *ScopedKeyManager) deriveKeyFromPath(ns walletdb.ReadBucket,
 func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
 	row *dbChainAddressRow) (ManagedAddress, error) {
 
-	private := !s.rootManager.IsLocked()
-
-	addressKey, acctKey, masterKeyFingerprint, err := s.deriveKeyFromPath(
-		ns, row.account, row.branch, row.index, private,
-	)
-	if err != nil {
-		return nil, err
-	}
-
 	acctInfo, err := s.loadAccountInfo(ns, row.account)
 	if err != nil {
 		return nil, err
 	}
+
+	addressKey, err := s.deriveKey(acctInfo.acctKeyPub, row.branch, row.index)
+	if err != nil {
+		return nil, err
+	}
+
 	return s.keyToManaged(
 		addressKey, DerivationPath{
 			InternalAccount:      row.account,
-			Account:              acctKey.ChildIndex(),
+			Account:              acctInfo.acctKeyPub.ChildIndex(),
 			Branch:               row.branch,
 			Index:                row.index,
-			MasterKeyFingerprint: masterKeyFingerprint,
-		}, acctInfo,
+			MasterKeyFingerprint: acctInfo.masterKeyFingerprint,
+		},
 	)
 }
 
@@ -759,13 +681,6 @@ func (s *ScopedKeyManager) nextAddresses(ns walletdb.ReadWriteBucket,
 		return nil, err
 	}
 
-	// Choose the account key to used based on whether the address manager
-	// is locked.
-	acctKey := acctInfo.acctKeyPub
-	if !s.rootManager.IsLocked() {
-		acctKey = acctInfo.acctKeyPriv
-	}
-
 	// Choose the branch key and index depending on whether or not this is
 	// an internal address.
 	branchNum, nextIndex := ExternalBranch, acctInfo.nextExternalIndex
@@ -788,7 +703,7 @@ func (s *ScopedKeyManager) nextAddresses(ns walletdb.ReadWriteBucket,
 	}
 
 	// Derive the appropriate branch key and ensure it is zeroed when done.
-	branchKey, err := acctKey.DeriveNonStandard(branchNum) // nolint:staticcheck
+	branchKey, err := acctInfo.acctKeyPub.DeriveNonStandard(branchNum) // nolint:staticcheck
 	if err != nil {
 		str := fmt.Sprintf("failed to derive extended key branch %d",
 			branchNum)
@@ -798,7 +713,7 @@ func (s *ScopedKeyManager) nextAddresses(ns walletdb.ReadWriteBucket,
 
 	// Create the requested number of addresses and keep track of the index
 	// with each one.
-	addressInfo := make([]*unlockDeriveInfo, 0, numAddresses)
+	addrs := make([]*managedAddress, 0, numAddresses)
 	for i := uint32(0); i < numAddresses; i++ {
 		// There is an extremely small chance that a particular child is
 		// invalid, so use a loop to derive the next valid child.
@@ -831,45 +746,40 @@ func (s *ScopedKeyManager) nextAddresses(ns walletdb.ReadWriteBucket,
 		// to callers.
 		derivationPath := DerivationPath{
 			InternalAccount:      account,
-			Account:              acctKey.ChildIndex(),
+			Account:              acctInfo.acctKeyPub.ChildIndex(),
 			Branch:               branchNum,
 			Index:                nextIndex - 1,
 			MasterKeyFingerprint: acctInfo.masterKeyFingerprint,
 		}
 
-		// Create a new managed address based on the public or private
-		// key depending on whether the generated key is private.
-		// Also, zero the next key after creating the managed address
-		// from it.
-		addr, err := newManagedAddressFromExtKey(
-			s, derivationPath, nextKey, addrType, acctInfo,
-		)
+		// Create a new managed address from the public key, and zero
+		// the next key after creating the managed address from it.
+		pubKey, err := nextKey.ECPubKey()
+		nextKey.Zero()
+		if err != nil {
+			return nil, err
+		}
+		addr, err := newManagedAddress(s, derivationPath, pubKey, addrType)
 		if err != nil {
 			return nil, err
 		}
 		if internal {
 			addr.internal = true
 		}
-		managedAddr := addr
-		nextKey.Zero()
-
-		info := unlockDeriveInfo{
-			managedAddr: managedAddr,
-			branch:      branchNum,
-			index:       nextIndex - 1,
+		if err := s.validateNewAddress(acctInfo, addr); err != nil {
+			return nil, err
 		}
-		addressInfo = append(addressInfo, &info)
+		addrs = append(addrs, addr)
 	}
 
 	// Now that all addresses have been successfully generated, update the
 	// database in a single transaction.
-	for _, info := range addressInfo {
-		ma := info.managedAddr
+	for _, ma := range addrs {
 		addressID := ma.Address().ScriptAddress()
 
 		err := putChainedAddress(
 			ns, &s.scope, addressID, account, ssFull,
-			info.branch, info.index, adtChain,
+			ma.derivationPath.Branch, ma.derivationPath.Index, adtChain,
 		)
 		if err != nil {
 			return nil, maybeConvertDbError(err)
@@ -897,9 +807,8 @@ func (s *ScopedKeyManager) nextAddresses(ns walletdb.ReadWriteBucket,
 		}
 	}
 
-	managedAddresses := make([]ManagedAddress, 0, len(addressInfo))
-	for _, info := range addressInfo {
-		ma := info.managedAddr
+	managedAddresses := make([]ManagedAddress, 0, len(addrs))
+	for _, ma := range addrs {
 		managedAddresses = append(managedAddresses, ma)
 	}
 
@@ -914,20 +823,12 @@ func (s *ScopedKeyManager) nextAddresses(ns walletdb.ReadWriteBucket,
 		s.mtx.Lock()
 		defer s.mtx.Unlock()
 
-		for _, info := range addressInfo {
-			ma := info.managedAddr
+		for _, ma := range addrs {
 			s.addrs[addrKey(ma.Address().ScriptAddress())] = ma
-
-			// Add the new managed address to the list of addresses
-			// that need their private keys derived when the
-			// address manager is next unlocked.
-			if s.rootManager.IsLocked() {
-				s.deriveOnUnlock = append(s.deriveOnUnlock, info)
-			}
 		}
 
 		// Set the last address and next address for tracking.
-		ma := addressInfo[len(addressInfo)-1].managedAddr
+		ma := addrs[len(addrs)-1]
 		if internal {
 			acctInfo.nextInternalIndex = nextIndex
 			acctInfo.lastInternalAddr = ma
@@ -958,13 +859,6 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 		return err
 	}
 
-	// Choose the account key to used based on whether the address manager
-	// is locked.
-	acctKey := acctInfo.acctKeyPub
-	if !s.rootManager.IsLocked() {
-		acctKey = acctInfo.acctKeyPriv
-	}
-
 	// Choose the branch key and index depending on whether or not this is
 	// an internal address.
 	branchNum, nextIndex := ExternalBranch, acctInfo.nextExternalIndex
@@ -992,7 +886,7 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 	}
 
 	// Derive the appropriate branch key and ensure it is zeroed when done.
-	branchKey, err := acctKey.DeriveNonStandard(branchNum) // nolint:staticcheck
+	branchKey, err := acctInfo.acctKeyPub.DeriveNonStandard(branchNum) // nolint:staticcheck
 	if err != nil {
 		str := fmt.Sprintf("failed to derive extended key branch %d",
 			branchNum)
@@ -1004,7 +898,7 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 	// and including the requested lastIndex. If a invalid child is
 	// detected, this loop will continue deriving until it finds the next
 	// subsequent index.
-	addressInfo := make([]*unlockDeriveInfo, 0, lastIndex-nextIndex)
+	addrs := make([]*managedAddress, 0, lastIndex-nextIndex)
 	for nextIndex <= lastIndex {
 		// There is an extremely small chance that a particular child is
 		// invalid, so use a loop to derive the next valid child.
@@ -1041,39 +935,34 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 			Index:           nextIndex - 1,
 		}
 
-		// Create a new managed address based on the public or private
-		// key depending on whether the generated key is private.
-		// Also, zero the next key after creating the managed address
-		// from it.
-		addr, err := newManagedAddressFromExtKey(
-			s, derivationPath, nextKey, addrType, acctInfo,
-		)
+		// Create a new managed address from the public key, and zero
+		// the next key after creating the managed address from it.
+		pubKey, err := nextKey.ECPubKey()
+		nextKey.Zero()
+		if err != nil {
+			return err
+		}
+		addr, err := newManagedAddress(s, derivationPath, pubKey, addrType)
 		if err != nil {
 			return err
 		}
 		if internal {
 			addr.internal = true
 		}
-		managedAddr := addr
-		nextKey.Zero()
-
-		info := unlockDeriveInfo{
-			managedAddr: managedAddr,
-			branch:      branchNum,
-			index:       nextIndex - 1,
+		if err := s.validateNewAddress(acctInfo, addr); err != nil {
+			return err
 		}
-		addressInfo = append(addressInfo, &info)
+		addrs = append(addrs, addr)
 	}
 
 	// Now that all addresses have been successfully generated, update the
 	// database in a single transaction.
-	for _, info := range addressInfo {
-		ma := info.managedAddr
+	for _, ma := range addrs {
 		addressID := ma.Address().ScriptAddress()
 
 		err := putChainedAddress(
 			ns, &s.scope, addressID, account, ssFull,
-			info.branch, info.index, adtChain,
+			ma.derivationPath.Branch, ma.derivationPath.Index, adtChain,
 		)
 		if err != nil {
 			return maybeConvertDbError(err)
@@ -1083,20 +972,12 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 	// Finally update the next address tracking and add the addresses to
 	// the cache after the newly generated addresses have been successfully
 	// added to the db.
-	for _, info := range addressInfo {
-		ma := info.managedAddr
+	for _, ma := range addrs {
 		s.addrs[addrKey(ma.Address().ScriptAddress())] = ma
-
-		// Add the new managed address to the list of addresses that
-		// need their private keys derived when the address manager is
-		// next unlocked.
-		if s.rootManager.IsLocked() {
-			s.deriveOnUnlock = append(s.deriveOnUnlock, info)
-		}
 	}
 
 	// Set the last address and next address for tracking.
-	ma := addressInfo[len(addressInfo)-1].managedAddr
+	ma := addrs[len(addrs)-1]
 	if internal {
 		acctInfo.nextInternalIndex = nextIndex
 		acctInfo.lastInternalAddr = ma

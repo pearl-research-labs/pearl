@@ -179,16 +179,6 @@ type AccountProperties struct {
 	KeyScope KeyScope
 }
 
-// unlockDeriveInfo houses the information needed to derive a private key for a
-// managed address when the address manager is unlocked.  See the
-// deriveOnUnlock field in the Manager struct for more details on how this is
-// used.
-type unlockDeriveInfo struct {
-	managedAddr *managedAddress
-	branch      uint32
-	index       uint32
-}
-
 // SecretKeyGenerator is the function signature of a method that can generate
 // secret keys for the address manager.
 type SecretKeyGenerator func(
@@ -760,7 +750,7 @@ func (m *Manager) Unlock(ns walletdb.ReadBucket, passphrase []byte) error {
 	// Use the crypto private key to decrypt all of the account private
 	// extended keys.
 	for _, manager := range m.scopedManagers {
-		if err := manager.Unlock(m.cryptoKeyPriv, ns); err != nil {
+		if err := manager.Unlock(m.cryptoKeyPriv); err != nil {
 			m.lock()
 			return err
 		}
