@@ -1255,14 +1255,6 @@ func logFilterBlocksResp(block wtxmgr.BlockMeta, resp *chain.FilterBlocksRespons
 func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32, satPerKb btcutil.Amount,
 	commit func(*txauthor.AuthoredTx) error) (*txauthor.AuthoredTx, error) {
 
-	// Read the chain tip before taking the mutex, so that no chain backend call is made while holding it. An error
-	// here is returned only if the wallet is unlocked, as it was when the backend was asked after the lock check.
-	var bs *waddrmgr.BlockStamp
-	chainClient, chainErr := w.requireChainClient()
-	if chainErr == nil {
-		bs, chainErr = chainClient.BlockStamp()
-	}
-
 	w.lockStateMu.Lock()
 	defer w.lockStateMu.Unlock()
 
@@ -1279,11 +1271,8 @@ func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32, 
 			Description: "address manager is locked",
 		}
 	}
-	if chainErr != nil {
-		return nil, chainErr
-	}
 
-	tx, err := w.txToOutputs(outputs, account, minconf, satPerKb, bs)
+	tx, err := w.txToOutputs(outputs, account, minconf, satPerKb)
 	if err != nil {
 		return nil, err
 	}

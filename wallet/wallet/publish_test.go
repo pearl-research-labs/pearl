@@ -556,15 +556,14 @@ func TestNotificationRegistrationFailure(t *testing.T) {
 	assert.Equal(t, funding, unspent[0].OutPoint)
 }
 
-// detachingChainClient removes the wallet's chain client when it is asked for the chain tip, as Stop does to a wallet
-// that is stopped while a send is in progress.
-type detachingChainClient struct {
+// tipHookChainClient calls onBlockStamp each time it is asked for the chain tip.
+type tipHookChainClient struct {
 	scriptedChainClient
-	detach func()
+	onBlockStamp func()
 }
 
-func (c *detachingChainClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
-	c.detach()
+func (c *tipHookChainClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
+	c.onBlockStamp()
 	return c.scriptedChainClient.BlockStamp()
 }
 
@@ -574,8 +573,10 @@ func TestSendOutputsWithoutChainClientRecordsNothing(t *testing.T) {
 	w, cleanup := testWallet(t)
 	t.Cleanup(cleanup)
 	funding := fundWallet(t, w, 100_000)
-	client := &detachingChainClient{
-		detach: func() {
+	// Remove the chain client when the creation asks for the chain tip, as Stop does to a wallet that is stopped
+	// while a send is in progress.
+	client := &tipHookChainClient{
+		onBlockStamp: func() {
 			w.chainClientLock.Lock()
 			w.chainClient = nil
 			w.chainClientLock.Unlock()

@@ -83,11 +83,23 @@ func (s secretSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool, err
 // txToOutputs creates a signed transaction which includes each output from outputs. Previous outputs to redeem are
 // chosen largest first from the BIP0086 UTXOs of the passed account that meet the minconf policy. An additional output
 // may be added to return change to a new BIP0086 internal address of the same account. A fee is included at
-// feeSatPerKb. Confirmations are counted from bs, the chain tip. The change address is committed to the database before
-// returning, and the caller registers it with the chain backend when it records the transaction. The wallet must be
-// unlocked to create the transaction.
+// feeSatPerKb. The change address is committed to the database before returning, and the caller registers it with the
+// chain backend when it records the transaction. The wallet must be unlocked to create the transaction.
 func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
-	feeSatPerKb btcutil.Amount, bs *waddrmgr.BlockStamp) (*txauthor.AuthoredTx, error) {
+	feeSatPerKb btcutil.Amount) (*txauthor.AuthoredTx, error) {
+
+	chainClient, err := w.requireChainClient()
+	if err != nil {
+		return nil, err
+	}
+
+	// Get the current block's height and hash. The caller serializes creations, so the tip is read only once this
+	// creation's turn has come, and is not older than the outputs it selects from. Neither backend makes a
+	// network request for it.
+	bs, err := chainClient.BlockStamp()
+	if err != nil {
+		return nil, err
+	}
 
 	// The addrMgrWithChangeSource function of the wallet creates a
 	// new change address. The address manager uses OnCommit on the
@@ -102,7 +114,7 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 	defer w.newAddrMtx.Unlock()
 
 	var tx *txauthor.AuthoredTx
-	err := walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
+	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
 		addrmgrNs, changeSource, err := w.addrMgrWithChangeSource(dbtx, account)
 		if err != nil {
 			return err
