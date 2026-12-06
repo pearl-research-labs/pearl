@@ -198,7 +198,25 @@ func (w *Wallet) requireChainClient() (chain.Interface, error) {
 	chainClient := w.chainClient
 	w.chainClientLock.Unlock()
 	if chainClient == nil {
-		return nil, errors.New("wallet is not connected to a chain backend")
+		return nil, errChainNotConnected
+	}
+	return chainClient, nil
+}
+
+// errChainNotConnected is returned to a caller that needs the chain backend while the wallet has none, or has a
+// pearld client whose connection is down.
+var errChainNotConnected = errors.New("wallet is not connected to a chain backend")
+
+// requireConnectedChainClient is requireChainClient for work done on behalf of a user request. A pearld client whose
+// connection is down queues requests until it reconnects, which would leave the caller waiting for as long as
+// pearld is away, so such a client is refused here. The connection can still drop after this check.
+func (w *Wallet) requireConnectedChainClient() (chain.Interface, error) {
+	chainClient, err := w.requireChainClient()
+	if err != nil {
+		return nil, err
+	}
+	if rpcClient, ok := chainClient.(*chain.RPCClient); ok && rpcClient.Disconnected() {
+		return nil, errChainNotConnected
 	}
 	return chainClient, nil
 }
@@ -1621,7 +1639,7 @@ func (w *Wallet) CalculateAccountBalances(account uint32, confirms int32) (Balan
 // been used (there is at least one transaction spending to it in the
 // blockchain or pearld mempool), the next chained address is returned.
 func (w *Wallet) CurrentAddress(account uint32, scope waddrmgr.KeyScope) (btcutil.Address, error) {
-	chainClient, err := w.requireChainClient()
+	chainClient, err := w.requireConnectedChainClient()
 	if err != nil {
 		return nil, err
 	}
@@ -2449,7 +2467,7 @@ func (w *Wallet) SortedActivePaymentAddresses() ([]string, error) {
 
 // NewAddress returns the next external chained address for a wallet.
 func (w *Wallet) NewAddress(account uint32, scope waddrmgr.KeyScope) (btcutil.Address, error) {
-	chainClient, err := w.requireChainClient()
+	chainClient, err := w.requireConnectedChainClient()
 	if err != nil {
 		return nil, err
 	}
@@ -2508,7 +2526,7 @@ func (w *Wallet) newAddress(addrmgrNs walletdb.ReadWriteBucket, account uint32,
 func (w *Wallet) NewChangeAddress(account uint32,
 	scope waddrmgr.KeyScope) (btcutil.Address, error) {
 
-	chainClient, err := w.requireChainClient()
+	chainClient, err := w.requireConnectedChainClient()
 	if err != nil {
 		return nil, err
 	}
@@ -2731,7 +2749,7 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 
 	// Create the transaction and persist it before broadcasting. Under SPV, pending transactions are rebroadcast
 	// explicitly by txid.
-	chainClient, err := w.requireChainClient()
+	chainClient, err := w.requireConnectedChainClient()
 	if err != nil {
 		return nil, err
 	}

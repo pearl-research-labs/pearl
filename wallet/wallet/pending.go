@@ -86,7 +86,7 @@ func (w *Wallet) RemoveTransaction(txHash chainhash.Hash) ([]chainhash.Hash, err
 // failure does. It sends through the backend directly to report this attempt's relay result while retaining the
 // existing record. Dropping a pending spend is the user's call via RemoveTransaction.
 func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash) ([]chainhash.Hash, error) {
-	chainClient, err := w.requireChainClient()
+	chainClient, err := w.requireConnectedChainClient()
 	if err != nil {
 		return nil, err
 	}

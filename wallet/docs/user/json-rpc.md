@@ -60,7 +60,8 @@ Logs for this server use the `RPCS` subsystem (`--debuglevel=RPCS=trace`).
 ## Methods that use pearld
 
 These methods behave differently when the chain backend is a pearld RPC client.
-With `--usespv`, or before Oyster has opened its pearld connection:
+With `--usespv`, before Oyster has opened its pearld connection, or while that
+connection is down:
 
 - `getinfo` succeeds but reports only what the wallet knows: `walletversion`,
   `balance`, `paytxfee`, `blocks` (the wallet's sync height) and `testnet`. The

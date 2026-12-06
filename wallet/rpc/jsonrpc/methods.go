@@ -104,6 +104,17 @@ var rpcHandlers = map[string]requestHandler{
 	"walletislocked":          walletIsLocked,
 }
 
+// pearldClient returns chainClient when it is a pearld RPC client with an open connection. A request made through a
+// disconnected client is queued until it reconnects, so a handler must not answer an RPC through one. The connection
+// can still drop after this check.
+func pearldClient(chainClient chain.Interface) (*chain.RPCClient, bool) {
+	client, ok := chainClient.(*chain.RPCClient)
+	if !ok || client.Disconnected() {
+		return nil, false
+	}
+	return client, true
+}
+
 // lazyHandler is a closure over a requestHandler or passthrough request with
 // the RPC server's wallet and chain server variables as part of the closure
 // context.
@@ -140,26 +151,18 @@ func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient ch
 
 	// Fallback to RPC passthrough
 	return func() (interface{}, *btcjson.RPCError) {
-		if chainClient == nil {
+		client, ok := pearldClient(chainClient)
+		if !ok {
 			return nil, &btcjson.RPCError{
 				Code:    -1,
 				Message: "Chain RPC is inactive",
 			}
 		}
-		switch client := chainClient.(type) {
-		case *chain.RPCClient:
-			resp, err := client.RawRequest(request.Method,
-				request.Params)
-			if err != nil {
-				return nil, jsonError(err)
-			}
-			return &resp, nil
-		default:
-			return nil, &btcjson.RPCError{
-				Code:    -1,
-				Message: "Chain RPC is inactive",
-			}
+		resp, err := client.RawRequest(request.Method, request.Params)
+		if err != nil {
+			return nil, jsonError(err)
 		}
+		return &resp, nil
 	}
 }
 
@@ -422,7 +425,7 @@ func hashStrings(hashes []chainhash.Hash) []string {
 // getinfo; otherwise they are left at zero and only the wallet's sync height and network are filled in.
 func getInfo(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	var info *btcjson.InfoWalletResult
-	if chainClient, ok := w.ChainClient().(*chain.RPCClient); ok {
+	if chainClient, ok := pearldClient(w.ChainClient()); ok {
 		// Call down to pearld for all of the information in this command known
 		// by them.
 		var err error
@@ -832,7 +835,7 @@ var helpDescsMu sync.Mutex // Help may execute concurrently, so synchronize acce
 // through the RPC passthrough is included as well.
 func help(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.HelpCmd)
-	chainClient, _ := w.ChainClient().(*chain.RPCClient)
+	chainClient, _ := pearldClient(w.ChainClient())
 
 	// pearld returns different help messages depending on the kind of
 	// connection the client is using.  Only methods available to HTTP POST
@@ -1076,7 +1079,7 @@ func listReceivedByAddress(icmd interface{}, w *wallet.Wallet) (interface{}, err
 func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.ListSinceBlockCmd)
 
-	chainClient, ok := w.ChainClient().(*chain.RPCClient)
+	chainClient, ok := pearldClient(w.ChainClient())
 	if !ok {
 		return nil, &btcjson.RPCError{
 			Code:    -1,
