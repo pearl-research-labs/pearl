@@ -54,7 +54,7 @@ func openImportedKeyWallet(t *testing.T, dir string, client *countingChainClient
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
 	w.chainClient = client
-	require.NoError(t, w.Unlock([]byte("world"), time.After(10*time.Minute)))
+	require.NoError(t, w.Unlock([]byte("world"), 10*time.Minute))
 	return w
 }
 
@@ -105,7 +105,7 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 	w.chainClient = &mockChainClient{}
 	before := dumpAddrMgrNamespace(t, w)
 
-	require.NoError(t, w.Unlock([]byte("world"), time.After(10*time.Minute)))
+	require.NoError(t, w.Unlock([]byte("world"), 10*time.Minute))
 
 	for _, s := range []string{importedKeyAddr, importedPubKeyAddr} {
 		addr, err := btcutil.DecodeAddress(s, w.chainParams)
@@ -127,8 +127,8 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
 	w.chainClient = &mockChainClient{}
-	require.Error(t, w.Unlock([]byte("world"), time.After(10*time.Minute)))
-	require.NoError(t, w.Unlock([]byte("world2"), time.After(10*time.Minute)))
+	require.Error(t, w.Unlock([]byte("world"), 10*time.Minute))
+	require.NoError(t, w.Unlock([]byte("world2"), 10*time.Minute))
 	w.Lock()
 	after := dumpAddrMgrNamespace(t, w)
 

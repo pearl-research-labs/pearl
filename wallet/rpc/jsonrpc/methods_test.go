@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -508,4 +509,25 @@ func TestDisconnectedChainRPC(t *testing.T) {
 		require.NotNil(t, rpcErr)
 		require.Contains(t, rpcErr.Message, notConnected)
 	})
+}
+
+// TestWalletPassphraseTimeoutRange checks that walletpassphrase refuses a timeout that is negative or too large for a
+// time.Duration, and leaves the wallet locked, while 0 and the largest valid timeout unlock it.
+func TestWalletPassphraseTimeoutRange(t *testing.T) {
+	w := newChainTestWallet(t, &chaincfg.SimNetParams, nil)
+	const maxTimeout = int64(math.MaxInt64 / int64(time.Second))
+
+	for _, timeout := range []int64{-1, math.MinInt64, maxTimeout + 1, math.MaxInt64} {
+		_, rpcErr := callHandler(t, w, "walletpassphrase", "private", timeout)
+		require.NotNil(t, rpcErr, "timeout %d", timeout)
+		require.Equal(t, btcjson.ErrRPCInvalidParameter, rpcErr.Code, "timeout %d", timeout)
+		require.True(t, w.Locked(), "timeout %d", timeout)
+	}
+
+	for _, timeout := range []int64{0, maxTimeout} {
+		_, rpcErr := callHandler(t, w, "walletpassphrase", "private", timeout)
+		require.Nil(t, rpcErr, "timeout %d", timeout)
+		require.False(t, w.Locked(), "timeout %d", timeout)
+		w.Lock()
+	}
 }

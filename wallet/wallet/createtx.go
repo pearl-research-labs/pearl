@@ -83,21 +83,11 @@ func (s secretSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool, err
 // txToOutputs creates a signed transaction which includes each output from outputs. Previous outputs to redeem are
 // chosen largest first from the BIP0086 UTXOs of the passed account that meet the minconf policy. An additional output
 // may be added to return change to a new BIP0086 internal address of the same account. A fee is included at
-// feeSatPerKb. The change address is committed to the database before returning. The wallet must be unlocked to create
-// the transaction.
+// feeSatPerKb. Confirmations are counted from bs, the chain tip. The change address is committed to the database before
+// returning, and the caller registers it with the chain backend when it records the transaction. The wallet must be
+// unlocked to create the transaction.
 func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
-	feeSatPerKb btcutil.Amount) (*txauthor.AuthoredTx, error) {
-
-	chainClient, err := w.requireChainClient()
-	if err != nil {
-		return nil, err
-	}
-
-	// Get current block's height and hash.
-	bs, err := chainClient.BlockStamp()
-	if err != nil {
-		return nil, err
-	}
+	feeSatPerKb btcutil.Amount, bs *waddrmgr.BlockStamp) (*txauthor.AuthoredTx, error) {
 
 	// The addrMgrWithChangeSource function of the wallet creates a
 	// new change address. The address manager uses OnCommit on the
@@ -112,7 +102,7 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 	defer w.newAddrMtx.Unlock()
 
 	var tx *txauthor.AuthoredTx
-	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
+	err := walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
 		addrmgrNs, changeSource, err := w.addrMgrWithChangeSource(dbtx, account)
 		if err != nil {
 			return err
@@ -147,28 +137,7 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 			return err
 		}
 
-		err = validateMsgTx(tx.Tx, tx.PrevScripts, tx.PrevInputValues)
-		if err != nil {
-			return err
-		}
-
-		// Finally, we'll request the backend to notify us of the
-		// transaction that pays to the change address, if there is one,
-		// when it confirms.
-		if tx.ChangeIndex >= 0 {
-			changePkScript := tx.Tx.TxOut[tx.ChangeIndex].PkScript
-			_, addrs, _, err := txscript.ExtractPkScriptAddrs(
-				changePkScript, w.chainParams,
-			)
-			if err != nil {
-				return err
-			}
-			if err := chainClient.NotifyReceived(addrs); err != nil {
-				return err
-			}
-		}
-
-		return nil
+		return validateMsgTx(tx.Tx, tx.PrevScripts, tx.PrevInputValues)
 	})
 	if err != nil {
 		return nil, err

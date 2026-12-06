@@ -60,7 +60,7 @@ func testWalletWithParams(t *testing.T, params *chaincfg.Params) (*Wallet, func(
 	}
 	chainClient := &mockChainClient{}
 	w.chainClient = chainClient
-	if err := w.Unlock(privPass, time.After(10*time.Minute)); err != nil {
+	if err := w.Unlock(privPass, 10*time.Minute); err != nil {
 		t.Fatalf("unable to unlock wallet: %v", err)
 	}
 

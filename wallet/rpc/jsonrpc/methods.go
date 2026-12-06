@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -1573,12 +1574,15 @@ func walletLock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 func walletPassphrase(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.WalletPassphraseCmd)
 
-	timeout := time.Second * time.Duration(cmd.Timeout)
-	var unlockAfter <-chan time.Time
-	if timeout != 0 {
-		unlockAfter = time.After(timeout)
+	// A negative timeout is refused, and one too large for a time.Duration would wrap around.
+	if cmd.Timeout < 0 || cmd.Timeout > math.MaxInt64/int64(time.Second) {
+		return nil, &btcjson.RPCError{
+			Code:    btcjson.ErrRPCInvalidParameter,
+			Message: fmt.Sprintf("timeout must be between 0 and %d seconds", math.MaxInt64/int64(time.Second)),
+		}
 	}
-	err := w.Unlock([]byte(cmd.Passphrase), unlockAfter)
+	timeout := time.Second * time.Duration(cmd.Timeout)
+	err := w.Unlock([]byte(cmd.Passphrase), timeout)
 	return nil, err
 }
 

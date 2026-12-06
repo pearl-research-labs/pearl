@@ -363,7 +363,7 @@ func TestSPVPublishExternalTransactionNotRelayed(t *testing.T) {
 	w, cleanup := testWallet(t)
 	t.Cleanup(cleanup)
 	funding := fundWallet(t, w, 100_000)
-	created, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
+	created, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
 	require.NoError(t, err)
 
 	// The raw caller already has the signed bytes and may have relayed them elsewhere, even though this wallet has
@@ -509,9 +509,6 @@ func TestSPVNotificationRegistrationFailure(t *testing.T) {
 		backEnd: "neutrino",
 		notify: func([]btcutil.Address) error {
 			notified++
-			if notified == 1 {
-				return nil // Register change during transaction creation.
-			}
 			// Losing the active backend after storing the transaction must not turn a retained payment into
 			// an ordinary send failure.
 			w.chainClientLock.Lock()
@@ -527,10 +524,78 @@ func TestSPVNotificationRegistrationFailure(t *testing.T) {
 	sent, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
 	require.NoError(t, err)
 	require.NotNil(t, sent)
-	assert.Equal(t, 2, notified)
+	assert.Equal(t, 1, notified)
 	assert.Equal(t, 1, broadcasts, "use the captured SPV backend for the retained payment")
 	unmined, unspent := walletTxState(t, w)
 	require.Len(t, unmined, 1)
 	assert.Equal(t, sent.TxHash(), unmined[0].TxHash())
 	assert.False(t, hasOutPoint(unspent, funding))
+}
+
+// TestNotificationRegistrationFailure checks that a full-node send whose watch registration fails reports the failure
+// and leaves no recorded payment behind for a later rebroadcast, since nothing was broadcast.
+func TestNotificationRegistrationFailure(t *testing.T) {
+	w, cleanup := testWallet(t)
+	t.Cleanup(cleanup)
+	funding := fundWallet(t, w, 100_000)
+	notifyErr := errors.New("registration failed")
+	w.chainClient = &scriptedChainClient{
+		backEnd: "pearld",
+		notify:  func([]btcutil.Address) error { return notifyErr },
+		send: func(*wire.MsgTx) error {
+			t.Error("a failed registration must not reach broadcast")
+			return nil
+		},
+	}
+	tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
+	require.ErrorIs(t, err, notifyErr)
+	assert.Nil(t, tx)
+	unmined, unspent := walletTxState(t, w)
+	assert.Empty(t, unmined)
+	require.Len(t, unspent, 1)
+	assert.Equal(t, funding, unspent[0].OutPoint)
+}
+
+// detachingChainClient removes the wallet's chain client when it is asked for the chain tip, as Stop does to a wallet
+// that is stopped while a send is in progress.
+type detachingChainClient struct {
+	scriptedChainClient
+	detach func()
+}
+
+func (c *detachingChainClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
+	c.detach()
+	return c.scriptedChainClient.BlockStamp()
+}
+
+// TestSendOutputsWithoutChainClientRecordsNothing checks that a send whose wallet loses its chain client while the
+// transaction is created fails without recording or broadcasting the transaction.
+func TestSendOutputsWithoutChainClientRecordsNothing(t *testing.T) {
+	w, cleanup := testWallet(t)
+	t.Cleanup(cleanup)
+	funding := fundWallet(t, w, 100_000)
+	client := &detachingChainClient{
+		detach: func() {
+			w.chainClientLock.Lock()
+			w.chainClient = nil
+			w.chainClientLock.Unlock()
+		},
+	}
+	client.notify = func([]btcutil.Address) error {
+		t.Error("an unrecorded transaction must not be watched")
+		return nil
+	}
+	client.send = func(*wire.MsgTx) error {
+		t.Error("an unrecorded transaction must not be broadcast")
+		return nil
+	}
+	w.chainClient = client
+
+	tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
+	require.ErrorIs(t, err, errChainNotConnected)
+	assert.Nil(t, tx)
+	unmined, unspent := walletTxState(t, w)
+	assert.Empty(t, unmined)
+	require.Len(t, unspent, 1)
+	assert.Equal(t, funding, unspent[0].OutPoint)
 }

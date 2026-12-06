@@ -100,19 +100,19 @@ type Wallet struct {
 	recovering     atomic.Value
 	recoveryWindow uint32
 
-	// Channel for transaction creation requests.
-	createTxRequests chan createTxRequest
+	// lockStateMu serializes the changes to the address manager's locked state made by Unlock, Lock, Stop, the relock
+	// timer and ChangePrivatePassphrase with transaction creation, which holds it from coin selection until the
+	// transaction is signed, and for a send recorded, so that the wallet is not locked in between. Holding it across a
+	// whole creation also serializes creations, so that a send's outputs are recorded as spent before the next
+	// creation selects outputs.
+	lockStateMu sync.Mutex
 
-	// Channels for the manager locker.
-	unlockRequests     chan unlockRequest
-	lockRequests       chan struct{}
-	holdUnlockRequests chan chan heldUnlock
-	lockState          chan bool
-	changePassphrase   chan changePassphraseRequest
-
-	// pendingLock carries a timed unlock's relock timeout from a stopped walletLocker to the next one, since the
-	// address manager stays unlocked across Stop and Start.
-	pendingLock <-chan time.Time
+	// relockTimer locks the wallet when a timed unlock expires at relockAt. relockGen changes whenever an unlock or a
+	// lock replaces the pending relock, and a timer callback acts only if relockGen still has the value it had when the
+	// timer was set. All three are guarded by lockStateMu.
+	relockTimer *time.Timer
+	relockAt    time.Time
+	relockGen   uint64
 
 	chainParams *chaincfg.Params
 	wg          sync.WaitGroup
@@ -143,10 +143,6 @@ func (w *Wallet) Start() {
 		w.started = true
 	}
 	w.quitMu.Unlock()
-
-	w.wg.Add(2)
-	go w.txCreator()
-	go w.walletLocker()
 }
 
 // SynchronizeRPC associates the wallet with the consensus RPC client,
@@ -247,7 +243,7 @@ func (w *Wallet) quitChan() <-chan struct{} {
 	return c
 }
 
-// Stop signals all wallet goroutines to shutdown.
+// Stop signals all wallet goroutines to shutdown and locks the wallet.
 func (w *Wallet) Stop() {
 	<-w.endRecovery()
 
@@ -266,6 +262,16 @@ func (w *Wallet) Stop() {
 		}
 		w.chainClientLock.Unlock()
 	}
+
+	// Lock the wallet once a transaction creation in progress has finished, and cancel any relock timeout. Unlock
+	// refuses to unlock a wallet whose quit channel is closed, so the wallet stays locked until it is started again.
+	w.lockStateMu.Lock()
+	if w.Manager.IsLocked() {
+		w.cancelRelock()
+	} else {
+		w.lockManager()
+	}
+	w.lockStateMu.Unlock()
 }
 
 // ShuttingDown returns whether the wallet is currently in the process of
@@ -1239,92 +1245,55 @@ func logFilterBlocksResp(block wtxmgr.BlockMeta, resp *chain.FilterBlocksRespons
 	}
 }
 
-type (
-	createTxRequest struct {
-		account     uint32
-		outputs     []*wire.TxOut
-		minconf     int32
-		feeSatPerKB btcutil.Amount
-		resp        chan createTxResponse
-	}
-	createTxResponse struct {
-		tx  *txauthor.AuthoredTx
-		err error
-	}
-)
-
-// txCreator is responsible for the input selection and creation of
-// transactions.  These functions are the responsibility of this method
-// (designed to be run as its own goroutine) since input selection must be
-// serialized, or else it is possible to create double spends by choosing the
-// same inputs for multiple transactions.  Along with input selection, this
-// method is also responsible for the signing of transactions, since we don't
-// want to end up in a situation where we run out of inputs as multiple
-// transactions are being created.  In this situation, it would then be possible
-// for both requests, rather than just one, to fail due to not enough available
-// inputs.
-func (w *Wallet) txCreator() {
-	quit := w.quitChan()
-out:
-	for {
-		select {
-		case txr := <-w.createTxRequests:
-			// Prevent the wallet from locking while we are assembling the transaction.
-			heldUnlock, err := w.holdUnlock()
-			if err != nil {
-				txr.resp <- createTxResponse{nil, err}
-				continue
-			}
-
-			tx, err := w.txToOutputs(txr.outputs, txr.account, txr.minconf, txr.feeSatPerKB)
-
-			heldUnlock.release()
-			txr.resp <- createTxResponse{tx, err}
-		case <-quit:
-			break out
-		}
-	}
-	w.wg.Done()
-}
-
 // createTx creates a new signed transaction spending unspent BIP0086 outputs of the given account with at least
 // minconf confirmations to the given outputs. Inputs are selected largest first, and change to a new BIP0086 internal
 // address of the account and a fee at satPerKb are included as needed. All transaction creation through this function
-// is serialized to prevent the creation of many transactions which spend the same outputs.
-func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32,
-	satPerKb btcutil.Amount) (*txauthor.AuthoredTx, error) {
+// is serialized, and the wallet cannot be locked until the transaction is signed. If commit is not nil, it is called
+// with the new transaction before the next creation can start; a caller that spends the transaction records it there,
+// so that the next creation does not select the same outputs. An error from commit is returned with a nil
+// transaction.
+func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32, satPerKb btcutil.Amount,
+	commit func(*txauthor.AuthoredTx) error) (*txauthor.AuthoredTx, error) {
 
-	req := createTxRequest{
-		account:     account,
-		outputs:     outputs,
-		minconf:     minconf,
-		feeSatPerKB: satPerKb,
-		resp:        make(chan createTxResponse),
+	// Read the chain tip before taking the mutex, so that no chain backend call is made while holding it. An error
+	// here is returned only if the wallet is unlocked, as it was when the backend was asked after the lock check.
+	var bs *waddrmgr.BlockStamp
+	chainClient, chainErr := w.requireChainClient()
+	if chainErr == nil {
+		bs, chainErr = chainClient.BlockStamp()
 	}
-	w.createTxRequests <- req
-	resp := <-req.resp
-	return resp.tx, resp.err
+
+	w.lockStateMu.Lock()
+	defer w.lockStateMu.Unlock()
+
+	// A timed unlock that expired while another creation held the mutex locks the wallet before this creation can
+	// start, even if this call took the mutex before the relock timer's callback.
+	if !w.relockAt.IsZero() && !time.Now().Before(w.relockAt) {
+		w.lockManager()
+	}
+	if w.Manager.IsLocked() {
+		// TODO(davec): This should be defined and exported from
+		// waddrmgr.
+		return nil, waddrmgr.ManagerError{
+			ErrorCode:   waddrmgr.ErrLocked,
+			Description: "address manager is locked",
+		}
+	}
+	if chainErr != nil {
+		return nil, chainErr
+	}
+
+	tx, err := w.txToOutputs(outputs, account, minconf, satPerKb, bs)
+	if err != nil {
+		return nil, err
+	}
+	if commit != nil {
+		if err := commit(tx); err != nil {
+			return nil, err
+		}
+	}
+	return tx, nil
 }
-
-type (
-	unlockRequest struct {
-		passphrase []byte
-		lockAfter  <-chan time.Time // nil prevents the timeout.
-		err        chan error
-	}
-
-	changePassphraseRequest struct {
-		old, new []byte
-		err      chan error
-	}
-
-	// heldUnlock is a tool to prevent the wallet from automatically
-	// locking after some timeout before an operation which needed
-	// the unlocked wallet has finished.  Any acquired heldUnlock
-	// *must* be released (preferably with a defer) or the wallet
-	// will forever remain unlocked.
-	heldUnlock chan struct{}
-)
 
 // endRecovery tells (*Wallet).recovery to stop, if running, and returns a
 // channel that will be closed when the recovery routine exits.
@@ -1343,145 +1312,100 @@ func (w *Wallet) endRecovery() <-chan struct{} {
 	return c
 }
 
-// walletLocker manages the locked/unlocked state of a wallet.
-func (w *Wallet) walletLocker() {
-	// Resume the relock timeout a previous run left pending. Start runs this goroutine only after the previous one
-	// has exited.
-	timeout := w.pendingLock
-	holdChan := make(heldUnlock)
-	quit := w.quitChan()
-out:
-	for {
-		select {
-		case req := <-w.unlockRequests:
-			err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-				addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-				return w.Manager.Unlock(addrmgrNs, req.passphrase)
-			})
-			if err != nil {
-				req.err <- err
-				continue
-			}
-			timeout = req.lockAfter
-			if timeout == nil {
-				log.Info("The wallet has been unlocked without a time limit")
-			} else {
-				log.Info("The wallet has been temporarily unlocked")
-			}
-			req.err <- nil
-			continue
-
-		case req := <-w.changePassphrase:
-			err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-				addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-				return w.Manager.ChangePassphrase(
-					addrmgrNs, req.old, req.new, &waddrmgr.DefaultScryptOptions,
-				)
-			})
-			req.err <- err
-			continue
-
-		case req := <-w.holdUnlockRequests:
-			if w.Manager.IsLocked() {
-				close(req)
-				continue
-			}
-
-			req <- holdChan
-			<-holdChan // Block until the lock is released.
-
-			// If, after holding onto the unlocked wallet for some
-			// time, the timeout has expired, lock it now instead
-			// of hoping it gets unlocked next time the top level
-			// select runs.
-			select {
-			case <-timeout:
-				// Let the top level select fallthrough so the
-				// wallet is locked.
-			default:
-				continue
-			}
-
-		case w.lockState <- w.Manager.IsLocked():
-			continue
-
-		case <-quit:
-			w.pendingLock = timeout
-			break out
-
-		case <-w.lockRequests:
-		case <-timeout:
-		}
-
-		// Select statement fell through by an explicit lock or the
-		// timer expiring.  Lock the manager here.
-
-		// We can't lock the manager if recovery is active because we use
-		// cryptoKeyPriv in recovery.
-		<-w.endRecovery()
-
-		timeout = nil
-		err := w.Manager.Lock()
-		if err != nil && !waddrmgr.IsError(err, waddrmgr.ErrLocked) {
-			log.Errorf("Could not lock wallet: %v", err)
-		} else {
-			log.Info("The wallet has been locked")
-		}
+// Unlock unlocks the wallet's address manager and relocks it after timeout has expired. A timeout of 0 keeps the
+// wallet unlocked until it is locked explicitly or the wallet is stopped, and a negative timeout is refused. If the
+// wallet is already unlocked and the new passphrase is correct, the current timeout is replaced with the new one. The
+// wallet will be locked if the passphrase is incorrect or any other error occurs during the unlock, and a pending
+// timeout then stays as it was. A wallet that is stopping or stopped, and not yet started again, is not unlocked:
+// ErrWalletShuttingDown is returned.
+func (w *Wallet) Unlock(passphrase []byte, timeout time.Duration) error {
+	if timeout < 0 {
+		return fmt.Errorf("%w: %v", errNegativeUnlockTimeout, timeout)
 	}
-	w.wg.Done()
+
+	w.lockStateMu.Lock()
+	defer w.lockStateMu.Unlock()
+
+	// Stop closes the quit channel before it takes lockStateMu to lock the wallet, so an unlock that sees the
+	// channel open is undone by that Stop.
+	if w.ShuttingDown() {
+		return ErrWalletShuttingDown
+	}
+
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
+		return w.Manager.Unlock(addrmgrNs, passphrase)
+	})
+	if err != nil {
+		return err
+	}
+
+	w.cancelRelock()
+	if timeout == 0 {
+		log.Info("The wallet has been unlocked without a time limit")
+		return nil
+	}
+	gen := w.relockGen
+	w.relockAt = time.Now().Add(timeout)
+	w.relockTimer = time.AfterFunc(timeout, func() { w.relockAfterTimeout(gen) })
+	log.Info("The wallet has been temporarily unlocked")
+	return nil
 }
 
-// Unlock unlocks the wallet's address manager and relocks it after timeout has
-// expired.  If the wallet is already unlocked and the new passphrase is
-// correct, the current timeout is replaced with the new one.  The wallet will
-// be locked if the passphrase is incorrect or any other error occurs during the
-// unlock.
-func (w *Wallet) Unlock(passphrase []byte, lock <-chan time.Time) error {
-	err := make(chan error, 1)
-	w.unlockRequests <- unlockRequest{
-		passphrase: passphrase,
-		lockAfter:  lock,
-		err:        err,
+// errNegativeUnlockTimeout is returned by Unlock for a negative timeout.
+var errNegativeUnlockTimeout = errors.New("unlock timeout must not be negative")
+
+// relockAfterTimeout locks the wallet when the timed unlock that set relockGen to gen expires. It does nothing if a
+// later unlock or lock has replaced that timeout.
+func (w *Wallet) relockAfterTimeout(gen uint64) {
+	w.lockStateMu.Lock()
+	defer w.lockStateMu.Unlock()
+
+	if gen != w.relockGen {
+		return
 	}
-	return <-err
+	w.lockManager()
 }
 
-// Lock locks the wallet's address manager.
+// cancelRelock stops the pending relock, if any, so that its timer callback does nothing even if it has already
+// started. It must be called with lockStateMu held.
+func (w *Wallet) cancelRelock() {
+	w.relockGen++
+	if w.relockTimer != nil {
+		w.relockTimer.Stop()
+		w.relockTimer = nil
+	}
+	w.relockAt = time.Time{}
+}
+
+// lockManager cancels any pending relock and locks the address manager, which zeroes its private key material. It
+// must be called with lockStateMu held.
+func (w *Wallet) lockManager() {
+	w.cancelRelock()
+
+	// We can't lock the manager if recovery is active because we use
+	// cryptoKeyPriv in recovery.
+	<-w.endRecovery()
+
+	err := w.Manager.Lock()
+	if err != nil && !waddrmgr.IsError(err, waddrmgr.ErrLocked) {
+		log.Errorf("Could not lock wallet: %v", err)
+	} else {
+		log.Info("The wallet has been locked")
+	}
+}
+
+// Lock locks the wallet's address manager and cancels any pending relock timeout.
 func (w *Wallet) Lock() {
-	w.lockRequests <- struct{}{}
+	w.lockStateMu.Lock()
+	defer w.lockStateMu.Unlock()
+
+	w.lockManager()
 }
 
 // Locked returns whether the account manager for a wallet is locked.
 func (w *Wallet) Locked() bool {
-	return <-w.lockState
-}
-
-// holdUnlock prevents the wallet from being locked.  The heldUnlock object
-// *must* be released, or the wallet will forever remain unlocked.
-//
-// TODO: To prevent the above scenario, perhaps closures should be passed
-// to the walletLocker goroutine and disallow callers from explicitly
-// handling the locking mechanism.
-func (w *Wallet) holdUnlock() (heldUnlock, error) {
-	req := make(chan heldUnlock)
-	w.holdUnlockRequests <- req
-	hl, ok := <-req
-	if !ok {
-		// TODO(davec): This should be defined and exported from
-		// waddrmgr.
-		return nil, waddrmgr.ManagerError{
-			ErrorCode:   waddrmgr.ErrLocked,
-			Description: "address manager is locked",
-		}
-	}
-	return hl, nil
-}
-
-// release releases the hold on the unlocked-state of the wallet and allows the
-// wallet to be locked again.  If a lock timeout has already expired, the
-// wallet is locked again as soon as release is called.
-func (c heldUnlock) release() {
-	c <- struct{}{}
+	return w.Manager.IsLocked()
 }
 
 // ChangePrivatePassphrase attempts to change the passphrase for a wallet from
@@ -1489,13 +1413,15 @@ func (c heldUnlock) release() {
 // manager locking and unlocking.  The lock state will be the same as it was
 // before the password change.
 func (w *Wallet) ChangePrivatePassphrase(old, new []byte) error {
-	err := make(chan error, 1)
-	w.changePassphrase <- changePassphraseRequest{
-		old: old,
-		new: new,
-		err: err,
-	}
-	return <-err
+	w.lockStateMu.Lock()
+	defer w.lockStateMu.Unlock()
+
+	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		return w.Manager.ChangePassphrase(
+			addrmgrNs, old, new, &waddrmgr.DefaultScryptOptions,
+		)
+	})
 }
 
 // AccountAddresses returns the addresses for every created address for an
@@ -2781,12 +2707,28 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 		}
 	}
 
-	createdTx, err := w.createTx(outputs, account, minconf, satPerKb)
+	// Record the transaction before the next creation can start, so that it does not select the same outputs. A
+	// wallet that was stopped while the transaction was created has no chain client, and records nothing.
+	var ourAddrs []btcutil.Address
+	createdTx, err := w.createTx(outputs, account, minconf, satPerKb, func(tx *txauthor.AuthoredTx) error {
+		var err error
+		if chainClient, err = w.requireChainClient(); err != nil {
+			return err
+		}
+		ourAddrs, err = w.recordTransaction(tx.Tx)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	txHash, err := w.reliablyPublishTransaction(createdTx.Tx)
+	if err := w.watchTransaction(createdTx.Tx, ourAddrs, chainClient); err != nil {
+		// Nothing has been broadcast. Remove the recorded transaction rather than report a failed send and later
+		// rebroadcast its payment.
+		w.removeUnminedTx(createdTx.Tx)
+		return nil, err
+	}
+	txHash, err := w.publishTransaction(createdTx.Tx, chainClient)
 	if err != nil {
 		return nil, err
 	}
@@ -2892,6 +2834,21 @@ func (w *Wallet) reliablyPublishTransaction(tx *wire.MsgTx) (*chainhash.Hash, er
 		return nil, err
 	}
 
+	ourAddrs, err := w.recordTransaction(tx)
+	if err != nil {
+		return nil, err
+	}
+	if err := w.watchTransaction(tx, ourAddrs, chainClient); err != nil {
+		return nil, err
+	}
+
+	// Use the same backend after committing, even if the wallet disconnects or replaces its client while this
+	// publication is in progress.
+	return w.publishTransaction(tx, chainClient)
+}
+
+// recordTransaction stores tx as an unmined transaction and returns the wallet's addresses among its outputs.
+func (w *Wallet) recordTransaction(tx *wire.MsgTx) ([]btcutil.Address, error) {
 	// Keep the signed transaction and its input reservations across restarts. SPV peer responses are relay
 	// observations, not authoritative wallet state.
 	txRec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
@@ -2930,21 +2887,36 @@ func (w *Wallet) reliablyPublishTransaction(tx *wire.MsgTx) (*chainhash.Hash, er
 	if err != nil {
 		return nil, err
 	}
+	return ourAddrs, nil
+}
 
-	// We'll also ask to be notified of the transaction once it confirms on-chain. This is done outside of the
-	// database transaction to prevent backend interaction within it.
+// watchTransaction asks the backend to notify the wallet of tx once it confirms on-chain. This is done outside of the
+// database transaction that records tx to prevent backend interaction within it. Under SPV a failure is only logged.
+func (w *Wallet) watchTransaction(tx *wire.MsgTx, ourAddrs []btcutil.Address, chainClient chain.Interface) error {
 	if err := chainClient.NotifyReceived(ourAddrs); err != nil {
 		if chainClient.BackEnd() != "neutrino" {
-			return nil, err
+			return err
 		}
 		// The record is committed. Keep returning the pending payment's txid even if registration fails, so
 		// callers do not create another payment.
-		log.Warnf("Unable to watch pending SPV transaction %v: %v", txRec.Hash, err)
+		log.Warnf("Unable to watch pending SPV transaction %v: %v", tx.TxHash(), err)
 	}
+	return nil
+}
 
-	// Use the same backend after committing, even if the wallet disconnects or replaces its client while this
-	// publication is in progress.
-	return w.publishTransaction(tx, chainClient)
+// removeUnminedTx removes tx, which has not been broadcast, from the unmined transactions of the store.
+func (w *Wallet) removeUnminedTx(tx *wire.MsgTx) {
+	err := walletdb.Update(w.db, func(dbTx walletdb.ReadWriteTx) error {
+		txmgrNs := dbTx.ReadWriteBucket(wtxmgrNamespaceKey)
+		txRec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
+		if err != nil {
+			return err
+		}
+		return w.TxStore.RemoveUnminedTx(txmgrNs, txRec)
+	})
+	if err != nil {
+		log.Warnf("Unable to remove unpublished transaction %v: %v", tx.TxHash(), err)
+	}
 }
 
 // publishTransaction republishes an existing transaction. SPV relay results never remove stored payments; the pearld
@@ -3148,21 +3120,15 @@ func OpenWithRetry(db walletdb.DB, pubPass []byte, params *chaincfg.Params,
 	log.Infof("Opened wallet") // TODO: log balance? last sync height?
 
 	w := &Wallet{
-		publicPassphrase:   pubPass,
-		db:                 db,
-		Manager:            addrMgr,
-		TxStore:            txMgr,
-		lockedOutpoints:    map[wire.OutPoint]struct{}{},
-		recoveryWindow:     recoveryWindow,
-		createTxRequests:   make(chan createTxRequest),
-		unlockRequests:     make(chan unlockRequest),
-		lockRequests:       make(chan struct{}),
-		holdUnlockRequests: make(chan chan heldUnlock),
-		lockState:          make(chan bool),
-		changePassphrase:   make(chan changePassphraseRequest),
-		chainParams:        params,
-		quit:               make(chan struct{}),
-		syncRetryInterval:  syncRetryInterval,
+		publicPassphrase:  pubPass,
+		db:                db,
+		Manager:           addrMgr,
+		TxStore:           txMgr,
+		lockedOutpoints:   map[wire.OutPoint]struct{}{},
+		recoveryWindow:    recoveryWindow,
+		chainParams:       params,
+		quit:              make(chan struct{}),
+		syncRetryInterval: syncRetryInterval,
 	}
 
 	return w, nil

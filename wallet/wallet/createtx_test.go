@@ -151,7 +151,7 @@ func TestCreateTxSpendsLargestFirst(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, test.amount)}, 0, 1, 1000)
+			tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, test.amount)}, 0, 1, 1000, nil)
 			require.NoError(t, err)
 
 			inputs := make([]wire.OutPoint, 0, len(tx.Tx.TxIn))
