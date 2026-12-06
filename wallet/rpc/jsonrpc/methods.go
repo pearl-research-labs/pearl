@@ -1278,14 +1278,14 @@ func makeOutputs(pairs map[string]btcutil.Amount, chainParams *chaincfg.Params) 
 
 // sendPairs creates and sends payment transactions. It returns the transaction hash in string format upon success.
 // All errors are returned in btcjson.RPCError format.
-func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, keyScope waddrmgr.KeyScope, account uint32,
-	minconf int32, feeSatPerKb btcutil.Amount) (string, error) {
+func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint32, minconf int32,
+	feeSatPerKb btcutil.Amount) (string, error) {
 
 	outputs, err := makeOutputs(amounts, w.ChainParams())
 	if err != nil {
 		return "", err
 	}
-	tx, err := w.SendOutputs(outputs, &keyScope, account, minconf, feeSatPerKb, wallet.CoinSelectionLargest)
+	tx, err := w.SendOutputs(outputs, account, minconf, feeSatPerKb)
 	if err != nil {
 		if err == txrules.ErrAmountNegative {
 			return "", ErrNeedPositiveAmount
@@ -1371,7 +1371,7 @@ func sendFrom(icmd interface{}, w *wallet.Wallet, chainClient *chain.RPCClient) 
 		cmd.ToAddress: amt,
 	}
 
-	return sendPairs(w, pairs, waddrmgr.KeyScopeBIP0086, account, minConf, feeRate)
+	return sendPairs(w, pairs, account, minConf, feeRate)
 }
 
 // sendMany handles a sendmany RPC request by creating a new transaction
@@ -1417,7 +1417,7 @@ func sendMany(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		return nil, err
 	}
 
-	return sendPairs(w, pairs, waddrmgr.KeyScopeBIP0086, account, minConf, feeRate)
+	return sendPairs(w, pairs, account, minConf, feeRate)
 }
 
 // sendToAddress handles a sendtoaddress RPC request by creating a new
@@ -1458,7 +1458,7 @@ func sendToAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	}
 
 	// sendtoaddress always spends from the default account, this matches bitcoind
-	return sendPairs(w, pairs, waddrmgr.KeyScopeBIP0086, waddrmgr.DefaultAccountNum, 1, feeRate)
+	return sendPairs(w, pairs, waddrmgr.DefaultAccountNum, 1, feeRate)
 }
 
 // signMessage signs the given message with the private key for the given

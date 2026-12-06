@@ -228,8 +228,7 @@ func TestImportedKeyCredits(t *testing.T) {
 
 	// A send that needs more than the default coin fails, and nothing is published.
 	_, err = w.SendOutputs(
-		[]*wire.TxOut{wire.NewTxOut(80000, defScript)}, &keyScope, waddrmgr.DefaultAccountNum, 0, 1000,
-		CoinSelectionLargest,
+		[]*wire.TxOut{wire.NewTxOut(80000, defScript)}, waddrmgr.DefaultAccountNum, 0, 1000,
 	)
 	var inputErr txauthor.InputSourceError
 	require.ErrorAs(t, err, &inputErr)
@@ -238,16 +237,14 @@ func TestImportedKeyCredits(t *testing.T) {
 	// So does a send from the number of the imported account: none of its coins is eligible, so coin selection
 	// fails before anything is signed.
 	_, err = w.SendOutputs(
-		[]*wire.TxOut{wire.NewTxOut(10000, defScript)}, &keyScope, waddrmgr.ImportedAddrAccount, 0, 1000,
-		CoinSelectionLargest,
+		[]*wire.TxOut{wire.NewTxOut(10000, defScript)}, waddrmgr.ImportedAddrAccount, 0, 1000,
 	)
 	require.ErrorAs(t, err, &inputErr)
 	require.Empty(t, client.sent)
 
 	// A send that fits spends the default coin only.
 	tx, err := w.SendOutputs(
-		[]*wire.TxOut{wire.NewTxOut(10000, defScript)}, &keyScope, waddrmgr.DefaultAccountNum, 0, 1000,
-		CoinSelectionLargest,
+		[]*wire.TxOut{wire.NewTxOut(10000, defScript)}, waddrmgr.DefaultAccountNum, 0, 1000,
 	)
 	require.NoError(t, err)
 	require.Equal(t, []chainhash.Hash{tx.TxHash()}, client.sent)

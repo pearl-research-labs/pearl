@@ -76,35 +76,6 @@ var (
 	wtxmgrNamespaceKey   = []byte("wtxmgr")
 )
 
-// Coin represents a spendable UTXO which is available for coin selection.
-type Coin struct {
-	wire.TxOut
-
-	wire.OutPoint
-}
-
-// CoinSelectionStrategy is an interface that represents a coin selection
-// strategy. A coin selection strategy is responsible for ordering, shuffling or
-// filtering a list of coins before they are passed to the coin selection
-// algorithm.
-type CoinSelectionStrategy interface {
-	// ArrangeCoins takes a list of coins and arranges them according to the
-	// specified coin selection strategy and fee rate.
-	ArrangeCoins(eligible []Coin, feeSatPerKb btcutil.Amount) ([]Coin,
-		error)
-}
-
-var (
-	// CoinSelectionLargest always picks the largest available utxo to add
-	// to the transaction next.
-	CoinSelectionLargest CoinSelectionStrategy = &LargestFirstCoinSelector{}
-
-	// CoinSelectionRandom randomly selects the next utxo to add to the
-	// transaction. This strategy prevents the creation of ever smaller
-	// utxos over time.
-	CoinSelectionRandom CoinSelectionStrategy = &RandomCoinSelector{}
-)
-
 // Wallet is a structure containing all the components for a
 // complete wallet.  It contains the Armory-style key store
 // addresses and keys),
@@ -1239,17 +1210,11 @@ func logFilterBlocksResp(block wtxmgr.BlockMeta, resp *chain.FilterBlocksRespons
 
 type (
 	createTxRequest struct {
-		coinSelectKeyScope    *waddrmgr.KeyScope
-		changeKeyScope        *waddrmgr.KeyScope
-		account               uint32
-		outputs               []*wire.TxOut
-		minconf               int32
-		feeSatPerKB           btcutil.Amount
-		coinSelectionStrategy CoinSelectionStrategy
-		dryRun                bool
-		resp                  chan createTxResponse
-		selectUtxos           []wire.OutPoint
-		allowUtxo             func(wtxmgr.Credit) bool
+		account     uint32
+		outputs     []*wire.TxOut
+		minconf     int32
+		feeSatPerKB btcutil.Amount
+		resp        chan createTxResponse
 	}
 	createTxResponse struct {
 		tx  *txauthor.AuthoredTx
@@ -1280,12 +1245,7 @@ out:
 				continue
 			}
 
-			tx, err := w.txToOutputs(
-				txr.outputs, txr.coinSelectKeyScope,
-				txr.changeKeyScope, txr.account, txr.minconf,
-				txr.feeSatPerKB, txr.coinSelectionStrategy,
-				txr.dryRun, txr.selectUtxos, txr.allowUtxo,
-			)
+			tx, err := w.txToOutputs(txr.outputs, txr.account, txr.minconf, txr.feeSatPerKB)
 
 			heldUnlock.release()
 			txr.resp <- createTxResponse{tx, err}
@@ -1296,95 +1256,19 @@ out:
 	w.wg.Done()
 }
 
-// txCreateOptions is a set of optional arguments to modify the tx creation
-// process. This can be used to do things like use a custom coin selection
-// scope, which otherwise will default to the specified coin selection scope.
-type txCreateOptions struct {
-	changeKeyScope *waddrmgr.KeyScope
-	selectUtxos    []wire.OutPoint
-	allowUtxo      func(wtxmgr.Credit) bool
-}
-
-// TxCreateOption is a set of optional arguments to modify the tx creation
-// process. This can be used to do things like use a custom coin selection
-// scope, which otherwise will default to the specified coin selection scope.
-type TxCreateOption func(*txCreateOptions)
-
-// defaultTxCreateOptions is the default set of options.
-func defaultTxCreateOptions() *txCreateOptions {
-	return &txCreateOptions{}
-}
-
-// WithCustomChangeScope can be used to specify a change scope for the change
-// address. If unspecified, then the same scope will be used for both inputs
-// and the change addr. Not specifying any scope at all (nil) will use all
-// available coins and the default change scope (P2TR).
-func WithCustomChangeScope(changeScope *waddrmgr.KeyScope) TxCreateOption {
-	return func(opts *txCreateOptions) {
-		opts.changeKeyScope = changeScope
-	}
-}
-
-// WithCustomSelectUtxos is used to specify the inputs to be used while
-// creating txns.
-func WithCustomSelectUtxos(utxos []wire.OutPoint) TxCreateOption {
-	return func(opts *txCreateOptions) {
-		opts.selectUtxos = utxos
-	}
-}
-
-// WithUtxoFilter is used to restrict the selection of the internal wallet
-// inputs by further external conditions. Utxos which pass the filter are
-// considered when creating the transaction.
-func WithUtxoFilter(allowUtxo func(utxo wtxmgr.Credit) bool) TxCreateOption {
-	return func(opts *txCreateOptions) {
-		opts.allowUtxo = allowUtxo
-	}
-}
-
-// CreateSimpleTx creates a new signed transaction spending unspent outputs with
-// at least minconf confirmations spending to any number of address/amount
-// pairs. Only unspent outputs belonging to the given key scope and account will
-// be selected, unless a key scope is not specified. In that case, inputs from all
-// accounts may be selected, no matter what key scope they belong to. Change and an
-// appropriate transaction fee are automatically included, if necessary. All
-// transaction creation through this function is serialized to prevent the
-// creation of many transactions which spend the same outputs.
-//
-// A set of functional options can be passed in to apply modifications to the
-// tx creation process such as using a custom change scope, which otherwise
-// defaults to the same as the specified coin selection scope.
-//
-// NOTE: The dryRun argument can be set true to create a tx that doesn't alter
-// the database. A tx created with this set to true SHOULD NOT be broadcast.
-func (w *Wallet) CreateSimpleTx(coinSelectKeyScope *waddrmgr.KeyScope,
-	account uint32, outputs []*wire.TxOut, minconf int32,
-	satPerKb btcutil.Amount, coinSelectionStrategy CoinSelectionStrategy,
-	dryRun bool, optFuncs ...TxCreateOption) (*txauthor.AuthoredTx, error) {
-
-	opts := defaultTxCreateOptions()
-	for _, optFunc := range optFuncs {
-		optFunc(opts)
-	}
-
-	// If the change scope isn't set, then it should be the same as the
-	// coin selection scope in order to match existing behavior.
-	if opts.changeKeyScope == nil {
-		opts.changeKeyScope = coinSelectKeyScope
-	}
+// createTx creates a new signed transaction spending unspent BIP0086 outputs of the given account with at least
+// minconf confirmations to the given outputs. Inputs are selected largest first, and change to a new BIP0086 internal
+// address of the account and a fee at satPerKb are included as needed. All transaction creation through this function
+// is serialized to prevent the creation of many transactions which spend the same outputs.
+func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32,
+	satPerKb btcutil.Amount) (*txauthor.AuthoredTx, error) {
 
 	req := createTxRequest{
-		coinSelectKeyScope:    coinSelectKeyScope,
-		changeKeyScope:        opts.changeKeyScope,
-		account:               account,
-		outputs:               outputs,
-		minconf:               minconf,
-		feeSatPerKB:           satPerKb,
-		coinSelectionStrategy: coinSelectionStrategy,
-		dryRun:                dryRun,
-		resp:                  make(chan createTxResponse),
-		selectUtxos:           opts.selectUtxos,
-		allowUtxo:             opts.allowUtxo,
+		account:     account,
+		outputs:     outputs,
+		minconf:     minconf,
+		feeSatPerKB: satPerKb,
+		resp:        make(chan createTxResponse),
 	}
 	w.createTxRequests <- req
 	resp := <-req.resp
@@ -2811,21 +2695,12 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 	return amount, err
 }
 
-// SendOutputs creates and sends payment transactions. Coin selection is performed by the wallet, choosing inputs that
-// belong to the given key scope and account, unless a key scope is not specified. In that case, inputs from accounts
-// matching the account number provided across all key scopes may be selected. It returns the transaction upon
-// success. Under SPV, success means the payment is retained as pending, even if peers reject it. Rebroadcast that
-// transaction by txid instead of creating a retry.
-func (w *Wallet) SendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope, account uint32, minconf int32,
-	satPerKb btcutil.Amount, coinSelectionStrategy CoinSelectionStrategy) (*wire.MsgTx, error) {
-
-	return w.sendOutputs(outputs, keyScope, account, minconf, satPerKb, coinSelectionStrategy)
-}
-
-// sendOutputs creates and sends payment transactions. It returns the transaction upon success.
-func (w *Wallet) sendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope, account uint32, minconf int32,
-	satPerKb btcutil.Amount, coinSelectionStrategy CoinSelectionStrategy,
-	selectedUtxos ...wire.OutPoint) (*wire.MsgTx, error) {
+// SendOutputs creates and sends payment transactions. Coin selection is performed by the wallet, choosing inputs
+// largest first from the BIP0086 UTXOs of the given account. It returns the transaction upon success. Under SPV,
+// success means the payment is retained as pending, even if peers reject it. Rebroadcast that transaction by txid
+// instead of creating a retry.
+func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
+	satPerKb btcutil.Amount) (*wire.MsgTx, error) {
 
 	// Ensure the outputs to be created adhere to the network's consensus rules.
 	for _, output := range outputs {
@@ -2853,8 +2728,7 @@ func (w *Wallet) sendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope,
 		}
 	}
 
-	createdTx, err := w.CreateSimpleTx(keyScope, account, outputs, minconf, satPerKb,
-		coinSelectionStrategy, false, WithCustomSelectUtxos(selectedUtxos))
+	createdTx, err := w.createTx(outputs, account, minconf, satPerKb)
 	if err != nil {
 		return nil, err
 	}

@@ -6,9 +6,7 @@
 package wallet
 
 import (
-	"errors"
 	"fmt"
-	"math/rand"
 	"sort"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
@@ -22,7 +20,9 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
-func makeInputSource(eligible []Coin) txauthor.InputSource {
+// makeInputSource returns an input source that adds credits from eligible, in order, until the requested target is
+// reached.
+func makeInputSource(eligible []wtxmgr.Credit) txauthor.InputSource {
 	// Current inputs and their total value. These are closed over by the
 	// returned input source and reused across multiple calls.
 	currentTotal := btcutil.Amount(0)
@@ -35,48 +35,19 @@ func makeInputSource(eligible []Coin) txauthor.InputSource {
 
 		for currentTotal < target && len(eligible) != 0 {
 			nextCredit := eligible[0]
-			prevOut := nextCredit.TxOut
 			outpoint := nextCredit.OutPoint
 			eligible = eligible[1:]
 
 			nextInput := wire.NewTxIn(&outpoint, nil, nil)
-			currentTotal += btcutil.Amount(prevOut.Value)
+			currentTotal += nextCredit.Amount
 			currentInputs = append(currentInputs, nextInput)
 			currentScripts = append(
-				currentScripts, prevOut.PkScript,
+				currentScripts, nextCredit.PkScript,
 			)
 			currentInputValues = append(
-				currentInputValues,
-				btcutil.Amount(prevOut.Value),
+				currentInputValues, nextCredit.Amount,
 			)
 		}
-
-		return currentTotal, currentInputs, currentInputValues,
-			currentScripts, nil
-	}
-}
-
-// constantInputSource creates an input source function that always returns the
-// static set of user-selected UTXOs.
-func constantInputSource(eligible []wtxmgr.Credit) txauthor.InputSource {
-	// Current inputs and their total value. These won't change over
-	// different invocations as we want our inputs to remain static since
-	// they're selected by the user.
-	currentTotal := btcutil.Amount(0)
-	currentInputs := make([]*wire.TxIn, 0, len(eligible))
-	currentScripts := make([][]byte, 0, len(eligible))
-	currentInputValues := make([]btcutil.Amount, 0, len(eligible))
-
-	for _, credit := range eligible {
-		nextInput := wire.NewTxIn(&credit.OutPoint, nil, nil)
-		currentTotal += credit.Amount
-		currentInputs = append(currentInputs, nextInput)
-		currentScripts = append(currentScripts, credit.PkScript)
-		currentInputValues = append(currentInputValues, credit.Amount)
-	}
-
-	return func(target btcutil.Amount) (btcutil.Amount, []*wire.TxIn,
-		[]btcutil.Amount, [][]byte, error) {
 
 		return currentTotal, currentInputs, currentInputValues,
 			currentScripts, nil
@@ -109,25 +80,13 @@ func (s secretSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool, err
 	return privKey, ma.Compressed(), nil
 }
 
-// txToOutputs creates a signed transaction which includes each output from
-// outputs. Previous outputs to redeem are chosen from the passed account's
-// UTXO set and minconf policy. An additional output may be added to return
-// change to the wallet. This output will have an address generated from the
-// given key scope and account. If a key scope is not specified, the address
-// will always be generated from the BIP0086 key scope. An appropriate fee is
-// included based on the wallet's current relay fee. The wallet must be
-// unlocked to create the transaction.
-//
-// NOTE: The dryRun argument can be set true to create a tx that doesn't alter
-// the database. A tx created with this set to true will intentionally have no
-// input scripts added and SHOULD NOT be broadcasted.
-func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
-	coinSelectKeyScope, changeKeyScope *waddrmgr.KeyScope,
-	account uint32, minconf int32, feeSatPerKb btcutil.Amount,
-	strategy CoinSelectionStrategy, dryRun bool,
-	selectedUtxos []wire.OutPoint,
-	allowUtxo func(utxo wtxmgr.Credit) bool) (
-	*txauthor.AuthoredTx, error) {
+// txToOutputs creates a signed transaction which includes each output from outputs. Previous outputs to redeem are
+// chosen largest first from the BIP0086 UTXOs of the passed account that meet the minconf policy. An additional output
+// may be added to return change to a new BIP0086 internal address of the same account. A fee is included at
+// feeSatPerKb. The change address is committed to the database before returning. The wallet must be unlocked to create
+// the transaction.
+func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
+	feeSatPerKb btcutil.Amount) (*txauthor.AuthoredTx, error) {
 
 	chainClient, err := w.requireChainClient()
 	if err != nil {
@@ -138,11 +97,6 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 	bs, err := chainClient.BlockStamp()
 	if err != nil {
 		return nil, err
-	}
-
-	// Fall back to default coin selection strategy if none is supplied.
-	if strategy == nil {
-		strategy = CoinSelectionLargest
 	}
 
 	// The addrMgrWithChangeSource function of the wallet creates a
@@ -159,81 +113,19 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 
 	var tx *txauthor.AuthoredTx
 	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
-		addrmgrNs, changeSource, err := w.addrMgrWithChangeSource(
-			dbtx, changeKeyScope, account,
-		)
+		addrmgrNs, changeSource, err := w.addrMgrWithChangeSource(dbtx, account)
 		if err != nil {
 			return err
 		}
 
-		eligible, err := w.findEligibleOutputs(
-			dbtx, coinSelectKeyScope, account, minconf,
-			bs, allowUtxo,
-		)
+		eligible, err := w.findEligibleOutputs(dbtx, account, minconf, bs)
 		if err != nil {
 			return err
 		}
 
-		var inputSource txauthor.InputSource
-		if len(selectedUtxos) > 0 {
-			seen := make(map[wire.OutPoint]struct{}, len(selectedUtxos))
-			for _, op := range selectedUtxos {
-				if _, dup := seen[op]; dup {
-					return errors.New("selected UTXOs contain " +
-						"duplicate values")
-				}
-				seen[op] = struct{}{}
-			}
-
-			eligibleByOutpoint := make(
-				map[wire.OutPoint]wtxmgr.Credit,
-			)
-
-			for _, e := range eligible {
-				eligibleByOutpoint[e.OutPoint] = e
-			}
-
-			var eligibleSelectedUtxo []wtxmgr.Credit
-			for _, outpoint := range selectedUtxos {
-				e, ok := eligibleByOutpoint[outpoint]
-
-				if !ok {
-					return fmt.Errorf("selected outpoint "+
-						"not eligible for "+
-						"spending: %v", outpoint)
-				}
-				eligibleSelectedUtxo = append(
-					eligibleSelectedUtxo, e,
-				)
-			}
-
-			inputSource = constantInputSource(eligibleSelectedUtxo)
-
-		} else {
-			// Wrap our coins in a type that implements the
-			// SelectableCoin interface, so we can arrange them
-			// according to the selected coin selection strategy.
-			wrappedEligible := make([]Coin, len(eligible))
-			for i := range eligible {
-				wrappedEligible[i] = Coin{
-					TxOut: wire.TxOut{
-						Value: int64(
-							eligible[i].Amount,
-						),
-						PkScript: eligible[i].PkScript,
-					},
-					OutPoint: eligible[i].OutPoint,
-				}
-			}
-
-			arrangedCoins, err := strategy.ArrangeCoins(
-				wrappedEligible, feeSatPerKb,
-			)
-			if err != nil {
-				return err
-			}
-			inputSource = makeInputSource(arrangedCoins)
-		}
+		// Spend the largest outputs first.
+		sort.Sort(sort.Reverse(creditsByAmount(eligible)))
+		inputSource := makeInputSource(eligible)
 
 		tx, err = txauthor.NewUnsignedTransaction(
 			outputs, feeSatPerKb, inputSource, changeSource,
@@ -247,16 +139,6 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 		// will still be valid.
 		if tx.ChangeIndex >= 0 {
 			tx.RandomizeChangePosition()
-		}
-
-		// If a dry run was requested, we return now before adding the
-		// input scripts, and don't commit the database transaction.
-		// By returning an error, we make sure the walletdb.Update call
-		// rolls back the transaction. But we'll react to this specific
-		// error outside of the DB transaction so we can still return
-		// the produced chain TX.
-		if dryRun {
-			return walletdb.ErrDryRunRollBack
 		}
 
 		// Before committing the transaction, we'll sign our inputs.
@@ -288,17 +170,17 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 
 		return nil
 	})
-	if err != nil && !errors.Is(err, walletdb.ErrDryRunRollBack) {
+	if err != nil {
 		return nil, err
 	}
 
 	return tx, nil
 }
 
-func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx,
-	keyScope *waddrmgr.KeyScope, account uint32, minconf int32,
-	bs *waddrmgr.BlockStamp,
-	allowUtxo func(utxo wtxmgr.Credit) bool) ([]wtxmgr.Credit, error) {
+// findEligibleOutputs returns the unspent, unlocked outputs of the BIP0086 scope of the given account that meet the
+// minconf policy and, for coinbase outputs, coinbase maturity.
+func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32,
+	bs *waddrmgr.BlockStamp) ([]wtxmgr.Credit, error) {
 
 	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
 	txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
@@ -316,13 +198,6 @@ func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx,
 	eligible := make([]wtxmgr.Credit, 0, len(unspent))
 	for i := range unspent {
 		output := &unspent[i]
-
-		// Restrict the selected utxos if a filter function is provided.
-		if allowUtxo != nil &&
-			!allowUtxo(*output) {
-
-			continue
-		}
 
 		// Only include this output if it meets the required number of
 		// confirmations. Coinbase transactions must have reached
@@ -356,7 +231,7 @@ func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx,
 		if err != nil {
 			continue
 		}
-		if keyScope != nil && scopedMgr.Scope() != *keyScope {
+		if scopedMgr.Scope() != waddrmgr.KeyScopeBIP0086 {
 			continue
 		}
 		if addrAcct != account {
@@ -367,35 +242,14 @@ func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx,
 	return eligible, nil
 }
 
-// inputYieldsPositively returns a boolean indicating whether this input yields
-// positively if added to a transaction. This determination is based on the
-// best-case added virtual size. For edge cases this function can return true
-// while the input is yielding slightly negative as part of the final
-// transaction.
-func inputYieldsPositively(credit *wire.TxOut,
-	feeRatePerKb btcutil.Amount) bool {
-
-	inputSize := txsizes.GetMinInputVirtualSize(credit.PkScript)
-	inputFee := feeRatePerKb * btcutil.Amount(inputSize) / 1000
-
-	return inputFee < btcutil.Amount(credit.Value)
-}
-
-// addrMgrWithChangeSource returns the address manager bucket and a change
-// source that returns change addresses from said address manager. The change
-// addresses will come from the specified key scope and account, unless a key
-// scope is not specified. In that case, change addresses will always come from
-// the BIP0086 key scope.
-func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx,
-	changeKeyScope *waddrmgr.KeyScope, account uint32) (
+// addrMgrWithChangeSource returns the address manager bucket and a change source that returns new BIP0086 internal
+// addresses of the given account.
+func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx, account uint32) (
 	walletdb.ReadWriteBucket, *txauthor.ChangeSource, error) {
 
 	// Determine the address type for change addresses of the given
 	// account.
-	if changeKeyScope == nil {
-		changeKeyScope = &waddrmgr.KeyScopeBIP0086
-	}
-	addrType := waddrmgr.ScopeAddrMap[*changeKeyScope].InternalAddrType
+	addrType := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0086].InternalAddrType
 	if addrType != waddrmgr.TaprootPubKey {
 		return nil, nil, fmt.Errorf("unsupported address type: %v", addrType)
 	}
@@ -404,7 +258,7 @@ func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx,
 
 	newChangeScript := func() ([]byte, error) {
 		// Derive the change output script.
-		changeAddr, err := w.newChangeAddress(addrmgrNs, account, *changeKeyScope)
+		changeAddr, err := w.newChangeAddress(addrmgrNs, account, waddrmgr.KeyScopeBIP0086)
 		if err != nil {
 			return nil, err
 		}
@@ -447,56 +301,9 @@ func validateMsgTx(tx *wire.MsgTx, prevScripts [][]byte,
 	return nil
 }
 
-// sortByAmount is a generic sortable type for sorting coins by their amount.
-type sortByAmount []Coin
+// creditsByAmount sorts credits by ascending amount.
+type creditsByAmount []wtxmgr.Credit
 
-func (s sortByAmount) Len() int { return len(s) }
-func (s sortByAmount) Less(i, j int) bool {
-	return s[i].Value < s[j].Value
-}
-func (s sortByAmount) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
-
-// LargestFirstCoinSelector is an implementation of the CoinSelectionStrategy
-// that always selects the largest coins first.
-type LargestFirstCoinSelector struct{}
-
-// ArrangeCoins takes a list of coins and arranges them according to the
-// specified coin selection strategy and fee rate.
-func (*LargestFirstCoinSelector) ArrangeCoins(eligible []Coin,
-	_ btcutil.Amount) ([]Coin, error) {
-
-	sort.Sort(sort.Reverse(sortByAmount(eligible)))
-
-	return eligible, nil
-}
-
-// RandomCoinSelector is an implementation of the CoinSelectionStrategy that
-// selects coins at random. This prevents the creation of ever smaller UTXOs
-// over time that may never become economical to spend.
-type RandomCoinSelector struct{}
-
-// ArrangeCoins takes a list of coins and arranges them according to the
-// specified coin selection strategy and fee rate.
-func (*RandomCoinSelector) ArrangeCoins(eligible []Coin,
-	feeSatPerKb btcutil.Amount) ([]Coin, error) {
-
-	// Skip inputs that do not raise the total transaction output
-	// value at the requested fee rate.
-	positivelyYielding := make([]Coin, 0, len(eligible))
-	for _, output := range eligible {
-		output := output
-
-		if !inputYieldsPositively(&output.TxOut, feeSatPerKb) {
-			continue
-		}
-
-		positivelyYielding = append(positivelyYielding, output)
-	}
-
-	rand.Shuffle(len(positivelyYielding), func(i, j int) {
-		positivelyYielding[i], positivelyYielding[j] =
-			positivelyYielding[j], positivelyYielding[i]
-	})
-
-	return positivelyYielding, nil
-}
+func (s creditsByAmount) Len() int           { return len(s) }
+func (s creditsByAmount) Less(i, j int) bool { return s[i].Amount < s[j].Amount }
+func (s creditsByAmount) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }

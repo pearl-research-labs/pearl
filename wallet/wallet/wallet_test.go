@@ -361,13 +361,12 @@ func TestListTransactions(t *testing.T) {
 	}))
 
 	twoOutputs, err := w.SendOutputs(
-		[]*wire.TxOut{externalTaprootOutput(t, 20_000), externalTaprootOutput(t, 10_000)}, nil, 0, 1, 1000,
-		CoinSelectionLargest,
+		[]*wire.TxOut{externalTaprootOutput(t, 20_000), externalTaprootOutput(t, 10_000)}, 0, 1, 1000,
 	)
 	require.NoError(t, err)
 	oneOutput := sendTo(t, w, 30_000, 1)
 	consolidation, err := w.SendOutputs(
-		[]*wire.TxOut{wire.NewTxOut(20_000, changeScript)}, nil, 0, 1, 1000, CoinSelectionLargest,
+		[]*wire.TxOut{wire.NewTxOut(20_000, changeScript)}, 0, 1, 1000,
 	)
 	require.NoError(t, err)
 
