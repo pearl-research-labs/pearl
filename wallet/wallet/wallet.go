@@ -215,10 +215,16 @@ func (w *Wallet) requireConnectedChainClient() (chain.Interface, error) {
 	if err != nil {
 		return nil, err
 	}
-	if rpcClient, ok := chainClient.(*chain.RPCClient); ok && rpcClient.Disconnected() {
+	if chainClientDisconnected(chainClient) {
 		return nil, errChainNotConnected
 	}
 	return chainClient, nil
+}
+
+// chainClientDisconnected reports whether chainClient is a pearld client whose connection is down.
+func chainClientDisconnected(chainClient chain.Interface) bool {
+	rpcClient, ok := chainClient.(*chain.RPCClient)
+	return ok && rpcClient.Disconnected()
 }
 
 // ChainClient returns the optional consensus RPC client associated with the
@@ -1639,7 +1645,7 @@ func (w *Wallet) CalculateAccountBalances(account uint32, confirms int32) (Balan
 // been used (there is at least one transaction spending to it in the
 // blockchain or pearld mempool), the next chained address is returned.
 func (w *Wallet) CurrentAddress(account uint32, scope waddrmgr.KeyScope) (btcutil.Address, error) {
-	chainClient, err := w.requireConnectedChainClient()
+	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return nil, err
 	}
@@ -1664,13 +1670,25 @@ func (w *Wallet) CurrentAddress(account uint32, scope waddrmgr.KeyScope) (btcuti
 	)
 	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+		// An existing address is returned without the chain backend. A new one has to be watched by it, so it is
+		// not created while a pearld client's connection is down: the request to watch it would wait for pearld.
+		create := func() error {
+			if chainClientDisconnected(chainClient) {
+				return errChainNotConnected
+			}
+			created = true
+			var err error
+			addr, err = w.newAddress(addrmgrNs, account, scope)
+			return err
+		}
+
 		maddr, err := manager.LastExternalAddress(addrmgrNs, account)
 		if err != nil {
 			// If no address exists yet, create the first external
 			// address.
 			if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
-				created = true
-				addr, err = w.newAddress(addrmgrNs, account, scope)
+				return create()
 			}
 			return err
 		}
@@ -1678,9 +1696,7 @@ func (w *Wallet) CurrentAddress(account uint32, scope waddrmgr.KeyScope) (btcuti
 		// Get next chained address if the last one has already been
 		// used.
 		if maddr.Used(addrmgrNs) {
-			created = true
-			addr, err = w.newAddress(addrmgrNs, account, scope)
-			return err
+			return create()
 		}
 
 		addr = maddr.Address()

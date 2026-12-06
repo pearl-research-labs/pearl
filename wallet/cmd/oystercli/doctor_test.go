@@ -60,3 +60,37 @@ func TestExportDoctorReportRedactsSecrets(t *testing.T) {
 	assert.NotContains(t, report, "topsecretuser")
 	assert.NotContains(t, report, "topsecretpass")
 }
+
+// TestCheckRPCPearldRow pins the doctor's pearld row: the node's version when oyster reports node fields, and no
+// row for an SPV wallet, whose getinfo carries no node fields because it has no pearld.
+func TestCheckRPCPearldRow(t *testing.T) {
+	respond := func(protocolVersion int32) func(rpcRequest) interface{} {
+		return func(req rpcRequest) interface{} {
+			switch req.Method {
+			case "walletislocked":
+				return true
+			case "getsyncprogress":
+				return map[string]interface{}{"synced": true, "blockheight": 7, "connections": 3}
+			case "getinfo":
+				return map[string]interface{}{"version": 1060100, "protocolversion": protocolVersion, "connections": 2}
+			}
+			return nil
+		}
+	}
+	pearldRow := func(results []checkResult) *checkResult {
+		for i := range results {
+			if results[i].name == "pearld" {
+				return &results[i]
+			}
+		}
+		return nil
+	}
+
+	c, _ := fakeRPCClient(t, respond(0))
+	assert.Nil(t, pearldRow(checkRPC(c.cfg, c)), "an SPV wallet got a pearld row")
+
+	c, _ = fakeRPCClient(t, respond(2))
+	row := pearldRow(checkRPC(c.cfg, c))
+	require.NotNil(t, row)
+	assert.Equal(t, checkResult{"pearld", checkPass, "version 1060100, 2 peer(s)"}, *row)
+}
