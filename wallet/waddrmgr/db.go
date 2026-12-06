@@ -376,8 +376,8 @@ func putManagerVersion(ns walletdb.ReadWriteBucket, version uint32) error {
 
 // fetchMasterKeyParams loads the master key parameters needed to derive them
 // (when given the correct user-supplied passphrase) from the database.  Either
-// returned value can be nil, but in practice only the private key params will
-// be nil for a watching-only database.
+// returned value can be nil, but in practice only a watching-only database,
+// which loadManager refuses, lacks the private key params.
 func fetchMasterKeyParams(ns walletdb.ReadBucket) ([]byte, []byte, error) {
 	bucket := ns.NestedReadBucket(mainBucketName)
 
@@ -492,8 +492,7 @@ func putMasterHDKeys(ns walletdb.ReadWriteBucket, masterHDPrivEnc, masterHDPubEn
 	bucket := ns.NestedReadWriteBucket(mainBucketName)
 
 	// Now that we have the main bucket, we can directly store each of the
-	// relevant keys. If we're in watch only mode, then some or all of
-	// these keys might not be available.
+	// relevant keys.
 	if masterHDPrivEnc != nil {
 		err := bucket.Put(masterHDPrivName, masterHDPrivEnc)
 		if err != nil {
@@ -515,8 +514,8 @@ func putMasterHDKeys(ns walletdb.ReadWriteBucket, masterHDPrivEnc, masterHDPubEn
 
 // fetchCryptoKeys loads the encrypted crypto public, private and script keys.  The public and private keys are in
 // turn used to protect the extended keys, and the stored imported keys are encrypted with them; the script key
-// protects no data.  Any of the returned values can be nil, but in practice only the crypto private and script keys
-// will be nil for a watching-only database.
+// protects no data.  Any of the returned values can be nil, but in practice only a watching-only database, which
+// loadManager refuses, lacks the crypto private and script keys.
 func fetchCryptoKeys(ns walletdb.ReadBucket) ([]byte, []byte, []byte, error) {
 	bucket := ns.NestedReadBucket(mainBucketName)
 

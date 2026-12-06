@@ -1922,8 +1922,8 @@ func TestCreateNilRootKey(t *testing.T) {
 	require.True(t, IsError(err, ErrKeyChain), "unexpected error: %v", err)
 }
 
-// TestOpenWatchOnlyFlag tests that the watching-only flag byte stored in the database is read when the manager
-// is opened, and that a manager opened with the flag set cannot be unlocked or locked.
+// TestOpenWatchOnlyFlag tests that a manager whose stored watching-only flag byte is set fails to open with
+// ErrWatchingOnly, and that a manager whose flag is clear opens and can be unlocked and locked.
 func TestOpenWatchOnlyFlag(t *testing.T) {
 	t.Parallel()
 
@@ -1963,29 +1963,73 @@ func TestOpenWatchOnlyFlag(t *testing.T) {
 				mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
 				return err
 			})
+			if test.wantWatchOnly {
+				require.True(t, IsError(err, ErrWatchingOnly), "Open: unexpected error: %v", err)
+				require.Nil(t, mgr)
+				return
+			}
 			require.NoError(t, err)
 			defer mgr.Close()
-
-			require.Equal(t, test.wantWatchOnly, mgr.WatchOnly())
 
 			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
 				ns := tx.ReadBucket(waddrmgrNamespaceKey)
 				return mgr.Unlock(ns, privPassphrase)
 			})
-			if !test.wantWatchOnly {
-				require.NoError(t, err)
-				require.False(t, mgr.IsLocked())
-				require.NoError(t, mgr.Lock())
-				return
-			}
-
-			require.True(t, IsError(err, ErrWatchingOnly), "Unlock: unexpected error: %v", err)
-			require.True(t, mgr.IsLocked())
-
-			err = mgr.Lock()
-			require.True(t, IsError(err, ErrWatchingOnly), "Lock: unexpected error: %v", err)
+			require.NoError(t, err)
+			require.False(t, mgr.IsLocked())
+			require.NoError(t, mgr.Lock())
 		})
 	}
+}
+
+// TestLoadAccountWithoutPrivKey tests that an account row of the default type that holds no encrypted private key
+// cannot be loaded, whether the manager is locked or unlocked.
+func TestLoadAccountWithoutPrivKey(t *testing.T) {
+	t.Parallel()
+
+	teardown, db, _ := setupManager(t)
+	defer teardown()
+
+	// Rewrite the default account row without its encrypted private key.
+	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+
+		rowInterface, err := fetchAccountInfo(ns, &KeyScopeBIP0086, DefaultAccountNum)
+		if err != nil {
+			return err
+		}
+		row := rowInterface.(*dbDefaultAccountRow)
+		return putDefaultAccountInfo(
+			ns, &KeyScopeBIP0086, DefaultAccountNum, row.pubKeyEncrypted, nil, row.nextExternalIndex,
+			row.nextInternalIndex, row.name,
+		)
+	})
+	require.NoError(t, err)
+
+	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+
+		mgr, err := Open(ns, pubPassphrase, &chaincfg.MainNetParams)
+		if err != nil {
+			return err
+		}
+		defer mgr.Close()
+		scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
+		if err != nil {
+			return err
+		}
+
+		_, err = scopedMgr.AccountProperties(ns, DefaultAccountNum)
+		require.True(t, IsError(err, ErrDatabase), "locked: unexpected error: %v", err)
+		require.ErrorContains(t, err, "account 0 has no private key")
+
+		require.NoError(t, mgr.Unlock(ns, privPassphrase))
+		_, err = scopedMgr.AccountProperties(ns, DefaultAccountNum)
+		require.True(t, IsError(err, ErrDatabase), "unlocked: unexpected error: %v", err)
+		require.ErrorContains(t, err, "account 0 has no private key")
+		return nil
+	})
+	require.NoError(t, err)
 }
 
 // TestOpenUnsupportedAccountType tests that opening a manager fails with ErrUnsupportedAccountType when a scope

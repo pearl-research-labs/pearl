@@ -177,10 +177,6 @@ type AccountProperties struct {
 
 	// KeyScope is the key scope the account belongs to.
 	KeyScope KeyScope
-
-	// IsWatchOnly indicates whether the is set up as watch-only, i.e., it
-	// doesn't contain any private key information.
-	IsWatchOnly bool
 }
 
 // unlockDeriveInfo houses the information needed to derive a private key for a
@@ -284,7 +280,6 @@ type Manager struct {
 
 	syncStateMtx sync.RWMutex
 	syncState    syncState
-	watchingOnly atomic.Bool
 	birthday     time.Time
 	locked       atomic.Bool
 	closed       bool
@@ -325,28 +320,6 @@ type Manager struct {
 	// manager is already unlocked.  The hash is zeroed each lock.
 	privPassphraseSalt   [saltSize]byte
 	hashedPrivPassphrase [sha512.Size]byte
-}
-
-// WatchOnly returns true if the root manager is in watch only mode, and false
-// otherwise.
-func (m *Manager) WatchOnly() bool {
-	return m.watchingOnly.Load()
-}
-
-// IsWatchOnlyAccount determines if the account with the given key scope is set
-// up as watch-only.
-func (m *Manager) IsWatchOnlyAccount(ns walletdb.ReadBucket, keyScope KeyScope,
-	account uint32) (bool, error) {
-
-	if m.WatchOnly() {
-		return true, nil
-	}
-
-	scopedMgr, err := m.FetchScopedKeyManager(keyScope)
-	if err != nil {
-		return false, err
-	}
-	return scopedMgr.IsWatchOnlyAccount(ns, account)
 }
 
 // lock zeroes all private key material and marks the manager as locked.
@@ -390,7 +363,7 @@ func (m *Manager) Close() {
 	}
 
 	// Attempt to clear private key material from memory.
-	if !m.WatchOnly() && !m.IsLocked() {
+	if !m.IsLocked() {
 		m.lock()
 	}
 
@@ -604,16 +577,11 @@ func (m *Manager) CryptoKeyPriv() EncryptorDecryptor {
 	return m.cryptoKeyPriv
 }
 
-// ChangePassphrase changes the private passphrase to the provided value.  The address manager must not be
-// watching-only.  The new passphrase key is derived using the scrypt parameters in the options, so changing the
-// passphrase may be used to bump the computational difficulty needed to brute force the passphrase.
+// ChangePassphrase changes the private passphrase to the provided value.  The new passphrase key is derived using
+// the scrypt parameters in the options, so changing the passphrase may be used to bump the computational difficulty
+// needed to brute force the passphrase.
 func (m *Manager) ChangePassphrase(ns walletdb.ReadWriteBucket, oldPassphrase,
 	newPassphrase []byte, config *ScryptOptions) error {
-
-	// No private passphrase to change for a watching-only address manager.
-	if m.WatchOnly() {
-		return managerError(ErrWatchingOnly, errWatchingOnly, nil)
-	}
 
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
@@ -730,15 +698,7 @@ func (m *Manager) IsLocked() bool {
 
 // Lock performs a best try effort to remove and zero all secret keys associated
 // with the address manager.
-//
-// This function will return an error if invoked on a watching-only address
-// manager.
 func (m *Manager) Lock() error {
-	// A watching-only address manager can't be locked.
-	if m.WatchOnly() {
-		return managerError(ErrWatchingOnly, errWatchingOnly, nil)
-	}
-
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 
@@ -756,15 +716,7 @@ func (m *Manager) Lock() error {
 // is stored in memory until the address manager is locked.  Any failures that
 // occur during this function will result in the address manager being locked,
 // even if it was already unlocked prior to calling this function.
-//
-// This function will return an error if invoked on a watching-only address
-// manager.
 func (m *Manager) Unlock(ns walletdb.ReadBucket, passphrase []byte) error {
-	// A watching-only address manager can't be unlocked.
-	if m.WatchOnly() {
-		return managerError(ErrWatchingOnly, errWatchingOnly, nil)
-	}
-
 	m.mtx.Lock()
 	defer m.mtx.Unlock()
 
@@ -839,7 +791,7 @@ func newManager(chainParams *chaincfg.Params, masterKeyPub *snacl.SecretKey,
 	masterKeyPriv *snacl.SecretKey, cryptoKeyPub EncryptorDecryptor,
 	cryptoKeyPrivEncrypted, cryptoKeyScriptEncrypted []byte, syncInfo *syncState,
 	birthday time.Time, privPassphraseSalt [saltSize]byte,
-	scopedManagers map[KeyScope]*ScopedKeyManager, watchingOnly bool) *Manager {
+	scopedManagers map[KeyScope]*ScopedKeyManager) *Manager {
 
 	m := &Manager{
 		chainParams:              chainParams,
@@ -855,8 +807,6 @@ func newManager(chainParams *chaincfg.Params, masterKeyPub *snacl.SecretKey,
 		scopedManagers:           scopedManagers,
 	}
 
-	// Store the atomic.Bool values for the manager.
-	m.watchingOnly.Store(watchingOnly)
 	m.locked.Store(true)
 
 	return m
@@ -970,10 +920,13 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 		return nil, managerError(ErrUpgrade, str, nil)
 	}
 
-	// Load whether or not the manager is watching-only from the db.
+	// Watching-only managers are not supported. The flag is only read, so the database stays as it is.
 	watchingOnly, err := fetchWatchingOnly(ns)
 	if err != nil {
 		return nil, maybeConvertDbError(err)
+	}
+	if watchingOnly {
+		return nil, managerError(ErrWatchingOnly, errWatchingOnly, nil)
 	}
 
 	// Load the master key params from the db.
@@ -1003,15 +956,11 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 		return nil, maybeConvertDbError(err)
 	}
 
-	// When not a watching-only manager, set the master private key params,
-	// but don't derive it now since the manager starts off locked.
+	// Set the master private key params, but don't derive it now since the manager starts off locked.
 	var masterKeyPriv snacl.SecretKey
-	if !watchingOnly {
-		err := masterKeyPriv.Unmarshal(masterKeyPrivParams)
-		if err != nil {
-			str := "failed to unmarshal master private key"
-			return nil, managerError(ErrCrypto, str, err)
-		}
+	if err := masterKeyPriv.Unmarshal(masterKeyPrivParams); err != nil {
+		str := "failed to unmarshal master private key"
+		return nil, managerError(ErrCrypto, str, err)
 	}
 
 	// Derive the master public key using the serialized params and provided
@@ -1094,7 +1043,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	mgr := newManager(
 		chainParams, &masterKeyPub, &masterKeyPriv,
 		cryptoKeyPub, cryptoKeyPrivEnc, cryptoKeyScriptEnc, syncInfo,
-		birthday, privPassphraseSalt, scopedManagers, watchingOnly,
+		birthday, privPassphraseSalt, scopedManagers,
 	)
 
 	for _, scopedManager := range scopedManagers {

@@ -259,38 +259,15 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
 			return walletdb.ErrDryRunRollBack
 		}
 
-		// Before committing the transaction, we'll sign our inputs. If
-		// the inputs are part of a watch-only account, there's no
-		// private key information stored, so we'll skip signing such.
-		var watchOnly bool
-		if coinSelectKeyScope == nil {
-			// If a key scope wasn't specified, then coin selection covered the account number in every key
-			// scope, and the default BIP0086 scope answers for the account.
-			watchOnly, err = w.Manager.IsWatchOnlyAccount(
-				addrmgrNs, waddrmgr.KeyScopeBIP0086, account,
-			)
-		} else {
-			watchOnly, err = w.Manager.IsWatchOnlyAccount(
-				addrmgrNs, *coinSelectKeyScope, account,
-			)
-		}
+		// Before committing the transaction, we'll sign our inputs.
+		err = tx.AddAllInputScripts(secretSource{w.Manager, addrmgrNs})
 		if err != nil {
 			return err
 		}
-		if !watchOnly {
-			err = tx.AddAllInputScripts(
-				secretSource{w.Manager, addrmgrNs},
-			)
-			if err != nil {
-				return err
-			}
 
-			err = validateMsgTx(
-				tx.Tx, tx.PrevScripts, tx.PrevInputValues,
-			)
-			if err != nil {
-				return err
-			}
+		err = validateMsgTx(tx.Tx, tx.PrevScripts, tx.PrevInputValues)
+		if err != nil {
+			return err
 		}
 
 		// Finally, we'll request the backend to notify us of the

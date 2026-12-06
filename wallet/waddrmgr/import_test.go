@@ -158,8 +158,6 @@ func TestImportedKeysIgnored(t *testing.T) {
 		require.True(t, IsError(err, ErrAccountNotFound), "AccountName: %v", err)
 		_, err = scopedMgr.AccountProperties(ns, ImportedAddrAccount)
 		require.True(t, IsError(err, ErrAccountNotFound), "AccountProperties: %v", err)
-		_, err = mgr.IsWatchOnlyAccount(ns, scope, ImportedAddrAccount)
-		require.True(t, IsError(err, ErrAccountNotFound), "IsWatchOnlyAccount: %v", err)
 		_, err = scopedMgr.NextExternalAddresses(ns, ImportedAddrAccount, 1)
 		require.Error(t, err)
 

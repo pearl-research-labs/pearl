@@ -154,7 +154,6 @@ func IsDefaultScope(scope KeyScope) bool {
 // mutex or internal fields.
 type KeyManagerRoot interface {
 	IsLocked() bool
-	WatchOnly() bool
 	ChainParams() *chaincfg.Params
 	CryptoKeyPub() EncryptorDecryptor
 	CryptoKeyPriv() EncryptorDecryptor
@@ -252,10 +251,6 @@ func (s *ScopedKeyManager) Unlock(cryptoKeyPriv EncryptorDecryptor,
 	defer s.mtx.Unlock()
 
 	for account, acctInfo := range s.acctInfo {
-		if len(acctInfo.acctKeyEncrypted) == 0 {
-			continue
-		}
-
 		decrypted, err := cryptoKeyPriv.Decrypt(
 			acctInfo.acctKeyEncrypted,
 		)
@@ -348,7 +343,7 @@ func (s *ScopedKeyManager) keyToManaged(derivedKey *hdkeychain.ExtendedKey,
 		return nil, err
 	}
 
-	if !derivedKey.IsPrivate() && len(acctInfo.acctKeyEncrypted) > 0 {
+	if !derivedKey.IsPrivate() {
 		// Add the managed address to the list of addresses that need
 		// their private keys derived when the address manager is next
 		// unlocked.
@@ -437,16 +432,20 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 		return hdkeychain.NewKeyFromString(string(serializedKey))
 	}
 
-	// The wallet will only contain private keys for default accounts if the
-	// wallet's not set up as watch-only and it's been unlocked.
-	watchOnly := s.rootManager.WatchOnly()
-	hasPrivateKey := !s.rootManager.IsLocked() && !watchOnly
+	// The account private key is only decrypted while the manager is unlocked.
+	hasPrivateKey := !s.rootManager.IsLocked()
 
 	// Create the new account info with the known information. The rest of
 	// the fields are filled out below.
 	var acctInfo *accountInfo
 	switch row := rowInterface.(type) {
 	case *dbDefaultAccountRow:
+		// Only the removed watch-only conversion wrote an account without its encrypted private key.
+		if len(row.privKeyEncrypted) == 0 {
+			str := fmt.Sprintf("account %d has no private key: watching-only accounts are not supported", account)
+			return nil, managerError(ErrDatabase, str, nil)
+		}
+
 		acctInfo = &accountInfo{
 			acctName:          row.name,
 			acctKeyEncrypted:  row.privKeyEncrypted,
@@ -552,7 +551,6 @@ func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 	props.ExternalKeyCount = acctInfo.nextExternalIndex
 	props.InternalKeyCount = acctInfo.nextInternalIndex
 	props.MasterKeyFingerprint = acctInfo.masterKeyFingerprint
-	props.IsWatchOnly = s.rootManager.WatchOnly() || acctInfo.acctKeyPriv == nil
 
 	return props, nil
 }
@@ -569,8 +567,7 @@ func (s *ScopedKeyManager) DeriveFromKeyPath(ns walletdb.ReadBucket,
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
-	watchOnly := s.rootManager.WatchOnly()
-	private := !s.rootManager.IsLocked() && !watchOnly
+	private := !s.rootManager.IsLocked()
 
 	addrKey, _, _, err := s.deriveKeyFromPath(
 		ns, kp.InternalAccount, kp.Branch, kp.Index, private,
@@ -622,7 +619,7 @@ func (s *ScopedKeyManager) deriveKeyFromPath(ns walletdb.ReadBucket,
 func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
 	row *dbChainAddressRow) (ManagedAddress, error) {
 
-	private := !s.rootManager.IsLocked() && !s.rootManager.WatchOnly()
+	private := !s.rootManager.IsLocked()
 
 	addressKey, acctKey, masterKeyFingerprint, err := s.deriveKeyFromPath(
 		ns, row.account, row.branch, row.index, private,
@@ -765,8 +762,7 @@ func (s *ScopedKeyManager) nextAddresses(ns walletdb.ReadWriteBucket,
 	// Choose the account key to used based on whether the address manager
 	// is locked.
 	acctKey := acctInfo.acctKeyPub
-	watchOnly := s.rootManager.WatchOnly() || len(acctInfo.acctKeyEncrypted) == 0
-	if !s.rootManager.IsLocked() && !watchOnly {
+	if !s.rootManager.IsLocked() {
 		acctKey = acctInfo.acctKeyPriv
 	}
 
@@ -925,7 +921,7 @@ func (s *ScopedKeyManager) nextAddresses(ns walletdb.ReadWriteBucket,
 			// Add the new managed address to the list of addresses
 			// that need their private keys derived when the
 			// address manager is next unlocked.
-			if s.rootManager.IsLocked() && !watchOnly {
+			if s.rootManager.IsLocked() {
 				s.deriveOnUnlock = append(s.deriveOnUnlock, info)
 			}
 		}
@@ -965,8 +961,7 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 	// Choose the account key to used based on whether the address manager
 	// is locked.
 	acctKey := acctInfo.acctKeyPub
-	watchOnly := s.rootManager.WatchOnly() || len(acctInfo.acctKeyEncrypted) == 0
-	if !s.rootManager.IsLocked() && !watchOnly {
+	if !s.rootManager.IsLocked() {
 		acctKey = acctInfo.acctKeyPriv
 	}
 
@@ -1095,7 +1090,7 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 		// Add the new managed address to the list of addresses that
 		// need their private keys derived when the address manager is
 		// next unlocked.
-		if s.rootManager.IsLocked() && !watchOnly {
+		if s.rootManager.IsLocked() {
 			s.deriveOnUnlock = append(s.deriveOnUnlock, info)
 		}
 	}
@@ -1223,10 +1218,6 @@ func (s *ScopedKeyManager) LastExternalAddress(ns walletdb.ReadBucket,
 // access to the cointype keys (from which extended account keys are derived),
 // it requires the manager to be unlocked.
 func (s *ScopedKeyManager) NewAccount(ns walletdb.ReadWriteBucket, name string) (uint32, error) {
-	if s.rootManager.WatchOnly() {
-		return 0, managerError(ErrWatchingOnly, errWatchingOnly, nil)
-	}
-
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
@@ -1558,20 +1549,4 @@ func (s *ScopedKeyManager) ForEachInternalActiveAddress(ns walletdb.ReadBucket,
 	}
 
 	return nil
-}
-
-// IsWatchOnlyAccount determines if the given account belonging to this scoped
-// manager is set up as watch-only.
-func (s *ScopedKeyManager) IsWatchOnlyAccount(ns walletdb.ReadBucket,
-	account uint32) (bool, error) {
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	acctInfo, err := s.loadAccountInfo(ns, account)
-	if err != nil {
-		return false, err
-	}
-
-	return acctInfo.acctKeyPriv == nil, nil
 }

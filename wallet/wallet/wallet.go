@@ -71,10 +71,6 @@ var (
 	// ErrNoTx is returned when a transaction can not be found.
 	ErrNoTx = errors.New("can not find transaction")
 
-	// ErrTxUnsigned is returned when a transaction is created in the
-	// watch-only mode where we can select coins but not sign any inputs.
-	ErrTxUnsigned = errors.New("watch-only wallet, transaction not signed")
-
 	// Namespace bucket keys.
 	waddrmgrNamespaceKey = []byte("waddrmgr")
 	wtxmgrNamespaceKey   = []byte("wtxmgr")
@@ -1277,18 +1273,11 @@ out:
 	for {
 		select {
 		case txr := <-w.createTxRequests:
-			// If the wallet can be locked because it contains
-			// private key material, we need to prevent it from
-			// doing so while we are assembling the transaction.
-			release := func() {}
-			if !w.Manager.WatchOnly() {
-				heldUnlock, err := w.holdUnlock()
-				if err != nil {
-					txr.resp <- createTxResponse{nil, err}
-					continue
-				}
-
-				release = heldUnlock.release
+			// Prevent the wallet from locking while we are assembling the transaction.
+			heldUnlock, err := w.holdUnlock()
+			if err != nil {
+				txr.resp <- createTxResponse{nil, err}
+				continue
 			}
 
 			tx, err := w.txToOutputs(
@@ -1298,7 +1287,7 @@ out:
 				txr.dryRun, txr.selectUtxos, txr.allowUtxo,
 			)
 
-			release()
+			heldUnlock.release()
 			txr.resp <- createTxResponse{tx, err}
 		case <-quit:
 			break out
@@ -2394,7 +2383,7 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32, accountName string) ([]*btc
 				continue
 			}
 
-			// TODO Or: we should look up the address and check if it is actually spendable (not watching-only).
+			// The wallet holds the private key of every address it knows, so its taproot outputs are spendable.
 			spendable := sc == txscript.WitnessV1TaprootTy
 
 			result := &btcjson.ListUnspentResult{
@@ -2852,7 +2841,7 @@ func (w *Wallet) sendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope,
 	if err != nil {
 		return nil, err
 	}
-	if chainClient.BackEnd() == "neutrino" && !w.Manager.WatchOnly() {
+	if chainClient.BackEnd() == "neutrino" {
 		// Fail an offline send before signing or exposing any transaction. Peers can disconnect after this
 		// check, so a later relay failure must still leave the stored payment pending.
 		progress, err := chainClient.SyncProgress()
@@ -2868,12 +2857,6 @@ func (w *Wallet) sendOutputs(outputs []*wire.TxOut, keyScope *waddrmgr.KeyScope,
 		coinSelectionStrategy, false, WithCustomSelectUtxos(selectedUtxos))
 	if err != nil {
 		return nil, err
-	}
-
-	// If our wallet is read-only, we'll get a transaction with coins selected but no witness data. In such a case
-	// we need to inform our caller that they'll actually need to go ahead and sign the TX.
-	if w.Manager.WatchOnly() {
-		return createdTx.Tx, ErrTxUnsigned
 	}
 
 	txHash, err := w.reliablyPublishTransaction(createdTx.Tx)

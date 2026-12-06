@@ -33,9 +33,8 @@ const coinListLimit = 500
 // outpoints, so recording this while a coin is still visible is the only way
 // to keep describing it once the user locks it.
 type coinMeta struct {
-	amount    float64
-	address   string
-	spendable bool
+	amount  float64
+	address string
 }
 
 // coinMetaCache lives for the lifetime of the process: locks are held by the
@@ -271,9 +270,8 @@ func loadCoins(c *client) ([]coinRow, error) {
 		}
 		op := wire.OutPoint{Hash: *hash, Index: u.Vout}
 		meta := coinMeta{
-			amount:    u.Amount,
-			address:   u.Address,
-			spendable: u.Spendable,
+			amount:  u.Amount,
+			address: u.Address,
 		}
 		coinMetaCache[op] = meta
 		rows = append(rows, coinRow{
@@ -404,10 +402,7 @@ func coinRowLabel(row coinRow) string {
 	spendStyle := th.subtle
 	if row.known {
 		amount = fmtPRLFloat(row.meta.amount)
-		spend = "watchonly"
-		if row.meta.spendable {
-			spend, spendStyle = "spendable", th.good
-		}
+		spend, spendStyle = "spendable", th.good
 	}
 
 	confs := "-"

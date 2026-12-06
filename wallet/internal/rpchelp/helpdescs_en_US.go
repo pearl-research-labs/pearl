@@ -94,7 +94,7 @@ var helpDescsEnUS = map[string]string{
 	// GetTransactionCmd help.
 	"gettransaction--synopsis":        "Returns a JSON object with details regarding a transaction relevant to this wallet.",
 	"gettransaction-txid":             "Hash of the transaction to query",
-	"gettransaction-includewatchonly": "Also consider transactions involving watched addresses",
+	"gettransaction-includewatchonly": "Unused",
 
 	// HelpCmd help.
 	"help--synopsis":   "Returns a list of all commands or help for a specified command.",
@@ -227,7 +227,7 @@ var helpDescsEnUS = map[string]string{
 	"listunspentresult-redeemScript":  "Unset",
 	"listunspentresult-amount":        "The amount of the output valued in PRL",
 	"listunspentresult-confirmations": "The number of block confirmations of the transaction",
-	"listunspentresult-spendable":     "Whether the output is entirely controlled by wallet keys/scripts (false for partially controlled multisig outputs or outputs to watch-only addresses)",
+	"listunspentresult-spendable":     "Whether the wallet holds the key to spend the output (true for every taproot output the wallet lists)",
 
 	// LockUnspentCmd help.
 	"lockunspent--synopsis": "Locks or unlocks an unspent output.\n" +

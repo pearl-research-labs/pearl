@@ -1584,9 +1584,7 @@ func chainSynced(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	return w.ChainSynced(), nil
 }
 
-// walletLock handles a walletlock request by locking the all account
-// wallets, returning an error if any wallet is not encrypted (for example,
-// a watching-only wallet).
+// walletLock handles a walletlock request by locking the wallet.
 func walletLock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	w.Lock()
 	return nil, nil

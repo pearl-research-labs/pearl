@@ -32,7 +32,7 @@ var (
 
 	// errWatchingOnly is the common error description used for the
 	// ErrWatchingOnly error code.
-	errWatchingOnly = "address manager is watching-only"
+	errWatchingOnly = "watching-only wallets are not supported"
 )
 
 // ErrorCode identifies a kind of error.
@@ -82,9 +82,7 @@ const (
 	// manager to be unlocked, was requested on a locked account manager.
 	ErrLocked
 
-	// ErrWatchingOnly indicates that an operation, which requires the
-	// account manager to have access to private data, was requested on
-	// a watching-only account manager.
+	// ErrWatchingOnly indicates that the database holds a watching-only address manager, which cannot be loaded.
 	ErrWatchingOnly
 
 	// ErrInvalidAccount indicates that the requested account is not valid.

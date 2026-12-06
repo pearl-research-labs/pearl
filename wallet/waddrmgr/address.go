@@ -104,8 +104,7 @@ type ManagedPubKeyAddress interface {
 	ExportPubKey() string
 
 	// PrivKey returns the private key for the address.  It can fail if the
-	// address manager is watching-only or locked, or the address does not
-	// have any keys.
+	// address manager is locked, or the address does not have any keys.
 	PrivKey() (*btcec.PrivateKey, error)
 
 	// ExportPrivKey returns the private key associated with the address
@@ -127,7 +126,7 @@ type managedAddress struct {
 	compressed       bool
 	addrType         AddressType
 	pubKey           *btcec.PublicKey
-	privKeyEncrypted []byte // nil if part of watch-only account
+	privKeyEncrypted []byte // nil until derived if the address was created while locked
 	privKeyCT        []byte // non-nil if unlocked
 	privKeyMutex     sync.Mutex
 }
@@ -144,12 +143,6 @@ func (a *managedAddress) unlock(key EncryptorDecryptor) ([]byte, error) {
 	// Protect concurrent access to clear text private key.
 	a.privKeyMutex.Lock()
 	defer a.privKeyMutex.Unlock()
-
-	// If the address belongs to a watch-only account, the encrypted private
-	// key won't be present, so we'll return an error.
-	if len(a.privKeyEncrypted) == 0 {
-		return nil, managerError(ErrWatchingOnly, errWatchingOnly, nil)
-	}
 
 	if len(a.privKeyCT) == 0 {
 		privKey, err := key.Decrypt(a.privKeyEncrypted)
@@ -257,15 +250,10 @@ func (a *managedAddress) ExportPubKey() string {
 }
 
 // PrivKey returns the private key for the address.  It can fail if the address
-// manager is watching-only or locked, or the address does not have any keys.
+// manager is locked, or the address does not have any keys.
 //
 // This is part of the ManagedPubKeyAddress interface implementation.
 func (a *managedAddress) PrivKey() (*btcec.PrivateKey, error) {
-	// No private keys are available for a watching-only address manager.
-	if a.manager.rootManager.WatchOnly() {
-		return nil, managerError(ErrWatchingOnly, errWatchingOnly, nil)
-	}
-
 	a.manager.mtx.Lock()
 	defer a.manager.mtx.Unlock()
 
