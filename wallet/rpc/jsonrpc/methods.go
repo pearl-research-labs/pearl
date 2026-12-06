@@ -52,62 +52,56 @@ func confirms(txHeight, curHeight int32) int32 {
 // catch-all error code, btcjson.ErrRPCWallet.
 type requestHandler func(interface{}, *wallet.Wallet) (interface{}, error)
 
-// requestHandlerChain is a requestHandler that also takes a parameter for
-type requestHandlerChainRequired func(interface{}, *wallet.Wallet, *chain.RPCClient) (interface{}, error)
-
-var rpcHandlers = map[string]struct {
-	handler          requestHandler
-	handlerWithChain requestHandlerChainRequired
-}{
+var rpcHandlers = map[string]requestHandler{
 	// Reference implementation wallet methods
-	"dumpprivkey":            {handler: dumpPrivKey},
-	"getaccount":             {handler: getAccount},
-	"getaccountaddress":      {handler: getAccountAddress},
-	"getaddressesbyaccount":  {handler: getAddressesByAccount},
-	"getbalance":             {handler: getBalance},
-	"getbestblockhash":       {handler: getBestBlockHash},
-	"getblockcount":          {handler: getBlockCount},
-	"getinfo":                {handlerWithChain: getInfo},
-	"getnewaddress":          {handler: getNewAddress},
-	"getrawchangeaddress":    {handler: getRawChangeAddress},
-	"getreceivedbyaccount":   {handler: getReceivedByAccount},
-	"getreceivedbyaddress":   {handler: getReceivedByAddress},
-	"gettransaction":         {handler: getTransaction},
-	"help":                   {handler: helpNoChainRPC, handlerWithChain: helpWithChainRPC},
-	"listaccounts":           {handler: listAccounts},
-	"listlockunspent":        {handler: listLockUnspent},
-	"listreceivedbyaccount":  {handler: listReceivedByAccount},
-	"listreceivedbyaddress":  {handler: listReceivedByAddress},
-	"listsinceblock":         {handlerWithChain: listSinceBlock},
-	"listtransactions":       {handler: listTransactions},
-	"listunspent":            {handler: listUnspent},
-	"lockunspent":            {handler: lockUnspent},
-	"sendfrom":               {handlerWithChain: sendFrom},
-	"sendmany":               {handler: sendMany},
-	"sendtoaddress":          {handler: sendToAddress},
-	"signmessage":            {handler: signMessage},
-	"validateaddress":        {handler: validateAddress},
-	"verifymessage":          {handler: verifyMessage},
-	"walletlock":             {handler: walletLock},
-	"walletpassphrase":       {handler: walletPassphrase},
-	"walletpassphrasechange": {handler: walletPassphraseChange},
+	"dumpprivkey":            dumpPrivKey,
+	"getaccount":             getAccount,
+	"getaccountaddress":      getAccountAddress,
+	"getaddressesbyaccount":  getAddressesByAccount,
+	"getbalance":             getBalance,
+	"getbestblockhash":       getBestBlockHash,
+	"getblockcount":          getBlockCount,
+	"getinfo":                getInfo,
+	"getnewaddress":          getNewAddress,
+	"getrawchangeaddress":    getRawChangeAddress,
+	"getreceivedbyaccount":   getReceivedByAccount,
+	"getreceivedbyaddress":   getReceivedByAddress,
+	"gettransaction":         getTransaction,
+	"help":                   help,
+	"listaccounts":           listAccounts,
+	"listlockunspent":        listLockUnspent,
+	"listreceivedbyaccount":  listReceivedByAccount,
+	"listreceivedbyaddress":  listReceivedByAddress,
+	"listsinceblock":         listSinceBlock,
+	"listtransactions":       listTransactions,
+	"listunspent":            listUnspent,
+	"lockunspent":            lockUnspent,
+	"sendfrom":               sendFrom,
+	"sendmany":               sendMany,
+	"sendtoaddress":          sendToAddress,
+	"signmessage":            signMessage,
+	"validateaddress":        validateAddress,
+	"verifymessage":          verifyMessage,
+	"walletlock":             walletLock,
+	"walletpassphrase":       walletPassphrase,
+	"walletpassphrasechange": walletPassphraseChange,
 
 	// Extensions to the reference client JSON-RPC API
-	"chainsynced":            {handler: chainSynced},
-	"getsyncprogress":        {handler: getSyncProgress},
-	"removetransaction":      {handler: removeTransaction},
-	"rebroadcasttransaction": {handler: rebroadcastTransaction},
-	"createnewaccount":       {handler: createNewAccount},
-	"getbestblock":           {handler: getBestBlock},
+	"chainsynced":            chainSynced,
+	"getsyncprogress":        getSyncProgress,
+	"removetransaction":      removeTransaction,
+	"rebroadcasttransaction": rebroadcastTransaction,
+	"createnewaccount":       createNewAccount,
+	"getbestblock":           getBestBlock,
 	// This was an extension but the reference implementation added it as
 	// well, but with a different API (no account parameter).  It's listed
 	// here because it hasn't been update to use the reference
 	// implemenation's API.
-	"getunconfirmedbalance":   {handler: getUnconfirmedBalance},
-	"listaddresstransactions": {handler: listAddressTransactions},
-	"listalltransactions":     {handler: listAllTransactions},
-	"renameaccount":           {handler: renameAccount},
-	"walletislocked":          {handler: walletIsLocked},
+	"getunconfirmedbalance":   getUnconfirmedBalance,
+	"listaddresstransactions": listAddressTransactions,
+	"listalltransactions":     listAllTransactions,
+	"renameaccount":           renameAccount,
+	"walletislocked":          walletIsLocked,
 }
 
 // lazyHandler is a closure over a requestHandler or passthrough request with
@@ -115,43 +109,20 @@ var rpcHandlers = map[string]struct {
 // context.
 type lazyHandler func() (interface{}, *btcjson.RPCError)
 
-// lazyApplyHandler looks up the best request handler func for the method,
-// returning a closure that will execute it with the (required) wallet and
-// (optional) consensus RPC server.  If no handlers are found, a wallet-only
-// method is answered with btcjson.ErrRPCMethodNotFound, and any other method
-// is passed through to the consensus RPC server when the chainClient is not
-// nil.
+// lazyApplyHandler looks up the request handler func for the method,
+// returning a closure that will execute it with the (required) wallet.  If no
+// handler is found, a wallet-only method is answered with
+// btcjson.ErrRPCMethodNotFound, and any other method is passed through to the
+// consensus RPC server when the chainClient is not nil.
 func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient chain.Interface) lazyHandler {
-	handlerData, ok := rpcHandlers[request.Method]
-	if ok && handlerData.handlerWithChain != nil && w != nil && chainClient != nil {
+	handler, ok := rpcHandlers[request.Method]
+	if ok && w != nil {
 		return func() (interface{}, *btcjson.RPCError) {
 			cmd, err := btcjson.UnmarshalCmd(request)
 			if err != nil {
 				return nil, btcjson.ErrRPCInvalidRequest
 			}
-			switch client := chainClient.(type) {
-			case *chain.RPCClient:
-				resp, err := handlerData.handlerWithChain(cmd,
-					w, client)
-				if err != nil {
-					return nil, jsonError(err)
-				}
-				return resp, nil
-			default:
-				return nil, &btcjson.RPCError{
-					Code:    -1,
-					Message: "Chain RPC is inactive",
-				}
-			}
-		}
-	}
-	if ok && handlerData.handler != nil && w != nil {
-		return func() (interface{}, *btcjson.RPCError) {
-			cmd, err := btcjson.UnmarshalCmd(request)
-			if err != nil {
-				return nil, btcjson.ErrRPCInvalidRequest
-			}
-			resp, err := handlerData.handler(cmd, w)
+			resp, err := handler(cmd, w)
 			if err != nil {
 				return nil, jsonError(err)
 			}
@@ -447,14 +418,24 @@ func hashStrings(hashes []chainhash.Hash) []string {
 }
 
 // getInfo handles a getinfo request by returning the a structure containing
-// information about the current state of Oyster.
-// exist.
-func getInfo(icmd interface{}, w *wallet.Wallet, chainClient *chain.RPCClient) (interface{}, error) {
-	// Call down to pearld for all of the information in this command known
-	// by them.
-	info, err := chainClient.GetInfo()
-	if err != nil {
-		return nil, err
+// information about the current state of Oyster.  With a pearld chain client the node fields come from pearld's
+// getinfo; otherwise they are left at zero and only the wallet's sync height and network are filled in.
+func getInfo(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+	var info *btcjson.InfoWalletResult
+	if chainClient, ok := w.ChainClient().(*chain.RPCClient); ok {
+		// Call down to pearld for all of the information in this command known
+		// by them.
+		var err error
+		info, err = chainClient.GetInfo()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		// pearld reports testnet only when it runs on the --testnet network.
+		info = &btcjson.InfoWalletResult{
+			Blocks:  w.Manager.SyncedTo().Height,
+			TestNet: w.ChainParams().Net == wire.TestNet,
+		}
 	}
 
 	bal, err := w.CalculateBalance(1)
@@ -846,27 +827,12 @@ func getTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 var helpDescs map[string]string
 var helpDescsMu sync.Mutex // Help may execute concurrently, so synchronize access.
 
-// helpWithChainRPC handles the help request when the RPC server has been
-// associated with a consensus RPC client.  The additional RPC client is used to
-// include help messages for methods implemented by the consensus server via RPC
-// passthrough.
-func helpWithChainRPC(icmd interface{}, w *wallet.Wallet, chainClient *chain.RPCClient) (interface{}, error) {
-	return help(icmd, w, chainClient)
-}
-
-// helpNoChainRPC handles the help request when the RPC server has not been
-// associated with a consensus RPC client.  No help messages are included for
-// passthrough requests.
-func helpNoChainRPC(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	return help(icmd, w, nil)
-}
-
 // help handles the help request by returning one line usage of all available
-// methods, or full help for a specific method.  The chainClient is optional,
-// and this is simply a helper function for the HelpNoChainRPC and
-// HelpWithChainRPC handlers.
-func help(icmd interface{}, _ *wallet.Wallet, chainClient *chain.RPCClient) (interface{}, error) {
+// methods, or full help for a specific method.  With a pearld chain client, the help of the methods it answers
+// through the RPC passthrough is included as well.
+func help(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.HelpCmd)
+	chainClient, _ := w.ChainClient().(*chain.RPCClient)
 
 	// pearld returns different help messages depending on the kind of
 	// connection the client is using.  Only methods available to HTTP POST
@@ -874,7 +840,7 @@ func help(icmd interface{}, _ *wallet.Wallet, chainClient *chain.RPCClient) (int
 	// wallet itself is a websocket client to pearld.  Therefore, create a
 	// POST client as needed.
 	//
-	// Returns nil if chainClient is currently nil or there is an error
+	// Returns nil if there is no pearld chain client or there is an error
 	// creating the client.
 	//
 	// This is hacky and is probably better handled by exposing help usage
@@ -1107,8 +1073,16 @@ func listReceivedByAddress(icmd interface{}, w *wallet.Wallet) (interface{}, err
 
 // listSinceBlock handles a listsinceblock request by returning an array of maps
 // with details of sent and received wallet transactions since the given block.
-func listSinceBlock(icmd interface{}, w *wallet.Wallet, chainClient *chain.RPCClient) (interface{}, error) {
+func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.ListSinceBlockCmd)
+
+	chainClient, ok := w.ChainClient().(*chain.RPCClient)
+	if !ok {
+		return nil, &btcjson.RPCError{
+			Code:    -1,
+			Message: "Chain RPC is inactive",
+		}
+	}
 
 	syncBlock := w.Manager.SyncedTo()
 	targetConf := int64(*cmd.TargetConfirmations)
@@ -1329,7 +1303,7 @@ func validateAndConvertFeeRate(feeRatePerKbBTC float64) (btcutil.Amount, error) 
 // address.  Leftover inputs not sent to the payment address or a fee for
 // the miner are sent back to a new address in the wallet.  Upon success,
 // the TxID for the created transaction is returned.
-func sendFrom(icmd interface{}, w *wallet.Wallet, chainClient *chain.RPCClient) (interface{}, error) {
+func sendFrom(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.SendFromCmd)
 
 	// Transaction comments are not yet supported.  Error instead of

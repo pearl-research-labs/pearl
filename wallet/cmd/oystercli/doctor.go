@@ -230,9 +230,12 @@ func checkRPC(cfg *config, c *client) []checkResult {
 			"still syncing: " + syncPercent(si)})
 	}
 
-	if info, err := c.info(); err == nil {
+	if info, err := c.info(); err == nil && info.ProtocolVersion != 0 {
 		results = append(results, checkResult{"pearld", checkPass,
 			fmt.Sprintf("version %d, %d peer(s)", info.Version, info.Connections)})
+	} else if err == nil {
+		// oyster answers getinfo without the node fields when it has no pearld connection.
+		results = append(results, checkResult{"pearld", checkWarn, "oyster is not connected to pearld"})
 	} else {
 		results = append(results, checkResult{"pearld", checkWarn,
 			"getinfo failed (oyster cannot reach pearld): " + friendlyError(err)})

@@ -4,14 +4,23 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
+	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
+	"github.com/pearl-research-labs/pearl/wallet/snacl"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
+	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
+	"github.com/pearl-research-labs/pearl/wallet/walletdb"
+	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -176,4 +185,210 @@ func TestLazyApplyHandlerUnhandledMethod(t *testing.T) {
 			})
 		}
 	}
+}
+
+// newChainTestWallet opens a new wallet on params, synced to height 7, with chainClient as its chain client (none when
+// nil).
+func newChainTestWallet(t *testing.T, params *chaincfg.Params, chainClient chain.Interface) *wallet.Wallet {
+	t.Helper()
+
+	fastKeyGen := func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
+		fast := waddrmgr.FastScryptOptions
+		return snacl.NewSecretKey(passphrase, fast.N, fast.R, fast.P)
+	}
+	oldKeyGen := waddrmgr.SetSecretKeyGen(fastKeyGen)
+	t.Cleanup(func() { waddrmgr.SetSecretKeyGen(oldKeyGen) })
+
+	db, err := walletdb.Create("bdb", filepath.Join(t.TempDir(), "wallet.db"), true, time.Minute, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	pubPass := []byte("public")
+	require.NoError(t, wallet.Create(db, pubPass, []byte("private"), nil, params, time.Now()))
+	w, err := wallet.Open(db, pubPass, params, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		w.Stop()
+		w.WaitForShutdown()
+	})
+
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket([]byte("waddrmgr"))
+		return w.Manager.SetSyncedTo(ns, &waddrmgr.BlockStamp{Height: 7, Hash: chainhash.Hash{7}})
+	})
+	require.NoError(t, err)
+
+	if chainClient != nil {
+		w.SynchronizeRPC(chainClient)
+	}
+	return w
+}
+
+// unconnectedRPCClient returns a pearld chain client that was never connected, so every request through it fails
+// with rpcclient.ErrClientNotConnected.
+func unconnectedRPCClient(t *testing.T) *chain.RPCClient {
+	t.Helper()
+	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, "127.0.0.1:1", "user", "pass", nil, true, 0)
+	require.NoError(t, err)
+	return client
+}
+
+// callHandler dispatches method through lazyApplyHandler the way the server does once the wallet holds its chain
+// client.
+func callHandler(t *testing.T, w *wallet.Wallet, method string,
+	params ...interface{}) (interface{}, *btcjson.RPCError) {
+
+	t.Helper()
+	request, err := btcjson.NewRequest(btcjson.RpcVersion1, 1, method, params)
+	require.NoError(t, err)
+	return lazyApplyHandler(request, w, w.ChainClient())()
+}
+
+// TestGetInfoWithoutChainRPC pins that getinfo answers from the wallet when it has no pearld chain client, leaving
+// the node fields zero.
+func TestGetInfoWithoutChainRPC(t *testing.T) {
+	networks := []struct {
+		params  *chaincfg.Params
+		testnet bool
+	}{
+		{&chaincfg.TestNetParams, true},
+		{&chaincfg.TestNet2Params, false},
+		{&chaincfg.MainNetParams, false},
+	}
+	backends := []struct {
+		name        string
+		chainClient chain.Interface
+	}{
+		{"no chain client", nil},
+		{"spv", &chain.NeutrinoClient{}},
+	}
+
+	for _, network := range networks {
+		for _, backend := range backends {
+			t.Run(network.params.Name+"/"+backend.name, func(t *testing.T) {
+				w := newChainTestWallet(t, network.params, backend.chainClient)
+
+				resp, rpcErr := callHandler(t, w, "getinfo")
+				require.Nil(t, rpcErr)
+
+				bal, err := w.CalculateBalance(1)
+				require.NoError(t, err)
+				want := &btcjson.InfoWalletResult{
+					WalletVersion: int32(waddrmgr.LatestMgrVersion),
+					Balance:       bal.ToPRL(),
+					Blocks:        7,
+					TestNet:       network.testnet,
+					PaytxFee:      float64(txrules.DefaultRelayFeePerKb),
+				}
+				require.Equal(t, want, resp)
+			})
+		}
+	}
+}
+
+// TestGetInfoChainRPCError pins that getinfo with a pearld chain client still returns the node's getinfo error.
+func TestGetInfoChainRPCError(t *testing.T) {
+	w := newChainTestWallet(t, &chaincfg.SimNetParams, unconnectedRPCClient(t))
+
+	resp, rpcErr := callHandler(t, w, "getinfo")
+	require.Nil(t, resp)
+	require.Equal(t, &btcjson.RPCError{Code: btcjson.ErrRPCWallet, Message: rpcclient.ErrClientNotConnected.Error()},
+		rpcErr)
+}
+
+// TestListSinceBlockNeedsChainRPC pins that listsinceblock answers Chain RPC is inactive unless the wallet's chain
+// client is a pearld one, which it then uses.
+func TestListSinceBlockNeedsChainRPC(t *testing.T) {
+	chainInactive := &btcjson.RPCError{Code: -1, Message: "Chain RPC is inactive"}
+	notConnected := &btcjson.RPCError{Code: btcjson.ErrRPCWallet, Message: rpcclient.ErrClientNotConnected.Error()}
+
+	tests := []struct {
+		name        string
+		chainClient func(t *testing.T) chain.Interface
+		wantErr     *btcjson.RPCError
+	}{
+		{"no chain client", func(*testing.T) chain.Interface { return nil }, chainInactive},
+		{"spv", func(*testing.T) chain.Interface { return &chain.NeutrinoClient{} }, chainInactive},
+		{"chain rpc", func(t *testing.T) chain.Interface { return unconnectedRPCClient(t) }, notConnected},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newChainTestWallet(t, &chaincfg.SimNetParams, tt.chainClient(t))
+
+			resp, rpcErr := callHandler(t, w, "listsinceblock")
+			require.Nil(t, resp)
+			require.Equal(t, tt.wantErr, rpcErr)
+		})
+	}
+}
+
+// TestHelpWithoutChainRPC pins that help returns the wallet's own help when there is no pearld chain client.
+func TestHelpWithoutChainRPC(t *testing.T) {
+	backends := []struct {
+		name        string
+		chainClient chain.Interface
+	}{
+		{"no chain client", nil},
+		{"spv", &chain.NeutrinoClient{}},
+	}
+
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			w := newChainTestWallet(t, &chaincfg.SimNetParams, backend.chainClient)
+
+			resp, rpcErr := callHandler(t, w, "help")
+			require.Nil(t, rpcErr)
+			require.Equal(t, requestUsages, resp)
+
+			resp, rpcErr = callHandler(t, w, "help", "sendfrom")
+			require.Nil(t, rpcErr)
+			require.Equal(t, localeHelpDescs["en_US"]()["sendfrom"], resp)
+		})
+	}
+}
+
+// TestSendFromWithAnyChainClient pins that sendfrom runs with every chain backend, and that without a chain client it
+// fails like sendmany.
+func TestSendFromWithAnyChainClient(t *testing.T) {
+	backends := []struct {
+		name        string
+		chainClient func(t *testing.T) chain.Interface
+	}{
+		{"no chain client", func(*testing.T) chain.Interface { return nil }},
+		{"spv", func(*testing.T) chain.Interface { return &chain.NeutrinoClient{} }},
+		{"chain rpc", func(t *testing.T) chain.Interface { return unconnectedRPCClient(t) }},
+	}
+
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			w := newChainTestWallet(t, &chaincfg.SimNetParams, backend.chainClient(t))
+
+			resp, rpcErr := callHandler(t, w, "sendfrom", defaultAccountName, "addr", -1, 0)
+			require.Nil(t, resp)
+			require.Equal(t, jsonError(ErrNeedPositiveAmount), rpcErr)
+
+			resp, rpcErr = callHandler(t, w, "sendfrom", "nosuchaccount", "addr", 1, 0)
+			require.Nil(t, resp)
+			require.Equal(t, btcjson.ErrRPCWallet, rpcErr.Code)
+			require.Contains(t, rpcErr.Message, "nosuchaccount")
+		})
+	}
+
+	t.Run("no chain client fails like sendmany", func(t *testing.T) {
+		w := newChainTestWallet(t, &chaincfg.SimNetParams, nil)
+		_, pubKey := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
+		addr, err := createTaprootAddress(pubKey, &chaincfg.SimNetParams)
+		require.NoError(t, err)
+
+		want := &btcjson.RPCError{Code: btcjson.ErrRPCInternal.Code, Message: "blockchain RPC is inactive"}
+
+		resp, rpcErr := callHandler(t, w, "sendfrom", defaultAccountName, addr.EncodeAddress(), 1, 0)
+		require.Nil(t, resp)
+		require.Equal(t, want, rpcErr)
+
+		resp, rpcErr = callHandler(t, w, "sendmany", defaultAccountName, map[string]float64{addr.EncodeAddress(): 1}, 0)
+		require.Nil(t, resp)
+		require.Equal(t, want, rpcErr)
+	})
 }

@@ -57,21 +57,23 @@ on more than one address.
 
 Logs for this server use the `RPCS` subsystem (`--debuglevel=RPCS=trace`).
 
-## Methods that need pearld
+## Methods that use pearld
 
-These handlers run only when the chain backend is a pearld RPC client. With
-`--usespv`, or before that client is connected, they return
-`Chain RPC is inactive`:
+These methods behave differently when the chain backend is a pearld RPC client.
+With `--usespv`, or before Oyster has opened its pearld connection:
 
-- `getinfo`
-- `help` (once a chain client is connected; a pearld client is required for the chain-aware help text)
-- `listsinceblock`
-- `sendfrom`
+- `getinfo` succeeds but reports only what the wallet knows: `walletversion`,
+  `balance`, `paytxfee`, `blocks` (the wallet's sync height) and `testnet`. The
+  node fields (`version`, `protocolversion`, `connections`, `relayfee`, and the
+  rest) are zero or empty.
+- `help` returns the wallet's help only. With pearld it also includes pearld's
+  help for the methods that are forwarded to it.
+- `listsinceblock` returns `Chain RPC is inactive`.
 
 A method that Oyster does not implement and that is not a wallet method is
-forwarded to pearld on that same connection. Forwarding has the same
-requirement. `sendrawtransaction` is one of those forwarded methods: Oyster
-does not implement it, and it is not available in SPV mode.
+forwarded to pearld on that same connection. Without it, forwarding returns
+`Chain RPC is inactive`. `sendrawtransaction` is one of those forwarded
+methods: Oyster does not implement it, and it is not available in SPV mode.
 
 A wallet method that Oyster does not implement is never forwarded. It returns
 `Method not found` (-32601) in every mode. `importprivkey` is one of them: a
@@ -115,6 +117,7 @@ name does not.
 - `listlockunspent`
 - `listunspent`
 - `lockunspent`
+- `sendfrom`
 - `sendmany`
 - `sendtoaddress`
 
