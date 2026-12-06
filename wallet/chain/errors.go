@@ -471,10 +471,10 @@ var PearldErrMap = map[string]error{
 	"max-fee-exceeded": ErrMaxFeeExceeded,
 }
 
-// PearldErrMapPre2402 defines the error mapping for pearld versions prior to
-// 0.24.2 - all the errors changed in this commit have been defined here to
-// support older versions:
+// PearldErrMapPre2402 defines the error strings pearld used prior to 0.24.2, before this commit changed them:
 // - https://github.com/pearl-research-labs/pearl/node/pull/2053/commits/ef54c49df443815d50765e8c4f31a87944d950a6
+//
+// Only NeutrinoClient.MapRPCErr uses it, to match the reject messages of SPV peers.
 var PearldErrMapPre2402 = map[string]error{
 	// A transaction with too large output value.
 	"is higher than max allowed value": ErrLargeOutput,
