@@ -431,6 +431,17 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	s.isRescan = true
 	s.clientMtx.Unlock()
 
+	// A rescan that fails before its goroutine is started must not leave the client marked as scanning. The next
+	// Rescan or NotifyReceived call would use the rescan object, and there is none.
+	started := false
+	defer func() {
+		if !started {
+			s.clientMtx.Lock()
+			s.scanning = false
+			s.clientMtx.Unlock()
+		}
+	}()
+
 	bestBlock, err := s.CS.BestBlock()
 	if err != nil {
 		return fmt.Errorf("can't get chain service's best block: %w", err)
@@ -494,6 +505,7 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	)
 	s.rescan = newRescan
 	s.rescanErr = s.rescan.Start()
+	started = true
 	s.clientMtx.Unlock()
 
 	return nil

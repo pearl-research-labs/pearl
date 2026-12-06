@@ -337,3 +337,57 @@ func TestNeutrinoClientBlockStampTracksChainService(t *testing.T) {
 	_, err = nc.BlockStamp()
 	require.ErrorContains(t, err, "disconnected")
 }
+
+// failingChainService is a mock chain service whose best block lookup fails while bestBlockErr is set.
+type failingChainService struct {
+	mockChainService
+	bestBlockErr error
+}
+
+func (f *failingChainService) BestBlock() (*headerfs.BlockStamp, error) {
+	if f.bestBlockErr != nil {
+		return nil, f.bestBlockErr
+	}
+	return f.mockChainService.BestBlock()
+}
+
+// TestNeutrinoClientRescanFailsBeforeStart checks that a rescan which fails before its goroutine is started leaves
+// the client able to rescan again and to watch addresses. The wallet retries a failed rescan, so a client left
+// marked as scanning with no rescan object would be used by that retry.
+func TestNeutrinoClientRescanFailsBeforeStart(t *testing.T) {
+	cs := &failingChainService{bestBlockErr: errNotImplemented}
+	nc := newMockNeutrinoClient()
+	nc.CS = cs
+	require.NoError(t, nc.Start(t.Context()))
+	t.Cleanup(func() {
+		nc.Stop()
+		nc.WaitForShutdown()
+	})
+
+	// The mock chain service's tip is an empty header, so any other start hash skips the "already caught up" path.
+	startHash := chainhash.Hash{1}
+	scanning := func() bool {
+		nc.clientMtx.Lock()
+		defer nc.clientMtx.Unlock()
+		return nc.scanning
+	}
+
+	// Twice: once from the idle state, and once more as the wallet's retry would.
+	for range 2 {
+		require.ErrorIs(t, nc.Rescan(&startHash, nil, nil), errNotImplemented)
+		require.False(t, scanning())
+	}
+
+	// With no rescan running, watching an address starts one.
+	require.NoError(t, nc.NotifyReceived(nil))
+	require.True(t, scanning())
+
+	// A failed restart of a running rescan is recovered from in the same way.
+	require.ErrorIs(t, nc.Rescan(&startHash, nil, nil), errNotImplemented)
+	require.False(t, scanning())
+
+	cs.bestBlockErr = nil
+	require.NoError(t, nc.Rescan(&startHash, nil, nil))
+	require.True(t, scanning())
+	require.NoError(t, nc.NotifyReceived(nil))
+}
