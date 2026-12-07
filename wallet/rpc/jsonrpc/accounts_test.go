@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -228,4 +229,108 @@ func TestV115GetReceivedByAddress(t *testing.T) {
 	resp, rpcErr := callHandler(t, w, "getreceivedbyaddress", secondAddr)
 	require.Nil(t, rpcErr)
 	require.Equal(t, 3.0, resp)
+}
+
+// TestConfirmations pins that a confirmation count outside the int32 range becomes the nearest end of that range,
+// and that a count inside it is unchanged.
+func TestConfirmations(t *testing.T) {
+	t.Parallel()
+	if strconv.IntSize < 64 {
+		t.Skip("an int cannot hold a count outside the int32 range")
+	}
+	for _, test := range []struct {
+		count int64
+		want  int32
+	}{
+		{0, 0},
+		{1, 1},
+		{-1, -1},
+		{math.MaxInt32, math.MaxInt32},
+		{math.MaxInt32 + 1, math.MaxInt32},
+		{1 << 32, math.MaxInt32},
+		{1<<32 + 1, math.MaxInt32},
+		{math.MaxInt64, math.MaxInt32},
+		{math.MinInt32, math.MinInt32},
+		{math.MinInt32 - 1, math.MinInt32},
+		{-(1<<32 - 1), math.MinInt32},
+		{math.MinInt64, math.MinInt32},
+	} {
+		require.Equal(t, test.want, confirmations(int(test.count)), "count %d", test.count)
+	}
+}
+
+// TestV115ConfirmationCountsOutOfRange pins, on a copy of the v1.1.5 simnet wallet, how requests read a minconf or
+// maxconf outside the int32 range: as more, or fewer, confirmations than any transaction has, and not as the value
+// the count wraps to (1<<32 wraps to 0, 1<<32+1 to 1, and -(1<<32-1) to 1). It does not run in parallel, since it
+// sets the package-level key scopes.
+func TestV115ConfirmationCountsOutOfRange(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("an int cannot hold a count outside the int32 range")
+	}
+	const (
+		secondAddr = "rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3"
+		feeRate    = 0.0001
+	)
+	w := openV115Wallet(t)
+
+	answer := func(method string, params ...interface{}) string {
+		resp, rpcErr := callHandler(t, w, method, params...)
+		require.Nil(t, rpcErr, "%s %v", method, params)
+		got, err := json.Marshal(resp)
+		require.NoError(t, err)
+		return string(got)
+	}
+	sendError := func(method string, minConf int64) *btcjson.RPCError {
+		params := []interface{}{"second", map[string]float64{secondAddr: 0.5}, feeRate, minConf}
+		if method == "sendfrom" {
+			params = []interface{}{"second", secondAddr, 0.5, feeRate, minConf}
+		}
+		resp, rpcErr := callHandler(t, w, method, params...)
+		require.Nil(t, resp, "%s minconf %d", method, minConf)
+		require.NotNil(t, rpcErr, "%s minconf %d", method, minConf)
+		return rpcErr
+	}
+	needPositive := &btcjson.RPCError{Code: btcjson.ErrRPCInvalidParameter, Message: "minconf must be positive"}
+
+	// What the wallet holds, and the answers for one confirmation and for a negative count.
+	require.Equal(t, `48443.57694385`, answer("getbalance", "*"))
+	require.Equal(t, `1.9999787`, answer("getbalance", "second"))
+	require.Equal(t, `3`, answer("getreceivedbyaddress", secondAddr))
+	unspent := answer("listunspent")
+	require.NotEqual(t, `[]`, unspent)
+	accounts := answer("listaccounts")
+	require.Equal(t, `{"default":48440.57698065,"renamed":0.9999845,"second":1.9999787}`, accounts)
+	sendWithOne := map[string]*btcjson.RPCError{
+		"sendmany": sendError("sendmany", 1), "sendfrom": sendError("sendfrom", 1),
+	}
+	for method, rpcErr := range sendWithOne {
+		require.NotEqual(t, needPositive, rpcErr, method)
+		require.Equal(t, needPositive, sendError(method, -1), method)
+	}
+
+	for _, tooMany := range []int64{math.MaxInt32 + 1, 1 << 32, 1<<32 + 1, math.MaxInt64} {
+		require.Equal(t, `0`, answer("getbalance", "*", tooMany), "minconf %d", tooMany)
+		require.Equal(t, `0`, answer("getbalance", "second", tooMany), "minconf %d", tooMany)
+		require.Equal(t, `{"default":0,"renamed":0,"second":0}`, answer("listaccounts", tooMany), "minconf %d", tooMany)
+		require.Equal(t, `0`, answer("getreceivedbyaddress", secondAddr, tooMany), "minconf %d", tooMany)
+		require.Equal(t, `[]`, answer("listunspent", tooMany), "minconf %d", tooMany)
+		require.Equal(t, unspent, answer("listunspent", 1, tooMany), "maxconf %d", tooMany)
+		for method, rpcErr := range sendWithOne {
+			require.Equal(t, rpcErr, sendError(method, tooMany), "%s minconf %d", method, tooMany)
+		}
+	}
+
+	for _, tooFew := range []int64{math.MinInt32 - 1, -(1<<32 - 1), -(1 << 32), math.MinInt64} {
+		require.Equal(t, answer("getbalance", "*", -1), answer("getbalance", "*", tooFew), "minconf %d", tooFew)
+		require.Equal(t, answer("getbalance", "second", -1), answer("getbalance", "second", tooFew),
+			"minconf %d", tooFew)
+		require.Equal(t, answer("listaccounts", -1), answer("listaccounts", tooFew), "minconf %d", tooFew)
+		require.Equal(t, answer("getreceivedbyaddress", secondAddr, -1),
+			answer("getreceivedbyaddress", secondAddr, tooFew), "minconf %d", tooFew)
+		require.Equal(t, answer("listunspent", -1), answer("listunspent", tooFew), "minconf %d", tooFew)
+		require.Equal(t, `[]`, answer("listunspent", 1, tooFew), "maxconf %d", tooFew)
+		for method := range sendWithOne {
+			require.Equal(t, needPositive, sendError(method, tooFew), "%s minconf %d", method, tooFew)
+		}
+	}
 }

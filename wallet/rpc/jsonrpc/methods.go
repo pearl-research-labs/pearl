@@ -169,6 +169,19 @@ func isWalletOnlyMethod(method string) bool {
 	return err == nil && flags&btcjson.UFWalletOnly != 0
 }
 
+// confirmations converts a confirmation count from a request to the int32 the wallet counts confirmations in. A count
+// outside the int32 range becomes the nearest end of that range, so it keeps its sign and stays above, or below,
+// the confirmations any transaction can have. A plain conversion would wrap around: 4294967296 would become 0.
+func confirmations(count int) int32 {
+	if count > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if count < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(count)
+}
+
 // jsonError creates a JSON-RPC error from the Go error.
 func jsonError(err error) *btcjson.RPCError {
 	if err == nil {
@@ -254,7 +267,7 @@ func getBalance(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		accountName = *cmd.Account
 	}
 	if accountName == "*" {
-		balance, err = w.CalculateBalance(int32(*cmd.MinConf))
+		balance, err = w.CalculateBalance(confirmations(*cmd.MinConf))
 		if err != nil {
 			return nil, err
 		}
@@ -264,7 +277,7 @@ func getBalance(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		if err != nil {
 			return nil, err
 		}
-		bals, err := w.CalculateAccountBalances(account, int32(*cmd.MinConf))
+		bals, err := w.CalculateAccountBalances(account, confirmations(*cmd.MinConf))
 		if err != nil {
 			return nil, err
 		}
@@ -616,7 +629,7 @@ func getReceivedByAddress(icmd interface{}, w *wallet.Wallet) (interface{}, erro
 	if err != nil {
 		return nil, err
 	}
-	total, err := w.TotalReceivedForAddr(addr, int32(*cmd.MinConf))
+	total, err := w.TotalReceivedForAddr(addr, confirmations(*cmd.MinConf))
 	if err != nil {
 		return nil, err
 	}
@@ -867,7 +880,7 @@ func listAccounts(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.ListAccountsCmd)
 
 	accountBalances := map[string]float64{}
-	results, err := w.AccountBalances(int32(*cmd.MinConf))
+	results, err := w.AccountBalances(confirmations(*cmd.MinConf))
 	if err != nil {
 		return nil, err
 	}
@@ -1028,7 +1041,7 @@ func listUnspent(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	return w.ListUnspent(int32(*cmd.MinConf), int32(*cmd.MaxConf), "")
+	return w.ListUnspent(confirmations(*cmd.MinConf), confirmations(*cmd.MaxConf), "")
 }
 
 // lockUnspent handles the lockunspent command.
@@ -1151,7 +1164,7 @@ func sendFrom(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	if cmd.Amount < 0 {
 		return nil, ErrNeedPositiveAmount
 	}
-	minConf := int32(*cmd.MinConf)
+	minConf := confirmations(*cmd.MinConf)
 	if minConf < 0 {
 		return nil, ErrNeedPositiveMinconf
 	}
@@ -1196,7 +1209,7 @@ func sendMany(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	}
 
 	// Check that minconf is positive.
-	minConf := int32(*cmd.MinConf)
+	minConf := confirmations(*cmd.MinConf)
 	if minConf < 0 {
 		return nil, ErrNeedPositiveMinconf
 	}
