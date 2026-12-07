@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -16,39 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/btcsuite/websocket"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 )
-
-type websocketClient struct {
-	conn        *websocket.Conn
-	remoteAddr  string
-	allRequests chan []byte
-	responses   chan []byte
-	quit        chan struct{} // closed on disconnect
-	wg          sync.WaitGroup
-}
-
-func newWebsocketClient(c *websocket.Conn, remoteAddr string) *websocketClient {
-	return &websocketClient{
-		conn:        c,
-		remoteAddr:  remoteAddr,
-		allRequests: make(chan []byte),
-		responses:   make(chan []byte),
-		quit:        make(chan struct{}),
-	}
-}
-
-func (c *websocketClient) send(b []byte) error {
-	select {
-	case c.responses <- b:
-		return nil
-	case <-c.quit:
-		return errors.New("websocket client disconnected")
-	}
-}
 
 // Server holds the items the RPC server may need to access (auth,
 // config, shutdown, etc.)
@@ -61,10 +31,8 @@ type Server struct {
 
 	listeners []net.Listener
 	credHash  [sha256.Size]byte
-	upgrader  websocket.Upgrader
 
-	maxPostClients      int64 // Max concurrent HTTP POST clients.
-	maxWebsocketClients int64 // Max concurrent websocket clients.
+	maxPostClients int64 // Max concurrent HTTP POST clients.
 
 	wg      sync.WaitGroup
 	quit    chan struct{}
@@ -79,8 +47,7 @@ func jsonAuthFail(w http.ResponseWriter) {
 	http.Error(w, "401 Unauthorized.", http.StatusUnauthorized)
 }
 
-// NewServer creates a new server for serving RPC client connections,
-// both HTTP POST and websocket.
+// NewServer creates a new server for serving RPC client connections over HTTP POST.
 func NewServer(opts *Options, walletLoader *wallet.Loader, listeners []net.Listener) *Server {
 	serveMux := http.NewServeMux()
 	const rpcAuthTimeoutSeconds = 10
@@ -93,16 +60,11 @@ func NewServer(opts *Options, walletLoader *wallet.Loader, listeners []net.Liste
 			// handshake within the allowed timeframe.
 			ReadTimeout: time.Second * rpcAuthTimeoutSeconds,
 		},
-		walletLoader:        walletLoader,
-		maxPostClients:      opts.MaxPOSTClients,
-		maxWebsocketClients: opts.MaxWebsocketClients,
-		listeners:           listeners,
+		walletLoader:   walletLoader,
+		maxPostClients: opts.MaxPOSTClients,
+		listeners:      listeners,
 		// A hash of the credentials is used for a constant time comparison.
-		credHash: sha256.Sum256([]byte(opts.Username + ":" + opts.Password)),
-		upgrader: websocket.Upgrader{
-			// Allow all origins.
-			CheckOrigin: func(r *http.Request) bool { return true },
-		},
+		credHash:            sha256.Sum256([]byte(opts.Username + ":" + opts.Password)),
 		quit:                make(chan struct{}),
 		requestShutdownChan: make(chan struct{}, 1),
 	}
@@ -123,31 +85,10 @@ func NewServer(opts *Options, walletLoader *wallet.Loader, listeners []net.Liste
 			server.wg.Done()
 		}))
 
-	serveMux.Handle("/ws", throttledFn(opts.MaxWebsocketClients,
-		func(w http.ResponseWriter, r *http.Request) {
-			// Websocket clients must authenticate with valid HTTP
-			// Basic credentials during the handshake.  Connections
-			// without them are rejected before the upgrade.
-			if !server.authenticate(r) {
-				log.Warnf("Unauthorized websocket connection attempt")
-				jsonAuthFail(w)
-				return
-			}
-
-			conn, err := server.upgrader.Upgrade(w, r, nil)
-			if err != nil {
-				log.Warnf("Cannot websocket upgrade client %s: %v",
-					r.RemoteAddr, err)
-				return
-			}
-			wsc := newWebsocketClient(conn, r.RemoteAddr)
-			server.websocketClientRPC(wsc)
-		}))
-
 	return server
 }
 
-// Start begins serving HTTP POST and websocket RPC on each of the server's
+// Start begins serving HTTP POST RPC on each of the server's
 // listeners.  It must be called once, after NewServer.
 func (s *Server) Start() {
 	for _, lis := range s.listeners {
@@ -155,7 +96,7 @@ func (s *Server) Start() {
 	}
 }
 
-// serve serves HTTP POST and websocket RPC for the JSON-RPC server.
+// serve serves HTTP POST RPC for the JSON-RPC server.
 // This function does not block on lis.Accept.
 func (s *Server) serve(lis net.Listener) {
 	s.wg.Add(1)
@@ -175,9 +116,9 @@ func (s *Server) RegisterWallet(w *wallet.Wallet) {
 	s.handlerMu.Unlock()
 }
 
-// Stop gracefully shuts down the rpc server by stopping and disconnecting all
-// clients, disconnecting the chain server connection, and closing the wallet's
-// account files.  This blocks until shutdown completes.
+// Stop gracefully shuts down the rpc server by closing its listeners and waiting for in-flight requests,
+// disconnecting the chain server connection, and closing the wallet's account files.  This blocks until shutdown
+// completes.
 func (s *Server) Stop() {
 	s.quitMtx.Lock()
 	select {
@@ -208,7 +149,7 @@ func (s *Server) Stop() {
 		}
 	}
 
-	// Signal the remaining goroutines to stop.
+	// Mark the server stopped so later calls to Stop return early.
 	close(s.quit)
 	s.quitMtx.Unlock()
 
@@ -292,177 +233,6 @@ func throttled(threshold int64, h http.Handler) http.Handler {
 
 		h.ServeHTTP(w, r)
 	})
-}
-
-func (s *Server) websocketClientRead(wsc *websocketClient) {
-	for {
-		_, request, err := wsc.conn.ReadMessage()
-		if err != nil {
-			if err != io.EOF && err != io.ErrUnexpectedEOF {
-				log.Warnf("Websocket receive failed from client %s: %v",
-					wsc.remoteAddr, err)
-			}
-			close(wsc.allRequests)
-			break
-		}
-		wsc.allRequests <- request
-	}
-}
-
-func (s *Server) websocketClientRespond(wsc *websocketClient) {
-	defer func() {
-		// Allow the client to disconnect once all handler goroutines
-		// are done.
-		wsc.wg.Wait()
-		close(wsc.responses)
-		s.wg.Done()
-	}()
-
-	// A for-select with a read of the quit channel is used instead of a
-	// for-range to provide clean shutdown.  This is necessary due to
-	// websocketClientRead (which sends to the allRequests chan) not closing
-	// allRequests during shutdown if the remote websocket client is still
-	// connected.
-	for {
-		select {
-		case reqBytes, ok := <-wsc.allRequests:
-			if !ok {
-				// client disconnected
-				return
-			}
-
-			var req btcjson.Request
-			if err := json.Unmarshal(reqBytes, &req); err != nil {
-				mresp, err := btcjson.MarshalResponse(
-					btcjson.RpcVersion1, req.ID, nil,
-					btcjson.ErrRPCInvalidRequest,
-				)
-				if err != nil {
-					log.Errorf("Unable to marshal response: %v", err)
-					return
-				}
-				if err := wsc.send(mresp); err != nil {
-					return
-				}
-				continue
-			}
-
-			switch req.Method {
-			case "stop":
-				mresp, err := btcjson.MarshalResponse(
-					btcjson.RpcVersion1, req.ID,
-					"oyster stopping.", nil,
-				)
-				if err != nil {
-					log.Errorf("Unable to marshal response: %v", err)
-					return
-				}
-				if err := wsc.send(mresp); err != nil {
-					return
-				}
-				s.requestProcessShutdown()
-				return
-
-			case "authenticate":
-				// The client already authenticated via HTTP Basic
-				// auth during the websocket handshake.  Answer
-				// locally with success so the request is never
-				// proxied to pearld, which would disconnect the
-				// wallet's upstream RPC connection on a redundant
-				// authenticate.
-				mresp, err := btcjson.MarshalResponse(
-					btcjson.RpcVersion1, req.ID, nil, nil,
-				)
-				if err != nil {
-					log.Errorf("Unable to marshal response: %v", err)
-					return
-				}
-				if err := wsc.send(mresp); err != nil {
-					return
-				}
-
-			default:
-				req := req // Copy for the closure
-				f := s.handlerClosure(&req)
-				wsc.wg.Add(1)
-				go func() {
-					resp, jsonErr := f()
-					mresp, err := btcjson.MarshalResponse(
-						btcjson.RpcVersion1, req.ID,
-						resp, jsonErr,
-					)
-					if err != nil {
-						log.Errorf("Unable to marshal "+
-							"response: %v", err)
-					} else {
-						_ = wsc.send(mresp)
-					}
-					wsc.wg.Done()
-				}()
-			}
-
-		case <-s.quit:
-			return
-		}
-	}
-}
-
-func (s *Server) websocketClientSend(wsc *websocketClient) {
-	const deadline time.Duration = 2 * time.Second
-	defer func() {
-		close(wsc.quit)
-		log.Infof("Disconnected websocket client %s", wsc.remoteAddr)
-		s.wg.Done()
-	}()
-
-	for {
-		select {
-		case response, ok := <-wsc.responses:
-			if !ok {
-				// client disconnected
-				return
-			}
-			err := wsc.conn.SetWriteDeadline(time.Now().Add(deadline))
-			if err != nil {
-				log.Warnf("Cannot set write deadline on "+
-					"client %s: %v", wsc.remoteAddr, err)
-			}
-			err = wsc.conn.WriteMessage(websocket.TextMessage,
-				response)
-			if err != nil {
-				log.Warnf("Failed websocket send to client "+
-					"%s: %v", wsc.remoteAddr, err)
-				return
-			}
-
-		case <-s.quit:
-			return
-		}
-	}
-}
-
-// websocketClientRPC starts the goroutines to serve JSON-RPC requests over a
-// websocket connection for a single client.
-func (s *Server) websocketClientRPC(wsc *websocketClient) {
-	log.Infof("New websocket client %s", wsc.remoteAddr)
-
-	// Clear the read deadline set before the websocket hijacked
-	// the connection.
-	if err := wsc.conn.SetReadDeadline(time.Time{}); err != nil {
-		log.Warnf("Cannot remove read deadline: %v", err)
-	}
-
-	// WebsocketClientRead is intentionally not run with the waitgroup
-	// so it is ignored during shutdown.  This is to prevent a hang during
-	// shutdown where the goroutine is blocked on a read of the
-	// websocket connection if the client is still connected.
-	go s.websocketClientRead(wsc)
-
-	s.wg.Add(2)
-	go s.websocketClientRespond(wsc)
-	go s.websocketClientSend(wsc)
-
-	<-wsc.quit
 }
 
 // maxRequestSize specifies the maximum number of bytes in the request body

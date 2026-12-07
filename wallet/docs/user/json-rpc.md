@@ -8,21 +8,16 @@ contract around that: how to connect, which methods exist, and what is stable.
 
 ## Connecting
 
-| | |
-| --- | --- |
-| POST | `/` |
-| Websocket | `/ws` |
+The server speaks HTTP POST only: send each request as a POST to `/`. It does
+not accept websocket connections, and it does not push notifications; clients
+poll.
 
-Both require HTTP Basic authentication. Oyster will not start the RPC server
-unless `--username` and `--password` are set. A missing or wrong password is
-HTTP 401.
+Requests require HTTP Basic authentication. Oyster will not start the RPC
+server unless `--username` and `--password` are set. A missing or wrong
+password is HTTP 401.
 
 POST bodies are JSON-RPC 1.0 (`jsonrpc`, `method`, `params`, `id`) and are
-limited to 4 MiB. At most 10 POST clients and 25 websocket clients are served
-at once (`--rpcmaxclients`, `--rpcmaxwebsockets`).
-
-The websocket endpoint uses the same methods. Authenticate with HTTP Basic on
-the upgrade request. Server pushes are not sent on this socket; clients poll.
+limited to 4 MiB. At most 10 clients are served at once (`--rpcmaxclients`).
 
 ## TLS
 
@@ -36,9 +31,8 @@ should trust that certificate.
 | `--onetimetlskey` | Generate a new pair each startup and write only the certificate. Refuses to start if the key file already exists |
 | `--noservertls` | Serve plain HTTP |
 
-When TLS is on, the server requires TLS 1.3 and pins ALPN to HTTP/1.1 so
-websocket upgrades keep working. Clients that only support TLS 1.2 cannot
-connect.
+When TLS is on, the server requires TLS 1.3 and pins ALPN to HTTP/1.1.
+Clients that only support TLS 1.2 cannot connect.
 
 ## Listen address
 
@@ -165,8 +159,8 @@ policy below.
 
 ### Process
 
-- `stop` shuts the oyster process down. It is not a wallet method; an
-  authorized client may call it on POST or the websocket.
+- `stop` shuts the oyster process down. It is not a wallet method; any
+  authorized client may call it.
 
 ## Stability
 

@@ -25,14 +25,13 @@ import (
 )
 
 const (
-	defaultCAFilename       = "pearld.cert"
-	defaultConfigFilename   = "oyster.conf"
-	defaultLogLevel         = "info"
-	defaultLogDirname       = "logs"
-	defaultLogFilename      = "oyster.log"
-	defaultLogSizeKB        = 10 * 1024
-	defaultRPCMaxClients    = 10
-	defaultRPCMaxWebsockets = 25
+	defaultCAFilename     = "pearld.cert"
+	defaultConfigFilename = "oyster.conf"
+	defaultLogLevel       = "info"
+	defaultLogDirname     = "logs"
+	defaultLogFilename    = "oyster.log"
+	defaultLogSizeKB      = 10 * 1024
+	defaultRPCMaxClients  = 10
 )
 
 var (
@@ -91,7 +90,6 @@ type config struct {
 	DisableServerTLS bool                    `long:"noservertls" description:"Disable TLS for the RPC server"`
 	RPCListeners     []string                `long:"rpclisten" description:"Listen for RPC connections on this interface/port (default port: 44207, testnet: 44209, testnet2: 44211, simnet: 18554, regtest: 18332)"`
 	RPCMaxClients    int64                   `long:"rpcmaxclients" description:"Max number of RPC clients for standard connections"`
-	RPCMaxWebsockets int64                   `long:"rpcmaxwebsockets" description:"Max number of RPC websocket connections"`
 	Username         string                  `short:"u" long:"username" description:"Username for RPC and pearld authentication (if pearldusername is unset)"`
 	Password         string                  `short:"P" long:"password" default-mask:"-" description:"Password for RPC and pearld authentication (if pearldpassword is unset)"`
 
@@ -208,25 +206,24 @@ func parseAndSetDebugLevels(debugLevel string) error {
 func loadConfig() (*config, []string, error) {
 	// Default config.
 	cfg := config{
-		DebugLevel:       defaultLogLevel,
-		ConfigFile:       cfgutil.NewExplicitString(defaultConfigFile),
-		AppDataDir:       cfgutil.NewExplicitString(defaultAppDataDir),
-		LogDir:           defaultLogDir,
-		LogSize:          defaultLogSizeKB,
-		WalletPass:       wallet.InsecurePubPassphrase,
-		CAFile:           cfgutil.NewExplicitString(""),
-		RPCKey:           cfgutil.NewExplicitString(defaultRPCKeyFile),
-		RPCCert:          cfgutil.NewExplicitString(defaultRPCCertFile),
-		RPCMaxClients:    defaultRPCMaxClients,
-		RPCMaxWebsockets: defaultRPCMaxWebsockets,
-		DataDir:          cfgutil.NewExplicitString(defaultAppDataDir),
-		UseSPV:           false,
-		AddPeers:         []string{},
-		ConnectPeers:     []string{},
-		MaxPeers:         neutrino.MaxPeers,
-		BanDuration:      neutrino.BanDuration,
-		BanThreshold:     neutrino.BanThreshold,
-		DBTimeout:        wallet.DefaultDBTimeout,
+		DebugLevel:    defaultLogLevel,
+		ConfigFile:    cfgutil.NewExplicitString(defaultConfigFile),
+		AppDataDir:    cfgutil.NewExplicitString(defaultAppDataDir),
+		LogDir:        defaultLogDir,
+		LogSize:       defaultLogSizeKB,
+		WalletPass:    wallet.InsecurePubPassphrase,
+		CAFile:        cfgutil.NewExplicitString(""),
+		RPCKey:        cfgutil.NewExplicitString(defaultRPCKeyFile),
+		RPCCert:       cfgutil.NewExplicitString(defaultRPCCertFile),
+		RPCMaxClients: defaultRPCMaxClients,
+		DataDir:       cfgutil.NewExplicitString(defaultAppDataDir),
+		UseSPV:        false,
+		AddPeers:      []string{},
+		ConnectPeers:  []string{},
+		MaxPeers:      neutrino.MaxPeers,
+		BanDuration:   neutrino.BanDuration,
+		BanThreshold:  neutrino.BanThreshold,
+		DBTimeout:     wallet.DefaultDBTimeout,
 	}
 
 	// Pre-parse the command line options to see if an alternative config

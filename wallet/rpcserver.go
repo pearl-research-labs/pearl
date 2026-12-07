@@ -70,9 +70,8 @@ func generateRPCKeyPair(writeKey bool) (tls.Certificate, error) {
 	return keyPair, nil
 }
 
-// listenRPC pins ALPN to HTTP/1.1 when TLS is enabled. Websockets need the
-// HTTP/1.1 Upgrade handshake (HTTP/2 has no equivalent here), and the POST
-// handler relies on HTTP/1.1 connection-close semantics.
+// listenRPC pins ALPN to HTTP/1.1 when TLS is enabled. The POST handler relies on HTTP/1.1 connection-close
+// semantics.
 func listenRPC() (listenFunc, error) {
 	if cfg.DisableServerTLS {
 		log.Info("Server TLS is disabled")
@@ -120,10 +119,9 @@ func startRPCServer(walletLoader *wallet.Loader) (*jsonrpc.Server, error) {
 
 func serveRPC(walletLoader *wallet.Loader, listeners []net.Listener) *jsonrpc.Server {
 	opts := jsonrpc.Options{
-		Username:            cfg.Username,
-		Password:            cfg.Password,
-		MaxPOSTClients:      cfg.RPCMaxClients,
-		MaxWebsocketClients: cfg.RPCMaxWebsockets,
+		Username:       cfg.Username,
+		Password:       cfg.Password,
+		MaxPOSTClients: cfg.RPCMaxClients,
 	}
 	server := jsonrpc.NewServer(&opts, walletLoader, listeners)
 	server.Start()
