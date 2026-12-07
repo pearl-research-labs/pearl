@@ -5,8 +5,9 @@
 package jsonrpc
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"net"
@@ -30,7 +31,7 @@ type Server struct {
 	handlerMu    sync.Mutex
 
 	listeners []net.Listener
-	credHash  [sha256.Size]byte
+	creds     credentials
 
 	maxPostClients int64 // Max concurrent HTTP POST clients.
 
@@ -63,8 +64,8 @@ func NewServer(opts *Options, walletLoader *wallet.Loader, listeners []net.Liste
 		walletLoader:   walletLoader,
 		maxPostClients: opts.MaxPOSTClients,
 		listeners:      listeners,
-		// A hash of the credentials is used for a constant time comparison.
-		credHash:            sha256.Sum256([]byte(opts.Username + ":" + opts.Password)),
+		// A keyed MAC of the credentials is kept for a constant-time comparison.
+		creds:               newCredentials(opts.Username, opts.Password),
 		quit:                make(chan struct{}),
 		requestShutdownChan: make(chan struct{}, 1),
 	}
@@ -206,8 +207,37 @@ func (s *Server) authenticate(r *http.Request) bool {
 // checkCredentials reports whether the username and passphrase match the
 // configured RPC credentials.  The comparison is constant time.
 func (s *Server) checkCredentials(user, pass string) bool {
-	h := sha256.Sum256([]byte(user + ":" + pass))
-	return subtle.ConstantTimeCompare(h[:], s.credHash[:]) == 1
+	return s.creds.check(user, pass)
+}
+
+// credentials holds the configured RPC credentials as an HMAC-SHA256 of "user:pass" under a random key that is
+// generated for each server and never leaves the process.  Comparing MACs rather than the credentials themselves
+// gives the constant-time comparison equal-length inputs, so neither the length nor the content of the credentials
+// leaks through timing.
+type credentials struct {
+	key [32]byte
+	mac []byte
+}
+
+// newCredentials generates a random key and stores the MAC of user and pass under it.  rand.Read never returns an
+// error: it crashes the program if the operating system cannot supply random bytes.
+func newCredentials(user, pass string) credentials {
+	var c credentials
+	_, _ = rand.Read(c.key[:])
+	c.mac = c.sum(user, pass)
+	return c
+}
+
+// sum returns the MAC of "user:pass" under the key.
+func (c *credentials) sum(user, pass string) []byte {
+	m := hmac.New(sha256.New, c.key[:])
+	m.Write([]byte(user + ":" + pass))
+	return m.Sum(nil)
+}
+
+// check reports, in constant time, whether user and pass match the stored credentials.
+func (c *credentials) check(user, pass string) bool {
+	return hmac.Equal(c.sum(user, pass), c.mac)
 }
 
 // throttledFn wraps an http.HandlerFunc with throttling of concurrent active

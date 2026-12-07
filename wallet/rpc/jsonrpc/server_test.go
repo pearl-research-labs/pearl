@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ import (
 func TestCheckCredentials(t *testing.T) {
 	t.Parallel()
 
-	s := &Server{credHash: sha256.Sum256([]byte("user:pass"))}
+	s := &Server{creds: newCredentials("user", "pass")}
 
 	cases := []struct {
 		name       string
@@ -34,6 +35,11 @@ func TestCheckCredentials(t *testing.T) {
 		{"wrong pass", "user", "nope", false},
 		{"wrong user", "nope", "pass", false},
 		{"empty", "", "", false},
+		{"shorter", "use", "pas", false},
+		{"prefix", "user", "pas", false},
+		{"longer", "user", "pass" + strings.Repeat("x", 4096), false},
+		{"case", "User", "pass", false},
+		{"trailing colon", "user:pass", "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -41,7 +47,97 @@ func TestCheckCredentials(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+}
 
+// TestCheckCredentialsColonSplit pins that credentials containing ":" are matched on the joined "user:pass" string:
+// a different split of the same string is accepted.
+func TestCheckCredentialsColonSplit(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{creds: newCredentials("a:b", "c")}
+	require.True(t, s.checkCredentials("a:b", "c"))
+	require.True(t, s.checkCredentials("a", "b:c"))
+	require.False(t, s.checkCredentials("a", "bc"))
+	require.False(t, s.checkCredentials("ab", "c"))
+}
+
+// TestCheckCredentialsEmptyConfigured pins the behaviour of a server configured with an empty username and
+// passphrase: empty presented credentials match.  The daemon refuses to start the RPC server without both.
+func TestCheckCredentialsEmptyConfigured(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{creds: newCredentials("", "")}
+	require.True(t, s.checkCredentials("", ""))
+	require.False(t, s.checkCredentials("user", "pass"))
+	require.False(t, s.checkCredentials("", "x"))
+}
+
+// TestCredentialsRandomKey checks that two instances built from the same credentials use different keys and store
+// different MACs, and that each still accepts the right credentials.
+func TestCredentialsRandomKey(t *testing.T) {
+	t.Parallel()
+
+	a := newCredentials("user", "pass")
+	b := newCredentials("user", "pass")
+	require.NotEqual(t, a.key, b.key)
+	require.NotEqual(t, a.mac, b.mac)
+	require.Len(t, a.mac, sha256.Size)
+	require.True(t, a.check("user", "pass"))
+	require.True(t, b.check("user", "pass"))
+	require.False(t, a.check("user", "nope"))
+	require.False(t, b.check("user", "nope"))
+}
+
+// TestCredentialsCompareWholeMAC checks that the whole MAC is compared: with a fixed key, a wrong passphrase whose
+// MAC shares its first byte with the stored MAC is rejected.
+func TestCredentialsCompareWholeMAC(t *testing.T) {
+	t.Parallel()
+
+	var c credentials
+	c.mac = c.sum("user", "pass")
+	for i := 0; ; i++ {
+		pass := "wrong" + strconv.Itoa(i)
+		if c.sum("user", pass)[0] == c.mac[0] {
+			require.False(t, c.check("user", pass))
+			return
+		}
+	}
+}
+
+// TestNewServerCredentials checks credentials through NewServer and HTTP Basic auth: only the configured username
+// and passphrase are accepted.
+func TestNewServerCredentials(t *testing.T) {
+	t.Parallel()
+
+	_, addr := startTestServer(t)
+	endpoint := "http://" + addr + "/"
+	body := `{"jsonrpc":"1.0","id":1,"method":"getinfo","params":[]}`
+
+	post := func(user, pass string) int {
+		req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(body))
+		require.NoError(t, err)
+		req.SetBasicAuth(user, pass)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	cases := []struct {
+		name       string
+		user, pass string
+		want       int
+	}{
+		{"correct", "user", "pass", http.StatusOK},
+		{"wrong pass", "user", "nope", http.StatusUnauthorized},
+		{"wrong user", "nope", "pass", http.StatusUnauthorized},
+		{"empty", "", "", http.StatusUnauthorized},
+		{"shorter", "user", "pas", http.StatusUnauthorized},
+		{"longer", "user", "pass" + strings.Repeat("x", 4096), http.StatusUnauthorized},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, post(tc.user, tc.pass), tc.name)
+	}
 }
 
 // TestPostHandshakeAuth checks route-level HTTP Basic auth on the POST
