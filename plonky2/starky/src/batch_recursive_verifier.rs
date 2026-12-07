@@ -304,7 +304,7 @@ where
 pub fn verify_batch_stark_proof_circuit<F, C, const D: usize, const N: usize>(
     builder: &mut CircuitBuilder<F, D>,
     starks: &[&dyn BatchStark<F, D>; N],
-    config: &BatchStarkConfig,
+    batch_config: &BatchStarkConfig,
     proof_with_pis: &BatchStarkProofWithPublicInputsTarget<D>,
     cross_table_lookups: &[CrossTableLookup<F>],
     grouped_tables: &[usize],
@@ -317,6 +317,7 @@ where
     C: GenericConfig<D, F = F>,
     C::Hasher: AlgebraicHasher<F>,
 {
+    let config = &batch_config.stark_config;
     let proof = &proof_with_pis.proof;
     let public_inputs = &proof_with_pis.public_inputs;
     ensure!(proof.openings.len() == N);
@@ -326,7 +327,7 @@ where
         ensure!(public_inputs[t].len() == starks[t].num_public_inputs());
     }
     ensure!(
-        config.stark_config.preprocessed_columns.is_empty(),
+        config.preprocessed_columns.is_empty(),
         "In batch mode, preprocessed columns are described by \
          `BatchStarkPreprocessedVerifierDataTarget`, not by `StarkConfig::preprocessed_columns`."
     );
@@ -335,7 +336,7 @@ where
     let prep_columns = preprocessed.map_or(&empty_prep, |p| &p.columns_per_table);
     let layout = BatchStarkLayout::new(
         starks.as_slice(),
-        &config.stark_config,
+        config,
         &proof.degree_bits,
         prep_columns,
         cross_table_lookups,
@@ -390,20 +391,16 @@ where
     if let Some(known) = known_columns {
         known.observe(builder, &mut challenger);
     }
-    config.observe_target(builder, &mut challenger);
+    batch_config.observe_target(builder, &mut challenger);
     for cap in &proof.trace_caps {
         challenger.observe_cap(cap);
     }
 
     challenger.observe_element(proof.ctl_pow_witness);
     let ctl_pow_response = challenger.get_challenge(builder);
-    builder.verify_proof_of_work(ctl_pow_response, config.ctl_proof_of_work_bits);
+    builder.verify_proof_of_work(ctl_pow_response, batch_config.ctl_proof_of_work_bits);
     let challenge_set = has_aux.then(|| {
-        get_grand_product_challenge_set_target(
-            builder,
-            &mut challenger,
-            config.stark_config.num_challenges,
-        )
+        get_grand_product_challenge_set_target(builder, &mut challenger, config.num_challenges)
     });
     if let Some(caps) = &proof.auxiliary_polys_caps {
         for cap in caps {
@@ -438,7 +435,7 @@ where
         .collect();
 
     // Constraint-binding grind: mirror the prover's transcript.
-    let alphas_prime = challenger.get_n_challenges(builder, config.stark_config.num_challenges);
+    let alphas_prime = challenger.get_n_challenges(builder, config.num_challenges);
     for t in 0..N {
         let pow_degree = core::cmp::max(2, starks[t].constraint_degree() + 1);
         let dummy_openings = get_dummy_polys_circuit::<F, C, D>(
@@ -499,7 +496,7 @@ where
         challenger.observe_extension_elements(&constraint_evals);
     }
 
-    let alphas = challenger.get_n_challenges(builder, config.stark_config.num_challenges);
+    let alphas = challenger.get_n_challenges(builder, config.num_challenges);
     if let Some(caps) = &proof.quotient_polys_caps {
         for cap in caps {
             challenger.observe_cap(cap);
@@ -507,7 +504,7 @@ where
     }
     challenger.observe_element(proof.ood_pow_witness);
     let ood_pow_response = challenger.get_challenge(builder);
-    builder.verify_proof_of_work(ood_pow_response, config.ood_proof_of_work_bits);
+    builder.verify_proof_of_work(ood_pow_response, batch_config.ood_proof_of_work_bits);
     let zeta = challenger.get_extension_challenge(builder);
 
     // Observe the openings table by table (canonical, profile-independent order).
@@ -523,7 +520,7 @@ where
         &proof.opening_proof.final_poly,
         proof.opening_proof.pow_witness,
         proof.opening_proof.batching_pow_witness,
-        &config.stark_config.fri_config,
+        &config.fri_config,
     );
 
     // Check each table's polynomial identities `vanishing(x) = Z_H(x) quotient(x)` at zeta.
@@ -596,7 +593,7 @@ where
         cross_table_lookups.to_vec(),
         ctl_zs_first,
         ctl_extra_looking_sums,
-        &config.stark_config,
+        config,
     );
 
     // Check all the openings with a single batched FRI argument.
@@ -649,9 +646,7 @@ where
             &fri_challenges,
             &caps,
             &proof.opening_proof,
-            &config
-                .stark_config
-                .fri_params(layout.distinct_degree_bits[0]),
+            &config.fri_params(layout.distinct_degree_bits[0]),
         )
     );
 

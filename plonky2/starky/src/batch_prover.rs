@@ -176,7 +176,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
 /// its size.
 pub fn batch_prove<F, C, const D: usize, const N: usize>(
     starks: &[&dyn BatchStark<F, D>; N],
-    config: &BatchStarkConfig,
+    batch_config: &BatchStarkConfig,
     trace_poly_values: [Vec<PolynomialValues<F>>; N],
     public_inputs: &[Vec<F>; N],
     cross_table_lookups: &[CrossTableLookup<F>],
@@ -190,10 +190,11 @@ where
     F: RichField + Extendable<D>,
     C: GenericConfig<D, F = F>,
 {
-    let rate_bits = config.stark_config.fri_config.rate_bits;
-    let cap_height = config.stark_config.fri_config.cap_height;
+    let config = &batch_config.stark_config;
+    let rate_bits = config.fri_config.rate_bits;
+    let cap_height = config.fri_config.cap_height;
     ensure!(
-        config.stark_config.preprocessed_columns.is_empty(),
+        config.preprocessed_columns.is_empty(),
         "In batch mode, preprocessed columns are described by `BatchStarkPreprocessedData`, \
          not by `StarkConfig::preprocessed_columns`."
     );
@@ -206,7 +207,7 @@ where
     let prep_columns = preprocessed.map_or(&empty_prep, |p| &p.columns_per_table);
     let layout = BatchStarkLayout::new(
         starks.as_slice(),
-        &config.stark_config,
+        config,
         &degree_bits,
         prep_columns,
         cross_table_lookups,
@@ -244,7 +245,7 @@ where
     }
 
     let max_degree_bits = degree_bits.iter().copied().max().unwrap();
-    let fri_params = config.stark_config.fri_params(max_degree_bits);
+    let fri_params = config.fri_params(max_degree_bits);
 
     // In debug mode, check that the preprocessed columns of the traces match
     // the setup-time commitment.
@@ -412,17 +413,17 @@ where
     if let Some(known) = known_columns {
         known.observe(&mut challenger);
     }
-    config.observe(&mut challenger);
+    batch_config.observe(&mut challenger);
     for cap in &trace_caps {
         challenger.observe_cap(cap);
     }
 
     // Draw a single challenge set, shared by the lookups and CTLs of all tables.
     let has_aux = (0..N).any(|t| layout.num_aux_polys(t) > 0);
-    let ctl_pow_witness = proof_of_work::<F, C, D>(&mut challenger, config.ctl_proof_of_work_bits);
-    let challenge_set = has_aux.then(|| {
-        get_grand_product_challenge_set(&mut challenger, config.stark_config.num_challenges)
-    });
+    let ctl_pow_witness =
+        proof_of_work::<F, C, D>(&mut challenger, batch_config.ctl_proof_of_work_bits);
+    let challenge_set =
+        has_aux.then(|| get_grand_product_challenge_set(&mut challenger, config.num_challenges));
 
     // Compute the CTL data of every table.
     let mut ctl_data_per_table: Option<[CtlData<F>; N]> =
@@ -552,7 +553,7 @@ where
     // Constraint-binding grind: evaluate all constraints on random dummy
     // openings and absorb the results, so that the quotient challenges
     // `alphas` are bound to the constraints.
-    let alphas_prime = challenger.get_n_challenges(config.stark_config.num_challenges);
+    let alphas_prime = challenger.get_n_challenges(config.num_challenges);
     for t in 0..N {
         let pow_degree = core::cmp::max(2, starks[t].constraint_degree() + 1);
         let dummy_openings = get_dummy_polys::<F, C, D>(
@@ -606,7 +607,7 @@ where
         challenger.observe_extension_elements(&constraint_evals);
     }
 
-    let alphas = challenger.get_n_challenges(config.stark_config.num_challenges);
+    let alphas = challenger.get_n_challenges(config.num_challenges);
 
     // Resolves table `t`'s trace or auxiliary oracle and its position within
     // it: `(oracle, degree index, leaf offset)` — solo oracles hold one table
@@ -659,7 +660,7 @@ where
                         ctl_data_of(t, &ctl_data_per_table),
                         &public_inputs[t],
                         alphas.clone(),
-                        &config.stark_config,
+                        config,
                     )?;
                 Ok(quotient_polys.map(|polys| {
                     let degree = 1 << degree_bits[t];
@@ -760,7 +761,8 @@ where
         }
     }
 
-    let ood_pow_witness = proof_of_work::<F, C, D>(&mut challenger, config.ood_proof_of_work_bits);
+    let ood_pow_witness =
+        proof_of_work::<F, C, D>(&mut challenger, batch_config.ood_proof_of_work_bits);
     let zeta = challenger.get_extension_challenge::<D>();
     // To avoid leaking witness data, we want to ensure that our opening locations, `zeta` and
     // `g * zeta`, are not in any table's subgroup. It suffices to check the largest subgroup,
