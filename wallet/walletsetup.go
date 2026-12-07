@@ -6,7 +6,6 @@ package main
 
 import (
 	"bufio"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -165,17 +164,11 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 		}
 		seedStr = mnemonic
 		seed = bip39.NewSeed(mnemonic, "")
-	} else if bip39.IsMnemonicValid(seedStr) {
-		// Input is a BIP39 mnemonic phrase — derive the 64-byte BIP32 seed via PBKDF2.
-		// This matches the standard BIP39 derivation.
-		seed = bip39.NewSeed(seedStr, "")
 	} else {
-		// Fall back to hex for backward compatibility.
-		dec, err := hex.DecodeString(strings.ToLower(seedStr))
-		if err != nil || len(dec) < hdkeychain.MinSeedBytes || len(dec) > hdkeychain.MaxSeedBytes {
-			return "", fmt.Errorf("invalid seed: must be a BIP39 mnemonic or hex string (%d-%d bits)", hdkeychain.MinSeedBytes*8, hdkeychain.MaxSeedBytes*8)
+		var err error
+		if seed, err = prompt.ParseSeed(seedStr); err != nil {
+			return "", err
 		}
-		seed = dec
 	}
 
 	// Parse optional birthday (unix seconds) if provided; default now.

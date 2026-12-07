@@ -240,18 +240,9 @@ func Seed(reader *bufio.Reader) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		seedStr = strings.TrimSpace(seedStr)
 
-		// Accept a BIP39 mnemonic phrase.
-		if phrase := NormalizeMnemonic(seedStr); bip39.IsMnemonicValid(phrase) {
-			return bip39.NewSeed(phrase, ""), nil
-		}
-
-		// Fall back to hex for backward compatibility.
-		seed, err := hex.DecodeString(strings.ToLower(seedStr))
-		if err != nil || len(seed) < hdkeychain.MinSeedBytes ||
-			len(seed) > hdkeychain.MaxSeedBytes {
-
+		seed, err := ParseSeed(seedStr)
+		if err != nil {
 			fmt.Println("Invalid seed. Enter a 12-24 word BIP39 mnemonic or a " +
 				"hexadecimal value.")
 			continue
@@ -259,6 +250,22 @@ func Seed(reader *bufio.Reader) ([]byte, error) {
 
 		return seed, nil
 	}
+}
+
+// ParseSeed returns the wallet seed for a user-supplied BIP39 mnemonic or, for backward compatibility, a hex seed.
+// Both --create and --createfromfile use it, so the two accept the same input and derive the same seed from it.
+func ParseSeed(s string) ([]byte, error) {
+	phrase := NormalizeMnemonic(s)
+	if bip39.IsMnemonicValid(phrase) {
+		return bip39.NewSeed(phrase, ""), nil
+	}
+
+	seed, err := hex.DecodeString(phrase)
+	if err != nil || len(seed) < hdkeychain.MinSeedBytes || len(seed) > hdkeychain.MaxSeedBytes {
+		return nil, fmt.Errorf("invalid seed: must be a BIP39 mnemonic or hex string (%d-%d bits)",
+			hdkeychain.MinSeedBytes*8, hdkeychain.MaxSeedBytes*8)
+	}
+	return seed, nil
 }
 
 // NormalizeMnemonic lower-cases a BIP39 phrase and separates its words with single spaces.  bip39.IsMnemonicValid

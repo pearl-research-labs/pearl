@@ -9,6 +9,7 @@ package prompt
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/hex"
 	"io"
 	"os"
@@ -60,6 +61,60 @@ func TestBIP39KnownAnswer(t *testing.T) {
 	t.Parallel()
 	require.True(t, bip39.IsMnemonicValid(testPhrase))
 	require.Equal(t, testSeedHex, hex.EncodeToString(bip39.NewSeed(testPhrase, "")))
+}
+
+func TestParseSeed(t *testing.T) {
+	t.Parallel()
+
+	testSeed, err := hex.DecodeString(testSeedHex)
+	require.NoError(t, err)
+	phrase24 := strings.Repeat("abandon ", 23) + "art"
+	const wantErr = "invalid seed: must be a BIP39 mnemonic or hex string (128-512 bits)"
+
+	tests := []struct {
+		name  string
+		input string
+		want  []byte // nil means the input must be rejected
+	}{
+		{"phrase", testPhrase, testSeed},
+		{"doubled spaces", strings.ReplaceAll(testPhrase, " ", "  "), testSeed},
+		{"tabs", strings.ReplaceAll(testPhrase, " ", "\t"), testSeed},
+		{"newlines", strings.ReplaceAll(testPhrase, " ", "\n"), testSeed},
+		{"leading and trailing whitespace", "\n\t " + testPhrase + " \r\n", testSeed},
+		{"upper case", strings.ToUpper(testPhrase), testSeed},
+		{"mixed case", strings.Replace(testPhrase, "abandon abandon", "Abandon aBaNdOn", 1), testSeed},
+		{"24 words", phrase24, bip39.NewSeed(phrase24, "")},
+		{"bad checksum", strings.Replace(testPhrase, "about", "abandon", 1), nil},
+		{"unknown word", strings.Replace(testPhrase, "about", "aboutt", 1), nil},
+		{"words run together", strings.Replace(testPhrase, "abandon abandon", "abandonabandon", 1), nil},
+		{"eleven words", strings.TrimSuffix(testPhrase, " about"), nil},
+		{"thirteen words", "abandon " + testPhrase, nil},
+		{"hex", testSeedHex, testSeed},
+		{"upper-case hex", strings.ToUpper(testSeedHex), testSeed},
+		{"hex with surrounding whitespace", " \t" + testSeedHex + "\n", testSeed},
+		{"hex of minimum length", strings.Repeat("01", 16), bytes.Repeat([]byte{1}, 16)},
+		{"hex of maximum length", strings.Repeat("ff", 64), bytes.Repeat([]byte{0xff}, 64)},
+		{"hex one byte too short", strings.Repeat("01", 15), nil},
+		{"hex one byte too long", strings.Repeat("ff", 65), nil},
+		{"hex of odd length", testSeedHex[:63], nil},
+		{"hex with inner space", testSeedHex[:32] + " " + testSeedHex[32:], nil},
+		{"non-hex", strings.Repeat("zz", 32), nil},
+		{"empty", "", nil},
+		{"only whitespace", " \t\n", nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			seed, err := ParseSeed(tc.input)
+			if tc.want == nil {
+				require.EqualError(t, err, wantErr)
+				require.Nil(t, seed)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, seed)
+		})
+	}
 }
 
 // runSeed drives Seed with the given stdin text and returns its result and everything it printed.  It swaps the
