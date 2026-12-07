@@ -2,7 +2,7 @@
 
 use plonky2::fri::{FriConfig, reduction_strategies::FriReductionStrategy};
 use plonky2::plonk::circuit_data::CircuitConfig;
-use starky::config::StarkConfig;
+use starky::config::{BatchStarkConfig, StarkConfig};
 
 use super::trace_padding::V4_REACHABLE_DEGREE_BITS;
 
@@ -38,7 +38,7 @@ pub fn v4_recursion_config(stage: usize) -> CircuitConfig {
 
 /// Builds the V4 STARK config with the fixed degree ladder used by trace padding.
 /// Every job absorbs the same config into its Fiat–Shamir transcript.
-pub fn v4_stark_config() -> StarkConfig {
+pub fn v4_stark_config() -> BatchStarkConfig {
     // Keep the recursive wrappers at degree bits 17/13 with the native ladder unchanged.
     let (pow_bits, rate_bits, num_query_rounds) = (19, 1, 108);
     debug_assert!(pow_bits + rate_bits * num_query_rounds >= 127);
@@ -50,6 +50,11 @@ pub fn v4_stark_config() -> StarkConfig {
         reduction_strategy: FriReductionStrategy::Ladder(V4_REACHABLE_DEGREE_BITS.to_vec()),
         num_query_rounds,
     };
-    // Three CTL/Logup repetitions keep batched-lookup error below the FRI error.
-    StarkConfig::new(108, 3, fri_config)
+    BatchStarkConfig {
+        // Three CTL/Logup repetitions keep batched-lookup error below the FRI error.
+        stark_config: StarkConfig::new(108, 3, fri_config),
+        // Grinds before the lookup challenges and the opening point lift those terms above 108 bits.
+        ctl_proof_of_work_bits: 12,
+        ood_proof_of_work_bits: 12,
+    }
 }
