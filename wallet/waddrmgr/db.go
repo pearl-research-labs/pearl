@@ -949,6 +949,25 @@ func fetchAccountInfo(ns walletdb.ReadBucket, scope *KeyScope,
 	return nil, managerError(ErrDatabase, str, nil)
 }
 
+// fetchBranchNextIndex returns the next index of the account's internal or external branch as stored in the account
+// row: one past the index of the last address stored for the branch, or zero if there is none.
+func fetchBranchNextIndex(ns walletdb.ReadBucket, scope *KeyScope, account uint32, internal bool) (uint32, error) {
+	row, err := fetchAccountInfo(ns, scope, account)
+	if err != nil {
+		return 0, err
+	}
+
+	acctRow, ok := row.(*dbDefaultAccountRow)
+	if !ok {
+		str := fmt.Sprintf("unsupported account type %T", row)
+		return 0, managerError(ErrDatabase, str, nil)
+	}
+	if internal {
+		return acctRow.nextInternalIndex, nil
+	}
+	return acctRow.nextExternalIndex, nil
+}
+
 // deleteAccountNameIndex deletes the given key from the account name index of the database.
 func deleteAccountNameIndex(ns walletdb.ReadWriteBucket, scope *KeyScope,
 	name string) error {
