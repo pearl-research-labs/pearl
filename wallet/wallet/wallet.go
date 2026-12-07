@@ -2321,25 +2321,6 @@ func (w *Wallet) resendUnminedTxs() {
 	}
 }
 
-// SortedActivePaymentAddresses returns a slice of all active payment
-// addresses in a wallet.
-func (w *Wallet) SortedActivePaymentAddresses() ([]string, error) {
-	var addrStrs []string
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-		return w.Manager.ForEachActiveAddress(addrmgrNs, func(addr btcutil.Address) error {
-			addrStrs = append(addrStrs, addr.EncodeAddress())
-			return nil
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	sort.Strings(addrStrs)
-	return addrStrs, nil
-}
-
 // NewAddress returns the next external chained address for a wallet.
 func (w *Wallet) NewAddress(account uint32) (btcutil.Address, error) {
 	chainClient, err := w.requireConnectedChainClient()
@@ -2464,79 +2445,6 @@ func calcConf(txHeight, curHeight int32) int32 {
 	default:
 		return curHeight - txHeight + 1
 	}
-}
-
-// AccountTotalReceivedResult is a single result for the
-// Wallet.TotalReceivedForAccounts method.
-type AccountTotalReceivedResult struct {
-	AccountNumber    uint32
-	AccountName      string
-	TotalReceived    btcutil.Amount
-	LastConfirmation int32
-}
-
-// TotalReceivedForAccounts iterates through a wallet's transaction history,
-// returning the total amount received for all accounts.
-func (w *Wallet) TotalReceivedForAccounts(minConf int32) ([]AccountTotalReceivedResult, error) {
-	manager := w.Manager.ScopedKeyManager()
-
-	var results []AccountTotalReceivedResult
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
-
-		syncBlock := w.Manager.SyncedTo()
-
-		err := manager.ForEachAccount(addrmgrNs, func(account uint32) error {
-			accountName, err := manager.AccountName(addrmgrNs, account)
-			if err != nil {
-				return err
-			}
-			results = append(results, AccountTotalReceivedResult{
-				AccountNumber: account,
-				AccountName:   accountName,
-			})
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-
-		var stopHeight int32
-
-		if minConf > 0 {
-			stopHeight = syncBlock.Height - minConf + 1
-		} else {
-			stopHeight = -1
-		}
-
-		rangeFn := func(details []wtxmgr.TxDetails) (bool, error) {
-			for i := range details {
-				detail := &details[i]
-				for _, cred := range detail.Credits {
-					pkScript := detail.MsgTx.TxOut[cred.Index].PkScript
-					var outputAcct uint32
-					_, addrs, _, err := txscript.ExtractPkScriptAddrs(pkScript, w.chainParams)
-					if err == nil && len(addrs) > 0 {
-						_, outputAcct, err = w.Manager.AddrAccount(addrmgrNs, addrs[0])
-					}
-					if err == nil {
-						res := &results[outputAcct]
-						res.TotalReceived += cred.Amount
-
-						confs := calcConf(
-							detail.Block.Height,
-							syncBlock.Height,
-						)
-						res.LastConfirmation = confs
-					}
-				}
-			}
-			return false, nil
-		}
-		return w.TxStore.RangeTransactions(txmgrNs, 0, stopHeight, rangeFn)
-	})
-	return results, err
 }
 
 // TotalReceivedForAddr iterates through a wallet's transaction history,

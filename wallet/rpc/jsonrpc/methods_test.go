@@ -192,6 +192,63 @@ func TestLazyApplyHandlerUnhandledMethod(t *testing.T) {
 	}
 }
 
+// TestRemovedReceivedMethods pins that getunconfirmedbalance, getreceivedbyaccount, listreceivedbyaccount and
+// listreceivedbyaddress are answered with Method not found with every chain backend, and are not forwarded to pearld,
+// which would answer through the unconnected pearld client with a different error. help neither lists nor describes
+// them.
+func TestRemovedReceivedMethods(t *testing.T) {
+	removed := []struct {
+		method string
+		params []interface{}
+	}{
+		{"getunconfirmedbalance", nil},
+		{"getreceivedbyaccount", []interface{}{defaultAccountName}},
+		{"listreceivedbyaccount", nil},
+		{"listreceivedbyaddress", nil},
+	}
+	backends := []struct {
+		name        string
+		chainClient func(t *testing.T) chain.Interface
+	}{
+		{"no chain client", func(*testing.T) chain.Interface { return nil }},
+		{"spv", func(*testing.T) chain.Interface { return &chain.NeutrinoClient{} }},
+		{"chain rpc", func(t *testing.T) chain.Interface { return unconnectedRPCClient(t) }},
+	}
+
+	usages := make(map[string]bool)
+	for _, line := range strings.Split(requestUsages, "\n") {
+		usages[strings.Fields(line)[0]] = true
+	}
+	require.True(t, usages["getreceivedbyaddress"])
+
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			w := newChainTestWallet(t, &chaincfg.SimNetParams, backend.chainClient(t))
+			for _, r := range removed {
+				require.NotContains(t, rpcHandlers, r.method)
+				require.True(t, isWalletOnlyMethod(r.method), r.method)
+				require.False(t, usages[r.method], r.method)
+
+				resp, rpcErr := callHandler(t, w, r.method, r.params...)
+				require.Nil(t, resp, r.method)
+				require.Equal(t, btcjson.ErrRPCMethodNotFound, rpcErr, r.method)
+			}
+		})
+	}
+
+	t.Run("help", func(t *testing.T) {
+		w := newChainTestWallet(t, &chaincfg.SimNetParams, nil)
+		for _, r := range removed {
+			resp, rpcErr := callHandler(t, w, "help", r.method)
+			require.Nil(t, resp, r.method)
+			require.Equal(t, &btcjson.RPCError{
+				Code:    btcjson.ErrRPCInvalidParameter,
+				Message: fmt.Sprintf("No help for method '%s'", r.method),
+			}, rpcErr)
+		}
+	})
+}
+
 // newChainTestWallet opens a new wallet on params, synced to height 7, with chainClient as its chain client (none when
 // nil).
 func newChainTestWallet(t *testing.T, params *chaincfg.Params, chainClient chain.Interface) *wallet.Wallet {

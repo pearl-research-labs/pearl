@@ -26,7 +26,6 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
-	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
 const (
@@ -65,14 +64,11 @@ var rpcHandlers = map[string]requestHandler{
 	"getinfo":                getInfo,
 	"getnewaddress":          getNewAddress,
 	"getrawchangeaddress":    getRawChangeAddress,
-	"getreceivedbyaccount":   getReceivedByAccount,
 	"getreceivedbyaddress":   getReceivedByAddress,
 	"gettransaction":         getTransaction,
 	"help":                   help,
 	"listaccounts":           listAccounts,
 	"listlockunspent":        listLockUnspent,
-	"listreceivedbyaccount":  listReceivedByAccount,
-	"listreceivedbyaddress":  listReceivedByAddress,
 	"listsinceblock":         listSinceBlock,
 	"listtransactions":       listTransactions,
 	"listunspent":            listUnspent,
@@ -88,17 +84,12 @@ var rpcHandlers = map[string]requestHandler{
 	"walletpassphrasechange": walletPassphraseChange,
 
 	// Extensions to the reference client JSON-RPC API
-	"chainsynced":            chainSynced,
-	"getsyncprogress":        getSyncProgress,
-	"removetransaction":      removeTransaction,
-	"rebroadcasttransaction": rebroadcastTransaction,
-	"createnewaccount":       createNewAccount,
-	"getbestblock":           getBestBlock,
-	// This was an extension but the reference implementation added it as
-	// well, but with a different API (no account parameter).  It's listed
-	// here because it hasn't been update to use the reference
-	// implemenation's API.
-	"getunconfirmedbalance":   getUnconfirmedBalance,
+	"chainsynced":             chainSynced,
+	"getsyncprogress":         getSyncProgress,
+	"removetransaction":       removeTransaction,
+	"rebroadcasttransaction":  rebroadcastTransaction,
+	"createnewaccount":        createNewAccount,
+	"getbestblock":            getBestBlock,
 	"listaddresstransactions": listAddressTransactions,
 	"listalltransactions":     listAllTransactions,
 	"renameaccount":           renameAccount,
@@ -516,27 +507,6 @@ func getAccountAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) 
 	return addr.EncodeAddress(), err
 }
 
-// getUnconfirmedBalance handles a getunconfirmedbalance extension request
-// by returning the current unconfirmed balance of an account.
-func getUnconfirmedBalance(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	cmd := icmd.(*btcjson.GetUnconfirmedBalanceCmd)
-
-	acctName := defaultAccountName
-	if cmd.Account != nil {
-		acctName = *cmd.Account
-	}
-	account, err := w.AccountNumber(acctName)
-	if err != nil {
-		return nil, err
-	}
-	bals, err := w.CalculateAccountBalances(account, 1)
-	if err != nil {
-		return nil, err
-	}
-
-	return (bals.Total - bals.Spendable).ToPRL(), nil
-}
-
 // createNewAccount handles a createnewaccount request by creating and
 // returning a new account. If the last account has no transaction history
 // as per BIP 0044 a new account cannot be created so an error will be returned.
@@ -635,26 +605,6 @@ func getRawChangeAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error
 
 	// Return the new payment address string.
 	return addr.EncodeAddress(), nil
-}
-
-// getReceivedByAccount handles a getreceivedbyaccount request by returning
-// the total amount received by addresses of an account.
-func getReceivedByAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	cmd := icmd.(*btcjson.GetReceivedByAccountCmd)
-
-	account, err := w.AccountNumber(cmd.Account)
-	if err != nil {
-		return nil, err
-	}
-
-	// TODO: This is more inefficient that it could be, but the entire
-	// algorithm is already dominated by reading every transaction in the
-	// wallet's history.
-	results, err := w.TotalReceivedForAccounts(int32(*cmd.MinConf))
-	if err != nil {
-		return nil, err
-	}
-	return results[account].TotalReceived.ToPRL(), nil
 }
 
 // getReceivedByAddress handles a getreceivedbyaddress request by returning
@@ -932,141 +882,6 @@ func listAccounts(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // all locked outpoints.
 func listLockUnspent(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	return w.LockedOutpoints(), nil
-}
-
-// listReceivedByAccount handles a listreceivedbyaccount request by returning
-// a slice of objects, each one containing:
-//
-//	"account": the receiving account;
-//	"amount": total amount received by the account;
-//	"confirmations": number of confirmations of the most recent transaction.
-//
-// It takes two parameters:
-//
-//	"minconf": minimum number of confirmations to consider a transaction -
-//	           default: one;
-//	"includeempty": whether or not to include addresses that have no transactions -
-//	                default: false.
-func listReceivedByAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	cmd := icmd.(*btcjson.ListReceivedByAccountCmd)
-
-	results, err := w.TotalReceivedForAccounts(int32(*cmd.MinConf))
-	if err != nil {
-		return nil, err
-	}
-
-	jsonResults := make([]btcjson.ListReceivedByAccountResult, 0, len(results))
-	for _, result := range results {
-		jsonResults = append(jsonResults, btcjson.ListReceivedByAccountResult{
-			Account:       result.AccountName,
-			Amount:        result.TotalReceived.ToPRL(),
-			Confirmations: uint64(result.LastConfirmation),
-		})
-	}
-	return jsonResults, nil
-}
-
-// listReceivedByAddress handles a listreceivedbyaddress request by returning
-// a slice of objects, each one containing:
-//
-//	"account": the account of the receiving address;
-//	"address": the receiving address;
-//	"amount": total amount received by the address;
-//	"confirmations": number of confirmations of the most recent transaction.
-//
-// It takes two parameters:
-//
-//	"minconf": minimum number of confirmations to consider a transaction -
-//	           default: one;
-//	"includeempty": whether or not to include addresses that have no transactions -
-//	                default: false.
-func listReceivedByAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	cmd := icmd.(*btcjson.ListReceivedByAddressCmd)
-
-	// Intermediate data for each address.
-	type AddrData struct {
-		// Total amount received.
-		amount btcutil.Amount
-		// Number of confirmations of the last transaction.
-		confirmations int32
-		// Hashes of transactions which include an output paying to the address
-		tx []string
-		// Account which the address belongs to
-		account string
-	}
-
-	syncBlock := w.Manager.SyncedTo()
-
-	// Intermediate data for all addresses.
-	allAddrData := make(map[string]AddrData)
-	// Create an AddrData entry for each active address in the account.
-	// Otherwise we'll just get addresses from transactions later.
-	sortedAddrs, err := w.SortedActivePaymentAddresses()
-	if err != nil {
-		return nil, err
-	}
-	for _, address := range sortedAddrs {
-		// There might be duplicates, just overwrite them.
-		allAddrData[address] = AddrData{}
-	}
-
-	minConf := *cmd.MinConf
-	var endHeight int32
-	if minConf == 0 {
-		endHeight = -1
-	} else {
-		endHeight = syncBlock.Height - int32(minConf) + 1
-	}
-	err = wallet.UnstableAPI(w).RangeTransactions(0, endHeight, func(details []wtxmgr.TxDetails) (bool, error) {
-		confirmations := confirms(details[0].Block.Height, syncBlock.Height)
-		for _, tx := range details {
-			for _, cred := range tx.Credits {
-				pkScript := tx.MsgTx.TxOut[cred.Index].PkScript
-				_, addrs, _, err := txscript.ExtractPkScriptAddrs(
-					pkScript, w.ChainParams())
-				if err != nil {
-					// Non standard script, skip.
-					continue
-				}
-				for _, addr := range addrs {
-					addrStr := addr.EncodeAddress()
-					addrData, ok := allAddrData[addrStr]
-					if ok {
-						addrData.amount += cred.Amount
-						// Always overwrite confirmations with newer ones.
-						addrData.confirmations = confirmations
-					} else {
-						addrData = AddrData{
-							amount:        cred.Amount,
-							confirmations: confirmations,
-						}
-					}
-					addrData.tx = append(addrData.tx, tx.Hash.String())
-					allAddrData[addrStr] = addrData
-				}
-			}
-		}
-		return false, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Massage address data into output format.
-	numAddresses := len(allAddrData)
-	ret := make([]btcjson.ListReceivedByAddressResult, numAddresses)
-	idx := 0
-	for address, addrData := range allAddrData {
-		ret[idx] = btcjson.ListReceivedByAddressResult{
-			Address:       address,
-			Amount:        addrData.amount.ToPRL(),
-			Confirmations: uint64(addrData.confirmations),
-			TxIDs:         addrData.tx,
-			Account:       addrData.account,
-		}
-		idx++
-	}
-	return ret, nil
 }
 
 // listSinceBlock handles a listsinceblock request by returning an array of maps

@@ -93,19 +93,12 @@ Parameter and result details come from `help` with the method name.
 ### Balances and history
 
 - `getbalance`
-- `getreceivedbyaccount`
 - `getreceivedbyaddress`
 - `gettransaction`
-- `getunconfirmedbalance`
 - `listaccounts`
 - `listaddresstransactions`
 - `listalltransactions`
-- `listreceivedbyaccount`
-- `listreceivedbyaddress`
 - `listtransactions`
-
-`getunconfirmedbalance` takes an account. Bitcoin Core's method of the same
-name does not.
 
 ### Coins and sending
 
@@ -149,7 +142,6 @@ policy below.
 - `createnewaccount`
 - `getbestblock`
 - `getsyncprogress`
-- `getunconfirmedbalance`
 - `listaddresstransactions`
 - `listalltransactions`
 - `rebroadcasttransaction`

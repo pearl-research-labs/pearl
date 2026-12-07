@@ -79,12 +79,6 @@ var helpDescsEnUS = map[string]string{
 	"getrawchangeaddress-addresstype": "The wallet always returns an address of its own address type. \"bech32\" is the only accepted value",
 	"getrawchangeaddress--result0":    "The internal payment address",
 
-	// GetReceivedByAccountCmd help.
-	"getreceivedbyaccount--synopsis": "DEPRECATED -- Returns the total amount received by addresses of some account, including spent outputs.",
-	"getreceivedbyaccount-account":   "Account name to query total received amount for",
-	"getreceivedbyaccount-minconf":   "Minimum number of block confirmations required before an output's value is included in the total",
-	"getreceivedbyaccount--result0":  "The total received amount valued in PRL",
-
 	// GetReceivedByAddressCmd help.
 	"getreceivedbyaddress--synopsis": "Returns the total amount received by a single address, including spent outputs.",
 	"getreceivedbyaddress-address":   "Payment address which received outputs to include in total",
@@ -140,31 +134,6 @@ var helpDescsEnUS = map[string]string{
 	// TransactionInput help.
 	"transactioninput-txid": "The transaction hash of the referenced output",
 	"transactioninput-vout": "The output index of the referenced output",
-
-	// ListReceivedByAccountCmd help.
-	"listreceivedbyaccount--synopsis":        "DEPRECATED -- Returns a JSON array of objects listing all accounts and the total amount received by each account.",
-	"listreceivedbyaccount-minconf":          "Minimum number of block confirmations required before a transaction is considered",
-	"listreceivedbyaccount-includeempty":     "Unused",
-	"listreceivedbyaccount-includewatchonly": "Unused",
-
-	// ListReceivedByAccountResult help.
-	"listreceivedbyaccountresult-account":       "The name of the account",
-	"listreceivedbyaccountresult-amount":        "Total amount received by payment addresses of the account valued in PRL",
-	"listreceivedbyaccountresult-confirmations": "Number of block confirmations of the most recent transaction relevant to the account",
-
-	// ListReceivedByAddressCmd help.
-	"listreceivedbyaddress--synopsis":        "Returns a JSON array of objects listing wallet payment addresses and their total received amounts.",
-	"listreceivedbyaddress-minconf":          "Minimum number of block confirmations required before a transaction is considered",
-	"listreceivedbyaddress-includeempty":     "Unused",
-	"listreceivedbyaddress-includewatchonly": "Unused",
-
-	// ListReceivedByAddressResult help.
-	"listreceivedbyaddressresult-account":           "DEPRECATED -- Unset",
-	"listreceivedbyaddressresult-address":           "The payment address",
-	"listreceivedbyaddressresult-amount":            "Total amount received by the payment address valued in PRL",
-	"listreceivedbyaddressresult-confirmations":     "Number of block confirmations of the most recent transaction relevant to the address",
-	"listreceivedbyaddressresult-txids":             "Transaction hashes of all transactions involving this address",
-	"listreceivedbyaddressresult-involvesWatchonly": "Unset",
 
 	// ListSinceBlockCmd help.
 	"listsinceblock--synopsis":           "Returns a JSON array of objects listing details of all wallet transactions after some block.",
@@ -330,11 +299,6 @@ var helpDescsEnUS = map[string]string{
 	// GetBestBlockResult help.
 	"getbestblockresult-hash":   "The hash of the block",
 	"getbestblockresult-height": "The blockchain height of the block",
-
-	// GetUnconfirmedBalanceCmd help.
-	"getunconfirmedbalance--synopsis": "Calculates the unspent output value of all unmined transaction outputs for an account.",
-	"getunconfirmedbalance-account":   "The account to query the unconfirmed balance for (default=\"default\")",
-	"getunconfirmedbalance--result0":  "Total amount of all unmined unspent outputs of the account valued in PRL.",
 
 	// ListAddressTransactionsCmd help.
 	"listaddresstransactions--synopsis": "Returns a JSON array of objects containing verbose details for wallet transactions pertaining some addresses.",

@@ -95,24 +95,8 @@ func TestV115AccountRequests(t *testing.T) {
 				method: "listaccounts", params: []interface{}{5},
 				want: `{"default":29065.87803703,"renamed":0,"second":0}`,
 			},
-			{
-				method: "listreceivedbyaccount",
-				want: `[{"account":"default","amount":387489.83884588,"confirmations":1},` +
-					`{"account":"second","amount":5.9999787,"confirmations":2},` +
-					`{"account":"renamed","amount":2.9999845,"confirmations":2}]`,
-			},
-			{
-				method: "listreceivedbyaccount", params: []interface{}{2},
-				want: `[{"account":"default","amount":384261.31974299,"confirmations":2},` +
-					`{"account":"second","amount":5.9999787,"confirmations":2},` +
-					`{"account":"renamed","amount":2.9999845,"confirmations":2}]`,
-			},
-			{method: "getreceivedbyaccount", params: []interface{}{"second"}, want: `5.9999787`},
-			{method: "getreceivedbyaccount", params: []interface{}{"default", 2}, want: `384261.31974299`},
-			{method: "getreceivedbyaccount", params: []interface{}{"nosuch"}, wantErr: notFound},
 			{method: "getbalance", params: []interface{}{"second"}, want: `1.9999787`},
 			{method: "getbalance", params: []interface{}{"nosuch"}, wantErr: notFound},
-			{method: "getunconfirmedbalance", params: []interface{}{"nosuch"}, wantErr: notFound},
 			{
 				method: "getaddressesbyaccount", params: []interface{}{"renamed"},
 				want: `["rprl1p6jhxj0uh0dqsm8lp4c26v32z8f7c7cuf8a5aum5rczwyag8vegcqcwka6d",` +
@@ -190,13 +174,6 @@ func TestV115AccountRequests(t *testing.T) {
 			{
 				method: "listaccounts",
 				want:   `{"default":48440.57698065,"fourth":0,"second":1.9999787,"third":0.9999845}`,
-			},
-			{
-				method: "listreceivedbyaccount", params: []interface{}{0},
-				want: `[{"account":"default","amount":387489.83884588,"confirmations":1},` +
-					`{"account":"second","amount":5.9999787,"confirmations":2},` +
-					`{"account":"third","amount":2.9999845,"confirmations":2},` +
-					`{"account":"fourth","amount":0,"confirmations":0}]`,
 			},
 			{method: "getaddressesbyaccount", params: []interface{}{"fourth"}, want: `[]`},
 		})

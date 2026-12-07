@@ -73,34 +73,6 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 		require.Equal(t, balances(names, test.want), got, "minconf %d", test.minConf)
 	}
 
-	// Totals received, with the confirmations of the last receipt, by required confirmations.
-	received := func(amounts [3]btcutil.Amount, confs [3]int32) []AccountTotalReceivedResult {
-		var results []AccountTotalReceivedResult
-		for i := range names {
-			results = append(results, AccountTotalReceivedResult{
-				AccountNumber: uint32(i), AccountName: names[i], TotalReceived: amounts[i],
-				LastConfirmation: confs[i],
-			})
-		}
-		return results
-	}
-	for _, test := range []struct {
-		minConf int32
-		amounts [3]btcutil.Amount
-		confs   [3]int32
-	}{
-		{0, [3]btcutil.Amount{38748983884588, 599997870, 299998450}, [3]int32{1, 2, 2}},
-		{1, [3]btcutil.Amount{38748983884588, 599997870, 299998450}, [3]int32{1, 2, 2}},
-		{2, [3]btcutil.Amount{38426131974299, 599997870, 299998450}, [3]int32{2, 2, 2}},
-		{5, [3]btcutil.Amount{35520100378825, 0, 0}, [3]int32{5, 0, 0}},
-		{114, [3]btcutil.Amount{322964134063, 0, 0}, [3]int32{114, 0, 0}},
-		{115, [3]btcutil.Amount{0, 0, 0}, [3]int32{0, 0, 0}},
-	} {
-		got, err := w.TotalReceivedForAccounts(test.minConf)
-		require.NoError(t, err)
-		require.Equal(t, received(test.amounts, test.confs), got, "minconf %d", test.minConf)
-	}
-
 	// The current address of each account is its last external address, which is unused, so asking again returns
 	// it again and nothing is handed to the chain client.
 	for _, current := range []struct {
@@ -158,10 +130,6 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, balances3, 4)
 	require.Equal(t, AccountBalanceResult{AccountNumber: 3, AccountName: "fourth"}, balances3[3])
-	received3, err := w.TotalReceivedForAccounts(0)
-	require.NoError(t, err)
-	require.Len(t, received3, 4)
-	require.Equal(t, AccountTotalReceivedResult{AccountNumber: 3, AccountName: "fourth"}, received3[3])
 
 	// New external and change addresses follow the last ones of the account's branches.
 	client.notified = nil
