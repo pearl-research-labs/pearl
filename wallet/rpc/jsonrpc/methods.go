@@ -919,8 +919,6 @@ func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	syncBlock := w.Manager.SyncedTo()
-
 	var start int32
 	if cmd.BlockHash != nil {
 		hash, err := chainhash.NewHashFromStr(*cmd.BlockHash)
@@ -942,7 +940,9 @@ func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	txInfoList, err := w.ListSinceBlock(start, -1, syncBlock.Height)
+	// lastblock is placed from the sync block that the transaction list was read with, so that it never names a block
+	// whose transactions the list could not hold yet.
+	txInfoList, syncBlock, err := w.ListSinceBlock(start, -1)
 	if err != nil {
 		return nil, err
 	}

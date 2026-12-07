@@ -1852,20 +1852,33 @@ func addressAccount(addrMgr *waddrmgr.Manager, ns walletdb.ReadBucket, addr btcu
 	return name
 }
 
-// ListSinceBlock returns a slice of objects with details about transactions since the given block. If the block is
-// -1 then all transactions are included. This is intended to be used for listsinceblock RPC replies.
-func (w *Wallet) ListSinceBlock(start, end, syncHeight int32) ([]btcjson.ListTransactionsResult, error) {
+// ListSinceBlock returns a slice of objects with details about transactions since the given block, and the block the
+// wallet is synced to. If the block is -1 then all transactions are included. This is intended to be used for
+// listsinceblock RPC replies.
+//
+// The sync block is read from the database transaction that lists the transactions, not from memory, where it is
+// ahead of the database while the transaction that records a batch of recovered blocks is uncommitted. Every
+// transaction the wallet has in a block up to the returned sync block is therefore in the list, and a caller can use
+// that block to tell a later request where to continue.
+func (w *Wallet) ListSinceBlock(start, end int32) ([]btcjson.ListTransactionsResult, *waddrmgr.BlockStamp, error) {
 	entries := []btcjson.ListTransactionsResult{}
+	var syncBlock *waddrmgr.BlockStamp
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		syncBlock, err = waddrmgr.FetchSyncedTo(tx.ReadBucket(waddrmgrNamespaceKey))
+		if err != nil {
+			return err
+		}
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 		return w.TxStore.RangeTransactions(txmgrNs, start, end, func(details []wtxmgr.TxDetails) (bool, error) {
 			for i := range details {
-				entries = append(entries, transactionEntries(tx, &details[i], w.Manager, syncHeight, w.chainParams)...)
+				entries = append(entries,
+					transactionEntries(tx, &details[i], w.Manager, syncBlock.Height, w.chainParams)...)
 			}
 			return false, nil
 		})
 	})
-	return entries, err
+	return entries, syncBlock, err
 }
 
 // BlockHeight returns the height of the block with the given hash in the wallet's best chain. The genesis block is at

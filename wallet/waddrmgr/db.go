@@ -1573,9 +1573,10 @@ func forEachActiveAddress(ns walletdb.ReadBucket, scope *KeyScope,
 	return nil
 }
 
-// fetchSyncedTo loads the block stamp the manager is synced to from the
-// database.
-func fetchSyncedTo(ns walletdb.ReadBucket) (*BlockStamp, error) {
+// FetchSyncedTo loads the block stamp the manager is synced to from the database. Manager.SyncedTo answers from memory,
+// which the database transaction that advances the sync height updates before it commits, so a reader that combines the
+// sync height with other data of a database transaction takes the height from that transaction with this function.
+func FetchSyncedTo(ns walletdb.ReadBucket) (*BlockStamp, error) {
 	bucket := ns.NestedReadBucket(syncBucketName)
 
 	// The serialized synced to format is:

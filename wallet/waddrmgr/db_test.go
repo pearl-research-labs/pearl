@@ -96,7 +96,7 @@ func TestStoreMaxReorgDepth(t *testing.T) {
 	// blocks.
 	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		syncedTo, err := fetchSyncedTo(ns)
+		syncedTo, err := FetchSyncedTo(ns)
 		if err != nil {
 			return err
 		}
@@ -147,7 +147,7 @@ func TestStoreMaxReorgDepth(t *testing.T) {
 	// removed.
 	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		syncedTo, err := fetchSyncedTo(ns)
+		syncedTo, err := FetchSyncedTo(ns)
 		if err != nil {
 			return err
 		}

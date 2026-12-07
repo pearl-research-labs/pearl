@@ -833,7 +833,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	}
 
 	// Load the sync state from the db.
-	syncedTo, err := fetchSyncedTo(ns)
+	syncedTo, err := FetchSyncedTo(ns)
 	if err != nil {
 		return nil, maybeConvertDbError(err)
 	}
