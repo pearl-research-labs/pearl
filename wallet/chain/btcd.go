@@ -98,6 +98,16 @@ func (c *RPCClient) BackEnd() string {
 	return "pearld"
 }
 
+// GetBlockHeight returns the height of the block with the given hash in pearld's best chain. pearld answers with an
+// error for a block it does not know or that is not in its best chain.
+func (c *RPCClient) GetBlockHeight(blockHash *chainhash.Hash) (int32, error) {
+	header, err := c.GetBlockHeaderVerbose(blockHash)
+	if err != nil {
+		return 0, err
+	}
+	return header.Height, nil
+}
+
 // SyncProgress is only available in SPV mode.
 func (c *RPCClient) SyncProgress() (*SyncProgress, error) {
 	return nil, errors.New("sync progress tracking is only available in SPV mode")

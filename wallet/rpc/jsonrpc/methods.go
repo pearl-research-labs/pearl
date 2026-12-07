@@ -884,26 +884,29 @@ func listLockUnspent(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	return w.LockedOutpoints(), nil
 }
 
-// listSinceBlock handles a listsinceblock request by returning an array of maps
-// with details of sent and received wallet transactions since the given block.
+// listSinceBlock handles a listsinceblock request by returning an array of maps with details of sent and received
+// wallet transactions mined in blocks above the given block, or of all of them when no block is given, plus the
+// unmined ones. lastblock is the hash of the block with targetconfirmations confirmations, which a later request
+// passes as its block hash to list what was mined after it, and is the all-zero hash when no block has that many
+// confirmations. The all-zero block hash lists every transaction.
+//
+// The block is placed with Wallet.BlockHeight, and lastblock is read with Wallet.BlockHashAt. Both read the block
+// hashes the wallet stores for its most recent blocks and ask the chain backend only for older blocks, so the request
+// works on every chain backend. A hash that is not in the wallet's best chain, such as one from a reorganized branch
+// or one above the wallet's sync height, is answered with Block not found, as is an older block when the chain
+// backend cannot be asked.
 func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.ListSinceBlockCmd)
 
-	chainClient, ok := pearldClient(w.ChainClient())
-	if !ok {
+	targetConf := int64(*cmd.TargetConfirmations)
+	if targetConf < 1 {
 		return nil, &btcjson.RPCError{
-			Code:    -1,
-			Message: "Chain RPC is inactive",
+			Code:    btcjson.ErrRPCInvalidParameter,
+			Message: "targetconfirmations must be 1 or greater",
 		}
 	}
 
 	syncBlock := w.Manager.SyncedTo()
-	targetConf := int64(*cmd.TargetConfirmations)
-
-	// For the result we need the block hash for the last block counted
-	// in the blockchain due to confirmations. We send this off now so that
-	// it can arrive asynchronously while we figure out the rest.
-	gbh := chainClient.GetBlockHashAsync(int64(syncBlock.Height) + 1 - targetConf)
 
 	var start int32
 	if cmd.BlockHash != nil {
@@ -911,11 +914,19 @@ func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		if err != nil {
 			return nil, DeserializationError{err}
 		}
-		block, err := chainClient.GetBlockVerboseTx(hash)
-		if err != nil {
-			return nil, err
+		if *hash != (chainhash.Hash{}) {
+			height, err := w.BlockHeight(hash)
+			if errors.Is(err, wallet.ErrBlockNotFound) {
+				return nil, &btcjson.RPCError{
+					Code:    btcjson.ErrRPCInvalidAddressOrKey,
+					Message: "Block not found",
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
+			start = height + 1
 		}
-		start = int32(block.Height) + 1
 	}
 
 	txInfoList, err := w.ListSinceBlock(start, -1, syncBlock.Height)
@@ -923,15 +934,18 @@ func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		return nil, err
 	}
 
-	// Done with work, get the response.
-	blockHash, err := gbh.Receive()
-	if err != nil {
-		return nil, err
+	var lastBlock chainhash.Hash
+	if height := int64(syncBlock.Height) + 1 - targetConf; height >= 0 {
+		hash, err := w.BlockHashAt(int32(height))
+		if err != nil {
+			return nil, err
+		}
+		lastBlock = *hash
 	}
 
 	res := btcjson.ListSinceBlockResult{
 		Transactions: txInfoList,
-		LastBlock:    blockHash.String(),
+		LastBlock:    lastBlock.String(),
 	}
 	return res, nil
 }

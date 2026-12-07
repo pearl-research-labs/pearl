@@ -71,6 +71,10 @@ var (
 	// ErrNoTx is returned when a transaction can not be found.
 	ErrNoTx = errors.New("can not find transaction")
 
+	// ErrBlockNotFound is returned by BlockHeight for a block that is not in the wallet's best chain, or that the
+	// wallet cannot place in it.
+	ErrBlockNotFound = errors.New("block not found")
+
 	// Namespace bucket keys.
 	waddrmgrNamespaceKey = []byte("waddrmgr")
 	wtxmgrNamespaceKey   = []byte("wtxmgr")
@@ -1862,6 +1866,98 @@ func (w *Wallet) ListSinceBlock(start, end, syncHeight int32) ([]btcjson.ListTra
 		})
 	})
 	return entries, err
+}
+
+// BlockHeight returns the height of the block with the given hash in the wallet's best chain. The genesis block is at
+// height 0. The wallet stores the hashes of its most recent waddrmgr.MaxReorgDepth blocks, and these are searched
+// first, from the sync height down. A hash that is not among them is looked up through a connected chain backend,
+// and the height the backend answers is accepted only when it is below the stored hashes or where the stored hash is
+// all-zero, because elsewhere the stored hashes are the wallet's best chain. Some existing wallets hold the all-zero
+// hash at a height that a disconnected block rolled them back to. ErrBlockNotFound is returned for every other hash,
+// including one from a branch the wallet does not follow and one above the wallet's sync height, and when the chain
+// backend cannot be asked or does not know the block.
+func (w *Wallet) BlockHeight(hash *chainhash.Hash) (int32, error) {
+	if *hash == *w.chainParams.GenesisHash {
+		return 0, nil
+	}
+
+	// lowest ends at the lowest height of the stored hashes that run without a gap down from the sync height.
+	height, lowest := int32(-1), w.Manager.SyncedTo().Height+1
+	zeroHeights := make(map[int32]bool)
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		for h := lowest - 1; h >= 0; h-- {
+			stored, err := w.Manager.BlockHash(ns, h)
+			if waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			lowest = h
+			if *stored == (chainhash.Hash{}) {
+				zeroHeights[h] = true
+			}
+			if *stored == *hash {
+				height = h
+				return nil
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if height >= 0 {
+		return height, nil
+	}
+	if lowest == 0 && len(zeroHeights) == 0 {
+		return 0, ErrBlockNotFound
+	}
+
+	chainClient, err := w.requireConnectedChainClient()
+	if err != nil {
+		return 0, ErrBlockNotFound
+	}
+	height, err = chainClient.GetBlockHeight(hash)
+	if err != nil {
+		log.Debugf("Unable to look up the height of block %v through the chain backend: %v", hash, err)
+		return 0, ErrBlockNotFound
+	}
+	if height <= 0 || (height >= lowest && !zeroHeights[height]) {
+		return 0, ErrBlockNotFound
+	}
+	return height, nil
+}
+
+// BlockHashAt returns the hash of the block at the given height, which must not be above the wallet's sync height,
+// in the wallet's best chain. The hash is read from the hashes the wallet stores, except for the genesis block, and a
+// height the wallet stores no hash for, or stores the all-zero hash for, is looked up through a connected chain
+// backend.
+func (w *Wallet) BlockHashAt(height int32) (*chainhash.Hash, error) {
+	if height == 0 {
+		genesis := *w.chainParams.GenesisHash
+		return &genesis, nil
+	}
+
+	var hash *chainhash.Hash
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		hash, err = w.Manager.BlockHash(tx.ReadBucket(waddrmgrNamespaceKey), height)
+		return err
+	})
+	if err == nil && *hash != (chainhash.Hash{}) {
+		return hash, nil
+	}
+	if err != nil && !waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound) {
+		return nil, err
+	}
+
+	chainClient, err := w.requireConnectedChainClient()
+	if err != nil {
+		return nil, err
+	}
+	return chainClient.GetBlockHash(int64(height))
 }
 
 // ListTransactions returns a slice of objects with details about a recorded transaction.  This is intended to be used

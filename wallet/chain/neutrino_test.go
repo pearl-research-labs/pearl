@@ -68,6 +68,37 @@ func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 	}
 }
 
+// heightChainService is a mockChainService that knows the height of one block.
+type heightChainService struct {
+	*mockChainService
+
+	hash   chainhash.Hash
+	height int32
+}
+
+func (m *heightChainService) GetBlockHeight(hash *chainhash.Hash) (int32, error) {
+	if *hash != m.hash {
+		return 0, errNotImplemented
+	}
+	return m.height, nil
+}
+
+// TestNeutrinoClientGetBlockHeight pins that GetBlockHeight answers with the chain service's height for the hash, and
+// with its error for a hash it does not know.
+func TestNeutrinoClientGetBlockHeight(t *testing.T) {
+	t.Parallel()
+
+	nc := newMockNeutrinoClient()
+	nc.CS = &heightChainService{mockChainService: &mockChainService{}, hash: chainhash.Hash{1}, height: 42}
+
+	height, err := nc.GetBlockHeight(&chainhash.Hash{1})
+	require.NoError(t, err)
+	require.Equal(t, int32(42), height)
+
+	_, err = nc.GetBlockHeight(&chainhash.Hash{2})
+	require.ErrorIs(t, err, errNotImplemented)
+}
+
 // TestNeutrinoClientSequentialStartStop ensures that the client
 // can sequentially Start and Stop without errors or races.
 func TestNeutrinoClientSequentialStartStop(t *testing.T) {

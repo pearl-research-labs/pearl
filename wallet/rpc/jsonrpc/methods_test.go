@@ -387,29 +387,38 @@ func TestGetInfoChainRPCError(t *testing.T) {
 		rpcErr)
 }
 
-// TestListSinceBlockNeedsChainRPC pins that listsinceblock answers Chain RPC is inactive unless the wallet's chain
-// client is a pearld one, which it then uses.
-func TestListSinceBlockNeedsChainRPC(t *testing.T) {
-	chainInactive := &btcjson.RPCError{Code: -1, Message: "Chain RPC is inactive"}
-	notConnected := &btcjson.RPCError{Code: btcjson.ErrRPCWallet, Message: rpcclient.ErrClientNotConnected.Error()}
-
-	tests := []struct {
+// TestListSinceBlockWithAnyChainClient pins that listsinceblock answers from the wallet's stored block hashes with
+// every chain backend, and that a pearld client which cannot answer only turns a block the wallet does not store into
+// Block not found.
+func TestListSinceBlockWithAnyChainClient(t *testing.T) {
+	backends := []struct {
 		name        string
 		chainClient func(t *testing.T) chain.Interface
-		wantErr     *btcjson.RPCError
 	}{
-		{"no chain client", func(*testing.T) chain.Interface { return nil }, chainInactive},
-		{"spv", func(*testing.T) chain.Interface { return &chain.NeutrinoClient{} }, chainInactive},
-		{"chain rpc", func(t *testing.T) chain.Interface { return unconnectedRPCClient(t) }, notConnected},
+		{"no chain client", func(*testing.T) chain.Interface { return nil }},
+		{"spv", func(*testing.T) chain.Interface { return &chain.NeutrinoClient{CS: &olderBlocksChainService{}} }},
+		{"chain rpc", func(t *testing.T) chain.Interface { return unconnectedRPCClient(t) }},
+	}
+	want := btcjson.ListSinceBlockResult{
+		Transactions: []btcjson.ListTransactionsResult{},
+		LastBlock:    chainhash.Hash{7}.String(),
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w := newChainTestWallet(t, &chaincfg.SimNetParams, tt.chainClient(t))
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			w := newChainTestWallet(t, &chaincfg.SimNetParams, backend.chainClient(t))
 
 			resp, rpcErr := callHandler(t, w, "listsinceblock")
+			require.Nil(t, rpcErr)
+			require.Equal(t, want, resp)
+
+			resp, rpcErr = callHandler(t, w, "listsinceblock", chainhash.Hash{7}.String())
+			require.Nil(t, rpcErr)
+			require.Equal(t, want, resp)
+
+			resp, rpcErr = callHandler(t, w, "listsinceblock", chainhash.Hash{6}.String())
 			require.Nil(t, resp)
-			require.Equal(t, tt.wantErr, rpcErr)
+			require.Equal(t, errBlockNotFound, rpcErr)
 		})
 	}
 }
@@ -537,8 +546,15 @@ func TestDisconnectedChainRPC(t *testing.T) {
 
 	t.Run("listsinceblock", func(t *testing.T) {
 		resp, rpcErr := answer(t, "listsinceblock")
+		require.Nil(t, rpcErr)
+		require.Equal(t, btcjson.ListSinceBlockResult{
+			Transactions: []btcjson.ListTransactionsResult{},
+			LastBlock:    chainhash.Hash{7}.String(),
+		}, resp)
+
+		resp, rpcErr = answer(t, "listsinceblock", chainhash.Hash{6}.String())
 		require.Nil(t, resp)
-		require.Equal(t, chainInactive, rpcErr)
+		require.Equal(t, errBlockNotFound, rpcErr)
 	})
 
 	t.Run("passthrough", func(t *testing.T) {

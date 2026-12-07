@@ -63,7 +63,6 @@ connection is down:
   rest) are zero or empty.
 - `help` returns the wallet's help only. With pearld it also includes pearld's
   help for the methods that are forwarded to it.
-- `listsinceblock` returns `Chain RPC is inactive`.
 
 A method that Oyster does not implement and that is not a wallet method is
 forwarded to pearld on that same connection. Without it, forwarding returns
@@ -98,6 +97,7 @@ Parameter and result details come from `help` with the method name.
 - `listaccounts`
 - `listaddresstransactions`
 - `listalltransactions`
+- `listsinceblock`
 - `listtransactions`
 
 ### Coins and sending

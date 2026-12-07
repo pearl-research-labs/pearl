@@ -137,7 +137,7 @@ var helpDescsEnUS = map[string]string{
 
 	// ListSinceBlockCmd help.
 	"listsinceblock--synopsis":           "Returns a JSON array of objects listing details of all wallet transactions after some block.",
-	"listsinceblock-blockhash":           "Hash of the parent block of the first block to consider transactions from, or unset to list all transactions",
+	"listsinceblock-blockhash":           "Hash of the parent block of the first block to consider transactions from, or unset or the all-zero hash to list all transactions. A hash that is not in the wallet's best chain, such as one from a reorganized branch, is answered with Block not found (-5)",
 	"listsinceblock-targetconfirmations": "Minimum number of block confirmations of the last block in the result object.  Must be 1 or greater.  Note: The transactions array in the result object is not affected by this parameter",
 	"listsinceblock-includewatchonly":    "Unused",
 	"listsinceblock--condition0":         "blockhash specified",
@@ -147,7 +147,7 @@ var helpDescsEnUS = map[string]string{
 
 	// ListSinceBlockResult help.
 	"listsinceblockresult-transactions": "JSON array of objects containing verbose details of the each transaction",
-	"listsinceblockresult-lastblock":    "Hash of the latest-synced block to be used in later calls to listsinceblock",
+	"listsinceblockresult-lastblock":    "Hash of the block with targetconfirmations confirmations, to pass as blockhash in a later call to listsinceblock, or the all-zero hash when no block has that many confirmations",
 
 	// ListTransactionsResult help.
 	"listtransactionsresult-account":            "DEPRECATED -- Unset",

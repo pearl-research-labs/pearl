@@ -1,6 +1,7 @@
 package chain
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +10,9 @@ import (
 	"time"
 
 	"github.com/btcsuite/websocket"
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,6 +53,55 @@ func disconnectedRPCClient(t *testing.T) *RPCClient {
 	require.Eventually(t, client.Disconnected, 10*time.Second, time.Millisecond)
 
 	return client
+}
+
+// TestRPCClientGetBlockHeight pins that GetBlockHeight asks pearld for the block's header and answers with its height,
+// and with pearld's error for a block pearld does not know.
+func TestRPCClientGetBlockHeight(t *testing.T) {
+	t.Parallel()
+
+	known := chainhash.Hash{1}
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var request btcjson.Request
+			if err := conn.ReadJSON(&request); err != nil {
+				return
+			}
+			var hash string
+			if request.Method != "getblockheader" || json.Unmarshal(request.Params[0], &hash) != nil {
+				return
+			}
+			response := btcjson.Response{ID: &request.ID}
+			if hash == known.String() {
+				response.Result = json.RawMessage(`{"hash":"` + hash + `","height":42}`)
+			} else {
+				response.Error = &btcjson.RPCError{Code: btcjson.ErrRPCBlockNotFound, Message: "Block not found"}
+			}
+			if err := conn.WriteJSON(response); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
+		nil, true, 1)
+	require.NoError(t, err)
+	require.NoError(t, client.Connect(1))
+	t.Cleanup(client.Stop)
+
+	height, err := client.GetBlockHeight(&known)
+	require.NoError(t, err)
+	require.Equal(t, int32(42), height)
+
+	_, err = client.GetBlockHeight(&chainhash.Hash{2})
+	require.Equal(t, &btcjson.RPCError{Code: btcjson.ErrRPCBlockNotFound, Message: "Block not found"}, err)
 }
 
 // mapRPCErrPromptly calls client.MapRPCErr and fails the test if it does not return within maxDur.
