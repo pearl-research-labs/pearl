@@ -2543,9 +2543,9 @@ func calcConf(txHeight, curHeight int32) int32 {
 	}
 }
 
-// TotalReceivedForAddr iterates through a wallet's transaction history,
-// returning the total amount received for a single wallet
-// address.
+// TotalReceivedForAddr iterates through a wallet's transaction history, returning the total amount received for a
+// single wallet address in transactions with at least minConf confirmations. A minConf of 0 or less also counts
+// unmined transactions.
 func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcutil.Amount, error) {
 	var amount btcutil.Amount
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
@@ -2560,6 +2560,10 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 
 		if minConf > 0 {
 			stopHeight = syncBlock.Height - minConf + 1
+			// No block has minConf confirmations. A negative stop height would range over every transaction.
+			if stopHeight < 0 {
+				return nil
+			}
 		} else {
 			stopHeight = -1
 		}

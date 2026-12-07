@@ -7,6 +7,7 @@ package jsonrpc
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -179,4 +180,52 @@ func TestV115AccountRequests(t *testing.T) {
 		})
 		w.Lock()
 	})
+}
+
+// TestV115GetReceivedByAddress pins the totals getreceivedbyaddress returns on a copy of the v1.1.5 simnet wallet,
+// which is synced to height 114, for an address of the account "second" and for the address that received the
+// coinbase rewards. The total only counts transactions with at least minconf confirmations, so it is 0 once minconf
+// is above 115, the confirmations of the genesis block. It does not run in parallel, since it sets the package-level
+// key scopes.
+func TestV115GetReceivedByAddress(t *testing.T) {
+	const (
+		secondAddr = "rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3"
+		miningAddr = "rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5"
+	)
+	w := openV115Wallet(t)
+	require.Equal(t, int32(114), w.Manager.SyncedTo().Height)
+
+	for _, test := range []struct {
+		minConf int
+		second  string
+		mining  string
+	}{
+		{-1, `3`, `368118.13990226`},
+		{0, `3`, `368118.13990226`},
+		{1, `3`, `368118.13990226`},
+		{2, `3`, `364889.62079937`},
+		{3, `2`, `361658.09173093`},
+		{4, `2`, `358429.55277051`},
+		{5, `0`, `355201.00378825`},
+		{50, `0`, `209906.02668622`},
+		{113, `0`, `6459.27274739`},
+		{114, `0`, `3229.64134063`},
+		{115, `0`, `0`},
+		{116, `0`, `0`},
+		{1000, `0`, `0`},
+		{math.MaxInt32, `0`, `0`},
+	} {
+		for addr, want := range map[string]string{secondAddr: test.second, miningAddr: test.mining} {
+			resp, rpcErr := callHandler(t, w, "getreceivedbyaddress", addr, test.minConf)
+			require.Nil(t, rpcErr, "%s minconf %d", addr, test.minConf)
+			got, err := json.Marshal(resp)
+			require.NoError(t, err)
+			require.Equal(t, want, string(got), "%s minconf %d", addr, test.minConf)
+		}
+	}
+
+	// The default minconf is 1.
+	resp, rpcErr := callHandler(t, w, "getreceivedbyaddress", secondAddr)
+	require.Nil(t, rpcErr)
+	require.Equal(t, 3.0, resp)
 }
