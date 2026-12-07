@@ -243,8 +243,8 @@ func Seed(reader *bufio.Reader) ([]byte, error) {
 		seedStr = strings.TrimSpace(seedStr)
 
 		// Accept a BIP39 mnemonic phrase.
-		if bip39.IsMnemonicValid(strings.ToLower(seedStr)) {
-			return bip39.NewSeed(strings.ToLower(seedStr), ""), nil
+		if phrase := NormalizeMnemonic(seedStr); bip39.IsMnemonicValid(phrase) {
+			return bip39.NewSeed(phrase, ""), nil
 		}
 
 		// Fall back to hex for backward compatibility.
@@ -259,4 +259,12 @@ func Seed(reader *bufio.Reader) ([]byte, error) {
 
 		return seed, nil
 	}
+}
+
+// NormalizeMnemonic lower-cases a BIP39 phrase and separates its words with single spaces.  bip39.IsMnemonicValid
+// splits on any whitespace but bip39.NewSeed hashes the raw string, so a phrase must be normalised before both or an
+// extra space, tab or newline between words passes validation and silently derives a different wallet.  The English
+// word list is ASCII, so no Unicode normalisation is needed.
+func NormalizeMnemonic(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
 }
