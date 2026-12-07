@@ -2,12 +2,10 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-//go:build !generate
-// +build !generate
-
 package rpchelp
 
-var helpDescsEnUS = map[string]string{
+// helpDescs holds the English descriptions that the help text of every method is built from.
+var helpDescs = map[string]string{
 	// DumpPrivKeyCmd help.
 	"dumpprivkey--synopsis": "Returns the private key in WIF encoding that controls some wallet address.",
 	"dumpprivkey-address":   "The address to return a private key for",

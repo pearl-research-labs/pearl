@@ -8,7 +8,6 @@ package jsonrpc
 import (
 	"bytes"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -19,10 +18,10 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
-	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
+	"github.com/pearl-research-labs/pearl/wallet/internal/rpchelp"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
@@ -769,104 +768,39 @@ func getTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	return ret, nil
 }
 
-// These generators create the following global variables in this package:
-//
-//   var localeHelpDescs map[string]func() map[string]string
-//   var requestUsages string
-//
-// localeHelpDescs maps from locale strings (e.g. "en_US") to a function that
-// builds a map of help texts for each RPC server method.  This prevents help
-// text maps for every locale map from being rooted and created during init.
-// Instead, the appropriate function is looked up when help text is first needed
-// using the current locale and saved to the global below for further reuse.
-//
-// requestUsages contains single line usages for every supported request,
-// separated by newlines.  It is set during init.  These usages are used for all
-// locales.
-//
-//go:generate go run ../../internal/rpchelp/genrpcserverhelp.go jsonrpc
-//go:generate gofmt -w rpcserverhelp.go
+// walletHelp is the wallet's help: the text of each method, keyed by method name, and the one-line usages of all of
+// them.
+type walletHelp struct {
+	texts  map[string]string
+	usages string
+}
 
-var helpDescs map[string]string
-var helpDescsMu sync.Mutex // Help may execute concurrently, so synchronize access.
+// loadHelp builds the wallet's help on the first help request and keeps it, so concurrent requests share one table and
+// a wallet that is never asked for help never builds it.
+var loadHelp = sync.OnceValues(func() (walletHelp, error) {
+	texts, usages, err := rpchelp.Generate()
+	return walletHelp{texts: texts, usages: usages}, err
+})
 
-// help handles the help request by returning one line usage of all available
-// methods, or full help for a specific method.  With a pearld chain client, the help of the methods it answers
-// through the RPC passthrough is included as well.
-func help(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+// help handles the help request by returning one line usage of all available methods, or full help for a specific
+// method. It answers from the wallet's own help on every chain backend: pearld's methods are described by pearld.
+func help(icmd interface{}, _ *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.HelpCmd)
-	chainClient, _ := pearldClient(w.ChainClient())
 
-	// pearld returns different help messages depending on the kind of
-	// connection the client is using.  Only methods available to HTTP POST
-	// clients are available to be used by wallet clients, even though
-	// wallet itself is a websocket client to pearld.  Therefore, create a
-	// POST client as needed.
-	//
-	// Returns nil if there is no pearld chain client or there is an error
-	// creating the client.
-	//
-	// This is hacky and is probably better handled by exposing help usage
-	// texts in a non-internal pearld package.
-	postClient := func() *rpcclient.Client {
-		if chainClient == nil {
-			return nil
+	h, err := loadHelp()
+	if err != nil {
+		// TestHelpTable rules this out; still answer the request with an error rather than panic in the server.
+		return nil, &btcjson.RPCError{
+			Code:    btcjson.ErrRPCInternal.Code,
+			Message: fmt.Sprintf("Cannot build help: %v", err),
 		}
-		c, err := chainClient.POSTClient()
-		if err != nil {
-			return nil
-		}
-		return c
 	}
+
 	if cmd.Command == nil || *cmd.Command == "" {
-		// Prepend chain server usage if it is available.
-		usages := requestUsages
-		client := postClient()
-		if client != nil {
-			rawChainUsage, err := client.RawRequest("help", nil)
-			var chainUsage string
-			if err == nil {
-				_ = json.Unmarshal([]byte(rawChainUsage), &chainUsage)
-			}
-			if chainUsage != "" {
-				usages = "Chain server usage:\n\n" + chainUsage + "\n\n" +
-					"Wallet server usage (overrides chain requests):\n\n" +
-					requestUsages
-			}
-		}
-		return usages, nil
+		return h.usages, nil
 	}
-
-	defer helpDescsMu.Unlock()
-	helpDescsMu.Lock()
-
-	if helpDescs == nil {
-		// TODO: Allow other locales to be set via config or detemine
-		// this from environment variables.  For now, hardcode US
-		// English.
-		helpDescs = localeHelpDescs["en_US"]()
-	}
-
-	helpText, ok := helpDescs[*cmd.Command]
-	if ok {
-		return helpText, nil
-	}
-
-	// Return the chain server's detailed help if possible.
-	var chainHelp string
-	client := postClient()
-	if client != nil {
-		param := make([]byte, len(*cmd.Command)+2)
-		param[0] = '"'
-		copy(param[1:], *cmd.Command)
-		param[len(param)-1] = '"'
-		rawChainHelp, err := client.RawRequest("help", []json.RawMessage{param})
-		if err == nil {
-			_ = json.Unmarshal([]byte(rawChainHelp), &chainHelp)
-		}
-	}
-	if chainHelp != "" {
-		return chainHelp, nil
+	if text, ok := h.texts[*cmd.Command]; ok {
+		return text, nil
 	}
 	return nil, &btcjson.RPCError{
 		Code:    btcjson.ErrRPCInvalidParameter,

@@ -215,6 +215,7 @@ func TestRemovedReceivedMethods(t *testing.T) {
 		{"chain rpc", func(t *testing.T) chain.Interface { return unconnectedRPCClient(t) }},
 	}
 
+	_, requestUsages := wantHelp(t)
 	usages := make(map[string]bool)
 	for _, line := range strings.Split(requestUsages, "\n") {
 		usages[strings.Fields(line)[0]] = true
@@ -423,31 +424,6 @@ func TestListSinceBlockWithAnyChainClient(t *testing.T) {
 	}
 }
 
-// TestHelpWithoutChainRPC pins that help returns the wallet's own help when there is no pearld chain client.
-func TestHelpWithoutChainRPC(t *testing.T) {
-	backends := []struct {
-		name        string
-		chainClient chain.Interface
-	}{
-		{"no chain client", nil},
-		{"spv", &chain.NeutrinoClient{}},
-	}
-
-	for _, backend := range backends {
-		t.Run(backend.name, func(t *testing.T) {
-			w := newChainTestWallet(t, &chaincfg.SimNetParams, backend.chainClient)
-
-			resp, rpcErr := callHandler(t, w, "help")
-			require.Nil(t, rpcErr)
-			require.Equal(t, requestUsages, resp)
-
-			resp, rpcErr = callHandler(t, w, "help", "sendfrom")
-			require.Nil(t, rpcErr)
-			require.Equal(t, localeHelpDescs["en_US"]()["sendfrom"], resp)
-		})
-	}
-}
-
 // TestSendFromWithAnyChainClient pins that sendfrom runs with every chain backend, and that without a chain client it
 // fails like sendmany.
 func TestSendFromWithAnyChainClient(t *testing.T) {
@@ -539,9 +515,10 @@ func TestDisconnectedChainRPC(t *testing.T) {
 	})
 
 	t.Run("help", func(t *testing.T) {
+		_, usages := wantHelp(t)
 		resp, rpcErr := answer(t, "help")
 		require.Nil(t, rpcErr)
-		require.Equal(t, requestUsages, resp)
+		require.Equal(t, usages, resp)
 	})
 
 	t.Run("listsinceblock", func(t *testing.T) {

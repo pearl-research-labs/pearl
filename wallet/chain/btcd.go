@@ -27,7 +27,6 @@ import (
 // for information regarding the current best block chain.
 type RPCClient struct {
 	*rpcclient.Client
-	connConfig        *rpcclient.ConnConfig // Work around unexported field
 	chainParams       *chaincfg.Params
 	reconnectAttempts int
 
@@ -58,17 +57,17 @@ func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, cert
 		return nil, errors.New("reconnectAttempts must be positive")
 	}
 
+	connConfig := &rpcclient.ConnConfig{
+		Host:                 connect,
+		Endpoint:             "ws",
+		User:                 user,
+		Pass:                 pass,
+		Certificates:         certs,
+		DisableAutoReconnect: false,
+		DisableConnectOnNew:  true,
+		DisableTLS:           disableTLS,
+	}
 	client := &RPCClient{
-		connConfig: &rpcclient.ConnConfig{
-			Host:                 connect,
-			Endpoint:             "ws",
-			User:                 user,
-			Pass:                 pass,
-			Certificates:         certs,
-			DisableAutoReconnect: false,
-			DisableConnectOnNew:  true,
-			DisableTLS:           disableTLS,
-		},
 		chainParams:         chainParams,
 		reconnectAttempts:   reconnectAttempts,
 		enqueueNotification: make(chan interface{}),
@@ -85,7 +84,7 @@ func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, cert
 		OnRescanFinished:    client.onRescanFinished,
 		OnRescanProgress:    client.onRescanProgress,
 	}
-	rpcClient, err := rpcclient.New(client.connConfig, ntfnCallbacks)
+	rpcClient, err := rpcclient.New(connConfig, ntfnCallbacks)
 	if err != nil {
 		return nil, err
 	}
@@ -412,13 +411,6 @@ out:
 	c.Stop()
 	close(c.dequeueNotification)
 	c.wg.Done()
-}
-
-// POSTClient creates the equivalent HTTP POST rpcclient.Client.
-func (c *RPCClient) POSTClient() (*rpcclient.Client, error) {
-	configCopy := *c.connConfig
-	configCopy.HTTPPostMode = true
-	return rpcclient.New(&configCopy, nil)
 }
 
 // MapRPCErr takes an error returned from calling RPC methods from various

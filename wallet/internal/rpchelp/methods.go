@@ -2,12 +2,15 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-//go:build !generate
-// +build !generate
-
+// Package rpchelp describes the wallet's JSON-RPC methods for the help request.
 package rpchelp
 
-import "github.com/pearl-research-labs/pearl/node/btcjson"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/pearl-research-labs/pearl/node/btcjson"
+)
 
 // Common return types.
 var (
@@ -18,8 +21,7 @@ var (
 	returnsLTRArray    = []interface{}{(*[]btcjson.ListTransactionsResult)(nil)}
 )
 
-// Methods contains all methods and result types that help is generated for,
-// for every locale.
+// Methods contains all methods and result types that help is generated for, in the order their usages are listed.
 var Methods = []struct {
 	Method      string
 	ResultTypes []interface{}
@@ -64,11 +66,22 @@ var Methods = []struct {
 	{"rebroadcasttransaction", []interface{}{(*btcjson.RebroadcastTransactionResult)(nil)}},
 }
 
-// HelpDescs contains the locale-specific help strings along with the locale.
-var HelpDescs = []struct {
-	Locale   string // Actual locale, e.g. en_US
-	GoLocale string // Locale used in Go names, e.g. EnUS
-	Descs    map[string]string
-}{
-	{"en_US", "EnUS", helpDescsEnUS}, // helpdescs_en_US.go
+// Generate builds the help text of every method in Methods, keyed by method name, and the one-line usages of all of
+// them, one per line in the order of Methods. It fails if a method lacks a description its help needs.
+func Generate() (map[string]string, string, error) {
+	texts := make(map[string]string, len(Methods))
+	usages := make([]string, len(Methods))
+	for i, m := range Methods {
+		text, err := btcjson.GenerateHelp(m.Method, helpDescs, m.ResultTypes...)
+		if err != nil {
+			return nil, "", fmt.Errorf("help for method %q: %w", m.Method, err)
+		}
+		texts[m.Method] = text
+
+		usages[i], err = btcjson.MethodUsageText(m.Method)
+		if err != nil {
+			return nil, "", fmt.Errorf("usage for method %q: %w", m.Method, err)
+		}
+	}
+	return texts, strings.Join(usages, "\n"), nil
 }

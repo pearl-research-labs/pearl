@@ -61,8 +61,6 @@ connection is down:
   `balance`, `paytxfee`, `blocks` (the wallet's sync height) and `testnet`. The
   node fields (`version`, `protocolversion`, `connections`, `relayfee`, and the
   rest) are zero or empty.
-- `help` returns the wallet's help only. With pearld it also includes pearld's
-  help for the methods that are forwarded to it.
 
 A method that Oyster does not implement and that is not a wallet method is
 forwarded to pearld on that same connection. Without it, forwarding returns
@@ -75,7 +73,10 @@ wallet is created or restored from its seed only.
 
 ## Methods
 
-Parameter and result details come from `help` with the method name.
+Parameter and result details come from `help` with the method name. `help`
+describes Oyster's own methods only, the same way with every chain backend. For
+a method forwarded to pearld it returns `No help for method` (-8); ask pearld's
+RPC server for that method's help.
 
 ### Addresses and accounts
 
