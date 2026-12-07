@@ -208,11 +208,8 @@ func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minco
 		if err != nil || len(addrs) != 1 {
 			continue
 		}
-		scopedMgr, addrAcct, err := w.Manager.AddrAccount(addrmgrNs, addrs[0])
+		_, addrAcct, err := w.Manager.AddrAccount(addrmgrNs, addrs[0])
 		if err != nil {
-			continue
-		}
-		if scopedMgr.Scope() != waddrmgr.KeyScopeBIP0086 {
 			continue
 		}
 		if addrAcct != account {
@@ -239,7 +236,7 @@ func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx, account uint
 
 	newChangeScript := func() ([]byte, error) {
 		// Derive the change output script.
-		changeAddr, err := w.newChangeAddress(addrmgrNs, account, waddrmgr.KeyScopeBIP0086)
+		changeAddr, err := w.newChangeAddress(addrmgrNs, account)
 		if err != nil {
 			return nil, err
 		}

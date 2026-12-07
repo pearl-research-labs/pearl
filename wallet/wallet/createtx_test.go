@@ -122,7 +122,7 @@ func TestCreateTxSpendsLargestFirst(t *testing.T) {
 	w, cleanup := testWallet(t)
 	defer cleanup()
 
-	addr, err := w.CurrentAddress(0, waddrmgr.KeyScopeBIP0086)
+	addr, err := w.CurrentAddress(0)
 	require.NoError(t, err)
 	pkScript, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)

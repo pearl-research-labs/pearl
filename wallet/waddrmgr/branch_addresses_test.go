@@ -100,8 +100,7 @@ func (e *branchTestEnv) open() {
 	})
 	require.NoError(e.t, err)
 
-	e.sm, err = e.mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(e.t, err)
+	e.sm = e.mgr.ScopedKeyManager()
 }
 
 // reopen closes the manager and opens it again from the database.
@@ -203,10 +202,7 @@ func (e *branchTestEnv) freshState() branchState {
 	require.NoError(e.t, err)
 	defer mgr.Close()
 
-	sm, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(e.t, err)
-
-	return e.state(sm)
+	return e.state(mgr.ScopedKeyManager())
 }
 
 // storedNextIndex returns the next index of a branch of the default account as stored in its account row.

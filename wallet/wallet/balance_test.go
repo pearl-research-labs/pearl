@@ -35,7 +35,7 @@ func TestKnownBalanceMatchesStoreBalance(t *testing.T) {
 
 			var scripts [][]byte
 			for i := 0; i < 4; i++ {
-				addr, err := w.NewAddress(waddrmgr.DefaultAccountNum, waddrmgr.KeyScopeBIP0086)
+				addr, err := w.NewAddress(waddrmgr.DefaultAccountNum)
 				require.NoError(t, err)
 				script, err := txscript.PayToAddrScript(addr)
 				require.NoError(t, err)

@@ -10,7 +10,6 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,7 +23,7 @@ func TestConcurrentSendsDoNotDoubleSpend(t *testing.T) {
 	w, _ := testWallet(t)
 	w.chainClient = &scriptedChainClient{}
 
-	addr, err := w.CurrentAddress(0, waddrmgr.KeyScopeBIP0086)
+	addr, err := w.CurrentAddress(0)
 	require.NoError(t, err)
 	pkScript, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)

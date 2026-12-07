@@ -115,7 +115,7 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 		_, err = w.AccountOfAddress(addr)
 		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "AccountOfAddress %s: %v", s, err)
 	}
-	_, err = w.AccountNumber(waddrmgr.KeyScopeBIP0086, waddrmgr.ImportedAddrAccountName)
+	_, err = w.AccountNumber(waddrmgr.ImportedAddrAccountName)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound), "AccountNumber: %v", err)
 
 	require.NoError(t, w.ChangePrivatePassphrase([]byte("world"), []byte("world2")))
@@ -158,7 +158,6 @@ func TestImportedKeyCredits(t *testing.T) {
 		return w.Manager.Rollback(tx.ReadWriteBucket(waddrmgrNamespaceKey), syncedTo)
 	}))
 
-	keyScope := waddrmgr.KeyScopeBIP0086
 	importedAddr, err := btcutil.DecodeAddress(importedKeyAddr, w.chainParams)
 	require.NoError(t, err)
 	importedScript, err := txscript.PayToAddrScript(importedAddr)
@@ -183,7 +182,7 @@ func TestImportedKeyCredits(t *testing.T) {
 
 	// A mined credit on an address of the default account.
 	const defaultCredit = btcutil.Amount(70000)
-	defAddr, err := w.CurrentAddress(waddrmgr.DefaultAccountNum, keyScope)
+	defAddr, err := w.CurrentAddress(waddrmgr.DefaultAccountNum)
 	require.NoError(t, err)
 	defScript, err := txscript.PayToAddrScript(defAddr)
 	require.NoError(t, err)
@@ -206,7 +205,7 @@ func TestImportedKeyCredits(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, defaultCredit, total, "CalculateBalance(%d)", minConf)
 
-		accts, err := w.AccountBalances(keyScope, minConf)
+		accts, err := w.AccountBalances(minConf)
 		require.NoError(t, err)
 		var sum btcutil.Amount
 		for _, a := range accts {
@@ -253,7 +252,7 @@ func TestImportedKeyCredits(t *testing.T) {
 	require.Equal(t, unspent[0].Vout, tx.TxIn[0].PreviousOutPoint.Index)
 
 	// The imported account and the imported key are unknown; the keys of the default account are not.
-	_, err = w.AccountNumber(keyScope, waddrmgr.ImportedAddrAccountName)
+	_, err = w.AccountNumber(waddrmgr.ImportedAddrAccountName)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound), "AccountNumber: %v", err)
 	_, err = w.DumpWIFPrivateKey(importedAddr)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "DumpWIFPrivateKey: %v", err)

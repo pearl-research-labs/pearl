@@ -432,13 +432,9 @@ func testLeftoverScope(t *testing.T, v legacyScopeVariant) {
 			fmt.Sprintf("%d address row(s)", v.addrRows))
 	}
 
-	// Only the BIP0086 scope can be fetched.
-	sm, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(t, err)
+	// The manager loads the BIP0086 scope only.
+	sm := mgr.ScopedKeyManager()
 	require.Equal(t, KeyScopeBIP0086, sm.Scope())
-	_, err = mgr.FetchScopedKeyManager(scope)
-	require.True(t, IsError(err, ErrScopeNotFound), "FetchScopedKeyManager: %v", err)
-	require.EqualError(t, err, "scope m/222'/808276' not found")
 
 	// Unlocking decrypts the BIP0086 accounts only.
 	updateNS(t, db, func(ns walletdb.ReadWriteBucket) error { return mgr.Unlock(ns, privPassphrase) })
@@ -586,28 +582,14 @@ func TestOpenWithoutBIP0086Scope(t *testing.T) {
 	require.EqualError(t, err, "scope m/86'/808276' not found")
 }
 
-// TestFetchScopedKeyManager checks that the manager returns its scoped manager for the BIP0086 scope only.
-func TestFetchScopedKeyManager(t *testing.T) {
+// TestScopedKeyManager checks that the manager returns the same scoped manager, for the BIP0086 scope, every time.
+func TestScopedKeyManager(t *testing.T) {
 	t.Parallel()
 
 	teardown, _, mgr := setupManager(t)
 	defer teardown()
 
-	sm, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(t, err)
+	sm := mgr.ScopedKeyManager()
 	require.Equal(t, KeyScopeBIP0086, sm.Scope())
-	again, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(t, err)
-	require.Same(t, sm, again)
-
-	for _, scope := range []KeyScope{
-		legacyScope(),
-		{Purpose: 86, Coin: 1},
-		{Purpose: 44, Coin: KeyScopeBIP0086.Coin},
-	} {
-		got, err := mgr.FetchScopedKeyManager(scope)
-		require.Nil(t, got)
-		require.True(t, IsError(err, ErrScopeNotFound), "scope %v: %v", scope, err)
-		require.EqualError(t, err, fmt.Sprintf("scope %v not found", scope))
-	}
+	require.Same(t, sm, mgr.ScopedKeyManager())
 }

@@ -11,7 +11,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/require"
 )
@@ -49,9 +48,8 @@ func disconnectedRPCClient(t *testing.T) *chain.RPCClient {
 // pearld connection is down, and that a new one is refused, and not created, once the current one has been used.
 func TestCurrentAddressWhilePearldDisconnected(t *testing.T) {
 	w, _ := testWallet(t)
-	scope := waddrmgr.KeyScopeBIP0086
 
-	current, err := w.CurrentAddress(0, scope)
+	current, err := w.CurrentAddress(0)
 	require.NoError(t, err)
 
 	w.chainClientLock.Lock()
@@ -67,7 +65,7 @@ func TestCurrentAddressWhilePearldDisconnected(t *testing.T) {
 		t.Helper()
 		done := make(chan result, 1)
 		go func() {
-			addr, err := w.CurrentAddress(0, scope)
+			addr, err := w.CurrentAddress(0)
 			done <- result{addr, err}
 		}()
 		select {
@@ -86,11 +84,7 @@ func TestCurrentAddressWhilePearldDisconnected(t *testing.T) {
 	lastExternal := func() string {
 		var last string
 		err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-			manager, err := w.Manager.FetchScopedKeyManager(scope)
-			if err != nil {
-				return err
-			}
-			maddr, err := manager.LastExternalAddress(tx.ReadBucket(waddrmgrNamespaceKey), 0)
+			maddr, err := w.Manager.ScopedKeyManager().LastExternalAddress(tx.ReadBucket(waddrmgrNamespaceKey), 0)
 			if err != nil {
 				return err
 			}

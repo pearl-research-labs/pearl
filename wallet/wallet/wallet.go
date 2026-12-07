@@ -765,11 +765,8 @@ func (w *Wallet) recovery(chainClient chain.Interface, birthdayBlock *waddrmgr.B
 	// Recovery covers the BIP0086 key scope, the only scope the address
 	// manager loads. In the event that this recovery is being resumed, we
 	// will need to repopulate all found addresses from the database.
-	scopedMgr, err := w.Manager.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0086)
-	if err != nil {
-		return err
-	}
-	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+	scopedMgr := w.Manager.ScopedKeyManager()
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txMgrNS := tx.ReadBucket(wtxmgrNamespaceKey)
 		credits, err := w.TxStore.UnspentOutputs(txMgrNS)
 		if err != nil {
@@ -1522,20 +1519,16 @@ func (w *Wallet) CalculateAccountBalances(account uint32, confirms int32) (Balan
 	return bals, err
 }
 
-// CurrentAddress gets the most recently requested payment address
-// from a wallet for a particular key-chain scope.  If the address has already
-// been used (there is at least one transaction spending to it in the
-// blockchain or pearld mempool), the next chained address is returned.
-func (w *Wallet) CurrentAddress(account uint32, scope waddrmgr.KeyScope) (btcutil.Address, error) {
+// CurrentAddress gets the most recently requested payment address of an account. If the address has already been
+// used (there is at least one transaction spending to it in the blockchain or pearld mempool), the next chained
+// address is returned.
+func (w *Wallet) CurrentAddress(account uint32) (btcutil.Address, error) {
 	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return nil, err
 	}
 
-	manager, err := w.Manager.FetchScopedKeyManager(scope)
-	if err != nil {
-		return nil, err
-	}
+	manager := w.Manager.ScopedKeyManager()
 
 	// The address manager uses OnCommit on the walletdb tx to update the
 	// in-memory state of the account state. But because the commit happens
@@ -1561,7 +1554,7 @@ func (w *Wallet) CurrentAddress(account uint32, scope waddrmgr.KeyScope) (btcuti
 			}
 			created = true
 			var err error
-			addr, err = w.newAddress(addrmgrNs, account, scope)
+			addr, err = w.newAddress(addrmgrNs, account)
 			return err
 		}
 
@@ -1643,16 +1636,12 @@ func (w *Wallet) AddressInfo(a btcutil.Address) (waddrmgr.ManagedAddress, error)
 	return managedAddress, err
 }
 
-// AccountNumber returns the account number for an account name under a
-// particular key scope.
-func (w *Wallet) AccountNumber(scope waddrmgr.KeyScope, accountName string) (uint32, error) {
-	manager, err := w.Manager.FetchScopedKeyManager(scope)
-	if err != nil {
-		return 0, err
-	}
+// AccountNumber returns the account number for an account name.
+func (w *Wallet) AccountNumber(accountName string) (uint32, error) {
+	manager := w.Manager.ScopedKeyManager()
 
 	var account uint32
-	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		var err error
 		account, err = manager.LookupAccount(addrmgrNs, accountName)
@@ -1662,14 +1651,11 @@ func (w *Wallet) AccountNumber(scope waddrmgr.KeyScope, accountName string) (uin
 }
 
 // AccountName returns the name of an account.
-func (w *Wallet) AccountName(scope waddrmgr.KeyScope, accountNumber uint32) (string, error) {
-	manager, err := w.Manager.FetchScopedKeyManager(scope)
-	if err != nil {
-		return "", err
-	}
+func (w *Wallet) AccountName(accountNumber uint32) (string, error) {
+	manager := w.Manager.ScopedKeyManager()
 
 	var accountName string
-	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		var err error
 		accountName, err = manager.AccountName(addrmgrNs, accountNumber)
@@ -1679,11 +1665,8 @@ func (w *Wallet) AccountName(scope waddrmgr.KeyScope, accountNumber uint32) (str
 }
 
 // RenameAccount sets the name for an account number to newName.
-func (w *Wallet) RenameAccount(scope waddrmgr.KeyScope, account uint32, newName string) error {
-	manager, err := w.Manager.FetchScopedKeyManager(scope)
-	if err != nil {
-		return err
-	}
+func (w *Wallet) RenameAccount(account uint32, newName string) error {
+	manager := w.Manager.ScopedKeyManager()
 
 	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
@@ -1696,14 +1679,11 @@ func (w *Wallet) RenameAccount(scope waddrmgr.KeyScope, account uint32, newName 
 // restoring, new accounts may not be created when all of the previous 100
 // accounts have no transaction history (this is a deviation from the BIP0044
 // spec, which allows no unused account gaps).
-func (w *Wallet) NextAccount(scope waddrmgr.KeyScope, name string) (uint32, error) {
-	manager, err := w.Manager.FetchScopedKeyManager(scope)
-	if err != nil {
-		return 0, err
-	}
+func (w *Wallet) NextAccount(name string) (uint32, error) {
+	manager := w.Manager.ScopedKeyManager()
 
 	var account uint32
-	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		var err error
 		account, err = manager.NewAccount(addrmgrNs, name)
@@ -2002,14 +1982,11 @@ type AccountBalanceResult struct {
 // AccountBalances returns all accounts in the wallet and their balances.
 // Balances are determined by excluding transactions that have not met
 // requiredConfs confirmations.
-func (w *Wallet) AccountBalances(scope waddrmgr.KeyScope, requiredConfs int32) ([]AccountBalanceResult, error) {
-	manager, err := w.Manager.FetchScopedKeyManager(scope)
-	if err != nil {
-		return nil, err
-	}
+func (w *Wallet) AccountBalances(requiredConfs int32) ([]AccountBalanceResult, error) {
+	manager := w.Manager.ScopedKeyManager()
 
 	var results []AccountBalanceResult
-	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 
@@ -2364,7 +2341,7 @@ func (w *Wallet) SortedActivePaymentAddresses() ([]string, error) {
 }
 
 // NewAddress returns the next external chained address for a wallet.
-func (w *Wallet) NewAddress(account uint32, scope waddrmgr.KeyScope) (btcutil.Address, error) {
+func (w *Wallet) NewAddress(account uint32) (btcutil.Address, error) {
 	chainClient, err := w.requireConnectedChainClient()
 	if err != nil {
 		return nil, err
@@ -2383,7 +2360,7 @@ func (w *Wallet) NewAddress(account uint32, scope waddrmgr.KeyScope) (btcutil.Ad
 	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		var err error
-		addr, err = w.newAddress(addrmgrNs, account, scope)
+		addr, err = w.newAddress(addrmgrNs, account)
 		return err
 	})
 	if err != nil {
@@ -2404,15 +2381,8 @@ func (w *Wallet) NewAddress(account uint32, scope waddrmgr.KeyScope) (btcutil.Ad
 // NOTE: This method requires the caller to use the backend's NotifyReceived
 // method in order to detect when an on-chain transaction pays to the address
 // being created.
-func (w *Wallet) newAddress(addrmgrNs walletdb.ReadWriteBucket, account uint32,
-	scope waddrmgr.KeyScope) (btcutil.Address, error) {
-
-	manager, err := w.Manager.FetchScopedKeyManager(scope)
-	if err != nil {
-		return nil, err
-	}
-
-	addrs, err := manager.NextExternalAddresses(addrmgrNs, account, 1)
+func (w *Wallet) newAddress(addrmgrNs walletdb.ReadWriteBucket, account uint32) (btcutil.Address, error) {
+	addrs, err := w.Manager.ScopedKeyManager().NextExternalAddresses(addrmgrNs, account, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -2421,9 +2391,7 @@ func (w *Wallet) newAddress(addrmgrNs walletdb.ReadWriteBucket, account uint32,
 }
 
 // NewChangeAddress returns a new change address for a wallet.
-func (w *Wallet) NewChangeAddress(account uint32,
-	scope waddrmgr.KeyScope) (btcutil.Address, error) {
-
+func (w *Wallet) NewChangeAddress(account uint32) (btcutil.Address, error) {
 	chainClient, err := w.requireConnectedChainClient()
 	if err != nil {
 		return nil, err
@@ -2442,7 +2410,7 @@ func (w *Wallet) NewChangeAddress(account uint32,
 	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		var err error
-		addr, err = w.newChangeAddress(addrmgrNs, account, scope)
+		addr, err = w.newChangeAddress(addrmgrNs, account)
 		return err
 	})
 	if err != nil {
@@ -2463,15 +2431,8 @@ func (w *Wallet) NewChangeAddress(account uint32,
 // NOTE: This method requires the caller to use the backend's NotifyReceived
 // method in order to detect when an on-chain transaction pays to the address
 // being created.
-func (w *Wallet) newChangeAddress(addrmgrNs walletdb.ReadWriteBucket,
-	account uint32, scope waddrmgr.KeyScope) (btcutil.Address, error) {
-
-	manager, err := w.Manager.FetchScopedKeyManager(scope)
-	if err != nil {
-		return nil, err
-	}
-
-	addrs, err := manager.NextInternalAddresses(addrmgrNs, account, 1)
+func (w *Wallet) newChangeAddress(addrmgrNs walletdb.ReadWriteBucket, account uint32) (btcutil.Address, error) {
+	addrs, err := w.Manager.ScopedKeyManager().NextInternalAddresses(addrmgrNs, account, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -2516,16 +2477,11 @@ type AccountTotalReceivedResult struct {
 
 // TotalReceivedForAccounts iterates through a wallet's transaction history,
 // returning the total amount received for all accounts.
-func (w *Wallet) TotalReceivedForAccounts(scope waddrmgr.KeyScope,
-	minConf int32) ([]AccountTotalReceivedResult, error) {
-
-	manager, err := w.Manager.FetchScopedKeyManager(scope)
-	if err != nil {
-		return nil, err
-	}
+func (w *Wallet) TotalReceivedForAccounts(minConf int32) ([]AccountTotalReceivedResult, error) {
+	manager := w.Manager.ScopedKeyManager()
 
 	var results []AccountTotalReceivedResult
-	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 

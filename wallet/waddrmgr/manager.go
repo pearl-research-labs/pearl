@@ -359,16 +359,11 @@ func (m *Manager) Close() {
 	m.closed = true
 }
 
-// FetchScopedKeyManager returns the scoped manager of the BIP0086 key scope. For any other scope it returns a nil
-// manager and an error with the ErrScopeNotFound code.
-func (m *Manager) FetchScopedKeyManager(scope KeyScope) (*ScopedKeyManager, error) {
+// ScopedKeyManager returns the scoped manager of the BIP0086 key scope, the only scope the manager loads.
+func (m *Manager) ScopedKeyManager() *ScopedKeyManager {
 	// scopedManager is set at wallet open/create time and does not change during normal operation, so no lock is
 	// needed.
-	if scope != m.scopedManager.scope {
-		return nil, errScopeNotFound(scope)
-	}
-
-	return m.scopedManager, nil
+	return m.scopedManager
 }
 
 // errScopeNotFound returns the error for a key scope the manager does not load.

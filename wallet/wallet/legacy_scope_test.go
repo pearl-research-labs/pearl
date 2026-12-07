@@ -199,21 +199,20 @@ func TestV115SimnetWallet(t *testing.T) {
 	// Accounts.
 	accounts := map[string]uint32{"default": 0, "second": 1, "renamed": 2}
 	for name, number := range accounts {
-		got, err := w.AccountNumber(scope, name)
+		got, err := w.AccountNumber(name)
 		require.NoError(t, err)
 		require.Equal(t, number, got)
-		gotName, err := w.AccountName(scope, number)
+		gotName, err := w.AccountName(number)
 		require.NoError(t, err)
 		require.Equal(t, name, gotName)
 	}
 	for _, name := range []string{"third", waddrmgr.ImportedAddrAccountName} {
-		_, err := w.AccountNumber(scope, name)
+		_, err := w.AccountNumber(name)
 		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound), "AccountNumber %s: %v", name, err)
 	}
-	_, err = w.AccountName(scope, 3)
+	_, err = w.AccountName(3)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound), "AccountName 3: %v", err)
-	_, err = w.AccountNumber(v115LegacyScope, "default")
-	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound), "AccountNumber in the legacy scope: %v", err)
+	require.Equal(t, scope, w.Manager.ScopedKeyManager().Scope())
 
 	// Addresses, including the ones created as committing to purpose-222 keys, which v1.1.5 stored in the BIP0086
 	// scope.
@@ -233,7 +232,7 @@ func TestV115SimnetWallet(t *testing.T) {
 	}
 
 	// Balances with one confirmation, as listaccounts gives them.
-	balances, err := w.AccountBalances(scope, 1)
+	balances, err := w.AccountBalances(1)
 	require.NoError(t, err)
 	gotBalances := make(map[string]float64)
 	for _, b := range balances {
@@ -248,12 +247,12 @@ func TestV115SimnetWallet(t *testing.T) {
 
 	// New addresses in each account.
 	for _, account := range accounts {
-		addr, err := w.NewAddress(account, scope)
+		addr, err := w.NewAddress(account)
 		require.NoError(t, err)
 		got, err := w.AccountOfAddress(addr)
 		require.NoError(t, err)
 		require.Equal(t, account, got)
-		change, err := w.NewChangeAddress(account, scope)
+		change, err := w.NewChangeAddress(account)
 		require.NoError(t, err)
 		got, err = w.AccountOfAddress(change)
 		require.NoError(t, err)
@@ -305,8 +304,7 @@ func TestRecoveryIgnoresLeftoverScope(t *testing.T) {
 			}
 			require.NoError(t, w.Unlock([]byte(v115PrivPassphrase), time.Minute))
 
-			scopedMgr, err := w.Manager.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0086)
-			require.NoError(t, err)
+			scopedMgr := w.Manager.ScopedKeyManager()
 			var props *waddrmgr.AccountProperties
 			err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 				var err error

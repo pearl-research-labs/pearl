@@ -65,12 +65,11 @@ func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 
 	w, _ := testWallet(t)
 
-	scopedMgr, err := w.Manager.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0086)
-	require.NoError(t, err)
+	scopedMgr := w.Manager.ScopedKeyManager()
 
 	const foundIndex = 5
 	var foundAddr waddrmgr.ManagedAddress
-	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		var err error
 		foundAddr, err = scopedMgr.DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), externalKeyPath(foundIndex))
 		return err
@@ -129,10 +128,7 @@ func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 		}
 		defer mgr.Close()
 
-		reopened, err := mgr.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0086)
-		if err != nil {
-			return err
-		}
+		reopened := mgr.ScopedKeyManager()
 		props, err := reopened.AccountProperties(ns, waddrmgr.DefaultAccountNum)
 		if err != nil {
 			return err

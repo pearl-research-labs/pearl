@@ -111,8 +111,7 @@ func TestImportedKeysIgnored(t *testing.T) {
 	addr, err := btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), mgr.ChainParams())
 	require.NoError(t, err)
 
-	scopedMgr, err := mgr.FetchScopedKeyManager(scope)
-	require.NoError(t, err)
+	scopedMgr := mgr.ScopedKeyManager()
 
 	before := dumpNamespace(t, db)
 

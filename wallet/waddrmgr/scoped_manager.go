@@ -120,15 +120,13 @@ func InitKeyScopes(coinType uint32) {
 // manager will handle the cointype key for a particular key scope
 // KeyManagerRoot is the interface through which ScopedKeyManager accesses
 // the root Manager. It exposes only what is needed: lock state queries,
-// crypto keys for encryption/decryption, chain parameters, and sibling scope
-// lookup. This prevents ScopedKeyManager from directly accessing Manager's
-// mutex or internal fields.
+// crypto keys for encryption/decryption, and chain parameters. This prevents
+// ScopedKeyManager from directly accessing Manager's mutex or internal fields.
 type KeyManagerRoot interface {
 	IsLocked() bool
 	ChainParams() *chaincfg.Params
 	CryptoKeyPub() EncryptorDecryptor
 	CryptoKeyPriv() EncryptorDecryptor
-	FetchScopedKeyManager(scope KeyScope) (*ScopedKeyManager, error)
 }
 
 // (m/purpose'/cointype'). This abstraction allows higher-level applications

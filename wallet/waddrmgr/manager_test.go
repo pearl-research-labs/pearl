@@ -1116,10 +1116,7 @@ func testManagerCase(t *testing.T, caseName string,
 		return
 	}
 
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	if err != nil {
-		t.Fatalf("(%s) unable to fetch default scope: %v", caseName, err)
-	}
+	scopedMgr := mgr.ScopedKeyManager()
 
 	// Run all of the manager API tests in create mode and close the
 	// manager after they've completed
@@ -1148,10 +1145,7 @@ func testManagerCase(t *testing.T, caseName string,
 	}
 	defer mgr.Close()
 
-	scopedMgr, err = mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	if err != nil {
-		t.Fatalf("(%s) unable to fetch default scope: %v", caseName, err)
-	}
+	scopedMgr = mgr.ScopedKeyManager()
 	tc := &testContext{
 		t:               t,
 		caseName:        caseName,
@@ -1277,10 +1271,7 @@ func TestTaprootPubKeyDerivation(t *testing.T) {
 
 	// Now that we have the manager created, we'll fetch one of the default
 	// scopes for usage within this test.
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(
-		t, err, "unable to fetch scope %v: %v", KeyScopeBIP0086, err,
-	)
+	scopedMgr := mgr.ScopedKeyManager()
 
 	externalPath := DerivationPath{
 		InternalAccount: 0,
@@ -1463,11 +1454,7 @@ func TestManagedAddressValidation(t *testing.T) {
 				scope)
 
 			t.Run(testName, func(t *testing.T) {
-				scopedMgr, err := mgr.FetchScopedKeyManager(scope)
-				require.NoError(
-					t, err, "unable to fetch scope %v: %v",
-					scope, err,
-				)
+				scopedMgr := mgr.ScopedKeyManager()
 
 				var addr ManagedAddress
 
@@ -1515,11 +1502,10 @@ func TestPrivKeyCreatedWhileLocked(t *testing.T) {
 	teardown, db, mgr := setupManager(t)
 	defer teardown()
 
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(t, err)
+	scopedMgr := mgr.ScopedKeyManager()
 
 	var addr *managedAddress
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		addrs, err := scopedMgr.NextExternalAddresses(ns, DefaultAccountNum, 1)
 		if err != nil {
@@ -1582,8 +1568,7 @@ func TestLockUnlockRace(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(t, err)
+	scopedMgr := mgr.ScopedKeyManager()
 
 	const iterations = 50
 
@@ -1632,8 +1617,7 @@ func TestExtendAddressesUnlocked(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-	require.NoError(t, err)
+	scopedMgr := mgr.ScopedKeyManager()
 
 	t.Run("default account", func(t *testing.T) {
 		want := expectedExternalAddrs[1]
@@ -1735,8 +1719,7 @@ func TestChangePassphraseReopen(t *testing.T) {
 			addr, err := btcutil.DecodeAddress(want.address, &chaincfg.MainNetParams)
 			require.NoError(t, err)
 
-			scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-			require.NoError(t, err)
+			scopedMgr := mgr.ScopedKeyManager()
 
 			var privKey *btcec.PrivateKey
 			err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
@@ -1871,10 +1854,7 @@ func TestLoadAccountWithoutPrivKey(t *testing.T) {
 			return err
 		}
 		defer mgr.Close()
-		scopedMgr, err := mgr.FetchScopedKeyManager(KeyScopeBIP0086)
-		if err != nil {
-			return err
-		}
+		scopedMgr := mgr.ScopedKeyManager()
 
 		_, err = scopedMgr.AccountProperties(ns, DefaultAccountNum)
 		require.True(t, IsError(err, ErrDatabase), "locked: unexpected error: %v", err)
