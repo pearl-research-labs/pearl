@@ -63,17 +63,6 @@ type KeyScope struct {
 	Coin uint32
 }
 
-// ScopedIndex is a tuple of KeyScope and child Index. This is used to compactly
-// identify a particular child key, when the account and branch can be inferred
-// from context.
-type ScopedIndex struct {
-	// Scope is the BIP44 account' used to derive the child key.
-	Scope KeyScope
-
-	// Index is the BIP44 address_index used to derive the child key.
-	Index uint32
-}
-
 // String returns a human readable version describing the keypath encapsulated
 // by the target key scope.
 func (k KeyScope) String() string {
@@ -102,15 +91,9 @@ var (
 		Coin:    chaincfg.HDCoinTypePearl,
 	}
 
-	// DefaultKeyScopes is the set of default key scopes that will be
-	// created by the root manager upon initial creation.
-	DefaultKeyScopes = []KeyScope{
-		KeyScopeBIP0086,
-	}
-
-	// ScopeAddrMap is a map from the default key scopes to the scope
-	// address schema for each scope type. This will be consulted during
-	// the initial creation of the root key manager.
+	// ScopeAddrMap is a map from the BIP0086 key scope to its address
+	// schema. This will be consulted during the initial creation of the
+	// root key manager.
 	ScopeAddrMap = map[KeyScope]ScopeAddrSchema{
 		KeyScopeBIP0086: {
 			ExternalAddrType: TaprootPubKey,
@@ -127,22 +110,9 @@ var (
 // coin=808276 for mainnet (matching "m/86'/808276'/0'/0/0").
 func InitKeyScopes(coinType uint32) {
 	KeyScopeBIP0086 = KeyScope{Purpose: 86, Coin: coinType}
-	DefaultKeyScopes = []KeyScope{KeyScopeBIP0086}
 	ScopeAddrMap = map[KeyScope]ScopeAddrSchema{
 		KeyScopeBIP0086: {ExternalAddrType: TaprootPubKey, InternalAddrType: TaprootPubKey},
 	}
-}
-
-// IsDefaultScope return true if the given scope belongs to the list of default
-// scopes.
-func IsDefaultScope(scope KeyScope) bool {
-	for _, defaultScope := range DefaultKeyScopes {
-		if defaultScope == scope {
-			return true
-		}
-	}
-
-	return false
 }
 
 // ScopedKeyManager is a sub key manager under the main root key manager. The
@@ -1324,33 +1294,6 @@ func (s *ScopedKeyManager) ForEachActiveAddress(ns walletdb.ReadBucket,
 
 	err := forEachActiveAddress(ns, &s.scope, addrFn)
 	if err != nil {
-		return maybeConvertDbError(err)
-	}
-
-	return nil
-}
-
-// ForEachInternalActiveAddress invokes the given closure on each _internal_
-// active address belonging to the scoped key manager, breaking early on error.
-func (s *ScopedKeyManager) ForEachInternalActiveAddress(ns walletdb.ReadBucket,
-	fn func(addr btcutil.Address) error) error {
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	addrFn := func(rowInterface interface{}) error {
-		managedAddr, err := s.rowInterfaceToManaged(ns, rowInterface)
-		if err != nil {
-			return err
-		}
-		// Skip any non-internal branch addresses.
-		if !managedAddr.Internal() {
-			return nil
-		}
-		return fn(managedAddr.Address())
-	}
-
-	if err := forEachActiveAddress(ns, &s.scope, addrFn); err != nil {
 		return maybeConvertDbError(err)
 	}
 

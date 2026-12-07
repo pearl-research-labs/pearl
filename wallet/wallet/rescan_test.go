@@ -423,7 +423,7 @@ func relevantActiveAddresses(t *testing.T, w *Wallet) []string {
 	var addrs []string
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		return w.Manager.ForEachRelevantActiveAddress(ns, func(addr btcutil.Address) error {
+		return w.Manager.ForEachActiveAddress(ns, func(addr btcutil.Address) error {
 			addrs = append(addrs, addr.EncodeAddress())
 			return nil
 		})

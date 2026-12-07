@@ -325,7 +325,7 @@ func (w *Wallet) activeData(dbtx walletdb.ReadWriteTx) ([]btcutil.Address, []wtx
 	txmgrNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
 
 	var addrs []btcutil.Address
-	err := w.Manager.ForEachRelevantActiveAddress(
+	err := w.Manager.ForEachActiveAddress(
 		addrmgrNs, func(addr btcutil.Address) error {
 			addrs = append(addrs, addr)
 			return nil
@@ -762,23 +762,21 @@ func (w *Wallet) recovery(chainClient chain.Interface, birthdayBlock *waddrmgr.B
 		w.recoveryWindow, recoveryBatchSize, w.chainParams,
 	)
 
-	// In the event that this recovery is being resumed, we will need to
-	// repopulate all found addresses from the database. Ideally, for basic
-	// recovery, we would only do so for the default scopes, but due to a
-	// bug in which the wallet would create change addresses outside of the
-	// default scopes, it's necessary to attempt all registered key scopes.
-	scopedMgrs := make(map[waddrmgr.KeyScope]*waddrmgr.ScopedKeyManager)
-	for _, scopedMgr := range w.Manager.ActiveScopedKeyManagers() {
-		scopedMgrs[scopedMgr.Scope()] = scopedMgr
+	// Recovery covers the BIP0086 key scope, the only scope the address
+	// manager loads. In the event that this recovery is being resumed, we
+	// will need to repopulate all found addresses from the database.
+	scopedMgr, err := w.Manager.FetchScopedKeyManager(waddrmgr.KeyScopeBIP0086)
+	if err != nil {
+		return err
 	}
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txMgrNS := tx.ReadBucket(wtxmgrNamespaceKey)
 		credits, err := w.TxStore.UnspentOutputs(txMgrNS)
 		if err != nil {
 			return err
 		}
 		addrMgrNS := tx.ReadBucket(waddrmgrNamespaceKey)
-		return recoveryMgr.Resurrect(addrMgrNS, scopedMgrs, credits)
+		return recoveryMgr.Resurrect(addrMgrNS, scopedMgr, credits)
 	})
 	if err != nil {
 		return err
@@ -840,7 +838,7 @@ func (w *Wallet) recovery(chainClient chain.Interface, birthdayBlock *waddrmgr.B
 				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 				if err := w.recoverScopedAddresses(
 					chainClient, tx, ns, recoveryBatch,
-					recoveryMgr.State(), scopedMgrs,
+					recoveryMgr.State(), scopedMgr,
 				); err != nil {
 					return err
 				}
@@ -896,7 +894,7 @@ func (w *Wallet) recoverScopedAddresses(
 	ns walletdb.ReadWriteBucket,
 	batch []wtxmgr.BlockMeta,
 	recoveryState *RecoveryState,
-	scopedMgrs map[waddrmgr.KeyScope]*waddrmgr.ScopedKeyManager) error {
+	scopedMgr *waddrmgr.ScopedKeyManager) error {
 
 	// If there are no blocks in the batch, we are done.
 	if len(batch) == 0 {
@@ -906,19 +904,16 @@ func (w *Wallet) recoverScopedAddresses(
 	log.Infof("Scanning %d blocks for recoverable addresses", len(batch))
 
 expandHorizons:
-	for scope, scopedMgr := range scopedMgrs {
-		scopeState := recoveryState.StateForScope(scope)
-		err := expandScopeHorizons(ns, scopedMgr, scopeState)
-		if err != nil {
-			return err
-		}
+	err := expandScopeHorizons(ns, scopedMgr, recoveryState)
+	if err != nil {
+		return err
 	}
 
 	// With the internal and external horizons properly expanded, we now
 	// construct the filter blocks request. The request includes the range
-	// of blocks we intend to scan, in addition to the scope-index -> addr
-	// map for all internal and external branches.
-	filterReq := newFilterBlocksRequest(batch, scopedMgrs, recoveryState)
+	// of blocks we intend to scan, in addition to the index -> addr
+	// map for the internal and external branches.
+	filterReq := newFilterBlocksRequest(batch, recoveryState)
 
 	// Initiate the filter blocks request using our chain backend. If an
 	// error occurs, we are unable to proceed with the recovery.
@@ -947,7 +942,7 @@ expandHorizons:
 	// last-found index of either will result in the horizons being expanded
 	// upon the next iteration. Any found addresses are also marked used
 	// using the scoped key manager.
-	err = extendFoundAddresses(ns, filterResp, scopedMgrs, recoveryState)
+	err = extendFoundAddresses(ns, filterResp, scopedMgr, recoveryState)
 	if err != nil {
 		return err
 	}
@@ -989,15 +984,15 @@ expandHorizons:
 	return nil
 }
 
-// expandScopeHorizons ensures that the ScopeRecoveryState has an adequately
+// expandScopeHorizons ensures that the RecoveryState has an adequately
 // sized look ahead for both its internal and external branches. The keys
-// derived here are added to the scope's recovery state, but do not affect the
+// derived here are added to the recovery state, but do not affect the
 // persistent state of the wallet. If any invalid child keys are detected, the
 // horizon will be properly extended such that our lookahead always includes the
 // proper number of valid child keys.
 func expandScopeHorizons(ns walletdb.ReadBucket,
 	scopedMgr *waddrmgr.ScopedKeyManager,
-	scopeState *ScopeRecoveryState) error {
+	scopeState *RecoveryState) error {
 
 	// Compute the current external horizon and the number of addresses we
 	// must derive to ensure we maintain a sufficient recovery window for
@@ -1083,36 +1078,24 @@ func internalKeyPath(index uint32) waddrmgr.DerivationPath {
 }
 
 // newFilterBlocksRequest constructs FilterBlocksRequests using our current
-// block range, scoped managers, and recovery state.
+// block range and recovery state.
 func newFilterBlocksRequest(batch []wtxmgr.BlockMeta,
-	scopedMgrs map[waddrmgr.KeyScope]*waddrmgr.ScopedKeyManager,
 	recoveryState *RecoveryState) *chain.FilterBlocksRequest {
 
 	filterReq := &chain.FilterBlocksRequest{
 		Blocks:           batch,
-		ExternalAddrs:    make(map[waddrmgr.ScopedIndex]btcutil.Address),
-		InternalAddrs:    make(map[waddrmgr.ScopedIndex]btcutil.Address),
+		ExternalAddrs:    make(map[uint32]btcutil.Address),
+		InternalAddrs:    make(map[uint32]btcutil.Address),
 		WatchedOutPoints: recoveryState.WatchedOutPoints(),
 	}
 
-	// Populate the external and internal addresses by merging the addresses
-	// sets belong to all currently tracked scopes.
-	for scope := range scopedMgrs {
-		scopeState := recoveryState.StateForScope(scope)
-		for index, addr := range scopeState.ExternalBranch.Addrs() {
-			scopedIndex := waddrmgr.ScopedIndex{
-				Scope: scope,
-				Index: index,
-			}
-			filterReq.ExternalAddrs[scopedIndex] = addr
-		}
-		for index, addr := range scopeState.InternalBranch.Addrs() {
-			scopedIndex := waddrmgr.ScopedIndex{
-				Scope: scope,
-				Index: index,
-			}
-			filterReq.InternalAddrs[scopedIndex] = addr
-		}
+	// Populate the external and internal addresses from the addresses
+	// derived for each branch.
+	for index, addr := range recoveryState.ExternalBranch.Addrs() {
+		filterReq.ExternalAddrs[index] = addr
+	}
+	for index, addr := range recoveryState.InternalBranch.Addrs() {
+		filterReq.InternalAddrs[index] = addr
 	}
 
 	return filterReq
@@ -1123,27 +1106,23 @@ func newFilterBlocksRequest(batch []wtxmgr.BlockMeta,
 // match the highest found child index for each branch.
 func extendFoundAddresses(ns walletdb.ReadWriteBucket,
 	filterResp *chain.FilterBlocksResponse,
-	scopedMgrs map[waddrmgr.KeyScope]*waddrmgr.ScopedKeyManager,
+	scopedMgr *waddrmgr.ScopedKeyManager,
 	recoveryState *RecoveryState) error {
 
 	// Mark all recovered external addresses as used. This will be done only
-	// for scopes that reported a non-zero number of external addresses in
-	// this block.
-	for scope, indexes := range filterResp.FoundExternalAddrs {
-		// First, report all external child indexes found for this
-		// scope. This ensures that the external last-found index will
-		// be updated to include the maximum child index seen thus far.
-		scopeState := recoveryState.StateForScope(scope)
+	// if a non-zero number of external addresses were found in this block.
+	if indexes := filterResp.FoundExternalAddrs; len(indexes) > 0 {
+		// First, report all external child indexes found. This ensures
+		// that the external last-found index will be updated to include
+		// the maximum child index seen thus far.
 		for index := range indexes {
-			scopeState.ExternalBranch.ReportFound(index)
+			recoveryState.ExternalBranch.ReportFound(index)
 		}
-
-		scopedMgr := scopedMgrs[scope]
 
 		// Now, with all found addresses reported, derive and extend all
 		// external addresses up to and including the current last found
-		// index for this scope.
-		exNextUnfound := scopeState.ExternalBranch.NextUnfound()
+		// index.
+		exNextUnfound := recoveryState.ExternalBranch.NextUnfound()
 
 		exLastFound := exNextUnfound
 		if exLastFound > 0 {
@@ -1157,11 +1136,10 @@ func extendFoundAddresses(ns walletdb.ReadWriteBucket,
 			return err
 		}
 
-		// Finally, with the scope's addresses extended, we mark used
-		// the external addresses that were found in the block and
-		// belong to this scope.
+		// Finally, with the addresses extended, we mark used the
+		// external addresses that were found in the block.
 		for index := range indexes {
-			addr := scopeState.ExternalBranch.GetAddr(index)
+			addr := recoveryState.ExternalBranch.GetAddr(index)
 			err := scopedMgr.MarkUsed(ns, addr)
 			if err != nil {
 				return err
@@ -1170,23 +1148,19 @@ func extendFoundAddresses(ns walletdb.ReadWriteBucket,
 	}
 
 	// Mark all recovered internal addresses as used. This will be done only
-	// for scopes that reported a non-zero number of internal addresses in
-	// this block.
-	for scope, indexes := range filterResp.FoundInternalAddrs {
-		// First, report all internal child indexes found for this
-		// scope. This ensures that the internal last-found index will
-		// be updated to include the maximum child index seen thus far.
-		scopeState := recoveryState.StateForScope(scope)
+	// if a non-zero number of internal addresses were found in this block.
+	if indexes := filterResp.FoundInternalAddrs; len(indexes) > 0 {
+		// First, report all internal child indexes found. This ensures
+		// that the internal last-found index will be updated to include
+		// the maximum child index seen thus far.
 		for index := range indexes {
-			scopeState.InternalBranch.ReportFound(index)
+			recoveryState.InternalBranch.ReportFound(index)
 		}
-
-		scopedMgr := scopedMgrs[scope]
 
 		// Now, with all found addresses reported, derive and extend all
 		// internal addresses up to and including the current last found
-		// index for this scope.
-		inNextUnfound := scopeState.InternalBranch.NextUnfound()
+		// index.
+		inNextUnfound := recoveryState.InternalBranch.NextUnfound()
 
 		inLastFound := inNextUnfound
 		if inLastFound > 0 {
@@ -1199,11 +1173,10 @@ func extendFoundAddresses(ns walletdb.ReadWriteBucket,
 			return err
 		}
 
-		// Finally, with the scope's addresses extended, we mark used
-		// the internal addresses that were found in the blockand belong
-		// to this scope.
+		// Finally, with the addresses extended, we mark used the
+		// internal addresses that were found in the block.
 		for index := range indexes {
-			addr := scopeState.InternalBranch.GetAddr(index)
+			addr := recoveryState.InternalBranch.GetAddr(index)
 			err := scopedMgr.MarkUsed(ns, addr)
 			if err != nil {
 				return err
@@ -1218,20 +1191,14 @@ func extendFoundAddresses(ns walletdb.ReadWriteBucket,
 // succeeded in finding relevant transactions.
 func logFilterBlocksResp(block wtxmgr.BlockMeta, resp *chain.FilterBlocksResponse) {
 	// Log the number of external addresses found in this block.
-	var nFoundExternal int
-	for _, indexes := range resp.FoundExternalAddrs {
-		nFoundExternal += len(indexes)
-	}
+	nFoundExternal := len(resp.FoundExternalAddrs)
 	if nFoundExternal > 0 {
 		log.Infof("Recovered %d external addrs at height=%d hash=%v",
 			nFoundExternal, block.Height, block.Hash)
 	}
 
 	// Log the number of internal addresses found in this block.
-	var nFoundInternal int
-	for _, indexes := range resp.FoundInternalAddrs {
-		nFoundInternal += len(indexes)
-	}
+	nFoundInternal := len(resp.FoundInternalAddrs)
 	if nFoundInternal > 0 {
 		log.Infof("Recovered %d internal addrs at height=%d hash=%v",
 			nFoundInternal, block.Height, block.Hash)

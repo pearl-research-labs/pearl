@@ -24,7 +24,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/require"
 )
@@ -135,9 +134,9 @@ func TestNeutrinoClientFilterBlocks(t *testing.T) {
 
 	extAddr, otherAddr := testTaprootAddr(t, 1), testTaprootAddr(t, 9)
 	extScript, otherScript := testPkScript(t, extAddr), testPkScript(t, otherAddr)
-	extIndex := waddrmgr.ScopedIndex{Scope: waddrmgr.KeyScopeBIP0086, Index: 4}
+	extIndex := uint32(4)
 
-	req := &FilterBlocksRequest{ExternalAddrs: map[waddrmgr.ScopedIndex]btcutil.Address{extIndex: extAddr}}
+	req := &FilterBlocksRequest{ExternalAddrs: map[uint32]btcutil.Address{extIndex: extAddr}}
 	for i := range 6 {
 		req.Blocks = append(req.Blocks, testBlockMeta(i))
 	}
@@ -164,8 +163,8 @@ func TestNeutrinoClientFilterBlocks(t *testing.T) {
 	require.Equal(t, &FilterBlocksResponse{
 		BatchIndex:         4,
 		BlockMeta:          b[4],
-		FoundExternalAddrs: map[waddrmgr.KeyScope]map[uint32]struct{}{extIndex.Scope: {extIndex.Index: {}}},
-		FoundInternalAddrs: map[waddrmgr.KeyScope]map[uint32]struct{}{},
+		FoundExternalAddrs: map[uint32]struct{}{extIndex: {}},
+		FoundInternalAddrs: map[uint32]struct{}{},
 		FoundOutPoints:     map[wire.OutPoint]btcutil.Address{{Hash: extTx.TxHash(), Index: 0}: extAddr},
 		RelevantTxns:       []*wire.MsgTx{extTx},
 	}, resp)
@@ -181,7 +180,7 @@ func TestNeutrinoClientFilterBlocksNoMatch(t *testing.T) {
 	otherScript := testPkScript(t, testTaprootAddr(t, 9))
 	req := &FilterBlocksRequest{
 		Blocks:        []wtxmgr.BlockMeta{testBlockMeta(0), testBlockMeta(1)},
-		ExternalAddrs: map[waddrmgr.ScopedIndex]btcutil.Address{{Index: 1}: extAddr},
+		ExternalAddrs: map[uint32]btcutil.Address{1: extAddr},
 	}
 	cs := &filterChainService{filters: map[chainhash.Hash]*gcs.Filter{
 		req.Blocks[0].Hash: testFilter(t, req.Blocks[0].Hash, otherScript),
@@ -202,7 +201,7 @@ func TestNeutrinoClientFilterBlocksBlockError(t *testing.T) {
 	extScript := testPkScript(t, extAddr)
 	req := &FilterBlocksRequest{
 		Blocks:        []wtxmgr.BlockMeta{testBlockMeta(0), testBlockMeta(1)},
-		ExternalAddrs: map[waddrmgr.ScopedIndex]btcutil.Address{{Index: 1}: extAddr},
+		ExternalAddrs: map[uint32]btcutil.Address{1: extAddr},
 	}
 	errBlock := errors.New("block unavailable")
 	cs := &filterChainService{
@@ -249,7 +248,7 @@ func TestRPCClientFilterBlocks(t *testing.T) {
 
 	client := unconnectedRPCClient(t)
 	extAddr := testTaprootAddr(t, 1)
-	req := &FilterBlocksRequest{ExternalAddrs: map[waddrmgr.ScopedIndex]btcutil.Address{{Index: 1}: extAddr}}
+	req := &FilterBlocksRequest{ExternalAddrs: map[uint32]btcutil.Address{1: extAddr}}
 
 	resp, err := client.FilterBlocks(req)
 	require.NoError(t, err)
@@ -366,9 +365,9 @@ func TestRPCClientFilterBlocksAgainstServer(t *testing.T) {
 
 	extAddr, otherAddr := testTaprootAddr(t, 1), testTaprootAddr(t, 9)
 	extScript, otherScript := testPkScript(t, extAddr), testPkScript(t, otherAddr)
-	extIndex := waddrmgr.ScopedIndex{Scope: waddrmgr.KeyScopeBIP0086, Index: 4}
+	extIndex := uint32(4)
 
-	req := &FilterBlocksRequest{ExternalAddrs: map[waddrmgr.ScopedIndex]btcutil.Address{extIndex: extAddr}}
+	req := &FilterBlocksRequest{ExternalAddrs: map[uint32]btcutil.Address{extIndex: extAddr}}
 	for i := range 7 {
 		req.Blocks = append(req.Blocks, testBlockMeta(i))
 	}
@@ -401,8 +400,7 @@ func TestRPCClientFilterBlocksAgainstServer(t *testing.T) {
 	require.NotNil(t, resp)
 	require.Equal(t, uint32(5), resp.BatchIndex)
 	require.Equal(t, b[5], resp.BlockMeta)
-	require.Equal(t, map[waddrmgr.KeyScope]map[uint32]struct{}{extIndex.Scope: {extIndex.Index: {}}},
-		resp.FoundExternalAddrs)
+	require.Equal(t, map[uint32]struct{}{extIndex: {}}, resp.FoundExternalAddrs)
 	require.Empty(t, resp.FoundInternalAddrs)
 	require.Equal(t, map[wire.OutPoint]btcutil.Address{{Hash: extTx.TxHash(), Index: 0}: extAddr}, resp.FoundOutPoints)
 	require.Len(t, resp.RelevantTxns, 1)
@@ -425,7 +423,7 @@ func TestRPCClientFilterBlocksMalformedFilter(t *testing.T) {
 
 	req := &FilterBlocksRequest{
 		Blocks:        []wtxmgr.BlockMeta{testBlockMeta(0), testBlockMeta(1)},
-		ExternalAddrs: map[waddrmgr.ScopedIndex]btcutil.Address{{Index: 1}: testTaprootAddr(t, 1)},
+		ExternalAddrs: map[uint32]btcutil.Address{1: testTaprootAddr(t, 1)},
 	}
 	// The entry count announces eight bytes and is cut short.
 	server := &fakePearld{filters: map[chainhash.Hash][]byte{req.Blocks[0].Hash: {0xff, 0, 0, 0}}}

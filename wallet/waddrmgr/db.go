@@ -747,6 +747,30 @@ func forEachKeyScope(ns walletdb.ReadBucket, fn func(KeyScope) error) error {
 	})
 }
 
+// countScopeAddrRows returns the number of address rows in the address bucket of the passed scope. It returns zero if
+// the scope or its address bucket does not exist, and reads nothing else, so that it can be used on a scope whose
+// other contents are not valid.
+func countScopeAddrRows(ns walletdb.ReadBucket, scope *KeyScope) int {
+	scopedBucket, err := fetchReadScopeBucket(ns, scope)
+	if err != nil {
+		return 0
+	}
+	addrBucket := scopedBucket.NestedReadBucket(addrBucketName)
+	if addrBucket == nil {
+		return 0
+	}
+
+	var n int
+	_ = addrBucket.ForEach(func(k, v []byte) error {
+		// Skip buckets.
+		if v != nil {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
 // forEachAccount calls the given function with each account stored in the
 // manager, breaking early on error.
 func forEachAccount(ns walletdb.ReadBucket, scope *KeyScope,

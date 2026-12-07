@@ -264,9 +264,8 @@ var newCryptoKey = defaultNewCryptoKey
 type Manager struct {
 	mtx sync.RWMutex
 
-	// scopedManager is a mapping of scope of scoped manager, the manager
-	// itself loaded into memory.
-	scopedManagers map[KeyScope]*ScopedKeyManager
+	// scopedManager is the manager of the BIP0086 key scope, the only scope the manager loads.
+	scopedManager *ScopedKeyManager
 
 	syncStateMtx sync.RWMutex
 	syncState    syncState
@@ -320,10 +319,8 @@ func (m *Manager) lock() {
 	// state before we begin zeroing keys.
 	m.locked.Store(true)
 
-	// Zero private key material in each scoped manager under s.mtx.
-	for _, sm := range m.scopedManagers {
-		sm.Lock()
-	}
+	// Zero private key material in the scoped manager under s.mtx.
+	m.scopedManager.Lock()
 
 	// Zero manager-level crypto keys.
 	m.cryptoKeyPriv.Zero()
@@ -347,10 +344,8 @@ func (m *Manager) Close() {
 		return
 	}
 
-	for _, manager := range m.scopedManagers {
-		// Zero out the account keys (if any) of all sub key managers.
-		manager.Close()
-	}
+	// Zero out the account keys (if any) of the scoped manager.
+	m.scopedManager.Close()
 
 	// Attempt to clear private key material from memory.
 	if !m.IsLocked() {
@@ -364,34 +359,22 @@ func (m *Manager) Close() {
 	m.closed = true
 }
 
-// FetchScopedKeyManager attempts to fetch an active scoped manager according to
-// its registered scope. If the manger is found, then a nil error is returned
-// along with the active scoped manager. Otherwise, a nil manager and a non-nil
-// error will be returned.
+// FetchScopedKeyManager returns the scoped manager of the BIP0086 key scope. For any other scope it returns a nil
+// manager and an error with the ErrScopeNotFound code.
 func (m *Manager) FetchScopedKeyManager(scope KeyScope) (*ScopedKeyManager, error) {
-	// scopedManagers is populated at wallet open/create time and does not
-	// change during normal operation, so no lock is needed.
-	sm, ok := m.scopedManagers[scope]
-	if !ok {
-		str := fmt.Sprintf("scope %v not found", scope)
-		return nil, managerError(ErrScopeNotFound, str, nil)
+	// scopedManager is set at wallet open/create time and does not change during normal operation, so no lock is
+	// needed.
+	if scope != m.scopedManager.scope {
+		return nil, errScopeNotFound(scope)
 	}
 
-	return sm, nil
+	return m.scopedManager, nil
 }
 
-// ActiveScopedKeyManagers returns a slice of all the active scoped key
-// managers currently known by the root key manager.
-func (m *Manager) ActiveScopedKeyManagers() []*ScopedKeyManager {
-	m.mtx.RLock()
-	defer m.mtx.RUnlock()
-
-	scopedManagers := make([]*ScopedKeyManager, 0, len(m.scopedManagers))
-	for _, smgr := range m.scopedManagers {
-		scopedManagers = append(scopedManagers, smgr)
-	}
-
-	return scopedManagers
+// errScopeNotFound returns the error for a key scope the manager does not load.
+func errScopeNotFound(scope KeyScope) error {
+	str := fmt.Sprintf("scope %v not found", scope)
+	return managerError(ErrScopeNotFound, str, nil)
 }
 
 // Address returns a managed address given the passed address if it is known to
@@ -404,21 +387,19 @@ func (m *Manager) Address(ns walletdb.ReadBucket,
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
 
-	// We'll iterate through each of the known scoped managers, and see if
-	// any of them now of the target address.
-	for _, scopedMgr := range m.scopedManagers {
-		addr, err := scopedMgr.Address(ns, address)
-		if err != nil {
-			continue
-		}
-
-		return addr, nil
+	addr, err := m.scopedManager.Address(ns, address)
+	if err != nil {
+		return nil, errAddressNotFound(address)
 	}
 
-	// If the address wasn't known to any of the scoped managers, then
-	// we'll return an error.
+	return addr, nil
+}
+
+// errAddressNotFound returns the error for an address the scoped manager does not know. Every lookup error of the
+// scoped manager is reported this way.
+func errAddressNotFound(address btcutil.Address) error {
 	str := fmt.Sprintf("unable to find key for addr %v", address)
-	return nil, managerError(ErrAddressNotFound, str, nil)
+	return managerError(ErrAddressNotFound, str, nil)
 }
 
 // MarkUsed updates the used flag for the provided address.
@@ -426,24 +407,11 @@ func (m *Manager) MarkUsed(ns walletdb.ReadWriteBucket, address btcutil.Address)
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
 
-	// Run through all the known scoped managers, and attempt to mark the
-	// address as used for each one.
-
-	// First, we'll figure out which scoped manager this address belong to.
-	for _, scopedMgr := range m.scopedManagers {
-		if _, err := scopedMgr.Address(ns, address); err != nil {
-			continue
-		}
-
-		// We've found the manager that this address belongs to, so we
-		// can mark the address as used and return.
-		return scopedMgr.MarkUsed(ns, address)
+	if _, err := m.scopedManager.Address(ns, address); err != nil {
+		return errAddressNotFound(address)
 	}
 
-	// If we get to this point, then we weren't able to find the address in
-	// any of the managers, so we'll exit with an error.
-	str := fmt.Sprintf("unable to find key for addr %v", address)
-	return managerError(ErrAddressNotFound, str, nil)
+	return m.scopedManager.MarkUsed(ns, address)
 }
 
 // AddrAccount returns the account to which the given address belongs. We also
@@ -454,26 +422,16 @@ func (m *Manager) AddrAccount(ns walletdb.ReadBucket,
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
 
-	for _, scopedMgr := range m.scopedManagers {
-		if _, err := scopedMgr.Address(ns, address); err != nil {
-			continue
-		}
-
-		// We've found the manager that this address belongs to, so we
-		// can retrieve the address' account along with the manager
-		// that the addr belongs to.
-		accNo, err := scopedMgr.AddrAccount(ns, address)
-		if err != nil {
-			return nil, 0, err
-		}
-
-		return scopedMgr, accNo, err
+	if _, err := m.scopedManager.Address(ns, address); err != nil {
+		return nil, 0, errAddressNotFound(address)
 	}
 
-	// If we get to this point, then we weren't able to find the address in
-	// any of the managers, so we'll exit with an error.
-	str := fmt.Sprintf("unable to find key for addr %v", address)
-	return nil, 0, managerError(ErrAddressNotFound, str, nil)
+	accNo, err := m.scopedManager.AddrAccount(ns, address)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return m.scopedManager, accNo, nil
 }
 
 // ForEachActiveAddress calls the given function with each active address
@@ -482,51 +440,7 @@ func (m *Manager) ForEachActiveAddress(ns walletdb.ReadBucket, fn func(addr btcu
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
 
-	for _, scopedMgr := range m.scopedManagers {
-		err := scopedMgr.ForEachActiveAddress(ns, fn)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// ForEachRelevantActiveAddress invokes the given closure on each active
-// address relevant to the wallet. Ideally, only addresses within the default
-// key scopes would be relevant, but due to a bug (now fixed) in which change
-// addresses could be created outside of the default key scopes, we now need to
-// check for those as well.
-func (m *Manager) ForEachRelevantActiveAddress(ns walletdb.ReadBucket,
-	fn func(addr btcutil.Address) error) error {
-
-	m.mtx.RLock()
-	defer m.mtx.RUnlock()
-
-	for _, scopedMgr := range m.scopedManagers {
-		// If the manager is for a default key scope, we'll return all
-		// addresses, otherwise we'll only return internal addresses, as
-		// that's the branch used for change addresses.
-		isDefaultKeyScope := false
-		for _, defaultKeyScope := range DefaultKeyScopes {
-			if scopedMgr.Scope() == defaultKeyScope {
-				isDefaultKeyScope = true
-				break
-			}
-		}
-
-		var err error
-		if isDefaultKeyScope {
-			err = scopedMgr.ForEachActiveAddress(ns, fn)
-		} else {
-			err = scopedMgr.ForEachInternalActiveAddress(ns, fn)
-		}
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return m.scopedManager.ForEachActiveAddress(ns, fn)
 }
 
 // ForEachAccountAddress calls the given function with each address of
@@ -537,14 +451,7 @@ func (m *Manager) ForEachAccountAddress(ns walletdb.ReadBucket, account uint32,
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
 
-	for _, scopedMgr := range m.scopedManagers {
-		err := scopedMgr.ForEachAccountAddress(ns, account, fn)
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return m.scopedManager.ForEachAccountAddress(ns, account, fn)
 }
 
 // ChainParams returns the chain parameters for this address manager.
@@ -749,11 +656,9 @@ func (m *Manager) Unlock(ns walletdb.ReadBucket, passphrase []byte) error {
 
 	// Use the crypto private key to decrypt all of the account private
 	// extended keys.
-	for _, manager := range m.scopedManagers {
-		if err := manager.Unlock(m.cryptoKeyPriv); err != nil {
-			m.lock()
-			return err
-		}
+	if err := m.scopedManager.Unlock(m.cryptoKeyPriv); err != nil {
+		m.lock()
+		return err
 	}
 
 	m.locked.Store(false)
@@ -781,7 +686,7 @@ func newManager(chainParams *chaincfg.Params, masterKeyPub *snacl.SecretKey,
 	masterKeyPriv *snacl.SecretKey, cryptoKeyPub EncryptorDecryptor,
 	cryptoKeyPrivEncrypted, cryptoKeyScriptEncrypted []byte, syncInfo *syncState,
 	birthday time.Time, privPassphraseSalt [saltSize]byte,
-	scopedManagers map[KeyScope]*ScopedKeyManager) *Manager {
+	scopedManager *ScopedKeyManager) *Manager {
 
 	m := &Manager{
 		chainParams:              chainParams,
@@ -794,7 +699,7 @@ func newManager(chainParams *chaincfg.Params, masterKeyPub *snacl.SecretKey,
 		cryptoKeyPriv:            &cryptoKey{},
 		cryptoKeyScriptEncrypted: cryptoKeyScriptEncrypted,
 		privPassphraseSalt:       privPassphraseSalt,
-		scopedManagers:           scopedManagers,
+		scopedManager:            scopedManager,
 	}
 
 	m.locked.Store(true)
@@ -986,37 +891,23 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 		return nil, managerError(ErrCrypto, str, err)
 	}
 
-	// Next, we'll need to load all known manager scopes from disk. Each
-	// scope is on a distinct top-level path within our HD key chain.
-	scopedManagers := make(map[KeyScope]*ScopedKeyManager)
-	var numImported int
-	err = forEachKeyScope(ns, func(scope KeyScope) error {
-		scopeSchema, err := fetchScopeAddrSchema(ns, &scope)
-		if err != nil {
-			return err
-		}
+	// Load the BIP0086 key scope, the only scope the manager uses.
+	scope := KeyScopeBIP0086
+	if _, err := fetchReadScopeBucket(ns, &scope); err != nil {
+		return nil, errScopeNotFound(scope)
+	}
+	scopeSchema, err := fetchScopeAddrSchema(ns, &scope)
+	if err != nil {
+		return nil, err
+	}
 
-		// Every account of the scope must be of a type this manager can load.
-		if err := checkAccountTypes(ns, &scope); err != nil {
-			return err
-		}
+	// Every account of the scope must be of a type this manager can load.
+	if err := checkAccountTypes(ns, &scope); err != nil {
+		return nil, err
+	}
 
-		// So must every address of the scope's imported account. The manager ignores the imported keys.
-		n, err := checkImportedAddressTypes(ns, &scope)
-		if err != nil {
-			return err
-		}
-		numImported += n
-
-		scopedManagers[scope] = &ScopedKeyManager{
-			scope:      scope,
-			addrSchema: *scopeSchema,
-			addrs:      make(map[addrKey]ManagedAddress),
-			acctInfo:   make(map[uint32]*accountInfo),
-		}
-
-		return nil
-	})
+	// So must every address of the scope's imported account. The manager ignores the imported keys.
+	numImported, err := checkImportedAddressTypes(ns, &scope)
 	if err != nil {
 		return nil, err
 	}
@@ -1026,6 +917,29 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 			"The keys remain in wallet.db, where oyster v1.6.0 or earlier can still read them.", numImported)
 	}
 
+	// Releases v1.1.5 through v1.5.3 created a second key scope, purpose 222, so a database can hold other scopes.
+	// They are left untouched on disk and not loaded, read only to warn about the address rows they hold.
+	err = forEachKeyScope(ns, func(other KeyScope) error {
+		if other == scope {
+			return nil
+		}
+		if n := countScopeAddrRows(ns, &other); n > 0 {
+			log.Warnf("Ignoring key scope %v: it holds %d address row(s) that this wallet does not watch or use. "+
+				"The scope remains in wallet.db.", other, n)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	scopedManager := &ScopedKeyManager{
+		scope:      scope,
+		addrSchema: *scopeSchema,
+		addrs:      make(map[addrKey]ManagedAddress),
+		acctInfo:   make(map[uint32]*accountInfo),
+	}
+
 	// Create new address manager with the given parameters.  Also,
 	// override the defaults for the additional fields which are not
 	// specified in the call to new with the values loaded from the
@@ -1033,12 +947,9 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	mgr := newManager(
 		chainParams, &masterKeyPub, &masterKeyPriv,
 		cryptoKeyPub, cryptoKeyPrivEnc, cryptoKeyScriptEnc, syncInfo,
-		birthday, privPassphraseSalt, scopedManagers,
+		birthday, privPassphraseSalt, scopedManager,
 	)
-
-	for _, scopedManager := range scopedManagers {
-		scopedManager.rootManager = mgr
-	}
+	scopedManager.rootManager = mgr
 
 	return mgr, nil
 }
@@ -1312,16 +1223,13 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 		return managerError(ErrKeyChain, str, err)
 	}
 
-	// Next, for each registers default manager scope, we'll
-	// create the hardened cointype key for it, as well as the
-	// first default account.
-	for _, defaultScope := range DefaultKeyScopes {
-		err := createManagerKeyScope(
-			ns, defaultScope, rootKey, cryptoKeyPub, cryptoKeyPriv,
-		)
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
+	// Next, we'll create the hardened cointype key of the BIP0086
+	// scope, as well as its first default account.
+	err = createManagerKeyScope(
+		ns, KeyScopeBIP0086, rootKey, cryptoKeyPub, cryptoKeyPriv,
+	)
+	if err != nil {
+		return maybeConvertDbError(err)
 	}
 
 	// Before we proceed, we'll also store the root master private

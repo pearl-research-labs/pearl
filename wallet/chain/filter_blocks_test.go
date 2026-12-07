@@ -11,7 +11,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/require"
 )
@@ -83,12 +82,12 @@ func hashes(metas ...wtxmgr.BlockMeta) []chainhash.Hash {
 }
 
 // filterBlocksFixture is a request watching one external address, one internal address and one outpoint, with the
-// scripts and scoped indexes needed to build matching filters and blocks.
+// scripts and child indexes needed to build matching filters and blocks.
 type filterBlocksFixture struct {
 	req *FilterBlocksRequest
 
 	extScript, intScript, opScript, otherScript []byte
-	extIndex, intIndex                          waddrmgr.ScopedIndex
+	extIndex, intIndex                          uint32
 	watchedOp                                   wire.OutPoint
 	opAddr                                      btcutil.Address
 }
@@ -103,14 +102,14 @@ func newFilterBlocksFixture(t *testing.T, numBlocks int) *filterBlocksFixture {
 		intScript:   testPkScript(t, intAddr),
 		opScript:    testPkScript(t, opAddr),
 		otherScript: testPkScript(t, testTaprootAddr(t, 9)),
-		extIndex:    waddrmgr.ScopedIndex{Scope: waddrmgr.KeyScopeBIP0086, Index: 7},
-		intIndex:    waddrmgr.ScopedIndex{Scope: waddrmgr.KeyScopeBIP0086, Index: 11},
+		extIndex:    7,
+		intIndex:    11,
 		watchedOp:   wire.OutPoint{Hash: chainhash.Hash{0xaa}, Index: 3},
 		opAddr:      opAddr,
 	}
 	fx.req = &FilterBlocksRequest{
-		ExternalAddrs:    map[waddrmgr.ScopedIndex]btcutil.Address{fx.extIndex: extAddr},
-		InternalAddrs:    map[waddrmgr.ScopedIndex]btcutil.Address{fx.intIndex: intAddr},
+		ExternalAddrs:    map[uint32]btcutil.Address{fx.extIndex: extAddr},
+		InternalAddrs:    map[uint32]btcutil.Address{fx.intIndex: intAddr},
 		WatchedOutPoints: map[wire.OutPoint]btcutil.Address{fx.watchedOp: opAddr},
 	}
 	for i := range numBlocks {
@@ -197,14 +196,10 @@ func TestFilterBlocksReturnsFirstRelevantBlock(t *testing.T) {
 	require.NotNil(t, resp)
 
 	want := &FilterBlocksResponse{
-		BatchIndex: 1,
-		BlockMeta:  b1,
-		FoundExternalAddrs: map[waddrmgr.KeyScope]map[uint32]struct{}{
-			fx.extIndex.Scope: {fx.extIndex.Index: {}},
-		},
-		FoundInternalAddrs: map[waddrmgr.KeyScope]map[uint32]struct{}{
-			fx.intIndex.Scope: {fx.intIndex.Index: {}},
-		},
+		BatchIndex:         1,
+		BlockMeta:          b1,
+		FoundExternalAddrs: map[uint32]struct{}{fx.extIndex: {}},
+		FoundInternalAddrs: map[uint32]struct{}{fx.intIndex: {}},
 		FoundOutPoints: map[wire.OutPoint]btcutil.Address{
 			{Hash: extTx.TxHash(), Index: 0}: fx.req.ExternalAddrs[fx.extIndex],
 			{Hash: intTx.TxHash(), Index: 0}: fx.req.InternalAddrs[fx.intIndex],

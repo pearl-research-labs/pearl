@@ -69,13 +69,13 @@ type (
 	}
 
 	// FilterBlocksRequest specifies a range of blocks and the set of
-	// internal and external addresses of interest, indexed by corresponding
-	// scoped-index of the child address. A global set of watched outpoints
+	// internal and external addresses of interest, indexed by the child
+	// index of the address. A global set of watched outpoints
 	// is also included to monitor for spends.
 	FilterBlocksRequest struct {
 		Blocks           []wtxmgr.BlockMeta
-		ExternalAddrs    map[waddrmgr.ScopedIndex]btcutil.Address
-		InternalAddrs    map[waddrmgr.ScopedIndex]btcutil.Address
+		ExternalAddrs    map[uint32]btcutil.Address
+		InternalAddrs    map[uint32]btcutil.Address
 		WatchedOutPoints map[wire.OutPoint]btcutil.Address
 	}
 
@@ -89,8 +89,8 @@ type (
 	FilterBlocksResponse struct {
 		BatchIndex         uint32
 		BlockMeta          wtxmgr.BlockMeta
-		FoundExternalAddrs map[waddrmgr.KeyScope]map[uint32]struct{}
-		FoundInternalAddrs map[waddrmgr.KeyScope]map[uint32]struct{}
+		FoundExternalAddrs map[uint32]struct{}
+		FoundInternalAddrs map[uint32]struct{}
 		FoundOutPoints     map[wire.OutPoint]btcutil.Address
 		RelevantTxns       []*wire.MsgTx
 	}

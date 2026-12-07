@@ -82,14 +82,11 @@ func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 	start := w.Manager.SyncedTo().Height
 	client := &filterScriptChainClient{tip: start + 2}
 	found := func(req *chain.FilterBlocksRequest) *chain.FilterBlocksResponse {
-		scoped := waddrmgr.ScopedIndex{Scope: waddrmgr.KeyScopeBIP0086, Index: foundIndex}
-		require.Equal(t, foundAddr.Address().String(), req.ExternalAddrs[scoped].String())
+		require.Equal(t, foundAddr.Address().String(), req.ExternalAddrs[foundIndex].String())
 		return &chain.FilterBlocksResponse{
-			BatchIndex: 0,
-			BlockMeta:  req.Blocks[0],
-			FoundExternalAddrs: map[waddrmgr.KeyScope]map[uint32]struct{}{
-				waddrmgr.KeyScopeBIP0086: {foundIndex: {}},
-			},
+			BatchIndex:         0,
+			BlockMeta:          req.Blocks[0],
+			FoundExternalAddrs: map[uint32]struct{}{foundIndex: {}},
 		}
 	}
 

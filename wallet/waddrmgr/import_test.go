@@ -136,10 +136,6 @@ func TestImportedKeysIgnored(t *testing.T) {
 			require.NotEqual(t, addr.String(), a.String())
 			return nil
 		}))
-		require.NoError(t, mgr.ForEachRelevantActiveAddress(ns, func(a btcutil.Address) error {
-			require.NotEqual(t, addr.String(), a.String())
-			return nil
-		}))
 		require.NoError(t, mgr.ForEachAccountAddress(ns, ImportedAddrAccount, func(ManagedAddress) error {
 			t.Fatal("ForEachAccountAddress returned an address of the imported account")
 			return nil

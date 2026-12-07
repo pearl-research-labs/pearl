@@ -28,8 +28,8 @@ type RecoveryManager struct {
 	// for recovered addresses.
 	blockBatch []wtxmgr.BlockMeta
 
-	// state encapsulates and allocates the necessary recovery state for all
-	// key scopes and subsidiary derivation paths.
+	// state encapsulates the necessary recovery state for the internal and
+	// external branches of the default account.
 	state *RecoveryState
 
 	// chainParams are the parameters that describe the chain we're trying
@@ -51,79 +51,77 @@ func NewRecoveryManager(recoveryWindow, batchSize uint32,
 	}
 }
 
-// Resurrect restores all known addresses for the provided scopes that can be
-// found in the walletdb namespace, in addition to restoring all outpoints that
-// have been previously found. This method ensures that the recovery state's
-// horizons properly start from the last found address of a prior recovery
-// attempt.
+// Resurrect restores all known addresses of the default account of the passed
+// scoped manager that can be found in the walletdb namespace, in addition to
+// restoring all outpoints that have been previously found. This method ensures
+// that the recovery state's horizons properly start from the last found
+// address of a prior recovery attempt.
 func (rm *RecoveryManager) Resurrect(ns walletdb.ReadBucket,
-	scopedMgrs map[waddrmgr.KeyScope]*waddrmgr.ScopedKeyManager,
-	credits []wtxmgr.Credit) error {
+	scopedMgr *waddrmgr.ScopedKeyManager, credits []wtxmgr.Credit) error {
 
-	// First, for each scope that we are recovering, rederive all of the
-	// addresses up to the last found address known to each branch.
-	for keyScope, scopedMgr := range scopedMgrs {
-		// Load the current account properties for this scope, using the
-		// the default account number.
-		// TODO(conner): rescan for all created accounts if we allow
-		// users to use non-default address
-		scopeState := rm.state.StateForScope(keyScope)
-		acctProperties, err := scopedMgr.AccountProperties(
-			ns, waddrmgr.DefaultAccountNum,
-		)
-		if err != nil {
+	// First, rederive all of the addresses up to the last found address
+	// known to each branch.
+	//
+	// Load the current account properties, using the default account
+	// number.
+	// TODO(conner): rescan for all created accounts if we allow
+	// users to use non-default address
+	state := rm.state
+	acctProperties, err := scopedMgr.AccountProperties(
+		ns, waddrmgr.DefaultAccountNum,
+	)
+	if err != nil {
+		return err
+	}
+
+	// Fetch the external key count, which bounds the indexes we
+	// will need to rederive.
+	externalCount := acctProperties.ExternalKeyCount
+
+	// Walk through all indexes through the last external key,
+	// deriving each address and adding it to the external branch
+	// recovery state's set of addresses to look for.
+	for i := uint32(0); i < externalCount; i++ {
+		keyPath := externalKeyPath(i)
+		addr, err := scopedMgr.DeriveFromKeyPath(ns, keyPath)
+		if err != nil && err != hdkeychain.ErrInvalidChild {
 			return err
+		} else if err == hdkeychain.ErrInvalidChild {
+			state.ExternalBranch.MarkInvalidChild(i)
+			continue
 		}
 
-		// Fetch the external key count, which bounds the indexes we
-		// will need to rederive.
-		externalCount := acctProperties.ExternalKeyCount
+		state.ExternalBranch.AddAddr(i, addr.Address())
+	}
 
-		// Walk through all indexes through the last external key,
-		// deriving each address and adding it to the external branch
-		// recovery state's set of addresses to look for.
-		for i := uint32(0); i < externalCount; i++ {
-			keyPath := externalKeyPath(i)
-			addr, err := scopedMgr.DeriveFromKeyPath(ns, keyPath)
-			if err != nil && err != hdkeychain.ErrInvalidChild {
-				return err
-			} else if err == hdkeychain.ErrInvalidChild {
-				scopeState.ExternalBranch.MarkInvalidChild(i)
-				continue
-			}
+	// Fetch the internal key count, which bounds the indexes we
+	// will need to rederive.
+	internalCount := acctProperties.InternalKeyCount
 
-			scopeState.ExternalBranch.AddAddr(i, addr.Address())
+	// Walk through all indexes through the last internal key,
+	// deriving each address and adding it to the internal branch
+	// recovery state's set of addresses to look for.
+	for i := uint32(0); i < internalCount; i++ {
+		keyPath := internalKeyPath(i)
+		addr, err := scopedMgr.DeriveFromKeyPath(ns, keyPath)
+		if err != nil && err != hdkeychain.ErrInvalidChild {
+			return err
+		} else if err == hdkeychain.ErrInvalidChild {
+			state.InternalBranch.MarkInvalidChild(i)
+			continue
 		}
 
-		// Fetch the internal key count, which bounds the indexes we
-		// will need to rederive.
-		internalCount := acctProperties.InternalKeyCount
+		state.InternalBranch.AddAddr(i, addr.Address())
+	}
 
-		// Walk through all indexes through the last internal key,
-		// deriving each address and adding it to the internal branch
-		// recovery state's set of addresses to look for.
-		for i := uint32(0); i < internalCount; i++ {
-			keyPath := internalKeyPath(i)
-			addr, err := scopedMgr.DeriveFromKeyPath(ns, keyPath)
-			if err != nil && err != hdkeychain.ErrInvalidChild {
-				return err
-			} else if err == hdkeychain.ErrInvalidChild {
-				scopeState.InternalBranch.MarkInvalidChild(i)
-				continue
-			}
-
-			scopeState.InternalBranch.AddAddr(i, addr.Address())
-		}
-
-		// The key counts will point to the next key that can be
-		// derived, so we subtract one to point to last known key. If
-		// the key count is zero, then no addresses have been found.
-		if externalCount > 0 {
-			scopeState.ExternalBranch.ReportFound(externalCount - 1)
-		}
-		if internalCount > 0 {
-			scopeState.InternalBranch.ReportFound(internalCount - 1)
-		}
+	// The key counts will point to the next key that can be
+	// derived, so we subtract one to point to last known key. If
+	// the key count is zero, then no addresses have been found.
+	if externalCount > 0 {
+		state.ExternalBranch.ReportFound(externalCount - 1)
+	}
+	if internalCount > 0 {
+		state.InternalBranch.ReportFound(internalCount - 1)
 	}
 
 	// In addition, we will re-add any outpoints that are known the wallet
@@ -180,8 +178,9 @@ func (rm *RecoveryManager) State() *RecoveryState {
 	return rm.state
 }
 
-// RecoveryState manages the initialization and lookup of ScopeRecoveryStates
-// for any actively used key scopes.
+// RecoveryState holds the recovery state of the internal and external branches
+// of the default account of the BIP0086 key scope, and the set of outpoints
+// watched for spends.
 //
 // In order to ensure that all addresses are properly recovered, the window
 // should be sized as the sum of maximum possible inter-block and intra-block
@@ -195,14 +194,13 @@ func (rm *RecoveryManager) State() *RecoveryState {
 //     of the first address used in any block and the last address used in the
 //     same block.
 type RecoveryState struct {
-	// recoveryWindow defines the key-derivation lookahead used when
-	// attempting to recover the set of used addresses. This value will be
-	// used to instantiate a new RecoveryState for each requested scope.
-	recoveryWindow uint32
+	// ExternalBranch is the recovery state of addresses generated for
+	// external use, i.e. receiving addresses.
+	ExternalBranch *BranchRecoveryState
 
-	// scopes maintains a map of each requested key scope to its active
-	// RecoveryState.
-	scopes map[waddrmgr.KeyScope]*ScopeRecoveryState
+	// InternalBranch is the recovery state of addresses generated for
+	// internal use, i.e. change addresses.
+	InternalBranch *BranchRecoveryState
 
 	// watchedOutPoints contains the set of all outpoints known to the
 	// wallet. This is updated iteratively as new outpoints are found during
@@ -210,35 +208,14 @@ type RecoveryState struct {
 	watchedOutPoints map[wire.OutPoint]btcutil.Address
 }
 
-// NewRecoveryState creates a new RecoveryState using the provided
-// recoveryWindow. Each RecoveryState that is subsequently initialized for a
-// particular key scope will receive the same recoveryWindow.
+// NewRecoveryState creates a new RecoveryState whose internal and external
+// branches both use the provided recoveryWindow.
 func NewRecoveryState(recoveryWindow uint32) *RecoveryState {
-	scopes := make(map[waddrmgr.KeyScope]*ScopeRecoveryState)
-
 	return &RecoveryState{
-		recoveryWindow:   recoveryWindow,
-		scopes:           scopes,
+		ExternalBranch:   NewBranchRecoveryState(recoveryWindow),
+		InternalBranch:   NewBranchRecoveryState(recoveryWindow),
 		watchedOutPoints: make(map[wire.OutPoint]btcutil.Address),
 	}
-}
-
-// StateForScope returns a ScopeRecoveryState for the provided key scope. If one
-// does not already exist, a new one will be generated with the RecoveryState's
-// recoveryWindow.
-func (rs *RecoveryState) StateForScope(
-	keyScope waddrmgr.KeyScope) *ScopeRecoveryState {
-
-	// If the account recovery state already exists, return it.
-	if scopeState, ok := rs.scopes[keyScope]; ok {
-		return scopeState
-	}
-
-	// Otherwise, initialize the recovery state for this scope with the
-	// chosen recovery window.
-	rs.scopes[keyScope] = NewScopeRecoveryState(rs.recoveryWindow)
-
-	return rs.scopes[keyScope]
 }
 
 // WatchedOutPoints returns the global set of outpoints that are known to belong
@@ -253,28 +230,6 @@ func (rs *RecoveryState) AddWatchedOutPoint(outPoint *wire.OutPoint,
 	addr btcutil.Address) {
 
 	rs.watchedOutPoints[*outPoint] = addr
-}
-
-// ScopeRecoveryState is used to manage the recovery of addresses generated
-// under a particular BIP32 account. Each account tracks both an external and
-// internal branch recovery state, both of which use the same recovery window.
-type ScopeRecoveryState struct {
-	// ExternalBranch is the recovery state of addresses generated for
-	// external use, i.e. receiving addresses.
-	ExternalBranch *BranchRecoveryState
-
-	// InternalBranch is the recovery state of addresses generated for
-	// internal use, i.e. change addresses.
-	InternalBranch *BranchRecoveryState
-}
-
-// NewScopeRecoveryState initializes an ScopeRecoveryState with the chosen
-// recovery window.
-func NewScopeRecoveryState(recoveryWindow uint32) *ScopeRecoveryState {
-	return &ScopeRecoveryState{
-		ExternalBranch: NewBranchRecoveryState(recoveryWindow),
-		InternalBranch: NewBranchRecoveryState(recoveryWindow),
-	}
 }
 
 // BranchRecoveryState maintains the required state in-order to properly
