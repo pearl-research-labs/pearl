@@ -67,7 +67,7 @@ use crate::batch_recursive_verifier::{
     BatchStarkPreprocessedVerifierDataTarget,
 };
 use crate::batch_stark::{BatchOracle, BatchRole, BatchStark, BatchStarkLayout};
-use crate::config::StarkConfig;
+use crate::config::BatchStarkConfig;
 use crate::cross_table_lookup::{
     verify_cross_table_lookups_circuit, CrossTableLookup, CtlCheckVarsTarget,
 };
@@ -152,12 +152,12 @@ struct CombineTerm {
 /// Builds a universal verifier for the given batch family. Mirrors
 /// [`verify_batch_stark_proof_circuit`][crate::batch_recursive_verifier::verify_batch_stark_proof_circuit],
 /// with every degree-dependent computation lifted to circuit logic over the
-/// per-table degree inputs. `config`'s fold schedule from `ladder[0]` must
+/// per-table degree inputs. `batch_config`'s fold schedule from `ladder[0]` must
 /// walk exactly the envelope's ladder.
 pub fn verify_universal_batch_stark_proof_circuit<F, C, const D: usize, const N: usize>(
     builder: &mut CircuitBuilder<F, D>,
     starks: &[&dyn BatchStark<F, D>; N],
-    config: &StarkConfig,
+    batch_config: &BatchStarkConfig,
     envelope: &UniversalVerifierEnvelope,
     cross_table_lookups: &[CrossTableLookup<F>],
     preprocessed: Option<&BatchStarkPreprocessedVerifierDataTarget>,
@@ -169,6 +169,7 @@ where
     C: GenericConfig<D, F = F>,
     C::Hasher: AlgebraicHasher<F>,
 {
+    let config = &batch_config.stark_config;
     let rate_bits = config.fri_config.rate_bits;
     let cap_height = config.fri_config.cap_height;
     let ladder = &envelope.ladder;
@@ -248,7 +249,7 @@ where
     let proof_with_pis = add_virtual_batch_stark_proof_with_pis(
         builder,
         starks,
-        config,
+        batch_config,
         &max_degree_bits,
         prep_columns,
         cross_table_lookups,
@@ -331,12 +332,15 @@ where
     if let Some(known) = known_columns {
         known.observe(builder, &mut challenger);
     }
-    config.observe_target(builder, &mut challenger);
+    batch_config.observe_target(builder, &mut challenger);
     for cap in &proof.trace_caps {
         challenger.observe_cap(cap);
     }
 
     let has_aux = (0..N).any(|t| layout.num_aux_polys(t) > 0);
+    challenger.observe_element(proof.ctl_pow_witness);
+    let ctl_pow_response = challenger.get_challenge(builder);
+    builder.verify_proof_of_work(ctl_pow_response, batch_config.ctl_proof_of_work_bits);
     let challenge_set = has_aux.then(|| {
         get_grand_product_challenge_set_target(builder, &mut challenger, config.num_challenges)
     });
@@ -440,6 +444,9 @@ where
             challenger.observe_cap(cap);
         }
     }
+    challenger.observe_element(proof.ood_pow_witness);
+    let ood_pow_response = challenger.get_challenge(builder);
+    builder.verify_proof_of_work(ood_pow_response, batch_config.ood_proof_of_work_bits);
     let zeta = challenger.get_extension_challenge(builder);
 
     // Observe the openings table by table (canonical, profile-independent order).
@@ -1279,7 +1286,7 @@ pub fn set_universal_batch_stark_proof_with_pis_target<F, C, W, const D: usize>(
     target: &UniversalBatchStarkVerifierTarget<D>,
     proof_with_pis: &BatchStarkProofWithPublicInputs<F, C, D>,
     envelope: &UniversalVerifierEnvelope,
-    config: &StarkConfig,
+    batch_config: &BatchStarkConfig,
 ) -> Result<()>
 where
     F: RichField + Extendable<D>,
@@ -1287,6 +1294,7 @@ where
     C::Hasher: AlgebraicHasher<F>,
     W: WitnessWrite<F>,
 {
+    let config = &batch_config.stark_config;
     let target_proof = &target.proof_with_pis.proof;
     let proof = &proof_with_pis.proof;
     let n = envelope.degree_ranges.len();
@@ -1355,6 +1363,8 @@ where
         _ => bail!("quotient caps presence mismatch"),
     }
 
+    witness.set_target(target_proof.ctl_pow_witness, proof.ctl_pow_witness)?;
+    witness.set_target(target_proof.ood_pow_witness, proof.ood_pow_witness)?;
     ensure!(target_proof.openings.len() == proof.openings.len());
     for (ot, os) in target_proof.openings.iter().zip(&proof.openings) {
         for (&t, &v) in ot.local_values.iter().zip_eq(&os.local_values) {
@@ -1571,6 +1581,7 @@ mod tests {
         BatchLookedStark, BatchLookingStark, SquareStark, NUM_LOOKED_SLOTS,
     };
     use crate::batch_verifier::{batch_verify, BatchKnownColumns};
+    use crate::config::StarkConfig;
     use crate::cross_table_lookup::TableWithColumns;
     use crate::lookup::{Column, Filter};
 
@@ -1584,7 +1595,7 @@ mod tests {
 
     /// Arity-1 folds from any degree down to 4, so every job's fold schedule
     /// is a suffix of the envelope ladder's.
-    fn test_config() -> StarkConfig {
+    fn test_config() -> BatchStarkConfig {
         StarkConfig::new(
             40,
             2,
@@ -1597,6 +1608,7 @@ mod tests {
                 num_query_rounds: 40,
             },
         )
+        .into()
     }
 
     /// The CTL of [`crate::batch_stark_testing`]: filtered looking values
@@ -1647,7 +1659,9 @@ mod tests {
     }
     fn full_system(batching_bits: u32) -> Result<()> {
         let mut config = test_config();
-        config.fri_config.batching_proof_of_work_bits = batching_bits;
+        config.stark_config.fri_config.batching_proof_of_work_bits = batching_bits;
+        config.ctl_proof_of_work_bits = batching_bits;
+        config.ood_proof_of_work_bits = batching_bits;
         let stark_a = BatchLookingStark::<F, D>::new();
         let stark_b = BatchLookedStark::<F, D>::new(true);
         let stark_c = SquareStark::<F, D>::new();
@@ -1677,7 +1691,7 @@ mod tests {
                 vec![],
             ],
             prep_columns.clone(),
-            &config,
+            &config.stark_config,
             &mut TimingTree::default(),
         );
         let known_values = vec![
@@ -1825,7 +1839,7 @@ mod tests {
     fn test_universal_batch_stark_deep_conditional() -> Result<()> {
         for arity_bits in [1, 2] {
             let mut config = test_config();
-            config.fri_config.reduction_strategy =
+            config.stark_config.fri_config.reduction_strategy =
                 FriReductionStrategy::ConstantArityBits(arity_bits, 4);
             let stark_a = SquareStark::<F, D>::new();
             let stark_b = SquareStark::<F, D>::new();
@@ -1909,7 +1923,7 @@ mod tests {
         // The larger cap also exercises a table injected directly at the cap.
         for cap_height in [2, 5] {
             let mut config = test_config();
-            config.fri_config.cap_height = cap_height;
+            config.stark_config.fri_config.cap_height = cap_height;
             let mut builder =
                 CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
             let universal = verify_universal_batch_stark_proof_circuit::<F, C, D, 2>(

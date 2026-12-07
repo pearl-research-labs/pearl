@@ -518,7 +518,7 @@ mod tests {
     };
     use crate::batch_stark::BatchStark;
     use crate::batch_verifier::{batch_verify, BatchKnownColumns};
-    use crate::config::StarkConfig;
+    use crate::config::{BatchStarkConfig, StarkConfig};
     use crate::cross_table_lookup::{debug_utils::check_ctls, CrossTableLookup, TableWithColumns};
     use crate::lookup::{Column, Filter};
 
@@ -538,7 +538,7 @@ mod tests {
 
     /// A small test configuration whose FRI reduction arities land exactly on
     /// both instance degrees (LDEs of 2^8 and 2^6): 8 -> 6 -> 4.
-    fn test_config() -> StarkConfig {
+    fn test_config() -> BatchStarkConfig {
         StarkConfig::new(
             40,
             2,
@@ -551,6 +551,7 @@ mod tests {
                 num_query_rounds: 40,
             },
         )
+        .into()
     }
 
     /// The CTL connecting the two tables: filtered `v` values of the looking
@@ -579,7 +580,7 @@ mod tests {
     struct TestSystem {
         stark_a: BatchLookingStark<F, D>,
         stark_b: BatchLookedStark<F, D>,
-        config: StarkConfig,
+        config: BatchStarkConfig,
         traces: [Vec<PolynomialValues<F>>; 2],
         public_inputs: [Vec<F>; 2],
         cross_table_lookups: Vec<CrossTableLookup<F>>,
@@ -618,7 +619,7 @@ mod tests {
                 vec![BatchLookedStark::<F, D>::prep_column(LOOKED_ROWS, BASE)],
             ],
             prep_columns.clone(),
-            &config,
+            &config.stark_config,
             &mut TimingTree::default(),
         );
 
@@ -840,7 +841,9 @@ mod tests {
     #[test]
     fn test_batch_stark_recursive_verifier() -> Result<()> {
         init_logger();
-        let system = build_test_system();
+        let mut system = build_test_system();
+        system.config.ctl_proof_of_work_bits = 4;
+        system.config.ood_proof_of_work_bits = 4;
         let starks: [&dyn BatchStark<F, D>; 2] = [&system.stark_a, &system.stark_b];
         let proof = prove_test_system(&system)?;
         batch_verify::<F, C, D, 2>(
@@ -938,7 +941,7 @@ mod tests {
                 vec![BatchLookedStark::<F, D>::prep_column(LOOKED_ROWS, BASE)],
             ],
             prep_columns,
-            &config,
+            &config.stark_config,
             &mut TimingTree::default(),
         );
 
@@ -1007,7 +1010,7 @@ mod tests {
     fn test_batch_stark_single_table_no_ctl_no_prep() -> Result<()> {
         // Degenerate batch: a single table, no CTLs, no lookups, no
         // preprocessed data. Only the trace and quotient oracles exist.
-        let config = StarkConfig::new(
+        let config: BatchStarkConfig = StarkConfig::new(
             40,
             2,
             FriConfig {
@@ -1018,7 +1021,8 @@ mod tests {
                 reduction_strategy: FriReductionStrategy::Fixed(vec![2]),
                 num_query_rounds: 40,
             },
-        );
+        )
+        .into();
         let stark = SquareStark::<F, D>::new();
         let starks: [&dyn BatchStark<F, D>; 1] = [&stark];
         let trace = SquareStark::<F, D>::generate_trace(1 << 6);
@@ -1057,7 +1061,7 @@ mod tests {
         // column): checks that every column kind is routed to its correct
         // slot within the batched oracles, the reassembled evaluation frames
         // and the openings.
-        let config = StarkConfig::new(
+        let config: BatchStarkConfig = StarkConfig::new(
             40,
             2,
             FriConfig {
@@ -1068,7 +1072,8 @@ mod tests {
                 reduction_strategy: FriReductionStrategy::Fixed(vec![2]),
                 num_query_rounds: 40,
             },
-        );
+        )
+        .into();
         let stark = InterleavedStark::<F, D>::new();
         let starks: [&dyn BatchStark<F, D>; 1] = [&stark];
         let num_rows = 1 << 6;
@@ -1078,7 +1083,7 @@ mod tests {
         let preprocessed = BatchStarkPreprocessedData::<F, C, D>::new(
             vec![InterleavedStark::<F, D>::prep_values(num_rows)],
             prep_columns,
-            &config,
+            &config.stark_config,
             &mut TimingTree::default(),
         );
 

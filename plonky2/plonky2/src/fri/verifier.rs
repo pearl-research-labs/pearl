@@ -54,7 +54,7 @@ pub(crate) fn fri_verify_proof_of_work<F: RichField + Extendable<D>, const D: us
     verify_proof_of_work::<F, D>(fri_pow_response, config.proof_of_work_bits)
 }
 
-pub(crate) fn verify_proof_of_work<F: RichField + Extendable<D>, const D: usize>(
+pub fn verify_proof_of_work<F: RichField + Extendable<D>, const D: usize>(
     fri_pow_response: F,
     proof_of_work_bits: u32,
 ) -> Result<()> {

@@ -9,6 +9,7 @@ use plonky2::batch_fri::verifier::verify_batch_fri_proof_with_leaves;
 use plonky2::field::extension::Extendable;
 use plonky2::field::polynomial::PolynomialValues;
 use plonky2::field::types::Field;
+use plonky2::fri::verifier::verify_proof_of_work;
 use plonky2::hash::hash_types::{HashOut, RichField};
 use plonky2::iop::challenger::Challenger;
 use plonky2::plonk::config::{GenericConfig, GenericHashOut, Hasher};
@@ -17,7 +18,7 @@ use plonky2::plonk::plonk_common::reduce_with_powers;
 use crate::batch_proof::BatchStarkProofWithPublicInputs;
 use crate::batch_prover::BatchStarkPreprocessedVerifierData;
 use crate::batch_stark::{BatchOracle, BatchRole, BatchStark, BatchStarkLayout};
-use crate::config::StarkConfig;
+use crate::config::{BatchStarkConfig, StarkConfig};
 use crate::cross_table_lookup::{verify_cross_table_lookups, CrossTableLookup, CtlCheckVars};
 use crate::get_challenges::get_dummy_polys;
 use crate::lookup::get_grand_product_challenge_set;
@@ -130,7 +131,7 @@ impl<F: RichField> BatchKnownColumns<F> {
 /// associated with any table.
 pub fn batch_verify<F, C, const D: usize, const N: usize>(
     starks: &[&dyn BatchStark<F, D>; N],
-    config: &StarkConfig,
+    batch_config: &BatchStarkConfig,
     proof_with_pis: &BatchStarkProofWithPublicInputs<F, C, D>,
     cross_table_lookups: &[CrossTableLookup<F>],
     grouped_tables: &[usize],
@@ -143,6 +144,7 @@ where
     F: RichField + Extendable<D>,
     C: GenericConfig<D, F = F>,
 {
+    let config = &batch_config.stark_config;
     let proof = &proof_with_pis.proof;
     let public_inputs = &proof_with_pis.public_inputs;
     ensure!(proof.openings.len() == N);
@@ -183,12 +185,17 @@ where
     if let Some(known) = known_columns {
         known.observe(&mut challenger);
     }
-    config.observe(&mut challenger);
+    batch_config.observe(&mut challenger);
     for cap in &proof.trace_caps {
         challenger.observe_cap(cap);
     }
 
     let has_aux = (0..N).any(|t| layout.num_aux_polys(t) > 0);
+    challenger.observe_element(proof.ctl_pow_witness);
+    verify_proof_of_work::<F, D>(
+        challenger.get_challenge(),
+        batch_config.ctl_proof_of_work_bits,
+    )?;
     let challenge_set =
         has_aux.then(|| get_grand_product_challenge_set(&mut challenger, config.num_challenges));
     if let Some(caps) = &proof.auxiliary_polys_caps {
@@ -284,6 +291,11 @@ where
             challenger.observe_cap(cap);
         }
     }
+    challenger.observe_element(proof.ood_pow_witness);
+    verify_proof_of_work::<F, D>(
+        challenger.get_challenge(),
+        batch_config.ood_proof_of_work_bits,
+    )?;
     let zeta = challenger.get_extension_challenge::<D>();
 
     // Observe the openings table by table (canonical, profile-independent order).
