@@ -447,3 +447,41 @@ func TestDisconnectBlockNotChainSynced(t *testing.T) {
 	assert.True(t, hasStoredCredit(t, w, orphan))
 	assert.Equal(t, forkHeight, w.Manager.SyncedTo().Height)
 }
+
+// TestDisconnectBlockKeepsForkPointHash pins that disconnecting the wallet's tip rolls the wallet back to the block
+// below it with that block's stored hash: the stored hashes at and below the new tip are unchanged, SyncedTo has the
+// hash, height and header time of the new tip, the hash recorded at the disconnected height stays until a block
+// replaces it, and the transactions of the disconnected block are rolled back.
+func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
+	w, cleanup := testWallet(t)
+	defer cleanup()
+
+	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight+1)
+	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight+1)
+	setBirthdayBlock(t, w)
+	w.chainClient.(*mockChainClient).getBlockHeader = &wire.BlockHeader{Timestamp: branchTime(forkHeight)}
+	w.SetChainSynced(true)
+
+	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight+1))
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, waddrmgr.BlockStamp{
+		Height:    forkHeight,
+		Hash:      branchHash(orphanedBranch, forkHeight),
+		Timestamp: branchTime(forkHeight),
+	}, w.Manager.SyncedTo())
+	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		for height := forkHeight - 2; height <= forkHeight+1; height++ {
+			hash, err := w.Manager.BlockHash(ns, height)
+			require.NoError(t, err)
+			assert.Equal(t, branchHash(orphanedBranch, height), *hash, "height %d", height)
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+	assert.False(t, hasStoredCredit(t, w, orphan))
+}
