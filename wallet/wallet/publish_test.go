@@ -23,7 +23,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/assert"
@@ -556,15 +555,40 @@ func TestNotificationRegistrationFailure(t *testing.T) {
 	assert.Equal(t, funding, unspent[0].OutPoint)
 }
 
-// tipHookChainClient calls onBlockStamp each time it is asked for the chain tip.
-type tipHookChainClient struct {
-	scriptedChainClient
-	onBlockStamp func()
+// updateHookDB calls onUpdate before each read-write transaction it opens.
+type updateHookDB struct {
+	walletdb.DB
+
+	onUpdate func()
 }
 
-func (c *tipHookChainClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
-	c.onBlockStamp()
-	return c.scriptedChainClient.BlockStamp()
+func (d *updateHookDB) Update(f func(walletdb.ReadWriteTx) error, reset func()) error {
+	d.onUpdate()
+	return d.DB.Update(f, reset)
+}
+
+// dropChainClient removes the wallet's chain client, as Stop does.
+func dropChainClient(w *Wallet) {
+	w.chainClientLock.Lock()
+	w.chainClient = nil
+	w.chainClientLock.Unlock()
+}
+
+// internalKeyCount returns the number of change addresses of account 0 committed to the database.
+func internalKeyCount(t *testing.T, w *Wallet) uint32 {
+	t.Helper()
+
+	var count uint32
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		props, err := w.Manager.ScopedKeyManager().AccountProperties(tx.ReadBucket(waddrmgrNamespaceKey), 0)
+		if err != nil {
+			return err
+		}
+		count = props.InternalKeyCount
+		return nil
+	})
+	require.NoError(t, err)
+	return count
 }
 
 // TestSendOutputsWithoutChainClientRecordsNothing checks that a send whose wallet loses its chain client while the
@@ -573,28 +597,53 @@ func TestSendOutputsWithoutChainClientRecordsNothing(t *testing.T) {
 	w, cleanup := testWallet(t)
 	t.Cleanup(cleanup)
 	funding := fundWallet(t, w, 100_000)
-	// Remove the chain client when the creation asks for the chain tip, as Stop does to a wallet that is stopped
-	// while a send is in progress.
-	client := &tipHookChainClient{
-		onBlockStamp: func() {
-			w.chainClientLock.Lock()
-			w.chainClient = nil
-			w.chainClientLock.Unlock()
+	before := internalKeyCount(t, w)
+	client := &scriptedChainClient{
+		notify: func([]btcutil.Address) error {
+			t.Error("an unrecorded transaction must not be watched")
+			return nil
+		},
+		send: func(*wire.MsgTx) error {
+			t.Error("an unrecorded transaction must not be broadcast")
+			return nil
 		},
 	}
-	client.notify = func([]btcutil.Address) error {
-		t.Error("an unrecorded transaction must not be watched")
-		return nil
-	}
-	client.send = func(*wire.MsgTx) error {
-		t.Error("an unrecorded transaction must not be broadcast")
-		return nil
-	}
 	w.chainClient = client
+	// Remove the chain client when the creation opens its database transaction, which is after it checked for a
+	// chain client, as Stop does to a wallet that is stopped while a send is in progress.
+	w.db = &updateHookDB{DB: w.db, onUpdate: func() { dropChainClient(w) }}
 
 	tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
 	require.ErrorIs(t, err, errChainNotConnected)
 	assert.Nil(t, tx)
+	// The creation got past its own check for a chain client: it committed a change address.
+	require.Equal(t, before+1, internalKeyCount(t, w))
+	unmined, unspent := walletTxState(t, w)
+	assert.Empty(t, unmined)
+	require.Len(t, unspent, 1)
+	assert.Equal(t, funding, unspent[0].OutPoint)
+}
+
+// TestSendOutputsWithoutChainClientCommitsNoChangeAddress checks that a send whose wallet has lost its chain client
+// by the time the creation starts fails before a change address is committed.
+func TestSendOutputsWithoutChainClientCommitsNoChangeAddress(t *testing.T) {
+	w, cleanup := testWallet(t)
+	t.Cleanup(cleanup)
+	funding := fundWallet(t, w, 100_000)
+	before := internalKeyCount(t, w)
+	// The SPV peer check is the send's last call before the creation, and the creation makes none.
+	w.chainClient = &scriptedChainClient{
+		backEnd: "neutrino",
+		progress: func() (*chain.SyncProgress, error) {
+			dropChainClient(w)
+			return &chain.SyncProgress{Connections: 1}, nil
+		},
+	}
+
+	tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
+	require.ErrorIs(t, err, errChainNotConnected)
+	assert.Nil(t, tx)
+	require.Equal(t, before, internalKeyCount(t, w))
 	unmined, unspent := walletTxState(t, w)
 	assert.Empty(t, unmined)
 	require.Len(t, unspent, 1)

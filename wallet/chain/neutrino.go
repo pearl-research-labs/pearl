@@ -2,7 +2,6 @@ package chain
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -17,7 +16,6 @@ import (
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/spv/pushtx"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
@@ -186,28 +184,6 @@ func (s *NeutrinoClient) SyncProgress() (*SyncProgress, error) {
 		FilterHeaderHeight: filterHeight,
 		BestPeerHeight:     s.CS.BestPeerHeight(),
 		Connections:        s.CS.ConnectedCount(),
-	}, nil
-}
-
-// BlockStamp returns the chain service's current best block, or an error if
-// the client has been shut down. It reads CS.BestBlock live rather than a
-// notification-handler snapshot.
-func (s *NeutrinoClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
-	select {
-	case <-s.quit:
-		return nil, errors.New("disconnected")
-	default:
-	}
-
-	chainTip, err := s.CS.BestBlock()
-	if err != nil {
-		return nil, err
-	}
-
-	return &waddrmgr.BlockStamp{
-		Hash:      chainTip.Hash,
-		Height:    chainTip.Height,
-		Timestamp: chainTip.Timestamp,
 	}, nil
 }
 

@@ -7,13 +7,13 @@ package wallet
 import (
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
+	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -525,27 +525,32 @@ func TestChangePrivatePassphraseKeepsLockState(t *testing.T) {
 	})
 }
 
-// TestCreateTxReadsTipAfterWaiting checks that a creation that waits for another one reads the chain tip only once
-// its turn has come, so that it counts confirmations from a tip no older than the outputs it selects from. The test
-// holds lockStateMu itself, as createTx does for a whole creation.
-func TestCreateTxReadsTipAfterWaiting(t *testing.T) {
+// TestCreateTxCountsFromTipAfterWaiting checks that a creation that waits for another one counts confirmations from
+// the wallet's sync height once its turn has come, whether or not it had started waiting when the height advanced.
+// The chain backend's tip is left behind the wallet. The test holds lockStateMu itself, as createTx does for a whole
+// creation.
+func TestCreateTxCountsFromTipAfterWaiting(t *testing.T) {
 	t.Parallel()
 
 	w, _ := testWallet(t)
-	fundWallet(t, w, 100_000)
-	var tipReads atomic.Int32
-	w.chainClient = &tipHookChainClient{onBlockStamp: func() { tipReads.Add(1) }}
+	const synced = 1000
+	w.chainClient = &chainReadClient{tip: synced}
+	setSyncedTip(t, w, synced)
+	funding := addCredit(t, w, synced, false, 100_000)
 
+	output := externalTaprootOutput(t, 50_000)
 	w.lockStateMu.Lock()
 	created := make(chan error, 1)
+	var tx *txauthor.AuthoredTx
 	go func() {
-		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
+		var err error
+		tx, err = w.createTx([]*wire.TxOut{output}, 0, 2, 1000, nil)
 		created <- err
 	}()
-	require.Never(t, func() bool { return tipReads.Load() > 0 }, quietPeriod/2, tick,
-		"the chain tip was read before the creation's turn")
+	setSyncedTip(t, w, synced+1)
 	w.lockStateMu.Unlock()
 
 	require.NoError(t, <-created)
-	require.EqualValues(t, 1, tipReads.Load())
+	require.Len(t, tx.Tx.TxIn, 1)
+	require.Equal(t, funding, tx.Tx.TxIn[0].PreviousOutPoint)
 }

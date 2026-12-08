@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,4 +200,66 @@ func TestMapRPCErrPre2402Strings(t *testing.T) {
 
 		require.ErrorIs(t, neutrinoClient.MapRPCErr(rpcErr), tc.wantErr, tc.rpcErr)
 	}
+}
+
+// TestRPCClientHandlerMakesNoRequests checks that a started pearld client delivers notifications without asking pearld
+// for anything beyond the network check of Start, and closes its notification channel when stopped. The server
+// answers every other request with an error.
+func TestRPCClientHandlerMakesNoRequests(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu      sync.Mutex
+		methods []string
+	)
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var request btcjson.Request
+			if err := conn.ReadJSON(&request); err != nil {
+				return
+			}
+			mu.Lock()
+			methods = append(methods, request.Method)
+			mu.Unlock()
+
+			response := btcjson.Response{ID: &request.ID}
+			if request.Method == "getcurrentnet" {
+				response.Result = json.RawMessage(strconv.FormatUint(uint64(chaincfg.SimNetParams.Net), 10))
+			} else {
+				response.Error = &btcjson.RPCError{Code: btcjson.ErrRPCMisc, Message: "unavailable"}
+			}
+			if err := conn.WriteJSON(response); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
+		nil, true, 1)
+	require.NoError(t, err)
+	require.NoError(t, client.Start(t.Context()))
+	t.Cleanup(client.Stop)
+
+	select {
+	case n, ok := <-client.Notifications():
+		require.True(t, ok, "the notification channel closed")
+		require.IsType(t, ClientConnected{}, n)
+	case <-time.After(maxDur):
+		t.Fatalf("no ClientConnected notification within %v", maxDur)
+	}
+	mu.Lock()
+	require.Equal(t, []string{"getcurrentnet"}, methods)
+	mu.Unlock()
+
+	client.Stop()
+	client.WaitForShutdown()
+	_, ok := <-client.Notifications()
+	require.False(t, ok, "the notification channel is open after Stop")
 }

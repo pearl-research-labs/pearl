@@ -19,7 +19,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	"github.com/pearl-research-labs/pearl/node/wire"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
@@ -32,7 +31,6 @@ type RPCClient struct {
 
 	enqueueNotification chan interface{}
 	dequeueNotification chan interface{}
-	currentBlock        chan *waddrmgr.BlockStamp
 
 	quit    chan struct{}
 	wg      sync.WaitGroup
@@ -72,7 +70,6 @@ func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, cert
 		reconnectAttempts:   reconnectAttempts,
 		enqueueNotification: make(chan interface{}),
 		dequeueNotification: make(chan interface{}),
-		currentBlock:        make(chan *waddrmgr.BlockStamp),
 		quit:                make(chan struct{}),
 	}
 	ntfnCallbacks := &rpcclient.NotificationHandlers{
@@ -207,17 +204,6 @@ func (c *RPCClient) Notifications() <-chan interface{} {
 	return c.dequeueNotification
 }
 
-// BlockStamp returns the latest block notified by the client, or an error
-// if the client has been shut down.
-func (c *RPCClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
-	select {
-	case bs := <-c.currentBlock:
-		return bs, nil
-	case <-c.quit:
-		return nil, errors.New("disconnected")
-	}
-}
-
 // FilterBlocks scans the requested blocks for addresses and outpoints of interest, using pearld's compact filters and
 // blocks. See filterBlocks for the matching rules and the response.
 func (c *RPCClient) FilterBlocks(
@@ -336,19 +322,8 @@ func (c *RPCClient) onRescanFinished(hash *chainhash.Hash, height int32, blkTime
 
 }
 
-// handler maintains a queue of notifications and the current state (best
-// block) of the chain.
+// handler maintains a queue of notifications.
 func (c *RPCClient) handler() {
-	hash, height, err := c.GetBestBlock()
-	if err != nil {
-		log.Errorf("Failed to receive best block from chain server: %v", err)
-		c.Stop()
-		c.wg.Done()
-		return
-	}
-
-	bs := &waddrmgr.BlockStamp{Hash: *hash, Height: height}
-
 	// TODO: Rather than leaving this as an unbounded queue for all types of
 	// notifications, try dropping ones where a later enqueued notification
 	// can fully invalidate one waiting to be processed.  For example,
@@ -381,13 +356,6 @@ out:
 			notifications = append(notifications, n)
 
 		case dequeue <- next:
-			if n, ok := next.(BlockConnected); ok {
-				bs = &waddrmgr.BlockStamp{
-					Height: n.Height,
-					Hash:   n.Hash,
-				}
-			}
-
 			notifications[0] = nil
 			notifications = notifications[1:]
 			if len(notifications) != 0 {
@@ -400,8 +368,6 @@ out:
 				}
 				dequeue = nil
 			}
-
-		case c.currentBlock <- bs:
 
 		case <-c.quit:
 			break out

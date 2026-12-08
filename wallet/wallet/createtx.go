@@ -88,16 +88,8 @@ func (s secretSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool, err
 func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
 	feeSatPerKb btcutil.Amount) (*txauthor.AuthoredTx, error) {
 
-	chainClient, err := w.requireChainClient()
-	if err != nil {
-		return nil, err
-	}
-
-	// Get the current block's height and hash. The caller serializes creations, so the tip is read only once this
-	// creation's turn has come, and is not older than the outputs it selects from. Neither backend makes a
-	// network request for it.
-	bs, err := chainClient.BlockStamp()
-	if err != nil {
+	// A wallet without a chain client cannot send the transaction, so refuse before a change address is committed.
+	if _, err := w.requireChainClient(); err != nil {
 		return nil, err
 	}
 
@@ -114,13 +106,13 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 	defer w.newAddrMtx.Unlock()
 
 	var tx *txauthor.AuthoredTx
-	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
+	err := walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
 		addrmgrNs, changeSource, err := w.addrMgrWithChangeSource(dbtx, account)
 		if err != nil {
 			return err
 		}
 
-		eligible, err := w.findEligibleOutputs(dbtx, account, minconf, bs)
+		eligible, err := w.findEligibleOutputs(dbtx, account, minconf)
 		if err != nil {
 			return err
 		}
@@ -159,12 +151,20 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 }
 
 // findEligibleOutputs returns the unspent, unlocked outputs of the BIP0086 scope of the given account that meet the
-// minconf policy and, for coinbase outputs, coinbase maturity.
-func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32,
-	bs *waddrmgr.BlockStamp) ([]wtxmgr.Credit, error) {
-
+// minconf policy and, for coinbase outputs, coinbase maturity. Confirmations are counted from the block the wallet is
+// synced to, as the balance and listunspent count them, and not from the chain backend's tip, which is ahead of the
+// wallet while it catches up.
+func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32) ([]wtxmgr.Credit, error) {
 	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
 	txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
+
+	// Take the sync height from this database transaction, so that it is the height the unspent outputs read below
+	// were recorded at. The manager's in-memory height can be ahead of the database: a write transaction that
+	// advances it updates memory before it commits, and does not undo that if it fails.
+	bs, err := waddrmgr.FetchSyncedTo(addrmgrNs)
+	if err != nil {
+		return nil, err
+	}
 
 	unspent, err := w.TxStore.UnspentOutputs(txmgrNs)
 	if err != nil {
