@@ -127,7 +127,7 @@ const (
 	ErrUnsupportedAccountType
 
 	// ErrUnsupportedAddressType indicates that the database holds an address of a type this address manager
-	// does not support.
+	// does not support, or records an address schema for the BIP0086 scope other than the one it writes.
 	ErrUnsupportedAddressType
 )
 

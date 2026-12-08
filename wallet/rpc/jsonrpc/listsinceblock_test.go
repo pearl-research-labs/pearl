@@ -269,9 +269,9 @@ func TestListSinceBlockOlderBlocks(t *testing.T) {
 func openV115WalletWithZeroHash(t *testing.T) *wallet.Wallet {
 	t.Helper()
 
-	savedScope, savedAddrMap := waddrmgr.KeyScopeBIP0086, waddrmgr.ScopeAddrMap
+	savedScope := waddrmgr.KeyScopeBIP0086
 	waddrmgr.InitKeyScopes(chaincfg.SimNetParams.HDCoinType)
-	t.Cleanup(func() { waddrmgr.KeyScopeBIP0086, waddrmgr.ScopeAddrMap = savedScope, savedAddrMap })
+	t.Cleanup(func() { waddrmgr.KeyScopeBIP0086 = savedScope })
 
 	raw, err := os.ReadFile(filepath.Join("..", "..", "wallet", "testdata", "v1.1.5_simnet", wallet.WalletDBName))
 	require.NoError(t, err)

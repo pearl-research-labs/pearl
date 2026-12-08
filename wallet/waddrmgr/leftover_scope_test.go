@@ -26,8 +26,9 @@ func legacyScope() KeyScope {
 	return KeyScope{Purpose: 222, Coin: KeyScopeBIP0086.Coin}
 }
 
-// legacySchema is the address schema those releases stored for the purpose-222 scope.
-var legacySchema = ScopeAddrSchema{ExternalAddrType: TaprootPubKey, InternalAddrType: TaprootPubKey}
+// legacySchema is the address schema row those releases stored for the purpose-222 scope: pay-to-taproot, type 0, for
+// both branches.
+var legacySchema = []byte{0, 0}
 
 // addLegacyScope stores the purpose-222 scope in the manager's namespace the way those releases stored each of their
 // scopes on creation: the address schema in the root scope-schema bucket, the scope bucket with its sub-buckets, the
@@ -40,7 +41,7 @@ func addLegacyScope(t *testing.T, db walletdb.DB, mgr *Manager) {
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		scopeKey := scopeToBytes(&scope)
-		err := ns.NestedReadWriteBucket(scopeSchemaBucketName).Put(scopeKey[:], scopeSchemaToBytes(&legacySchema))
+		err := ns.NestedReadWriteBucket(scopeSchemaBucketName).Put(scopeKey[:], legacySchema)
 		if err != nil {
 			return err
 		}
@@ -60,7 +61,6 @@ func addLegacyScope(t *testing.T, db walletdb.DB, mgr *Manager) {
 func legacyScopedManager(mgr *Manager) *ScopedKeyManager {
 	return &ScopedKeyManager{
 		scope:       legacyScope(),
-		addrSchema:  legacySchema,
 		rootManager: mgr,
 		addrs:       make(map[addrKey]ManagedAddress),
 		acctInfo:    make(map[uint32]*accountInfo),

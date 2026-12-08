@@ -32,30 +32,6 @@ var (
 	ErrInvalidSignature = fmt.Errorf("private key sig doesn't validate against pubkey")
 )
 
-// AddressType represents the various address types waddrmgr is currently able
-// to generate, and maintain.
-//
-// NOTE: These MUST be stable as they're used for scope address schema
-// recognition within the database.
-type AddressType uint8
-
-const (
-	// TaprootPubKey represents a p2tr (pay-to-taproot) address type that
-	// uses BIP-0086 (for the derivation path and for calculating the tap
-	// root hash/tweak).
-	TaprootPubKey AddressType = iota
-)
-
-// String returns a human-readbale format of the address type.
-func (a AddressType) String() string {
-	switch a {
-	case TaprootPubKey:
-		return "TaprootPubKey"
-	default:
-		return "Unknown"
-	}
-}
-
 // ManagedAddress is an interface that provides acces to information regarding
 // an address managed by an address manager. Concrete implementations of this
 // type may provide further fields to provide information specific to that type
@@ -81,11 +57,6 @@ type ManagedAddress interface {
 
 	// Used returns true if the backing address has been used in a transaction.
 	Used(ns walletdb.ReadBucket) bool
-
-	// AddrType returns the address type of the managed address. This can
-	// be used to quickly discern the address type without further
-	// processing
-	AddrType() AddressType
 }
 
 // ManagedPubKeyAddress extends ManagedAddress and additionally provides the
@@ -121,7 +92,6 @@ type managedAddress struct {
 	address        btcutil.Address
 	internal       bool
 	compressed     bool
-	addrType       AddressType
 	pubKey         *btcec.PublicKey
 }
 
@@ -134,14 +104,6 @@ var _ ManagedPubKeyAddress = (*managedAddress)(nil)
 // This is part of the ManagedAddress interface implementation.
 func (a *managedAddress) InternalAccount() uint32 {
 	return a.derivationPath.InternalAccount
-}
-
-// AddrType returns the address type of the managed address. This can be used
-// to quickly discern the address type without further processing
-//
-// This is part of the ManagedAddress interface implementation.
-func (a *managedAddress) AddrType() AddressType {
-	return a.addrType
 }
 
 // Address returns the btcutil.Address which represents the managed address.
@@ -284,13 +246,6 @@ func (a *managedAddress) DerivationInfo() (KeyScope, DerivationPath) {
 	return a.manager.Scope(), a.derivationPath
 }
 
-// signature abstracts over a signature that can be verified given a message
-// and public key.
-type signature interface {
-	// Verify returns true if the sig is valid, and false otherwise.
-	Verify([]byte, *btcec.PublicKey) bool
-}
-
 // Validate takes a random message and a private key and ensures that:
 //
 //  1. The private key properly maps back to the target address.
@@ -318,12 +273,12 @@ func (a *managedAddress) Validate(msg [32]byte, priv *btcec.PrivateKey) error {
 	}
 
 	// Next, we'll verify that if we take the base public key, and generate
-	// an address of the corresponding type, that matches up w/ what we've
-	// stored internally.
+	// its pay-to-taproot address, that matches up w/ what we've stored
+	// internally.
 	//
 	// This can potentially catch a hardware/software error when mapping
 	// the public key to an address.
-	addr, err := newManagedAddress(a.manager, a.derivationPath, a.pubKey, a.addrType)
+	addr, err := newManagedAddress(a.manager, a.derivationPath, a.pubKey)
 	if err != nil {
 		return fmt.Errorf("unable to re-create addr: %w", err)
 	}
@@ -334,25 +289,14 @@ func (a *managedAddress) Validate(msg [32]byte, priv *btcec.PrivateKey) error {
 
 	// With the two above checks, we'll now execute our final sanity check:
 	// make sure we can generate a signature that verifies under the target
-	// public key.
+	// public key. The address is pay-to-taproot, so the signature is a schnorr signature.
 	//
 	// TODO(roasbeef): potentially run _all_ checks then see which one
 	// fails?
-	var sig signature
-
-	switch a.addrType {
-	// For the taproot addr type, we'll generate a schnorr signature to
-	// verify against.
-	case TaprootPubKey:
-		sig, err = schnorr.Sign(priv, msg[:])
-		if err != nil {
-			return fmt.Errorf("unable to generate validate "+
-				"schnorr sig: %w", err)
-		}
-
-	default:
-		return fmt.Errorf("unable to validate addr, unknown type: %v",
-			a.addrType)
+	sig, err := schnorr.Sign(priv, msg[:])
+	if err != nil {
+		return fmt.Errorf("unable to generate validate "+
+			"schnorr sig: %w", err)
 	}
 
 	if !sig.Verify(msg[:], basePubKey) {
@@ -364,8 +308,8 @@ func (a *managedAddress) Validate(msg [32]byte, priv *btcec.PrivateKey) error {
 
 // newManagedAddress returns a new managed address for the passed public key and derivation path. The address is
 // always pay-to-taproot with a compressed public key.
-func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath, pubKey *btcec.PublicKey,
-	addrType AddressType) (*managedAddress, error) {
+func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath, pubKey *btcec.PublicKey) (
+	*managedAddress, error) {
 
 	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
 	address, err := btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), s.rootManager.ChainParams())
@@ -378,7 +322,6 @@ func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath, pubKe
 		address:        address,
 		derivationPath: derivationPath,
 		internal:       false,
-		addrType:       addrType,
 		compressed:     true, // Taproot always uses compressed keys
 		pubKey:         pubKey,
 	}, nil

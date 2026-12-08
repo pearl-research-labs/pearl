@@ -891,8 +891,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	if _, err := fetchReadScopeBucket(ns, &scope); err != nil {
 		return nil, errScopeNotFound(scope)
 	}
-	scopeSchema, err := fetchScopeAddrSchema(ns, &scope)
-	if err != nil {
+	if err := checkScopeSchema(ns, &scope); err != nil {
 		return nil, err
 	}
 
@@ -929,10 +928,9 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	}
 
 	scopedManager := &ScopedKeyManager{
-		scope:      scope,
-		addrSchema: *scopeSchema,
-		addrs:      make(map[addrKey]ManagedAddress),
-		acctInfo:   make(map[uint32]*accountInfo),
+		scope:    scope,
+		addrs:    make(map[addrKey]ManagedAddress),
+		acctInfo: make(map[uint32]*accountInfo),
 	}
 
 	// Create new address manager with the given parameters.  Also,
@@ -1120,7 +1118,7 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	}
 
 	// Perform the initial bucket creation and database namespace setup.
-	if err := createManagerNS(ns, ScopeAddrMap); err != nil {
+	if err := createManagerNS(ns); err != nil {
 		return maybeConvertDbError(err)
 	}
 

@@ -69,18 +69,6 @@ func (k KeyScope) String() string {
 	return fmt.Sprintf("m/%v'/%v'", k.Purpose, k.Coin)
 }
 
-// ScopeAddrSchema is the address schema of a particular KeyScope. This will be
-// persisted within the database, and will be consulted when deriving any keys
-// for a particular scope to know how to encode the public keys as addresses.
-type ScopeAddrSchema struct {
-	// ExternalAddrType is the address type for all keys within branch 0.
-	ExternalAddrType AddressType
-
-	// InternalAddrType is the address type for all keys within branch 1
-	// (change addresses).
-	InternalAddrType AddressType
-}
-
 var (
 	// KeyScopeBIP0086 is the key scope for BIP0086 derivation. BIP0086
 	// will be used to derive all p2tr addresses.
@@ -90,29 +78,16 @@ var (
 		Purpose: 86,
 		Coin:    chaincfg.HDCoinTypePearl,
 	}
-
-	// ScopeAddrMap is a map from the BIP0086 key scope to its address
-	// schema. This will be consulted during the initial creation of the
-	// root key manager.
-	ScopeAddrMap = map[KeyScope]ScopeAddrSchema{
-		KeyScopeBIP0086: {
-			ExternalAddrType: TaprootPubKey,
-			InternalAddrType: TaprootPubKey,
-		},
-	}
 )
 
-// InitKeyScopes reinitialises the package-level key scopes and their derived
-// maps to use the given coin type. Call this once at program startup, before
+// InitKeyScopes reinitialises the package-level key scope to use the given
+// coin type. Call this once at program startup, before
 // any wallet is created or opened, passing chaincfg.Params.HDCoinType.
 // This ensures the BIP-86 derivation path matches the active network:
 // coin=1 for testnet (matching "m/86'/1'/0'/0/0"),
 // coin=808276 for mainnet (matching "m/86'/808276'/0'/0/0").
 func InitKeyScopes(coinType uint32) {
 	KeyScopeBIP0086 = KeyScope{Purpose: 86, Coin: coinType}
-	ScopeAddrMap = map[KeyScope]ScopeAddrSchema{
-		KeyScopeBIP0086: {ExternalAddrType: TaprootPubKey, InternalAddrType: TaprootPubKey},
-	}
 }
 
 // ScopedKeyManager is a sub key manager under the main root key manager. The
@@ -137,10 +112,6 @@ type ScopedKeyManager struct {
 	// scope is the scope of this key manager. We can only generate keys
 	// that are direct children of this scope.
 	scope KeyScope
-
-	// addrSchema is the address schema for this sub manager. This will be
-	// consulted when encoding addresses from derived keys.
-	addrSchema ScopeAddrSchema
 
 	// rootManager provides access to the root key manager through the
 	// KeyManagerRoot interface. This restricts ScopedKeyManager to using
@@ -249,15 +220,11 @@ func (s *ScopedKeyManager) keyToManaged(derivedKey *hdkeychain.ExtendedKey,
 
 	defer derivedKey.Zero()
 
-	// Choose the type of address to derive for the branch.
-	internal := derivationPath.Branch == InternalBranch
-	addrType := s.branchAddrType(internal)
-
 	pubKey, err := derivedKey.ECPubKey()
 	if err != nil {
 		return nil, err
 	}
-	ma, err := newManagedAddress(s, derivationPath, pubKey, addrType)
+	ma, err := newManagedAddress(s, derivationPath, pubKey)
 	if err != nil {
 		return nil, err
 	}
@@ -632,15 +599,6 @@ func (s *ScopedKeyManager) AddrAccount(ns walletdb.ReadBucket,
 	return account, nil
 }
 
-// branchAddrType determines the type of address that should be generated based
-// on whether it's an internal address or not, using the manager's address schema.
-func (s *ScopedKeyManager) branchAddrType(internal bool) AddressType {
-	if internal {
-		return s.addrSchema.InternalAddrType
-	}
-	return s.addrSchema.ExternalAddrType
-}
-
 // nextAddresses returns the specified number of next chained address from the
 // branch indicated by the internal flag. It returns no address, and creates
 // none, when numAddresses is zero.
@@ -741,12 +699,11 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 func (s *ScopedKeyManager) storeNextAddresses(ns walletdb.ReadWriteBucket, account uint32, acctInfo *accountInfo,
 	internal bool, nextIndex uint32, more func(nextIndex, derived uint32) bool) ([]*managedAddress, error) {
 
-	// Choose the branch and the type of address to derive for it.
+	// Choose the branch to derive from.
 	branchNum := ExternalBranch
 	if internal {
 		branchNum = InternalBranch
 	}
-	addrType := s.branchAddrType(internal)
 
 	// Derive the appropriate branch key and ensure it is zeroed when done.
 	branchKey, err := acctInfo.acctKeyPub.DeriveNonStandard(branchNum) // nolint:staticcheck
@@ -803,7 +760,7 @@ func (s *ScopedKeyManager) storeNextAddresses(ns walletdb.ReadWriteBucket, accou
 		if err != nil {
 			return nil, err
 		}
-		addr, err := newManagedAddress(s, derivationPath, pubKey, addrType)
+		addr, err := newManagedAddress(s, derivationPath, pubKey)
 		if err != nil {
 			return nil, err
 		}

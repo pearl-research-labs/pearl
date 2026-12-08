@@ -35,9 +35,9 @@ const (
 func useSimnet(t *testing.T) {
 	t.Helper()
 	savedNet := activeNet
-	savedScope, savedAddrMap := waddrmgr.KeyScopeBIP0086, waddrmgr.ScopeAddrMap
+	savedScope := waddrmgr.KeyScopeBIP0086
 	t.Cleanup(func() {
-		waddrmgr.KeyScopeBIP0086, waddrmgr.ScopeAddrMap = savedScope, savedAddrMap
+		waddrmgr.KeyScopeBIP0086 = savedScope
 		activeNet = savedNet
 	})
 	activeNet = &netparams.SimNetParams

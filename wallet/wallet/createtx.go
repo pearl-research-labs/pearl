@@ -225,13 +225,6 @@ func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minco
 func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx, account uint32) (
 	walletdb.ReadWriteBucket, *txauthor.ChangeSource, error) {
 
-	// Determine the address type for change addresses of the given
-	// account.
-	addrType := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0086].InternalAddrType
-	if addrType != waddrmgr.TaprootPubKey {
-		return nil, nil, fmt.Errorf("unsupported address type: %v", addrType)
-	}
-
 	addrmgrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
 
 	newChangeScript := func() ([]byte, error) {

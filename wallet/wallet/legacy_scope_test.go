@@ -59,9 +59,9 @@ var v115LegacyScope = waddrmgr.KeyScope{Purpose: 222, Coin: chaincfg.SimNetParam
 func useSimnetKeyScopes(t *testing.T) {
 	t.Helper()
 
-	savedScope, savedAddrMap := waddrmgr.KeyScopeBIP0086, waddrmgr.ScopeAddrMap
+	savedScope := waddrmgr.KeyScopeBIP0086
 	waddrmgr.InitKeyScopes(chaincfg.SimNetParams.HDCoinType)
-	t.Cleanup(func() { waddrmgr.KeyScopeBIP0086, waddrmgr.ScopeAddrMap = savedScope, savedAddrMap })
+	t.Cleanup(func() { waddrmgr.KeyScopeBIP0086 = savedScope })
 }
 
 // captureAddrMgrWarnings points the address manager's logger at a buffer until the test ends, and returns a function

@@ -34,7 +34,7 @@ func runLoadConfig(t *testing.T, confText string, extraArgs ...string) (*config,
 
 	savedArgs := os.Args
 	savedNet := activeNet
-	savedScope, savedAddrMap := waddrmgr.KeyScopeBIP0086, waddrmgr.ScopeAddrMap
+	savedScope := waddrmgr.KeyScopeBIP0086
 	savedRotator, savedPipe := logRotator, logRotatorPipe
 	t.Cleanup(func() {
 		if logRotatorPipe != savedPipe {
@@ -42,7 +42,7 @@ func runLoadConfig(t *testing.T, confText string, extraArgs ...string) (*config,
 			_ = logRotator.Close()
 		}
 		logRotator, logRotatorPipe = savedRotator, savedPipe
-		waddrmgr.KeyScopeBIP0086, waddrmgr.ScopeAddrMap = savedScope, savedAddrMap
+		waddrmgr.KeyScopeBIP0086 = savedScope
 		activeNet = savedNet
 		os.Args = savedArgs
 	})
