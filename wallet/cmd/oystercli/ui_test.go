@@ -63,7 +63,15 @@ func TestFriendlyError(t *testing.T) {
 		},
 		{
 			"fee below the relay minimum",
-			rpcErr(btcjson.ErrRPCInternal.Code, "mempool min fee not met: 250 < 1000"),
+			rpcErr(btcjson.ErrRPCInternal.Code, "-26: TX rejected: transaction "+
+				"3fbf8a0fac2fe53040497d783d2b40178cecf52e31795e23cec4300dc81d892a has 1 fees which is under the "+
+				"required amount of 154"),
+			"The fee is too low for the network to accept this transaction. This often means the transaction is " +
+				"large: send a smaller amount, or set a higher fee rate.",
+		},
+		{
+			"fee rate below what a full mempool accepts",
+			rpcErr(btcjson.ErrRPCInternal.Code, "-26: TX rejected: mempool min fee not met: 250 <= 1000 grain/kB"),
 			"The fee is too low for the network to accept this transaction. This often means the transaction is " +
 				"large: send a smaller amount, or set a higher fee rate.",
 		},

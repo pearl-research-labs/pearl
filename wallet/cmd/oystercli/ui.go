@@ -180,6 +180,14 @@ func printError(err error) {
 	}
 }
 
+// isLowFeeRejection reports whether msg is pearld rejecting a transaction for its fee. The daemon passes pearld's
+// message on unchanged, so these are pearld's texts (node/mempool/mempool.go): a fee below the minimum relay fee, and
+// a fee rate at or below the last one a full mempool evicted.
+func isLowFeeRejection(msg string) bool {
+	return strings.Contains(msg, "fees which is under the required amount") ||
+		strings.Contains(msg, "mempool min fee not met")
+}
+
 // friendlyError maps common RPC failures to actionable messages.
 func friendlyError(err error) string {
 	var rpcErr *btcjson.RPCError
@@ -194,7 +202,7 @@ func friendlyError(err error) string {
 		case btcjson.ErrRPCInvalidAddressOrKey:
 			return "Invalid address or key."
 		}
-		if strings.Contains(rpcErr.Message, "mempool min fee not met") {
+		if isLowFeeRejection(rpcErr.Message) {
 			return "The fee is too low for the network to accept this transaction. This often means the " +
 				"transaction is large: send a smaller amount, or set a higher fee rate."
 		}
