@@ -7,7 +7,7 @@
 //! si = delta(device) * alpha_A[i] * l2f_A[i]
 //! sj = delta(device) * alpha_B[j] * l2f_B[j]
 //! v_iju = (au^2 + si^2) * (bu^2 + sj^2) / 2^21
-//! T_iju = max(ulp_Device(Z_ij,s), 32 * ulp_23(M_ij))^2 / 32
+//! T_iju = max(ulp_Device(Z_ij,s), 16 * ulp_23(M_ij))^2 / 32
 //! ```
 //!
 //! `X_A` and `X_B` are clean BF16 entries, `alpha` is the row scale, and `l2f` is
@@ -17,7 +17,7 @@
 //! gives the `2^-21` factor in `v`. `M` is the cell's replay magnitude and `Z` is
 //! the magnitude of the window containing `u`; B200 sets `Z = M`.
 //!
-//! Write `q = max(e(Z_ij,s) - W, e(M_ij) - 18)`, where `e(x)` is
+//! Write `q = max(e(Z_ij,s) - W, e(M_ij) - 19)`, where `e(x)` is
 //! `floor(log2 |x|)` for nonzero `x`. A zero M or Z contribution has zero ULP; only a
 //! jointly-zero threshold disables skipping. `W` is 13 on H100 and 25 on B200.
 //! Skippability is decided using a fixed-point lower bound on `log2(v)`
@@ -63,12 +63,12 @@
 //!
 //! # The skip predicate
 //!
-//! With `E_GRID = q + 157` (`0` only when both M and Z are zero), substituting the scores
+//! With `E_GRID = q + 158` (`0` only when both M and Z are zero), substituting the scores
 //! into the threshold and folding constants gives the consensus rule
 //!
 //! ```text
 //! skip  <=>  E_GRID != 0  and  lambda_A + lambda_B < 128 * E_GRID + C
-//! C = 64*(16 + 2*SCORE_BIAS) - 128*157 = 45952.
+//! C = 64*(16 + 2*SCORE_BIAS) - 128*158 = 45824.
 //! ```
 //!
 //! Here `16 = 21 - 5`: `v` has a `2^21` denominator while the threshold divides by
@@ -177,11 +177,11 @@ pub const LAMBDA_MIN_LIVE: u64 = 12_928;
 /// `lambda <= 64*(log2 S + 508) < 64*(339 + 508) = 54208`. Honest tiles sit far lower.
 pub const LAMBDA_MAX: u64 = 54_207;
 
-/// Precision of the shared M branch: `ulp_23(M) * 32 = 2^(e(M)-18)`.
-pub const M_WINDOW_BITS: i64 = 18;
+/// Precision of the shared M branch: `ulp_23(M) * 16 = 2^(e(M)-19)`.
+pub const M_WINDOW_BITS: i64 = 19;
 
 /// Bias of the nonnegative grid encoding `E_GRID = q + GRID_EXPONENT_BIAS`.
-pub const GRID_EXPONENT_BIAS: i64 = 157;
+pub const GRID_EXPONENT_BIAS: i64 = 158;
 
 /// The skip threshold's additive constant:
 /// `lambda_A + lambda_B < 128 * E_GRID + SKIP_THRESHOLD_OFFSET`.
@@ -363,7 +363,7 @@ pub fn cell_exponent(m: f64) -> u64 {
     magnitude_exponent(m).map_or(0, |e| (e + 139) as u64)
 }
 
-/// `E_GRID = max(e(Z)-W, e(M)-18) + 157`, with zero contributions omitted.
+/// `E_GRID = max(e(Z)-W, e(M)-19) + 158`, with zero contributions omitted.
 /// Returns zero only when both magnitudes are zero.
 pub fn grid_exponent(device: Device, z: f64, m: f64) -> u64 {
     grid_exponent_from_binades(
@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn offset_matches_the_folded_constant_and_the_certificate_fits_rc16() {
-        assert_eq!(SKIP_THRESHOLD_OFFSET, 45_952);
+        assert_eq!(SKIP_THRESHOLD_OFFSET, 45_824);
         assert_eq!(
             SKIP_THRESHOLD_OFFSET,
             64 * (16 + 2 * SCORE_BIAS) - 128 * GRID_EXPONENT_BIAS as u64
@@ -606,10 +606,10 @@ mod tests {
 
     #[test]
     fn grid_exponent_applies_device_z_and_shared_m_branches() {
-        assert_eq!(grid_exponent(Device::H100, 128.0, 256.0), 151);
+        assert_eq!(grid_exponent(Device::H100, 128.0, 256.0), 152);
         assert_eq!(grid_exponent(Device::B200, 256.0, 256.0), 147);
         // On H100, a large window-local c can dominate the cell-wide M branch.
-        assert_eq!(grid_exponent(Device::H100, 1024.0, 256.0), 154);
+        assert_eq!(grid_exponent(Device::H100, 1024.0, 256.0), 155);
     }
 
     #[test]

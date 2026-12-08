@@ -980,9 +980,9 @@ pub(crate) fn eval_matmul_b200_constraints<V, S, E>(
     // ---- MB15 — consolidated-policy skip flags. Boolean; pinned to 0 on padding rows
     // and on zero grids. On a nonzero grid, lane u is
     // skipped exactly when
-    //   LAMBDA_A + LAMBDA_B < 128*E_GRID + 45952.
+    //   LAMBDA_A + LAMBDA_B < 128*E_GRID + 45824.
     // Claiming non-skip costs the lane's RC16 (ctl.rs) on the key
-    //   LAMBDA_A + LAMBDA_B - 128*E_GRID - 45952,
+    //   LAMBDA_A + LAMBDA_B - 128*E_GRID - 45824,
     // filter `CELL_NONZERO * (1 - SKIP_FLAG)`: a true skip makes the key negative, wrapping
     // it far outside [0, 2^16) and forcing the flag to 1. Satisfiable traces keep honest
     // non-skip keys below 2^16 (LAMBDA <= 54207, and E_CELL >= 121 on nonzero cells).
