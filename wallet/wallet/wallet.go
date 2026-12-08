@@ -32,7 +32,6 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
-	"github.com/pearl-research-labs/pearl/wallet/walletdb/migration"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
@@ -3012,29 +3011,20 @@ func OpenWithRetry(db walletdb.DB, pubPass []byte, params *chaincfg.Params,
 		txMgr   *wtxmgr.Store
 	)
 
-	// Before attempting to open the wallet, we'll check if there are any
-	// database upgrades for us to proceed. We'll also create our references
-	// to the address and transaction managers, as they are backed by the
+	// Create our references to the address and transaction managers, as they are backed by the database. Each store
+	// refuses to open unless its stored version is the only one any release has written, so opening only reads the
 	// database.
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		addrMgrBucket := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+		addrMgrBucket := tx.ReadBucket(waddrmgrNamespaceKey)
 		if addrMgrBucket == nil {
 			return errors.New("missing address manager namespace")
 		}
-		txMgrBucket := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+		txMgrBucket := tx.ReadBucket(wtxmgrNamespaceKey)
 		if txMgrBucket == nil {
 			return errors.New("missing transaction manager namespace")
 		}
 
-		// Run any database migrations. Currently no migrations are defined,
-		// but the framework is kept for future use.
-		addrMgrUpgrader := waddrmgr.NewMigrationManager(addrMgrBucket)
-		txMgrUpgrader := wtxmgr.NewMigrationManager(txMgrBucket)
-		err := migration.Upgrade(txMgrUpgrader, addrMgrUpgrader)
-		if err != nil {
-			return err
-		}
-
+		var err error
 		addrMgr, err = waddrmgr.Open(addrMgrBucket, pubPass, params)
 		if err != nil {
 			return err

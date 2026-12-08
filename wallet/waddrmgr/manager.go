@@ -802,10 +802,10 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 		str := "failed to fetch version for update"
 		return nil, managerError(ErrDatabase, str, err)
 	}
-	if version < latestMgrVersion {
+	if version < LatestMgrVersion {
 		str := "database upgrade required"
 		return nil, managerError(ErrUpgrade, str, nil)
-	} else if version > latestMgrVersion {
+	} else if version > LatestMgrVersion {
 		str := "database version is greater than latest understood version"
 		return nil, managerError(ErrUpgrade, str, nil)
 	}

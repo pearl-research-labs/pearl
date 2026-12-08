@@ -1180,7 +1180,7 @@ func TestManagerHigherVersion(t *testing.T) {
 	defer teardown()
 
 	// We'll update our manager's version to be one higher than the latest.
-	latestVersion := getLatestVersion()
+	latestVersion := LatestMgrVersion
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		if ns == nil {

@@ -21,15 +21,10 @@ const (
 	// keep within the wallet at any given point in order to recover from
 	// long reorgs.
 	MaxReorgDepth = 10000
-)
 
-var (
-	// LatestMgrVersion is the most recent manager version.
-	LatestMgrVersion = getLatestVersion()
-
-	// latestMgrVersion is the most recent manager version as a variable so
-	// the tests can change it to force errors.
-	latestMgrVersion = LatestMgrVersion
+	// LatestMgrVersion is the version of the address manager database that Create writes and that Open requires.
+	// Every release has written version 1, and older releases refuse any other version, so it is never raised.
+	LatestMgrVersion uint32 = 1
 )
 
 // maybeConvertDbError converts the passed error to a ManagerError with an
@@ -2063,7 +2058,7 @@ func createManagerNS(ns walletdb.ReadWriteBucket,
 		}
 	}
 
-	if err := putManagerVersion(ns, latestMgrVersion); err != nil {
+	if err := putManagerVersion(ns, LatestMgrVersion); err != nil {
 		return err
 	}
 

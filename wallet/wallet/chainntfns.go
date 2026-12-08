@@ -448,9 +448,9 @@ func (s *walletBirthdayStore) SetBirthdayBlock(block waddrmgr.BlockStamp) error 
 // birthdaySanityCheck is a helper function that ensures a birthday block
 // correctly reflects the birthday timestamp within a reasonable timestamp
 // delta. It's intended to be run after the wallet establishes its connection
-// with the backend, but before it begins syncing. This is done as the second
-// part to the wallet's address manager migration where we populate the birthday
-// block to ensure we do not miss any relevant events throughout rescans.
+// with the backend, but before it begins syncing. This is done to populate the
+// birthday block to ensure we do not miss any relevant events throughout
+// rescans.
 // waddrmgr.ErrBirthdayBlockNotSet is returned if the birthday block has not
 // been set yet.
 func birthdaySanityCheck(chainConn chainConn, birthdayStore birthdayStore) (*waddrmgr.BlockStamp, error) {

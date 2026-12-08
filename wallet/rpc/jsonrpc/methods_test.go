@@ -389,7 +389,7 @@ func TestGetInfoWithoutChainRPC(t *testing.T) {
 				bal, err := w.CalculateBalance(1)
 				require.NoError(t, err)
 				want := &btcjson.InfoWalletResult{
-					WalletVersion: int32(waddrmgr.LatestMgrVersion),
+					WalletVersion: 1,
 					Balance:       bal.ToPRL(),
 					Blocks:        7,
 					TestNet:       network.testnet,
@@ -531,7 +531,7 @@ func TestDisconnectedChainRPC(t *testing.T) {
 		resp, rpcErr := answer(t, "getinfo")
 		require.Nil(t, rpcErr)
 		require.Equal(t, &btcjson.InfoWalletResult{
-			WalletVersion: int32(waddrmgr.LatestMgrVersion),
+			WalletVersion: 1,
 			Blocks:        7,
 			PaytxFee:      float64(txrules.DefaultRelayFeePerKb),
 		}, resp)

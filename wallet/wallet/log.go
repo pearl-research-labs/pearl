@@ -7,7 +7,6 @@ package wallet
 import (
 	"github.com/btcsuite/btclog"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
-	"github.com/pearl-research-labs/pearl/wallet/walletdb/migration"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
@@ -33,7 +32,6 @@ func DisableLog() {
 func UseLogger(logger btclog.Logger) {
 	log = logger
 
-	migration.UseLogger(logger)
 	waddrmgr.UseLogger(logger)
 	wtxmgr.UseLogger(logger)
 }

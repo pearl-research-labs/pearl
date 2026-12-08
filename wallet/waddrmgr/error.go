@@ -45,9 +45,8 @@ const (
 	// set to the underlying error returned from the database.
 	ErrDatabase ErrorCode = iota
 
-	// ErrUpgrade indicates the manager needs to be upgraded.  This should
-	// not happen in practice unless the version number has been increased
-	// and there is not yet any code written to upgrade.
+	// ErrUpgrade indicates the stored manager version is not LatestMgrVersion. An older version would need an upgrade
+	// that this software cannot perform, and a newer one was written by software that this one does not understand.
 	ErrUpgrade
 
 	// ErrKeyChain indicates an error with the key chain typically either
