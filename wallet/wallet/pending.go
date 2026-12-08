@@ -115,8 +115,7 @@ func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash) ([]chainhash.Hash
 	for i, tx := range toAnnounce {
 		_, err := chainClient.SendRawTransaction(tx, false)
 		switch {
-		case err == nil, errors.Is(err, chain.ErrTxAlreadyInMempool), errors.Is(err, chain.ErrTxAlreadyKnown),
-			errors.Is(err, chain.ErrTxAlreadyConfirmed):
+		case err == nil, errors.Is(err, chain.ErrTxAlreadyInMempool), errors.Is(err, chain.ErrTxAlreadyConfirmed):
 
 			announced = append(announced, tx.TxHash())
 

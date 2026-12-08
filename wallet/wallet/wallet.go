@@ -2875,7 +2875,7 @@ func (w *Wallet) publishTransaction(tx *wire.MsgTx, chainClient chain.Interface)
 		log.Infof("%v: tx already in mempool", txid)
 		return &txid, nil
 
-	case errors.Is(rpcErr, chain.ErrTxAlreadyKnown), errors.Is(rpcErr, chain.ErrTxAlreadyConfirmed):
+	case errors.Is(rpcErr, chain.ErrTxAlreadyConfirmed):
 		dbErr := walletdb.Update(w.db, func(dbTx walletdb.ReadWriteTx) error {
 			txmgrNs := dbTx.ReadWriteBucket(wtxmgrNamespaceKey)
 			txRec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())

@@ -7,7 +7,6 @@ package chain
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
@@ -379,30 +378,14 @@ out:
 	c.wg.Done()
 }
 
-// MapRPCErr takes an error returned from calling RPC methods from various
-// chain backends and maps it to an defined error here. It uses the
-// `PearldErrMap`, whose keys are pearld error strings and values are errors made
-// from compatible fork error strings.
-func (c *RPCClient) MapRPCErr(rpcErr error) error {
-	// Iterate the map and find the matching error.
-	for pearldErr, matchedErr := range PearldErrMap {
-		// Match it against pearld's error.
-		if matchErrStr(rpcErr, pearldErr) {
-			return matchedErr
-		}
-	}
-
-	// If not matched, return the original error wrapped.
-	return fmt.Errorf("%w: %v", ErrUndefined, rpcErr)
-}
-
-// SendRawTransaction sends a raw transaction via pearld.
+// SendRawTransaction sends a raw transaction via pearld. A rejection pearld reports as a duplicate wraps
+// ErrTxAlreadyInMempool or ErrTxAlreadyConfirmed; any other error is pearld's own.
 func (c *RPCClient) SendRawTransaction(tx *wire.MsgTx,
 	allowHighFees bool) (*chainhash.Hash, error) {
 
 	txid, err := c.Client.SendRawTransaction(tx, allowHighFees)
 	if err != nil {
-		return nil, c.MapRPCErr(err)
+		return nil, mapPearldError(err)
 	}
 
 	return txid, nil

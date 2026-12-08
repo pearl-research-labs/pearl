@@ -7,7 +7,6 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
-	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/assert"
@@ -45,8 +44,9 @@ func TestSPVRetainedPaymentLaterConfirms(t *testing.T) {
 	w, cleanup := testWallet(t)
 	t.Cleanup(cleanup)
 	funding := fundWallet(t, w, 100_000)
+	rejection := spvInvalid(t)
 	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
-		return chain.ErrMissingInputs
+		return rejection
 	}}
 	sent := sendTo(t, w, 50_000, 1)
 	unmined, unspent := walletTxState(t, w)
@@ -86,8 +86,9 @@ func TestSPVMinedConflictRemovesRetainedDescendants(t *testing.T) {
 	require.Equal(t, funding, conflict.Tx.TxIn[0].PreviousOutPoint)
 	require.NotEmpty(t, conflict.Tx.TxIn[0].DecodeWitness())
 
+	rejection := spvInvalid(t)
 	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
-		return chain.ErrMissingInputs
+		return rejection
 	}}
 	parent := sendTo(t, w, 50_000, 1)
 	child := sendTo(t, w, 20_000, 0)

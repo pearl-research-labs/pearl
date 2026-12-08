@@ -2,7 +2,6 @@ package chain
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -15,6 +14,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
+	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,35 +24,6 @@ func unconnectedRPCClient(t *testing.T) *RPCClient {
 
 	client, err := NewRPCClient(&chaincfg.SimNetParams, "127.0.0.1:1", "user", "pass", nil, true, 0)
 	require.NoError(t, err)
-
-	return client
-}
-
-// disconnectedRPCClient returns a pearld chain client that connected to a websocket server which has since gone
-// away. Such a client queues every request until it reconnects, which never happens here.
-func disconnectedRPCClient(t *testing.T) *RPCClient {
-	t.Helper()
-
-	upgrader := websocket.Upgrader{}
-	conns := make(chan *websocket.Conn, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err == nil {
-			conns <- conn
-		}
-	}))
-
-	host := strings.TrimPrefix(server.URL, "http://")
-	client, err := NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true, 1)
-	require.NoError(t, err)
-	require.NoError(t, client.Connect(1))
-	t.Cleanup(client.Stop)
-
-	// Stop listening before dropping the connection, so the client cannot reconnect.
-	conn := <-conns
-	server.Close()
-	require.NoError(t, conn.Close())
-	require.Eventually(t, client.Disconnected, 10*time.Second, time.Millisecond)
 
 	return client
 }
@@ -106,99 +77,80 @@ func TestRPCClientGetBlockHeight(t *testing.T) {
 	require.Equal(t, &btcjson.RPCError{Code: btcjson.ErrRPCBlockNotFound, Message: "Block not found"}, err)
 }
 
-// mapRPCErrPromptly calls client.MapRPCErr and fails the test if it does not return within maxDur.
-func mapRPCErrPromptly(t *testing.T, client *RPCClient, rpcErr error) error {
+// sendRawTxClient returns a pearld chain client connected to a local fake of pearld that answers every
+// sendrawtransaction request with reply.
+func sendRawTxClient(t *testing.T, reply *btcjson.RPCError) *RPCClient {
 	t.Helper()
 
-	result := make(chan error, 1)
-	go func() {
-		result <- client.MapRPCErr(rpcErr)
-	}()
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var request btcjson.Request
+			if err := conn.ReadJSON(&request); err != nil || request.Method != "sendrawtransaction" {
+				return
+			}
+			if err := conn.WriteJSON(btcjson.Response{ID: &request.ID, Error: reply}); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
 
-	select {
-	case err := <-result:
-		return err
-	case <-time.After(maxDur):
-		t.Fatalf("MapRPCErr(%q) did not return within %v", rpcErr, maxDur)
-		return nil
-	}
+	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
+		nil, true, 1)
+	require.NoError(t, err)
+	require.NoError(t, client.Connect(1))
+	t.Cleanup(client.Stop)
+
+	return client
 }
 
-// TestRPCClientMapRPCErrKnown checks that pearld error strings map to their errors, with dashes in either the key or
-// the error text treated as spaces.
-func TestRPCClientMapRPCErrKnown(t *testing.T) {
+// TestRPCClientSendRawTransactionErrors pins what SendRawTransaction returns for pearld's rejections as they arrive
+// over the wire: the duplicate ones wrap their outcome and pearld's *btcjson.RPCError, and any other one is pearld's
+// error itself.
+func TestRPCClientSendRawTransactionErrors(t *testing.T) {
 	t.Parallel()
-
-	client := unconnectedRPCClient(t)
 
 	tests := []struct {
-		rpcErr  string
+		name    string
+		reply   *btcjson.RPCError
 		wantErr error
 	}{
-		{"-26: TX rejected: transaction already exists in blockchain", ErrTxAlreadyConfirmed},
-		{"already have transaction in mempool", ErrTxAlreadyInMempool},
-		{"output 0 referenced from transaction abc either does not exist or has already been spent",
-			ErrMissingInputs},
-		{"missing-inputs", ErrMissingInputs},
-		{"missing inputs", ErrMissingInputs},
-		{"max fee exceeded", ErrMaxFeeExceeded},
+		{
+			name:    "in mempool",
+			reply:   pearldReject(btcjson.ErrRPCTxRejected, "already have transaction in mempool "+testTxid.String()),
+			wantErr: ErrTxAlreadyInMempool,
+		},
+		{
+			name:    "already confirmed",
+			reply:   pearldReject(btcjson.ErrRPCTxAlreadyInChain, "transaction already exists in blockchain"),
+			wantErr: ErrTxAlreadyConfirmed,
+		},
+		{name: "database assertion", reply: pearldRejections()["database assertion"]},
+		{name: "double spend", reply: pearldRejections()["double spend"]},
 	}
-
-	for _, tc := range tests {
-		err := mapRPCErrPromptly(t, client, errors.New(tc.rpcErr))
-		require.ErrorIs(t, err, tc.wantErr, tc.rpcErr)
-	}
-}
-
-// TestRPCClientMapRPCErrUnmatched checks that an error no pearld string matches comes back wrapping ErrUndefined
-// with its original text and nothing else, at once, whether the client was never connected or lost its connection.
-func TestRPCClientMapRPCErrUnmatched(t *testing.T) {
-	t.Parallel()
-
-	clients := []struct {
-		name   string
-		client func(*testing.T) *RPCClient
-	}{
-		{"never connected", unconnectedRPCClient},
-		{"disconnected", disconnectedRPCClient},
-	}
-
-	for _, tc := range clients {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			rpcErr := errors.New("some error pearld has no string for")
-			err := mapRPCErrPromptly(t, tc.client(t), rpcErr)
-			require.ErrorIs(t, err, ErrUndefined)
-			require.EqualError(t, err, "undefined: some error pearld has no string for")
+			hash, err := sendRawTxClient(t, tt.reply).SendRawTransaction(wire.NewMsgTx(wire.TxVersion), false)
+			require.Nil(t, hash)
+
+			var rpcErr *btcjson.RPCError
+			require.ErrorAs(t, err, &rpcErr)
+			require.Equal(t, tt.reply, rpcErr)
+			if tt.wantErr == nil {
+				require.Equal(t, error(rpcErr), err, "an unmatched rejection must be pearld's error itself")
+				return
+			}
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Equal(t, tt.wantErr.Error()+": "+tt.reply.Error(), err.Error())
 		})
-	}
-}
-
-// TestMapRPCErrPre2402Strings checks that the reject strings only PearldErrMapPre2402 holds are mapped for SPV
-// peers but not for pearld.
-func TestMapRPCErrPre2402Strings(t *testing.T) {
-	t.Parallel()
-
-	rpcClient := unconnectedRPCClient(t)
-	neutrinoClient := &NeutrinoClient{}
-
-	tests := []struct {
-		rpcErr  string
-		wantErr error
-	}{
-		{"transaction abc already spent by transaction def in the memory pool", ErrMempoolConflict},
-		{"replacement transaction abc evicts more transactions than permitted: max is 100", ErrTooManyReplacements},
-	}
-
-	for _, tc := range tests {
-		rpcErr := errors.New(tc.rpcErr)
-
-		err := mapRPCErrPromptly(t, rpcClient, rpcErr)
-		require.ErrorIs(t, err, ErrUndefined, tc.rpcErr)
-		require.NotErrorIs(t, err, tc.wantErr, tc.rpcErr)
-
-		require.ErrorIs(t, neutrinoClient.MapRPCErr(rpcErr), tc.wantErr, tc.rpcErr)
 	}
 }
 

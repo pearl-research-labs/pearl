@@ -19,6 +19,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
+	"github.com/pearl-research-labs/pearl/spv/pushtx"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/snacl"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
@@ -29,6 +30,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// pearldRejection is an error the pearld backend returns from a send as pearld's own *btcjson.RPCError, with
+// pearld's code. The wallet's RPC must still answer with its own code.
+var pearldRejection = &btcjson.RPCError{
+	Code:    btcjson.ErrRPCTxRejected,
+	Message: "TX rejected: output already spent in mempool: output=" + chainhash.Hash{1}.String() + ":0",
+}
 
 func TestSendTxError(t *testing.T) {
 	wrapped := fmt.Errorf("%w: no peers", chain.ErrTxNotRelayed)
@@ -41,9 +49,12 @@ func TestSendTxError(t *testing.T) {
 		{"wrapped preflight", wrapped, btcjson.ErrRPCClientNotConnected},
 		{"text lookalike", errors.New("peer says not relayed"), btcjson.ErrRPCInternal.Code},
 		{"other", errors.New("db closed"), btcjson.ErrRPCInternal.Code},
+		{"pearld rejection", pearldRejection, btcjson.ErrRPCInternal.Code},
+		{"wrapped pearld rejection", fmt.Errorf("%w: %w", chain.ErrTxAlreadyInMempool, pearldRejection),
+			btcjson.ErrRPCInternal.Code},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			rpcErr := sendTxError(tt.err)
+			rpcErr := jsonError(sendTxError(tt.err))
 			assert.Equal(t, tt.wantCode, rpcErr.Code)
 			assert.Equal(t, tt.err.Error(), rpcErr.Message)
 		})
@@ -83,6 +94,18 @@ func TestPendingTxError(t *testing.T) {
 			err:      errors.New("db closed"),
 			wantCode: btcjson.ErrRPCInternal.Code,
 			wantMsg:  "db closed",
+		},
+		{
+			name:     "pearld rejection",
+			err:      pearldRejection,
+			wantCode: btcjson.ErrRPCInternal.Code,
+			wantMsg:  pearldRejection.Error(),
+		},
+		{
+			name:     "spv rejection",
+			err:      &pushtx.BroadcastError{Code: pushtx.Invalid, Reason: "rejected by peer: no witness data"},
+			wantCode: btcjson.ErrRPCInternal.Code,
+			wantMsg:  "rejected by peer: no witness data",
 		},
 	}
 

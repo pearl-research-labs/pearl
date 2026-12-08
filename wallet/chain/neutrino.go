@@ -15,7 +15,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
-	"github.com/pearl-research-labs/pearl/spv/pushtx"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
@@ -213,12 +212,14 @@ func (s *NeutrinoClient) IsCurrent() bool {
 	return s.CS.IsCurrent()
 }
 
-// SendRawTransaction replicates the RPC client's SendRawTransaction command.
+// SendRawTransaction replicates the RPC client's SendRawTransaction command. A peer verdict of not relayed, already
+// in mempool or already confirmed wraps ErrTxNotRelayed, ErrTxAlreadyInMempool or ErrTxAlreadyConfirmed; any other
+// error is the chain service's own.
 func (s *NeutrinoClient) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool) (
 	*chainhash.Hash, error) {
 	err := s.CS.SendTransaction(tx)
 	if err != nil {
-		return nil, s.MapRPCErr(err)
+		return nil, mapSPVError(err)
 	}
 	hash := tx.TxHash()
 	return &hash, nil
@@ -681,45 +682,4 @@ out:
 	s.Stop()
 	close(s.dequeueNotification)
 	s.wg.Done()
-}
-
-// MapRPCErr takes an error returned from calling RPC methods from various
-// chain backends and maps it to an defined error here. It uses the
-// `PearldErrMap`, whose keys are pearld error strings and values are errors made
-// from compatible fork error strings.
-//
-// NOTE: we assume neutrino shares the same error strings as pearld.
-func (s *NeutrinoClient) MapRPCErr(rpcErr error) error {
-	// NotRelayed is no peer verdict the string maps below could express.
-	// Keep the reason: it tells the user whether any peer was connected.
-	if pushtx.IsBroadcastError(rpcErr, pushtx.NotRelayed) {
-		return fmt.Errorf("%w: %v", ErrTxNotRelayed, rpcErr)
-	}
-
-	// The wallet counts a peer that already holds the transaction as success, so match the verdict pushtx parsed
-	// rather than its wording: the string maps below only know pearld's.
-	if pushtx.IsBroadcastError(rpcErr, pushtx.Mempool) {
-		return ErrTxAlreadyInMempool
-	}
-
-	// Iterate the map and find the matching error.
-	for pearldErr, matchedErr := range PearldErrMap {
-		// Match it against pearld's error.
-		if matchErrStr(rpcErr, pearldErr) {
-			return matchedErr
-		}
-	}
-
-	// Neutrino doesn't support version check, we will try to match the
-	// errors from the older version of `pearld`, which are also used by
-	// neutrino.
-	for pearldErr, matchedErr := range PearldErrMapPre2402 {
-		// Match it against pearld's error.
-		if matchErrStr(rpcErr, pearldErr) {
-			return matchedErr
-		}
-	}
-
-	// If not matched, return the original error wrapped.
-	return fmt.Errorf("%w: %v", ErrUndefined, rpcErr)
 }

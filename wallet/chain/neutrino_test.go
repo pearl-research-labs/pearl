@@ -29,8 +29,9 @@ func (m *verdictChainService) SendTransaction(*wire.MsgTx) error {
 	return m.verdict
 }
 
-// TestNeutrinoClientSendRawTransactionVerdicts pins how the peer verdicts the wallet branches on reach it. The mempool
-// case uses bitcoind's reject wording, which no string map knows, so only its code can identify it.
+// TestNeutrinoClientSendRawTransactionVerdicts pins how the peer verdicts the wallet branches on reach it: by the code
+// pushtx parsed, whatever the peer's wording, with the peer's reason kept. Any other verdict is the chain service's
+// error itself.
 func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 	t.Parallel()
 
@@ -44,13 +45,26 @@ func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 			name:    "not relayed keeps the reason",
 			verdict: &pushtx.BroadcastError{Code: pushtx.NotRelayed, Reason: "no connected peers to relay transaction"},
 			wantErr: ErrTxNotRelayed,
-			wantMsg: "no connected peers",
+			wantMsg: "transaction not relayed to any peer: no connected peers to relay transaction",
 		},
 		{
 			name:    "already in mempool",
 			verdict: &pushtx.BroadcastError{Code: pushtx.Mempool, Reason: "rejected by peer: txn-already-in-mempool"},
 			wantErr: ErrTxAlreadyInMempool,
-			wantMsg: "already in mempool",
+			wantMsg: "transaction already in mempool: rejected by peer: txn-already-in-mempool",
+		},
+		{
+			name:    "already confirmed",
+			verdict: &pushtx.BroadcastError{Code: pushtx.Confirmed, Reason: "rejected by peer: txn-already-known"},
+			wantErr: ErrTxAlreadyConfirmed,
+			wantMsg: "transaction already confirmed: rejected by peer: txn-already-known",
+		},
+		{
+			name: "invalid",
+			verdict: &pushtx.BroadcastError{
+				Code: pushtx.Invalid, Reason: "rejected by peer: transaction has no witness data",
+			},
+			wantMsg: "rejected by peer: transaction has no witness data",
 		},
 	}
 	for _, tt := range tests {
@@ -62,8 +76,15 @@ func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 
 			hash, err := nc.SendRawTransaction(wire.NewMsgTx(wire.TxVersion), false)
 			assert.Nil(t, hash)
+			assert.EqualError(t, err, tt.wantMsg)
+			if tt.wantErr == nil {
+				assert.Same(t, tt.verdict, err)
+				return
+			}
 			assert.ErrorIs(t, err, tt.wantErr)
-			assert.ErrorContains(t, err, tt.wantMsg)
+			var verdict *pushtx.BroadcastError
+			require.ErrorAs(t, err, &verdict)
+			assert.Same(t, tt.verdict, verdict)
 		})
 	}
 }
