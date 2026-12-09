@@ -253,12 +253,19 @@ type Manager struct {
 	// scopedManager is the manager of the BIP0086 key scope, the only scope the manager loads.
 	scopedManager *ScopedKeyManager
 
+	// syncStateMtx guards startBlock and syncedTo.
 	syncStateMtx sync.RWMutex
-	syncState    syncState
-	birthday     time.Time
-	locked       atomic.Bool
-	closed       bool
-	chainParams  *chaincfg.Params
+
+	// startBlock is the first block that can be safely used to start a rescan.
+	startBlock BlockStamp
+
+	// syncedTo is the current block the addresses in the manager are known to be synced against.
+	syncedTo BlockStamp
+
+	birthday    time.Time
+	locked      atomic.Bool
+	closed      bool
+	chainParams *chaincfg.Params
 
 	// masterKeyPub is the secret key used to secure the cryptoKeyPub key
 	// and masterKeyPriv is the secret key used to secure the cryptoKeyPriv
@@ -665,13 +672,14 @@ func ValidateAccountName(name string) error {
 // newManager returns a new locked address manager with the given parameters.
 func newManager(chainParams *chaincfg.Params, masterKeyPub *snacl.SecretKey,
 	masterKeyPriv *snacl.SecretKey, cryptoKeyPub EncryptorDecryptor,
-	cryptoKeyPrivEncrypted, cryptoKeyScriptEncrypted []byte, syncInfo *syncState,
+	cryptoKeyPrivEncrypted, cryptoKeyScriptEncrypted []byte, startBlock, syncedTo BlockStamp,
 	birthday time.Time, privPassphraseSalt [saltSize]byte,
 	scopedManager *ScopedKeyManager) *Manager {
 
 	m := &Manager{
 		chainParams:              chainParams,
-		syncState:                *syncInfo,
+		startBlock:               startBlock,
+		syncedTo:                 syncedTo,
 		birthday:                 birthday,
 		masterKeyPub:             masterKeyPub,
 		masterKeyPriv:            masterKeyPriv,
@@ -861,9 +869,6 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	cryptoKeyPub.CopyBytes(cryptoKeyPubCT)
 	zero.Bytes(cryptoKeyPubCT)
 
-	// Create the sync state struct.
-	syncInfo := newSyncState(startBlock, syncedTo)
-
 	// Generate private passphrase salt.
 	var privPassphraseSalt [saltSize]byte
 	_, err = rand.Read(privPassphraseSalt[:])
@@ -925,7 +930,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	// database.
 	mgr := newManager(
 		chainParams, &masterKeyPub, &masterKeyPriv,
-		cryptoKeyPub, cryptoKeyPrivEnc, cryptoKeyScriptEnc, syncInfo,
+		cryptoKeyPub, cryptoKeyPrivEnc, cryptoKeyScriptEnc, *startBlock, *syncedTo,
 		birthday, privPassphraseSalt, scopedManager,
 	)
 	scopedManager.rootManager = mgr
@@ -1145,9 +1150,6 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 		Timestamp: chainParams.GenesisBlock.BlockHeader().Timestamp,
 	}
 
-	// Create the initial sync state.
-	syncInfo := newSyncState(createdAt, createdAt)
-
 	pubParams := masterKeyPub.Marshal()
 
 	masterKeyPriv, err := newSecretKey(&privPassphrase, config)
@@ -1253,11 +1255,11 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	}
 
 	// Save the initial synced to state.
-	err = PutSyncedTo(ns, &syncInfo.syncedTo)
+	err = PutSyncedTo(ns, createdAt)
 	if err != nil {
 		return maybeConvertDbError(err)
 	}
-	err = putStartBlock(ns, &syncInfo.startBlock)
+	err = putStartBlock(ns, createdAt)
 	if err != nil {
 		return maybeConvertDbError(err)
 	}

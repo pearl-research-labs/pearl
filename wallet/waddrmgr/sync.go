@@ -20,27 +20,6 @@ type BlockStamp struct {
 	Timestamp time.Time
 }
 
-// syncState houses the sync state of the manager.  It consists of the recently
-// seen blocks as height, as well as the start and current sync block stamps.
-type syncState struct {
-	// startBlock is the first block that can be safely used to start a
-	// rescan.
-	startBlock BlockStamp
-
-	// syncedTo is the current block the addresses in the manager are known
-	// to be synced against.
-	syncedTo BlockStamp
-}
-
-// newSyncState returns a new sync state with the provided parameters.
-func newSyncState(startBlock, syncedTo *BlockStamp) *syncState {
-
-	return &syncState{
-		startBlock: *startBlock,
-		syncedTo:   *syncedTo,
-	}
-}
-
 // SetSyncedTo marks the address manager to be in sync with the recently-seen
 // block described by the blockstamp.  When the provided blockstamp is nil, the
 // start block of the manager is used.  This effectively allows the manager to be
@@ -53,7 +32,7 @@ func (m *Manager) SetSyncedTo(ns walletdb.ReadWriteBucket, bs *BlockStamp) error
 	// Use the stored start blockstamp and reset recent hashes and height
 	// when the provided blockstamp is nil.
 	if bs == nil {
-		bs = &m.syncState.startBlock
+		bs = &m.startBlock
 	}
 
 	// Update the database.
@@ -63,7 +42,7 @@ func (m *Manager) SetSyncedTo(ns walletdb.ReadWriteBucket, bs *BlockStamp) error
 	}
 
 	// Update memory now that the database is updated.
-	m.syncState.syncedTo = *bs
+	m.syncedTo = *bs
 	return nil
 }
 
@@ -95,7 +74,7 @@ func (m *Manager) Rollback(ns walletdb.ReadWriteBucket, bs *BlockStamp) error {
 
 	// Assigned last so that a failure above, which rolls back the caller's
 	// transaction, cannot leave this ahead of what the database holds.
-	m.syncState.syncedTo = *bs
+	m.syncedTo = *bs
 
 	return nil
 }
@@ -126,7 +105,7 @@ func (m *Manager) SyncedTo() BlockStamp {
 	m.syncStateMtx.RLock()
 	defer m.syncStateMtx.RUnlock()
 
-	return m.syncState.syncedTo
+	return m.syncedTo
 }
 
 // BlockHash returns the block hash at a particular block height. This

@@ -221,9 +221,9 @@ func storedNextIndex(ns walletdb.ReadBucket, internal bool) (uint32, error) {
 		return 0, err
 	}
 	if internal {
-		return row.(*dbDefaultAccountRow).nextInternalIndex, nil
+		return row.nextInternalIndex, nil
 	}
-	return row.(*dbDefaultAccountRow).nextExternalIndex, nil
+	return row.nextExternalIndex, nil
 }
 
 // dbNextIndexes returns the next indexes of the default account's branches as stored in its account row.
@@ -236,8 +236,7 @@ func (e *branchTestEnv) dbNextIndexes() (uint32, uint32) {
 		if err != nil {
 			return err
 		}
-		arow := row.(*dbDefaultAccountRow)
-		ext, in = arow.nextExternalIndex, arow.nextInternalIndex
+		ext, in = row.nextExternalIndex, row.nextInternalIndex
 		return nil
 	})
 	require.NoError(e.t, err)
@@ -786,11 +785,10 @@ func (e *branchTestEnv) setBranchNextIndexes(nextExternal, nextInternal uint32) 
 	e.t.Helper()
 
 	err := e.update(func(ns walletdb.ReadWriteBucket) error {
-		row, err := fetchAccountInfo(ns, &KeyScopeBIP0086, DefaultAccountNum)
+		arow, err := fetchAccountInfo(ns, &KeyScopeBIP0086, DefaultAccountNum)
 		if err != nil {
 			return err
 		}
-		arow := row.(*dbDefaultAccountRow)
 		arow.rawData = serializeDefaultAccountRow(
 			arow.pubKeyEncrypted, arow.privKeyEncrypted, nextExternal, nextInternal, arow.name,
 		)

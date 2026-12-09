@@ -931,7 +931,7 @@ func fetchAccountByName(ns walletdb.ReadBucket, scope *KeyScope,
 // fetchAccountInfo loads information about the passed account from the
 // database.
 func fetchAccountInfo(ns walletdb.ReadBucket, scope *KeyScope,
-	account uint32) (interface{}, error) {
+	account uint32) (*dbDefaultAccountRow, error) {
 
 	scopedBucket, err := fetchReadScopeBucket(ns, scope)
 	if err != nil {
@@ -952,28 +952,22 @@ func fetchAccountInfo(ns walletdb.ReadBucket, scope *KeyScope,
 		return nil, err
 	}
 
-	switch row.acctType {
-	case accountDefault:
-		return deserializeDefaultAccountRow(accountID, row)
+	if row.acctType != accountDefault {
+		str := fmt.Sprintf("unsupported account type '%d'", row.acctType)
+		return nil, managerError(ErrDatabase, str, nil)
 	}
 
-	str := fmt.Sprintf("unsupported account type '%d'", row.acctType)
-	return nil, managerError(ErrDatabase, str, nil)
+	return deserializeDefaultAccountRow(accountID, row)
 }
 
 // fetchBranchNextIndex returns the next index of the account's internal or external branch as stored in the account
 // row: one past the index of the last address stored for the branch, or zero if there is none.
 func fetchBranchNextIndex(ns walletdb.ReadBucket, scope *KeyScope, account uint32, internal bool) (uint32, error) {
-	row, err := fetchAccountInfo(ns, scope, account)
+	acctRow, err := fetchAccountInfo(ns, scope, account)
 	if err != nil {
 		return 0, err
 	}
 
-	acctRow, ok := row.(*dbDefaultAccountRow)
-	if !ok {
-		str := fmt.Sprintf("unsupported account type %T", row)
-		return 0, managerError(ErrDatabase, str, nil)
-	}
 	if internal {
 		return acctRow.nextInternalIndex, nil
 	}
@@ -1261,13 +1255,11 @@ func serializeChainedAddress(branch, index uint32) []byte {
 	return rawData
 }
 
-// fetchAddressByHash loads address information for the provided address hash
-// from the database.  The returned value is one of the address rows for the
-// specific address type.  The caller should use type assertions to ascertain
-// the type.  The caller should prefix the error message with the address hash
-// which caused the failure.
+// fetchAddressByHash loads the chained address row stored for the provided address hash from the database. The row of
+// an imported key yields an ErrAddressNotFound error wrapping errImportedAddress, and a row of any other type an
+// ErrDatabase error. The caller should prefix the error message with the address hash which caused the failure.
 func fetchAddressByHash(ns walletdb.ReadBucket, scope *KeyScope,
-	addrHash []byte) (interface{}, error) {
+	addrHash []byte) (*dbChainAddressRow, error) {
 
 	scopedBucket, err := fetchReadScopeBucket(ns, scope)
 	if err != nil {
@@ -1344,13 +1336,10 @@ func markAddressUsed(ns walletdb.ReadWriteBucket, scope *KeyScope,
 	return nil
 }
 
-// fetchAddress loads address information for the provided address id from the
-// database.  The returned value is one of the address rows for the specific
-// address type.  The caller should use type assertions to ascertain the type.
-// The caller should prefix the error message with the address which caused the
-// failure.
+// fetchAddress loads the chained address row stored for the provided address id from the database, as
+// fetchAddressByHash does. The caller should prefix the error message with the address which caused the failure.
 func fetchAddress(ns walletdb.ReadBucket, scope *KeyScope,
-	addressID []byte) (interface{}, error) {
+	addressID []byte) (*dbChainAddressRow, error) {
 
 	addrHash := sha256.Sum256(addressID)
 	return fetchAddressByHash(ns, scope, addrHash[:])
@@ -1475,7 +1464,7 @@ func fetchAddrAccount(ns walletdb.ReadBucket, scope *KeyScope,
 // forEachAccountAddress calls the given function with each address of the
 // given account stored in the manager, breaking early on error.
 func forEachAccountAddress(ns walletdb.ReadBucket, scope *KeyScope,
-	account uint32, fn func(rowInterface interface{}) error) error {
+	account uint32, fn func(row *dbChainAddressRow) error) error {
 
 	scopedBucket, err := fetchReadScopeBucket(ns, scope)
 	if err != nil {
@@ -1522,7 +1511,7 @@ func forEachAccountAddress(ns walletdb.ReadBucket, scope *KeyScope,
 // forEachActiveAddress calls the given function with each active address
 // stored in the manager, breaking early on error.
 func forEachActiveAddress(ns walletdb.ReadBucket, scope *KeyScope,
-	fn func(rowInterface interface{}) error) error {
+	fn func(row *dbChainAddressRow) error) error {
 
 	scopedBucket, err := fetchReadScopeBucket(ns, scope)
 	if err != nil {

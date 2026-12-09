@@ -306,7 +306,7 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 
 	// The account is either invalid or just wasn't cached, so attempt to
 	// load the information from the database.
-	rowInterface, err := fetchAccountInfo(ns, &s.scope, account)
+	row, err := fetchAccountInfo(ns, &s.scope, account)
 	if err != nil {
 		return nil, maybeConvertDbError(err)
 	}
@@ -324,51 +324,43 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 	// The account private key is only decrypted while the manager is unlocked.
 	hasPrivateKey := !s.rootManager.IsLocked()
 
+	// Only the removed watch-only conversion wrote an account without its encrypted private key.
+	if len(row.privKeyEncrypted) == 0 {
+		str := fmt.Sprintf("account %d has no private key: watching-only accounts are not supported", account)
+		return nil, managerError(ErrDatabase, str, nil)
+	}
+
 	// Create the new account info with the known information. The rest of
 	// the fields are filled out below.
-	var acctInfo *accountInfo
-	switch row := rowInterface.(type) {
-	case *dbDefaultAccountRow:
-		// Only the removed watch-only conversion wrote an account without its encrypted private key.
-		if len(row.privKeyEncrypted) == 0 {
-			str := fmt.Sprintf("account %d has no private key: watching-only accounts are not supported", account)
-			return nil, managerError(ErrDatabase, str, nil)
-		}
+	acctInfo := &accountInfo{
+		acctName:          row.name,
+		acctKeyEncrypted:  row.privKeyEncrypted,
+		nextExternalIndex: row.nextExternalIndex,
+		nextInternalIndex: row.nextInternalIndex,
+	}
 
-		acctInfo = &accountInfo{
-			acctName:          row.name,
-			acctKeyEncrypted:  row.privKeyEncrypted,
-			nextExternalIndex: row.nextExternalIndex,
-			nextInternalIndex: row.nextInternalIndex,
-		}
+	// Use the crypto public key to decrypt the account public
+	// extended key.
+	acctInfo.acctKeyPub, err = decryptKey(
+		s.rootManager.CryptoKeyPub(), row.pubKeyEncrypted,
+	)
+	if err != nil {
+		str := fmt.Sprintf("failed to decrypt public key for "+
+			"account %d", account)
+		return nil, managerError(ErrCrypto, str, err)
+	}
 
-		// Use the crypto public key to decrypt the account public
-		// extended key.
-		acctInfo.acctKeyPub, err = decryptKey(
-			s.rootManager.CryptoKeyPub(), row.pubKeyEncrypted,
+	if hasPrivateKey {
+		// Use the crypto private key to decrypt the account
+		// private extended keys.
+		acctInfo.acctKeyPriv, err = decryptKey(
+			s.rootManager.CryptoKeyPriv(), row.privKeyEncrypted,
 		)
 		if err != nil {
-			str := fmt.Sprintf("failed to decrypt public key for "+
-				"account %d", account)
+			str := fmt.Sprintf("failed to decrypt private "+
+				"key for account %d", account)
 			return nil, managerError(ErrCrypto, str, err)
 		}
-
-		if hasPrivateKey {
-			// Use the crypto private key to decrypt the account
-			// private extended keys.
-			acctInfo.acctKeyPriv, err = decryptKey(
-				s.rootManager.CryptoKeyPriv(), row.privKeyEncrypted,
-			)
-			if err != nil {
-				str := fmt.Sprintf("failed to decrypt private "+
-					"key for account %d", account)
-				return nil, managerError(ErrCrypto, str, err)
-			}
-		}
-
-	default:
-		str := fmt.Sprintf("unsupported account type %T", row)
-		return nil, managerError(ErrDatabase, str, nil)
 	}
 
 	// Add it to the cache and return it when everything is successful.
@@ -452,23 +444,6 @@ func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
 	)
 }
 
-// rowInterfaceToManaged returns a new managed address based on the given
-// address data loaded from the database. It will automatically select the
-// appropriate type.
-//
-// This function MUST be called with the manager lock held for writes.
-func (s *ScopedKeyManager) rowInterfaceToManaged(ns walletdb.ReadBucket,
-	rowInterface interface{}) (ManagedAddress, error) {
-
-	switch row := rowInterface.(type) {
-	case *dbChainAddressRow:
-		return s.chainAddressRowToManaged(ns, row)
-	}
-
-	str := fmt.Sprintf("unsupported address type %T", rowInterface)
-	return nil, managerError(ErrDatabase, str, nil)
-}
-
 // loadAndCacheAddress attempts to load the passed address from the database
 // and caches the associated managed address.
 //
@@ -494,7 +469,7 @@ func (s *ScopedKeyManager) loadAddress(ns walletdb.ReadBucket, address btcutil.A
 	addressID := address.ScriptAddress()
 
 	// Attempt to load the raw address information from the database.
-	rowInterface, err := fetchAddress(ns, &s.scope, addressID)
+	row, err := fetchAddress(ns, &s.scope, addressID)
 	if err != nil {
 		if merr, ok := err.(*ManagerError); ok {
 			desc := fmt.Sprintf("failed to fetch address '%s': %v",
@@ -505,9 +480,7 @@ func (s *ScopedKeyManager) loadAddress(ns walletdb.ReadBucket, address btcutil.A
 		return nil, maybeConvertDbError(err)
 	}
 
-	// Create a new managed address for the specific type of address based
-	// on type.
-	return s.rowInterfaceToManaged(ns, rowInterface)
+	return s.chainAddressRowToManaged(ns, row)
 }
 
 // Address returns a managed address given the passed address if it is known to
@@ -1041,7 +1014,7 @@ func (s *ScopedKeyManager) RenameAccount(ns walletdb.ReadWriteBucket,
 		return err
 	}
 
-	rowInterface, err := fetchAccountInfo(ns, &s.scope, account)
+	row, err := fetchAccountInfo(ns, &s.scope, account)
 	if err != nil {
 		return err
 	}
@@ -1051,25 +1024,18 @@ func (s *ScopedKeyManager) RenameAccount(ns walletdb.ReadWriteBucket,
 		return err
 	}
 
-	switch row := rowInterface.(type) {
-	case *dbDefaultAccountRow:
-		// Remove the old name key from the account name index.
-		if err = deleteAccountNameIndex(ns, &s.scope, row.name); err != nil {
-			return err
-		}
+	// Remove the old name key from the account name index.
+	if err = deleteAccountNameIndex(ns, &s.scope, row.name); err != nil {
+		return err
+	}
 
-		err = putDefaultAccountInfo(
-			ns, &s.scope, account, row.pubKeyEncrypted,
-			row.privKeyEncrypted, row.nextExternalIndex,
-			row.nextInternalIndex, name,
-		)
-		if err != nil {
-			return err
-		}
-
-	default:
-		str := fmt.Sprintf("unsupported account type %T", row)
-		return managerError(ErrDatabase, str, nil)
+	err = putDefaultAccountInfo(
+		ns, &s.scope, account, row.pubKeyEncrypted,
+		row.privKeyEncrypted, row.nextExternalIndex,
+		row.nextInternalIndex, name,
+	)
+	if err != nil {
+		return err
 	}
 
 	// Update in-memory account info with new name if cached and the db
@@ -1174,8 +1140,8 @@ func (s *ScopedKeyManager) ForEachAccountAddress(ns walletdb.ReadBucket,
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
-	addrFn := func(rowInterface interface{}) error {
-		managedAddr, err := s.rowInterfaceToManaged(ns, rowInterface)
+	addrFn := func(row *dbChainAddressRow) error {
+		managedAddr, err := s.chainAddressRowToManaged(ns, row)
 		if err != nil {
 			return err
 		}
@@ -1197,8 +1163,8 @@ func (s *ScopedKeyManager) ForEachActiveAddress(ns walletdb.ReadBucket,
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
-	addrFn := func(rowInterface interface{}) error {
-		managedAddr, err := s.rowInterfaceToManaged(ns, rowInterface)
+	addrFn := func(row *dbChainAddressRow) error {
+		managedAddr, err := s.chainAddressRowToManaged(ns, row)
 		if err != nil {
 			return err
 		}

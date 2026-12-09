@@ -1834,11 +1834,10 @@ func TestLoadAccountWithoutPrivKey(t *testing.T) {
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 
-		rowInterface, err := fetchAccountInfo(ns, &KeyScopeBIP0086, DefaultAccountNum)
+		row, err := fetchAccountInfo(ns, &KeyScopeBIP0086, DefaultAccountNum)
 		if err != nil {
 			return err
 		}
-		row := rowInterface.(*dbDefaultAccountRow)
 		return putDefaultAccountInfo(
 			ns, &KeyScopeBIP0086, DefaultAccountNum, row.pubKeyEncrypted, nil, row.nextExternalIndex,
 			row.nextInternalIndex, row.name,
