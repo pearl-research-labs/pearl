@@ -150,72 +150,18 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 	return tx, nil
 }
 
-// findEligibleOutputs returns the unspent, unlocked outputs of the BIP0086 scope of the given account that meet the
-// minconf policy and, for coinbase outputs, coinbase maturity. Confirmations are counted from the block the wallet is
-// synced to, as the balance and listunspent count them, and not from the chain backend's tip, which is ahead of the
-// wallet while it catches up.
+// findEligibleOutputs returns the unspent, unlocked outputs of the given account with at least minconf
+// confirmations, which are the outputs listunspent lists for that account.
 func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32) ([]wtxmgr.Credit, error) {
-	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
-	txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
-
-	// Take the sync height from this database transaction, so that it is the height the unspent outputs read below
-	// were recorded at. The manager's in-memory height can be ahead of the database: a write transaction that
-	// advances it updates memory before it commits, and does not undo that if it fails.
-	bs, err := waddrmgr.FetchSyncedTo(addrmgrNs)
+	owned, err := w.ownedUnspent(dbtx)
 	if err != nil {
 		return nil, err
 	}
-
-	unspent, err := w.TxStore.UnspentOutputs(txmgrNs)
-	if err != nil {
-		return nil, err
-	}
-
-	// TODO: Eventually all of these filters (except perhaps output locking)
-	// should be handled by the call to UnspentOutputs (or similar).
-	// Because one of these filters requires matching the output script to
-	// the desired account, this change depends on making wtxmgr a waddrmgr
-	// dependency and requesting unspent outputs for a single account.
-	eligible := make([]wtxmgr.Credit, 0, len(unspent))
-	for i := range unspent {
-		output := &unspent[i]
-
-		// Only include this output if it meets the required number of
-		// confirmations. Coinbase transactions must have reached
-		// maturity before their outputs may be spent.
-		if !hasMinConfs(minconf, output.Height, bs.Height) {
-			continue
+	eligible := make([]wtxmgr.Credit, 0, len(owned))
+	for _, output := range owned {
+		if output.Account == account && output.Confs >= minconf && !w.LockedOutpoint(output.OutPoint) {
+			eligible = append(eligible, output.Credit)
 		}
-		if output.FromCoinBase {
-			target := int32(w.chainParams.CoinbaseMaturity)
-			if !hasMinConfs(target, output.Height, bs.Height) {
-				continue
-			}
-		}
-
-		// Locked unspent outputs are skipped.
-		if w.LockedOutpoint(output.OutPoint) {
-			continue
-		}
-
-		// Only include the output if it is associated with the passed
-		// account.
-		//
-		// TODO: Handle multisig outputs by determining if enough of the
-		// addresses are controlled.
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(
-			output.PkScript, w.chainParams)
-		if err != nil || len(addrs) != 1 {
-			continue
-		}
-		_, addrAcct, err := w.Manager.AddrAccount(addrmgrNs, addrs[0])
-		if err != nil {
-			continue
-		}
-		if addrAcct != account {
-			continue
-		}
-		eligible = append(eligible, *output)
 	}
 	return eligible, nil
 }

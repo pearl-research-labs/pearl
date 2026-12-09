@@ -278,10 +278,19 @@ func addCredit(t *testing.T, w *Wallet, height int32, coinbase bool, value int64
 	require.NoError(t, err)
 	pkScript, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)
+	return addCreditTo(t, w, pkScript, height, coinbase, value)
+}
 
+// addCreditTo is addCredit for an output that pays pkScript.
+func addCreditTo(t *testing.T, w *Wallet, pkScript []byte, height int32, coinbase bool, value int64) wire.OutPoint {
+	t.Helper()
+
+	// Each transaction spends its own outpoint, so that the store does not drop an unmined one as a double spend of a
+	// mined one.
+	sigScript := []byte(fmt.Sprintf("%d/%d", height, value))
 	txIn := &wire.TxIn{
-		PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{1}},
-		SignatureScript:  []byte(fmt.Sprintf("%d/%d", height, value)),
+		PreviousOutPoint: wire.OutPoint{Hash: chainhash.HashH(sigScript)},
+		SignatureScript:  sigScript,
 	}
 	if coinbase {
 		txIn.PreviousOutPoint = wire.OutPoint{Index: wire.MaxPrevOutIndex}
@@ -310,14 +319,14 @@ func addCredit(t *testing.T, w *Wallet, height int32, coinbase bool, value int64
 	return wire.OutPoint{Hash: msgTx.TxHash(), Index: 0}
 }
 
-// eligibleOutputs returns the outputs of account 0 that coin selection may spend with minconf confirmations.
-func eligibleOutputs(t *testing.T, w *Wallet, minconf int32) []wtxmgr.Credit {
+// eligibleOutputs returns the outputs of account that coin selection may spend with minconf confirmations.
+func eligibleOutputs(t *testing.T, w *Wallet, account uint32, minconf int32) []wtxmgr.Credit {
 	t.Helper()
 
 	var eligible []wtxmgr.Credit
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		var err error
-		eligible, err = w.findEligibleOutputs(tx, 0, minconf)
+		eligible, err = w.findEligibleOutputs(tx, account, minconf)
 		return err
 	})
 	require.NoError(t, err)
@@ -329,7 +338,7 @@ func eligibleOutPoints(t *testing.T, w *Wallet, minconf int32) []wire.OutPoint {
 	t.Helper()
 
 	var outPoints []wire.OutPoint
-	for _, credit := range eligibleOutputs(t, w, minconf) {
+	for _, credit := range eligibleOutputs(t, w, 0, minconf) {
 		outPoints = append(outPoints, credit.OutPoint)
 	}
 	return outPoints
@@ -340,7 +349,7 @@ func eligibleOutPoints(t *testing.T, w *Wallet, minconf int32) []wire.OutPoint {
 func requireSelectionMatchesBalance(t *testing.T, w *Wallet, minconf int32) {
 	t.Helper()
 
-	eligible := eligibleOutputs(t, w, minconf)
+	eligible := eligibleOutputs(t, w, 0, minconf)
 	var (
 		outPoints []wire.OutPoint
 		total     btcutil.Amount
@@ -350,7 +359,7 @@ func requireSelectionMatchesBalance(t *testing.T, w *Wallet, minconf int32) {
 		total += credit.Amount
 	}
 
-	unspent, err := w.ListUnspent(minconf, math.MaxInt32, "")
+	unspent, err := w.ListUnspent(minconf, math.MaxInt32)
 	require.NoError(t, err)
 	var listed []wire.OutPoint
 	for _, result := range unspent {
@@ -360,9 +369,9 @@ func requireSelectionMatchesBalance(t *testing.T, w *Wallet, minconf int32) {
 	}
 	require.ElementsMatch(t, listed, outPoints, "listunspent and coin selection disagree")
 
-	balances, err := w.CalculateAccountBalances(0, minconf)
+	balance, err := w.CalculateAccountBalance(0, minconf)
 	require.NoError(t, err)
-	require.Equal(t, balances.Spendable, total, "the spendable balance and coin selection disagree")
+	require.Equal(t, balance, total, "the balance and coin selection disagree")
 }
 
 // createTxInputs creates a transaction paying amount from account 0 with minconf confirmations and returns the
@@ -412,9 +421,10 @@ func TestCreateTxBackendAheadOfWallet(t *testing.T) {
 
 	require.Equal(t, []wire.OutPoint{spendable}, eligibleOutPoints(t, w, minconf))
 	requireSelectionMatchesBalance(t, w, minconf)
-	balances, err := w.CalculateAccountBalances(0, minconf)
+	// The coinbase output is immature at the wallet's sync height, so no balance counts it.
+	balance, err := w.CalculateAccountBalance(0, 0)
 	require.NoError(t, err)
-	require.Equal(t, btcutil.Amount(100_000), balances.ImmatureReward)
+	require.Equal(t, btcutil.Amount(20_000+80_000), balance)
 
 	// The largest outputs would be spent first, were they eligible.
 	inputs, err := createTxInputs(t, w, 10_000, minconf)

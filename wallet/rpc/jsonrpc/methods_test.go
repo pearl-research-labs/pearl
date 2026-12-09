@@ -19,6 +19,8 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
+	"github.com/pearl-research-labs/pearl/node/txscript"
+	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/spv/pushtx"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/snacl"
@@ -27,6 +29,7 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
+	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -278,6 +281,16 @@ func TestRemovedReceivedMethods(t *testing.T) {
 func newChainTestWallet(t *testing.T, params *chaincfg.Params, chainClient chain.Interface) *wallet.Wallet {
 	t.Helper()
 
+	w, _ := newChainTestWalletDB(t, params, chainClient)
+	return w
+}
+
+// newChainTestWalletDB is newChainTestWallet that also returns the wallet's database.
+func newChainTestWalletDB(t *testing.T, params *chaincfg.Params, chainClient chain.Interface) (*wallet.Wallet,
+	walletdb.DB) {
+
+	t.Helper()
+
 	fastKeyGen := func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
 		fast := waddrmgr.FastScryptOptions
 		return snacl.NewSecretKey(passphrase, fast.N, fast.R, fast.P)
@@ -307,7 +320,7 @@ func newChainTestWallet(t *testing.T, params *chaincfg.Params, chainClient chain
 	if chainClient != nil {
 		w.SynchronizeRPC(chainClient)
 	}
-	return w
+	return w, db
 }
 
 // unconnectedRPCClient returns a pearld chain client that was never connected, so every request through it fails
@@ -602,5 +615,90 @@ func TestWalletPassphraseTimeoutRange(t *testing.T) {
 		require.Nil(t, rpcErr, "timeout %d", timeout)
 		require.False(t, w.Locked(), "timeout %d", timeout)
 		w.Lock()
+	}
+}
+
+// TestBalanceAndUnspentMethodsAgree pins getbalance for the wallet and for an account, listaccounts and listunspent on
+// one wallet, synced to height 7, with an unmined output and a mined one in the default account and, in a second
+// account, an output mined two blocks above the synced height, which has no confirmations. Every method counts the
+// same outputs, for a minconf below zero too.
+func TestBalanceAndUnspentMethodsAgree(t *testing.T) {
+	w, db := newChainTestWalletDB(t, &chaincfg.SimNetParams, nil)
+	require.NoError(t, w.Unlock([]byte("private"), time.Minute))
+	_, err := w.NextAccount("second")
+	require.NoError(t, err)
+
+	// credit records a transaction paying value to a new address of account, mined at height or, for -1, unmined.
+	// Wallet.NewAddress needs a chain client, so the address comes from the address manager.
+	credit := func(account uint32, height int32, value int64) {
+		var addrs []waddrmgr.ManagedAddress
+		require.NoError(t, walletdb.Update(db, func(dbtx walletdb.ReadWriteTx) error {
+			var err error
+			addrs, err = w.Manager.ScopedKeyManager().NextExternalAddresses(
+				dbtx.ReadWriteBucket([]byte("waddrmgr")), account, 1)
+			return err
+		}))
+		pkScript, err := txscript.PayToAddrScript(addrs[0].Address())
+		require.NoError(t, err)
+		tx := &wire.MsgTx{
+			Version: 1,
+			TxIn:    []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Hash: chainhash.Hash{byte(value >> 16)}}}},
+			TxOut:   []*wire.TxOut{wire.NewTxOut(value, pkScript)},
+		}
+		rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
+		require.NoError(t, err)
+		var block *wtxmgr.BlockMeta
+		if height != -1 {
+			block = &wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: chainhash.Hash{byte(height)}, Height: height}}
+		}
+		require.NoError(t, walletdb.Update(db, func(dbtx walletdb.ReadWriteTx) error {
+			ns := dbtx.ReadWriteBucket([]byte("wtxmgr"))
+			if err := w.TxStore.InsertTx(ns, rec, block); err != nil {
+				return err
+			}
+			return w.TxStore.AddCredit(ns, rec, block, 0, false)
+		}))
+	}
+	credit(0, -1, 100_000)
+	credit(0, 7, 200_000)
+	credit(1, 9, 400_000)
+
+	tests := []struct {
+		minConf  int
+		balance  float64
+		accounts map[string]float64
+		listed   int
+	}{
+		{-1, 0.007, map[string]float64{"default": 0.003, "second": 0.004}, 3}, // getbalance "*" was 0.006
+		{0, 0.007, map[string]float64{"default": 0.003, "second": 0.004}, 3},  // getbalance "*" was 0.003
+		{1, 0.002, map[string]float64{"default": 0.002, "second": 0}, 1},
+		{2, 0, map[string]float64{"default": 0, "second": 0}, 0},
+	}
+	for _, test := range tests {
+		t.Run(fmt.Sprintf("minconf %d", test.minConf), func(t *testing.T) {
+			resp, rpcErr := callHandler(t, w, "getbalance", "*", test.minConf)
+			require.Nil(t, rpcErr)
+			assert.InDelta(t, test.balance, resp, 1e-9, "getbalance *")
+
+			for name, balance := range test.accounts {
+				resp, rpcErr = callHandler(t, w, "getbalance", name, test.minConf)
+				require.Nil(t, rpcErr)
+				assert.InDelta(t, balance, resp, 1e-9, "getbalance %s", name)
+			}
+
+			resp, rpcErr = callHandler(t, w, "listaccounts", test.minConf)
+			require.Nil(t, rpcErr)
+			assert.InDeltaMapValues(t, test.accounts, resp, 1e-9, "listaccounts")
+
+			resp, rpcErr = callHandler(t, w, "listunspent", test.minConf)
+			require.Nil(t, rpcErr)
+			unspent := resp.([]*btcjson.ListUnspentResult)
+			assert.Len(t, unspent, test.listed, "listunspent")
+			var listed float64
+			for _, result := range unspent {
+				listed += result.Amount
+			}
+			assert.InDelta(t, test.balance, listed, 1e-9, "listunspent")
+		})
 	}
 }

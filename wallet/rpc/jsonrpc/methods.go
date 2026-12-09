@@ -276,11 +276,10 @@ func getBalance(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		if err != nil {
 			return nil, err
 		}
-		bals, err := w.CalculateAccountBalances(account, confirmations(*cmd.MinConf))
+		balance, err = w.CalculateAccountBalance(account, confirmations(*cmd.MinConf))
 		if err != nil {
 			return nil, err
 		}
-		balance = bals.Spendable
 	}
 	return balance.ToPRL(), nil
 }
@@ -975,7 +974,7 @@ func listUnspent(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	return w.ListUnspent(confirmations(*cmd.MinConf), confirmations(*cmd.MaxConf), "")
+	return w.ListUnspent(confirmations(*cmd.MinConf), confirmations(*cmd.MaxConf))
 }
 
 // lockUnspent handles the lockunspent command.

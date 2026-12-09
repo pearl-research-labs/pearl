@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -21,11 +22,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestKnownBalanceMatchesStoreBalance checks that, for a wallet whose coins all pay its own addresses,
-// Wallet.knownBalance returns what wtxmgr.Store.Balance returns. Each case fills a transaction store with random
+// TestBalanceMatchesStoreBalance checks that, for a wallet whose coins all pay its own addresses,
+// Wallet.CalculateBalance returns what wtxmgr.Store.Balance returns. Each case fills a transaction store with random
 // mined, coinbase and unmined credits, credits spent by mined and by unmined transactions, and blocks above the
 // synced height, then compares both for several confirmation targets and synced heights.
-func TestKnownBalanceMatchesStoreBalance(t *testing.T) {
+func TestBalanceMatchesStoreBalance(t *testing.T) {
 	const tipHeight = 1000
 
 	for seed := int64(1); seed <= 8; seed++ {
@@ -145,21 +146,27 @@ func TestKnownBalanceMatchesStoreBalance(t *testing.T) {
 				}
 			}
 
-			err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-				addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-				txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
-				for _, syncHeight := range []int32{tipHeight - 3, tipHeight, tipHeight + 50} {
-					for _, minConf := range []int32{0, 1, 2, 6, 100} {
-						want, err := w.TxStore.Balance(txmgrNs, minConf, syncHeight)
-						require.NoError(t, err)
-						got, err := w.knownBalance(addrmgrNs, txmgrNs, minConf, syncHeight)
-						require.NoError(t, err)
-						require.Equal(t, want, got, "syncHeight %d, minConf %d", syncHeight, minConf)
+			for _, syncHeight := range []int32{tipHeight - 3, tipHeight, tipHeight + 50} {
+				setSyncedTip(t, w, syncHeight)
+				for _, minConf := range []int32{0, 1, 2, 6, 100} {
+					// Store.Balance gives an output in a block more than one above syncHeight fewer than zero
+					// confirmations, and so leaves it out at minConf 0, where the wallet counts it with zero
+					// confirmations. Before, the wallet's balance left it out too.
+					if minConf == 0 && syncHeight < tipHeight+4 {
+						continue
 					}
+					var want btcutil.Amount
+					err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+						var err error
+						want, err = w.TxStore.Balance(tx.ReadBucket(wtxmgrNamespaceKey), minConf, syncHeight)
+						return err
+					})
+					require.NoError(t, err)
+					got, err := w.CalculateBalance(minConf)
+					require.NoError(t, err)
+					require.Equal(t, want, got, "syncHeight %d, minConf %d", syncHeight, minConf)
 				}
-				return nil
-			})
-			require.NoError(t, err)
+			}
 		})
 	}
 }

@@ -1393,133 +1393,105 @@ func (w *Wallet) AccountAddresses(account uint32) (addrs []btcutil.Address, err 
 	return
 }
 
-// CalculateBalance sums the amounts of all unspent transaction
-// outputs to addresses of a wallet and returns the balance.
+// ownedOutput is an unspent output that pays an address of the wallet.
+type ownedOutput struct {
+	wtxmgr.Credit
+
+	Account uint32
+	Address btcutil.Address
+
+	// Confs is the number of confirmations at the wallet's sync height: 0 for an unmined output and for an output
+	// mined in a block above the sync height.
+	Confs int32
+}
+
+// ownedUnspent returns the unspent outputs that pay an address the address manager knows, which balances,
+// listunspent and coin selection all start from. An output spent by an unmined transaction is not unspent. Outputs
+// to other addresses, such as those of imported keys, outputs whose script does not pay exactly one address, and
+// coinbase outputs that have not reached coinbase maturity are left out. Locked outputs are included: the balances
+// count them, while listunspent and coin selection leave them out.
 //
-// If confirmations is 0, all UTXOs, even those not present in a
-// block (height -1), will be used to get the balance.  Otherwise,
-// a UTXO must be in a block.  If confirmations is 1 or greater,
-// the balance will be calculated based on how many how many blocks
-// include a UTXO.
+// Confirmations are counted from the sync height stored in dbtx, which is the height the unspent outputs were recorded
+// at. They are not counted from the chain backend's tip, which is ahead of the wallet while it catches up, nor from the
+// manager's in-memory height, which can be ahead of the database: a write transaction that advances it updates memory
+// before it commits, and does not undo that if it fails.
+func (w *Wallet) ownedUnspent(dbtx walletdb.ReadTx) ([]ownedOutput, error) {
+	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
+	syncedTo, err := waddrmgr.FetchSyncedTo(addrmgrNs)
+	if err != nil {
+		return nil, err
+	}
+	unspent, err := w.TxStore.UnspentOutputs(dbtx.ReadBucket(wtxmgrNamespaceKey))
+	if err != nil {
+		return nil, err
+	}
+
+	coinbaseMaturity := int32(w.chainParams.CoinbaseMaturity)
+	owned := make([]ownedOutput, 0, len(unspent))
+	for _, credit := range unspent {
+		confs := calcConf(credit.Height, syncedTo.Height)
+		if credit.FromCoinBase && confs < coinbaseMaturity {
+			continue
+		}
+
+		// The wallet records only outputs to its own taproot addresses, whose scripts pay exactly one address.
+		_, addrs, _, err := txscript.ExtractPkScriptAddrs(credit.PkScript, w.chainParams)
+		if err != nil || len(addrs) != 1 {
+			continue
+		}
+		_, account, err := w.Manager.AddrAccount(addrmgrNs, addrs[0])
+		if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		owned = append(owned, ownedOutput{Credit: credit, Account: account, Address: addrs[0], Confs: confs})
+	}
+	return owned, nil
+}
+
+// balancesByAccount returns the total of the owned unspent outputs with at least minConf confirmations, by account.
+// Locked outputs count, as they do in bitcoind's balances.
+func (w *Wallet) balancesByAccount(dbtx walletdb.ReadTx, minConf int32) (map[uint32]btcutil.Amount, error) {
+	owned, err := w.ownedUnspent(dbtx)
+	if err != nil {
+		return nil, err
+	}
+	balances := make(map[uint32]btcutil.Amount)
+	for _, output := range owned {
+		if output.Confs >= minConf {
+			balances[output.Account] += output.Amount
+		}
+	}
+	return balances, nil
+}
+
+// CalculateBalance returns the total of the wallet's unspent outputs with at least confirms confirmations. A confirms
+// of 0 or less also counts unmined outputs.
 func (w *Wallet) CalculateBalance(confirms int32) (btcutil.Amount, error) {
 	var balance btcutil.Amount
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
-		var err error
-		blk := w.Manager.SyncedTo()
-		balance, err = w.knownBalance(addrmgrNs, txmgrNs, confirms, blk.Height)
+		balances, err := w.balancesByAccount(tx, confirms)
+		for _, amount := range balances {
+			balance += amount
+		}
 		return err
 	})
 	return balance, err
 }
 
-// knownBalance returns the total of the unspent outputs that pay an address the address manager knows. Outputs to
-// other addresses, such as those of imported keys, and outputs without an address are left out. It counts the same
-// outputs as wtxmgr.Store.Balance: an output spent by an unmined transaction is left out, an unmined output counts
-// only when minConf is 0, and a mined output counts when it has at least minConf confirmations at syncHeight and, if
-// it is a coinbase output, has reached coinbase maturity.
-func (w *Wallet) knownBalance(addrmgrNs, txmgrNs walletdb.ReadBucket, minConf, syncHeight int32) (btcutil.Amount,
-	error) {
-
-	unspent, err := w.TxStore.UnspentOutputs(txmgrNs)
-	if err != nil {
-		return 0, err
-	}
-
-	coinbaseMaturity := int32(w.chainParams.CoinbaseMaturity)
+// CalculateAccountBalance returns the total of the unspent outputs of the given account with at least confirms
+// confirmations. A confirms of 0 or less also counts unmined outputs.
+func (w *Wallet) CalculateAccountBalance(account uint32, confirms int32) (btcutil.Amount, error) {
 	var balance btcutil.Amount
-	for i := range unspent {
-		output := &unspent[i]
-
-		if output.Height == -1 {
-			if minConf != 0 {
-				continue
-			}
-		} else {
-			// Unlike calcConf, this gives a block above syncHeight zero or fewer confirmations, as
-			// wtxmgr.Store.Balance does.
-			confs := syncHeight - output.Height + 1
-			if confs < minConf || (output.FromCoinBase && confs < coinbaseMaturity) {
-				continue
-			}
-		}
-
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript, w.chainParams)
-		if err != nil || len(addrs) == 0 {
-			continue
-		}
-		_, _, err = w.Manager.AddrAccount(addrmgrNs, addrs[0])
-		if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-
-		balance += output.Amount
-	}
-	return balance, nil
-}
-
-// Balances records total, spendable (by policy), and immature coinbase
-// reward balance amounts.
-type Balances struct {
-	Total          btcutil.Amount
-	Spendable      btcutil.Amount
-	ImmatureReward btcutil.Amount
-}
-
-// CalculateAccountBalances sums the amounts of all unspent transaction
-// outputs to the given account of a wallet and returns the balance.
-//
-// This function is much slower than it needs to be since transactions outputs
-// are not indexed by the accounts they credit to, and all unspent transaction
-// outputs must be iterated.
-func (w *Wallet) CalculateAccountBalances(account uint32, confirms int32) (Balances, error) {
-	var bals Balances
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
-
-		// Get current block.  The block height used for calculating
-		// the number of tx confirmations.
-		syncBlock := w.Manager.SyncedTo()
-
-		unspent, err := w.TxStore.UnspentOutputs(txmgrNs)
-		if err != nil {
-			return err
-		}
-		for i := range unspent {
-			output := &unspent[i]
-
-			var outputAcct uint32
-			_, addrs, _, err := txscript.ExtractPkScriptAddrs(
-				output.PkScript, w.chainParams)
-			if err == nil && len(addrs) > 0 {
-				_, outputAcct, err = w.Manager.AddrAccount(addrmgrNs, addrs[0])
-			}
-			if err != nil || outputAcct != account {
-				continue
-			}
-
-			bals.Total += output.Amount
-			if output.FromCoinBase && !hasMinConfs(
-				int32(w.chainParams.CoinbaseMaturity),
-				output.Height, syncBlock.Height,
-			) {
-
-				bals.ImmatureReward += output.Amount
-			} else if hasMinConfs(
-				confirms, output.Height, syncBlock.Height,
-			) {
-
-				bals.Spendable += output.Amount
-			}
-		}
-		return nil
+		balances, err := w.balancesByAccount(tx, confirms)
+		balance = balances[account]
+		return err
 	})
-	return bals, err
+	return balance, err
 }
 
 // CurrentAddress gets the most recently requested payment address of an account. If the address has already been
@@ -2087,71 +2059,39 @@ type AccountBalanceResult struct {
 	AccountBalance btcutil.Amount
 }
 
-// AccountBalances returns all accounts in the wallet and their balances.
-// Balances are determined by excluding transactions that have not met
-// requiredConfs confirmations.
+// AccountBalances returns all accounts in the wallet and their balances, which count the unspent outputs with at
+// least requiredConfs confirmations.
 func (w *Wallet) AccountBalances(requiredConfs int32) ([]AccountBalanceResult, error) {
 	manager := w.Manager.ScopedKeyManager()
 
 	var results []AccountBalanceResult
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 
-		syncBlock := w.Manager.SyncedTo()
-
-		// Fill out all account info except for the balances.
 		lastAcct, err := manager.LastAccount(addrmgrNs)
 		if err != nil {
 			return err
 		}
+		balances, err := w.balancesByAccount(tx, requiredConfs)
+		if err != nil {
+			return err
+		}
+		for account := range balances {
+			if account > lastAcct {
+				return fmt.Errorf("an output pays account %d, beyond the last account %d", account, lastAcct)
+			}
+		}
+
 		results = make([]AccountBalanceResult, lastAcct+1)
 		for i := range results {
 			accountName, err := manager.AccountName(addrmgrNs, uint32(i))
 			if err != nil {
 				return err
 			}
-			results[i].AccountNumber = uint32(i)
-			results[i].AccountName = accountName
-		}
-
-		// Fetch all unspent outputs, and iterate over them tallying each
-		// account's balance where the output script pays to an account address
-		// and the required number of confirmations is met.
-		unspentOutputs, err := w.TxStore.UnspentOutputs(txmgrNs)
-		if err != nil {
-			return err
-		}
-		for i := range unspentOutputs {
-			output := &unspentOutputs[i]
-			if !hasMinConfs(
-				requiredConfs, output.Height, syncBlock.Height,
-			) {
-
-				continue
-			}
-
-			if output.FromCoinBase && !hasMinConfs(
-				int32(w.ChainParams().CoinbaseMaturity),
-				output.Height, syncBlock.Height,
-			) {
-
-				continue
-			}
-			_, addrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript, w.chainParams)
-			if err != nil || len(addrs) == 0 {
-				continue
-			}
-			outputAcct, err := manager.AddrAccount(addrmgrNs, addrs[0])
-			if err != nil {
-				continue
-			}
-			switch {
-			case outputAcct > lastAcct:
-				return errors.New("waddrmgr.Manager.AddrAccount returned account " +
-					"beyond recorded last account")
-			default:
-				results[outputAcct].AccountBalance += output.Amount
+			results[i] = AccountBalanceResult{
+				AccountNumber:  uint32(i),
+				AccountName:    accountName,
+				AccountBalance: balances[uint32(i)],
 			}
 		}
 		return nil
@@ -2159,143 +2099,59 @@ func (w *Wallet) AccountBalances(requiredConfs int32) ([]AccountBalanceResult, e
 	return results, err
 }
 
-// creditSlice satisifies the sort.Interface interface to provide sorting
-// transaction credits from oldest to newest.  Credits with the same receive
-// time and mined in the same block are not guaranteed to be sorted by the order
-// they appear in the block.  Credits from the same transaction are sorted by
-// output index.
-type creditSlice []wtxmgr.Credit
-
-func (s creditSlice) Len() int {
-	return len(s)
-}
-
-func (s creditSlice) Less(i, j int) bool {
+// creditOlder reports whether credit a is older than credit b. Credits from the same transaction are ordered by output
+// index, unmined credits by the time they were received and after every mined credit, and mined credits by block
+// height. Credits mined in the same block are not ordered by the order they appear in the block.
+func creditOlder(a, b *wtxmgr.Credit) bool {
 	switch {
-	// If both credits are from the same tx, sort by output index.
-	case s[i].OutPoint.Hash == s[j].OutPoint.Hash:
-		return s[i].OutPoint.Index < s[j].OutPoint.Index
-
-	// If both transactions are unmined, sort by their received date.
-	case s[i].Height == -1 && s[j].Height == -1:
-		return s[i].Received.Before(s[j].Received)
-
-	// Unmined (newer) txs always come last.
-	case s[i].Height == -1:
+	case a.OutPoint.Hash == b.OutPoint.Hash:
+		return a.OutPoint.Index < b.OutPoint.Index
+	case a.Height == -1 && b.Height == -1:
+		return a.Received.Before(b.Received)
+	case a.Height == -1:
 		return false
-	case s[j].Height == -1:
+	case b.Height == -1:
 		return true
-
-	// If both txs are mined in different blocks, sort by block height.
 	default:
-		return s[i].Height < s[j].Height
+		return a.Height < b.Height
 	}
 }
 
-func (s creditSlice) Swap(i, j int) {
-	s[i], s[j] = s[j], s[i]
-}
-
-// ListUnspent returns a slice of objects representing the unspent wallet
-// transactions fitting the given criteria. The confirmations will be more than
-// minconf, less than maxconf and if addresses is populated only the addresses
-// contained within it will be considered.  If we know nothing about a
-// transaction an empty array will be returned.
-func (w *Wallet) ListUnspent(minconf, maxconf int32, accountName string) ([]*btcjson.ListUnspentResult, error) {
+// ListUnspent returns the wallet's unlocked unspent outputs with at least minconf and at most maxconf confirmations,
+// newest first: unmined outputs, then by block height.
+func (w *Wallet) ListUnspent(minconf, maxconf int32) ([]*btcjson.ListUnspentResult, error) {
 	var results []*btcjson.ListUnspentResult
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
+		manager := w.Manager.ScopedKeyManager()
 
-		syncBlock := w.Manager.SyncedTo()
-
-		filter := accountName != ""
-		unspent, err := w.TxStore.UnspentOutputs(txmgrNs)
+		owned, err := w.ownedUnspent(tx)
 		if err != nil {
 			return err
 		}
-		sort.Sort(sort.Reverse(creditSlice(unspent)))
+		sort.Slice(owned, func(i, j int) bool { return creditOlder(&owned[j].Credit, &owned[i].Credit) })
 
-		defaultAccountName := "default"
-
-		results = make([]*btcjson.ListUnspentResult, 0, len(unspent))
-		for i := range unspent {
-			output := unspent[i]
-
-			// Outputs with fewer confirmations than the minimum or
-			// more confs than the maximum are excluded.
-			confs := calcConf(output.Height, syncBlock.Height)
-			if confs < minconf || confs > maxconf {
+		results = make([]*btcjson.ListUnspentResult, 0, len(owned))
+		for _, output := range owned {
+			if output.Confs < minconf || output.Confs > maxconf || w.LockedOutpoint(output.OutPoint) {
 				continue
 			}
-
-			// Only mature coinbase outputs are included.
-			if output.FromCoinBase {
-				target := int32(w.ChainParams().CoinbaseMaturity)
-				if !hasMinConfs(
-					target, output.Height, syncBlock.Height,
-				) {
-
-					continue
-				}
-			}
-
-			// Exclude locked outputs from the result set.
-			if w.LockedOutpoint(output.OutPoint) {
-				continue
-			}
-
-			// Lookup the associated account for the output.  Use the
-			// default account name in case there is no associated account
-			// for some reason, although this should never happen.
-			//
-			// This will be unnecessary once transactions and outputs are
-			// grouped under the associated account in the db.
-			outputAcctName := defaultAccountName
-			sc, addrs, _, err := txscript.ExtractPkScriptAddrs(
-				output.PkScript, w.chainParams)
+			accountName, err := manager.AccountName(addrmgrNs, output.Account)
 			if err != nil {
-				continue
-			}
-			if len(addrs) > 0 {
-				smgr, acct, err := w.Manager.AddrAccount(addrmgrNs, addrs[0])
-				if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
-					// Skip outputs to addresses the address manager does not know, such as those of imported keys.
-					continue
-				}
-				if err == nil {
-					s, err := smgr.AccountName(addrmgrNs, acct)
-					if err == nil {
-						outputAcctName = s
-					}
-				}
+				return err
 			}
 
-			if filter && outputAcctName != accountName {
-				continue
-			}
-
-			// The wallet holds the private key of every address it knows, so its taproot outputs are spendable.
-			spendable := sc == txscript.WitnessV1TaprootTy
-
-			result := &btcjson.ListUnspentResult{
+			results = append(results, &btcjson.ListUnspentResult{
 				TxID:          output.OutPoint.Hash.String(),
 				Vout:          output.OutPoint.Index,
-				Account:       outputAcctName,
+				Address:       output.Address.EncodeAddress(),
+				Account:       accountName,
 				ScriptPubKey:  hex.EncodeToString(output.PkScript),
 				Amount:        output.Amount.ToPRL(),
-				Confirmations: int64(confs),
-				Spendable:     spendable,
-			}
-
-			// BUG: this should be a JSON array so that all
-			// addresses can be included, or removed (and the
-			// caller extracts addresses from the pkScript).
-			if len(addrs) > 0 {
-				result.Address = addrs[0].EncodeAddress()
-			}
-
-			results = append(results, result)
+				Confirmations: int64(output.Confs),
+				// The wallet holds the private key of every address it knows, so its taproot outputs are spendable.
+				Spendable: txscript.GetScriptClass(output.PkScript) == txscript.WitnessV1TaprootTy,
+			})
 		}
 		return nil
 	})

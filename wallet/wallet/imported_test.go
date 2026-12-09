@@ -214,12 +214,12 @@ func TestImportedKeyCredits(t *testing.T) {
 		}
 		require.Equal(t, total, sum, "AccountBalances(%d)", minConf)
 
-		bals, err := w.CalculateAccountBalances(waddrmgr.DefaultAccountNum, minConf)
+		balance, err := w.CalculateAccountBalance(waddrmgr.DefaultAccountNum, minConf)
 		require.NoError(t, err)
-		require.Equal(t, Balances{Total: defaultCredit, Spendable: defaultCredit}, bals)
+		require.Equal(t, defaultCredit, balance)
 	}
 
-	unspent, err := w.ListUnspent(0, 9999999, "")
+	unspent, err := w.ListUnspent(0, 9999999)
 	require.NoError(t, err)
 	require.Len(t, unspent, 1)
 	require.Equal(t, defAddr.EncodeAddress(), unspent[0].Address)
