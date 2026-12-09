@@ -471,12 +471,6 @@ func (s *ScopedKeyManager) loadAddress(ns walletdb.ReadBucket, address btcutil.A
 	// Attempt to load the raw address information from the database.
 	row, err := fetchAddress(ns, &s.scope, addressID)
 	if err != nil {
-		if merr, ok := err.(*ManagerError); ok {
-			desc := fmt.Sprintf("failed to fetch address '%s': %v",
-				addressID, merr.Description)
-			merr.Description = desc
-			return nil, merr
-		}
 		return nil, maybeConvertDbError(err)
 	}
 
@@ -1087,7 +1081,9 @@ func (s *ScopedKeyManager) MarkUsed(ns walletdb.ReadWriteBucket,
 		return maybeConvertDbError(err)
 	}
 
-	// Clear caches which might have stale entries for used addresses
+	// Drop the address from the cache. Address caches what it loads at once, also from a row this transaction
+	// wrote, and such an entry would outlive a rollback of the transaction: callers look an address up before they
+	// mark it used.
 	s.mtx.Lock()
 	delete(s.addrs, addrKey(addressID))
 	s.mtx.Unlock()

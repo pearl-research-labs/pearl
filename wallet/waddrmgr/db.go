@@ -1257,7 +1257,7 @@ func serializeChainedAddress(branch, index uint32) []byte {
 
 // fetchAddressByHash loads the chained address row stored for the provided address hash from the database. The row of
 // an imported key yields an ErrAddressNotFound error wrapping errImportedAddress, and a row of any other type an
-// ErrDatabase error. The caller should prefix the error message with the address hash which caused the failure.
+// ErrDatabase error.
 func fetchAddressByHash(ns walletdb.ReadBucket, scope *KeyScope,
 	addrHash []byte) (*dbChainAddressRow, error) {
 
@@ -1337,7 +1337,7 @@ func markAddressUsed(ns walletdb.ReadWriteBucket, scope *KeyScope,
 }
 
 // fetchAddress loads the chained address row stored for the provided address id from the database, as
-// fetchAddressByHash does. The caller should prefix the error message with the address which caused the failure.
+// fetchAddressByHash does.
 func fetchAddress(ns walletdb.ReadBucket, scope *KeyScope,
 	addressID []byte) (*dbChainAddressRow, error) {
 
@@ -1491,12 +1491,6 @@ func forEachAccountAddress(ns walletdb.ReadBucket, scope *KeyScope,
 			return nil
 		}
 		if err != nil {
-			if merr, ok := err.(*ManagerError); ok {
-				desc := fmt.Sprintf("failed to fetch address hash '%s': %v",
-					k, merr.Description)
-				merr.Description = desc
-				return merr
-			}
 			return err
 		}
 
@@ -1531,12 +1525,6 @@ func forEachActiveAddress(ns walletdb.ReadBucket, scope *KeyScope,
 		addrRow, err := fetchAddressByHash(ns, scope, k)
 		if errors.Is(err, errImportedAddress) {
 			return nil
-		}
-		if merr, ok := err.(*ManagerError); ok {
-			desc := fmt.Sprintf("failed to fetch address hash '%s': %v",
-				k, merr.Description)
-			merr.Description = desc
-			return merr
 		}
 		if err != nil {
 			return err
