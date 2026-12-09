@@ -463,6 +463,12 @@ func (m *Manager) CryptoKeyPriv() EncryptorDecryptor {
 // ChangePassphrase changes the private passphrase to the provided value.  The new passphrase key is derived using
 // the scrypt parameters in the options, so changing the passphrase may be used to bump the computational difficulty
 // needed to brute force the passphrase.
+//
+// The manager takes the new keys only when the transaction of ns commits, so until then, and after a rollback, the
+// old passphrase stays in force. Whether the manager is locked is read here and decides whether the new master
+// private key and passphrase hash are kept, so between this call and the commit the caller must not lock or unlock
+// the manager or change the passphrase again; Wallet.ChangePrivatePassphrase holds its lock state mutex across the
+// transaction for this. After a rollback the new master private key is not zeroed but dropped.
 func (m *Manager) ChangePassphrase(ns walletdb.ReadWriteBucket, oldPassphrase,
 	newPassphrase []byte, config *ScryptOptions) error {
 
@@ -560,14 +566,19 @@ func (m *Manager) ChangePassphrase(ns walletdb.ReadWriteBucket, oldPassphrase,
 		return maybeConvertDbError(err)
 	}
 
-	// Now that the db has been successfully updated, clear the old key and
-	// set the new one.
-	copy(m.cryptoKeyPrivEncrypted, encPriv)
-	copy(m.cryptoKeyScriptEncrypted, encScript)
-	m.masterKeyPriv.Zero() // Clear the old key.
-	m.masterKeyPriv = newMasterKey
-	m.privPassphraseSalt = passphraseSalt
-	m.hashedPrivPassphrase = hashedPassphrase
+	// Once the transaction commits, clear the old key and set the new one. The callback runs after this function
+	// has released the manager lock, so it takes the lock again.
+	ns.Tx().OnCommit(func() {
+		m.mtx.Lock()
+		defer m.mtx.Unlock()
+
+		copy(m.cryptoKeyPrivEncrypted, encPriv)
+		copy(m.cryptoKeyScriptEncrypted, encScript)
+		m.masterKeyPriv.Zero() // Clear the old key.
+		m.masterKeyPriv = newMasterKey
+		m.privPassphraseSalt = passphraseSalt
+		m.hashedPrivPassphrase = hashedPassphrase
+	})
 
 	return nil
 }
