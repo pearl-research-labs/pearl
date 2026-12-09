@@ -5,7 +5,9 @@
 package wtxmgr
 
 import (
+	"encoding/binary"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -201,46 +203,53 @@ func (c *rollbackChain) snapshot(t *testing.T, syncHeight int32) storeSnapshot {
 
 	var snap storeSnapshot
 	err := walletdb.View(c.db, func(dbtx walletdb.ReadTx) error {
-		ns := dbtx.ReadBucket(namespaceKey)
-
-		blocks, err := c.store.Blocks(ns)
-		require.NoError(t, err)
-		for _, b := range blocks {
-			snap.Blocks = append(snap.Blocks, b.Height)
-		}
-
-		snap.Forward = c.rangeTxs(t, ns, 0, -1)
-
-		// The reverse range must report the same groups in the opposite order.
-		reverse := c.rangeTxs(t, ns, -1, 0)
-		slices.Reverse(reverse)
-		require.Equal(t, snap.Forward, reverse, "RangeTransactions(-1, 0)")
-
-		unspent, err := c.store.UnspentOutputs(ns)
-		require.NoError(t, err)
-		for _, cred := range unspent {
-			snap.Unspent = append(snap.Unspent, fmt.Sprintf("%s:%d@%d=%d", c.names[cred.Hash], cred.Index,
-				cred.Height, coins(cred.Amount)))
-		}
-		sort.Strings(snap.Unspent)
-
-		hashes, err := c.store.UnminedTxHashes(ns)
-		require.NoError(t, err)
-		for _, h := range hashes {
-			snap.Unmined = append(snap.Unmined, c.names[*h])
-		}
-		sort.Strings(snap.Unmined)
-
-		bal1, err := c.store.Balance(ns, 1, syncHeight)
-		require.NoError(t, err)
-		snap.Balance1 = coins(bal1)
-		bal0, err := c.store.Balance(ns, 0, syncHeight)
-		require.NoError(t, err)
-		snap.Balance0 = coins(bal0)
-
+		snap = c.snapshotOf(t, dbtx.ReadBucket(namespaceKey), syncHeight)
 		return nil
 	})
 	require.NoError(t, err)
+
+	return snap
+}
+
+// snapshotOf is snapshot read through ns, which may belong to a read-write transaction that is still open.
+func (c *rollbackChain) snapshotOf(t *testing.T, ns walletdb.ReadBucket, syncHeight int32) storeSnapshot {
+	t.Helper()
+
+	var snap storeSnapshot
+	blocks, err := c.store.Blocks(ns)
+	require.NoError(t, err)
+	for _, b := range blocks {
+		snap.Blocks = append(snap.Blocks, b.Height)
+	}
+
+	snap.Forward = c.rangeTxs(t, ns, 0, -1)
+
+	// The reverse range must report the same groups in the opposite order.
+	reverse := c.rangeTxs(t, ns, -1, 0)
+	slices.Reverse(reverse)
+	require.Equal(t, snap.Forward, reverse, "RangeTransactions(-1, 0)")
+
+	unspent, err := c.store.UnspentOutputs(ns)
+	require.NoError(t, err)
+	for _, cred := range unspent {
+		snap.Unspent = append(snap.Unspent, fmt.Sprintf("%s:%d@%d=%d", c.names[cred.Hash], cred.Index,
+			cred.Height, coins(cred.Amount)))
+	}
+	sort.Strings(snap.Unspent)
+
+	hashes, err := c.store.UnminedTxHashes(ns)
+	require.NoError(t, err)
+	for _, h := range hashes {
+		snap.Unmined = append(snap.Unmined, c.names[*h])
+	}
+	sort.Strings(snap.Unmined)
+
+	bal1, err := c.store.Balance(ns, 1, syncHeight)
+	require.NoError(t, err)
+	snap.Balance1 = coins(bal1)
+	bal0, err := c.store.Balance(ns, 0, syncHeight)
+	require.NoError(t, err)
+	snap.Balance0 = coins(bal0)
 
 	return snap
 }
@@ -421,4 +430,238 @@ func TestRangeTransactionsHeightRanges(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+}
+
+// largeChain describes a chain of blocks at heights 1 to n, each holding a coinbase CBh with one credit of 50 coins.
+// The coinbase three blocks back is spent by Sh in every third block from height 6 on, into a credit of 20 and a
+// change credit of 30, and the change of S(h-3) is spent by Th in every ninth block from height 18 on, into a change
+// credit of 18 (and an output of 12 that is not the wallet's). Uh, unmined, spends CBh into a change credit of 40
+// (and an output of 10) for every h = 1 mod 3 in the top 60 blocks, whose coinbases no block spends.
+type largeChain struct {
+	n int32
+}
+
+func (l largeChain) hasS(h int32) bool { return h%3 == 0 && h >= 6 && h <= l.n }
+func (l largeChain) hasT(h int32) bool { return h%9 == 0 && h >= 18 && h <= l.n }
+func (l largeChain) hasU(h int32) bool { return h%3 == 1 && h > l.n-60 && h <= l.n }
+
+// build returns a store holding the chain and the unmined transactions.
+func (l largeChain) build(t *testing.T) *rollbackChain {
+	t.Helper()
+
+	s, db, err := testStore(t)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	chain := &rollbackChain{
+		store:  s,
+		db:     db,
+		names:  make(map[chainhash.Hash]string),
+		blocks: make(map[int32]BlockMeta),
+	}
+	hashes := make(map[string]chainhash.Hash)
+	add := func(name string, height int32, tx *wire.MsgTx, credits ...rollbackChainCredit) {
+		rec, err := NewTxRecordFromMsgTx(tx, timeNow())
+		require.NoError(t, err)
+		require.NotContains(t, chain.names, rec.Hash, name)
+		chain.names[rec.Hash] = name
+		hashes[name] = rec.Hash
+		chain.txs = append(chain.txs, rollbackChainTx{name: name, height: height, rec: rec, credits: credits})
+	}
+	for h := int32(1); h <= l.n; h++ {
+		chain.blocks[h] = makeBlockMeta(h)
+
+		// The height in the coinbase script makes each coinbase distinct.
+		cb := newCoinBase(50e8)
+		cb.TxIn[0].SignatureScript = binary.BigEndian.AppendUint32(nil, uint32(h))
+		add(fmt.Sprintf("CB%d", h), h, cb, rollbackChainCredit{0, false})
+		if l.hasS(h) {
+			prev := hashes[fmt.Sprintf("CB%d", h-3)]
+			add(fmt.Sprintf("S%d", h), h, spendOutput(&prev, 0, 20e8, 30e8), rollbackChainCredit{0, false},
+				rollbackChainCredit{1, true})
+		}
+		if l.hasT(h) {
+			prev := hashes[fmt.Sprintf("S%d", h-3)]
+			add(fmt.Sprintf("T%d", h), h, spendOutput(&prev, 1, 12e8, 18e8), rollbackChainCredit{1, true})
+		}
+	}
+	chain.mine(t, 0)
+
+	err = walletdb.Update(db, func(dbtx walletdb.ReadWriteTx) error {
+		ns := dbtx.ReadWriteBucket(namespaceKey)
+		for h := int32(1); h <= l.n; h++ {
+			if !l.hasU(h) {
+				continue
+			}
+			prev := hashes[fmt.Sprintf("CB%d", h)]
+			rec, err := NewTxRecordFromMsgTx(spendOutput(&prev, 0, 10e8, 40e8), timeNow())
+			require.NoError(t, err)
+			chain.names[rec.Hash] = fmt.Sprintf("U%d", h)
+			require.NoError(t, s.InsertTx(ns, rec, nil))
+			require.NoError(t, s.AddCredit(ns, rec, nil, 1, true))
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	return chain
+}
+
+// want returns the snapshot of the store after every block at height r and above has been rolled back, at sync
+// height r-1. Rolling back to r = n+1 changes nothing.
+//
+// A rolled back coinbase is removed, along with every unmined transaction that spends it, directly or through other
+// unmined transactions. Every other rolled back transaction becomes unmined. So Sh survives, unmined, only for h in
+// [r, r+2], whose coinbase CB(h-3) stays mined; Th survives, unmined, only for h in [r, r+5], whose S(h-3) survives;
+// and Uh survives only for h < r.
+func (l largeChain) want(r int32) storeSnapshot {
+	var snap storeSnapshot
+	syncHeight := r - 1
+	sUnmined := func(h int32) bool { return l.hasS(h) && h >= r && h < r+3 }
+	tUnmined := func(h int32) bool { return l.hasT(h) && h >= r && h < r+6 }
+	uExists := func(h int32) bool { return l.hasU(h) && h < r }
+	// A surviving S(h+3) or U(h) spends CBh; every Sh+3 of a mined CBh survives.
+	cbSpent := func(h int32) bool { return l.hasS(h+3) || uExists(h) }
+	// Every T(h+3) of a surviving Sh survives.
+	s1Spent := func(h int32) bool { return l.hasT(h + 3) }
+	flag := func(spent bool) string {
+		if spent {
+			return "s"
+		}
+		return ""
+	}
+
+	var unmined []string
+	for h := int32(1); h <= l.n; h++ {
+		if h < r {
+			snap.Blocks = append(snap.Blocks, h)
+			group := []string{fmt.Sprintf("CB%d@%d +0=50", h, h)}
+			if cbSpent(h) {
+				group[0] += "=s"
+			} else {
+				snap.Unspent = append(snap.Unspent, fmt.Sprintf("CB%d:0@%d=50", h, h))
+				// The coinbase counts once it is mature.
+				if syncHeight-h+1 >= 100 {
+					snap.Balance1 += 50
+				}
+			}
+			if l.hasS(h) {
+				group = append(group, fmt.Sprintf("S%d@%d +0=20 +1=30=c%s -0=50", h, h, flag(s1Spent(h))))
+				snap.Unspent = append(snap.Unspent, fmt.Sprintf("S%d:0@%d=20", h, h))
+				snap.Balance1 += 20
+				if !s1Spent(h) {
+					snap.Unspent = append(snap.Unspent, fmt.Sprintf("S%d:1@%d=30", h, h))
+					snap.Balance1 += 30
+				}
+			}
+			if l.hasT(h) {
+				group = append(group, fmt.Sprintf("T%d@%d +1=18=c -0=30", h, h))
+				snap.Unspent = append(snap.Unspent, fmt.Sprintf("T%d:1@%d=18", h, h))
+				snap.Balance1 += 18
+			}
+			snap.Forward = append(snap.Forward, group)
+		}
+
+		if sUnmined(h) {
+			unmined = append(unmined, fmt.Sprintf("S%d@-1 +0=20 +1=30=c%s -0=50", h, flag(s1Spent(h))))
+			snap.Unmined = append(snap.Unmined, fmt.Sprintf("S%d", h))
+			snap.Unspent = append(snap.Unspent, fmt.Sprintf("S%d:0@-1=20", h))
+			snap.Balance0 += 20
+			if !s1Spent(h) {
+				snap.Unspent = append(snap.Unspent, fmt.Sprintf("S%d:1@-1=30", h))
+				snap.Balance0 += 30
+			}
+		}
+		if tUnmined(h) {
+			unmined = append(unmined, fmt.Sprintf("T%d@-1 +1=18=c -0=30", h))
+			snap.Unmined = append(snap.Unmined, fmt.Sprintf("T%d", h))
+			snap.Unspent = append(snap.Unspent, fmt.Sprintf("T%d:1@-1=18", h))
+			snap.Balance0 += 18
+		}
+		if uExists(h) {
+			unmined = append(unmined, fmt.Sprintf("U%d@-1 +1=40=c -0=50", h))
+			snap.Unmined = append(snap.Unmined, fmt.Sprintf("U%d", h))
+			snap.Unspent = append(snap.Unspent, fmt.Sprintf("U%d:1@-1=40", h))
+			snap.Balance0 += 40
+		}
+	}
+	if unmined != nil {
+		sort.Strings(unmined)
+		snap.Forward = append(snap.Forward, unmined)
+	}
+	sort.Strings(snap.Unspent)
+	sort.Strings(snap.Unmined)
+	snap.Balance0 += snap.Balance1
+
+	return snap
+}
+
+// TestRollbackLargeChain rolls back a chain whose block records span several database pages to several heights in
+// turn, in separate database transactions and several in one, and pins the store after each rollback.
+//
+// Only rollbacks that together remove a few blocks are made in one transaction. Once the blocks removed in one
+// transaction empty the last two leaf pages of the blocks bucket, a reverse cursor in that same transaction finds no
+// block at all, because bbolt only rebalances the tree when the transaction commits: RangeTransactions in reverse
+// reports no block and a further Rollback removes nothing.
+func TestRollbackLargeChain(t *testing.T) {
+	t.Parallel()
+
+	chain := largeChain{n: 600}
+
+	tests := []struct {
+		name    string
+		heights []int32
+		oneTx   bool
+	}{
+		{name: "separate transactions", heights: []int32{601, 600, 599, 596, 451, 300, 299, 101, 100, 99, 2, 1}},
+		{name: "one transaction", heights: []int32{601, 600, 599, 596}, oneTx: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := chain.build(t)
+
+			err := walletdb.View(c.db, func(dbtx walletdb.ReadTx) error {
+				var size int
+				err := dbtx.ReadBucket(namespaceKey).NestedReadBucket(bucketBlocks).ForEach(func(k, v []byte) error {
+					size += len(k) + len(v)
+					return nil
+				})
+				// The database page size defaults to the OS page size.
+				require.Greater(t, size, 2*os.Getpagesize(), "block records span several pages")
+
+				return err
+			})
+			require.NoError(t, err)
+			require.Equal(t, chain.want(chain.n+1), c.snapshot(t, chain.n), "before rollback")
+
+			if !tc.oneTx {
+				for _, h := range tc.heights {
+					err := walletdb.Update(c.db, func(dbtx walletdb.ReadWriteTx) error {
+						return c.store.Rollback(dbtx.ReadWriteBucket(namespaceKey), h)
+					})
+					require.NoError(t, err)
+					require.Equal(t, chain.want(h), c.snapshot(t, h-1), "after rolling back to %d", h)
+				}
+
+				return
+			}
+
+			err = walletdb.Update(c.db, func(dbtx walletdb.ReadWriteTx) error {
+				ns := dbtx.ReadWriteBucket(namespaceKey)
+				for _, h := range tc.heights {
+					require.NoError(t, c.store.Rollback(ns, h))
+					require.Equal(t, chain.want(h), c.snapshotOf(t, ns, h-1), "after rolling back to %d", h)
+				}
+
+				return nil
+			})
+			require.NoError(t, err)
+			last := tc.heights[len(tc.heights)-1]
+			require.Equal(t, chain.want(last), c.snapshot(t, last-1), "after commit")
+		})
+	}
 }

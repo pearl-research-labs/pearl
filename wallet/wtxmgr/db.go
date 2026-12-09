@@ -142,6 +142,21 @@ func readCanonicalOutPoint(k []byte, op *wire.OutPoint) error {
 	return nil
 }
 
+// forEachWithPrefix calls f, in key order, with each key/value pair of bucket b whose key starts with prefix. It
+// stops at the first error f returns and returns it.
+//
+// f must not write to b, since that invalidates the cursor of the scan; writing to other buckets is fine. The keys
+// and values are only valid inside the database transaction.
+func forEachWithPrefix(b walletdb.ReadBucket, prefix []byte, f func(k, v []byte) error) error {
+	c := b.ReadCursor()
+	for k, v := c.Seek(prefix); bytes.HasPrefix(k, prefix); k, v = c.Next() {
+		if err := f(k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Details regarding blocks are saved as k/v pairs in the blocks bucket.
 // blockRecords are keyed by their height.  The value is serialized as such:
 //
@@ -245,7 +260,7 @@ func readRawBlockRecord(k, v []byte, block *blockRecord) error {
 }
 
 type blockIterator struct {
-	c    walletdb.ReadWriteCursor
+	c    walletdb.ReadCursor
 	seek []byte
 	ck   []byte
 	cv   []byte
@@ -256,24 +271,15 @@ type blockIterator struct {
 func makeReadBlockIterator(ns walletdb.ReadBucket, height int32) blockIterator {
 	seek := make([]byte, 4)
 	byteOrder.PutUint32(seek, uint32(height))
-	c := ns.NestedReadBucket(bucketBlocks).ReadCursor()
-	return blockIterator{c: readCursor{c}, seek: seek}
+	return blockIterator{c: ns.NestedReadBucket(bucketBlocks).ReadCursor(), seek: seek}
 }
 
-// Works just like makeReadBlockIterator but uses a read-write cursor and will initially position the cursor at the
-// last k/v pair.  Use this with blockIterator.prev.
-func makeReverseBlockIterator(ns walletdb.ReadWriteBucket) blockIterator {
-	seek := make([]byte, 4)
-	byteOrder.PutUint32(seek, ^uint32(0))
-	c := ns.NestedReadWriteBucket(bucketBlocks).ReadWriteCursor()
-	return blockIterator{c: c, seek: seek}
-}
-
+// makeReadReverseBlockIterator works like makeReadBlockIterator but starts after the last block record. Use it with
+// blockIterator.prev.
 func makeReadReverseBlockIterator(ns walletdb.ReadBucket) blockIterator {
 	seek := make([]byte, 4)
 	byteOrder.PutUint32(seek, ^uint32(0))
-	c := ns.NestedReadBucket(bucketBlocks).ReadCursor()
-	return blockIterator{c: readCursor{c}, seek: seek}
+	return blockIterator{c: ns.NestedReadBucket(bucketBlocks).ReadCursor(), seek: seek}
 }
 
 func (it *blockIterator) next() bool {
@@ -336,10 +342,6 @@ func (it *blockIterator) prev() bool {
 	}
 
 	return true
-}
-
-func (it *blockIterator) reposition(height int32) {
-	it.c.Seek(keyBlockRecord(height))
 }
 
 func deleteBlockRecord(ns walletdb.ReadWriteBucket, height int32) error {
@@ -628,79 +630,25 @@ func deleteRawCredit(ns walletdb.ReadWriteBucket, k []byte) error {
 	return nil
 }
 
-// creditIterator allows for in-order iteration of all credit records for a
-// mined transaction.
-//
-// Example usage:
-//
-//	prefix := keyTxRecord(txHash, block)
-//	it := makeReadCreditIterator(ns, prefix)
-//	for it.next() {
-//	        // Use it.elem
-//	        // If necessary, read additional details from it.ck, it.cv
-//	}
-//	if it.err != nil {
-//	        // Handle error
-//	}
-//
-// The elem's Spent field is not set to true if the credit is spent by an
-// unmined transaction.  To check for this case:
-//
-//	k := canonicalOutPoint(&txHash, it.elem.Index)
-//	it.elem.Spent = existsRawUnminedInput(ns, k) != nil
-type creditIterator struct {
-	c      walletdb.ReadWriteCursor // Set to nil after final iteration
-	prefix []byte
-	ck     []byte
-	cv     []byte
-	elem   CreditRecord
-	err    error
-}
-
-func makeReadCreditIterator(ns walletdb.ReadBucket, prefix []byte) creditIterator {
-	c := ns.NestedReadBucket(bucketCredits).ReadCursor()
-	return creditIterator{c: readCursor{c}, prefix: prefix}
-}
-
-func (it *creditIterator) readElem() error {
-	if len(it.ck) < 72 {
+// readRawCreditRecord decodes the credit record with key k and value v. Spent is only set for a credit spent by a
+// mined transaction: a spend by an unmined transaction is recorded in the unmined inputs bucket.
+func readRawCreditRecord(k, v []byte) (CreditRecord, error) {
+	if len(k) < 72 {
 		str := fmt.Sprintf("%s: short key (expected %d bytes, read %d)",
-			bucketCredits, 72, len(it.ck))
-		return storeError(ErrData, str, nil)
+			bucketCredits, 72, len(k))
+		return CreditRecord{}, storeError(ErrData, str, nil)
 	}
-	if len(it.cv) < 9 {
+	if len(v) < 9 {
 		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
-			bucketCredits, 9, len(it.cv))
-		return storeError(ErrData, str, nil)
+			bucketCredits, 9, len(v))
+		return CreditRecord{}, storeError(ErrData, str, nil)
 	}
-	it.elem.Index = byteOrder.Uint32(it.ck[68:72])
-	it.elem.Amount = btcutil.Amount(byteOrder.Uint64(it.cv))
-	it.elem.Spent = it.cv[8]&(1<<0) != 0
-	it.elem.Change = it.cv[8]&(1<<1) != 0
-	return nil
-}
-
-func (it *creditIterator) next() bool {
-	if it.c == nil {
-		return false
-	}
-
-	if it.ck == nil {
-		it.ck, it.cv = it.c.Seek(it.prefix)
-	} else {
-		it.ck, it.cv = it.c.Next()
-	}
-	if !bytes.HasPrefix(it.ck, it.prefix) {
-		it.c = nil
-		return false
-	}
-
-	err := it.readElem()
-	if err != nil {
-		it.err = err
-		return false
-	}
-	return true
+	return CreditRecord{
+		Index:  byteOrder.Uint32(k[68:72]),
+		Amount: btcutil.Amount(byteOrder.Uint64(v)),
+		Spent:  v[8]&(1<<0) != 0,
+		Change: v[8]&(1<<1) != 0,
+	}, nil
 }
 
 // The unspent index records all outpoints for mined credits which are not spent
@@ -859,71 +807,22 @@ func deleteRawDebit(ns walletdb.ReadWriteBucket, k []byte) error {
 	return nil
 }
 
-// debitIterator allows for in-order iteration of all debit records for a
-// mined transaction.
-//
-// Example usage:
-//
-//	prefix := keyTxRecord(txHash, block)
-//	it := makeReadDebitIterator(ns, prefix)
-//	for it.next() {
-//	        // Use it.elem
-//	        // If necessary, read additional details from it.ck, it.cv
-//	}
-//	if it.err != nil {
-//	        // Handle error
-//	}
-type debitIterator struct {
-	c      walletdb.ReadWriteCursor // Set to nil after final iteration
-	prefix []byte
-	ck     []byte
-	cv     []byte
-	elem   DebitRecord
-	err    error
-}
-
-func makeReadDebitIterator(ns walletdb.ReadBucket, prefix []byte) debitIterator {
-	c := ns.NestedReadBucket(bucketDebits).ReadCursor()
-	return debitIterator{c: readCursor{c}, prefix: prefix}
-}
-
-func (it *debitIterator) readElem() error {
-	if len(it.ck) < 72 {
+// readRawDebitRecord decodes the debit record with key k and value v.
+func readRawDebitRecord(k, v []byte) (DebitRecord, error) {
+	if len(k) < 72 {
 		str := fmt.Sprintf("%s: short key (expected %d bytes, read %d)",
-			bucketDebits, 72, len(it.ck))
-		return storeError(ErrData, str, nil)
+			bucketDebits, 72, len(k))
+		return DebitRecord{}, storeError(ErrData, str, nil)
 	}
-	if len(it.cv) < 80 {
+	if len(v) < 80 {
 		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
-			bucketDebits, 80, len(it.cv))
-		return storeError(ErrData, str, nil)
+			bucketDebits, 80, len(v))
+		return DebitRecord{}, storeError(ErrData, str, nil)
 	}
-	it.elem.Index = byteOrder.Uint32(it.ck[68:72])
-	it.elem.Amount = btcutil.Amount(byteOrder.Uint64(it.cv))
-	return nil
-}
-
-func (it *debitIterator) next() bool {
-	if it.c == nil {
-		return false
-	}
-
-	if it.ck == nil {
-		it.ck, it.cv = it.c.Seek(it.prefix)
-	} else {
-		it.ck, it.cv = it.c.Next()
-	}
-	if !bytes.HasPrefix(it.ck, it.prefix) {
-		it.c = nil
-		return false
-	}
-
-	err := it.readElem()
-	if err != nil {
-		it.err = err
-		return false
-	}
-	return true
+	return DebitRecord{
+		Index:  byteOrder.Uint32(k[68:72]),
+		Amount: btcutil.Amount(byteOrder.Uint64(v)),
+	}, nil
 }
 
 // All unmined transactions are saved in the unmined bucket keyed by the
@@ -1033,91 +932,18 @@ func deleteRawUnminedCredit(ns walletdb.ReadWriteBucket, k []byte) error {
 	return nil
 }
 
-// unminedCreditIterator allows for cursor iteration over all credits, in order,
-// from a single unmined transaction.
-//
-//	Example usage:
-//
-//	 it := makeUnminedCreditIterator(ns, txHash)
-//	 for it.next() {
-//	         // Use it.elem, it.ck and it.cv
-//	 }
-//	 if it.err != nil {
-//	         // Handle error
-//	 }
-//
-// The spentness of the credit is not looked up for performance reasons (because
-// for unspent credits, it requires another lookup in another bucket).  If this
-// is needed, it may be checked like this:
-//
-//	spent := existsRawUnminedInput(ns, it.ck) != nil
-type unminedCreditIterator struct {
-	c      walletdb.ReadWriteCursor
-	prefix []byte
-	ck     []byte
-	cv     []byte
-	elem   CreditRecord
-	err    error
-}
-
-type readCursor struct {
-	walletdb.ReadCursor
-}
-
-func (r readCursor) Delete() error {
-	str := "failed to delete current cursor item from read-only cursor"
-	return storeError(ErrDatabase, str, walletdb.ErrTxNotWritable)
-}
-
-func makeUnminedCreditIterator(ns walletdb.ReadWriteBucket, txHash *chainhash.Hash) unminedCreditIterator {
-	c := ns.NestedReadWriteBucket(bucketUnminedCredits).ReadWriteCursor()
-	return unminedCreditIterator{c: c, prefix: txHash[:]}
-}
-
-func makeReadUnminedCreditIterator(ns walletdb.ReadBucket, txHash *chainhash.Hash) unminedCreditIterator {
-	c := ns.NestedReadBucket(bucketUnminedCredits).ReadCursor()
-	return unminedCreditIterator{c: readCursor{c}, prefix: txHash[:]}
-}
-
-func (it *unminedCreditIterator) readElem() error {
-	index, err := fetchRawUnminedCreditIndex(it.ck)
+// readRawUnminedCreditRecord decodes the unmined credit record with key k and value v. Spent is never set: whether
+// the credit is spent is recorded in the unmined inputs bucket.
+func readRawUnminedCreditRecord(k, v []byte) (CreditRecord, error) {
+	index, err := fetchRawUnminedCreditIndex(k)
 	if err != nil {
-		return err
+		return CreditRecord{}, err
 	}
-	amount, change, err := fetchRawUnminedCreditAmountChange(it.cv)
+	amount, change, err := fetchRawUnminedCreditAmountChange(v)
 	if err != nil {
-		return err
+		return CreditRecord{}, err
 	}
-
-	it.elem.Index = index
-	it.elem.Amount = amount
-	it.elem.Change = change
-	// Spent intentionally not set
-
-	return nil
-}
-
-func (it *unminedCreditIterator) next() bool {
-	if it.c == nil {
-		return false
-	}
-
-	if it.ck == nil {
-		it.ck, it.cv = it.c.Seek(it.prefix)
-	} else {
-		it.ck, it.cv = it.c.Next()
-	}
-	if !bytes.HasPrefix(it.ck, it.prefix) {
-		it.c = nil
-		return false
-	}
-
-	err := it.readElem()
-	if err != nil {
-		it.err = err
-		return false
-	}
-	return true
+	return CreditRecord{Index: index, Amount: amount, Change: change}, nil
 }
 
 // Outpoints spent by unmined transactions are saved in the unmined inputs

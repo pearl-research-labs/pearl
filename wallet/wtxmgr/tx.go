@@ -206,24 +206,20 @@ func (s *Store) updateMinedBalance(ns walletdb.ReadWriteBucket, rec *TxRecord,
 		spentBy:  indexedIncidence{index: ^uint32(0)},
 	}
 
-	it := makeUnminedCreditIterator(ns, &rec.Hash)
-	for it.next() {
-		// TODO: This should use the raw apis.  The credit value (it.cv)
+	// The scan writes to the credits and unspent buckets only.
+	err = forEachWithPrefix(ns.NestedReadBucket(bucketUnminedCredits), rec.Hash[:], func(k, v []byte) error {
+		// TODO: This should use the raw apis.  The credit value (v)
 		// can be moved from unmined directly to the credits bucket.
 		// The key needs a modification to include the block
 		// height/hash.
-		index, err := fetchRawUnminedCreditIndex(it.ck)
-		if err != nil {
-			return err
-		}
-		amount, change, err := fetchRawUnminedCreditAmountChange(it.cv)
+		unmined, err := readRawUnminedCreditRecord(k, v)
 		if err != nil {
 			return err
 		}
 
-		cred.outPoint.Index = index
-		cred.amount = amount
-		cred.change = change
+		cred.outPoint.Index = unmined.Index
+		cred.amount = unmined.Amount
+		cred.change = unmined.Change
 
 		if err := putUnspentCredit(ns, &cred); err != nil {
 			return err
@@ -233,10 +229,11 @@ func (s *Store) updateMinedBalance(ns walletdb.ReadWriteBucket, rec *TxRecord,
 			return err
 		}
 
-		newMinedBalance += amount
-	}
-	if it.err != nil {
-		return it.err
+		newMinedBalance += unmined.Amount
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
 	// Update the balance if it has changed.
@@ -476,7 +473,7 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 	var coinBaseCredits []wire.OutPoint
 	var heightsToRemove []int32
 
-	it := makeReverseBlockIterator(ns)
+	it := makeReadReverseBlockIterator(ns)
 	for it.prev() {
 		b := &it.elem
 		if it.elem.Height < height {
@@ -642,17 +639,13 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 				}
 			}
 		}
-
-		// Reposition the cursor on this block record before advancing to the previous one. The record is not
-		// deleted through the cursor because of bolt issue #620; it is deleted after the iteration instead.
-		it.reposition(it.elem.Height)
 	}
 	if it.err != nil {
 		return it.err
 	}
 
-	// Delete the block records outside of the iteration since cursor deletion
-	// is broken.
+	// Delete the block records only now, since the loop above iterates the
+	// blocks bucket and must not write to it.
 	for _, h := range heightsToRemove {
 		err = deleteBlockRecord(ns, h)
 		if err != nil {

@@ -61,37 +61,44 @@ func (s *Store) minedTxDetails(ns walletdb.ReadBucket, txHash *chainhash.Hash, r
 		return nil, err
 	}
 
-	credIter := makeReadCreditIterator(ns, recKey)
-	for credIter.next() {
-		if int(credIter.elem.Index) >= len(details.MsgTx.TxOut) {
+	err = forEachWithPrefix(ns.NestedReadBucket(bucketCredits), recKey, func(k, v []byte) error {
+		cred, err := readRawCreditRecord(k, v)
+		if err != nil {
+			return err
+		}
+		if int(cred.Index) >= len(details.MsgTx.TxOut) {
 			str := "saved credit index exceeds number of outputs"
-			return nil, storeError(ErrData, str, nil)
+			return storeError(ErrData, str, nil)
 		}
 
-		// The credit iterator does not record whether this credit was
+		// The credit record does not say whether this credit was
 		// spent by an unmined transaction, so check that here.
-		if !credIter.elem.Spent {
-			k := canonicalOutPoint(txHash, credIter.elem.Index)
-			spent := existsRawUnminedInput(ns, k) != nil
-			credIter.elem.Spent = spent
+		if !cred.Spent {
+			opKey := canonicalOutPoint(txHash, cred.Index)
+			cred.Spent = existsRawUnminedInput(ns, opKey) != nil
 		}
-		details.Credits = append(details.Credits, credIter.elem)
-	}
-	if credIter.err != nil {
-		return nil, credIter.err
+		details.Credits = append(details.Credits, cred)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	debIter := makeReadDebitIterator(ns, recKey)
-	for debIter.next() {
-		if int(debIter.elem.Index) >= len(details.MsgTx.TxIn) {
+	err = forEachWithPrefix(ns.NestedReadBucket(bucketDebits), recKey, func(k, v []byte) error {
+		deb, err := readRawDebitRecord(k, v)
+		if err != nil {
+			return err
+		}
+		if int(deb.Index) >= len(details.MsgTx.TxIn) {
 			str := "saved debit index exceeds number of inputs"
-			return nil, storeError(ErrData, str, nil)
+			return storeError(ErrData, str, nil)
 		}
 
-		details.Debits = append(details.Debits, debIter.elem)
-	}
-	if debIter.err != nil {
-		return nil, debIter.err
+		details.Debits = append(details.Debits, deb)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return &details, nil
@@ -108,19 +115,23 @@ func (s *Store) unminedTxDetails(ns walletdb.ReadBucket, txHash *chainhash.Hash,
 		return nil, err
 	}
 
-	it := makeReadUnminedCreditIterator(ns, txHash)
-	for it.next() {
-		if int(it.elem.Index) >= len(details.MsgTx.TxOut) {
+	err = forEachWithPrefix(ns.NestedReadBucket(bucketUnminedCredits), txHash[:], func(k, v []byte) error {
+		cred, err := readRawUnminedCreditRecord(k, v)
+		if err != nil {
+			return err
+		}
+		if int(cred.Index) >= len(details.MsgTx.TxOut) {
 			str := "saved credit index exceeds number of outputs"
-			return nil, storeError(ErrData, str, nil)
+			return storeError(ErrData, str, nil)
 		}
 
-		// Set the Spent field since this is not done by the iterator.
-		it.elem.Spent = existsRawUnminedInput(ns, it.ck) != nil
-		details.Credits = append(details.Credits, it.elem)
-	}
-	if it.err != nil {
-		return nil, it.err
+		// Set the Spent field since the record does not hold it.
+		cred.Spent = existsRawUnminedInput(ns, k) != nil
+		details.Credits = append(details.Credits, cred)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	// Debit records are not saved for unmined transactions.  Instead, they
