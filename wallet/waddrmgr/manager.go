@@ -917,9 +917,10 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	}
 
 	scopedManager := &ScopedKeyManager{
-		scope:    scope,
-		addrs:    make(map[addrKey]ManagedAddress),
-		acctInfo: make(map[uint32]*accountInfo),
+		scope:            scope,
+		addrs:            make(map[addrKey]ManagedAddress),
+		acctInfo:         make(map[uint32]*accountInfo),
+		uncommittedAccts: make(map[uint32]struct{}),
 	}
 
 	// Create new address manager with the given parameters.  Also,

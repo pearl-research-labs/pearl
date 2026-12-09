@@ -183,7 +183,8 @@ func (a *managedAddress) PrivKey() (*btcec.PrivateKey, error) {
 		return nil, managerError(ErrLocked, errLocked, nil)
 	}
 
-	// Every address is created after loadAccountInfo has cached its account, and cached accounts are never removed.
+	// Every address is created after loadAccountInfo has cached its account. A cached account is removed only when
+	// its number is created again after a creation that rolled back, until the new account is loaded.
 	account := a.derivationPath.InternalAccount
 	acctInfo, ok := a.manager.acctInfo[account]
 	if !ok {

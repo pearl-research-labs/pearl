@@ -120,6 +120,11 @@ type ScopedKeyManager struct {
 	// to generate deterministic chained keys for each created account.
 	acctInfo map[uint32]*accountInfo
 
+	// uncommittedAccts holds the numbers of the accounts created by transactions that have not been seen to commit.
+	// The entry of such an account in acctInfo may outlive a rollback of its creation, so loadAccountInfo checks
+	// that its row exists before returning it.
+	uncommittedAccts map[uint32]struct{}
+
 	mtx sync.RWMutex
 }
 
@@ -289,12 +294,22 @@ func (s *ScopedKeyManager) deriveKey(acctKey *hdkeychain.ExtendedKey, branch,
 // account from the database.   This includes what is necessary to derive new
 // keys for it and track the state of the internal and external branches.
 //
+// An account stays cached once loaded, so that the commit callbacks of storeNextAddresses, which update the entry
+// they captured, update the one every later caller gets. The entry of an account whose creation has not been seen to
+// commit may belong to a creation that rolled back, so it is returned only if the account's row exists in ns, and is
+// kept either way: a transaction with an older snapshot does not see an account that has committed.
+//
 // This function MUST be called with the manager lock held for writes.
 func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 	account uint32) (*accountInfo, error) {
 
 	// Return the account info from cache if it's available.
 	if acctInfo, ok := s.acctInfo[account]; ok {
+		if _, uncommitted := s.uncommittedAccts[account]; uncommitted {
+			if _, err := fetchAccountInfo(ns, &s.scope, account); err != nil {
+				return nil, maybeConvertDbError(err)
+			}
+		}
 		return acctInfo, nil
 	}
 
@@ -983,6 +998,19 @@ func (s *ScopedKeyManager) newAccount(ns walletdb.ReadWriteBucket,
 		str := "failed to encrypt private key for account"
 		return managerError(ErrCrypto, str, err)
 	}
+
+	// The transaction creating the account sees the account before it as the last one, and accounts are never
+	// deleted, so an entry cached for this number was left by a creation that rolled back. It is dropped so that the
+	// account is loaded from its new row, and nothing holds it: the commit callbacks that captured it were dropped
+	// with that rollback.
+	delete(s.acctInfo, account)
+	s.uncommittedAccts[account] = struct{}{}
+	ns.Tx().OnCommit(func() {
+		s.mtx.Lock()
+		defer s.mtx.Unlock()
+
+		delete(s.uncommittedAccts, account)
+	})
 
 	// We have the encrypted account extended keys, so save them to the
 	// database

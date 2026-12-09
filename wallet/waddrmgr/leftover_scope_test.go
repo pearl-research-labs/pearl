@@ -60,10 +60,11 @@ func addLegacyScope(t *testing.T, db walletdb.DB, mgr *Manager) {
 // it, so that a test can write accounts and addresses to the scope the way those releases did.
 func legacyScopedManager(mgr *Manager) *ScopedKeyManager {
 	return &ScopedKeyManager{
-		scope:       legacyScope(),
-		rootManager: mgr,
-		addrs:       make(map[addrKey]ManagedAddress),
-		acctInfo:    make(map[uint32]*accountInfo),
+		scope:            legacyScope(),
+		rootManager:      mgr,
+		addrs:            make(map[addrKey]ManagedAddress),
+		acctInfo:         make(map[uint32]*accountInfo),
+		uncommittedAccts: make(map[uint32]struct{}),
 	}
 }
 
