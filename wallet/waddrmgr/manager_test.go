@@ -2001,3 +2001,88 @@ func TestOpenUnsupportedAddressType(t *testing.T) {
 		})
 	}
 }
+
+// TestAccountPathsAndProperties checks the derivation paths of the addresses of the default account and of a second
+// account, and the properties of both accounts, as the manager that derived them returns them and after a reopen.
+func TestAccountPathsAndProperties(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		external, internal uint32
+	}{
+		{name: defaultAccountName, external: 3, internal: 2},
+		{name: "second", external: 2, internal: 1},
+	}
+
+	db := createManagerDB(t)
+	mgr, err := openManager(t, db)
+	require.NoError(t, err)
+
+	// addrs holds, for each account in tests, its external addresses followed by its internal ones.
+	addrs := make([][]ManagedAddress, len(tests))
+	updateNS(t, db, func(ns walletdb.ReadWriteBucket) error {
+		require.NoError(t, mgr.Unlock(ns, privPassphrase))
+		sm := mgr.ScopedKeyManager()
+		for account, test := range tests {
+			if account != DefaultAccountNum {
+				num, err := sm.NewAccount(ns, test.name)
+				require.NoError(t, err)
+				require.Equal(t, uint32(account), num)
+			}
+			ext, err := sm.NextExternalAddresses(ns, uint32(account), test.external)
+			require.NoError(t, err)
+			in, err := sm.NextInternalAddresses(ns, uint32(account), test.internal)
+			require.NoError(t, err)
+			addrs[account] = append(ext, in...)
+		}
+		return nil
+	})
+
+	check := func(mgr *Manager, stage string) {
+		sm := mgr.ScopedKeyManager()
+		err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+			for account, test := range tests {
+				props, err := sm.AccountProperties(ns, uint32(account))
+				require.NoError(t, err, stage)
+				require.Equal(t, &AccountProperties{
+					AccountNumber:    uint32(account),
+					AccountName:      test.name,
+					ExternalKeyCount: test.external,
+					InternalKeyCount: test.internal,
+					KeyScope:         KeyScopeBIP0086,
+				}, props, stage)
+
+				for i, derived := range addrs[account] {
+					want := DerivationPath{
+						InternalAccount: uint32(account),
+						Account:         hdkeychain.HardenedKeyStart + uint32(account),
+						Branch:          ExternalBranch,
+						Index:           uint32(i),
+					}
+					if uint32(i) >= test.external {
+						want.Branch, want.Index = InternalBranch, uint32(i)-test.external
+					}
+					ma, err := sm.Address(ns, derived.Address())
+					require.NoError(t, err, stage)
+					for _, a := range []ManagedAddress{derived, ma} {
+						scope, path := a.(ManagedPubKeyAddress).DerivationInfo()
+						require.Equal(t, KeyScopeBIP0086, scope, stage)
+						require.Equal(t, want, path, "%s: account %d address %d", stage, account, i)
+					}
+				}
+			}
+			return nil
+		})
+		require.NoError(t, err)
+	}
+
+	check(mgr, "before reopen")
+	mgr.Close()
+
+	reopened, err := openManager(t, db)
+	require.NoError(t, err)
+	defer reopened.Close()
+	check(reopened, "after reopen")
+}

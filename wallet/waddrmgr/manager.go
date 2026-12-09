@@ -144,12 +144,6 @@ type accountInfo struct {
 	// intended for internal wallet use such as change addresses.
 	nextInternalIndex uint32
 	lastInternalAddr  ManagedAddress
-
-	// masterKeyFingerprint represents the fingerprint of the root key
-	// corresponding to the master public key (also known as the key with
-	// derivation path m/). This may be required by some hardware wallets
-	// for proper identification and signing.
-	masterKeyFingerprint uint32
 }
 
 // AccountProperties contains properties associated with each account, such as
@@ -168,12 +162,6 @@ type AccountProperties struct {
 	// InternalKeyCount is the number of internal keys that have been
 	// derived for the account.
 	InternalKeyCount uint32
-
-	// MasterKeyFingerprint represents the fingerprint of the root key
-	// corresponding to the master public key (also known as the key with
-	// derivation path m/). This may be required by some hardware wallets
-	// for proper identification and signing.
-	MasterKeyFingerprint uint32
 
 	// KeyScope is the key scope the account belongs to.
 	KeyScope KeyScope

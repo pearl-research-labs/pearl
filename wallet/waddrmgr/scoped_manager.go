@@ -39,12 +39,6 @@ type DerivationPath struct {
 	// Index is the final child in the derivation path. This denotes the
 	// key index within as a child of the account and branch.
 	Index uint32
-
-	// MasterKeyFingerprint represents the fingerprint of the root key (also
-	// known as the key with derivation path m/) corresponding to the
-	// account public key. This may be required by some hardware wallets for
-	// proper identification and signing.
-	MasterKeyFingerprint uint32
 }
 
 // KeyScope represents a restricted key scope from the primary root key within
@@ -413,11 +407,10 @@ func (s *ScopedKeyManager) deriveLastAddress(account uint32,
 	}
 
 	path := DerivationPath{
-		InternalAccount:      account,
-		Account:              acctInfo.acctKeyPub.ChildIndex(),
-		Branch:               branch,
-		Index:                index,
-		MasterKeyFingerprint: acctInfo.masterKeyFingerprint,
+		InternalAccount: account,
+		Account:         acctInfo.acctKeyPub.ChildIndex(),
+		Branch:          branch,
+		Index:           index,
 	}
 	return s.keyToManaged(key, path)
 }
@@ -442,7 +435,6 @@ func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 	props.AccountName = acctInfo.acctName
 	props.ExternalKeyCount = acctInfo.nextExternalIndex
 	props.InternalKeyCount = acctInfo.nextInternalIndex
-	props.MasterKeyFingerprint = acctInfo.masterKeyFingerprint
 
 	return props, nil
 }
@@ -491,11 +483,10 @@ func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
 
 	return s.keyToManaged(
 		addressKey, DerivationPath{
-			InternalAccount:      row.account,
-			Account:              acctInfo.acctKeyPub.ChildIndex(),
-			Branch:               row.branch,
-			Index:                row.index,
-			MasterKeyFingerprint: acctInfo.masterKeyFingerprint,
+			InternalAccount: row.account,
+			Account:         acctInfo.acctKeyPub.ChildIndex(),
+			Branch:          row.branch,
+			Index:           row.index,
 		},
 	)
 }
@@ -746,11 +737,10 @@ func (s *ScopedKeyManager) storeNextAddresses(ns walletdb.ReadWriteBucket, accou
 		// proper derivation path so this information can be available
 		// to callers.
 		derivationPath := DerivationPath{
-			InternalAccount:      account,
-			Account:              acctInfo.acctKeyPub.ChildIndex(),
-			Branch:               branchNum,
-			Index:                nextIndex - 1,
-			MasterKeyFingerprint: acctInfo.masterKeyFingerprint,
+			InternalAccount: account,
+			Account:         acctInfo.acctKeyPub.ChildIndex(),
+			Branch:          branchNum,
+			Index:           nextIndex - 1,
 		}
 
 		// Create a new managed address from the public key, and zero
