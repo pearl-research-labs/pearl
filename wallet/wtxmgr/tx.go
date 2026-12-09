@@ -64,15 +64,6 @@ type indexedIncidence struct {
 	index uint32
 }
 
-// debit records the debits a transaction record makes from previous wallet
-// transaction credits.
-type debit struct {
-	txHash chainhash.Hash
-	index  uint32
-	amount btcutil.Amount
-	spends indexedIncidence
-}
-
 // credit describes a transaction output which was or is spendable by wallet.
 type credit struct {
 	outPoint wire.OutPoint
@@ -676,15 +667,9 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 			}
 		}
 
-		// reposition cursor before deleting this k/v pair and advancing to the
-		// previous.
+		// Reposition the cursor on this block record before advancing to the previous one. The record is not
+		// deleted through the cursor because of bolt issue #620; it is deleted after the iteration instead.
 		it.reposition(it.elem.Height)
-
-		// Avoid cursor deletion until bolt issue #620 is resolved.
-		// err = it.delete()
-		// if err != nil {
-		// 	return err
-		// }
 	}
 	if it.err != nil {
 		return it.err

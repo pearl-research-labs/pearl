@@ -253,13 +253,6 @@ type blockIterator struct {
 	err  error
 }
 
-func makeBlockIterator(ns walletdb.ReadWriteBucket, height int32) blockIterator {
-	seek := make([]byte, 4)
-	byteOrder.PutUint32(seek, uint32(height))
-	c := ns.NestedReadWriteBucket(bucketBlocks).ReadWriteCursor()
-	return blockIterator{c: c, seek: seek}
-}
-
 func makeReadBlockIterator(ns walletdb.ReadBucket, height int32) blockIterator {
 	seek := make([]byte, 4)
 	byteOrder.PutUint32(seek, uint32(height))
@@ -267,8 +260,8 @@ func makeReadBlockIterator(ns walletdb.ReadBucket, height int32) blockIterator {
 	return blockIterator{c: readCursor{c}, seek: seek}
 }
 
-// Works just like makeBlockIterator but will initially position the cursor at
-// the last k/v pair.  Use this with blockIterator.prev.
+// Works just like makeReadBlockIterator but uses a read-write cursor and will initially position the cursor at the
+// last k/v pair.  Use this with blockIterator.prev.
 func makeReverseBlockIterator(ns walletdb.ReadWriteBucket) blockIterator {
 	seek := make([]byte, 4)
 	byteOrder.PutUint32(seek, ^uint32(0))
@@ -345,16 +338,6 @@ func (it *blockIterator) prev() bool {
 	return true
 }
 
-// unavailable until https://github.com/boltdb/bolt/issues/620 is fixed.
-// func (it *blockIterator) delete() error {
-// 	err := it.c.Delete()
-// 	if err != nil {
-// 		str := "failed to delete block record"
-// 		storeError(ErrDatabase, str, err)
-// 	}
-// 	return nil
-// }
-
 func (it *blockIterator) reposition(height int32) {
 	it.c.Seek(keyBlockRecord(height))
 }
@@ -415,15 +398,6 @@ func putTxRecord(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Block) error
 	err = ns.NestedReadWriteBucket(bucketTxRecords).Put(k, v)
 	if err != nil {
 		str := fmt.Sprintf("%s: put failed for %v", bucketTxRecords, rec.Hash)
-		return storeError(ErrDatabase, str, err)
-	}
-	return nil
-}
-
-func putRawTxRecord(ns walletdb.ReadWriteBucket, k, v []byte) error {
-	err := ns.NestedReadWriteBucket(bucketTxRecords).Put(k, v)
-	if err != nil {
-		str := fmt.Sprintf("%s: put failed", bucketTxRecords)
 		return storeError(ErrDatabase, str, err)
 	}
 	return nil
@@ -666,7 +640,7 @@ func deleteRawCredit(ns walletdb.ReadWriteBucket, k []byte) error {
 // Example usage:
 //
 //	prefix := keyTxRecord(txHash, block)
-//	it := makeCreditIterator(ns, prefix)
+//	it := makeReadCreditIterator(ns, prefix)
 //	for it.next() {
 //	        // Use it.elem
 //	        // If necessary, read additional details from it.ck, it.cv
@@ -687,11 +661,6 @@ type creditIterator struct {
 	cv     []byte
 	elem   CreditRecord
 	err    error
-}
-
-func makeCreditIterator(ns walletdb.ReadWriteBucket, prefix []byte) creditIterator {
-	c := ns.NestedReadWriteBucket(bucketCredits).ReadWriteCursor()
-	return creditIterator{c: c, prefix: prefix}
 }
 
 func makeReadCreditIterator(ns walletdb.ReadBucket, prefix []byte) creditIterator {
@@ -902,7 +871,7 @@ func deleteRawDebit(ns walletdb.ReadWriteBucket, k []byte) error {
 // Example usage:
 //
 //	prefix := keyTxRecord(txHash, block)
-//	it := makeDebitIterator(ns, prefix)
+//	it := makeReadDebitIterator(ns, prefix)
 //	for it.next() {
 //	        // Use it.elem
 //	        // If necessary, read additional details from it.ck, it.cv
@@ -917,11 +886,6 @@ type debitIterator struct {
 	cv     []byte
 	elem   DebitRecord
 	err    error
-}
-
-func makeDebitIterator(ns walletdb.ReadWriteBucket, prefix []byte) debitIterator {
-	c := ns.NestedReadWriteBucket(bucketDebits).ReadWriteCursor()
-	return debitIterator{c: c, prefix: prefix}
 }
 
 func makeReadDebitIterator(ns walletdb.ReadBucket, prefix []byte) debitIterator {
@@ -1083,7 +1047,6 @@ func deleteRawUnminedCredit(ns walletdb.ReadWriteBucket, k []byte) error {
 //	 it := makeUnminedCreditIterator(ns, txHash)
 //	 for it.next() {
 //	         // Use it.elem, it.ck and it.cv
-//	         // Optionally, use it.delete() to remove this k/v pair
 //	 }
 //	 if it.err != nil {
 //	         // Handle error
@@ -1161,20 +1124,6 @@ func (it *unminedCreditIterator) next() bool {
 		return false
 	}
 	return true
-}
-
-// unavailable until https://github.com/boltdb/bolt/issues/620 is fixed.
-// func (it *unminedCreditIterator) delete() error {
-// 	err := it.c.Delete()
-// 	if err != nil {
-// 		str := "failed to delete unmined credit"
-// 		return storeError(ErrDatabase, str, err)
-// 	}
-// 	return nil
-// }
-
-func (it *unminedCreditIterator) reposition(txHash *chainhash.Hash, index uint32) {
-	it.c.Seek(canonicalOutPoint(txHash, index))
 }
 
 // Outpoints spent by unmined transactions are saved in the unmined inputs
@@ -1365,50 +1314,6 @@ func createBuckets(ns walletdb.ReadWriteBucket) error {
 	}
 	if _, err := ns.CreateBucket(bucketLockedOutputs); err != nil {
 		str := "failed to create locked outputs bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-
-	return nil
-}
-
-// deleteBuckets deletes all of the descendants buckets required for the
-// transaction store to properly carry its duties.
-func deleteBuckets(ns walletdb.ReadWriteBucket) error {
-	if err := ns.DeleteNestedBucket(bucketBlocks); err != nil {
-		str := "failed to delete blocks bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketTxRecords); err != nil {
-		str := "failed to delete tx records bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketCredits); err != nil {
-		str := "failed to delete credits bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketDebits); err != nil {
-		str := "failed to delete debits bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketUnspent); err != nil {
-		str := "failed to delete unspent bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketUnmined); err != nil {
-		str := "failed to delete unmined bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketUnminedCredits); err != nil {
-		str := "failed to delete unmined credits bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketUnminedInputs); err != nil {
-		str := "failed to delete unmined inputs bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	err := ns.DeleteNestedBucket(bucketLockedOutputs)
-	if err != nil && err != walletdb.ErrBucketNotFound {
-		str := "failed to delete locked outputs bucket"
 		return storeError(ErrDatabase, str, err)
 	}
 
