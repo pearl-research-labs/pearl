@@ -124,13 +124,6 @@ func Open(ns walletdb.ReadBucket, chainParams *chaincfg.Params) (*Store, error) 
 	return s, nil
 }
 
-// Create creates a new persistent transaction store in the walletdb namespace.
-// Creating the store when one already exists in this namespace will error with
-// ErrAlreadyExists.
-func Create(ns walletdb.ReadWriteBucket) error {
-	return createStore(ns)
-}
-
 // updateMinedBalance updates the mined balance within the store, if changed,
 // after processing the given transaction record.
 func (s *Store) updateMinedBalance(ns walletdb.ReadWriteBucket, rec *TxRecord,
@@ -369,7 +362,8 @@ func (s *Store) insertMinedTx(ns walletdb.ReadWriteBucket, rec *TxRecord,
 
 // AddCredit marks a transaction record as containing a transaction output
 // spendable by wallet.  The output is added unspent, and is marked spent
-// when a new transaction spending the output is inserted into the store.
+// when a new transaction spending the output is inserted into the store.  A
+// credit that the store already holds is left as it is.
 //
 // TODO(jrick): This should not be necessary.  Instead, pass the indexes
 // that are known to contain credits when a transaction or merkleblock is
@@ -380,12 +374,6 @@ func (s *Store) AddCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 		return storeError(ErrInput, str, nil)
 	}
 
-	return s.addCredit(ns, rec, block, index, change)
-}
-
-// addCredit is an AddCredit helper that runs in an update transaction.  A
-// credit that the store already holds is left as it is.
-func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *BlockMeta, index uint32, change bool) error {
 	txOutAmt := btcutil.Amount(rec.MsgTx.TxOut[index].Value)
 
 	if block == nil {
@@ -454,10 +442,6 @@ func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 // Rollback removes all blocks at height onwards, moving any transactions within
 // each block to the unconfirmed pool.
 func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
-	return s.rollback(ns, height)
-}
-
-func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 	minedBalance, err := fetchMinedBalance(ns)
 	if err != nil {
 		return err
@@ -613,12 +597,12 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 					continue
 				}
 
-				amt, change, err := fetchRawCreditAmountChange(v)
+				cred, err := readRawCreditValue(v)
 				if err != nil {
 					return err
 				}
 				outPointKey := canonicalOutPoint(&rec.Hash, uint32(i))
-				unminedCredVal := valueUnminedCredit(amt, change)
+				unminedCredVal := valueUnminedCredit(cred.Amount, cred.Change)
 				err = putRawUnminedCredit(ns, outPointKey, unminedCredVal)
 				if err != nil {
 					return err
@@ -905,11 +889,11 @@ func (s *Store) Balance(ns walletdb.ReadBucket, minConf int32, syncHeight int32)
 
 		if existsRawUnminedInput(ns, k) != nil {
 			_, v := existsCredit(ns, &op.Hash, op.Index, &block)
-			amt, err := fetchRawCreditAmount(v)
+			cred, err := readRawCreditValue(v)
 			if err != nil {
 				return err
 			}
-			bal -= amt
+			bal -= cred.Amount
 		}
 
 		return nil
@@ -958,17 +942,17 @@ func (s *Store) Balance(ns walletdb.ReadBucket, minConf int32, syncHeight int32)
 				if v == nil {
 					continue
 				}
-				amt, spent, err := fetchRawCreditAmountSpent(v)
+				cred, err := readRawCreditValue(v)
 				if err != nil {
 					return 0, err
 				}
-				if spent {
+				if cred.Spent {
 					continue
 				}
 				confs := syncHeight - block.Height + 1
 				if confs < minConf || (blockchain.IsCoinBaseTx(&rec.MsgTx) &&
 					confs < coinbaseMaturity) {
-					bal -= amt
+					bal -= cred.Amount
 				}
 			}
 		}
@@ -991,11 +975,11 @@ func (s *Store) Balance(ns walletdb.ReadBucket, minConf int32, syncHeight int32)
 				return nil
 			}
 
-			amount, err := fetchRawUnminedCreditAmount(v)
+			cred, err := readRawUnminedCreditRecord(k, v)
 			if err != nil {
 				return err
 			}
-			bal += amount
+			bal += cred.Amount
 			return nil
 		})
 		if err != nil {

@@ -146,13 +146,13 @@ func (s *Store) unminedTxDetails(ns walletdb.ReadBucket, txHash *chainhash.Hash,
 		credKey := existsRawUnspent(ns, opKey)
 		if credKey != nil {
 			v := existsRawCredit(ns, credKey)
-			amount, err := fetchRawCreditAmount(v)
+			cred, err := readRawCreditValue(v)
 			if err != nil {
 				return nil, err
 			}
 
 			details.Debits = append(details.Debits, DebitRecord{
-				Amount: amount,
+				Amount: cred.Amount,
 				Index:  uint32(i),
 			})
 			continue
@@ -163,12 +163,12 @@ func (s *Store) unminedTxDetails(ns walletdb.ReadBucket, txHash *chainhash.Hash,
 			continue
 		}
 
-		amount, err := fetchRawCreditAmount(v)
+		cred, err := readRawCreditValue(v)
 		if err != nil {
 			return nil, err
 		}
 		details.Debits = append(details.Debits, DebitRecord{
-			Amount: amount,
+			Amount: cred.Amount,
 			Index:  uint32(i),
 		})
 	}

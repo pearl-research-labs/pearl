@@ -84,7 +84,7 @@ var (
 	rootMinedBalance = []byte("bal")
 )
 
-// latestVersion is the version of the transaction store that createStore writes and that openStore requires. Every
+// latestVersion is the version of the transaction store that Create writes and that openStore requires. Every
 // release has written version 1, and older releases refuse any other version, so it is never raised.
 const latestVersion uint32 = 1
 
@@ -530,36 +530,19 @@ func putUnspentCredit(ns walletdb.ReadWriteBucket, cred *credit) error {
 	return putRawCredit(ns, k, v)
 }
 
-// fetchRawCreditAmount returns the amount of the credit.
-func fetchRawCreditAmount(v []byte) (btcutil.Amount, error) {
+// readRawCreditValue decodes the amount and flags that start every mined and unmined credit value. A missing value
+// (nil) is reported as a short one.
+func readRawCreditValue(v []byte) (CreditRecord, error) {
 	if len(v) < 9 {
 		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
 			bucketCredits, 9, len(v))
-		return 0, storeError(ErrData, str, nil)
+		return CreditRecord{}, storeError(ErrData, str, nil)
 	}
-	return btcutil.Amount(byteOrder.Uint64(v)), nil
-}
-
-// fetchRawCreditAmountSpent returns the amount of the credit and whether the
-// credit is spent.
-func fetchRawCreditAmountSpent(v []byte) (btcutil.Amount, bool, error) {
-	if len(v) < 9 {
-		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
-			bucketCredits, 9, len(v))
-		return 0, false, storeError(ErrData, str, nil)
-	}
-	return btcutil.Amount(byteOrder.Uint64(v)), v[8]&(1<<0) != 0, nil
-}
-
-// fetchRawCreditAmountChange returns the amount of the credit and whether the
-// credit is marked as change.
-func fetchRawCreditAmountChange(v []byte) (btcutil.Amount, bool, error) {
-	if len(v) < 9 {
-		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
-			bucketCredits, 9, len(v))
-		return 0, false, storeError(ErrData, str, nil)
-	}
-	return btcutil.Amount(byteOrder.Uint64(v)), v[8]&(1<<1) != 0, nil
+	return CreditRecord{
+		Amount: btcutil.Amount(byteOrder.Uint64(v)),
+		Spent:  v[8]&(1<<0) != 0,
+		Change: v[8]&(1<<1) != 0,
+	}, nil
 }
 
 // fetchRawCreditUnspentValue returns the unspent value for a raw credit key.
@@ -575,9 +558,13 @@ func fetchRawCreditUnspentValue(k []byte) ([]byte, error) {
 
 // spendRawCredit marks the credit with a given key as mined at some particular
 // block as spent by the input at some transaction incidence.  The debited
-// amount is returned.
+// amount is returned.  A missing or short credit value is an ErrData error.
 func spendCredit(ns walletdb.ReadWriteBucket, k []byte, spender *indexedIncidence) (btcutil.Amount, error) {
-	v := ns.NestedReadBucket(bucketCredits).Get(k)
+	v := existsRawCredit(ns, k)
+	cred, err := readRawCreditValue(v)
+	if err != nil {
+		return 0, err
+	}
 	newv := make([]byte, 81)
 	copy(newv, v)
 	v = newv
@@ -587,28 +574,32 @@ func spendCredit(ns walletdb.ReadWriteBucket, k []byte, spender *indexedIncidenc
 	copy(v[45:77], spender.block.Hash[:])
 	byteOrder.PutUint32(v[77:81], spender.index)
 
-	return btcutil.Amount(byteOrder.Uint64(v[0:8])), putRawCredit(ns, k, v)
+	return cred.Amount, putRawCredit(ns, k, v)
 }
 
 // unspendRawCredit rewrites the credit for the given key as unspent.  The
 // output amount of the credit is returned.  It returns without error if no
-// credit exists for the key.
+// credit exists for the key; a short credit value is an ErrData error.
 func unspendRawCredit(ns walletdb.ReadWriteBucket, k []byte) (btcutil.Amount, error) {
 	b := ns.NestedReadWriteBucket(bucketCredits)
 	v := b.Get(k)
 	if v == nil {
 		return 0, nil
 	}
+	cred, err := readRawCreditValue(v)
+	if err != nil {
+		return 0, err
+	}
 	newv := make([]byte, 9)
 	copy(newv, v)
 	newv[8] &^= 1 << 0
 
-	err := b.Put(k, newv)
+	err = b.Put(k, newv)
 	if err != nil {
 		str := "failed to put credit"
 		return 0, storeError(ErrDatabase, str, err)
 	}
-	return btcutil.Amount(byteOrder.Uint64(v[0:8])), nil
+	return cred.Amount, nil
 }
 
 func existsCredit(ns walletdb.ReadBucket, txHash *chainhash.Hash, index uint32, block *Block) (k, v []byte) {
@@ -638,17 +629,12 @@ func readRawCreditRecord(k, v []byte) (CreditRecord, error) {
 			bucketCredits, 72, len(k))
 		return CreditRecord{}, storeError(ErrData, str, nil)
 	}
-	if len(v) < 9 {
-		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
-			bucketCredits, 9, len(v))
-		return CreditRecord{}, storeError(ErrData, str, nil)
+	cred, err := readRawCreditValue(v)
+	if err != nil {
+		return CreditRecord{}, err
 	}
-	return CreditRecord{
-		Index:  byteOrder.Uint32(k[68:72]),
-		Amount: btcutil.Amount(byteOrder.Uint64(v)),
-		Spent:  v[8]&(1<<0) != 0,
-		Change: v[8]&(1<<1) != 0,
-	}, nil
+	cred.Index = byteOrder.Uint32(k[68:72])
+	return cred, nil
 }
 
 // The unspent index records all outpoints for mined credits which are not spent
@@ -901,24 +887,6 @@ func fetchRawUnminedCreditIndex(k []byte) (uint32, error) {
 	return byteOrder.Uint32(k[32:36]), nil
 }
 
-func fetchRawUnminedCreditAmount(v []byte) (btcutil.Amount, error) {
-	if len(v) < 9 {
-		str := "short unmined credit value"
-		return 0, storeError(ErrData, str, nil)
-	}
-	return btcutil.Amount(byteOrder.Uint64(v)), nil
-}
-
-func fetchRawUnminedCreditAmountChange(v []byte) (btcutil.Amount, bool, error) {
-	if len(v) < 9 {
-		str := "short unmined credit value"
-		return 0, false, storeError(ErrData, str, nil)
-	}
-	amt := btcutil.Amount(byteOrder.Uint64(v))
-	change := v[8]&(1<<1) != 0
-	return amt, change, nil
-}
-
 func existsRawUnminedCredit(ns walletdb.ReadBucket, k []byte) []byte {
 	return ns.NestedReadBucket(bucketUnminedCredits).Get(k)
 }
@@ -939,11 +907,12 @@ func readRawUnminedCreditRecord(k, v []byte) (CreditRecord, error) {
 	if err != nil {
 		return CreditRecord{}, err
 	}
-	amount, change, err := fetchRawUnminedCreditAmountChange(v)
+	cred, err := readRawCreditValue(v)
 	if err != nil {
-		return CreditRecord{}, err
+		str := "short unmined credit value"
+		return CreditRecord{}, storeError(ErrData, str, nil)
 	}
-	return CreditRecord{Index: index, Amount: amount, Change: change}, nil
+	return CreditRecord{Index: index, Amount: cred.Amount, Change: cred.Change}, nil
 }
 
 // Outpoints spent by unmined transactions are saved in the unmined inputs
@@ -1061,9 +1030,10 @@ func openStore(ns walletdb.ReadBucket) error {
 	return nil
 }
 
-// createStore creates the tx store (with the latest db version) in the passed
-// namespace.  If a store already exists, ErrAlreadyExists is returned.
-func createStore(ns walletdb.ReadWriteBucket) error {
+// Create creates a new persistent transaction store, at the latest version, in
+// the walletdb namespace.  Creating the store when one already exists in this
+// namespace will error with ErrAlreadyExists.
+func Create(ns walletdb.ReadWriteBucket) error {
 	// Ensure that nothing currently exists in the namespace bucket.
 	ck, cv := ns.ReadCursor().First()
 	if ck != nil || cv != nil {
