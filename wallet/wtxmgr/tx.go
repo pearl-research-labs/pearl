@@ -6,7 +6,6 @@
 package wtxmgr
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"time"
@@ -75,43 +74,20 @@ type credit struct {
 
 // TxRecord represents a transaction managed by the Store.
 type TxRecord struct {
-	MsgTx        wire.MsgTx
-	Hash         chainhash.Hash
-	Received     time.Time
-	SerializedTx []byte // Optional: may be nil
+	MsgTx    wire.MsgTx
+	Hash     chainhash.Hash
+	Received time.Time
 }
 
-// NewTxRecord creates a new transaction record that may be inserted into the
-// store.  It uses memoization to save the transaction hash and the serialized
-// transaction.
-func NewTxRecord(serializedTx []byte, received time.Time) (*TxRecord, error) {
-	rec := &TxRecord{
-		Received:     received,
-		SerializedTx: serializedTx,
-	}
-	err := rec.MsgTx.Deserialize(bytes.NewReader(serializedTx))
-	if err != nil {
-		str := "failed to deserialize transaction"
-		return nil, storeError(ErrInput, str, err)
-	}
-	copy(rec.Hash[:], chainhash.DoubleHashB(serializedTx))
-	return rec, nil
-}
-
-// NewTxRecordFromMsgTx creates a new transaction record that may be inserted
-// into the store.
+// NewTxRecordFromMsgTx creates a new transaction record that may be inserted into the store. The record is keyed by
+// the txid of msgTx and keeps a shallow copy of it, which shares its inputs and outputs. The transaction is
+// serialized when the record is written to the store, so msgTx must not be changed before then. The error is always
+// nil.
 func NewTxRecordFromMsgTx(msgTx *wire.MsgTx, received time.Time) (*TxRecord, error) {
-	buf := bytes.NewBuffer(make([]byte, 0, msgTx.SerializeSize()))
-	err := msgTx.Serialize(buf)
-	if err != nil {
-		str := "failed to serialize transaction"
-		return nil, storeError(ErrInput, str, err)
-	}
 	rec := &TxRecord{
-		MsgTx:        *msgTx,
-		Received:     received,
-		SerializedTx: buf.Bytes(),
-		Hash:         msgTx.TxHash(),
+		MsgTx:    *msgTx,
+		Received: received,
+		Hash:     msgTx.TxHash(),
 	}
 
 	return rec, nil

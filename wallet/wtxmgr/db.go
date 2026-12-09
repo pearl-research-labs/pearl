@@ -371,20 +371,14 @@ func keyTxRecord(txHash *chainhash.Hash, block *Block) []byte {
 }
 
 func valueTxRecord(rec *TxRecord) ([]byte, error) {
-	var v []byte
-	if rec.SerializedTx == nil {
-		txSize := rec.MsgTx.SerializeSize()
-		v = make([]byte, 8, 8+txSize)
-		err := rec.MsgTx.Serialize(bytes.NewBuffer(v[8:]))
-		if err != nil {
-			str := fmt.Sprintf("unable to serialize transaction %v", rec.Hash)
-			return nil, storeError(ErrInput, str, err)
-		}
-		v = v[:cap(v)]
-	} else {
-		v = make([]byte, 8+len(rec.SerializedTx))
-		copy(v[8:], rec.SerializedTx)
+	txSize := rec.MsgTx.SerializeSize()
+	v := make([]byte, 8, 8+txSize)
+	err := rec.MsgTx.Serialize(bytes.NewBuffer(v[8:]))
+	if err != nil {
+		str := fmt.Sprintf("unable to serialize transaction %v", rec.Hash)
+		return nil, storeError(ErrInput, str, err)
 	}
+	v = v[:cap(v)]
 	byteOrder.PutUint64(v, uint64(rec.Received.Unix()))
 	return v, nil
 }

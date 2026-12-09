@@ -162,6 +162,16 @@ func serializeTx(tx *btcutil.Tx) []byte {
 	return buf.Bytes()
 }
 
+// txRecordFromBytes deserializes a transaction and creates a record of it.
+func txRecordFromBytes(serializedTx []byte, received time.Time) (*TxRecord, error) {
+	var msgTx wire.MsgTx
+	if err := msgTx.Deserialize(bytes.NewReader(serializedTx)); err != nil {
+		return nil, err
+	}
+
+	return NewTxRecordFromMsgTx(&msgTx, received)
+}
+
 func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 	t.Parallel()
 
@@ -209,7 +219,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "txout insert",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstRecvSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstRecvSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -236,7 +246,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "insert duplicate unconfirmed",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstRecvSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstRecvSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -270,7 +280,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "confirmed txout insert",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstRecvSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstRecvSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -295,7 +305,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "insert duplicate confirmed",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstRecvSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstRecvSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -345,7 +355,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "insert confirmed double spend",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstDoubleSpendSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstDoubleSpendSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -370,7 +380,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "insert unconfirmed debit",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstSpendingSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstSpendingSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -387,7 +397,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "insert unconfirmed debit again",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstDoubleSpendSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstDoubleSpendSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -404,7 +414,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "insert change (index 0)",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstSpendingSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstSpendingSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -431,7 +441,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "insert output back to this own wallet (index 1)",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstSpendingSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstSpendingSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -461,7 +471,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "confirm signed tx",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstSpendingSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstSpendingSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -544,7 +554,7 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 		{
 			name: "insert original recv txout",
 			f: func(s *Store, ns walletdb.ReadWriteBucket) (*Store, error) {
-				rec, err := NewTxRecord(TstRecvSerializedTx, time.Now())
+				rec, err := txRecordFromBytes(TstRecvSerializedTx, time.Now())
 				if err != nil {
 					return nil, err
 				}
@@ -649,7 +659,7 @@ func TestFindingSpentCredits(t *testing.T) {
 	ns := dbtx.ReadWriteBucket(namespaceKey)
 
 	// Insert transaction and credit which will be spent.
-	recvRec, err := NewTxRecord(TstRecvSerializedTx, time.Now())
+	recvRec, err := txRecordFromBytes(TstRecvSerializedTx, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +674,7 @@ func TestFindingSpentCredits(t *testing.T) {
 	}
 
 	// Insert confirmed transaction which spends the above credit.
-	spendingRec, err := NewTxRecord(TstSpendingSerializedTx, time.Now())
+	spendingRec, err := txRecordFromBytes(TstSpendingSerializedTx, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1319,10 +1329,9 @@ func TestMoveMultipleToSameBlock(t *testing.T) {
 	}
 }
 
-// Test the optional-ness of the serialized transaction in a TxRecord.
-// NewTxRecord and NewTxRecordFromMsgTx both save the serialized transaction, so
-// manually strip it out to test this code path.
-func TestInsertUnserializedTx(t *testing.T) {
+// TestInsertTxSerialization checks that a mined and an unmined transaction read
+// back from the store serialize to the same bytes as the transactions inserted.
+func TestInsertTxSerialization(t *testing.T) {
 	t.Parallel()
 
 	s, db, err := testStore(t)
@@ -1344,9 +1353,9 @@ func TestInsertUnserializedTx(t *testing.T) {
 		t.Fatal(err)
 	}
 	b100 := makeBlockMeta(100)
-	err = s.InsertTx(ns, stripSerializedTx(rec), &b100)
+	err = s.InsertTx(ns, rec, &b100)
 	if err != nil {
-		t.Fatalf("Insert for stripped TxRecord failed: %v", err)
+		t.Fatalf("Insert for coinbase TxRecord failed: %v", err)
 	}
 
 	// Ensure it can be retreived successfully.
@@ -1354,12 +1363,8 @@ func TestInsertUnserializedTx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec2, err := NewTxRecordFromMsgTx(&details.MsgTx, rec.Received)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(rec.SerializedTx, rec2.SerializedTx) {
-		t.Fatal("Serialized txs for coinbase do not match")
+	if err := equalTxs(&details.MsgTx, tx); err != nil {
+		t.Fatalf("Serialized txs for coinbase do not match: %v", err)
 	}
 
 	// Now test that path with an unmined transaction.
@@ -1376,12 +1381,8 @@ func TestInsertUnserializedTx(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec2, err = NewTxRecordFromMsgTx(&details.MsgTx, rec.Received)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(rec.SerializedTx, rec2.SerializedTx) {
-		t.Fatal("Serialized txs for coinbase spender do not match")
+	if err := equalTxs(&details.MsgTx, tx); err != nil {
+		t.Fatalf("Serialized txs for coinbase spender do not match: %v", err)
 	}
 }
 

@@ -55,10 +55,6 @@ func (q *queryState) deepCopy() *queryState {
 func deepCopyTxDetails(d *TxDetails) *TxDetails {
 	cpy := *d
 	cpy.MsgTx = *d.MsgTx.Copy()
-	if cpy.SerializedTx != nil {
-		cpy.SerializedTx = make([]byte, len(cpy.SerializedTx))
-		copy(cpy.SerializedTx, d.SerializedTx)
-	}
 	cpy.Credits = make([]CreditRecord, len(d.Credits))
 	copy(cpy.Credits, d.Credits)
 	cpy.Debits = make([]DebitRecord, len(d.Debits))
@@ -164,10 +160,6 @@ func equalTxDetails(got, exp *TxDetails) error {
 		return fmt.Errorf("found mismatched receive time: got %v, "+
 			"expected %v", got.Received, exp.Received)
 	}
-	if !bytes.Equal(got.SerializedTx, exp.SerializedTx) {
-		return fmt.Errorf("found mismatched serialized txs: got %v, "+
-			"expected %v", got.SerializedTx, exp.SerializedTx)
-	}
 	if got.Block != exp.Block {
 		return fmt.Errorf("found mismatched block meta: got %v, "+
 			"expected %v", got.Block, exp.Block)
@@ -217,13 +209,6 @@ func equalTxs(got, exp *wire.MsgTx) error {
 // Returns time.Now() with seconds resolution, this is what Store saves.
 func timeNow() time.Time {
 	return time.Unix(time.Now().Unix(), 0)
-}
-
-// Returns a copy of a TxRecord without the serialized tx.
-func stripSerializedTx(rec *TxRecord) *TxRecord {
-	ret := *rec
-	ret.SerializedTx = nil
-	return &ret
 }
 
 func makeBlockMeta(height int32) BlockMeta {
@@ -277,7 +262,7 @@ func TestStoreQueries(t *testing.T) {
 	newState.blocks = [][]TxDetails{
 		{
 			{
-				TxRecord: *stripSerializedTx(recA),
+				TxRecord: *recA,
 				Block:    BlockMeta{Block: Block{Height: -1}},
 			},
 		},
@@ -324,7 +309,7 @@ func TestStoreQueries(t *testing.T) {
 	newState = lastState.deepCopy()
 	newState.blocks[0][0].Credits[0].Spent = true
 	newState.blocks[0] = append(newState.blocks[0], TxDetails{
-		TxRecord: *stripSerializedTx(recB),
+		TxRecord: *recB,
 		Block:    BlockMeta{Block: Block{Height: -1}},
 		Debits: []DebitRecord{
 			{

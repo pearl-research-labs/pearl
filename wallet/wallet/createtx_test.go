@@ -5,7 +5,6 @@
 package wallet
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -50,13 +49,7 @@ func syncToBlock(t *testing.T, w *Wallet, dbTx walletdb.ReadWriteTx, block *wtxm
 // addUtxo add the given transaction to the wallet's database marked as a
 // confirmed UTXO .
 func addUtxo(t *testing.T, w *Wallet, incomingTx *wire.MsgTx) {
-	var b bytes.Buffer
-	if err := incomingTx.Serialize(&b); err != nil {
-		t.Fatalf("unable to serialize tx: %v", err)
-	}
-	txBytes := b.Bytes()
-
-	rec, err := wtxmgr.NewTxRecord(txBytes, time.Now())
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(incomingTx, time.Now())
 	if err != nil {
 		t.Fatalf("unable to create tx record: %v", err)
 	}
@@ -98,12 +91,7 @@ func addUtxo(t *testing.T, w *Wallet, incomingTx *wire.MsgTx) {
 func addTxAndCredit(t *testing.T, w *Wallet, tx *wire.MsgTx,
 	creditIndex uint32) {
 
-	var b bytes.Buffer
-	require.NoError(t, tx.Serialize(&b), "unable to serialize tx")
-
-	txBytes := b.Bytes()
-
-	rec, err := wtxmgr.NewTxRecord(txBytes, time.Now())
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
 	require.NoError(t, err)
 
 	// The block meta will be inserted to tell the wallet this is a
