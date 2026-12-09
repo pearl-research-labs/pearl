@@ -57,11 +57,6 @@ const (
 )
 
 var (
-	// ErrNotSynced describes an error where an operation cannot complete
-	// due wallet being out of sync (and perhaps currently syncing with)
-	// the remote chain server.
-	ErrNotSynced = errors.New("wallet is not synchronized with the chain server")
-
 	// ErrWalletShuttingDown is an error returned when we attempt to make a
 	// request to the wallet but it is in the process of or has already shut
 	// down.
@@ -2518,80 +2513,6 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 	}
 
 	return createdTx.Tx, nil
-}
-
-// ErrDoubleSpend is an error returned from PublishTransaction in case the
-// published transaction failed to propagate since it was double spending a
-// confirmed transaction or a transaction in the mempool.
-type ErrDoubleSpend struct {
-	backendError error
-}
-
-// Error returns the string representation of ErrDoubleSpend.
-//
-// NOTE: Satisfies the error interface.
-func (e *ErrDoubleSpend) Error() string {
-	return fmt.Sprintf("double spend: %v", e.backendError)
-}
-
-// Unwrap returns the underlying error returned from the backend.
-func (e *ErrDoubleSpend) Unwrap() error {
-	return e.backendError
-}
-
-// ErrMempoolFee is an error returned from PublishTransaction in case the
-// published transaction failed to propagate since it did not match the
-// current mempool fee requirement.
-type ErrMempoolFee struct {
-	backendError error
-}
-
-// Error returns the string representation of ErrMempoolFee.
-//
-// NOTE: Satisfies the error interface.
-func (e *ErrMempoolFee) Error() string {
-	return fmt.Sprintf("mempool fee not met: %v", e.backendError)
-}
-
-// Unwrap returns the underlying error returned from the backend.
-func (e *ErrMempoolFee) Unwrap() error {
-	return e.backendError
-}
-
-// ErrAlreadyConfirmed is an error returned from PublishTransaction in case
-// a transaction is already confirmed in the blockchain.
-type ErrAlreadyConfirmed struct {
-	backendError error
-}
-
-// Error returns the string representation of ErrAlreadyConfirmed.
-//
-// NOTE: Satisfies the error interface.
-func (e *ErrAlreadyConfirmed) Error() string {
-	return fmt.Sprintf("tx already confirmed: %v", e.backendError)
-}
-
-// Unwrap returns the underlying error returned from the backend.
-func (e *ErrAlreadyConfirmed) Unwrap() error {
-	return e.backendError
-}
-
-// ErrInMempool is an error returned from PublishTransaction in case a
-// transaction is already in the mempool.
-type ErrInMempool struct {
-	backendError error
-}
-
-// Error returns the string representation of ErrInMempool.
-//
-// NOTE: Satisfies the error interface.
-func (e *ErrInMempool) Error() string {
-	return fmt.Sprintf("tx already in mempool: %v", e.backendError)
-}
-
-// Unwrap returns the underlying error returned from the backend.
-func (e *ErrInMempool) Unwrap() error {
-	return e.backendError
 }
 
 // PublishTransaction sends the transaction to the consensus RPC server so it can be propagated to other nodes and

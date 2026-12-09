@@ -62,11 +62,6 @@ var (
 		Message: "account name not found",
 	}
 
-	ErrUnloadedWallet = btcjson.RPCError{
-		Code:    btcjson.ErrRPCWallet,
-		Message: "Request requires a wallet but wallet has not loaded yet",
-	}
-
 	ErrWalletUnlockNeeded = btcjson.RPCError{
 		Code:    btcjson.ErrRPCWalletUnlockNeeded,
 		Message: "Enter the wallet passphrase with walletpassphrase first",
