@@ -138,12 +138,10 @@ type accountInfo struct {
 	// The external branch is used for all addresses which are intended for
 	// external use.
 	nextExternalIndex uint32
-	lastExternalAddr  ManagedAddress
 
 	// The internal branch is used for all adddresses which are only
 	// intended for internal wallet use such as change addresses.
 	nextInternalIndex uint32
-	lastInternalAddr  ManagedAddress
 }
 
 // AccountProperties contains properties associated with each account, such as

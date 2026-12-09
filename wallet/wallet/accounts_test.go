@@ -11,6 +11,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
+	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -195,4 +196,66 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, name, gotName)
 	}
+}
+
+// TestCurrentAddressAfterUseAndReopen tests that CurrentAddress creates the first external address of an account,
+// returns it again while it is unused, creates the next one once it is used, and returns the same address after the
+// wallet is reopened.
+func TestCurrentAddressAfterUseAndReopen(t *testing.T) {
+	t.Parallel()
+	t.Cleanup(useFastScrypt())
+
+	dir := t.TempDir()
+	open := func(create bool) (*Wallet, *Loader, *notifyRecordingChainClient) {
+		t.Helper()
+		loader := NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+		var (
+			w   *Wallet
+			err error
+		)
+		if create {
+			w, err = loader.CreateNewWallet([]byte(InsecurePubPassphrase), passphrase, make([]byte, 32), time.Now())
+		} else {
+			w, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
+		}
+		require.NoError(t, err)
+		client := &notifyRecordingChainClient{}
+		w.chainClient = client
+		return w, loader, client
+	}
+
+	// current checks that CurrentAddress returns the external address at the given index of the default account.
+	current := func(w *Wallet, index uint32) btcutil.Address {
+		t.Helper()
+		addr, err := w.CurrentAddress(waddrmgr.DefaultAccountNum)
+		require.NoError(t, err)
+		info, err := w.AddressInfo(addr)
+		require.NoError(t, err)
+		require.False(t, info.Internal())
+		_, path := info.(waddrmgr.ManagedPubKeyAddress).DerivationInfo()
+		require.Equal(t, [3]uint32{waddrmgr.DefaultAccountNum, waddrmgr.ExternalBranch, index},
+			[3]uint32{path.InternalAccount, path.Branch, path.Index})
+		return addr
+	}
+
+	w, loader, client := open(true)
+	first := current(w, 0)
+	require.Equal(t, []string{first.String()}, encodeAddrs(client.notified))
+	require.Equal(t, first.String(), current(w, 0).String())
+	require.Len(t, client.notified, 1)
+
+	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		return w.Manager.MarkUsed(tx.ReadWriteBucket(waddrmgrNamespaceKey), first)
+	})
+	require.NoError(t, err)
+	second := current(w, 1)
+	require.NotEqual(t, first.String(), second.String())
+	require.ElementsMatch(t, []string{first.String(), second.String()}, encodeAddrs(client.notified))
+	require.Equal(t, second.String(), current(w, 1).String())
+
+	require.NoError(t, loader.UnloadWallet())
+	w, loader, client = open(false)
+	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
+	require.Equal(t, second.String(), current(w, 1).String())
+	require.Empty(t, client.notified)
 }

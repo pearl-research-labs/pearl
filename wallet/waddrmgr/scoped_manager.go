@@ -371,48 +371,9 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 		return nil, managerError(ErrDatabase, str, nil)
 	}
 
-	acctInfo.lastExternalAddr, err = s.deriveLastAddress(
-		account, acctInfo, ExternalBranch, acctInfo.nextExternalIndex,
-	)
-	if err != nil {
-		return nil, err
-	}
-	acctInfo.lastInternalAddr, err = s.deriveLastAddress(
-		account, acctInfo, InternalBranch, acctInfo.nextInternalIndex,
-	)
-	if err != nil {
-		return nil, err
-	}
-
 	// Add it to the cache and return it when everything is successful.
 	s.acctInfo[account] = acctInfo
 	return acctInfo, nil
-}
-
-// deriveLastAddress returns the most recently created address on the given
-// branch, or nil if the account has none yet.
-//
-// This function MUST be called with the manager lock held for writes.
-func (s *ScopedKeyManager) deriveLastAddress(account uint32,
-	acctInfo *accountInfo, branch, nextIndex uint32) (ManagedAddress, error) {
-
-	if nextIndex == 0 {
-		return nil, nil
-	}
-
-	index := nextIndex - 1
-	key, err := s.deriveKey(acctInfo.acctKeyPub, branch, index)
-	if err != nil {
-		return nil, err
-	}
-
-	path := DerivationPath{
-		InternalAccount: account,
-		Account:         acctInfo.acctKeyPub.ChildIndex(),
-		Branch:          branch,
-		Index:           index,
-	}
-	return s.keyToManaged(key, path)
 }
 
 // AccountProperties returns properties associated with the account, such as
@@ -683,8 +644,8 @@ func (s *ScopedKeyManager) extendAddresses(ns walletdb.ReadWriteBucket,
 //
 // Storing an address also moves the branch's next index in the account row past it, so a later call in the same
 // transaction continues after these addresses, and a call after a rolled back transaction stores again what the
-// rollback discarded. The cached next index and last address of the branch, and the cache of addresses, are updated
-// only when the transaction commits, so a rollback leaves them as they were, matching the database.
+// rollback discarded. The cached next index of the branch and the cache of addresses are updated only when the
+// transaction commits, so a rollback leaves them as they were, matching the database.
 //
 // This function MUST be called with the manager lock held for writes.
 func (s *ScopedKeyManager) storeNextAddresses(ns walletdb.ReadWriteBucket, account uint32, acctInfo *accountInfo,
@@ -795,9 +756,7 @@ func (s *ScopedKeyManager) storeNextAddresses(ns walletdb.ReadWriteBucket, accou
 		}
 	}
 
-	// Once the transaction commits, cache the new addresses and move the branch's next index and last address to
-	// them.
-	lastAddr := addrs[len(addrs)-1]
+	// Once the transaction commits, cache the new addresses and move the branch's next index past them.
 	onCommit := func() {
 		// Since this closure will be called when the DB transaction
 		// gets committed, we won't longer be holding the manager's
@@ -817,11 +776,9 @@ func (s *ScopedKeyManager) storeNextAddresses(ns walletdb.ReadWriteBucket, accou
 		if internal {
 			if nextIndex > acctInfo.nextInternalIndex {
 				acctInfo.nextInternalIndex = nextIndex
-				acctInfo.lastInternalAddr = lastAddr
 			}
 		} else if nextIndex > acctInfo.nextExternalIndex {
 			acctInfo.nextExternalIndex = nextIndex
-			acctInfo.lastExternalAddr = lastAddr
 		}
 	}
 	ns.Tx().OnCommit(onCommit)
@@ -899,10 +856,10 @@ func (s *ScopedKeyManager) ExtendInternalAddresses(ns walletdb.ReadWriteBucket,
 	return s.extendAddresses(ns, account, lastIndex, true)
 }
 
-// LastExternalAddress returns the most recently requested chained external
-// address from calling NextExternalAddress for the given account.  The first
-// external address for the account will be returned if none have been
-// previously requested.
+// LastExternalAddress returns the external address of the account at the index before the branch's cached next index:
+// the last one NextExternalAddresses or ExtendExternalAddresses created in a transaction that has committed. The
+// address is derived from the account public key on each call. ErrAddressNotFound is returned if the account has no
+// external address yet.
 //
 // This function will return an error if the provided account number is greater
 // than the MaxAccountNum constant or there is no account information for the
@@ -926,11 +883,22 @@ func (s *ScopedKeyManager) LastExternalAddress(ns walletdb.ReadBucket,
 		return nil, err
 	}
 
-	if acctInfo.nextExternalIndex > 0 {
-		return acctInfo.lastExternalAddr, nil
+	if acctInfo.nextExternalIndex == 0 {
+		return nil, managerError(ErrAddressNotFound, "no previous external address", nil)
 	}
 
-	return nil, managerError(ErrAddressNotFound, "no previous external address", nil)
+	index := acctInfo.nextExternalIndex - 1
+	key, err := s.deriveKey(acctInfo.acctKeyPub, ExternalBranch, index)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.keyToManaged(key, DerivationPath{
+		InternalAccount: account,
+		Account:         acctInfo.acctKeyPub.ChildIndex(),
+		Branch:          ExternalBranch,
+		Index:           index,
+	})
 }
 
 // NewAccount creates and returns a new account stored in the manager based on

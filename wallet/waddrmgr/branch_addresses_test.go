@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
@@ -143,10 +144,11 @@ func (e *branchTestEnv) wantAddr(branch, index uint32) btcutil.Address {
 	return addr
 }
 
-// branchState is what a scoped manager holds in memory about the branches of the default account.
+// branchState is what a scoped manager holds in memory about the branches of the default account, with the last
+// external address as LastExternalAddress returns it.
 type branchState struct {
 	nextExternal, nextInternal uint32
-	lastExternal, lastInternal string
+	lastExternal               string
 }
 
 // state returns the branch state of the given scoped manager, loading the account if it is not cached.
@@ -155,21 +157,31 @@ func (e *branchTestEnv) state(sm *ScopedKeyManager) branchState {
 
 	var st branchState
 	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		sm.mtx.Lock()
-		defer sm.mtx.Unlock()
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		err := func() error {
+			sm.mtx.Lock()
+			defer sm.mtx.Unlock()
 
-		acctInfo, err := sm.loadAccountInfo(tx.ReadBucket(waddrmgrNamespaceKey), DefaultAccountNum)
+			acctInfo, err := sm.loadAccountInfo(ns, DefaultAccountNum)
+			if err != nil {
+				return err
+			}
+			st.nextExternal = acctInfo.nextExternalIndex
+			st.nextInternal = acctInfo.nextInternalIndex
+			return nil
+		}()
 		if err != nil {
 			return err
 		}
-		st.nextExternal = acctInfo.nextExternalIndex
-		st.nextInternal = acctInfo.nextInternalIndex
-		if acctInfo.lastExternalAddr != nil {
-			st.lastExternal = acctInfo.lastExternalAddr.Address().String()
+
+		last, err := sm.LastExternalAddress(ns, DefaultAccountNum)
+		switch {
+		case IsError(err, ErrAddressNotFound):
+			return nil
+		case err != nil:
+			return err
 		}
-		if acctInfo.lastInternalAddr != nil {
-			st.lastInternal = acctInfo.lastInternalAddr.Address().String()
-		}
+		st.lastExternal = last.Address().String()
 		return nil
 	})
 	require.NoError(e.t, err)
@@ -182,9 +194,6 @@ func (e *branchTestEnv) wantState(nextExternal, nextInternal uint32) branchState
 	st := branchState{nextExternal: nextExternal, nextInternal: nextInternal}
 	if nextExternal > 0 {
 		st.lastExternal = e.wantAddr(ExternalBranch, nextExternal-1).String()
-	}
-	if nextInternal > 0 {
-		st.lastInternal = e.wantAddr(InternalBranch, nextInternal-1).String()
 	}
 	return st
 }
@@ -1201,4 +1210,375 @@ func TestCommitCallbacksOutOfOrder(t *testing.T) {
 			}
 		})
 	}
+}
+
+// wantAcctPubKey returns the public key at the given branch and index of an account of the BIP0086 scope, derived
+// from the root key with hdkeychain, without the manager.
+func wantAcctPubKey(t *testing.T, account, branch, index uint32) *btcec.PublicKey {
+	t.Helper()
+
+	key := rootKey
+	var err error
+	for _, child := range []uint32{KeyScopeBIP0086.Purpose, KeyScopeBIP0086.Coin, account} {
+		key, err = key.Derive(child + hdkeychain.HardenedKeyStart)
+		require.NoError(t, err)
+	}
+	for _, child := range []uint32{branch, index} {
+		key, err = key.Derive(child)
+		require.NoError(t, err)
+	}
+	pubKey, err := key.ECPubKey()
+	require.NoError(t, err)
+
+	return pubKey
+}
+
+// requireExternalAddr checks every part of ma against the external address at the given index of the account.
+func requireExternalAddr(t *testing.T, ma ManagedAddress, account, index uint32) {
+	t.Helper()
+
+	pubKey := wantAcctPubKey(t, account, ExternalBranch, index)
+	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
+	addr, err := btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), &chaincfg.MainNetParams)
+	require.NoError(t, err)
+
+	require.NotNil(t, ma)
+	require.Equal(t, addr.String(), ma.Address().String(), "account %d index %d", account, index)
+	require.False(t, ma.Internal())
+	require.True(t, ma.Compressed())
+	require.Equal(t, account, ma.InternalAccount())
+	require.Implements(t, (*ManagedPubKeyAddress)(nil), ma)
+	pka := ma.(ManagedPubKeyAddress)
+	require.True(t, pubKey.IsEqual(pka.PubKey()), "public key of account %d index %d", account, index)
+	scope, path := pka.DerivationInfo()
+	require.Equal(t, KeyScopeBIP0086, scope)
+	require.Equal(t, DerivationPath{
+		InternalAccount: account,
+		Account:         hdkeychain.HardenedKeyStart + account,
+		Branch:          ExternalBranch,
+		Index:           index,
+	}, path)
+}
+
+// requireLastExternal calls LastExternalAddress for the account in a read transaction of its own, and checks that the
+// address it returns is the unused external address at wantIndex. A negative wantIndex means the account has no
+// external address yet, so the call must fail with ErrAddressNotFound.
+func (e *branchTestEnv) requireLastExternal(account uint32, wantIndex int) {
+	e.t.Helper()
+
+	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
+		e.requireLastExternalIn(tx.ReadBucket(waddrmgrNamespaceKey), account, wantIndex)
+		return nil
+	})
+	require.NoError(e.t, err)
+}
+
+// requireLastExternalIn is requireLastExternal within the transaction of ns, and returns the address.
+func (e *branchTestEnv) requireLastExternalIn(ns walletdb.ReadBucket, account uint32, wantIndex int) ManagedAddress {
+	e.t.Helper()
+
+	ma, err := e.sm.LastExternalAddress(ns, account)
+	if wantIndex < 0 {
+		require.True(e.t, IsError(err, ErrAddressNotFound), "account %d: %v", account, err)
+		require.Nil(e.t, ma)
+		return nil
+	}
+	require.NoError(e.t, err, "account %d", account)
+	requireExternalAddr(e.t, ma, account, uint32(wantIndex))
+	require.False(e.t, ma.Used(ns))
+	return ma
+}
+
+// TestLastExternalAddress tests that LastExternalAddress returns the external address at the cached next index of
+// the account's external branch minus one, in every state of the account and the manager.
+func TestLastExternalAddress(t *testing.T) {
+	t.Parallel()
+
+	t.Run("none yet", func(t *testing.T) {
+		t.Parallel()
+
+		e := newBranchTestEnv(t, false)
+		e.requireLastExternal(DefaultAccountNum, -1)
+		e.reopen()
+		e.requireLastExternal(DefaultAccountNum, -1)
+	})
+
+	for _, unlocked := range []bool{false, true} {
+		for _, n := range []uint32{1, 3} {
+			t.Run(fmt.Sprintf("next %d unlocked=%v", n, unlocked), func(t *testing.T) {
+				t.Parallel()
+
+				e := newBranchTestEnv(t, unlocked)
+				var addrs []ManagedAddress
+				err := e.update(func(ns walletdb.ReadWriteBucket) error {
+					var err error
+					addrs, err = e.next(ns, false, n)
+					return err
+				})
+				require.NoError(t, err)
+				require.Len(t, addrs, int(n))
+				e.requireNextAddrs(addrs, false, 0)
+
+				// The address is the last one NextExternalAddresses returned, and the one DeriveFromKeyPath and
+				// Address return for its index.
+				requireSame := func() {
+					t.Helper()
+					err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
+						ns := tx.ReadBucket(waddrmgrNamespaceKey)
+						last := e.requireLastExternalIn(ns, DefaultAccountNum, int(n-1))
+						derived, err := e.sm.DeriveFromKeyPath(ns, DerivationPath{
+							InternalAccount: DefaultAccountNum,
+							Account:         hdkeychain.HardenedKeyStart + DefaultAccountNum,
+							Branch:          ExternalBranch,
+							Index:           n - 1,
+						})
+						require.NoError(t, err)
+						looked, err := e.sm.Address(ns, last.Address())
+						require.NoError(t, err)
+						for _, ma := range []ManagedAddress{addrs[n-1], derived, looked} {
+							requireExternalAddr(t, ma, DefaultAccountNum, n-1)
+							require.Equal(t, last.Address().String(), ma.Address().String())
+						}
+						return nil
+					})
+					require.NoError(t, err)
+				}
+				requireSame()
+
+				// The private key of the address is derived on demand, and only while the manager is unlocked.
+				requirePrivKey := func(unlocked bool) {
+					t.Helper()
+					err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
+						last, err := e.sm.LastExternalAddress(tx.ReadBucket(waddrmgrNamespaceKey), DefaultAccountNum)
+						require.NoError(t, err)
+						privKey, err := last.(ManagedPubKeyAddress).PrivKey()
+						if !unlocked {
+							require.True(t, IsError(err, ErrLocked), "%v", err)
+							return nil
+						}
+						require.NoError(t, err)
+						require.True(t, privKey.PubKey().IsEqual(last.(ManagedPubKeyAddress).PubKey()))
+						return nil
+					})
+					require.NoError(t, err)
+				}
+				requirePrivKey(unlocked)
+
+				// The same address from a cold cache, and with the manager locked.
+				e.reopen()
+				requireSame()
+				requirePrivKey(unlocked)
+				if unlocked {
+					require.NoError(t, e.mgr.Lock())
+					requireSame()
+					requirePrivKey(false)
+				}
+			})
+		}
+	}
+
+	// Inside the transaction that creates addresses, the manager still returns the last address committed before it:
+	// the cache moves only when the transaction commits, so a rollback leaves it as it was.
+	for _, before := range []uint32{0, 2} {
+		t.Run(fmt.Sprintf("in transaction after %d", before), func(t *testing.T) {
+			t.Parallel()
+
+			e := newBranchTestEnv(t, true)
+			if before > 0 {
+				err := e.update(func(ns walletdb.ReadWriteBucket) error {
+					_, err := e.next(ns, false, before)
+					return err
+				})
+				require.NoError(t, err)
+			}
+			wantBefore := int(before) - 1
+
+			for _, commit := range []bool{false, true} {
+				err := e.update(func(ns walletdb.ReadWriteBucket) error {
+					e.requireLastExternalIn(ns, DefaultAccountNum, wantBefore)
+					addrs, err := e.next(ns, false, 3)
+					require.NoError(t, err)
+					e.requireNextAddrs(addrs, false, before)
+					e.requireLastExternalIn(ns, DefaultAccountNum, wantBefore)
+					if !commit {
+						return errTestRollback
+					}
+					return nil
+				})
+				if !commit {
+					require.ErrorIs(t, err, errTestRollback)
+					e.requireLastExternal(DefaultAccountNum, wantBefore)
+					continue
+				}
+				require.NoError(t, err)
+				e.requireLastExternal(DefaultAccountNum, int(before)+2)
+			}
+			e.reopen()
+			e.requireLastExternal(DefaultAccountNum, int(before)+2)
+		})
+	}
+
+	t.Run("extend", func(t *testing.T) {
+		t.Parallel()
+
+		e := newBranchTestEnv(t, false)
+		for _, step := range []struct {
+			lastIndex uint32
+			want      int
+		}{{6, 6}, {3, 6}, {6, 6}, {9, 9}} {
+			err := e.update(func(ns walletdb.ReadWriteBucket) error {
+				return e.extend(ns, false, step.lastIndex)
+			})
+			require.NoError(t, err)
+			e.requireLastExternal(DefaultAccountNum, step.want)
+		}
+		err := e.update(func(ns walletdb.ReadWriteBucket) error {
+			_, err := e.next(ns, false, 1)
+			return err
+		})
+		require.NoError(t, err)
+		e.requireLastExternal(DefaultAccountNum, 10)
+		e.reopen()
+		e.requireLastExternal(DefaultAccountNum, 10)
+	})
+
+	t.Run("internal addresses", func(t *testing.T) {
+		t.Parallel()
+
+		e := newBranchTestEnv(t, false)
+		createInternal := func() {
+			t.Helper()
+			err := e.update(func(ns walletdb.ReadWriteBucket) error {
+				if _, err := e.next(ns, true, 2); err != nil {
+					return err
+				}
+				in, err := storedNextIndex(ns, true)
+				if err != nil {
+					return err
+				}
+				return e.extend(ns, true, in+4)
+			})
+			require.NoError(t, err)
+		}
+
+		createInternal()
+		e.requireLastExternal(DefaultAccountNum, -1)
+		err := e.update(func(ns walletdb.ReadWriteBucket) error {
+			_, err := e.next(ns, false, 2)
+			return err
+		})
+		require.NoError(t, err)
+		createInternal()
+		e.requireLastExternal(DefaultAccountNum, 1)
+		e.reopen()
+		e.requireLastExternal(DefaultAccountNum, 1)
+		e.requireConsistent(2, 14)
+	})
+
+	t.Run("second account", func(t *testing.T) {
+		t.Parallel()
+
+		e := newBranchTestEnv(t, true)
+		var second uint32
+		err := e.update(func(ns walletdb.ReadWriteBucket) error {
+			var err error
+			second, err = e.sm.NewAccount(ns, "second")
+			return err
+		})
+		require.NoError(t, err)
+		require.Equal(t, uint32(1), second)
+
+		nextFor := func(account, n uint32) {
+			t.Helper()
+			err := e.update(func(ns walletdb.ReadWriteBucket) error {
+				_, err := e.sm.NextExternalAddresses(ns, account, n)
+				return err
+			})
+			require.NoError(t, err)
+		}
+
+		nextFor(DefaultAccountNum, 2)
+		e.requireLastExternal(DefaultAccountNum, 1)
+		e.requireLastExternal(second, -1)
+		nextFor(second, 3)
+		e.requireLastExternal(DefaultAccountNum, 1)
+		e.requireLastExternal(second, 2)
+		nextFor(DefaultAccountNum, 4)
+		e.requireLastExternal(DefaultAccountNum, 5)
+		e.requireLastExternal(second, 2)
+		e.reopen()
+		e.requireLastExternal(second, 2)
+		e.requireLastExternal(DefaultAccountNum, 5)
+	})
+
+	t.Run("used", func(t *testing.T) {
+		t.Parallel()
+
+		e := newBranchTestEnv(t, false)
+		var last ManagedAddress
+		err := e.update(func(ns walletdb.ReadWriteBucket) error {
+			_, err := e.next(ns, false, 2)
+			return err
+		})
+		require.NoError(t, err)
+		err = walletdb.View(e.db, func(tx walletdb.ReadTx) error {
+			last = e.requireLastExternalIn(tx.ReadBucket(waddrmgrNamespaceKey), DefaultAccountNum, 1)
+			return nil
+		})
+		require.NoError(t, err)
+
+		err = e.update(func(ns walletdb.ReadWriteBucket) error {
+			return e.sm.MarkUsed(ns, last.Address())
+		})
+		require.NoError(t, err)
+
+		requireUsed := func() {
+			t.Helper()
+			err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
+				ns := tx.ReadBucket(waddrmgrNamespaceKey)
+				require.True(t, last.Used(ns))
+				again, err := e.sm.LastExternalAddress(ns, DefaultAccountNum)
+				require.NoError(t, err)
+				requireExternalAddr(t, again, DefaultAccountNum, 1)
+				require.True(t, again.Used(ns))
+				return nil
+			})
+			require.NoError(t, err)
+		}
+		requireUsed()
+		e.reopen()
+		requireUsed()
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		t.Parallel()
+
+		e := newBranchTestEnv(t, false)
+		err := e.update(func(ns walletdb.ReadWriteBucket) error {
+			_, err := e.next(ns, false, 1)
+			return err
+		})
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name    string
+			account uint32
+			code    ErrorCode
+		}{
+			{"unknown account", 1, ErrAccountNotFound},
+			{"highest account number", MaxAccountNum, ErrAccountNotFound},
+			{"imported account", ImportedAddrAccount, ErrAccountNumTooHigh},
+			{"above the imported account", ImportedAddrAccount + 1, ErrAccountNumTooHigh},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
+					ma, err := e.sm.LastExternalAddress(tx.ReadBucket(waddrmgrNamespaceKey), tc.account)
+					require.Nil(t, ma)
+					return err
+				})
+				require.True(t, IsError(err, tc.code), "account %d: got %v, want %v", tc.account, err, tc.code)
+			})
+		}
+		e.requireLastExternal(DefaultAccountNum, 0)
+	})
 }
