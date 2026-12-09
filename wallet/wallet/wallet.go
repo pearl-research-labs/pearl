@@ -1935,6 +1935,18 @@ func (w *Wallet) BlockHashAt(height int32) (*chainhash.Hash, error) {
 	return chainClient.GetBlockHash(int64(height))
 }
 
+// TxDetails returns the stored details of the transaction with the given hash, read under a single database view
+// transaction. It returns nil details and no error when the wallet has no such transaction.
+func (w *Wallet) TxDetails(txHash *chainhash.Hash) (*wtxmgr.TxDetails, error) {
+	var details *wtxmgr.TxDetails
+	err := walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
+		var err error
+		details, err = w.TxStore.TxDetails(dbtx.ReadBucket(wtxmgrNamespaceKey), txHash)
+		return err
+	})
+	return details, err
+}
+
 // ListTransactions returns a slice of objects with details about a recorded transaction.  This is intended to be used
 // for listtransactions RPC replies.
 //

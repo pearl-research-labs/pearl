@@ -644,7 +644,7 @@ func getTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		return nil, err
 	}
 
-	details, err := wallet.UnstableAPI(w).TxDetails(txHash)
+	details, err := w.TxDetails(txHash)
 	if err != nil {
 		return nil, err
 	}

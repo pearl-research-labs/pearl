@@ -248,7 +248,7 @@ func lowestStaleHeight(t *testing.T, w *Wallet, conn chainConn) int32 {
 func txDetails(t *testing.T, w *Wallet, hash chainhash.Hash) *wtxmgr.TxDetails {
 	t.Helper()
 
-	details, err := UnstableAPI(w).TxDetails(&hash)
+	details, err := w.TxDetails(&hash)
 	require.NoError(t, err)
 
 	return details
