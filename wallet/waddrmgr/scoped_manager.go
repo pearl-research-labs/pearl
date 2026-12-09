@@ -332,7 +332,6 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 	// Create the new account info with the known information. The rest of
 	// the fields are filled out below.
 	acctInfo := &accountInfo{
-		acctName:          row.name,
 		acctKeyEncrypted:  row.privKeyEncrypted,
 		nextExternalIndex: row.nextExternalIndex,
 		nextInternalIndex: row.nextInternalIndex,
@@ -368,7 +367,8 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 }
 
 // AccountProperties returns properties associated with the account, such as
-// the account number, name, and the number of derived keys.
+// the account number, name, and the number of derived keys. The name is read from the database, as AccountName reads
+// it.
 func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 	account uint32) (*AccountProperties, error) {
 
@@ -384,7 +384,10 @@ func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 	if err != nil {
 		return nil, err
 	}
-	props.AccountName = acctInfo.acctName
+	props.AccountName, err = fetchAccountName(ns, &s.scope, account)
+	if err != nil {
+		return nil, err
+	}
 	props.ExternalKeyCount = acctInfo.nextExternalIndex
 	props.InternalKeyCount = acctInfo.nextInternalIndex
 
@@ -1036,24 +1039,11 @@ func (s *ScopedKeyManager) RenameAccount(ns walletdb.ReadWriteBucket,
 		return err
 	}
 
-	err = putDefaultAccountInfo(
+	return putDefaultAccountInfo(
 		ns, &s.scope, account, row.pubKeyEncrypted,
 		row.privKeyEncrypted, row.nextExternalIndex,
 		row.nextInternalIndex, name,
 	)
-	if err != nil {
-		return err
-	}
-
-	// Update in-memory account info with new name if cached and the db
-	// write was successful.
-	if err == nil {
-		if acctInfo, ok := s.acctInfo[account]; ok {
-			acctInfo.acctName = name
-		}
-	}
-
-	return err
 }
 
 // lookupAccount loads account number stored in the manager for the given
