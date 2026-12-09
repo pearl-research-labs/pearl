@@ -58,7 +58,7 @@ func (e *branchTestEnv) requireUnlockedWorks() {
 	e.view(func(ns walletdb.ReadBucket) {
 		ma, err := e.sm.Address(ns, e.wantAddr(ExternalBranch, 0))
 		require.NoError(e.t, err)
-		privKey, err := ma.(ManagedPubKeyAddress).PrivKey()
+		privKey, err := ma.PrivKey()
 		require.NoError(e.t, err)
 		require.True(e.t, wantAcctPubKey(e.t, DefaultAccountNum, ExternalBranch, 0).IsEqual(privKey.PubKey()))
 	})

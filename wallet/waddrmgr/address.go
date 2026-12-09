@@ -32,10 +32,8 @@ var (
 	ErrInvalidSignature = fmt.Errorf("private key sig doesn't validate against pubkey")
 )
 
-// ManagedAddress is an interface that provides acces to information regarding
-// an address managed by an address manager. Concrete implementations of this
-// type may provide further fields to provide information specific to that type
-// of address.
+// ManagedAddress is an interface that provides access to information regarding an address managed by an address
+// manager, including its public and private keys.
 type ManagedAddress interface {
 	// InternalAccount returns the internal account the address is
 	// associated with.
@@ -52,17 +50,8 @@ type ManagedAddress interface {
 	// use such as a change output of a transaction.
 	Internal() bool
 
-	// Compressed returns true if the backing address is compressed.
-	Compressed() bool
-
 	// Used returns true if the backing address has been used in a transaction.
 	Used(ns walletdb.ReadBucket) bool
-}
-
-// ManagedPubKeyAddress extends ManagedAddress and additionally provides the
-// public and private keys for pubkey-based addresses.
-type ManagedPubKeyAddress interface {
-	ManagedAddress
 
 	// PubKey returns the public key associated with the address.
 	PubKey() *btcec.PublicKey
@@ -89,14 +78,13 @@ type ManagedPubKeyAddress interface {
 type managedAddress struct {
 	manager        *ScopedKeyManager
 	derivationPath DerivationPath
-	address        btcutil.Address
+	address        *btcutil.AddressTaproot
 	internal       bool
-	compressed     bool
 	pubKey         *btcec.PublicKey
 }
 
-// Enforce managedAddress satisfies the ManagedPubKeyAddress interface.
-var _ ManagedPubKeyAddress = (*managedAddress)(nil)
+// Enforce managedAddress satisfies the ManagedAddress interface.
+var _ ManagedAddress = (*managedAddress)(nil)
 
 // InternalAccount returns the internal account number the address is associated
 // with.
@@ -118,11 +106,7 @@ func (a *managedAddress) Address() btcutil.Address {
 //
 // This is part of the ManagedAddress interface implementation.
 func (a *managedAddress) AddrHash() []byte {
-	if taprootAddr, ok := a.address.(*btcutil.AddressTaproot); ok {
-		return taprootAddr.WitnessProgram()
-	}
-
-	return nil
+	return a.address.WitnessProgram()
 }
 
 // Internal returns true if the address was created for internal use such as a
@@ -131,13 +115,6 @@ func (a *managedAddress) AddrHash() []byte {
 // This is part of the ManagedAddress interface implementation.
 func (a *managedAddress) Internal() bool {
 	return a.internal
-}
-
-// Compressed returns true if the address is compressed.
-//
-// This is part of the ManagedAddress interface implementation.
-func (a *managedAddress) Compressed() bool {
-	return a.compressed
 }
 
 // Used returns true if the address has been used in a transaction.
@@ -149,22 +126,20 @@ func (a *managedAddress) Used(ns walletdb.ReadBucket) bool {
 
 // PubKey returns the public key associated with the address.
 //
-// This is part of the ManagedPubKeyAddress interface implementation.
+// This is part of the ManagedAddress interface implementation.
 func (a *managedAddress) PubKey() *btcec.PublicKey {
 	return a.pubKey
 }
 
-// pubKeyBytes returns the serialized public key bytes for the managed address
-// based on whether or not the managed address is marked as compressed.
+// pubKeyBytes returns the public key of the managed address in its 33-byte compressed serialization.
 func (a *managedAddress) pubKeyBytes() []byte {
-	// For Taproot-only wallet, always use compressed format for consistency
 	return a.pubKey.SerializeCompressed()
 }
 
 // ExportPubKey returns the public key associated with the address
 // serialized as a hex encoded string.
 //
-// This is part of the ManagedPubKeyAddress interface implementation.
+// This is part of the ManagedAddress interface implementation.
 func (a *managedAddress) ExportPubKey() string {
 	return hex.EncodeToString(a.pubKeyBytes())
 }
@@ -173,7 +148,7 @@ func (a *managedAddress) ExportPubKey() string {
 // and index. It fails with ErrLocked if the address manager is locked. The returned key is a fresh copy the caller
 // owns.
 //
-// This is part of the ManagedPubKeyAddress interface implementation.
+// This is part of the ManagedAddress interface implementation.
 func (a *managedAddress) PrivKey() (*btcec.PrivateKey, error) {
 	a.manager.mtx.Lock()
 	defer a.manager.mtx.Unlock()
@@ -227,22 +202,22 @@ func (a *managedAddress) derivePrivKey(acctKeyPriv *hdkeychain.ExtendedKey) (*bt
 }
 
 // ExportPrivKey returns the private key associated with the address in Wallet
-// Import Format (WIF).
+// Import Format (WIF), for the compressed public key.
 //
-// This is part of the ManagedPubKeyAddress interface implementation.
+// This is part of the ManagedAddress interface implementation.
 func (a *managedAddress) ExportPrivKey() (*btcutil.WIF, error) {
 	pk, err := a.PrivKey()
 	if err != nil {
 		return nil, err
 	}
 
-	return btcutil.NewWIF(pk, a.manager.rootManager.ChainParams(), a.compressed)
+	return btcutil.NewWIF(pk, a.manager.rootManager.ChainParams(), true)
 }
 
 // DerivationInfo contains the information required to derive the key that
 // backs the address via traditional methods from the HD root.
 //
-// This is part of the ManagedPubKeyAddress interface implementation.
+// This is part of the ManagedAddress interface implementation.
 func (a *managedAddress) DerivationInfo() (KeyScope, DerivationPath) {
 	return a.manager.Scope(), a.derivationPath
 }
@@ -323,7 +298,6 @@ func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath, pubKe
 		address:        address,
 		derivationPath: derivationPath,
 		internal:       false,
-		compressed:     true, // Taproot always uses compressed keys
 		pubKey:         pubKey,
 	}, nil
 }

@@ -67,17 +67,13 @@ func (s secretSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool, err
 		return nil, false, err
 	}
 
-	mpka, ok := ma.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		e := fmt.Errorf("managed address type for %v is `%T` but "+
-			"want waddrmgr.ManagedPubKeyAddress", addr, ma)
-		return nil, false, e
-	}
-	privKey, err := mpka.PrivKey()
+	privKey, err := ma.PrivKey()
 	if err != nil {
 		return nil, false, err
 	}
-	return privKey, ma.Compressed(), nil
+
+	// Every address of the wallet is a taproot address, whose public key is compressed.
+	return privKey, true, nil
 }
 
 // txToOutputs creates a signed transaction which includes each output from outputs. Previous outputs to redeem are

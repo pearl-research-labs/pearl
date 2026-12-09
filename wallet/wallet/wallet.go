@@ -1577,11 +1577,7 @@ func (w *Wallet) PrivKeyForAddress(a btcutil.Address) (*btcec.PrivateKey, error)
 		if err != nil {
 			return err
 		}
-		managedPubKeyAddr, ok := managedAddr.(waddrmgr.ManagedPubKeyAddress)
-		if !ok {
-			return errors.New("address does not have an associated private key")
-		}
-		privKey, err = managedPubKeyAddr.PrivKey()
+		privKey, err = managedAddr.PrivKey()
 		return err
 	})
 	return privKey, err
@@ -2173,12 +2169,7 @@ func (w *Wallet) DumpWIFPrivateKey(addr btcutil.Address) (string, error) {
 		return "", err
 	}
 
-	pka, ok := maddr.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		return "", fmt.Errorf("address %s is not a key type", addr)
-	}
-
-	wif, err := pka.ExportPrivKey()
+	wif, err := maddr.ExportPrivKey()
 	if err != nil {
 		return "", err
 	}

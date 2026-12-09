@@ -1276,10 +1276,9 @@ func validateAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	}
 	result.Account = acctName
 
-	if ma, ok := ainfo.(waddrmgr.ManagedPubKeyAddress); ok {
-		result.IsCompressed = ma.Compressed()
-		result.PubKey = ma.ExportPubKey()
-	}
+	// Every address of the wallet is a taproot address, whose public key is compressed.
+	result.IsCompressed = true
+	result.PubKey = ainfo.ExportPubKey()
 
 	return result, nil
 }

@@ -87,10 +87,8 @@ memory.
 
 # Managed Addresses
 
-Each address returned by the address manager satisifies the ManagedAddress
-interface as well as the ManagedPubKeyAddress interface.  These interfaces
-provide the means to obtain relevant information about the addresses such as
-their private keys.
+Each address returned by the address manager satisfies the ManagedAddress interface. It provides the means to obtain
+relevant information about the address, such as its public and private keys.
 
 # Chained Addresses
 

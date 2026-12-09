@@ -271,7 +271,7 @@ func TestDerivedAddressesUnchanged(t *testing.T) {
 				}
 				require.Equal(t, s, addr.Address().String())
 				require.Equal(t, branch == InternalBranch, addr.Internal())
-				_, path := addr.(ManagedPubKeyAddress).DerivationInfo()
+				_, path := addr.DerivationInfo()
 				require.Equal(t, branch, path.Branch)
 				require.Equal(t, uint32(i), path.Index)
 			}

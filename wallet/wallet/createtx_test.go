@@ -192,7 +192,7 @@ func TestCreateTxSpendsLargestFirst(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, changeInfo.Internal())
 			require.Equal(t, uint32(0), changeInfo.InternalAccount())
-			scope, _ := changeInfo.(waddrmgr.ManagedPubKeyAddress).DerivationInfo()
+			scope, _ := changeInfo.DerivationInfo()
 			require.Equal(t, waddrmgr.KeyScopeBIP0086, scope)
 		})
 	}

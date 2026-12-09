@@ -232,7 +232,7 @@ func TestCurrentAddressAfterUseAndReopen(t *testing.T) {
 		info, err := w.AddressInfo(addr)
 		require.NoError(t, err)
 		require.False(t, info.Internal())
-		_, path := info.(waddrmgr.ManagedPubKeyAddress).DerivationInfo()
+		_, path := info.DerivationInfo()
 		require.Equal(t, [3]uint32{waddrmgr.DefaultAccountNum, waddrmgr.ExternalBranch, index},
 			[3]uint32{path.InternalAccount, path.Branch, path.Index})
 		return addr

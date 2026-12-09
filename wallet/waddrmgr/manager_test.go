@@ -67,7 +67,6 @@ type expectedAddr struct {
 	address        string
 	addressHash    []byte
 	internal       bool
-	compressed     bool
 	pubKey         []byte
 	privKey        []byte
 	privKeyWIF     string
@@ -85,23 +84,18 @@ func testNamePrefix(tc *testContext) string {
 	return fmt.Sprintf("(%s) %s account #%d", tc.caseName, prefix, tc.internalAccount)
 }
 
-// testManagedPubKeyAddress ensures the data returned by all exported functions
-// provided by the passed managed p ublic key address matches the corresponding
-// fields in the provided expected address.
+// testManagedAddressKeys ensures the keys and derivation information returned by
+// the passed managed address match the corresponding fields in the provided
+// expected address.
 //
 // When the test context indicates the manager is unlocked, the private data
 // will also be tested, otherwise, the functions which deal with private data
 // are checked to ensure they return the correct error.
-func testManagedPubKeyAddress(tc *testContext, prefix string,
-	gotAddr ManagedPubKeyAddress, wantAddr *expectedAddr) bool {
+func testManagedAddressKeys(tc *testContext, prefix string,
+	gotAddr ManagedAddress, wantAddr *expectedAddr) bool {
 
 	// Ensure pubkey is the expected value for the managed address.
-	var gpubBytes []byte
-	if gotAddr.Compressed() {
-		gpubBytes = gotAddr.PubKey().SerializeCompressed()
-	} else {
-		gpubBytes = gotAddr.PubKey().SerializeUncompressed()
-	}
+	gpubBytes := gotAddr.PubKey().SerializeCompressed()
 	if !reflect.DeepEqual(gpubBytes, wantAddr.pubKey) {
 		tc.t.Errorf("%s PubKey: unexpected public key - got %x, want "+
 			"%x", prefix, gpubBytes, wantAddr.pubKey)
@@ -185,8 +179,7 @@ func testManagedPubKeyAddress(tc *testContext, prefix string,
 
 // testAddress ensures the data returned by all exported functions provided by
 // the passed managed address matches the corresponding fields in the provided
-// expected address.  It also type asserts the managed address to determine its
-// specific type and calls the corresponding testing functions accordingly.
+// expected address, including its keys.
 //
 // When the test context indicates the manager is unlocked, the private data
 // will also be tested, otherwise, the functions which deal with private data
@@ -220,20 +213,7 @@ func testAddress(tc *testContext, prefix string, gotAddr ManagedAddress,
 		return false
 	}
 
-	if gotAddr.Compressed() != wantAddr.compressed {
-		tc.t.Errorf("%s Compressed: unexpected compressed flag - got "+
-			"%v, want %v", prefix, gotAddr.Compressed(),
-			wantAddr.compressed)
-		return false
-	}
-
-	if addr, ok := gotAddr.(ManagedPubKeyAddress); ok {
-		if !testManagedPubKeyAddress(tc, prefix, addr, wantAddr) {
-			return false
-		}
-	}
-
-	return true
+	return testManagedAddressKeys(tc, prefix, gotAddr, wantAddr)
 }
 
 // testExternalAddresses tests several facets of external addresses such as
@@ -962,7 +942,7 @@ func testForEachAccountAddress(tc *testContext) bool {
 }
 
 // testManagerAPI tests the functions provided by the Manager API as well as
-// the ManagedAddress and ManagedPubKeyAddress interfaces.
+// the ManagedAddress interface.
 func testManagerAPI(tc *testContext) {
 	testLocking(tc)
 	testExternalAddresses(tc)
@@ -1637,7 +1617,7 @@ func TestExtendAddressesUnlocked(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			privKey, err = ma.(ManagedPubKeyAddress).PrivKey()
+			privKey, err = ma.PrivKey()
 			return err
 		})
 		require.NoError(t, err)
@@ -1734,7 +1714,7 @@ func TestChangePassphraseReopen(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				privKey, err = ma.(ManagedPubKeyAddress).PrivKey()
+				privKey, err = ma.PrivKey()
 				return err
 			})
 			require.NoError(t, err)
@@ -2066,7 +2046,7 @@ func TestAccountPathsAndProperties(t *testing.T) {
 					ma, err := sm.Address(ns, derived.Address())
 					require.NoError(t, err, stage)
 					for _, a := range []ManagedAddress{derived, ma} {
-						scope, path := a.(ManagedPubKeyAddress).DerivationInfo()
+						scope, path := a.DerivationInfo()
 						require.Equal(t, KeyScopeBIP0086, scope, stage)
 						require.Equal(t, want, path, "%s: account %d address %d", stage, account, i)
 					}

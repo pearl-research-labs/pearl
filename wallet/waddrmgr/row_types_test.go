@@ -222,7 +222,7 @@ func TestChainedAddressRowWithTrailingData(t *testing.T) {
 		ma, err := e.sm.Address(ns, addr)
 		require.NoError(t, err)
 		require.Equal(t, addr.String(), ma.Address().String())
-		_, path := ma.(ManagedPubKeyAddress).DerivationInfo()
+		_, path := ma.DerivationInfo()
 		require.Equal(t, DerivationPath{
 			InternalAccount: DefaultAccountNum,
 			Account:         hdkeychain.HardenedKeyStart,

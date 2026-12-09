@@ -418,7 +418,7 @@ func (e *branchTestEnv) requireNextAddrs(addrs []ManagedAddress, internal bool, 
 		index := first + uint32(i)
 		require.Equal(e.t, e.wantAddr(branchOf(internal), index).String(), ma.Address().String(), "index %d", index)
 		require.Equal(e.t, internal, ma.Internal())
-		_, path := ma.(ManagedPubKeyAddress).DerivationInfo()
+		_, path := ma.DerivationInfo()
 		require.Equal(e.t, DerivationPath{
 			InternalAccount: DefaultAccountNum,
 			Account:         hdkeychain.HardenedKeyStart + DefaultAccountNum,
@@ -450,7 +450,7 @@ func (e *branchTestEnv) requireLookups(nextExternal, nextInternal uint32) {
 					continue
 				}
 				require.NoError(e.t, err, "branch %d index %d", branch, i)
-				_, path := ma.(ManagedPubKeyAddress).DerivationInfo()
+				_, path := ma.DerivationInfo()
 				require.Equal(e.t, [2]uint32{branch, i}, [2]uint32{path.Branch, path.Index})
 			}
 		}
@@ -987,7 +987,7 @@ func TestBranchAddressesPrivKeys(t *testing.T) {
 
 			if !unlocked {
 				for _, ma := range addrs {
-					_, err := ma.(ManagedPubKeyAddress).PrivKey()
+					_, err := ma.PrivKey()
 					require.True(t, IsError(err, ErrLocked), "%v", err)
 				}
 				err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
@@ -1004,7 +1004,7 @@ func TestBranchAddressesPrivKeys(t *testing.T) {
 			for _, ma := range addrs {
 				want, ok := byAddr[ma.Address().String()]
 				require.True(t, ok, "unexpected address %v", ma.Address())
-				privKey, err := ma.(ManagedPubKeyAddress).PrivKey()
+				privKey, err := ma.PrivKey()
 				require.NoError(t, err)
 				require.Equal(t, want.privKey, privKey.Serialize())
 			}
@@ -1243,12 +1243,9 @@ func requireExternalAddr(t *testing.T, ma ManagedAddress, account, index uint32)
 	require.NotNil(t, ma)
 	require.Equal(t, addr.String(), ma.Address().String(), "account %d index %d", account, index)
 	require.False(t, ma.Internal())
-	require.True(t, ma.Compressed())
 	require.Equal(t, account, ma.InternalAccount())
-	require.Implements(t, (*ManagedPubKeyAddress)(nil), ma)
-	pka := ma.(ManagedPubKeyAddress)
-	require.True(t, pubKey.IsEqual(pka.PubKey()), "public key of account %d index %d", account, index)
-	scope, path := pka.DerivationInfo()
+	require.True(t, pubKey.IsEqual(ma.PubKey()), "public key of account %d index %d", account, index)
+	scope, path := ma.DerivationInfo()
 	require.Equal(t, KeyScopeBIP0086, scope)
 	require.Equal(t, DerivationPath{
 		InternalAccount: account,
@@ -1349,13 +1346,13 @@ func TestLastExternalAddress(t *testing.T) {
 					err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
 						last, err := e.sm.LastExternalAddress(tx.ReadBucket(waddrmgrNamespaceKey), DefaultAccountNum)
 						require.NoError(t, err)
-						privKey, err := last.(ManagedPubKeyAddress).PrivKey()
+						privKey, err := last.PrivKey()
 						if !unlocked {
 							require.True(t, IsError(err, ErrLocked), "%v", err)
 							return nil
 						}
 						require.NoError(t, err)
-						require.True(t, privKey.PubKey().IsEqual(last.(ManagedPubKeyAddress).PubKey()))
+						require.True(t, privKey.PubKey().IsEqual(last.PubKey()))
 						return nil
 					})
 					require.NoError(t, err)

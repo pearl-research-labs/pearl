@@ -48,9 +48,9 @@ func (e *branchTestEnv) requireExternalUsed(index uint32, want bool, held ...Man
 		requireExternalAddr(e.t, ma, DefaultAccountNum, index)
 		require.Equal(e.t, want, ma.Used(ns), "used flag of index %d, fetched now", index)
 		if e.unlocked {
-			privKey, err := ma.(ManagedPubKeyAddress).PrivKey()
+			privKey, err := ma.PrivKey()
 			require.NoError(e.t, err, "index %d", index)
-			require.True(e.t, privKey.PubKey().IsEqual(ma.(ManagedPubKeyAddress).PubKey()), "index %d", index)
+			require.True(e.t, privKey.PubKey().IsEqual(ma.PubKey()), "index %d", index)
 		}
 		for _, h := range held {
 			requireExternalAddr(e.t, h, DefaultAccountNum, index)
@@ -108,7 +108,7 @@ func TestMarkUsed(t *testing.T) {
 				held0, err = e.sm.Address(ns, e.wantAddr(ExternalBranch, 0))
 				require.NoError(t, err)
 				return e.sm.ForEachAccountAddress(ns, DefaultAccountNum, func(ma ManagedAddress) error {
-					if _, path := ma.(ManagedPubKeyAddress).DerivationInfo(); path.Index == 1 {
+					if _, path := ma.DerivationInfo(); path.Index == 1 {
 						held1 = ma
 					}
 					require.False(t, ma.Used(ns))
