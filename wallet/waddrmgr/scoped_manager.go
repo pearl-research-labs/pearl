@@ -113,8 +113,7 @@ type ScopedKeyManager struct {
 	// preventing direct access to Manager's mutex or internal fields.
 	rootManager KeyManagerRoot
 
-	// addrs is a cached map of all the addresses that we currently
-	// manage.
+	// addrs caches managed addresses whose rows are committed, so that no entry outlives a rolled back transaction.
 	addrs map[addrKey]ManagedAddress
 
 	// acctInfo houses information about accounts including what is needed
@@ -444,20 +443,34 @@ func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
 	)
 }
 
-// loadAndCacheAddress attempts to load the passed address from the database
-// and caches the associated managed address.
+// loadAndCacheAddress loads the passed address from the database, and caches it if its row is committed.
+//
+// The row may have been written by the transaction of ns, which can still roll back. The cached next index of a
+// branch only moves when a transaction that stored addresses commits, so a row below it is committed. Any other row
+// is returned without caching it: if it was written by a transaction that commits, storeNextAddresses caches it then.
 //
 // This function MUST be called with the manager lock held for writes.
 func (s *ScopedKeyManager) loadAndCacheAddress(ns walletdb.ReadBucket,
 	address btcutil.Address) (ManagedAddress, error) {
 
-	managedAddr, err := s.loadAddress(ns, address)
+	row, err := fetchAddress(ns, &s.scope, address.ScriptAddress())
+	if err != nil {
+		return nil, maybeConvertDbError(err)
+	}
+	managedAddr, err := s.chainAddressRowToManaged(ns, row)
 	if err != nil {
 		return nil, err
 	}
 
-	// Cache and return the new managed address.
-	s.addrs[addrKey(managedAddr.Address().ScriptAddress())] = managedAddr
+	// chainAddressRowToManaged has cached the account.
+	acctInfo := s.acctInfo[row.account]
+	committedNext := acctInfo.nextExternalIndex
+	if row.branch == InternalBranch {
+		committedNext = acctInfo.nextInternalIndex
+	}
+	if row.index < committedNext {
+		s.addrs[addrKey(managedAddr.Address().ScriptAddress())] = managedAddr
+	}
 
 	return managedAddr, nil
 }
@@ -1080,13 +1093,6 @@ func (s *ScopedKeyManager) MarkUsed(ns walletdb.ReadWriteBucket,
 	if err != nil {
 		return maybeConvertDbError(err)
 	}
-
-	// Drop the address from the cache. Address caches what it loads at once, also from a row this transaction
-	// wrote, and such an entry would outlive a rollback of the transaction: callers look an address up before they
-	// mark it used.
-	s.mtx.Lock()
-	delete(s.addrs, addrKey(addressID))
-	s.mtx.Unlock()
 	return nil
 }
 

@@ -120,7 +120,10 @@ func TestMarkUsed(t *testing.T) {
 			require.True(t, e.isCached(e.wantAddr(ExternalBranch, 0)))
 			require.False(t, e.isCached(e.wantAddr(ExternalBranch, 1)))
 
+			// MarkUsed changes neither which address is cached nor what it resolves to.
 			e.markUsed(e.wantAddr(ExternalBranch, 0), e.wantAddr(ExternalBranch, 1))
+			require.True(t, e.isCached(e.wantAddr(ExternalBranch, 0)))
+			require.False(t, e.isCached(e.wantAddr(ExternalBranch, 1)))
 
 			e.requireExternalUsed(0, true, held0)
 			e.requireExternalUsed(1, true, held1)
