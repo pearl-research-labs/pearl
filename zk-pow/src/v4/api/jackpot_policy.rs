@@ -23,13 +23,13 @@
 //!    skippable. The real-valued comparison is `v_iju < T_iju`, where
 //!    `v_iju = (A_bar_iu^2 + (sigma_i^A)^2)(B_bar_ju^2 + (sigma_j^B)^2) / 2^21`
 //!    estimates the variance of the product of the two FP8 quantization errors, and
-//!    `T_iju = max(ulp_Device(Z_ij,s), 32*ulp23(M_ij))^2/32` uses the window magnitude
+//!    `T_iju = max(ulp_Device(Z_ij,s), 16*ulp23(M_ij))^2/32` uses the window magnitude
 //!    `Z` and cell magnitude `M`. For each factor `S = X_bar^2 + sigma^2`, [`lambda`]
 //!    computes a fixed-point logarithmic lower bound, encoded as an integer
 //!    lower bound on `64*(log2(S) + 508)`.
 //!    With `e(x)=floor(log2|x|)`, `W=13` on H100 and `W=25` on B200, set
-//!    `q=max(e(Z)-W,e(M)-18)` and `E_GRID=q+157`, omitting zero magnitudes.
-//!    The exact consensus rule is `lambda_A + lambda_B < 128*E_GRID + 45952`.
+//!    `q=max(e(Z)-W,e(M)-19)` and `E_GRID=q+158`, omitting zero magnitudes.
+//!    The exact consensus rule is `lambda_A + lambda_B < 128*E_GRID + 45824`.
 //!    When both magnitudes are zero, `E_GRID=0` and no summands are skipped.
 //! 4. **Noise coverage.** Every row `i`
 //!    of both sides keeps its computed mean Gaussian noise coverage at or above `1/25`. With the
@@ -560,8 +560,8 @@ mod tests {
     #[test]
     fn unpredictability_rejects_when_summands_are_predictable() {
         // Check 3 rejects when too many summands fall below the M/Z threshold.
-        // On B200, Z = M and the threshold is (32*ulp_23(M))^2/32.
-        // One spike per row gives e(M) = 17, so the threshold is 2^-7.
+        // On B200, Z = M and the threshold is (16*ulp_23(M))^2/32.
+        // One spike per row gives e(M) = 17, so the threshold is 2^-9.
         // Shrinking l2 to 2^-32 gives sigma = 0.5*alpha*2^-32 ~ 2^-24;
         // each zero entry then has v_iju = (si*sj)^2/2^21 ~ 2^-118.
         // Nearly every summand is skippable, exceeding the 1/20 budget.

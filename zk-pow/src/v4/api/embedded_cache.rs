@@ -22,7 +22,7 @@ const CACHE_DATA: &[u8] = &[];
 pub fn load() -> Result<Fp8VerifierCache> {
     assert_eq!(
         &blake3::hash(CACHE_DATA).to_hex().as_str()[..32],
-        "1e5bcf193a93ca39f5959760205bbf4f",
+        "d0f2d1628806ccc4698f6dbfa6eae093",
         "V4 verifier cache digest mismatch; regenerate the cache and review the pinned digest"
     );
     Fp8VerifierCache::from_bytes(CACHE_DATA)
