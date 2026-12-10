@@ -1,0 +1,180 @@
+package wallet
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
+	"github.com/pearl-research-labs/pearl/wallet/chain"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
+	"github.com/pearl-research-labs/pearl/wallet/walletdb"
+	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
+	"github.com/stretchr/testify/require"
+)
+
+// heldCommitTx is a write transaction whose commit callbacks are held until the test runs them.
+type heldCommitTx struct {
+	walletdb.ReadWriteTx
+	callbacks []func()
+}
+
+func (tx *heldCommitTx) OnCommit(f func()) {
+	tx.callbacks = append(tx.callbacks, f)
+}
+
+// heldCommitBucket is a bucket whose transaction holds its commit callbacks.
+type heldCommitBucket struct {
+	walletdb.ReadWriteBucket
+	tx *heldCommitTx
+}
+
+func (b heldCommitBucket) Tx() walletdb.ReadWriteTx {
+	return b.tx
+}
+
+// setSyncedToHeld commits bs as the manager's sync block with the commit callbacks of the manager held, and returns a
+// function that runs them. Until it is called, the wallet is in the state between a commit and its callbacks: the
+// database holds bs, and the manager's memory still holds the block it was synced to.
+func setSyncedToHeld(t *testing.T, w *Wallet, bs waddrmgr.BlockStamp) (release func()) {
+	t.Helper()
+
+	held := &heldCommitTx{}
+	require.NoError(t, walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		held.ReadWriteTx = tx
+		return w.Manager.SetSyncedTo(heldCommitBucket{tx.ReadWriteBucket(waddrmgrNamespaceKey), held}, &bs)
+	}))
+	return func() {
+		for _, f := range held.callbacks {
+			f()
+		}
+	}
+}
+
+// failingHashChainClient is the rescan test backend with GetBlockHash failing once at each of the heights in failAt,
+// as a timed out pearld request does.
+type failingHashChainClient struct {
+	*rescanChainClient
+
+	mu     sync.Mutex
+	failAt map[int64]bool
+}
+
+func (c *failingHashChainClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	c.mu.Lock()
+	fail := c.failAt[height]
+	delete(c.failAt, height)
+	c.mu.Unlock()
+	if fail {
+		return nil, fmt.Errorf("injected GetBlockHash failure at height %d", height)
+	}
+	return c.rescanChainClient.GetBlockHash(height)
+}
+
+// requireSyncedHeight checks that the manager is synced to the given height of the test chain, both in memory and in
+// the database.
+func (w *rescanTestWallet) requireSyncedHeight(t *testing.T, height int32, stage string) {
+	t.Helper()
+
+	want := rescanTestHash(w.ChainParams(), height)
+	require.Equal(t, height, w.syncedTo().Height, "%s: height in memory", stage)
+	require.Equal(t, want, w.syncedTo().Hash, "%s: hash in memory", stage)
+
+	var stored *waddrmgr.BlockStamp
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		stored, err = waddrmgr.FetchSyncedTo(tx.ReadBucket(waddrmgrNamespaceKey))
+		return err
+	}))
+	require.Equal(t, height, stored.Height, "%s: height in the database", stage)
+	require.Equal(t, want, stored.Hash, "%s: hash in the database", stage)
+}
+
+// startSync attaches c and delivers ClientConnected, then waits for the rescan request it leads to.
+func (c *failingHashChainClient) startSync(t *testing.T, w *rescanTestWallet) {
+	t.Helper()
+	w.SynchronizeRPC(c)
+	c.notify(t, chain.ClientConnected{})
+	receive(t, c.rescans, "the rescan request")
+}
+
+// connectTestBlock delivers a BlockConnected notification for a new block at height rescanTestTip+1 and waits for it
+// to be processed.
+func (w *rescanTestWallet) connectTestBlock(t *testing.T, c *rescanChainClient) {
+	t.Helper()
+
+	params := w.ChainParams()
+	stamp := rescanTestStamp(params, rescanTestTip+1)
+	c.heights[stamp.Hash] = stamp.Height
+	block := wtxmgr.Block{Hash: stamp.Hash, Height: stamp.Height}
+	c.notify(t, chain.BlockConnected{Block: block, Time: stamp.Timestamp})
+	c.barrier(t)
+}
+
+// TestRescanCatchUpFailure checks a catch-up of the block hashes after a rescan notification that fails partway: the
+// manager stays synced to the block it was synced to, in memory and in the database, the wallet is not marked synced
+// to the chain by the notification, and the next catch-up and the next block are recorded.
+func TestRescanCatchUpFailure(t *testing.T) {
+	t.Run("rescan progress", func(t *testing.T) {
+		logs := captureLog(t)
+		w := newRescanTestWallet(t)
+		params := w.ChainParams()
+
+		// The catch-up to height 8 records heights 4 and 5, then fails at 6 and rolls back.
+		c := &failingHashChainClient{
+			rescanChainClient: newRescanChainClient(params, "pearld"), failAt: map[int64]bool{6: true},
+		}
+		c.startSync(t, w)
+		c.rescanResults <- nil
+		c.notify(t, &chain.RescanProgress{Hash: rescanTestHash(params, 8), Height: 8})
+		c.barrier(t)
+
+		w.requireSyncedHeight(t, rescanTestSyncedHeight, "after the failed catch-up")
+		require.False(t, w.ChainSynced(), "synced after the failed catch-up")
+		require.Contains(t, logs.String(), "Unable to process chain backend rescan progress notification")
+
+		c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(params, rescanTestTip)), Height: rescanTestTip})
+		c.barrier(t)
+		w.requireSyncedHeight(t, rescanTestTip, "after the rescan finished")
+		require.True(t, w.ChainSynced(), "not synced after the rescan finished")
+
+		w.connectTestBlock(t, c.rescanChainClient)
+		w.requireSyncedHeight(t, rescanTestTip+1, "after the next block")
+	})
+
+	t.Run("rescan finished", func(t *testing.T) {
+		logs := captureLog(t)
+		w := newRescanTestWallet(t)
+		params := w.ChainParams()
+
+		c := &failingHashChainClient{
+			rescanChainClient: newRescanChainClient(params, "pearld"), failAt: map[int64]bool{6: true},
+		}
+		c.startSync(t, w)
+		c.rescanResults <- nil
+		c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(params, rescanTestTip)), Height: rescanTestTip})
+		c.barrier(t)
+
+		w.requireSyncedHeight(t, rescanTestSyncedHeight, "after the failed catch-up")
+		require.False(t, w.ChainSynced(), "synced after the failed catch-up")
+		require.Contains(t, logs.String(), "Unable to process chain backend rescan finished notification")
+		require.NotContains(t, logs.String(), "Finished rescan")
+
+		// The unmined transaction is still resent once the rescan has finished.
+		require.Equal(t, w.unminedTx, receive(t, c.sent, "the unmined transaction to be resent"))
+
+		// The next sync catches up and the next block is recorded.
+		c.notify(t, chain.ClientConnected{})
+		rescan := receive(t, c.rescans, "the second rescan request")
+		require.Equal(t, rescanTestHash(params, rescanTestSyncedHeight), rescan.start)
+		c.rescanResults <- nil
+		c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(params, rescanTestTip)), Height: rescanTestTip})
+		c.barrier(t)
+		w.requireSyncedHeight(t, rescanTestTip, "after the second rescan finished")
+		require.True(t, w.ChainSynced(), "not synced after the second rescan finished")
+		require.Contains(t, logs.String(), "Finished rescan")
+
+		w.connectTestBlock(t, c.rescanChainClient)
+		w.requireSyncedHeight(t, rescanTestTip+1, "after the next block")
+	})
+}

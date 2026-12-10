@@ -10,6 +10,7 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -127,4 +128,160 @@ func TestSyncState(t *testing.T) {
 		return mgr.Rollback(tx.ReadWriteBucket(waddrmgrNamespaceKey), &block1)
 	}))
 	requireState(mgr, block1, block1, "after a rollback")
+}
+
+// timedBlockAt returns the stamp of blockAt on branch 0xaa, with a timestamp the database stores unchanged.
+func timedBlockAt(height int32) BlockStamp {
+	bs := *blockAt(0xaa, height)
+	bs.Timestamp = time.Unix(1_700_000_000+int64(height)*600, 0)
+	return bs
+}
+
+// TestSyncStateTransaction checks that the block stamp the manager is synced to in memory follows its transaction:
+// it moves when the transaction commits, to the last stamp written in it, and stays when the transaction rolls back.
+// Inside the transaction, SyncedTo still returns the committed stamp and FetchSyncedTo the one just written.
+func TestSyncStateTransaction(t *testing.T) {
+	t.Parallel()
+
+	block1, block2, block3, block4 := timedBlockAt(1), timedBlockAt(2), timedBlockAt(3), timedBlockAt(4)
+
+	type call = func(*Manager, walletdb.ReadWriteBucket) error
+	setSyncedTo := func(bs BlockStamp) call {
+		return func(mgr *Manager, ns walletdb.ReadWriteBucket) error { return mgr.SetSyncedTo(ns, &bs) }
+	}
+	rollback := func(bs BlockStamp) call {
+		return func(mgr *Manager, ns walletdb.ReadWriteBucket) error { return mgr.Rollback(ns, &bs) }
+	}
+
+	tests := []struct {
+		name   string
+		calls  []call
+		commit bool
+		want   BlockStamp
+	}{
+		{"SetSyncedTo committed", []call{setSyncedTo(block3)}, true, block3},
+		{"SetSyncedTo rolled back", []call{setSyncedTo(block3)}, false, block2},
+		{"Rollback committed", []call{rollback(block1)}, true, block1},
+		{"Rollback rolled back", []call{rollback(block1)}, false, block2},
+		{
+			"several calls committed",
+			[]call{setSyncedTo(block3), setSyncedTo(block4)},
+			true, block4,
+		},
+		{
+			"several calls ending in Rollback committed",
+			[]call{setSyncedTo(block3), setSyncedTo(block4), rollback(block3)},
+			true, block3,
+		},
+		{
+			"several calls rolled back",
+			[]call{setSyncedTo(block3), setSyncedTo(block4), rollback(block3)},
+			false, block2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			db := createManagerDB(t)
+			mgr, err := openManager(t, db)
+			require.NoError(t, err)
+			t.Cleanup(func() { mgr.Close() })
+
+			require.NoError(t, walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+				if err := mgr.SetSyncedTo(ns, &block1); err != nil {
+					return err
+				}
+				return mgr.SetSyncedTo(ns, &block2)
+			}))
+			requireStamp(t, block2, mgr.SyncedTo(), "before the transaction")
+
+			err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+				for _, call := range tc.calls {
+					require.NoError(t, call(mgr, ns))
+
+					// The transaction reads what it wrote from the database, and memory is not yet changed.
+					assert.Equal(t, block2.Height, mgr.SyncedTo().Height, "in memory inside the transaction")
+				}
+				stored, err := FetchSyncedTo(ns)
+				require.NoError(t, err)
+				if tc.commit {
+					requireStamp(t, tc.want, *stored, "in the database inside the transaction")
+					return nil
+				}
+				return errTestRollback
+			})
+			if tc.commit {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, errTestRollback)
+			}
+
+			requireStamp(t, tc.want, mgr.SyncedTo(), "in memory")
+			stored, _ := storedSyncState(t, db)
+			requireStamp(t, tc.want, stored, "in the database")
+		})
+	}
+}
+
+// heldCommitTx is a transaction whose commit callbacks are held back until the test runs them.
+type heldCommitTx struct {
+	walletdb.ReadWriteTx
+	callbacks []func()
+}
+
+func (tx *heldCommitTx) OnCommit(f func()) {
+	tx.callbacks = append(tx.callbacks, f)
+}
+
+// heldCommitBucket is a bucket whose transaction holds its commit callbacks back.
+type heldCommitBucket struct {
+	walletdb.ReadWriteBucket
+	tx *heldCommitTx
+}
+
+func (b heldCommitBucket) Tx() walletdb.ReadWriteTx {
+	return b.tx
+}
+
+// TestSyncStateCommitOrder checks that the manager ends synced to the stamp of the later of two transactions when the
+// commit callbacks of the earlier one run last, as they can: the database lets the next transaction start before the
+// callbacks of the previous one run.
+func TestSyncStateCommitOrder(t *testing.T) {
+	t.Parallel()
+
+	db := createManagerDB(t)
+	mgr, err := openManager(t, db)
+	require.NoError(t, err)
+	t.Cleanup(func() { mgr.Close() })
+
+	block1, block2, block3 := timedBlockAt(1), timedBlockAt(2), timedBlockAt(3)
+
+	var first, second *heldCommitTx
+	require.NoError(t, walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		first, second = &heldCommitTx{ReadWriteTx: tx}, &heldCommitTx{ReadWriteTx: tx}
+
+		// The first transaction moves forward, the second rolls back to a lower block.
+		if err := mgr.SetSyncedTo(heldCommitBucket{ns, first}, &block1); err != nil {
+			return err
+		}
+		if err := mgr.SetSyncedTo(heldCommitBucket{ns, first}, &block3); err != nil {
+			return err
+		}
+		return mgr.Rollback(heldCommitBucket{ns, second}, &block2)
+	}))
+
+	for _, f := range second.callbacks {
+		f()
+	}
+	for _, f := range first.callbacks {
+		f()
+	}
+	requireStamp(t, block2, mgr.SyncedTo(), "in memory")
+	stored, _ := storedSyncState(t, db)
+	requireStamp(t, block2, stored, "in the database")
 }

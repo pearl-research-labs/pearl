@@ -192,8 +192,11 @@ func (w *Wallet) handleChainNotifications() {
 			case *chain.RescanFinished:
 				err = catchUpHashes(w, chainClient, n.Height)
 				notificationName = "rescan finished"
-				w.SetChainSynced(true)
-				log.Infof("Finished rescan (synced to block %s, height %d)", n.Hash, n.Height)
+				// The wallet is synced only if the hashes up to the rescanned height were recorded.
+				if err == nil {
+					w.SetChainSynced(true)
+					log.Infof("Finished rescan (synced to block %s, height %d)", n.Hash, n.Height)
+				}
 
 				go w.resendUnminedTxsAfterRescan()
 			}

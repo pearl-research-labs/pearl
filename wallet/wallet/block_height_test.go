@@ -73,9 +73,9 @@ func TestV115BlockHeight(t *testing.T) {
 }
 
 // TestV115ListSinceBlockSyncBlock pins that ListSinceBlock returns the sync block of the database transaction it
-// lists the transactions with. While a transaction that advances the sync height is uncommitted, the manager already
-// answers the new height from memory, and ListSinceBlock still returns the block the listing was read at. It does not
-// run in parallel, since it sets the package-level key scopes.
+// lists the transactions with: the committed block while a transaction that advances the sync height is
+// uncommitted, and the new block once it has committed, also before its commit callbacks have moved the manager's
+// in-memory block. It does not run in parallel, since it sets the package-level key scopes.
 func TestV115ListSinceBlockSyncBlock(t *testing.T) {
 	useSimnetKeyScopes(t)
 	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), defaultDBTimeout)
@@ -92,11 +92,14 @@ func TestV115ListSinceBlockSyncBlock(t *testing.T) {
 	require.Equal(t, committed.Hash, syncBlock.Hash)
 
 	next := waddrmgr.BlockStamp{Height: v115SyncedHeight + 1, Hash: chainhash.Hash{0xcc}, Timestamp: committed.Timestamp}
+	held := &heldCommitTx{}
 	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		if err := w.Manager.SetSyncedTo(tx.ReadWriteBucket(waddrmgrNamespaceKey), &next); err != nil {
+		held.ReadWriteTx = tx
+		ns := heldCommitBucket{tx.ReadWriteBucket(waddrmgrNamespaceKey), held}
+		if err := w.Manager.SetSyncedTo(ns, &next); err != nil {
 			return err
 		}
-		require.Equal(t, next.Height, w.Manager.SyncedTo().Height)
+		require.Equal(t, committed.Height, w.Manager.SyncedTo().Height)
 
 		during, syncBlock, err := w.ListSinceBlock(0, -1)
 		require.NoError(t, err)
@@ -106,6 +109,7 @@ func TestV115ListSinceBlockSyncBlock(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
+	require.Equal(t, committed.Height, w.Manager.SyncedTo().Height)
 
 	after, syncBlock, err := w.ListSinceBlock(0, -1)
 	require.NoError(t, err)
@@ -115,4 +119,9 @@ func TestV115ListSinceBlockSyncBlock(t *testing.T) {
 	for i := range after {
 		require.Equal(t, before[i].Confirmations+1, after[i].Confirmations)
 	}
+
+	for _, f := range held.callbacks {
+		f()
+	}
+	require.Equal(t, next.Height, w.Manager.SyncedTo().Height)
 }

@@ -7,7 +7,6 @@ package wallet
 import (
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -418,8 +417,8 @@ func TestOwnedUnspentAgree(t *testing.T) {
 }
 
 // TestOwnedUnspentCommittedSyncHeight checks that every entry point counts confirmations from the sync height of its
-// own database transaction. A write transaction that advanced the sync height and then failed leaves the manager's
-// in-memory height ahead of the database.
+// own database transaction. A committed transaction that lowers the sync height, as one that disconnects a block
+// does, leaves the manager's in-memory height ahead of the database until its commit callbacks run.
 func TestOwnedUnspentCommittedSyncHeight(t *testing.T) {
 	t.Parallel()
 
@@ -429,16 +428,10 @@ func TestOwnedUnspentCommittedSyncHeight(t *testing.T) {
 		want[minconf] = f.view(t, minconf)
 	}
 
-	errAbort := errors.New("abort")
-	next := waddrmgr.BlockStamp{Height: unspentFixtureSynced + 1, Hash: blockHashAt(unspentFixtureSynced + 1)}
-	err := walletdb.Update(f.w.db, func(tx walletdb.ReadWriteTx) error {
-		if err := f.w.Manager.SetSyncedTo(tx.ReadWriteBucket(waddrmgrNamespaceKey), &next); err != nil {
-			return err
-		}
-		return errAbort
-	})
-	require.ErrorIs(t, err, errAbort)
-	require.Equal(t, next.Height, f.w.Manager.SyncedTo().Height, "the failed write no longer leaves memory ahead")
+	synced := f.w.Manager.SyncedTo()
+	setSyncedTip(t, f.w, unspentFixtureSynced+1)
+	setSyncedToHeld(t, f.w, synced)
+	require.Equal(t, int32(unspentFixtureSynced+1), f.w.Manager.SyncedTo().Height, "memory is ahead of the database")
 
 	for _, minconf := range unspentMinConfs {
 		t.Run(fmt.Sprintf("minconf %d", minconf), func(t *testing.T) {

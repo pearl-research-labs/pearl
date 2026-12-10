@@ -5,7 +5,6 @@
 package wallet
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"testing"
@@ -531,9 +530,8 @@ func TestCreateTxMakesNoChainBackendCalls(t *testing.T) {
 }
 
 // TestCreateTxCountsFromCommittedSyncHeight checks that coin selection counts confirmations from the sync height of
-// its own database transaction. A write transaction that advanced the sync height and then failed leaves the
-// manager's in-memory height ahead of the database, and the outputs that transaction would have recorded are not in
-// the database either.
+// its own database transaction. A committed transaction that lowers the sync height, as one that disconnects a block
+// does, leaves the manager's in-memory height ahead of the database until its commit callbacks run.
 func TestCreateTxCountsFromCommittedSyncHeight(t *testing.T) {
 	t.Parallel()
 
@@ -546,18 +544,12 @@ func TestCreateTxCountsFromCommittedSyncHeight(t *testing.T) {
 	setSyncedTip(t, w, synced)
 	addCredit(t, w, synced, false, 100_000)
 
-	errAbort := errors.New("abort")
-	next := waddrmgr.BlockStamp{Height: synced + 1, Hash: blockHashAt(synced + 1)}
-	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		if err := w.Manager.SetSyncedTo(tx.ReadWriteBucket(waddrmgrNamespaceKey), &next); err != nil {
-			return err
-		}
-		return errAbort
-	})
-	require.ErrorIs(t, err, errAbort)
-	require.Equal(t, next.Height, w.Manager.SyncedTo().Height, "the failed write no longer leaves memory ahead")
+	stamp := w.Manager.SyncedTo()
+	setSyncedTip(t, w, synced+1)
+	setSyncedToHeld(t, w, stamp)
+	require.Equal(t, int32(synced+1), w.Manager.SyncedTo().Height, "memory is ahead of the database")
 
 	require.Empty(t, eligibleOutPoints(t, w, minconf))
-	_, err = createTxInputs(t, w, 10_000, minconf)
+	_, err := createTxInputs(t, w, 10_000, minconf)
 	requireInsufficientFunds(t, err)
 }

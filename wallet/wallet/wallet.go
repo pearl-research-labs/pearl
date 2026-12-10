@@ -842,10 +842,6 @@ func (w *Wallet) recovery(chainClient chain.Interface, birthdayBlock *waddrmgr.B
 					return err
 				}
 
-				// TODO: Any error here will roll back this
-				// entire tx. This may cause the in memory sync
-				// point to become desyncronized. Refactor so
-				// that this cannot happen.
 				for _, block := range blocks {
 					err := w.Manager.SetSyncedTo(ns, block)
 					if err != nil {
@@ -1412,8 +1408,7 @@ type ownedOutput struct {
 //
 // Confirmations are counted from the sync height stored in dbtx, which is the height the unspent outputs were recorded
 // at. They are not counted from the chain backend's tip, which is ahead of the wallet while it catches up, nor from the
-// manager's in-memory height, which can be ahead of the database: a write transaction that advances it updates memory
-// before it commits, and does not undo that if it fails.
+// manager's in-memory height, which moves when a write transaction commits and so need not be the height dbtx holds.
 func (w *Wallet) ownedUnspent(dbtx walletdb.ReadTx) ([]ownedOutput, error) {
 	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
 	syncedTo, err := waddrmgr.FetchSyncedTo(addrmgrNs)
@@ -1822,10 +1817,10 @@ func addressAccount(addrMgr *waddrmgr.Manager, ns walletdb.ReadBucket, addr btcu
 // wallet is synced to. If the block is -1 then all transactions are included. This is intended to be used for
 // listsinceblock RPC replies.
 //
-// The sync block is read from the database transaction that lists the transactions, not from memory, where it is
-// ahead of the database while the transaction that records a batch of recovered blocks is uncommitted. Every
-// transaction the wallet has in a block up to the returned sync block is therefore in the list, and a caller can use
-// that block to tell a later request where to continue.
+// The sync block is read from the database transaction that lists the transactions, not from memory, which moves when
+// a write transaction commits and so need not be the block this transaction holds. Every transaction the wallet has in
+// a block up to the returned sync block is therefore in the list, and a caller can use that block to tell a later
+// request where to continue.
 func (w *Wallet) ListSinceBlock(start, end int32) ([]btcjson.ListTransactionsResult, *waddrmgr.BlockStamp, error) {
 	entries := []btcjson.ListTransactionsResult{}
 	var syncBlock *waddrmgr.BlockStamp

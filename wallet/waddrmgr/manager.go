@@ -212,14 +212,19 @@ type Manager struct {
 	// scopedManager is the manager of the BIP0086 key scope, the only scope the manager loads.
 	scopedManager *ScopedKeyManager
 
-	// syncStateMtx guards startBlock and syncedTo.
+	// syncStateMtx guards startBlock, syncedTo and the sequence numbers of its writes.
 	syncStateMtx sync.RWMutex
 
 	// startBlock is the first block that can be safely used to start a rescan.
 	startBlock BlockStamp
 
-	// syncedTo is the current block the addresses in the manager are known to be synced against.
+	// syncedTo is the current block the addresses in the manager are known to be synced against, as of the last
+	// committed transaction that set it.
 	syncedTo BlockStamp
+
+	// syncedToSeq numbers the writes of the synced-to block, and syncedToCommittedSeq is the number of the write
+	// syncedTo holds.
+	syncedToSeq, syncedToCommittedSeq uint64
 
 	birthday    time.Time
 	locked      atomic.Bool
