@@ -29,9 +29,7 @@ type scanTestStore struct {
 func newScanTestStore(t *testing.T) *scanTestStore {
 	t.Helper()
 
-	s, db, err := testStore(t)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	s, db := testStore(t)
 
 	return &scanTestStore{store: s, db: db, recs: make(map[string]*TxRecord)}
 }

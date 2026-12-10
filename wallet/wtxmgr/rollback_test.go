@@ -53,9 +53,7 @@ type rollbackChainCredit struct {
 func newRollbackChain(t *testing.T) *rollbackChain {
 	t.Helper()
 
-	s, db, err := testStore(t)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	s, db := testStore(t)
 
 	chain := &rollbackChain{
 		store:  s,
@@ -452,9 +450,7 @@ func (l largeChain) hasU(h int32) bool { return h%3 == 1 && h > l.n-60 && h <= l
 func (l largeChain) build(t *testing.T) *rollbackChain {
 	t.Helper()
 
-	s, db, err := testStore(t)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	s, db := testStore(t)
 
 	chain := &rollbackChain{
 		store:  s,
@@ -490,7 +486,7 @@ func (l largeChain) build(t *testing.T) *rollbackChain {
 	}
 	chain.mine(t, 0)
 
-	err = walletdb.Update(db, func(dbtx walletdb.ReadWriteTx) error {
+	err := walletdb.Update(db, func(dbtx walletdb.ReadWriteTx) error {
 		ns := dbtx.ReadWriteBucket(namespaceKey)
 		for h := int32(1); h <= l.n; h++ {
 			if !l.hasU(h) {

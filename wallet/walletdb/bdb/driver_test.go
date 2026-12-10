@@ -7,12 +7,12 @@ package bdb_test
 import (
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"testing"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -28,185 +28,70 @@ const (
 func TestCreateOpenFail(t *testing.T) {
 	// Ensure that attempting to open a database that doesn't exist returns
 	// the expected error.
-	wantErr := walletdb.ErrDbDoesNotExist
-	if _, err := walletdb.Open(
-		dbType, "noexist.db", true, defaultDBTimeout, false,
-	); err != wantErr {
+	_, err := walletdb.Open(dbType, "noexist.db", true, defaultDBTimeout, false)
+	require.ErrorIs(t, err, walletdb.ErrDbDoesNotExist)
 
-		t.Errorf("Open: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
+	// The driver's argument errors have no error value of their own, so their texts are checked.
+	argTests := []struct {
+		name string
+		args []any
+		want string
+	}{
+		{
+			name: "wrong number of arguments",
+			args: []any{1, 2, 3, 4, 5},
+			want: "invalid arguments to bdb.%s -- expected database path, no-freelist-sync, timeout option " +
+				"and read-only flag",
+		},
+		{
+			name: "path not a string",
+			args: []any{1, true, defaultDBTimeout, false},
+			want: "first argument to bdb.%s is invalid -- expected database path string",
+		},
+		{
+			name: "no-freelist-sync not a bool",
+			args: []any{"noexist.db", 1, defaultDBTimeout, false},
+			want: "second argument to bdb.%s is invalid -- expected no-freelist-sync bool",
+		},
+		{
+			name: "timeout not a duration",
+			args: []any{"noexist.db", true, 1, false},
+			want: "third argument to bdb.%s is invalid -- expected timeout time.Duration",
+		},
+		{
+			name: "read-only not a bool",
+			args: []any{"noexist.db", true, defaultDBTimeout, 1},
+			want: "fourth argument to bdb.%s is invalid -- expected read-only bool",
+		},
 	}
+	for _, tc := range argTests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := walletdb.Open(dbType, tc.args...)
+			require.EqualError(t, err, fmt.Sprintf(tc.want, "Open"))
 
-	// Ensure that attempting to open a database with the wrong number of
-	// parameters returns the expected error.
-	wantErr = fmt.Errorf("invalid arguments to %s.Open -- expected "+
-		"database path, no-freelist-sync, timeout option and "+
-		"read-only flag", dbType)
-	if _, err := walletdb.Open(
-		dbType, 1, 2, 3, 4, 5,
-	); err.Error() != wantErr.Error() {
-
-		t.Errorf("Open: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
-	}
-
-	// Ensure that attempting to open a database with an invalid type for
-	// the first parameter returns the expected error.
-	wantErr = fmt.Errorf("first argument to %s.Open is invalid -- "+
-		"expected database path string", dbType)
-	if _, err := walletdb.Open(
-		dbType, 1, true, defaultDBTimeout, false,
-	); err.Error() != wantErr.Error() {
-
-		t.Errorf("Open: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
-	}
-
-	// Ensure that attempting to open a database with an invalid type for
-	// the second parameter returns the expected error.
-	wantErr = fmt.Errorf("second argument to %s.Open is invalid -- "+
-		"expected no-freelist-sync bool", dbType)
-	if _, err := walletdb.Open(
-		dbType, "noexist.db", 1, defaultDBTimeout, false,
-	); err.Error() != wantErr.Error() {
-
-		t.Errorf("Open: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
-	}
-
-	// Ensure that attempting to open a database with an invalid type for
-	// the third parameter returns the expected error.
-	wantErr = fmt.Errorf("third argument to %s.Open is invalid -- "+
-		"expected timeout time.Duration", dbType)
-	if _, err := walletdb.Open(
-		dbType, "noexist.db", true, 1, false,
-	); err.Error() != wantErr.Error() {
-
-		t.Errorf("Open: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
-	}
-
-	// Ensure that attempting to open a database with an invalid type for
-	// the forth parameter returns the expected error.
-	wantErr = fmt.Errorf("fourth argument to %s.Open is invalid -- "+
-		"expected read-only bool", dbType)
-	if _, err := walletdb.Open(
-		dbType, "noexist.db", true, defaultDBTimeout, 1,
-	); err.Error() != wantErr.Error() {
-
-		t.Errorf("Open: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
-	}
-
-	// Ensure that attempting to create a database with the wrong number of
-	// parameters returns the expected error.
-	wantErr = fmt.Errorf("invalid arguments to %s.Create -- expected "+
-		"database path, no-freelist-sync, timeout option and "+
-		"read-only flag", dbType)
-	if _, err := walletdb.Create(
-		dbType, 1, 2, 3, 4, 5,
-	); err.Error() != wantErr.Error() {
-
-		t.Errorf("Create: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
-	}
-
-	// Ensure that attempting to create a database with an invalid type for
-	// the first parameter returns the expected error.
-	wantErr = fmt.Errorf("first argument to %s.Create is invalid -- "+
-		"expected database path string", dbType)
-	if _, err := walletdb.Create(
-		dbType, 1, true, defaultDBTimeout, false,
-	); err.Error() != wantErr.Error() {
-
-		t.Errorf("Create: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
-	}
-
-	// Ensure that attempting to create a database with an invalid type for
-	// the second parameter returns the expected error.
-	wantErr = fmt.Errorf("second argument to %s.Create is invalid -- "+
-		"expected no-freelist-sync bool", dbType)
-	if _, err := walletdb.Create(
-		dbType, "noexist.db", 1, defaultDBTimeout, false,
-	); err.Error() != wantErr.Error() {
-
-		t.Errorf("Create: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
-	}
-
-	// Ensure that attempting to create a database with an invalid type for
-	// the third parameter returns the expected error.
-	wantErr = fmt.Errorf("third argument to %s.Create is invalid -- "+
-		"expected timeout time.Duration", dbType)
-	if _, err := walletdb.Create(
-		dbType, "noexist.db", true, 1, false,
-	); err.Error() != wantErr.Error() {
-
-		t.Errorf("Create: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
-	}
-
-	// Ensure that attempting to open a database with an invalid type for
-	// the forth parameter returns the expected error.
-	wantErr = fmt.Errorf("fourth argument to %s.Create is invalid -- "+
-		"expected read-only bool", dbType)
-	if _, err := walletdb.Create(
-		dbType, "noexist.db", true, defaultDBTimeout, 1,
-	); err.Error() != wantErr.Error() {
-
-		t.Errorf("Open: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
+			_, err = walletdb.Create(dbType, tc.args...)
+			require.EqualError(t, err, fmt.Sprintf(tc.want, "Create"))
+		})
 	}
 
 	// Ensure operations against a closed database return the expected
 	// error.
-	tempDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "db")
+	db, err := walletdb.Create(dbType, dbPath, true, defaultDBTimeout, false)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
 
-	dbPath := filepath.Join(tempDir, "db")
-	db, err := walletdb.Create(
-		dbType, dbPath, true, defaultDBTimeout, false,
-	)
-	if err != nil {
-		t.Errorf("Create: unexpected error: %v", err)
-		return
-	}
-	db.Close()
-
-	wantErr = walletdb.ErrDbNotOpen
-	if _, err := db.BeginReadTx(); err != wantErr {
-		t.Errorf("Namespace: did not receive expected error - got %v, "+
-			"want %v", err, wantErr)
-		return
-	}
+	_, err = db.BeginReadTx()
+	require.ErrorIs(t, err, walletdb.ErrDbNotOpen)
 }
 
 // TestPersistence ensures that values stored are still valid after closing and
 // reopening the database.
 func TestPersistence(t *testing.T) {
 	// Create a new database to run tests against.
-	tempDir := t.TempDir()
-
-	dbPath := filepath.Join(tempDir, "db")
-	db, err := walletdb.Create(
-		dbType, dbPath, true, defaultDBTimeout, false,
-	)
-	if err != nil {
-		t.Errorf("Failed to create test database (%s) %v", dbType, err)
-		return
-	}
-	defer db.Close()
+	dbPath := filepath.Join(t.TempDir(), "db")
+	db, err := walletdb.Create(dbType, dbPath, true, defaultDBTimeout, false)
+	require.NoError(t, err)
 
 	// Create a namespace and put some values into it so they can be tested
 	// for existence on re-open.
@@ -218,55 +103,33 @@ func TestPersistence(t *testing.T) {
 	ns1Key := []byte("ns1")
 	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns1, err := tx.CreateTopLevelBucket(ns1Key)
-		if err != nil {
-			return err
-		}
+		require.NoError(t, err)
 
 		for k, v := range storeValues {
-			if err := ns1.Put([]byte(k), []byte(v)); err != nil {
-				return fmt.Errorf("Put: unexpected error: %w", err)
-			}
+			require.NoError(t, ns1.Put([]byte(k), []byte(v)), "Put(%q)", k)
 		}
 
 		return nil
 	})
-	if err != nil {
-		t.Errorf("ns1 Update: unexpected error: %v", err)
-		return
-	}
+	require.NoError(t, err)
 
 	// Close and reopen the database to ensure the values persist.
-	db.Close()
-	db, err = walletdb.Open(
-		dbType, dbPath, true, defaultDBTimeout, false,
-	)
-	if err != nil {
-		t.Errorf("Failed to open test database (%s) %v", dbType, err)
-		return
-	}
-	defer db.Close()
+	require.NoError(t, db.Close())
+	db, err = walletdb.Open(dbType, dbPath, true, defaultDBTimeout, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
 
-	// Ensure the values previously stored in the 3rd namespace still exist
+	// Ensure the values previously stored in the namespace still exist
 	// and are correct.
 	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
 		ns1 := tx.ReadBucket(ns1Key)
-		if ns1 == nil {
-			return fmt.Errorf("ReadTx.ReadBucket: unexpected nil root bucket")
-		}
+		require.NotNil(t, ns1, "root bucket")
 
 		for k, v := range storeValues {
-			gotVal := ns1.Get([]byte(k))
-			if !reflect.DeepEqual(gotVal, []byte(v)) {
-				return fmt.Errorf("Get: key '%s' does not "+
-					"match expected value - got %s, want %s",
-					k, gotVal, v)
-			}
+			require.Equal(t, []byte(v), ns1.Get([]byte(k)), "Get(%q)", k)
 		}
 
 		return nil
 	})
-	if err != nil {
-		t.Errorf("ns1 View: unexpected error: %v", err)
-		return
-	}
+	require.NoError(t, err)
 }

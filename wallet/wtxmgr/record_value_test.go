@@ -139,7 +139,7 @@ func requireTxDetails(t *testing.T, s *Store, db walletdb.DB, tx *wire.MsgTx, re
 		require.NotNil(t, details)
 		require.Equal(t, txid, details.Hash)
 		require.Equal(t, received, details.Received)
-		require.NoError(t, equalTxs(&details.MsgTx, tx))
+		requireSameTx(t, tx, &details.MsgTx)
 		require.Equal(t, tx.WitnessHash(), details.MsgTx.WitnessHash())
 
 		return nil
@@ -207,9 +207,7 @@ func TestTxRecordStoredValue(t *testing.T) {
 			require.NoError(t, err)
 
 			t.Run("unmined", func(t *testing.T) {
-				s, db, err := testStore(t)
-				require.NoError(t, err)
-				t.Cleanup(func() { require.NoError(t, db.Close()) })
+				s, db := testStore(t)
 
 				insertTx(t, s, db, rec, nil)
 				unmined, _ := storedRecordValues(t, db, &txid, nil)
@@ -218,9 +216,7 @@ func TestTxRecordStoredValue(t *testing.T) {
 			})
 
 			t.Run("mined", func(t *testing.T) {
-				s, db, err := testStore(t)
-				require.NoError(t, err)
-				t.Cleanup(func() { require.NoError(t, db.Close()) })
+				s, db := testStore(t)
 
 				block := makeBlockMeta(100)
 				insertTx(t, s, db, rec, &block)
@@ -260,9 +256,7 @@ func TestTxRecordKeyedByTxid(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			s, db, err := testStore(t)
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			s, db := testStore(t)
 
 			insertTx(t, s, db, rec, tc.block)
 
@@ -293,9 +287,7 @@ func TestTxRecordValueSurvivesMoves(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			s, db, err := testStore(t)
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			s, db := testStore(t)
 
 			tx := tc.tx(t)
 			txid := tx.TxHash()

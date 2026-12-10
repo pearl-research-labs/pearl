@@ -47,11 +47,9 @@ func TestStoreVersion(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, db, err := testStore(t)
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			_, db := testStore(t)
 
-			err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 				ns := tx.ReadWriteBucket(namespaceKey)
 				require.Equal(t, []byte{0, 0, 0, 1}, ns.Get(rootVersion), "version written by Create")
 				if tc.version == nil {
