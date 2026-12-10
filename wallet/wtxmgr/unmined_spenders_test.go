@@ -99,7 +99,23 @@ func steps(parts ...[]spenderStep) []spenderStep {
 	return all
 }
 
-// insert inserts each step in order through InsertTx and AddCredit.
+// insertUnminedKeepingConflicts records rec unmined as releases before the store removed conflicting unmined
+// transactions did: it keeps every unmined transaction that spends an output rec spends. Stores those releases wrote
+// can hold such conflicts, and the removal paths must still handle them.
+func insertUnminedKeepingConflicts(t *testing.T, ns walletdb.ReadWriteBucket, rec *TxRecord) {
+	t.Helper()
+
+	v, err := valueTxRecord(rec)
+	require.NoError(t, err)
+	require.NoError(t, putRawUnmined(ns, rec.Hash[:], v))
+	for _, in := range rec.MsgTx.TxIn {
+		op := &in.PreviousOutPoint
+		require.NoError(t, putRawUnminedInput(ns, canonicalOutPoint(&op.Hash, op.Index), rec.Hash[:]))
+	}
+}
+
+// insert inserts each step in order through InsertTx and AddCredit. An unmined step is recorded with
+// insertUnminedKeepingConflicts instead of InsertTx, so a step may conflict with an earlier one.
 func (w *spenderWorld) insert(t *testing.T, s *scanTestStore, steps []spenderStep) {
 	t.Helper()
 
@@ -110,7 +126,11 @@ func (w *spenderWorld) insert(t *testing.T, s *scanTestStore, steps []spenderSte
 				block = w.block(st.height)
 			}
 			rec := w.recs[st.name]
-			require.NoError(t, s.store.InsertTx(ns, rec, block), st.name)
+			if block == nil {
+				insertUnminedKeepingConflicts(t, ns, rec)
+			} else {
+				require.NoError(t, s.store.InsertTx(ns, rec, block), st.name)
+			}
 			for _, i := range w.txs[st.name].credits {
 				require.NoError(t, s.store.AddCredit(ns, rec, block, i, false), st.name)
 			}
@@ -332,7 +352,7 @@ func TestMinedDoubleSpendRemovesSpenders(t *testing.T) {
 			wantAfter:    []string{"C", "D", "GK", "K", "S"},
 		},
 		{
-			// Inserting X unmined while C spends the same outpoint keeps both; mining X then removes C's chain.
+			// An older release kept X and C, which spend the same outpoint, both unmined; mining X removes C's chain.
 			name:        "unmined double spend that is then mined",
 			setup:       steps(chain, unmined("X")),
 			wantUnmined: []string{"C", "D", "GK", "K", "S", "X"},
@@ -356,6 +376,129 @@ func TestMinedDoubleSpendRemovesSpenders(t *testing.T) {
 			corrupt:   "D",
 		},
 	})
+}
+
+// TestUnminedDoubleSpendRemovesSpenders pins that inserting an unmined transaction removes what inserting it mined
+// removes: every unmined transaction that spends one of its inputs, with every unmined transaction that spends their
+// outputs, directly or further down. Each removal is checked on both paths.
+func TestUnminedDoubleSpendRemovesSpenders(t *testing.T) {
+	t.Parallel()
+
+	w := newSpenderWorld()
+	w.add(t, "F", spendOutput(&chainhash.Hash{0x99}, 0, 10e8, 20e8, 30e8), []uint32{0, 1, 2}, nil)
+	// C, D, K, S and GK are the chain of TestMinedDoubleSpendRemovesSpenders; D and GK conflict with C and S, as an
+	// older release could store them.
+	w.add(t, "C", spendOutput(w.hash("F"), 0, 4e8, 5e8), []uint32{0}, []uint32{1})
+	w.add(t, "D", spendOutputs([]wire.OutPoint{w.out("F", 0), w.out("C", 0)}, 8e8), []uint32{0}, nil)
+	w.add(t, "K", spendOutput(w.hash("C"), 1, 4e8), []uint32{0}, nil)
+	w.add(t, "S", spendOutput(w.hash("F"), 1, 19e8), nil, []uint32{0})
+	w.add(t, "GK", spendOutputs([]wire.OutPoint{w.out("K", 0), w.out("F", 1)}, 3e8), []uint32{0}, nil)
+	w.add(t, "M", spendOutput(w.hash("F"), 0, 9e8), []uint32{0}, nil)
+	w.add(t, "T", spendOutput(w.hash("F"), 2, 29e8), []uint32{0}, nil)
+	w.add(t, "N", spendOutputs([]wire.OutPoint{w.out("F", 2), w.out("C", 0)}, 2e8), []uint32{0}, nil)
+	// A1, A2 and A3 each spend F:2: a payment replaced twice.
+	w.add(t, "A1", spendOutput(w.hash("F"), 2, 28e8), []uint32{0}, nil)
+	w.add(t, "A2", spendOutput(w.hash("F"), 2, 27e8), []uint32{0}, nil)
+	w.add(t, "A3", spendOutput(w.hash("F"), 2, 26e8), []uint32{0}, nil)
+	// E1 spends H:0 and E1c spends E1:0; E2 spends H:1 and E3 spends H:2. Z spends H:0 and H:1, so it conflicts
+	// with E1 and with E2. Y spends E1:1 and E2:0, outputs no other transaction spends.
+	w.add(t, "H", spendOutput(&chainhash.Hash{0x97}, 0, 10e8, 20e8, 30e8), []uint32{0, 1, 2}, nil)
+	w.add(t, "E1", spendOutput(w.hash("H"), 0, 4e8, 5e8), []uint32{0, 1}, nil)
+	w.add(t, "E1c", spendOutput(w.hash("E1"), 0, 3e8), []uint32{0}, nil)
+	w.add(t, "E2", spendOutput(w.hash("H"), 1, 19e8), []uint32{0}, nil)
+	w.add(t, "E3", spendOutput(w.hash("H"), 2, 29e8), []uint32{0}, nil)
+	w.add(t, "Z", spendOutputs([]wire.OutPoint{w.out("H", 0), w.out("H", 1)}, 29e8), []uint32{0}, nil)
+	w.add(t, "Y", spendOutputs([]wire.OutPoint{w.out("E1", 1), w.out("E2", 0)}, 23e8), []uint32{0}, nil)
+
+	// insert returns an act that records the named transactions in order, mined at height, or unmined through
+	// InsertTx if height is -1, with their credits.
+	insert := func(height int32, names ...string) func(ns walletdb.ReadWriteBucket, s *Store) error {
+		return func(ns walletdb.ReadWriteBucket, s *Store) error {
+			var block *BlockMeta
+			if height != -1 {
+				block = w.block(height)
+			}
+			for _, name := range names {
+				if err := s.InsertTx(ns, w.recs[name], block); err != nil {
+					return err
+				}
+				for _, i := range w.txs[name].credits {
+					if err := s.AddCredit(ns, w.recs[name], block, i, false); err != nil {
+						return err
+					}
+				}
+				for _, i := range w.txs[name].change {
+					if err := s.AddCredit(ns, w.recs[name], block, i, true); err != nil {
+						return err
+					}
+				}
+			}
+
+			return nil
+		}
+	}
+	chain := steps([]spenderStep{{"F", 100}}, unmined("C", "D", "K", "S", "GK"))
+	family := steps([]spenderStep{{"H", 100}}, unmined("E1", "E1c", "E2", "E3"))
+
+	// both returns the case of inserting tx unmined and the case of inserting it mined at 101, from setup, which
+	// mines its first step at 100. Both must leave the unmined transactions kept, and tx.
+	both := func(name string, setup []spenderStep, wantUnmined []string, tx string, kept []string,
+		corrupt string) []spenderCase {
+
+		sorted := append([]string(nil), kept...)
+		sort.Strings(sorted)
+		withTx := append(append([]string{}, kept...), tx)
+		sort.Strings(withTx)
+		return []spenderCase{
+			{
+				name: "unmined: " + name, setup: setup, wantUnmined: wantUnmined,
+				act:       insert(-1, tx),
+				want:      steps(setup[:1], unmined(kept...), unmined(tx)),
+				wantAfter: withTx, corrupt: corrupt,
+			},
+			{
+				name: "mined: " + name, setup: setup, wantUnmined: wantUnmined,
+				act:       insert(101, tx),
+				want:      steps(setup[:1], unmined(kept...), []spenderStep{{tx, 101}}),
+				wantAfter: sorted, corrupt: corrupt,
+			},
+		}
+	}
+
+	chainNames := []string{"C", "D", "GK", "K", "S"}
+	var tests []spenderCase
+	tests = append(tests, both("chain with a child, a grandchild and a repeated spender", chain, chainNames, "M",
+		[]string{"S"}, "C")...)
+	tests = append(tests, both("spending an outpoint no unmined transaction spends", chain, chainNames, "T",
+		[]string{"C", "D", "K", "S", "GK"}, "")...)
+	tests = append(tests, both("spending an output of an unmined transaction", chain, chainNames, "N",
+		[]string{"C", "K", "S", "GK"}, "D")...)
+	tests = append(tests, both("conflicting with two earlier transactions, one with a child",
+		family, []string{"E1", "E1c", "E2", "E3"}, "Z", []string{"E3"}, "E1c")...)
+	tests = append(tests, both("three conflicting transactions", steps(chain[:1], unmined("A1", "A2")),
+		[]string{"A1", "A2"}, "A3", nil, "A1")...)
+	tests = append(tests,
+		spenderCase{
+			// Each insertion replaces the one before it.
+			name:        "unmined: a payment replaced twice",
+			setup:       chain[:1],
+			wantUnmined: nil,
+			act:         insert(-1, "A1", "A2", "A3"),
+			want:        steps(chain[:1], unmined("A3")),
+			wantAfter:   []string{"A3"},
+		},
+		spenderCase{
+			name:         "unmined: spending outputs of two earlier transactions",
+			setup:        family,
+			wantUnmined:  []string{"E1", "E1c", "E2", "E3"},
+			wantSpenders: map[wire.OutPoint][]string{w.out("E1", 1): nil, w.out("E2", 0): nil},
+			act:          insert(-1, "Y"),
+			want:         steps(family, unmined("Y")),
+			wantAfter:    []string{"E1", "E1c", "E2", "E3", "Y"},
+		},
+	)
+
+	runSpenderCases(t, w, tests)
 }
 
 // TestRollbackRemovesCoinbaseSpenders pins that a rollback that removes a coinbase removes every unmined

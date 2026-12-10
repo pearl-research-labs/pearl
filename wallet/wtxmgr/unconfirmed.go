@@ -36,6 +36,12 @@ func (s *Store) insertMemPoolTx(ns walletdb.ReadWriteBucket, rec *TxRecord) erro
 		}
 	}
 
+	// The backend only reports an unmined transaction it accepted, which replaced every one spending an output it
+	// spends. Remove those and their spend chains, as insertMinedTx does for a mined transaction.
+	if err := s.removeDoubleSpends(ns, rec); err != nil {
+		return err
+	}
+
 	log.Infof("Inserting unconfirmed transaction %v", rec.Hash)
 	v, err := valueTxRecord(rec)
 	if err != nil {

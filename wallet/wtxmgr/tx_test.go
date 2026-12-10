@@ -789,14 +789,14 @@ func TestOutputsAfterRemoveDoubleSpend(t *testing.T) {
 	})
 
 	// We'll create three spending transactions for the same output and add
-	// them to the store.
+	// them to the store, keeping all three as an older release did.
 	const numSpendRecs = 3
 	spendRecs := make([]*TxRecord, 0, numSpendRecs)
 	for i := 0; i < numSpendRecs; i++ {
 		amt := int64((i + 1) * 1e7)
 		spendRec := txRecord(t, spendOutput(&cbRec.Hash, 0, amt), time.Now())
 		commitDBTx(t, db, func(ns walletdb.ReadWriteBucket) {
-			require.NoError(t, store.InsertTx(ns, spendRec, nil))
+			insertUnminedKeepingConflicts(t, ns, spendRec)
 			require.NoError(t, store.AddCredit(ns, spendRec, nil, 0, false))
 		})
 
@@ -837,8 +837,8 @@ func TestOutputsAfterRemoveDoubleSpend(t *testing.T) {
 	checkOutputs(spendRecs...)
 }
 
-// TestInsertMempoolDoubleSpendTx ensures that when a double spend occurs and both spending transactions are present
-// in the mempool, if either one of them confirms, then the other one is removed from the wallet's store.
+// TestInsertMempoolDoubleSpendTx ensures that when a double spend occurs, the second unmined spend replaces the first,
+// and that whichever of them confirms, the other one is gone from the wallet's store.
 func TestInsertMempoolDoubleSpendTx(t *testing.T) {
 	t.Parallel()
 
@@ -884,10 +884,12 @@ func TestInsertMempoolDoubleSpendTx(t *testing.T) {
 				})
 			}
 
-			// Ensure that both spends are found within the unconfirmed transactions
-			// in the wallet's store.
+			// Only the second spend, which replaced the first, is left within the
+			// unconfirmed transactions in the wallet's store.
 			commitDBTx(t, db, func(ns walletdb.ReadWriteBucket) {
-				require.Len(t, unminedHashes(t, store, ns), 2, "unmined transactions")
+				require.Equal(t, []chainhash.Hash{secondSpendRec.Hash}, unminedHashes(t, store, ns))
+				require.Equal(t, []wire.OutPoint{{Hash: secondSpendRec.Hash, Index: 0}},
+					unspentOutPoints(t, store, ns))
 			})
 
 			// Then, we'll confirm either the first or second spend, depending on
@@ -952,8 +954,8 @@ func TestInsertConfirmedDoubleSpendTx(t *testing.T) {
 	insertCredit(cbRec1, &b100)
 
 	// Then, we'll create three spends from the same coinbase output. The
-	// first two will remain unconfirmed, while the last should confirm and
-	// remove the remaining unconfirmed from the wallet's store.
+	// second replaces the first, while the last should confirm and remove
+	// the remaining unconfirmed from the wallet's store.
 	insertCredit(txRecord(t, spendOutput(&cbRec1.Hash, 0, 5e7), time.Now()), nil)
 	insertCredit(txRecord(t, spendOutput(&cbRec1.Hash, 0, 4e7), time.Now()), nil)
 
@@ -963,10 +965,10 @@ func TestInsertConfirmedDoubleSpendTx(t *testing.T) {
 	insertCredit(cbRec2, &b100)
 	insertCredit(txRecord(t, spendOutput(&cbRec2.Hash, 0, 5e7), time.Now()), nil)
 
-	// At this point, we should see all unconfirmed transactions within the
-	// store.
+	// At this point, we should see one unconfirmed spend of each coinbase
+	// output within the store.
 	commitDBTx(t, db, func(ns walletdb.ReadWriteBucket) {
-		require.Len(t, unminedHashes(t, store, ns), 3, "unmined transactions")
+		require.Len(t, unminedHashes(t, store, ns), 2, "unmined transactions")
 	})
 
 	// Then, we'll insert the confirmed spend at a height deep enough that
