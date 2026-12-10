@@ -430,7 +430,9 @@ func TestV115HTTP(t *testing.T) {
 			require.NoError(t, err)
 			req.Header.Set("Authorization", basicAuth("user", "pass"))
 			req.Header.Set("Content-Type", "application/json")
-			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+			// A wrong passphrase costs a full key derivation, which takes well over ten seconds on a loaded
+			// machine under the race detector.
+			resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(req)
 			require.NoError(t, err)
 			defer resp.Body.Close()
 			body, err := io.ReadAll(resp.Body)
