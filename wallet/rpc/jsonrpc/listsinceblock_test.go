@@ -7,8 +7,6 @@ package jsonrpc
 import (
 	"errors"
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -269,16 +267,7 @@ func TestListSinceBlockOlderBlocks(t *testing.T) {
 func openV115WalletWithZeroHash(t *testing.T) *wallet.Wallet {
 	t.Helper()
 
-	savedScope := waddrmgr.KeyScopeBIP0086
-	waddrmgr.InitKeyScopes(chaincfg.SimNetParams.HDCoinType)
-	t.Cleanup(func() { waddrmgr.KeyScopeBIP0086 = savedScope })
-
-	raw, err := os.ReadFile(filepath.Join("..", "..", "wallet", "testdata", "v1.1.5_simnet", wallet.WalletDBName))
-	require.NoError(t, err)
-	dir := t.TempDir()
-	path := filepath.Join(dir, wallet.WalletDBName)
-	require.NoError(t, os.WriteFile(path, raw, 0o600))
-
+	dir, path := copyV115Wallet(t)
 	db, err := walletdb.Open("bdb", path, true, time.Minute, false)
 	require.NoError(t, err)
 	tip, err := chainhash.NewHashFromStr(v115Hash114)
@@ -295,11 +284,7 @@ func openV115WalletWithZeroHash(t *testing.T) *wallet.Wallet {
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
-	loader := wallet.NewLoader(&chaincfg.SimNetParams, dir, time.Minute)
-	w, err := loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
-	return w
+	return openWalletIn(t, dir)
 }
 
 // TestV115ListSinceBlockZeroHash pins listsinceblock on a copy of the v1.1.5 simnet wallet that stores the all-zero

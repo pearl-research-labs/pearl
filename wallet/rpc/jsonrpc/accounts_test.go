@@ -28,6 +28,14 @@ import (
 // so tests that call it must not run in parallel.
 func openV115Wallet(t *testing.T) *wallet.Wallet {
 	t.Helper()
+	dir, _ := copyV115Wallet(t)
+	return openWalletIn(t, dir)
+}
+
+// copyV115Wallet copies the v1.1.5 simnet wallet into a new directory, which it returns with the path of the copy,
+// and sets the package-level key scopes as openV115Wallet does.
+func copyV115Wallet(t *testing.T) (string, string) {
+	t.Helper()
 
 	savedScope := waddrmgr.KeyScopeBIP0086
 	waddrmgr.InitKeyScopes(chaincfg.SimNetParams.HDCoinType)
@@ -36,7 +44,14 @@ func openV115Wallet(t *testing.T) *wallet.Wallet {
 	db, err := os.ReadFile(filepath.Join("..", "..", "wallet", "testdata", "v1.1.5_simnet", wallet.WalletDBName))
 	require.NoError(t, err)
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, wallet.WalletDBName), db, 0o600))
+	path := filepath.Join(dir, wallet.WalletDBName)
+	require.NoError(t, os.WriteFile(path, db, 0o600))
+	return dir, path
+}
+
+// openWalletIn opens the simnet wallet in dir with the insecure public passphrase and unloads it when the test ends.
+func openWalletIn(t *testing.T, dir string) *wallet.Wallet {
+	t.Helper()
 
 	loader := wallet.NewLoader(&chaincfg.SimNetParams, dir, time.Minute)
 	w, err := loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase))

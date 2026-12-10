@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -276,6 +277,17 @@ func TestRemovedReceivedMethods(t *testing.T) {
 	})
 }
 
+// TestMain makes every wallet these tests create, or whose passphrase they change, derive its keys with the fast
+// scrypt parameters. The key generator is process state, so it is set once here: tests that run in parallel would
+// otherwise swap and restore it under each other.
+func TestMain(m *testing.M) {
+	waddrmgr.SetSecretKeyGen(func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
+		fast := waddrmgr.FastScryptOptions
+		return snacl.NewSecretKey(passphrase, fast.N, fast.R, fast.P)
+	})
+	os.Exit(m.Run())
+}
+
 // newChainTestWallet opens a new wallet on params, synced to height 7, with chainClient as its chain client (none when
 // nil).
 func newChainTestWallet(t *testing.T, params *chaincfg.Params, chainClient chain.Interface) *wallet.Wallet {
@@ -290,13 +302,6 @@ func newChainTestWalletDB(t *testing.T, params *chaincfg.Params, chainClient cha
 	walletdb.DB) {
 
 	t.Helper()
-
-	fastKeyGen := func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
-		fast := waddrmgr.FastScryptOptions
-		return snacl.NewSecretKey(passphrase, fast.N, fast.R, fast.P)
-	}
-	oldKeyGen := waddrmgr.SetSecretKeyGen(fastKeyGen)
-	t.Cleanup(func() { waddrmgr.SetSecretKeyGen(oldKeyGen) })
 
 	db, err := walletdb.Create("bdb", filepath.Join(t.TempDir(), "wallet.db"), true, time.Minute, false)
 	require.NoError(t, err)
@@ -535,7 +540,7 @@ func TestDisconnectedChainRPC(t *testing.T) {
 		case r := <-done:
 			return r.resp, r.rpcErr
 		case <-time.After(10 * time.Second):
-			t.Fatalf("%s is still waiting for pearld", method)
+			require.FailNowf(t, "no answer", "%s is still waiting for pearld", method)
 			return nil, nil
 		}
 	}

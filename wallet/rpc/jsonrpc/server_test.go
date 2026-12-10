@@ -22,55 +22,42 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestCheckCredentials pins which presented credentials match the configured ones. Credentials containing ":" are
+// matched on the joined "user:pass" string, so a different split of the same string is accepted. A server configured
+// with an empty username and passphrase accepts empty credentials; the daemon refuses to start the RPC server without
+// both.
 func TestCheckCredentials(t *testing.T) {
 	t.Parallel()
 
-	s := &Server{creds: newCredentials("user", "pass")}
-
 	cases := []struct {
-		name       string
-		user, pass string
-		want       bool
+		name               string
+		confUser, confPass string
+		user, pass         string
+		want               bool
 	}{
-		{"correct", "user", "pass", true},
-		{"wrong pass", "user", "nope", false},
-		{"wrong user", "nope", "pass", false},
-		{"empty", "", "", false},
-		{"shorter", "use", "pas", false},
-		{"prefix", "user", "pas", false},
-		{"longer", "user", "pass" + strings.Repeat("x", 4096), false},
-		{"case", "User", "pass", false},
-		{"trailing colon", "user:pass", "", false},
+		{"correct", "user", "pass", "user", "pass", true},
+		{"wrong pass", "user", "pass", "user", "nope", false},
+		{"wrong user", "user", "pass", "nope", "pass", false},
+		{"empty", "user", "pass", "", "", false},
+		{"shorter", "user", "pass", "use", "pas", false},
+		{"prefix", "user", "pass", "user", "pas", false},
+		{"longer", "user", "pass", "user", "pass" + strings.Repeat("x", 4096), false},
+		{"case", "user", "pass", "User", "pass", false},
+		{"trailing colon", "user", "pass", "user:pass", "", false},
+		{"colon in user", "a:b", "c", "a:b", "c", true},
+		{"colon moved to pass", "a:b", "c", "a", "b:c", true},
+		{"colon dropped", "a:b", "c", "a", "bc", false},
+		{"colon dropped from user", "a:b", "c", "ab", "c", false},
+		{"empty configured, empty presented", "", "", "", "", true},
+		{"empty configured", "", "", "user", "pass", false},
+		{"empty configured, pass presented", "", "", "", "x", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := s.checkCredentials(tc.user, tc.pass)
-			require.Equal(t, tc.want, got)
+			s := &Server{creds: newCredentials(tc.confUser, tc.confPass)}
+			require.Equal(t, tc.want, s.checkCredentials(tc.user, tc.pass))
 		})
 	}
-}
-
-// TestCheckCredentialsColonSplit pins that credentials containing ":" are matched on the joined "user:pass" string:
-// a different split of the same string is accepted.
-func TestCheckCredentialsColonSplit(t *testing.T) {
-	t.Parallel()
-
-	s := &Server{creds: newCredentials("a:b", "c")}
-	require.True(t, s.checkCredentials("a:b", "c"))
-	require.True(t, s.checkCredentials("a", "b:c"))
-	require.False(t, s.checkCredentials("a", "bc"))
-	require.False(t, s.checkCredentials("ab", "c"))
-}
-
-// TestCheckCredentialsEmptyConfigured pins the behaviour of a server configured with an empty username and
-// passphrase: empty presented credentials match.  The daemon refuses to start the RPC server without both.
-func TestCheckCredentialsEmptyConfigured(t *testing.T) {
-	t.Parallel()
-
-	s := &Server{creds: newCredentials("", "")}
-	require.True(t, s.checkCredentials("", ""))
-	require.False(t, s.checkCredentials("user", "pass"))
-	require.False(t, s.checkCredentials("", "x"))
 }
 
 // TestCredentialsRandomKey checks that two instances built from the same credentials use different keys and store
@@ -114,7 +101,8 @@ func TestNewServerCredentials(t *testing.T) {
 	endpoint := "http://" + addr + "/"
 	body := `{"jsonrpc":"1.0","id":1,"method":"getinfo","params":[]}`
 
-	post := func(user, pass string) int {
+	post := func(t *testing.T, user, pass string) int {
+		t.Helper()
 		req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(body))
 		require.NoError(t, err)
 		req.SetBasicAuth(user, pass)
@@ -137,47 +125,10 @@ func TestNewServerCredentials(t *testing.T) {
 		{"longer", "user", "pass" + strings.Repeat("x", 4096), http.StatusUnauthorized},
 	}
 	for _, tc := range cases {
-		assert.Equal(t, tc.want, post(tc.user, tc.pass), tc.name)
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, post(t, tc.user, tc.pass))
+		})
 	}
-}
-
-// TestPostHandshakeAuth checks route-level HTTP Basic auth on the POST
-// endpoint: missing or wrong credentials are rejected with 401 before the
-// request is processed, and correct credentials are accepted.
-func TestPostHandshakeAuth(t *testing.T) {
-	t.Parallel()
-
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	opts := &Options{
-		Username:       "user",
-		Password:       "pass",
-		MaxPOSTClients: 10,
-	}
-	srv := NewServer(opts, newChainTestWallet(t, &chaincfg.SimNetParams, nil), []net.Listener{lis})
-	srv.Start()
-	defer srv.Stop()
-
-	endpoint := "http://" + lis.Addr().String() + "/"
-	body := `{"jsonrpc":"1.0","id":1,"method":"getinfo","params":[]}`
-
-	post := func(user, pass string, withAuth bool) int {
-		req, err := http.NewRequest(http.MethodPost, endpoint,
-			strings.NewReader(body))
-		require.NoError(t, err)
-		if withAuth {
-			req.SetBasicAuth(user, pass)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		require.NoError(t, err)
-		resp.Body.Close()
-		return resp.StatusCode
-	}
-
-	assert.Equal(t, http.StatusUnauthorized, post("", "", false))
-	assert.Equal(t, http.StatusUnauthorized, post("user", "wrong", true))
-	assert.Equal(t, http.StatusOK, post("user", "pass", true))
 }
 
 // startTestServer starts a server for a new wallet without a chain client that accepts user:pass on a loopback
@@ -385,6 +336,7 @@ func TestThrottle(t *testing.T) {
 			<-busy
 		}),
 	)
+	t.Cleanup(srv.Close)
 
 	codes := make(chan int, 2)
 	for i := 0; i < cap(codes); i++ {
