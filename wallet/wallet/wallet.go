@@ -426,18 +426,17 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		}
 	}
 
+	// Compare previously-seen blocks against the current chain and roll back the ones it no longer has. This comes
+	// before recovery, which scans upward from the wallet's tip and relies on that tip still being on the chain.
+	if err := w.rollbackToChain(chainClient); err != nil {
+		return err
+	}
+
 	// Recover the wallet's addresses and funds from the chain.  Every wallet Open returns does; only tests turn it off.
 	if w.recoveryWindow > 0 {
 		if err := w.recovery(chainClient, birthdayStamp); err != nil {
 			return fmt.Errorf("unable to perform wallet recovery: %w", err)
 		}
-	}
-
-	// Compare previously-seen blocks against the current chain. If any of
-	// these blocks no longer exist, rollback all of the missing blocks
-	// before catching up with the rescan.
-	if err := w.rollbackToChain(chainClient); err != nil {
-		return err
 	}
 
 	// Request notifications for connected and disconnected blocks.
