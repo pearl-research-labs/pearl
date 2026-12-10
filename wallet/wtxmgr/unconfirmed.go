@@ -122,6 +122,12 @@ func (s *Store) removeUnminedSpenders(ns walletdb.ReadWriteBucket, outPointKey [
 // that would otherwise result in double spend conflicts if left in the store,
 // and to remove transactions that spend coinbase transactions on reorgs.
 func (s *Store) removeConflict(ns walletdb.ReadWriteBucket, rec *TxRecord) error {
+	// Delete the record first: removeUnminedSpenders skips a transaction without one, so a corrupt store in which
+	// transactions spend each other's outputs cannot make the removal recurse forever.
+	if err := deleteRawUnmined(ns, rec.Hash[:]); err != nil {
+		return err
+	}
+
 	// For each potential credit for this record, each spender (if any) must
 	// be recursively removed as well.  Once the spenders are removed, the
 	// credit is deleted.
@@ -149,7 +155,7 @@ func (s *Store) removeConflict(ns walletdb.ReadWriteBucket, rec *TxRecord) error
 		}
 	}
 
-	return deleteRawUnmined(ns, rec.Hash[:])
+	return nil
 }
 
 // UnminedTxs returns the underlying transactions for all unmined transactions

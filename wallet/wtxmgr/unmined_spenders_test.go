@@ -628,3 +628,27 @@ func TestRemoveUnminedTxRemovesSpenders(t *testing.T) {
 		},
 	})
 }
+
+// TestRemoveConflictCycle checks that removing a transaction terminates on a corrupt store in which two unmined
+// transactions are each recorded as spending the other's output, and removes both. A valid store cannot hold such a
+// cycle.
+func TestRemoveConflictCycle(t *testing.T) {
+	t.Parallel()
+
+	s := newScanTestStore(t)
+	s.insert(t, "U1", spendOutput(&chainhash.Hash{0x51}, 0, 1e8), nil, []uint32{0}, nil)
+	s.insert(t, "U2", spendOutput(&chainhash.Hash{0x52}, 0, 1e8), nil, []uint32{0}, nil)
+	s.update(t, func(ns walletdb.ReadWriteBucket) {
+		require.NoError(t, putRawUnminedInput(ns, canonicalOutPoint(s.hash("U2"), 0), s.hash("U1")[:]))
+		require.NoError(t, putRawUnminedInput(ns, canonicalOutPoint(s.hash("U1"), 0), s.hash("U2")[:]))
+	})
+
+	s.update(t, func(ns walletdb.ReadWriteBucket) {
+		require.NoError(t, s.store.RemoveUnminedTx(ns, s.recs["U1"]))
+	})
+	s.view(t, func(ns walletdb.ReadBucket) {
+		hashes, err := s.store.UnminedTxHashes(ns)
+		require.NoError(t, err)
+		require.Empty(t, hashes)
+	})
+}
