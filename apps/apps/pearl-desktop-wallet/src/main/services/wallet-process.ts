@@ -68,6 +68,8 @@ class WalletProcess {
   private startGeneration = 0;
   private startingPromise: Promise<StartResult> | null = null;
   private stoppingPromise: Promise<void> | null = null;
+  // The shutdown of a leftover daemon that start() began. stop() joins it for the daemon instead of starting a second.
+  private leftoverShutdown: Promise<void> | null = null;
 
   constructor(
     private readonly config: WalletProcessConfig,
@@ -86,7 +88,7 @@ class WalletProcess {
   }
 
   isStopping() {
-    return this.stoppingPromise !== null;
+    return this.stoppingPromise !== null || this.leftoverShutdown !== null;
   }
 
   getStatus() {
@@ -550,7 +552,7 @@ class WalletProcess {
       // Unready daemons still hold the wallet DB and RPC port, so stop by handle rather than isProcessRunning.
       const proc = this.process;
       if (proc) {
-        await this.shutdownDaemon(proc, options);
+        await (this.leftoverShutdown ?? this.shutdownDaemon(proc, options));
       }
     })().finally(() => {
       if (this.stoppingPromise === promise) {
@@ -577,19 +579,22 @@ class WalletProcess {
   }
 
   // start() gets here only while the wallet is neither running nor starting, so a daemon it still tracks is left from
-  // a start that never became ready. It is shut down as stop() does it, and registered as the shutdown in flight, so
-  // a stop() that arrives meanwhile joins it instead of starting a second one. A stop already in flight is waited for.
+  // a start that never became ready. It is shut down as stop() does it. A stop() that arrives meanwhile joins this
+  // shutdown for the daemon and still stops the setup child itself; a stop already in flight is waited for.
   private stopLeftoverDaemon(): Promise<void> {
+    if (this.stoppingPromise) {
+      return this.stoppingPromise.catch(() => {});
+    }
     const proc = this.process;
-    if (proc && !this.stoppingPromise) {
+    if (proc && !this.leftoverShutdown) {
       const promise = this.shutdownDaemon(proc, {}).finally(() => {
-        if (this.stoppingPromise === promise) {
-          this.stoppingPromise = null;
+        if (this.leftoverShutdown === promise) {
+          this.leftoverShutdown = null;
         }
       });
-      this.stoppingPromise = promise;
+      this.leftoverShutdown = promise;
     }
-    return (this.stoppingPromise ?? Promise.resolve()).catch(() => {});
+    return (this.leftoverShutdown ?? Promise.resolve()).catch(() => {});
   }
 
   // The daemon opens wallet.db before it binds the RPC port, so a leftover daemon that is still opening the database

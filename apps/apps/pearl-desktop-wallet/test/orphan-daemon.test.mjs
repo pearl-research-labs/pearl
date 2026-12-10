@@ -241,6 +241,7 @@ class FakeChild extends EventEmitter {
     this.exitCode = code;
     this.signalCode = signal;
     this.emit('exit', code, signal);
+    this.emit('close', code, signal);
   }
 }
 
@@ -283,27 +284,36 @@ test('killExistingWalletProcesses shuts down a tracked daemon left by a start th
   assert.equal(walletProcess.isStopping(), false);
 });
 
-test('a stop() during the leftover shutdown joins it and the daemon is not signalled', async () => {
+test('a stop() during the leftover shutdown joins it for the daemon and still stops the setup child', async () => {
   const child = new FakeChild(502);
+  const setup = new FakeChild(503, ['SIGTERM']);
   let stopCalls = 0;
   const walletProcess = trackedLeftover(child, async () => {
     stopCalls++;
     // The daemon accepted the stop and is flushing.
     setTimeout(() => child.exit(0), 40);
   });
+  walletProcess.setupChild = setup;
 
   const fake = fakeKill({502: ['SIGTERM', 'SIGKILL'], 503: ['SIGTERM']});
   await withFakeKill(fake, async () => {
     const killing = walletProcess.killExistingWalletProcesses();
     assert.equal(walletProcess.isStopping(), true);
     const stopping = walletProcess.stop();
-    await Promise.all([killing, stopping]);
+    await stopping;
+    // stop() resolves only once both the setup child and the daemon are gone.
+    assert.deepEqual(setup.signals, ['SIGTERM']);
+    assert.equal(setup.signalCode, 'SIGTERM');
+    assert.equal(child.exitCode, 0);
+    await killing;
   });
 
   assert.equal(stopCalls, 1);
-  assert.equal(child.exitCode, 0);
   assert.deepEqual(child.signals, []);
-  assert.deepEqual(fake.signals, []);
+  assert.deepEqual(
+    fake.signals.filter(([pid]) => pid === 502),
+    []
+  );
   assert.equal(walletProcess.isStopping(), false);
 });
 
@@ -318,6 +328,9 @@ test('the leftover search waits for a stop() already in flight instead of starti
   const fake = fakeKill({502: ['SIGTERM', 'SIGKILL'], 503: ['SIGTERM']});
   await withFakeKill(fake, async () => {
     const stopping = walletProcess.stop();
+    // Let stop() get as far as asking the daemon to stop before the search begins.
+    await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(stopCalls, 1);
     await walletProcess.killExistingWalletProcesses();
     assert.equal(child.exitCode, 0);
     await stopping;
