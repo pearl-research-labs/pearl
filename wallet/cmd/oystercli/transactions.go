@@ -251,10 +251,12 @@ func showTransactionDetail(c *client, txid string) error {
 		if target == "" {
 			target = "(no address)"
 		}
-		rows = append(rows, [2]string{
-			det.Category,
-			fmt.Sprintf("%s  %s  (%s)", fmtPRLFloat(det.Amount), target, accountLabel(det.Account)),
-		})
+		line := fmtPRLFloat(det.Amount) + "  " + target
+		// The wallet names the account of a received output only; a send detail has none.
+		if det.Account != "" {
+			line += "  (" + det.Account + ")"
+		}
+		rows = append(rows, [2]string{det.Category, line})
 	}
 
 	printTitle("Transaction detail")
@@ -361,11 +363,4 @@ func removePendingTx(c *client, txid string) error {
 		fmt.Println("  " + hash)
 	}
 	return nil
-}
-
-func accountLabel(account string) string {
-	if account == "" {
-		return "default"
-	}
-	return account
 }
