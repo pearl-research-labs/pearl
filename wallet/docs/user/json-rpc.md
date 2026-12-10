@@ -8,21 +8,16 @@ contract around that: how to connect, which methods exist, and what is stable.
 
 ## Connecting
 
-| | |
-| --- | --- |
-| POST | `/` |
-| Websocket | `/ws` |
+The server speaks HTTP POST only: send each request as a POST to `/`. It does
+not accept websocket connections, and it does not push notifications; clients
+poll.
 
-Both require HTTP Basic authentication. Oyster will not start the RPC server
-unless `--username` and `--password` are set. A missing or wrong password is
-HTTP 401.
+Requests require HTTP Basic authentication. Oyster will not start the RPC
+server unless `--username` and `--password` are set. A missing or wrong
+password is HTTP 401.
 
 POST bodies are JSON-RPC 1.0 (`jsonrpc`, `method`, `params`, `id`) and are
-limited to 4 MiB. At most 10 POST clients and 25 websocket clients are served
-at once (`--rpcmaxclients`, `--rpcmaxwebsockets`).
-
-The websocket endpoint uses the same methods. Authenticate with HTTP Basic on
-the upgrade request. Server pushes are not sent on this socket; clients poll.
+limited to 4 MiB. At most 10 clients are served at once (`--rpcmaxclients`).
 
 ## TLS
 
@@ -34,11 +29,18 @@ should trust that certificate.
 | --- | --- |
 | `--rpccert`, `--rpckey` | Use this certificate pair instead of the generated one |
 | `--onetimetlskey` | Generate a new pair each startup and write only the certificate. Refuses to start if the key file already exists |
-| `--noservertls` | Serve plain HTTP |
+| `--noservertls` | Serve plain HTTP. Only allowed when every `--rpclisten` address is a loopback address |
 
-When TLS is on, the server requires TLS 1.3 and pins ALPN to HTTP/1.1 so
-websocket upgrades keep working. Clients that only support TLS 1.2 cannot
-connect.
+With `--noservertls`, Oyster refuses to start unless every RPC listener is a
+loopback address: `localhost`, an address in 127.0.0.0/8, or `::1`. A wildcard
+(`0.0.0.0`, `::`), an empty host (`:44207`), any other IP address and any other
+host name (host names are not resolved) are not loopback. The default
+listeners are loopback. The same rule applies to `--noclienttls`, which is
+only allowed when `--rpcconnect` (the pearld address) is a loopback address;
+in SPV mode `--rpcconnect` is not used and the option is not checked.
+
+When TLS is on, the server requires TLS 1.3 and pins ALPN to HTTP/1.1.
+Clients that only support TLS 1.2 cannot connect.
 
 ## Listen address
 
@@ -57,26 +59,32 @@ on more than one address.
 
 Logs for this server use the `RPCS` subsystem (`--debuglevel=RPCS=trace`).
 
-## Methods that need pearld
+## Methods that use pearld
 
-These handlers run only when the chain backend is a pearld RPC client. With
-`--usespv`, or before that client is connected, they return
-`Chain RPC is inactive`:
+These methods behave differently when the chain backend is a pearld RPC client.
+With `--usespv`, before Oyster has opened its pearld connection, or while that
+connection is down:
 
-- `getinfo`
-- `help` (once a chain client is connected; a pearld client is required for the chain-aware help text)
-- `listsinceblock`
-- `sendfrom`
-- `signrawtransaction`
+- `getinfo` succeeds but reports only what the wallet knows: `walletversion`,
+  `balance`, `paytxfee`, `blocks` (the wallet's sync height) and `testnet`. The
+  node fields (`version`, `protocolversion`, `connections`, `relayfee`, and the
+  rest) are zero or empty.
 
-Any method Oyster does not implement itself is forwarded to pearld on that
-same connection. Forwarding has the same requirement. `sendrawtransaction`
-is one of those forwarded methods: Oyster does not implement it, and it is
-not available in SPV mode.
+A method that Oyster does not implement and that is not a wallet method is
+forwarded to pearld on that same connection. Without it, forwarding returns
+`Chain RPC is inactive`. `sendrawtransaction` is one of those forwarded
+methods: Oyster does not implement it, and it is not available in SPV mode.
+
+A wallet method that Oyster does not implement is never forwarded. It returns
+`Method not found` (-32601) in every mode. `importprivkey` is one of them: a
+wallet is created or restored from its seed only.
 
 ## Methods
 
-Parameter and result details come from `help` with the method name.
+Parameter and result details come from `help` with the method name. `help`
+describes Oyster's own methods only, the same way with every chain backend. For
+a method forwarded to pearld it returns `No help for method` (-8); ask pearld's
+RPC server for that method's help.
 
 ### Addresses and accounts
 
@@ -87,36 +95,35 @@ Parameter and result details come from `help` with the method name.
 - `getaddressesbyaccount`
 - `getnewaddress`
 - `getrawchangeaddress`
-- `importprivkey`
-- `keypoolrefill`
 - `renameaccount`
 - `validateaddress`
 
 ### Balances and history
 
 - `getbalance`
-- `getreceivedbyaccount`
 - `getreceivedbyaddress`
 - `gettransaction`
-- `getunconfirmedbalance`
 - `listaccounts`
 - `listaddresstransactions`
 - `listalltransactions`
-- `listreceivedbyaccount`
-- `listreceivedbyaddress`
+- `listsinceblock`
 - `listtransactions`
-
-`getunconfirmedbalance` takes an account. Bitcoin Core's method of the same
-name does not.
 
 ### Coins and sending
 
 - `listlockunspent`
 - `listunspent`
 - `lockunspent`
+- `sendfrom`
 - `sendmany`
 - `sendtoaddress`
-- `settxfee`
+
+Keys imported with earlier releases are not supported. The wallet ignores
+them: it has no `imported` account, does not watch their addresses, and does
+not count or spend coins on them. Earlier payments to them stay in the
+transaction history. The keys stay in `wallet.db`. To get such a key, run
+oyster v1.6.0 on a copy of the wallet directory, unlock the wallet with
+`walletpassphrase`, and use `dumpprivkey`.
 
 ### Chain
 
@@ -144,7 +151,6 @@ policy below.
 - `createnewaccount`
 - `getbestblock`
 - `getsyncprogress`
-- `getunconfirmedbalance`
 - `listaddresstransactions`
 - `listalltransactions`
 - `rebroadcasttransaction`
@@ -154,27 +160,8 @@ policy below.
 
 ### Process
 
-- `stop` shuts the oyster process down. It is not a wallet method; an
-  authorized client may call it on POST or the websocket.
-
-## Unimplemented
-
-These names are recognized and return "Method unimplemented":
-
-- `backupwallet`
-- `dumpwallet`
-- `getwalletinfo`
-- `importwallet`
-- `listaddressgroupings`
-
-## Unsupported
-
-These Bitcoin Core methods do not fit Oyster's wallet and return
-"Request unsupported by Oyster":
-
-- `encryptwallet` (wallets are created encrypted)
-- `move`
-- `setaccount`
+- `stop` shuts the oyster process down. It is not a wallet method; any
+  authorized client may call it.
 
 ## Stability
 

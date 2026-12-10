@@ -16,8 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/internal/cfgutil"
+	"github.com/pearl-research-labs/pearl/wallet/snacl"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,35 +38,82 @@ func useTestConfig(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
 	cfg = &config{
-		RPCKey:           cfgutil.NewExplicitString(filepath.Join(dir, "rpc.key")),
-		RPCCert:          cfgutil.NewExplicitString(filepath.Join(dir, "rpc.cert")),
-		Username:         "rpcuser",
-		Password:         "rpcpass",
-		RPCListeners:     []string{"127.0.0.1:0"},
-		RPCMaxClients:    defaultRPCMaxClients,
-		RPCMaxWebsockets: defaultRPCMaxWebsockets,
+		RPCKey:        cfgutil.NewExplicitString(filepath.Join(dir, "rpc.key")),
+		RPCCert:       cfgutil.NewExplicitString(filepath.Join(dir, "rpc.cert")),
+		Username:      "rpcuser",
+		Password:      "rpcpass",
+		RPCListeners:  []string{"127.0.0.1:0"},
+		RPCMaxClients: defaultRPCMaxClients,
+		WalletPass:    wallet.InsecurePubPassphrase,
 	}
 }
 
-func testLoader(t *testing.T) *wallet.Loader {
+// useFastKeyGen makes the address manager derive passphrase keys with cheap scrypt parameters for the duration of
+// the test. The key generator is process-wide, so callers must not run in parallel.
+func useFastKeyGen(t *testing.T) {
 	t.Helper()
-	return wallet.NewLoader(&chaincfg.SimNetParams, t.TempDir(), true, time.Minute, 250)
+	fastKeyGen := func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
+		fast := waddrmgr.FastScryptOptions
+		return snacl.NewSecretKey(passphrase, fast.N, fast.R, fast.P)
+	}
+	oldKeyGen := waddrmgr.SetSecretKeyGen(fastKeyGen)
+	t.Cleanup(func() { waddrmgr.SetSecretKeyGen(oldKeyGen) })
+}
+
+// createTestWallet creates a simnet wallet database with the default public passphrase in a new directory, using
+// fast key derivation, and returns the directory.
+func createTestWallet(t *testing.T) string {
+	t.Helper()
+	useSimnet(t)
+	useFastKeyGen(t)
+
+	dir := t.TempDir()
+	loader := testLoader(dir)
+	_, err := loader.CreateNewWallet([]byte(wallet.InsecurePubPassphrase), []byte(testPrivPass), nil, time.Now())
+	require.NoError(t, err)
+	require.NoError(t, loader.UnloadWallet())
+	return dir
+}
+
+// testLoader returns a loader for the wallet in dir.  A database left open makes an open fail after one second.
+func testLoader(dir string) *wallet.Loader {
+	return wallet.NewLoader(activeNet.Params, dir, time.Second)
+}
+
+// openTestWallet creates a wallet and opens it with a loader that unloads it when the test ends.
+func openTestWallet(t *testing.T) (*wallet.Loader, *wallet.Wallet) {
+	t.Helper()
+	loader := testLoader(createTestWallet(t))
+	w, err := loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := loader.UnloadWallet()
+		if err != wallet.ErrNotLoaded {
+			require.NoError(t, err)
+		}
+	})
+	return loader, w
 }
 
 func serveTestRPC(t *testing.T) string {
 	t.Helper()
-	listeners, err := openRPCListeners()
+	_, w := openTestWallet(t)
+	listen, err := prepareRPC()
+	require.NoError(t, err)
+	listeners, err := openRPCListeners(listen)
 	require.NoError(t, err)
 	require.NotEmpty(t, listeners)
 
-	server := serveRPC(testLoader(t), listeners)
+	server := serveRPC(w, listeners)
 	t.Cleanup(func() { server.Stop() })
 	return listeners[0].Addr().String()
 }
 
-func postRPC(t *testing.T, url, user, pass string, tlsCfg *tls.Config) *http.Response {
+// postRPC posts method without parameters to the RPC server at url with the given basic auth credentials, none when
+// both are empty, over TLS with tlsCfg when it is not nil.
+func postRPC(t *testing.T, url, user, pass string, tlsCfg *tls.Config, method string) *http.Response {
 	t.Helper()
-	const body = `{"jsonrpc":"1.0","id":"1","method":"help","params":[]}`
+	body := fmt.Sprintf(`{"jsonrpc":"1.0","id":"1","method":%q,"params":[]}`, method)
 	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
 	require.NoError(t, err)
 	if user != "" || pass != "" {
@@ -105,7 +153,7 @@ func assertJSONRPCReply(t *testing.T, resp *http.Response) {
 	assert.NotEmpty(t, payload.Error.Message)
 }
 
-func TestStartRPCServerRequiresCredentials(t *testing.T) {
+func TestPrepareRPCRequiresCredentials(t *testing.T) {
 	tests := []struct {
 		name string
 		user string
@@ -121,24 +169,14 @@ func TestStartRPCServerRequiresCredentials(t *testing.T) {
 			cfg.Username = tt.user
 			cfg.Password = tt.pass
 
-			server, err := startRPCServer(testLoader(t))
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "username and password")
-			assert.Nil(t, server)
+			listen, err := prepareRPC()
+			require.EqualError(t, err, "the RPC server requires a username and password")
+			assert.Nil(t, listen)
 		})
 	}
 }
 
 func TestOpenRPCKeyPairLifecycle(t *testing.T) {
-	t.Run("generates cert and key", func(t *testing.T) {
-		useTestConfig(t)
-
-		_, err := openRPCKeyPair()
-		require.NoError(t, err)
-		assert.FileExists(t, cfg.RPCCert.Value)
-		assert.FileExists(t, cfg.RPCKey.Value)
-	})
-
 	t.Run("loads an existing pair", func(t *testing.T) {
 		useTestConfig(t)
 
@@ -178,8 +216,8 @@ func TestOpenRPCKeyPairLifecycle(t *testing.T) {
 		cfg.OneTimeTLSKey = true
 
 		_, err := openRPCKeyPair()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "one time TLS keys")
+		require.EqualError(t, err, fmt.Sprintf("one time TLS keys are enabled, but TLS key `%s` already exists",
+			cfg.RPCKey.Value))
 	})
 }
 
@@ -192,7 +230,7 @@ func TestRPCServerTLS(t *testing.T) {
 		MinVersion:         tls.VersionTLS12,
 		NextProtos:         []string{"h2", "http/1.1"},
 	}
-	resp := postRPC(t, "https://"+addr+"/", cfg.Username, cfg.Password, tlsCfg)
+	resp := postRPC(t, "https://"+addr+"/", cfg.Username, cfg.Password, tlsCfg, "help")
 	require.NotNil(t, resp.TLS)
 	assert.Equal(t, uint16(tls.VersionTLS13), resp.TLS.Version)
 	assert.Equal(t, "http/1.1", resp.TLS.NegotiatedProtocol)
@@ -209,16 +247,6 @@ func TestRPCServerTLS(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestRPCServerWithoutTLS(t *testing.T) {
-	useTestConfig(t)
-	cfg.DisableServerTLS = true
-	addr := serveTestRPC(t)
-
-	resp := postRPC(t, "http://"+addr+"/", cfg.Username, cfg.Password, nil)
-	assert.Nil(t, resp.TLS)
-	assertJSONRPCReply(t, resp)
-}
-
 func TestRPCServerAuth(t *testing.T) {
 	useTestConfig(t)
 	cfg.DisableServerTLS = true
@@ -226,18 +254,18 @@ func TestRPCServerAuth(t *testing.T) {
 	url := "http://" + addr + "/"
 
 	t.Run("accepts configured credentials", func(t *testing.T) {
-		resp := postRPC(t, url, cfg.Username, cfg.Password, nil)
+		resp := postRPC(t, url, cfg.Username, cfg.Password, nil, "help")
 		assertJSONRPCReply(t, resp)
 	})
 
 	t.Run("rejects a wrong password", func(t *testing.T) {
-		resp := postRPC(t, url, cfg.Username, "wrong", nil)
+		resp := postRPC(t, url, cfg.Username, "wrong", nil, "help")
 		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 		assert.Contains(t, resp.Header.Get("WWW-Authenticate"), "Basic")
 	})
 
 	t.Run("rejects a missing password", func(t *testing.T) {
-		resp := postRPC(t, url, "", "", nil)
+		resp := postRPC(t, url, "", "", nil, "help")
 		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 }

@@ -91,8 +91,8 @@ func locateOysterBinary(cfg *config) (string, error) {
 		if ferr != nil {
 			return "", ferr
 		}
-		// Re-check outside the form: huh's accessible mode skips field
-		// validators when stdin reaches EOF, handing back an empty value.
+		// Re-check outside the form: it can end without a validated value (Esc), and the file can go away after
+		// the prompt.
 		path = cleanAndExpandPath(strings.TrimSpace(entered))
 		if !ok || !isExecutableFile(path) {
 			return "", err
@@ -212,20 +212,20 @@ func startOysterNow(cfg *config) error {
 	return nil
 }
 
-// waitForOysterRPC polls the wallet RPC until it responds or the timeout
-// elapses.
+// waitForOysterRPC polls the wallet RPC until it responds or the timeout elapses. It dials on every attempt: a daemon
+// just started writes its TLS certificate only once it runs, so the certificate may be missing or partly written at
+// first.
 func waitForOysterRPC(cfg *config, timeout time.Duration) error {
-	c, err := dialClient(cfg)
-	if err != nil {
-		return err
-	}
-	defer c.shutdown()
-
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
-		if _, lastErr = c.walletLocked(); lastErr == nil {
-			return nil
+		var c *client
+		if c, lastErr = dialClient(cfg); lastErr == nil {
+			_, lastErr = c.walletLocked()
+			c.shutdown()
+			if lastErr == nil {
+				return nil
+			}
 		}
 		time.Sleep(500 * time.Millisecond)
 	}

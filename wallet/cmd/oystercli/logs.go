@@ -30,6 +30,7 @@ func logsScreen(cfg *config) error {
 			opBack   = "back"
 		)
 		choice := opTail // first option, where huh starts the cursor
+		printAccessibleDescription(path)
 		submitted, err := runForm(newForm(huh.NewGroup(
 			huh.NewSelect[string]().
 				Title("Logs").
@@ -63,7 +64,9 @@ func logsScreen(cfg *config) error {
 				huh.NewInput().
 					Title("Log file path").
 					Validate(func(s string) error {
-						if !fileExists(cleanAndExpandPath(strings.TrimSpace(s))) {
+						// An empty answer keeps the current file: in accessible mode it is the only way back.
+						s = strings.TrimSpace(s)
+						if s != "" && !fileExists(cleanAndExpandPath(s)) {
 							return fmt.Errorf("file does not exist")
 						}
 						return nil
@@ -73,7 +76,7 @@ func logsScreen(cfg *config) error {
 			if err != nil {
 				return err
 			}
-			if ok {
+			if ok && strings.TrimSpace(newPath) != "" {
 				path = cleanAndExpandPath(strings.TrimSpace(newPath))
 			}
 		}
@@ -122,10 +125,14 @@ func followLog(path string) {
 
 	lipgloss.Println(th.subtle.Render("Following " + path + " — press enter to stop."))
 
+	// In accessible mode the Enter comes through the reader the prompts share, which may already hold it.
+	var input io.Reader = os.Stdin
+	if accessibleMode() {
+		input = accessibleInput()
+	}
 	stop := make(chan struct{})
 	go func() {
-		reader := bufio.NewReader(os.Stdin)
-		_, _ = reader.ReadString('\n')
+		_, _ = bufio.NewReader(input).ReadString('\n')
 		close(stop)
 	}()
 

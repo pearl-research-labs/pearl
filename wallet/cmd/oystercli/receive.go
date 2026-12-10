@@ -26,16 +26,12 @@ func receiveScreen(c *client) error {
 	if len(names) > 0 {
 		account = names[0]
 	}
-	accountOpts := make([]huh.Option[string], 0, len(names))
-	for _, name := range names {
-		accountOpts = append(accountOpts, huh.NewOption(name, name))
-	}
 
 	fresh := true
 	form := newForm(huh.NewGroup(
 		huh.NewSelect[string]().
 			Title("Receive into account").
-			Options(accountOpts...).
+			Options(accountOptions(names)...).
 			Value(&account),
 		huh.NewSelect[bool]().
 			Title("Address").

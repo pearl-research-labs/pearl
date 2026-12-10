@@ -22,21 +22,11 @@ const (
 	// keep within the wallet at any given point in order to recover from
 	// long reorgs.
 	MaxReorgDepth = 10000
+
+	// LatestMgrVersion is the version of the address manager database that Create writes and that Open requires.
+	// Every release has written version 1, and older releases refuse any other version, so it is never raised.
+	LatestMgrVersion uint32 = 1
 )
-
-var (
-	// LatestMgrVersion is the most recent manager version.
-	LatestMgrVersion = getLatestVersion()
-
-	// latestMgrVersion is the most recent manager version as a variable so
-	// the tests can change it to force errors.
-	latestMgrVersion = LatestMgrVersion
-)
-
-// ObtainUserInputFunc is a function that reads a user input and returns it as
-// a byte stream. It is used to accept data required during upgrades, for e.g.
-// wallet seed and private passphrase.
-type ObtainUserInputFunc func() ([]byte, error)
 
 // maybeConvertDbError converts the passed error to a ManagerError with an
 // error code of ErrDatabase if it is not already a ManagerError.  This is
@@ -60,9 +50,8 @@ type syncStatus uint8
 // NOTE: These are currently unused but are being defined for the possibility
 // of supporting sync status on a per-address basis.
 const (
-	ssNone    syncStatus = 0 // not iota as they need to be stable for db
-	ssPartial syncStatus = 1 // nolint:varcheck,deadcode
-	ssFull    syncStatus = 2
+	ssNone syncStatus = 0 // not iota as they need to be stable for db
+	ssFull syncStatus = 2
 )
 
 // addressType represents a type of address stored in the database.
@@ -70,9 +59,8 @@ type addressType uint8
 
 // These constants define the various supported address types.
 const (
-	adtChain         addressType = 0
-	adtImport        addressType = 1 // not iota as they need to be stable for db
-	adtTaprootScript addressType = 2
+	adtChain  addressType = 0
+	adtImport addressType = 1 // not iota as they need to be stable for db
 )
 
 // accountType represents a type of address stored in the database.
@@ -84,12 +72,6 @@ const (
 	// database. This is an account that re-uses the key derivation schema
 	// of BIP0044-like accounts.
 	accountDefault accountType = 0 // not iota as they need to be stable
-
-	// accountWatchOnly is the account type used for storing watch-only
-	// accounts within the database. This is an account that re-uses the key
-	// derivation schema of BIP0044-like accounts and does not store private
-	// keys.
-	accountWatchOnly accountType = 1
 )
 
 // dbAccountRow houses information stored about an account in the database.
@@ -107,18 +89,6 @@ type dbDefaultAccountRow struct {
 	nextExternalIndex uint32
 	nextInternalIndex uint32
 	name              string
-}
-
-// dbWatchOnlyAccountRow houses additional information stored about a watch-only
-// account in the databse.
-type dbWatchOnlyAccountRow struct {
-	dbAccountRow
-	pubKeyEncrypted      []byte
-	masterKeyFingerprint uint32
-	nextExternalIndex    uint32
-	nextInternalIndex    uint32
-	name                 string
-	addrSchema           *ScopeAddrSchema
 }
 
 // dbAddressRow houses common information stored about an address in the
@@ -139,35 +109,6 @@ type dbChainAddressRow struct {
 	index  uint32
 }
 
-// dbImportedAddressRow houses additional information stored about an imported
-// public key address in the database.
-type dbImportedAddressRow struct {
-	dbAddressRow
-	encryptedPubKey  []byte
-	encryptedPrivKey []byte
-}
-
-// dbWitnessScriptAddressRow houses additional information stored about a
-// witness script address in the database.
-type dbWitnessScriptAddressRow struct {
-	dbAddressRow
-
-	// witnessVersion is the version of the witness script.
-	witnessVersion byte
-
-	// isSecretScript denotes whether the script is considered to be
-	// "secret" and encrypted with the script encryption key or "public" and
-	// therefore only encrypted with the public encryption key.
-	isSecretScript bool
-	encryptedHash  []byte
-
-	// encryptedScript is the actual payload of the script address and
-	// represents the script itself. The encoding of the script is up to the
-	// actual implementation, it is not parsed or interpreted in any way by
-	// the database code. So it can be a plain script or a TLV encoded MAST.
-	encryptedScript []byte
-}
-
 // Key names for various database fields.
 var (
 	// nullVall is null byte used as a flag value in a bucket entry
@@ -175,9 +116,9 @@ var (
 
 	// Bucket names.
 
-	// scopeSchemaBucket is the name of the bucket that maps a particular
-	// manager scope to the type of addresses that should be derived for
-	// particular branches during key derivation.
+	// scopeSchemaBucket is the name of the bucket that maps a key scope to
+	// its address schema. The BIP0086 scope's row must hold
+	// bip0086ScopeSchema.
 	scopeSchemaBucketName = []byte("scope-schema")
 
 	// scopeBucketNme is the name of the top-level bucket within the
@@ -213,7 +154,7 @@ var (
 	acctBucketName = []byte("acct")
 
 	// addrBucketName is the name of the bucket that stores a mapping of
-	// pubkey hash to address type. This will be used to quickly determine
+	// address hash to address row. This will be used to quickly determine
 	// if a given address is under our control.
 	addrBucketName = []byte("addr")
 
@@ -335,45 +276,37 @@ func scopeToBytes(scope *KeyScope) [scopeKeySize]byte {
 	return scopeBytes
 }
 
-// scopeSchemaToBytes encodes the passed scope schema as a set of bytes
-// suitable for storage within the database.
-func scopeSchemaToBytes(schema *ScopeAddrSchema) []byte {
-	var schemaBytes [2]byte
-	schemaBytes[0] = byte(schema.InternalAddrType)
-	schemaBytes[1] = byte(schema.ExternalAddrType)
+// bip0086ScopeSchema is the address schema row of the BIP0086 scope in the scope-schema bucket: the address type of
+// the scope's internal branch, then of its external branch, where type 0 is pay-to-taproot. Every release has written
+// these bytes, and the wallet derives pay-to-taproot addresses on both branches whatever the row holds, so the row
+// selects nothing. It is still written on create because earlier releases refuse to open a database without it.
+var bip0086ScopeSchema = []byte{0, 0}
 
-	return schemaBytes[:]
-}
-
-// scopeSchemaFromBytes decodes a new scope schema instance from the set of
-// serialized bytes.
-func scopeSchemaFromBytes(schemaBytes []byte) *ScopeAddrSchema {
-	return &ScopeAddrSchema{
-		InternalAddrType: AddressType(schemaBytes[0]),
-		ExternalAddrType: AddressType(schemaBytes[1]),
-	}
-}
-
-// fetchScopeAddrSchema will attempt to retrieve the address schema for a
-// particular manager scope stored within the database. These are used in order
-// to properly type each address generated by the scope address manager.
-func fetchScopeAddrSchema(ns walletdb.ReadBucket,
-	scope *KeyScope) (*ScopeAddrSchema, error) {
-
+// checkScopeSchema returns an error unless the passed scope's row in the scope-schema bucket holds exactly
+// bip0086ScopeSchema. A missing bucket or row is reported with the ErrScopeNotFound code. Any other row is reported
+// with the ErrUnsupportedAddressType code: it was written by other software, which may derive addresses of other
+// types for the scope, and earlier releases would derive pay-to-taproot addresses regardless.
+func checkScopeSchema(ns walletdb.ReadBucket, scope *KeyScope) error {
 	schemaBucket := ns.NestedReadBucket(scopeSchemaBucketName)
 	if schemaBucket == nil {
 		str := "unable to find scope schema bucket"
-		return nil, managerError(ErrScopeNotFound, str, nil)
+		return managerError(ErrScopeNotFound, str, nil)
 	}
 
 	scopeKey := scopeToBytes(scope)
 	schemaBytes := schemaBucket.Get(scopeKey[:])
 	if schemaBytes == nil {
 		str := fmt.Sprintf("unable to find scope %v", scope)
-		return nil, managerError(ErrScopeNotFound, str, nil)
+		return managerError(ErrScopeNotFound, str, nil)
 	}
 
-	return scopeSchemaFromBytes(schemaBytes), nil
+	if !bytes.Equal(schemaBytes, bip0086ScopeSchema) {
+		str := fmt.Sprintf("the wallet database records an address schema this version does not understand for "+
+			"scope %v, stored as hex \"%x\"; it was probably written by different, newer software", scope, schemaBytes)
+		return managerError(ErrUnsupportedAddressType, str, nil)
+	}
+
+	return nil
 }
 
 func fetchReadScopeBucket(ns walletdb.ReadBucket, scope *KeyScope) (walletdb.ReadBucket, error) {
@@ -431,8 +364,8 @@ func putManagerVersion(ns walletdb.ReadWriteBucket, version uint32) error {
 
 // fetchMasterKeyParams loads the master key parameters needed to derive them
 // (when given the correct user-supplied passphrase) from the database.  Either
-// returned value can be nil, but in practice only the private key params will
-// be nil for a watching-only database.
+// returned value can be nil, but in practice only a watching-only database,
+// which loadManager refuses, lacks the private key params.
 func fetchMasterKeyParams(ns walletdb.ReadBucket) ([]byte, []byte, error) {
 	bucket := ns.NestedReadBucket(mainBucketName)
 
@@ -538,16 +471,16 @@ func putCoinTypeKeys(ns walletdb.ReadWriteBucket, scope *KeyScope,
 }
 
 // putMasterHDKeys stores the encrypted master HD keys in the top level main
-// bucket. These are required in order to create any new manager scopes, as
-// those are created via hardened derivation of the children of this key.
+// bucket. The manager does not read them back: Create derives every scope from
+// the root key it is given. They are stored to keep the database layout of
+// earlier releases.
 func putMasterHDKeys(ns walletdb.ReadWriteBucket, masterHDPrivEnc, masterHDPubEnc []byte) error {
 	// As this is the key for the root manager, we don't need to fetch any
 	// particular scope, and can insert directly within the main bucket.
 	bucket := ns.NestedReadWriteBucket(mainBucketName)
 
 	// Now that we have the main bucket, we can directly store each of the
-	// relevant keys. If we're in watch only mode, then some or all of
-	// these keys might not be available.
+	// relevant keys.
 	if masterHDPrivEnc != nil {
 		err := bucket.Put(masterHDPrivName, masterHDPrivEnc)
 		if err != nil {
@@ -567,36 +500,10 @@ func putMasterHDKeys(ns walletdb.ReadWriteBucket, masterHDPrivEnc, masterHDPubEn
 	return nil
 }
 
-// fetchMasterHDKeys attempts to fetch both the master HD private and public
-// keys from the database. If this is a watch only wallet, then it's possible
-// that the master private key isn't stored.
-func fetchMasterHDKeys(ns walletdb.ReadBucket) ([]byte, []byte) {
-	bucket := ns.NestedReadBucket(mainBucketName)
-
-	var masterHDPrivEnc, masterHDPubEnc []byte
-
-	// First, we'll try to fetch the master private key. If this database
-	// is watch only, or the master has been neutered, then this won't be
-	// found on disk.
-	key := bucket.Get(masterHDPrivName)
-	if key != nil {
-		masterHDPrivEnc = make([]byte, len(key))
-		copy(masterHDPrivEnc, key)
-	}
-
-	key = bucket.Get(masterHDPubName)
-	if key != nil {
-		masterHDPubEnc = make([]byte, len(key))
-		copy(masterHDPubEnc, key)
-	}
-
-	return masterHDPrivEnc, masterHDPubEnc
-}
-
-// fetchCryptoKeys loads the encrypted crypto keys which are in turn used to
-// protect the extended keys, imported keys, and scripts.  Any of the returned
-// values can be nil, but in practice only the crypto private and script keys
-// will be nil for a watching-only database.
+// fetchCryptoKeys loads the encrypted crypto public, private and script keys.  The public and private keys are in
+// turn used to protect the extended keys, and the stored imported keys are encrypted with them; the script key
+// protects no data.  Any of the returned values can be nil, but in practice only a watching-only database, which
+// loadManager refuses, lacks the crypto private and script keys.
 func fetchCryptoKeys(ns walletdb.ReadBucket) ([]byte, []byte, []byte, error) {
 	bucket := ns.NestedReadBucket(mainBucketName)
 
@@ -629,8 +536,8 @@ func fetchCryptoKeys(ns walletdb.ReadBucket) ([]byte, []byte, []byte, error) {
 }
 
 // putCryptoKeys stores the encrypted crypto keys which are in turn used to
-// protect the extended and imported keys.  Either parameter can be nil in
-// which case no value is written for the parameter.
+// protect the extended keys and which encrypt the stored imported keys.  Either
+// parameter can be nil in which case no value is written for the parameter.
 func putCryptoKeys(ns walletdb.ReadWriteBucket, pubKeyEncrypted, privKeyEncrypted,
 	scriptKeyEncrypted []byte) error {
 
@@ -712,6 +619,10 @@ func deserializeAccountRow(accountID []byte, serializedAccount []byte) (*dbAccou
 	row := dbAccountRow{}
 	row.acctType = accountType(serializedAccount[0])
 	rdlen := binary.LittleEndian.Uint32(serializedAccount[1:5])
+	if uint64(rdlen) > uint64(len(serializedAccount)-5) {
+		str := fmt.Sprintf("malformed serialized account for key %x", accountID)
+		return nil, managerError(ErrDatabase, str, nil)
+	}
 	row.rawData = make([]byte, rdlen)
 	copy(row.rawData, serializedAccount[5:5+rdlen])
 
@@ -755,12 +666,29 @@ func deserializeDefaultAccountRow(accountID []byte, row *dbAccountRow) (*dbDefau
 		dbAccountRow: *row,
 	}
 
+	// fits reports whether the fixed fields and variable fields of the given lengths fit in the raw data.
+	fits := func(lens ...uint32) bool {
+		total := uint64(20)
+		for _, l := range lens {
+			total += uint64(l)
+		}
+		return total <= uint64(len(row.rawData))
+	}
+
 	pubLen := binary.LittleEndian.Uint32(row.rawData[0:4])
+	if !fits(pubLen) {
+		str := fmt.Sprintf("malformed serialized bip0044 account for key %x", accountID)
+		return nil, managerError(ErrDatabase, str, nil)
+	}
 	retRow.pubKeyEncrypted = make([]byte, pubLen)
 	copy(retRow.pubKeyEncrypted, row.rawData[4:4+pubLen])
 	offset := 4 + pubLen
 	privLen := binary.LittleEndian.Uint32(row.rawData[offset : offset+4])
 	offset += 4
+	if !fits(pubLen, privLen) {
+		str := fmt.Sprintf("malformed serialized bip0044 account for key %x", accountID)
+		return nil, managerError(ErrDatabase, str, nil)
+	}
 	retRow.privKeyEncrypted = make([]byte, privLen)
 	copy(retRow.privKeyEncrypted, row.rawData[offset:offset+privLen])
 	offset += privLen
@@ -770,6 +698,10 @@ func deserializeDefaultAccountRow(accountID []byte, row *dbAccountRow) (*dbDefau
 	offset += 4
 	nameLen := binary.LittleEndian.Uint32(row.rawData[offset : offset+4])
 	offset += 4
+	if !fits(pubLen, privLen, nameLen) {
+		str := fmt.Sprintf("malformed serialized bip0044 account for key %x", accountID)
+		return nil, managerError(ErrDatabase, str, nil)
+	}
 	retRow.name = string(row.rawData[offset : offset+nameLen])
 
 	return &retRow, nil
@@ -808,159 +740,6 @@ func serializeDefaultAccountRow(encryptedPubKey, encryptedPrivKey []byte,
 	return rawData
 }
 
-// deserializeWatchOnlyAccountRow deserializes the raw data from the passed
-// account row as a watch-only account.
-func deserializeWatchOnlyAccountRow(accountID []byte,
-	row *dbAccountRow) (*dbWatchOnlyAccountRow, error) {
-
-	// The serialized BIP0044 watch-only account raw data format is:
-	//   <encpubkeylen><encpubkey><masterkeyfingerprint><nextextidx>
-	//   <nextintidx><namelen><name>
-	//
-	// 4 bytes encrypted pubkey len + encrypted pubkey + 4 bytes master key
-	// fingerprint + 4 bytes next external index + 4 bytes next internal
-	// index + 4 bytes name len + name + 1 byte addr schema exists + 2 bytes
-	// addr schema (if exists)
-
-	// Given the above, the length of the entry must be at a minimum
-	// the constant value sizes.
-	if len(row.rawData) < 21 {
-		str := fmt.Sprintf("malformed serialized watch-only account "+
-			"for key %x", accountID)
-		return nil, managerError(ErrDatabase, str, nil)
-	}
-
-	retRow := dbWatchOnlyAccountRow{
-		dbAccountRow: *row,
-	}
-	r := bytes.NewReader(row.rawData)
-
-	var pubLen uint32
-	err := binary.Read(r, binary.LittleEndian, &pubLen)
-	if err != nil {
-		return nil, err
-	}
-	retRow.pubKeyEncrypted = make([]byte, pubLen)
-	err = binary.Read(r, binary.LittleEndian, &retRow.pubKeyEncrypted)
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Read(r, binary.LittleEndian, &retRow.masterKeyFingerprint)
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Read(r, binary.LittleEndian, &retRow.nextExternalIndex)
-	if err != nil {
-		return nil, err
-	}
-	err = binary.Read(r, binary.LittleEndian, &retRow.nextInternalIndex)
-	if err != nil {
-		return nil, err
-	}
-
-	var nameLen uint32
-	err = binary.Read(r, binary.LittleEndian, &nameLen)
-	if err != nil {
-		return nil, err
-	}
-	name := make([]byte, nameLen)
-	err = binary.Read(r, binary.LittleEndian, &name)
-	if err != nil {
-		return nil, err
-	}
-	retRow.name = string(name)
-
-	var addrSchemaExists bool
-	err = binary.Read(r, binary.LittleEndian, &addrSchemaExists)
-	if err != nil {
-		return nil, err
-	}
-	if addrSchemaExists {
-		var addrSchemaBytes [2]byte
-		err = binary.Read(r, binary.LittleEndian, &addrSchemaBytes)
-		if err != nil {
-			return nil, err
-		}
-		retRow.addrSchema = scopeSchemaFromBytes(addrSchemaBytes[:])
-	}
-
-	return &retRow, nil
-}
-
-// serializeWatchOnlyAccountRow returns the serialization of the raw data field
-// for a watch-only account.
-func serializeWatchOnlyAccountRow(encryptedPubKey []byte, masterKeyFingerprint,
-	nextExternalIndex, nextInternalIndex uint32, name string,
-	addrSchema *ScopeAddrSchema) ([]byte, error) {
-
-	// The serialized BIP0044 account raw data format is:
-	//   <encpubkeylen><encpubkey><masterkeyfingerprint><nextextidx>
-	//   <nextintidx><namelen><name>
-	//
-	// 4 bytes encrypted pubkey len + encrypted pubkey + 4 bytes master key
-	// fingerprint + 4 bytes next external index + 4 bytes next internal
-	// index + 4 bytes name len + name + 1 byte addr schema exists + 2 bytes
-	// addr schema (if exists)
-	pubLen := uint32(len(encryptedPubKey))
-	nameLen := uint32(len(name))
-
-	addrSchemaExists := addrSchema != nil
-	var addrSchemaBytes []byte
-	if addrSchemaExists {
-		addrSchemaBytes = scopeSchemaToBytes(addrSchema)
-	}
-
-	bufLen := 21 + pubLen + nameLen + uint32(len(addrSchemaBytes))
-	buf := bytes.NewBuffer(make([]byte, 0, bufLen))
-
-	err := binary.Write(buf, binary.LittleEndian, pubLen)
-	if err != nil {
-		return nil, err
-	}
-	err = binary.Write(buf, binary.LittleEndian, encryptedPubKey)
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Write(buf, binary.LittleEndian, masterKeyFingerprint)
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Write(buf, binary.LittleEndian, nextExternalIndex)
-	if err != nil {
-		return nil, err
-	}
-	err = binary.Write(buf, binary.LittleEndian, nextInternalIndex)
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Write(buf, binary.LittleEndian, nameLen)
-	if err != nil {
-		return nil, err
-	}
-	err = binary.Write(buf, binary.LittleEndian, []byte(name))
-	if err != nil {
-		return nil, err
-	}
-
-	err = binary.Write(buf, binary.LittleEndian, addrSchemaExists)
-	if err != nil {
-		return nil, err
-	}
-	if addrSchemaExists {
-		err = binary.Write(buf, binary.LittleEndian, addrSchemaBytes)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return buf.Bytes(), nil
-}
-
 // forEachKeyScope calls the given function for each known manager scope
 // within the set of scopes known by the root manager.
 func forEachKeyScope(ns walletdb.ReadBucket, fn func(KeyScope) error) error {
@@ -981,6 +760,30 @@ func forEachKeyScope(ns walletdb.ReadBucket, fn func(KeyScope) error) error {
 	})
 }
 
+// countScopeAddrRows returns the number of address rows in the address bucket of the passed scope. It returns zero if
+// the scope or its address bucket does not exist, and reads nothing else, so that it can be used on a scope whose
+// other contents are not valid.
+func countScopeAddrRows(ns walletdb.ReadBucket, scope *KeyScope) int {
+	scopedBucket, err := fetchReadScopeBucket(ns, scope)
+	if err != nil {
+		return 0
+	}
+	addrBucket := scopedBucket.NestedReadBucket(addrBucketName)
+	if addrBucket == nil {
+		return 0
+	}
+
+	var n int
+	_ = addrBucket.ForEach(func(k, v []byte) error {
+		// Skip buckets.
+		if v != nil {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
 // forEachAccount calls the given function with each account stored in the
 // manager, breaking early on error.
 func forEachAccount(ns walletdb.ReadBucket, scope *KeyScope,
@@ -999,6 +802,84 @@ func forEachAccount(ns walletdb.ReadBucket, scope *KeyScope,
 		}
 		return fn(binary.LittleEndian.Uint32(k))
 	})
+}
+
+// checkAccountTypes returns an error with the ErrUnsupportedAccountType code if the passed scope holds an account
+// row of a type other than accountDefault.
+func checkAccountTypes(ns walletdb.ReadBucket, scope *KeyScope) error {
+	scopedBucket, err := fetchReadScopeBucket(ns, scope)
+	if err != nil {
+		return err
+	}
+
+	acctBucket := scopedBucket.NestedReadBucket(acctBucketName)
+	return acctBucket.ForEach(func(k, v []byte) error {
+		// Skip buckets.
+		if v == nil {
+			return nil
+		}
+
+		row, err := deserializeAccountRow(k, v)
+		if err != nil {
+			return err
+		}
+		if row.acctType != accountDefault {
+			str := fmt.Sprintf("account %d of scope %v has unsupported account type %d",
+				binary.LittleEndian.Uint32(k), scope, row.acctType)
+			return managerError(ErrUnsupportedAccountType, str, nil)
+		}
+
+		return nil
+	})
+}
+
+// checkImportedAddressTypes returns the number of imported key rows in the address index of the imported account of
+// the passed scope. It returns an error with the ErrUnsupportedAddressType code if that index holds an address row of a
+// type other than adtChain or adtImport.
+func checkImportedAddressTypes(ns walletdb.ReadBucket, scope *KeyScope) (int, error) {
+	scopedBucket, err := fetchReadScopeBucket(ns, scope)
+	if err != nil {
+		return 0, err
+	}
+
+	// The index bucket of an account is created along with the first address stored for it.
+	idxBucket := scopedBucket.NestedReadBucket(addrAcctIdxBucketName).
+		NestedReadBucket(uint32ToBytes(ImportedAddrAccount))
+	if idxBucket == nil {
+		return 0, nil
+	}
+
+	var numImported int
+	addrBucket := scopedBucket.NestedReadBucket(addrBucketName)
+	err = idxBucket.ForEach(func(k, v []byte) error {
+		// Skip buckets.
+		if v == nil {
+			return nil
+		}
+
+		// The index is keyed by the same address hash as the address rows.
+		serializedRow := addrBucket.Get(k)
+		if serializedRow == nil {
+			return nil
+		}
+
+		row, err := deserializeAddressRow(serializedRow)
+		if err != nil {
+			return err
+		}
+		switch row.addrType {
+		case adtImport:
+			numImported++
+			return nil
+		case adtChain:
+			return nil
+		}
+
+		str := fmt.Sprintf("address with hash %x in the imported account of scope %v has unsupported address "+
+			"type %d", k, scope, row.addrType)
+		return managerError(ErrUnsupportedAddressType, str, nil)
+	})
+	return numImported, err
 }
 
 // fetchLastAccount retrieves the last account from the database.
@@ -1043,6 +924,10 @@ func fetchAccountName(ns walletdb.ReadBucket, scope *KeyScope,
 		return "", managerError(ErrAccountNotFound, str, nil)
 	}
 
+	if len(val) < 4 || uint64(binary.LittleEndian.Uint32(val[0:4])) > uint64(len(val)-4) {
+		str := fmt.Sprintf("malformed account name stored for account %d", account)
+		return "", managerError(ErrDatabase, str, nil)
+	}
 	offset := uint32(0)
 	nameLen := binary.LittleEndian.Uint32(val[offset : offset+4])
 	offset += 4
@@ -1075,7 +960,7 @@ func fetchAccountByName(ns walletdb.ReadBucket, scope *KeyScope,
 // fetchAccountInfo loads information about the passed account from the
 // database.
 func fetchAccountInfo(ns walletdb.ReadBucket, scope *KeyScope,
-	account uint32) (interface{}, error) {
+	account uint32) (*dbDefaultAccountRow, error) {
 
 	scopedBucket, err := fetchReadScopeBucket(ns, scope)
 	if err != nil {
@@ -1096,15 +981,26 @@ func fetchAccountInfo(ns walletdb.ReadBucket, scope *KeyScope,
 		return nil, err
 	}
 
-	switch row.acctType {
-	case accountDefault:
-		return deserializeDefaultAccountRow(accountID, row)
-	case accountWatchOnly:
-		return deserializeWatchOnlyAccountRow(accountID, row)
+	if row.acctType != accountDefault {
+		str := fmt.Sprintf("unsupported account type '%d'", row.acctType)
+		return nil, managerError(ErrDatabase, str, nil)
 	}
 
-	str := fmt.Sprintf("unsupported account type '%d'", row.acctType)
-	return nil, managerError(ErrDatabase, str, nil)
+	return deserializeDefaultAccountRow(accountID, row)
+}
+
+// fetchBranchNextIndex returns the next index of the account's internal or external branch as stored in the account
+// row: one past the index of the last address stored for the branch, or zero if there is none.
+func fetchBranchNextIndex(ns walletdb.ReadBucket, scope *KeyScope, account uint32, internal bool) (uint32, error) {
+	acctRow, err := fetchAccountInfo(ns, scope, account)
+	if err != nil {
+		return 0, err
+	}
+
+	if internal {
+		return acctRow.nextInternalIndex, nil
+	}
+	return acctRow.nextExternalIndex, nil
 }
 
 // deleteAccountNameIndex deletes the given key from the account name index of the database.
@@ -1265,30 +1161,6 @@ func putDefaultAccountInfo(ns walletdb.ReadWriteBucket, scope *KeyScope,
 	return putAccountInfo(ns, scope, account, &acctRow, name)
 }
 
-// putWatchOnlyAccountInfo stores the provided watch-only account information to
-// the database.
-func putWatchOnlyAccountInfo(ns walletdb.ReadWriteBucket, scope *KeyScope,
-	account uint32, encryptedPubKey []byte, masterKeyFingerprint,
-	nextExternalIndex, nextInternalIndex uint32, name string,
-	addrSchema *ScopeAddrSchema) error {
-
-	rawData, err := serializeWatchOnlyAccountRow(
-		encryptedPubKey, masterKeyFingerprint, nextExternalIndex,
-		nextInternalIndex, name, addrSchema,
-	)
-	if err != nil {
-		return err
-	}
-
-	// TODO(roasbeef): pass scope bucket directly??
-
-	acctRow := dbAccountRow{
-		acctType: accountWatchOnly,
-		rawData:  rawData,
-	}
-	return putAccountInfo(ns, scope, account, &acctRow, name)
-}
-
 // putAccountInfo stores the provided account information to the database.
 func putAccountInfo(ns walletdb.ReadWriteBucket, scope *KeyScope,
 	account uint32, acctRow *dbAccountRow, name string) error {
@@ -1349,6 +1221,9 @@ func deserializeAddressRow(serializedAddress []byte) (*dbAddressRow, error) {
 	row.addTime = binary.LittleEndian.Uint64(serializedAddress[5:13])
 	row.syncStatus = syncStatus(serializedAddress[13])
 	rdlen := binary.LittleEndian.Uint32(serializedAddress[14:18])
+	if uint64(rdlen) > uint64(len(serializedAddress)-18) {
+		return nil, managerError(ErrDatabase, "malformed serialized address", nil)
+	}
 	row.rawData = make([]byte, rdlen)
 	copy(row.rawData, serializedAddress[18:18+rdlen])
 
@@ -1412,133 +1287,11 @@ func serializeChainedAddress(branch, index uint32) []byte {
 	return rawData
 }
 
-// deserializeImportedAddress deserializes the raw data from the passed address
-// row as an imported address.
-func deserializeImportedAddress(row *dbAddressRow) (*dbImportedAddressRow, error) {
-	// The serialized imported address raw data format is:
-	//   <encpubkeylen><encpubkey><encprivkeylen><encprivkey>
-	//
-	// 4 bytes encrypted pubkey len + encrypted pubkey + 4 bytes encrypted
-	// privkey len + encrypted privkey
-
-	// Given the above, the length of the entry must be at a minimum
-	// the constant value sizes.
-	if len(row.rawData) < 8 {
-		str := "malformed serialized imported address"
-		return nil, managerError(ErrDatabase, str, nil)
-	}
-
-	retRow := dbImportedAddressRow{
-		dbAddressRow: *row,
-	}
-
-	pubLen := binary.LittleEndian.Uint32(row.rawData[0:4])
-	retRow.encryptedPubKey = make([]byte, pubLen)
-	copy(retRow.encryptedPubKey, row.rawData[4:4+pubLen])
-	offset := 4 + pubLen
-	privLen := binary.LittleEndian.Uint32(row.rawData[offset : offset+4])
-	offset += 4
-	retRow.encryptedPrivKey = make([]byte, privLen)
-	copy(retRow.encryptedPrivKey, row.rawData[offset:offset+privLen])
-
-	return &retRow, nil
-}
-
-// serializeImportedAddress returns the serialization of the raw data field for
-// an imported address.
-func serializeImportedAddress(encryptedPubKey, encryptedPrivKey []byte) []byte {
-	// The serialized imported address raw data format is:
-	//   <encpubkeylen><encpubkey><encprivkeylen><encprivkey>
-	//
-	// 4 bytes encrypted pubkey len + encrypted pubkey + 4 bytes encrypted
-	// privkey len + encrypted privkey
-	pubLen := uint32(len(encryptedPubKey))
-	privLen := uint32(len(encryptedPrivKey))
-	rawData := make([]byte, 8+pubLen+privLen)
-	binary.LittleEndian.PutUint32(rawData[0:4], pubLen)
-	copy(rawData[4:4+pubLen], encryptedPubKey)
-	offset := 4 + pubLen
-	binary.LittleEndian.PutUint32(rawData[offset:offset+4], privLen)
-	offset += 4
-	copy(rawData[offset:offset+privLen], encryptedPrivKey)
-	return rawData
-}
-
-// deserializeWitnessScriptAddress deserializes the raw data from the passed
-// address row as a witness script address.
-func deserializeWitnessScriptAddress(
-	row *dbAddressRow) (*dbWitnessScriptAddressRow, error) {
-
-	// The serialized witness script address raw data format is:
-	//   <witness_version><is_secret_script><encscripthashlen>
-	//   <encscripthash><encscriptlen><encscript>
-	//
-	// 1 byte witness version + 1 byte boolean + 4 bytes encrypted script
-	// hash len + encrypted script hash + 4 bytes encrypted script len +
-	// encrypted script
-	const minLength = 1 + 1 + 4 + 4
-
-	// Given the above, the length of the entry must be at a minimum
-	// the constant value sizes.
-	if len(row.rawData) < minLength {
-		str := "malformed serialized witness script address"
-		return nil, managerError(ErrDatabase, str, nil)
-	}
-
-	retRow := dbWitnessScriptAddressRow{
-		dbAddressRow:   *row,
-		witnessVersion: row.rawData[0],
-		isSecretScript: row.rawData[1] == 1,
-	}
-
-	hashLen := binary.LittleEndian.Uint32(row.rawData[2:6])
-	retRow.encryptedHash = make([]byte, hashLen)
-	copy(retRow.encryptedHash, row.rawData[6:6+hashLen])
-	offset := 6 + hashLen
-	scriptLen := binary.LittleEndian.Uint32(row.rawData[offset : offset+4])
-	offset += 4
-	retRow.encryptedScript = make([]byte, scriptLen)
-	copy(retRow.encryptedScript, row.rawData[offset:offset+scriptLen])
-
-	return &retRow, nil
-}
-
-// serializeWitnessScriptAddress returns the serialization of the raw data field
-// for a witness script address.
-func serializeWitnessScriptAddress(witnessVersion uint8, isSecretScript bool,
-	encryptedHash, encryptedScript []byte) []byte {
-
-	// The serialized witness script address raw data format is:
-	//   <witness_version><is_secret_script><encscripthashlen>
-	//   <encscripthash><encscriptlen><encscript>
-	//
-	// 1 byte witness version + 1 byte boolean + 4 bytes encrypted script
-	// hash len + encrypted script hash + 4 bytes encrypted script len +
-	// encrypted script
-
-	hashLen := uint32(len(encryptedHash))
-	scriptLen := uint32(len(encryptedScript))
-	rawData := make([]byte, 10+hashLen+scriptLen)
-	rawData[0] = witnessVersion
-	if isSecretScript {
-		rawData[1] = 1
-	}
-	binary.LittleEndian.PutUint32(rawData[2:6], hashLen)
-	copy(rawData[6:6+hashLen], encryptedHash)
-	offset := 6 + hashLen
-	binary.LittleEndian.PutUint32(rawData[offset:offset+4], scriptLen)
-	offset += 4
-	copy(rawData[offset:offset+scriptLen], encryptedScript)
-	return rawData
-}
-
-// fetchAddressByHash loads address information for the provided address hash
-// from the database.  The returned value is one of the address rows for the
-// specific address type.  The caller should use type assertions to ascertain
-// the type.  The caller should prefix the error message with the address hash
-// which caused the failure.
+// fetchAddressByHash loads the chained address row stored for the provided address hash from the database. The row of
+// an imported key yields an ErrAddressNotFound error wrapping errImportedAddress, and a row of any other type an
+// ErrDatabase error.
 func fetchAddressByHash(ns walletdb.ReadBucket, scope *KeyScope,
-	addrHash []byte) (interface{}, error) {
+	addrHash []byte) (*dbChainAddressRow, error) {
 
 	scopedBucket, err := fetchReadScopeBucket(ns, scope)
 	if err != nil {
@@ -1562,17 +1315,17 @@ func fetchAddressByHash(ns walletdb.ReadBucket, scope *KeyScope,
 	case adtChain:
 		return deserializeChainedAddress(row)
 	case adtImport:
-		return deserializeImportedAddress(row)
-	case adtTaprootScript:
-		// A taproot script address is just a normal script address that
-		// TLV encodes more stuff in the raw script part. But in the
-		// database we store the same fields.
-		return deserializeWitnessScriptAddress(row)
+		// The manager ignores the rows of imported keys and leaves them on disk as they are.
+		return nil, managerError(ErrAddressNotFound, "imported addresses are not supported", errImportedAddress)
 	}
 
 	str := fmt.Sprintf("unsupported address type '%d'", row.addrType)
 	return nil, managerError(ErrDatabase, str, nil)
 }
+
+// errImportedAddress is the underlying error of the ErrAddressNotFound error returned for the address row of an
+// imported key. The address iterators skip such rows.
+var errImportedAddress = errors.New("imported address")
 
 // fetchAddressUsed returns true if the provided address id was flagged as used.
 func fetchAddressUsed(ns walletdb.ReadBucket, scope *KeyScope,
@@ -1615,13 +1368,10 @@ func markAddressUsed(ns walletdb.ReadWriteBucket, scope *KeyScope,
 	return nil
 }
 
-// fetchAddress loads address information for the provided address id from the
-// database.  The returned value is one of the address rows for the specific
-// address type.  The caller should use type assertions to ascertain the type.
-// The caller should prefix the error message with the address which caused the
-// failure.
+// fetchAddress loads the chained address row stored for the provided address id from the database, as
+// fetchAddressByHash does.
 func fetchAddress(ns walletdb.ReadBucket, scope *KeyScope,
-	addressID []byte) (interface{}, error) {
+	addressID []byte) (*dbChainAddressRow, error) {
 
 	addrHash := sha256.Sum256(addressID)
 	return fetchAddressByHash(ns, scope, addrHash[:])
@@ -1709,32 +1459,6 @@ func putChainedAddress(ns walletdb.ReadWriteBucket, scope *KeyScope,
 			arow.pubKeyEncrypted, arow.privKeyEncrypted,
 			nextExternalIndex, nextInternalIndex, arow.name,
 		)
-
-	case accountWatchOnly:
-		arow, err := deserializeWatchOnlyAccountRow(accountID, row)
-		if err != nil {
-			return err
-		}
-
-		// Increment the appropriate next index depending on whether the
-		// branch is internal or external.
-		nextExternalIndex := arow.nextExternalIndex
-		nextInternalIndex := arow.nextInternalIndex
-		if branch == InternalBranch {
-			nextInternalIndex = index + 1
-		} else {
-			nextExternalIndex = index + 1
-		}
-
-		// Reserialize the account with the updated index and store it.
-		row.rawData, err = serializeWatchOnlyAccountRow(
-			arow.pubKeyEncrypted, arow.masterKeyFingerprint,
-			nextExternalIndex, nextInternalIndex, arow.name,
-			arow.addrSchema,
-		)
-		if err != nil {
-			return err
-		}
 	}
 
 	err = bucket.Put(accountID, serializeAccountRow(row))
@@ -1745,60 +1469,6 @@ func putChainedAddress(ns walletdb.ReadWriteBucket, scope *KeyScope,
 	}
 
 	return nil
-}
-
-// putImportedAddress stores the provided imported address information to the
-// database.
-func putImportedAddress(ns walletdb.ReadWriteBucket, scope *KeyScope,
-	addressID []byte, account uint32, status syncStatus,
-	encryptedPubKey, encryptedPrivKey []byte) error {
-
-	rawData := serializeImportedAddress(encryptedPubKey, encryptedPrivKey)
-	addrRow := dbAddressRow{
-		addrType:   adtImport,
-		account:    account,
-		addTime:    uint64(time.Now().Unix()),
-		syncStatus: status,
-		rawData:    rawData,
-	}
-	return putAddress(ns, scope, addressID, &addrRow)
-}
-
-// putWitnessScriptAddress stores the provided witness script address
-// information to the database.
-func putWitnessScriptAddress(ns walletdb.ReadWriteBucket, scope *KeyScope,
-	addressID []byte, account uint32, status syncStatus,
-	isSecretScript bool, encryptedHash, encryptedScript []byte) error {
-
-	rawData := serializeWitnessScriptAddress(
-		witnessVersionV1, isSecretScript, encryptedHash, encryptedScript,
-	)
-
-	addrRow := dbAddressRow{
-		addrType:   adtTaprootScript,
-		account:    account,
-		addTime:    uint64(time.Now().Unix()),
-		syncStatus: status,
-		rawData:    rawData,
-	}
-	if err := putAddress(ns, scope, addressID, &addrRow); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// existsAddress returns whether or not the address id exists in the database.
-func existsAddress(ns walletdb.ReadBucket, scope *KeyScope, addressID []byte) bool {
-	scopedBucket, err := fetchReadScopeBucket(ns, scope)
-	if err != nil {
-		return false
-	}
-
-	bucket := scopedBucket.NestedReadBucket(addrBucketName)
-
-	addrHash := sha256.Sum256(addressID)
-	return bucket.Get(addrHash[:]) != nil
 }
 
 // fetchAddrAccount returns the account to which the given address belongs to.
@@ -1826,7 +1496,7 @@ func fetchAddrAccount(ns walletdb.ReadBucket, scope *KeyScope,
 // forEachAccountAddress calls the given function with each address of the
 // given account stored in the manager, breaking early on error.
 func forEachAccountAddress(ns walletdb.ReadBucket, scope *KeyScope,
-	account uint32, fn func(rowInterface interface{}) error) error {
+	account uint32, fn func(row *dbChainAddressRow) error) error {
 
 	scopedBucket, err := fetchReadScopeBucket(ns, scope)
 	if err != nil {
@@ -1849,13 +1519,10 @@ func forEachAccountAddress(ns walletdb.ReadBucket, scope *KeyScope,
 		}
 
 		addrRow, err := fetchAddressByHash(ns, scope, k)
+		if errors.Is(err, errImportedAddress) {
+			return nil
+		}
 		if err != nil {
-			if merr, ok := err.(*ManagerError); ok {
-				desc := fmt.Sprintf("failed to fetch address hash '%s': %v",
-					k, merr.Description)
-				merr.Description = desc
-				return merr
-			}
 			return err
 		}
 
@@ -1870,7 +1537,7 @@ func forEachAccountAddress(ns walletdb.ReadBucket, scope *KeyScope,
 // forEachActiveAddress calls the given function with each active address
 // stored in the manager, breaking early on error.
 func forEachActiveAddress(ns walletdb.ReadBucket, scope *KeyScope,
-	fn func(rowInterface interface{}) error) error {
+	fn func(row *dbChainAddressRow) error) error {
 
 	scopedBucket, err := fetchReadScopeBucket(ns, scope)
 	if err != nil {
@@ -1888,11 +1555,8 @@ func forEachActiveAddress(ns walletdb.ReadBucket, scope *KeyScope,
 		// Deserialize the address row first to determine the field
 		// values.
 		addrRow, err := fetchAddressByHash(ns, scope, k)
-		if merr, ok := err.(*ManagerError); ok {
-			desc := fmt.Sprintf("failed to fetch address hash '%s': %v",
-				k, merr.Description)
-			merr.Description = desc
-			return merr
+		if errors.Is(err, errImportedAddress) {
+			return nil
 		}
 		if err != nil {
 			return err
@@ -1906,177 +1570,10 @@ func forEachActiveAddress(ns walletdb.ReadBucket, scope *KeyScope,
 	return nil
 }
 
-// deletePrivateKeys removes all private key material from the database.
-//
-// NOTE: Care should be taken when calling this function.  It is primarily
-// intended for use in converting to a watching-only copy.  Removing the private
-// keys from the main database without also marking it watching-only will result
-// in an unusable database.  It will also make any imported scripts and private
-// keys unrecoverable unless there is a backup copy available.
-func deletePrivateKeys(ns walletdb.ReadWriteBucket) error {
-	bucket := ns.NestedReadWriteBucket(mainBucketName)
-
-	// Delete the master private key params and the crypto private and
-	// script keys.
-	if err := bucket.Delete(masterPrivKeyName); err != nil {
-		str := "failed to delete master private key parameters"
-		return managerError(ErrDatabase, str, err)
-	}
-	if err := bucket.Delete(cryptoPrivKeyName); err != nil {
-		str := "failed to delete crypto private key"
-		return managerError(ErrDatabase, str, err)
-	}
-	if err := bucket.Delete(cryptoScriptKeyName); err != nil {
-		str := "failed to delete crypto script key"
-		return managerError(ErrDatabase, str, err)
-	}
-	if err := bucket.Delete(masterHDPrivName); err != nil {
-		str := "failed to delete master HD priv key"
-		return managerError(ErrDatabase, str, err)
-	}
-
-	// With the master key and meta encryption keys deleted, we'll need to
-	// delete the keys for all known scopes as well.
-	scopeBucket := ns.NestedReadWriteBucket(scopeBucketName)
-	err := scopeBucket.ForEach(func(scopeKey, _ []byte) error {
-		if len(scopeKey) != 8 {
-			return nil
-		}
-
-		managerScopeBucket := scopeBucket.NestedReadWriteBucket(scopeKey)
-
-		if err := managerScopeBucket.Delete(coinTypePrivKeyName); err != nil {
-			str := "failed to delete cointype private key"
-			return managerError(ErrDatabase, str, err)
-		}
-
-		// Delete the account extended private key for all accounts.
-		bucket = managerScopeBucket.NestedReadWriteBucket(acctBucketName)
-		err := bucket.ForEach(func(k, v []byte) error {
-			// Skip buckets.
-			if v == nil {
-				return nil
-			}
-
-			// Deserialize the account row first to determine the type.
-			row, err := deserializeAccountRow(k, v)
-			if err != nil {
-				return err
-			}
-
-			switch row.acctType {
-			case accountDefault:
-				arow, err := deserializeDefaultAccountRow(k, row)
-				if err != nil {
-					return err
-				}
-
-				// Reserialize the account without the private key and
-				// store it.
-				row.rawData = serializeDefaultAccountRow(
-					arow.pubKeyEncrypted, nil,
-					arow.nextExternalIndex, arow.nextInternalIndex,
-					arow.name,
-				)
-				err = bucket.Put(k, serializeAccountRow(row))
-				if err != nil {
-					str := "failed to delete account private key"
-					return managerError(ErrDatabase, str, err)
-				}
-
-			// Watch-only accounts don't contain any private keys.
-			case accountWatchOnly:
-			}
-
-			return nil
-		})
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-
-		// Delete the private key for all imported addresses.
-		bucket = managerScopeBucket.NestedReadWriteBucket(addrBucketName)
-		err = bucket.ForEach(func(k, v []byte) error {
-			// Skip buckets.
-			if v == nil {
-				return nil
-			}
-
-			// Deserialize the address row first to determine the field
-			// values.
-			row, err := deserializeAddressRow(v)
-			if err != nil {
-				return err
-			}
-
-			switch row.addrType {
-			case adtChain:
-				// Chain addresses derive their private keys from the account
-				// private key, so there's no separate private key material
-				// to delete. Nothing to do here.
-
-			case adtImport:
-				irow, err := deserializeImportedAddress(row)
-				if err != nil {
-					return err
-				}
-
-				// Reserialize the imported address without the private
-				// key and store it.
-				row.rawData = serializeImportedAddress(
-					irow.encryptedPubKey, nil)
-				err = bucket.Put(k, serializeAddressRow(row))
-				if err != nil {
-					str := "failed to delete imported private key"
-					return managerError(ErrDatabase, str, err)
-				}
-
-			case adtTaprootScript:
-				srow, err := deserializeWitnessScriptAddress(row)
-				if err != nil {
-					return err
-				}
-
-				// If the script is considered to be public, we
-				// don't need to do anything.
-				if !srow.isSecretScript {
-					return nil
-				}
-
-				// Re-serialize the script address without the
-				// script and store it.
-				row.rawData = serializeWitnessScriptAddress(
-					srow.witnessVersion, srow.isSecretScript,
-					srow.encryptedHash, nil,
-				)
-				err = bucket.Put(k, serializeAddressRow(row))
-				if err != nil {
-					str := "failed to delete imported script"
-					return managerError(ErrDatabase, str, err)
-				}
-
-			default:
-				return fmt.Errorf("unsupported address type: %d", row.addrType)
-			}
-
-			return nil
-		})
-		if err != nil {
-			return maybeConvertDbError(err)
-		}
-
-		return nil
-	})
-	if err != nil {
-		return maybeConvertDbError(err)
-	}
-
-	return nil
-}
-
-// fetchSyncedTo loads the block stamp the manager is synced to from the
-// database.
-func fetchSyncedTo(ns walletdb.ReadBucket) (*BlockStamp, error) {
+// FetchSyncedTo loads the block stamp the manager is synced to from the database. Manager.SyncedTo answers from memory,
+// which is updated when the database transaction that advances the sync height commits, so a reader that combines the
+// sync height with other data of a database transaction takes the height from that transaction with this function.
+func FetchSyncedTo(ns walletdb.ReadBucket) (*BlockStamp, error) {
 	bucket := ns.NestedReadBucket(syncBucketName)
 
 	// The serialized synced to format is:
@@ -2506,10 +2003,8 @@ func createScopedManagerNS(ns walletdb.ReadWriteBucket, scope *KeyScope) error {
 // createManagerNS creates the initial namespace structure needed for all of
 // the manager data.  This includes things such as all of the buckets as well
 // as the version and creation date. In addition to creating the key space for
-// the root address manager, we'll also create internal scopes for all the
-// default manager scope types.
-func createManagerNS(ns walletdb.ReadWriteBucket,
-	defaultScopes map[KeyScope]ScopeAddrSchema) error {
+// the root address manager, we'll also create the BIP0086 scope.
+func createManagerNS(ns walletdb.ReadWriteBucket) error {
 
 	// First, we'll create all the relevant buckets that stem off of the
 	// main bucket.
@@ -2537,33 +2032,26 @@ func createManagerNS(ns walletdb.ReadWriteBucket,
 		return managerError(ErrDatabase, str, err)
 	}
 
-	// Next, we'll create the namespace for each of the relevant default
-	// manager scopes.
-	for scope, scopeSchema := range defaultScopes {
-		scope, scopeSchema := scope, scopeSchema
-
-		// Before we create the entire namespace of this scope, we'll
-		// update the schema mapping to note what types of addresses it
-		// prefers.
-		scopeKey := scopeToBytes(&scope)
-		schemaBytes := scopeSchemaToBytes(&scopeSchema)
-		err := scopeSchemas.Put(scopeKey[:], schemaBytes)
-		if err != nil {
-			return err
-		}
-
-		err = createScopedManagerNS(scopeBucket, &scope)
-		if err != nil {
-			return err
-		}
-
-		err = putLastAccount(ns, &scope, DefaultAccountNum)
-		if err != nil {
-			return err
-		}
+	// Next, we'll create the namespace of the BIP0086 scope, after storing its
+	// address schema row.
+	scope := KeyScopeBIP0086
+	scopeKey := scopeToBytes(&scope)
+	err = scopeSchemas.Put(scopeKey[:], bip0086ScopeSchema)
+	if err != nil {
+		return err
 	}
 
-	if err := putManagerVersion(ns, latestMgrVersion); err != nil {
+	err = createScopedManagerNS(scopeBucket, &scope)
+	if err != nil {
+		return err
+	}
+
+	err = putLastAccount(ns, &scope, DefaultAccountNum)
+	if err != nil {
+		return err
+	}
+
+	if err := putManagerVersion(ns, LatestMgrVersion); err != nil {
 		return err
 	}
 

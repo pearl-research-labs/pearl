@@ -6,13 +6,10 @@
 package wtxmgr
 
 import (
-	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"time"
 
-	"github.com/lightningnetwork/lnd/clock"
 	"github.com/pearl-research-labs/pearl/node/blockchain"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
@@ -21,44 +18,15 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
 
-const (
-	// TxLabelLimit is the length limit we impose on transaction labels.
-	TxLabelLimit = 500
-)
-
 var (
-	// ErrEmptyLabel is returned when an attempt to write a label that is
-	// empty is made.
-	ErrEmptyLabel = errors.New("empty transaction label not allowed")
-
-	// ErrLabelTooLong is returned when an attempt to write a label that is
-	// to long is made.
-	ErrLabelTooLong = errors.New("transaction label exceeds limit")
-
-	// ErrNoLabelBucket is returned when the bucket holding optional
-	// transaction labels is not found. This occurs when no transactions
-	// have been labelled yet.
-	ErrNoLabelBucket = errors.New("labels bucket does not exist")
-
-	// ErrTxLabelNotFound is returned when no label is found for a
-	// transaction hash.
-	ErrTxLabelNotFound = errors.New("label for transaction not found")
-
-	// ErrUnknownOutput is an error returned when an output not known to the
-	// wallet is attempted to be locked.
-	ErrUnknownOutput = errors.New("unknown output")
-
-	// ErrOutputAlreadyLocked is an error returned when an output has
-	// already been locked to a different ID.
-	ErrOutputAlreadyLocked = errors.New("output already locked")
-
-	// ErrOutputUnlockNotAllowed is an error returned when an output unlock
-	// is attempted with a different ID than the one which locked it.
-	ErrOutputUnlockNotAllowed = errors.New("output unlock not alowed")
-
 	// ErrDuplicateTx is returned when attempting to record a mined or
 	// unmined transaction that is already recorded.
 	ErrDuplicateTx = errors.New("transaction already exists")
+
+	// ErrBlockReplaced is returned when a transaction is recorded as mined in a block other than the one the store
+	// holds at that height. The chain has replaced one of the two blocks, which only the caller can tell: it has to
+	// roll back to the chain before it records the transaction.
+	ErrBlockReplaced = errors.New("the transaction store holds another block at this height")
 )
 
 // Block contains the minimum amount of data to uniquely identify any block on
@@ -100,15 +68,6 @@ type indexedIncidence struct {
 	index uint32
 }
 
-// debit records the debits a transaction record makes from previous wallet
-// transaction credits.
-type debit struct {
-	txHash chainhash.Hash
-	index  uint32
-	amount btcutil.Amount
-	spends indexedIncidence
-}
-
 // credit describes a transaction output which was or is spendable by wallet.
 type credit struct {
 	outPoint wire.OutPoint
@@ -120,51 +79,20 @@ type credit struct {
 
 // TxRecord represents a transaction managed by the Store.
 type TxRecord struct {
-	MsgTx        wire.MsgTx
-	Hash         chainhash.Hash
-	Received     time.Time
-	SerializedTx []byte // Optional: may be nil
+	MsgTx    wire.MsgTx
+	Hash     chainhash.Hash
+	Received time.Time
 }
 
-// LockedOutput is a type that contains an outpoint of an UTXO and its lock
-// lease information.
-type LockedOutput struct {
-	Outpoint   wire.OutPoint
-	LockID     LockID
-	Expiration time.Time
-}
-
-// NewTxRecord creates a new transaction record that may be inserted into the
-// store.  It uses memoization to save the transaction hash and the serialized
-// transaction.
-func NewTxRecord(serializedTx []byte, received time.Time) (*TxRecord, error) {
-	rec := &TxRecord{
-		Received:     received,
-		SerializedTx: serializedTx,
-	}
-	err := rec.MsgTx.Deserialize(bytes.NewReader(serializedTx))
-	if err != nil {
-		str := "failed to deserialize transaction"
-		return nil, storeError(ErrInput, str, err)
-	}
-	copy(rec.Hash[:], chainhash.DoubleHashB(serializedTx))
-	return rec, nil
-}
-
-// NewTxRecordFromMsgTx creates a new transaction record that may be inserted
-// into the store.
+// NewTxRecordFromMsgTx creates a new transaction record that may be inserted into the store. The record is keyed by
+// the txid of msgTx and keeps a shallow copy of it, which shares its inputs and outputs. The transaction is
+// serialized when the record is written to the store, so msgTx must not be changed before then. The error is always
+// nil.
 func NewTxRecordFromMsgTx(msgTx *wire.MsgTx, received time.Time) (*TxRecord, error) {
-	buf := bytes.NewBuffer(make([]byte, 0, msgTx.SerializeSize()))
-	err := msgTx.Serialize(buf)
-	if err != nil {
-		str := "failed to serialize transaction"
-		return nil, storeError(ErrInput, str, err)
-	}
 	rec := &TxRecord{
-		MsgTx:        *msgTx,
-		Received:     received,
-		SerializedTx: buf.Bytes(),
-		Hash:         msgTx.TxHash(),
+		MsgTx:    *msgTx,
+		Received: received,
+		Hash:     msgTx.TxHash(),
 	}
 
 	return rec, nil
@@ -182,25 +110,14 @@ type Credit struct {
 	FromCoinBase bool
 }
 
-// LockID represents a unique context-specific ID assigned to an output lock.
-type LockID [32]byte
-
 // Store implements a transaction store for storing and managing wallet
 // transactions.
 type Store struct {
 	chainParams *chaincfg.Params
-
-	// clock is used to determine when outputs locks have expired.
-	clock clock.Clock
-
-	// Event callbacks.  These execute in the same goroutine as the wtxmgr
-	// caller.
-	NotifyUnspent func(hash *chainhash.Hash, index uint32)
 }
 
 // Open opens the wallet transaction store from a walletdb namespace.  If the
-// store does not exist, ErrNoExist is returned. `lockDuration` represents how
-// long outputs are locked for.
+// store does not exist, ErrNoExist is returned.
 func Open(ns walletdb.ReadBucket, chainParams *chaincfg.Params) (*Store, error) {
 
 	// Open the store.
@@ -208,15 +125,8 @@ func Open(ns walletdb.ReadBucket, chainParams *chaincfg.Params) (*Store, error) 
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{chainParams, clock.NewDefaultClock(), nil} // TODO: set callbacks
+	s := &Store{chainParams}
 	return s, nil
-}
-
-// Create creates a new persistent transaction store in the walletdb namespace.
-// Creating the store when one already exists in this namespace will error with
-// ErrAlreadyExists.
-func Create(ns walletdb.ReadWriteBucket) error {
-	return createStore(ns)
 }
 
 // updateMinedBalance updates the mined balance within the store, if changed,
@@ -294,24 +204,20 @@ func (s *Store) updateMinedBalance(ns walletdb.ReadWriteBucket, rec *TxRecord,
 		spentBy:  indexedIncidence{index: ^uint32(0)},
 	}
 
-	it := makeUnminedCreditIterator(ns, &rec.Hash)
-	for it.next() {
-		// TODO: This should use the raw apis.  The credit value (it.cv)
+	// The scan writes to the credits and unspent buckets only.
+	err = forEachWithPrefix(ns.NestedReadBucket(bucketUnminedCredits), rec.Hash[:], func(k, v []byte) error {
+		// TODO: This should use the raw apis.  The credit value (v)
 		// can be moved from unmined directly to the credits bucket.
 		// The key needs a modification to include the block
 		// height/hash.
-		index, err := fetchRawUnminedCreditIndex(it.ck)
-		if err != nil {
-			return err
-		}
-		amount, change, err := fetchRawUnminedCreditAmountChange(it.cv)
+		unmined, err := readRawUnminedCreditRecord(k, v)
 		if err != nil {
 			return err
 		}
 
-		cred.outPoint.Index = index
-		cred.amount = amount
-		cred.change = change
+		cred.outPoint.Index = unmined.Index
+		cred.amount = unmined.Amount
+		cred.change = unmined.Change
 
 		if err := putUnspentCredit(ns, &cred); err != nil {
 			return err
@@ -321,10 +227,11 @@ func (s *Store) updateMinedBalance(ns walletdb.ReadWriteBucket, rec *TxRecord,
 			return err
 		}
 
-		newMinedBalance += amount
-	}
-	if it.err != nil {
-		return it.err
+		newMinedBalance += unmined.Amount
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
 	// Update the balance if it has changed.
@@ -417,6 +324,14 @@ func (s *Store) insertMinedTx(ns walletdb.ReadWriteBucket, rec *TxRecord,
 	// the transaction hash to the set of transactions from this block.
 	var err error
 	blockKey, blockValue := existsBlockRecord(ns, block.Height)
+
+	// A block record names one block. Appending this transaction to the record of another block at this height
+	// would list it under a block it is not in, and the next rollback of this height would not find its record. A
+	// record too short to name a block is left to appendRawBlockRecord, which reports it.
+	if len(blockValue) >= chainhash.HashSize && !recordsBlock(blockValue, &block.Block) {
+		return fmt.Errorf("%w: height %d, recording a transaction of block %v", ErrBlockReplaced, block.Height,
+			block.Hash)
+	}
 	if blockValue == nil {
 		err = putBlockRecord(ns, block, &rec.Hash)
 	} else {
@@ -455,45 +370,22 @@ func (s *Store) insertMinedTx(ns walletdb.ReadWriteBucket, rec *TxRecord,
 	// from the unconfirmed set.  This also handles removing unconfirmed
 	// transaction spend chains if any other unconfirmed transactions spend
 	// outputs of the removed double spend.
-	if err := s.removeDoubleSpends(ns, rec); err != nil {
-		return err
-	}
-
-	// Clear any locked outputs since we now have a confirmed spend for
-	// them, making them not eligible for coin selection anyway.
-	for _, txIn := range rec.MsgTx.TxIn {
-		if err := unlockOutput(ns, txIn.PreviousOutPoint); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return s.removeDoubleSpends(ns, rec)
 }
 
 // AddCredit marks a transaction record as containing a transaction output
 // spendable by wallet.  The output is added unspent, and is marked spent
-// when a new transaction spending the output is inserted into the store.
+// when a new transaction spending the output is inserted into the store.  A
+// credit that the store already holds is left as it is.
 //
 // TODO(jrick): This should not be necessary.  Instead, pass the indexes
 // that are known to contain credits when a transaction or merkleblock is
 // inserted into the store.
 func (s *Store) AddCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *BlockMeta, index uint32, change bool) error {
 	if int(index) >= len(rec.MsgTx.TxOut) {
-		str := "transaction output does not exist"
-		return storeError(ErrInput, str, nil)
+		return errors.New("transaction output does not exist")
 	}
 
-	isNew, err := s.addCredit(ns, rec, block, index, change)
-	if err == nil && isNew && s.NotifyUnspent != nil {
-		s.NotifyUnspent(&rec.Hash, index)
-	}
-	return err
-}
-
-// addCredit is an AddCredit helper that runs in an update transaction.  The
-// bool return specifies whether the unspent output is newly added (true) or a
-// duplicate (false).
-func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *BlockMeta, index uint32, change bool) (bool, error) {
 	txOutAmt := btcutil.Amount(rec.MsgTx.TxOut[index].Value)
 
 	if block == nil {
@@ -505,19 +397,19 @@ func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 			log.Tracef("Ignoring credit for outpoint %v:%v",
 				rec.Hash.String(), index)
 
-			return false, nil
+			return nil
 		}
 		if _, tv := latestTxRecord(ns, &rec.Hash); tv != nil {
 			log.Tracef("Ignoring credit for existing confirmed transaction %v",
 				rec.Hash.String())
-			return false, nil
+			return nil
 		}
 		v := valueUnminedCredit(txOutAmt, change)
 
 		log.Debugf("Add unmined credit=%v for outpoint %v:%v", txOutAmt,
 			rec.Hash, index)
 
-		return true, putRawUnminedCredit(ns, k, v)
+		return putRawUnminedCredit(ns, k, v)
 	}
 
 	k, v := existsCredit(ns, &rec.Hash, index, &block.Block)
@@ -525,7 +417,7 @@ func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 		log.Tracef("Ignoring exsiting credit for outpoint %v:%v",
 			rec.Hash.String(), index)
 
-		return false, nil
+		return nil
 	}
 
 	log.Debugf("Add mined credit=%v for outpoint %v:%v", txOutAmt, rec.Hash,
@@ -544,28 +436,24 @@ func (s *Store) addCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 	v = valueUnspentCredit(&cred)
 	err := putRawCredit(ns, k, v)
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	minedBalance, err := fetchMinedBalance(ns)
 	if err != nil {
-		return false, err
+		return err
 	}
 	err = putMinedBalance(ns, minedBalance+txOutAmt)
 	if err != nil {
-		return false, err
+		return err
 	}
 
-	return true, putUnspent(ns, &cred.outPoint, &block.Block)
+	return putUnspent(ns, &cred.outPoint, &block.Block)
 }
 
 // Rollback removes all blocks at height onwards, moving any transactions within
 // each block to the unconfirmed pool.
 func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
-	return s.rollback(ns, height)
-}
-
-func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 	minedBalance, err := fetchMinedBalance(ns)
 	if err != nil {
 		return err
@@ -581,7 +469,7 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 	var coinBaseCredits []wire.OutPoint
 	var heightsToRemove []int32
 
-	it := makeReverseBlockIterator(ns)
+	it := makeReadReverseBlockIterator(ns)
 	for it.prev() {
 		b := &it.elem
 		if it.elem.Height < height {
@@ -596,15 +484,25 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 		for i := range b.transactions {
 			txHash := &b.transactions[i]
 
-			recKey := keyTxRecord(txHash, &b.Block)
-			recVal := existsRawTxRecord(ns, recKey)
+			// A record is keyed by the block of its block record. Earlier releases could also list, under a
+			// block the chain had replaced, a transaction recorded for the replacement, and list a transaction
+			// twice. Detach the record such a store holds at this height, and skip an entry that has none left.
+			recBlock := b.Block
+			recVal := existsRawTxRecord(ns, keyTxRecord(txHash, &recBlock))
+			displaced := recVal == nil
+			if displaced {
+				recBlock, recVal = txRecordAtHeight(ns, txHash, b.Height)
+				if recVal == nil {
+					continue
+				}
+			}
 			var rec TxRecord
 			err = readRawTxRecord(txHash, recVal, &rec)
 			if err != nil {
 				return err
 			}
 
-			err = deleteTxRecord(ns, txHash, &b.Block)
+			err = deleteTxRecord(ns, txHash, &recBlock)
 			if err != nil {
 				return err
 			}
@@ -617,7 +515,7 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 				op := wire.OutPoint{Hash: rec.Hash}
 				for i, output := range rec.MsgTx.TxOut {
 					k, v := existsCredit(ns, &rec.Hash,
-						uint32(i), &b.Block)
+						uint32(i), &recBlock)
 					if v == nil {
 						continue
 					}
@@ -642,9 +540,14 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 				continue
 			}
 
-			err = putRawUnmined(ns, txHash[:], recVal)
-			if err != nil {
-				return err
+			// A transaction listed twice has become unmined with its first record: it and its inputs are
+			// recorded as unmined once.
+			alreadyUnmined := displaced && existsRawUnmined(ns, txHash[:]) != nil
+			if !alreadyUnmined {
+				err = putRawUnmined(ns, txHash[:], recVal)
+				if err != nil {
+					return err
+				}
 			}
 
 			// For each debit recorded for this transaction, mark
@@ -656,16 +559,18 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 				prevOut := &input.PreviousOutPoint
 				prevOutKey := canonicalOutPoint(&prevOut.Hash,
 					prevOut.Index)
-				err = putRawUnminedInput(ns, prevOutKey, rec.Hash[:])
-				if err != nil {
-					return err
+				if !alreadyUnmined {
+					err = putRawUnminedInput(ns, prevOutKey, rec.Hash[:])
+					if err != nil {
+						return err
+					}
 				}
 
 				// If this input is a debit, remove the debit
 				// record and mark the credit that it spent as
 				// unspent, incrementing the mined balance.
 				debKey, credKey, err := existsDebit(ns,
-					&rec.Hash, uint32(i), &b.Block)
+					&rec.Hash, uint32(i), &recBlock)
 				if err != nil {
 					return err
 				}
@@ -716,17 +621,17 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 			// TODO: use a credit iterator
 			for i, output := range rec.MsgTx.TxOut {
 				k, v := existsCredit(ns, &rec.Hash, uint32(i),
-					&b.Block)
+					&recBlock)
 				if v == nil {
 					continue
 				}
 
-				amt, change, err := fetchRawCreditAmountChange(v)
+				cred, err := readRawCreditValue(v)
 				if err != nil {
 					return err
 				}
 				outPointKey := canonicalOutPoint(&rec.Hash, uint32(i))
-				unminedCredVal := valueUnminedCredit(amt, change)
+				unminedCredVal := valueUnminedCredit(cred.Amount, cred.Change)
 				err = putRawUnminedCredit(ns, outPointKey, unminedCredVal)
 				if err != nil {
 					return err
@@ -737,33 +642,28 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 					return err
 				}
 
-				credKey := existsRawUnspent(ns, outPointKey)
-				if credKey != nil {
+				switch {
+				case existsRawUnspent(ns, outPointKey) != nil:
 					minedBalance -= btcutil.Amount(output.Value)
 					err = deleteRawUnspent(ns, outPointKey)
 					if err != nil {
 						return err
 					}
+
+				// The balance counted an unspent output once for each block it was recorded under, and the
+				// record under the block of the block record has already taken its unspent entry.
+				case displaced && !cred.Spent:
+					minedBalance -= btcutil.Amount(output.Value)
 				}
 			}
 		}
-
-		// reposition cursor before deleting this k/v pair and advancing to the
-		// previous.
-		it.reposition(it.elem.Height)
-
-		// Avoid cursor deletion until bolt issue #620 is resolved.
-		// err = it.delete()
-		// if err != nil {
-		// 	return err
-		// }
 	}
 	if it.err != nil {
 		return it.err
 	}
 
-	// Delete the block records outside of the iteration since cursor deletion
-	// is broken.
+	// Delete the block records only now, since the loop above iterates the
+	// blocks bucket and must not write to it.
 	for _, h := range heightsToRemove {
 		err = deleteBlockRecord(ns, h)
 		if err != nil {
@@ -773,36 +673,24 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 
 	for _, op := range coinBaseCredits {
 		opKey := canonicalOutPoint(&op.Hash, op.Index)
-		unminedSpendTxHashKeys := fetchUnminedInputSpendTxHashes(ns, opKey)
-		for _, unminedSpendTxHashKey := range unminedSpendTxHashKeys {
-			unminedVal := existsRawUnmined(ns, unminedSpendTxHashKey[:])
-
-			// If the spending transaction spends multiple outputs
-			// from the same transaction, we'll find duplicate
-			// entries within the store, so it's possible we're
-			// unable to find it if the conflicts have already been
-			// removed in a previous iteration.
-			if unminedVal == nil {
-				continue
-			}
-
-			var unminedRec TxRecord
-			unminedRec.Hash = unminedSpendTxHashKey
-			err = readRawTxRecord(&unminedRec.Hash, unminedVal, &unminedRec)
-			if err != nil {
-				return err
-			}
-
-			log.Debugf("Transaction %v spends a removed coinbase "+
-				"output -- removing as well", unminedRec.Hash)
-			err = s.removeConflict(ns, &unminedRec)
-			if err != nil {
-				return err
-			}
+		err = s.removeUnminedSpenders(ns, opKey, op.Hash, "Transaction %v spends a removed coinbase "+
+			"output -- removing as well")
+		if err != nil {
+			return err
 		}
 	}
 
 	return putMinedBalance(ns, minedBalance)
+}
+
+// creditOutput returns the output of rec that the credit op names, or an ErrData error, as TxDetails returns, if rec
+// has no such output.
+func creditOutput(rec *TxRecord, op wire.OutPoint) (*wire.TxOut, error) {
+	if int(op.Index) >= len(rec.MsgTx.TxOut) {
+		str := "saved credit index exceeds number of outputs"
+		return nil, storeError(ErrData, str, nil)
+	}
+	return rec.MsgTx.TxOut[op.Index], nil
 }
 
 // fetchCredits retrieves credits from the store based on the provided filters.
@@ -810,17 +698,14 @@ func (s *Store) rollback(ns walletdb.ReadWriteBucket, height int32) error {
 //
 // Parameters:
 //   - ns: The database bucket to read from.
-//   - includeLocked: If true, credits locked by LockOutput are included.
 //   - includeSpentByUnmined: If true, credits spent by unmined transactions
 //     are included.
 //   - populateFullDetails: If true, all fields of the Credit struct are
 //     populated. Otherwise, only OutPoint and PkScript are populated.
-func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeLocked bool,
-	includeSpentByUnmined bool,
+func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 	populateFullDetails bool) ([]Credit, error) {
 
 	var credits []Credit
-	now := s.clock.Now() // Cache current time for lock checks
 
 	// Iterate over mined unspent credits (bucketUnspent).
 	unspentBucket := ns.NestedReadBucket(bucketUnspent)
@@ -830,14 +715,6 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeLocked bool,
 			err := readCanonicalOutPoint(k, &op)
 			if err != nil {
 				return err
-			}
-
-			// Check if locked, skip if necessary.
-			if !includeLocked {
-				_, _, isLocked := isLockedOutput(ns, op, now)
-				if isLocked {
-					return nil
-				}
 			}
 
 			// Check if spent by unmined, skip if necessary.
@@ -865,7 +742,10 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeLocked bool,
 					"for mined credit: %w", op.Hash, err)
 			}
 
-			txOut := rec.MsgTx.TxOut[op.Index]
+			txOut, err := creditOutput(rec, op)
+			if err != nil {
+				return err
+			}
 			cred := Credit{
 				OutPoint: op,
 				PkScript: txOut.PkScript,
@@ -900,12 +780,11 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeLocked bool,
 		if err != nil {
 			// Check if it's already a storeError, otherwise wrap
 			// it.
-			if _, ok := err.(Error); ok {
+			if _, ok := err.(kindError); ok {
 				return nil, err
 			}
 
-			str := "failed iterating unspent bucket"
-			return nil, storeError(ErrDatabase, str, err)
+			return nil, fmt.Errorf("failed iterating unspent bucket: %w", err)
 		}
 	}
 
@@ -916,14 +795,6 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeLocked bool,
 			var op wire.OutPoint
 			if err := readCanonicalOutPoint(k, &op); err != nil {
 				return err
-			}
-
-			// Check if locked, skip if necessary.
-			if !includeLocked {
-				_, _, isLocked := isLockedOutput(ns, op, now)
-				if isLocked {
-					return nil
-				}
 			}
 
 			// Check if spent by unmined, skip if necessary.
@@ -957,7 +828,10 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeLocked bool,
 					err)
 			}
 
-			txOut := rec.MsgTx.TxOut[op.Index]
+			txOut, err := creditOutput(&rec, op)
+			if err != nil {
+				return err
+			}
 			cred := Credit{
 				OutPoint: op,
 				PkScript: txOut.PkScript,
@@ -982,11 +856,10 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeLocked bool,
 		if err != nil {
 			// Check if it's already a storeError, otherwise wrap
 			// it.
-			if _, ok := err.(Error); ok {
+			if _, ok := err.(kindError); ok {
 				return nil, err
 			}
-			str := "failed iterating unmined credits bucket"
-			return nil, storeError(ErrDatabase, str, err)
+			return nil, fmt.Errorf("failed iterating unmined credits bucket: %w", err)
 		}
 	}
 
@@ -994,395 +867,21 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeLocked bool,
 }
 
 // OutputsToWatch returns a list of outputs to monitor during the wallet's
-// startup. The returned items are similar to UnspentOutputs, exccept the
-// locked outputs and unmined credits are also returned here. In addition, we
+// startup. The returned items are similar to UnspentOutputs, except that
+// outputs spent by unmined transactions are also returned here. In addition, we
 // only set the field `OutPoint` and `PkScript` for the `Credit`, as these are
 // the only fields used during the rescan.
 func (s *Store) OutputsToWatch(ns walletdb.ReadBucket) ([]Credit, error) {
 	// OutputsToWatch needs all known outputs (mined and unmined),
-	// including locked ones and those spent by other unmined txs,
-	// but only requires minimal details (OutPoint, PkScript).
-	return s.fetchCredits(ns, true, true, false)
+	// including those spent by other unmined txs, but only requires
+	// minimal details (OutPoint, PkScript).
+	return s.fetchCredits(ns, true, false)
 }
 
 // UnspentOutputs returns all unspent received transaction outputs.
 // The order is undefined.
 func (s *Store) UnspentOutputs(ns walletdb.ReadBucket) ([]Credit, error) {
-	// UnspentOutputs needs outputs that are actually spendable:
-	// - Not locked.
-	// - Not spent by an unmined transaction.
-	// It requires full credit details.
-	return s.fetchCredits(ns, false, false, true)
-}
-
-// Balance returns the spendable wallet balance (total value of all unspent
-// transaction outputs) given a minimum of minConf confirmations, calculated
-// at a current chain height of curHeight.  Coinbase outputs are only included
-// in the balance if maturity has been reached.
-//
-// Balance may return unexpected results if syncHeight is lower than the block
-// height of the most recent mined transaction in the store.
-func (s *Store) Balance(ns walletdb.ReadBucket, minConf int32, syncHeight int32) (btcutil.Amount, error) {
-	bal, err := fetchMinedBalance(ns)
-	if err != nil {
-		return 0, err
-	}
-
-	// Subtract the balance for each credit that is spent by an unmined
-	// transaction.
-	var op wire.OutPoint
-	var block Block
-	err = ns.NestedReadBucket(bucketUnspent).ForEach(func(k, v []byte) error {
-		err := readCanonicalOutPoint(k, &op)
-		if err != nil {
-			return err
-		}
-		err = readUnspentBlock(v, &block)
-		if err != nil {
-			return err
-		}
-
-		// Subtract the output's amount if it's locked.
-		_, _, isLocked := isLockedOutput(ns, op, s.clock.Now())
-		if isLocked {
-			_, v := existsCredit(ns, &op.Hash, op.Index, &block)
-			amt, err := fetchRawCreditAmount(v)
-			if err != nil {
-				return err
-			}
-			bal -= amt
-
-			// To prevent decrementing the balance twice if the
-			// output has an unconfirmed spend, return now.
-			return nil
-		}
-
-		if existsRawUnminedInput(ns, k) != nil {
-			_, v := existsCredit(ns, &op.Hash, op.Index, &block)
-			amt, err := fetchRawCreditAmount(v)
-			if err != nil {
-				return err
-			}
-			bal -= amt
-		}
-
-		return nil
-	})
-	if err != nil {
-		if _, ok := err.(Error); ok {
-			return 0, err
-		}
-		str := "failed iterating unspent outputs"
-		return 0, storeError(ErrDatabase, str, err)
-	}
-
-	// Decrement the balance for any unspent credit with less than
-	// minConf confirmations and any (unspent) immature coinbase credit.
-	coinbaseMaturity := int32(s.chainParams.CoinbaseMaturity)
-	stopConf := minConf
-	if coinbaseMaturity > stopConf {
-		stopConf = coinbaseMaturity
-	}
-	lastHeight := syncHeight - stopConf
-	blockIt := makeReadReverseBlockIterator(ns)
-	for blockIt.prev() {
-		block := &blockIt.elem
-
-		if block.Height < lastHeight {
-			break
-		}
-
-		for i := range block.transactions {
-			txHash := &block.transactions[i]
-			rec, err := fetchTxRecord(ns, txHash, &block.Block)
-			if err != nil {
-				return 0, err
-			}
-			numOuts := uint32(len(rec.MsgTx.TxOut))
-			for i := uint32(0); i < numOuts; i++ {
-				// Avoid double decrementing the credit amount
-				// if it was already removed for being spent by
-				// an unmined tx or being locked.
-				op = wire.OutPoint{Hash: *txHash, Index: i}
-				_, _, isLocked := isLockedOutput(
-					ns, op, s.clock.Now(),
-				)
-				if isLocked {
-					continue
-				}
-				opKey := canonicalOutPoint(txHash, i)
-				if existsRawUnminedInput(ns, opKey) != nil {
-					continue
-				}
-
-				_, v := existsCredit(ns, txHash, i, &block.Block)
-				if v == nil {
-					continue
-				}
-				amt, spent, err := fetchRawCreditAmountSpent(v)
-				if err != nil {
-					return 0, err
-				}
-				if spent {
-					continue
-				}
-				confs := syncHeight - block.Height + 1
-				if confs < minConf || (blockchain.IsCoinBaseTx(&rec.MsgTx) &&
-					confs < coinbaseMaturity) {
-					bal -= amt
-				}
-			}
-		}
-	}
-	if blockIt.err != nil {
-		return 0, blockIt.err
-	}
-
-	// If unmined outputs are included, increment the balance for each
-	// output that is unspent.
-	if minConf == 0 {
-		err = ns.NestedReadBucket(bucketUnminedCredits).ForEach(func(k, v []byte) error {
-			if err := readCanonicalOutPoint(k, &op); err != nil {
-				return err
-			}
-
-			// Skip adding the balance for this output if it's
-			// locked.
-			_, _, isLocked := isLockedOutput(ns, op, s.clock.Now())
-			if isLocked {
-				return nil
-			}
-
-			if existsRawUnminedInput(ns, k) != nil {
-				// Output is spent by an unmined transaction.
-				// Skip to next unmined credit.
-				return nil
-			}
-
-			amount, err := fetchRawUnminedCreditAmount(v)
-			if err != nil {
-				return err
-			}
-			bal += amount
-			return nil
-		})
-		if err != nil {
-			if _, ok := err.(Error); ok {
-				return 0, err
-			}
-			str := "failed to iterate over unmined credits bucket"
-			return 0, storeError(ErrDatabase, str, err)
-		}
-	}
-
-	return bal, nil
-}
-
-// PutTxLabel validates transaction labels and writes them to disk if they
-// are non-zero and within the label length limit. The entry is keyed by the
-// transaction hash:
-// [0:32] Transaction hash (32 bytes)
-//
-// The label itself is written to disk in length value format:
-// [0:2] Label length
-// [2: +len] Label
-func (s *Store) PutTxLabel(ns walletdb.ReadWriteBucket, txid chainhash.Hash,
-	label string) error {
-
-	if len(label) == 0 {
-		return ErrEmptyLabel
-	}
-
-	if len(label) > TxLabelLimit {
-		return ErrLabelTooLong
-	}
-
-	labelBucket, err := ns.CreateBucketIfNotExists(bucketTxLabels)
-	if err != nil {
-		return err
-	}
-
-	return PutTxLabel(labelBucket, txid, label)
-}
-
-// PutTxLabel writes a label for a tx to the bucket provided. Note that it does
-// not perform any validation on the label provided, or check whether there is
-// an existing label for the txid.
-func PutTxLabel(labelBucket walletdb.ReadWriteBucket, txid chainhash.Hash,
-	label string) error {
-
-	// We expect the label length to be limited on creation, so we can
-	// store the label's length as a uint16.
-	labelLen := uint16(len(label))
-
-	var buf bytes.Buffer
-
-	var b [2]byte
-	binary.BigEndian.PutUint16(b[:], labelLen)
-	if _, err := buf.Write(b[:]); err != nil {
-		return err
-	}
-
-	if _, err := buf.WriteString(label); err != nil {
-		return err
-	}
-
-	return labelBucket.Put(txid[:], buf.Bytes())
-}
-
-// FetchTxLabel reads a transaction label from the tx labels bucket. If a label
-// with 0 length was written, we return an error, since this is unexpected.
-func FetchTxLabel(ns walletdb.ReadBucket, txid chainhash.Hash) (string, error) {
-	labelBucket := ns.NestedReadBucket(bucketTxLabels)
-	if labelBucket == nil {
-		return "", ErrNoLabelBucket
-	}
-
-	v := labelBucket.Get(txid[:])
-	if v == nil {
-		return "", ErrTxLabelNotFound
-	}
-
-	return DeserializeLabel(v)
-}
-
-// DeserializeLabel reads a deserializes a length-value encoded label from the
-// byte array provided.
-func DeserializeLabel(v []byte) (string, error) {
-	// If the label is empty, return an error.
-	length := binary.BigEndian.Uint16(v[0:2])
-	if length == 0 {
-		return "", ErrEmptyLabel
-	}
-
-	// Read the remainder of the bytes into a label string.
-	label := string(v[2:])
-	return label, nil
-}
-
-// isKnownOutput returns whether the output is known to the transaction store
-// either as confirmed or unconfirmed.
-func isKnownOutput(ns walletdb.ReadWriteBucket, op wire.OutPoint) bool {
-	k := canonicalOutPoint(&op.Hash, op.Index)
-	if existsRawUnminedCredit(ns, k) != nil {
-		return true
-	}
-	if existsRawUnspent(ns, k) != nil {
-		return true
-	}
-	return false
-}
-
-// LockOutput locks an output to the given ID, preventing it from being
-// available for coin selection. The absolute time of the lock's expiration is
-// returned. The expiration of the lock can be extended by successive
-// invocations of this call.
-//
-// Outputs can be unlocked before their expiration through `UnlockOutput`.
-// Otherwise, they are unlocked lazily through calls which iterate through all
-// known outputs, e.g., `Balance`, `UnspentOutputs`.
-//
-// If the output is not known, ErrUnknownOutput is returned. If the output has
-// already been locked to a different ID, then ErrOutputAlreadyLocked is
-// returned.
-func (s *Store) LockOutput(ns walletdb.ReadWriteBucket, id LockID,
-	op wire.OutPoint, duration time.Duration) (time.Time, error) {
-
-	// Make sure the output is known.
-	if !isKnownOutput(ns, op) {
-		return time.Time{}, ErrUnknownOutput
-	}
-
-	// Make sure the output hasn't already been locked to some other ID.
-	lockedID, _, isLocked := isLockedOutput(ns, op, s.clock.Now())
-	if isLocked && lockedID != id {
-		return time.Time{}, ErrOutputAlreadyLocked
-	}
-
-	expiry := s.clock.Now().Add(duration)
-	if err := lockOutput(ns, id, op, expiry); err != nil {
-		return time.Time{}, err
-	}
-
-	return expiry, nil
-}
-
-// UnlockOutput unlocks an output, allowing it to be available for coin
-// selection if it remains unspent. The ID should match the one used to
-// originally lock the output.
-func (s *Store) UnlockOutput(ns walletdb.ReadWriteBucket, id LockID,
-	op wire.OutPoint) error {
-
-	// Make sure the output is known.
-	if !isKnownOutput(ns, op) {
-		return ErrUnknownOutput
-	}
-
-	// If the output has already been unlocked, we can return now.
-	lockedID, _, isLocked := isLockedOutput(ns, op, s.clock.Now())
-	if !isLocked {
-		return nil
-	}
-
-	// Make sure the output was locked to the same ID.
-	if lockedID != id {
-		return ErrOutputUnlockNotAllowed
-	}
-
-	return unlockOutput(ns, op)
-}
-
-// DeleteExpiredLockedOutputs iterates through all existing locked outputs and
-// deletes those which have already expired.
-func (s *Store) DeleteExpiredLockedOutputs(ns walletdb.ReadWriteBucket) error {
-	// Collect all expired output locks first to remove them later on. This
-	// is necessary as deleting while iterating would invalidate the
-	// iterator.
-	var expiredOutputs []wire.OutPoint
-	err := forEachLockedOutput(
-		ns, func(op wire.OutPoint, _ LockID, expiration time.Time) {
-			if !s.clock.Now().Before(expiration) {
-				expiredOutputs = append(expiredOutputs, op)
-			}
-		},
-	)
-	if err != nil {
-		return err
-	}
-
-	for _, op := range expiredOutputs {
-		if err := unlockOutput(ns, op); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// ListLockedOutputs returns a list of objects representing the currently locked
-// utxos.
-func (s *Store) ListLockedOutputs(ns walletdb.ReadBucket) ([]*LockedOutput,
-	error) {
-
-	var outputs []*LockedOutput
-	err := forEachLockedOutput(
-		ns, func(op wire.OutPoint, id LockID, expiration time.Time) {
-			// Skip expired leases. They will be cleaned up with the
-			// next call to DeleteExpiredLockedOutputs.
-			if !s.clock.Now().Before(expiration) {
-				return
-			}
-
-			outputs = append(outputs, &LockedOutput{
-				Outpoint:   op,
-				LockID:     id,
-				Expiration: expiration,
-			})
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	return outputs, nil
+	// UnspentOutputs needs outputs that are not spent by an unmined
+	// transaction. It requires full credit details.
+	return s.fetchCredits(ns, false, true)
 }

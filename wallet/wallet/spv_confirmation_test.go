@@ -7,7 +7,6 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
-	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/assert"
@@ -42,11 +41,11 @@ func storedSPVTxDetails(t *testing.T, w *Wallet, hash chainhash.Hash) *wtxmgr.Tx
 }
 
 func TestSPVRetainedPaymentLaterConfirms(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
+	rejection := spvInvalid(t)
 	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
-		return chain.ErrMissingInputs
+		return rejection
 	}}
 	sent := sendTo(t, w, 50_000, 1)
 	unmined, unspent := walletTxState(t, w)
@@ -75,20 +74,19 @@ func TestSPVRetainedPaymentLaterConfirms(t *testing.T) {
 }
 
 func TestSPVMinedConflictRemovesRetainedDescendants(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 
 	// Sign an alternative spend while the funding output is available, but leave it unpublished until it arrives in
 	// a verified block notification.
-	conflict, err := w.CreateSimpleTx(nil, 0, []*wire.TxOut{externalTaprootOutput(t, 60_000)},
-		1, 1000, CoinSelectionLargest, false)
+	conflict, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 60_000)}, 0, 1, 1000, nil)
 	require.NoError(t, err)
 	require.Equal(t, funding, conflict.Tx.TxIn[0].PreviousOutPoint)
 	require.NotEmpty(t, conflict.Tx.TxIn[0].DecodeWitness())
 
+	rejection := spvInvalid(t)
 	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
-		return chain.ErrMissingInputs
+		return rejection
 	}}
 	parent := sendTo(t, w, 50_000, 1)
 	child := sendTo(t, w, 20_000, 0)

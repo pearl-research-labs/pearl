@@ -28,7 +28,9 @@ for its exact location — point them at the built `oyster`, or pass
 - **Send** — guided flow with address/amount validation, a review step, and automatic unlock prompting; the fee rate
   defaults to the network's minimum relay fee (0.00001 PRL/kB). Under SPV, an offline send is rejected before signing.
   Once a payment is stored, the daemon returns its txid and keeps it pending even if peers reject it or do not request
-  it.
+  it. Keys imported with earlier oyster releases are not supported: the wallet ignores them and does not count or spend
+  coins on them. The keys stay in `wallet.db`; to get one, run oyster v1.6.0 on a copy of the wallet directory, unlock
+  the wallet, and use `dumpprivkey`.
 - **Receive** — fresh or current addresses, rendered with a scannable QR code.
 - **Transactions** — paged history browser, newest first, with page filtering
   and a full detail view. Pages are sized to the terminal, so the **Older** and
@@ -40,8 +42,8 @@ for its exact location — point them at the built `oyster`, or pass
 - **Coins** — UTXO listing plus lock/unlock coin control. A wallet with more
   than 500 outputs is searched first (address, txid, amount, or `locked`) and
   lists what matches, since the list redraws every row on each key press.
-- **Security** — lock/unlock, passphrase change, WIF import/export (guarded),
-  message signing and verification.
+- **Security** — lock/unlock, passphrase change, private key reveal in WIF
+  (guarded), message signing and verification.
 - **Node & sync** — oyster and pearld state at a glance, including the SPV
   peer count (a send needs at least one peer).
 - **Troubleshoot**
@@ -63,7 +65,10 @@ optimistically and needs no configuration from you:
 2. Otherwise it reads the existing `~/.oyster/oyster.conf`
    (`username=`/`password=`, `noservertls=`, `rpclisten=`) and connects. An
    explicit `rpclisten=` is where the daemon actually listens, so oystercli
-   dials it — whatever the active network's default port would be.
+   dials it — whatever the active network's default port would be. The
+   credentials are used only for that address or for a loopback `--connect`
+   target (`localhost`, a 127.x.x.x address, `::1`), and `noservertls=` only
+   for a loopback target; see [Remote daemons](#remote-daemons).
 3. If there is no config at all, oystercli **writes a secure one itself**
    (see below) — you are never asked to make configuration choices.
 
@@ -126,10 +131,21 @@ oystercli -c wallet-host:44207 -u <user> -P <pass> --cafile <copied rpc.cert>
 - On the client: copy the daemon's `rpc.cert` and point `--cafile` at it —
   or skip both by tunnelling (`ssh -L 44207:127.0.0.1:44207 wallet-host`)
   and connecting to `localhost`, which every generated certificate covers.
-- Flag-free alternative: keep a dedicated client appdata dir
+- Flag-free alternative (the `oyster.conf` names the target, so its
+  credentials are used for it): keep a dedicated client appdata dir
   (`oystercli -A ~/.oyster-remote`) whose `oyster.conf` holds the remote
   daemon's credentials and `rpclisten=wallet-host:44207` (oystercli dials
   the listener address), with the copied `rpc.cert` beside it.
+
+When `--connect` names another machine (any host other than `localhost`, a
+127.x.x.x address or `::1`; host names are not resolved), oystercli does not
+use the credentials or the `noservertls=` setting of the local `oyster.conf`:
+they belong to the local daemon and would otherwise be sent to the remote
+host. Pass that daemon's credentials with `-u` and `-P`; oystercli refuses to
+start without both. TLS stays on unless you pass `--notls`, which sends the
+credentials and all RPC traffic in cleartext: use an SSH tunnel instead.
+A tunnel's local end is `localhost`, so pass `-u` and `-P` there too: without
+them oystercli sends the local `oyster.conf` credentials through the tunnel.
 
 With a remote target the local bootstrapping steps — config provisioning,
 wallet creation, starting or stopping-and-restarting the daemon from triage —

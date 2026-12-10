@@ -1,13 +1,17 @@
+// Copyright (c) 2025-2026 The Pearl Research Labs
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
 package wtxmgr_test
 
 import (
 	"math/rand"
-	"reflect"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
+	"github.com/stretchr/testify/require"
 )
 
 // createTx is a helper method to create random transactions that spend
@@ -25,9 +29,8 @@ func createTx(t *testing.T, numOutputs int, inputs ...wire.OutPoint) *wire.MsgTx
 	}
 	for i := 0; i < numOutputs; i++ {
 		var pkScript [32]byte
-		if _, err := rand.Read(pkScript[:]); err != nil {
-			t.Fatal(err)
-		}
+		_, err := rand.Read(pkScript[:])
+		require.NoError(t, err)
 
 		tx.AddTxOut(&wire.TxOut{
 			Value:    rand.Int63(),
@@ -127,7 +130,6 @@ func TestDependencySort(t *testing.T) {
 	}
 
 	for _, test := range tests {
-		test := test
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -138,11 +140,7 @@ func TestDependencySort(t *testing.T) {
 				txSet[tx.TxHash()] = tx
 			}
 
-			sortedTxs := wtxmgr.DependencySort(txSet)
-
-			if !reflect.DeepEqual(sortedTxs, exp) {
-				t.Fatalf("expected %v, got %v", exp, sortedTxs)
-			}
+			require.Equal(t, exp, wtxmgr.DependencySort(txSet))
 		})
 	}
 }

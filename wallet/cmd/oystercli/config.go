@@ -21,10 +21,13 @@ import (
 
 var oysterHomeDir = btcutil.AppDataDir("oyster", false)
 
+// connectFromConf is the source of a connect target taken from the rpclisten option of oyster.conf.
+const connectFromConf = "oyster.conf (rpclisten)"
+
 // config holds the command line options for oystercli.
 //
 // Connection settings intentionally mirror the other RPC clients in this
-// repository (prlctl, sweepaccount): flags always win, and anything left
+// repository (prlctl): flags always win, and anything left
 // unset is discovered from the local oyster.conf so that a default
 // installation works with zero configuration.
 type config struct {
@@ -107,18 +110,51 @@ func loadConfig() (*config, error) {
 	}
 	cfg.AppData = cleanAndExpandPath(cfg.AppData)
 
-	// Fill unset credentials/TLS settings from oyster.conf.
 	cfg.src.conf = "not found"
 	if fileExists(cfg.oysterConfPath()) {
 		cfg.src.conf = "found"
 	}
-	fromFlags := cfg.RPCUser != "" || cfg.RPCPass != ""
 	fileCfg := scrapeOysterConf(cfg.oysterConfPath())
-	if cfg.RPCUser == "" {
-		cfg.RPCUser = fileCfg.username
+
+	cfg.src.connect = "--connect"
+	if cfg.Connect == "localhost" {
+		cfg.src.connect = fmt.Sprintf("default %s port", cfg.activeNet.Params.Name)
+		// The daemon listens where oyster.conf's rpclisten says, so an
+		// explicit listener there is the address to dial — same
+		// flags > conf > default order as every other setting.
+		for _, listen := range fileCfg.rpcListen {
+			if target := dialTarget(listen, cfg.activeNet.RPCServerPort); target != "" {
+				cfg.Connect = target
+				cfg.src.connect = connectFromConf
+				break
+			}
+		}
 	}
-	if cfg.RPCPass == "" {
-		cfg.RPCPass = fileCfg.password
+	var err error
+	cfg.Connect, err = cfgutil.NormalizeAddress(cfg.Connect, cfg.activeNet.RPCServerPort)
+	if err != nil {
+		return nil, fmt.Errorf("invalid RPC connect address %q: %w", cfg.Connect, err)
+	}
+
+	// The credentials and TLS setting of oyster.conf belong to the daemon that file configures, so they are only used
+	// for a target on this machine or for the target the file itself names.  A remote host named with --connect gets
+	// neither.
+	confApplies := !cfg.remoteTarget() || cfg.src.connect == connectFromConf
+
+	// Fill unset credentials/TLS settings from oyster.conf.
+	fromFlags := cfg.RPCUser != "" || cfg.RPCPass != ""
+	if confApplies {
+		if cfg.RPCUser == "" {
+			cfg.RPCUser = fileCfg.username
+		}
+		if cfg.RPCPass == "" {
+			cfg.RPCPass = fileCfg.password
+		}
+	} else if cfg.RPCUser == "" || cfg.RPCPass == "" {
+		return nil, fmt.Errorf("%s is not a loopback address (localhost, 127.x.x.x, ::1), so the credentials in the "+
+			"local oyster.conf are not sent to it: pass that daemon's RPC credentials with -u/--rpcuser and "+
+			"-P/--rpcpass, or keep them in the oyster.conf of a separate --appdata directory whose rpclisten names "+
+			"this address", cfg.Connect)
 	}
 	switch {
 	case fromFlags:
@@ -130,36 +166,21 @@ func loadConfig() (*config, error) {
 	}
 
 	cfg.src.tls = "default (on)"
-	if cfg.NoTLS {
+	switch {
+	case cfg.NoTLS:
 		cfg.src.tls = "--notls"
-	} else if fileCfg.noServerTLS {
+	case fileCfg.noServerTLS && !cfg.remoteTarget():
+		// oyster refuses noservertls on a non-loopback listener, so the setting only ever describes a loopback
+		// daemon; it never turns TLS off towards another machine, even one the file names.  --notls does.
 		cfg.NoTLS = true
 		cfg.src.tls = "oyster.conf (noservertls=1)"
+	case fileCfg.noServerTLS:
+		cfg.src.tls = "default (on; noservertls=1 in oyster.conf applies to loopback addresses only)"
 	}
 	if cfg.CAFile == "" {
 		cfg.CAFile = filepath.Join(cfg.AppData, "rpc.cert")
 	} else {
 		cfg.CAFile = cleanAndExpandPath(cfg.CAFile)
-	}
-
-	cfg.src.connect = "--connect"
-	if cfg.Connect == "localhost" {
-		cfg.src.connect = fmt.Sprintf("default %s port", cfg.activeNet.Params.Name)
-		// The daemon listens where oyster.conf's rpclisten says, so an
-		// explicit listener there is the address to dial — same
-		// flags > conf > default order as every other setting.
-		for _, listen := range fileCfg.rpcListen {
-			if target := dialTarget(listen, cfg.activeNet.RPCServerPort); target != "" {
-				cfg.Connect = target
-				cfg.src.connect = "oyster.conf (rpclisten)"
-				break
-			}
-		}
-	}
-	var err error
-	cfg.Connect, err = cfgutil.NormalizeAddress(cfg.Connect, cfg.activeNet.RPCServerPort)
-	if err != nil {
-		return nil, fmt.Errorf("invalid RPC connect address %q: %w", cfg.Connect, err)
 	}
 
 	return cfg, nil

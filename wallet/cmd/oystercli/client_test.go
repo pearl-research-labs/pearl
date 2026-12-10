@@ -39,7 +39,8 @@ type rpcRequest struct {
 }
 
 // fakeRPCClient dials a client against an in-process JSON-RPC server that
-// answers every call with respond(request) and records the last request.
+// answers every call with respond(request) and records the last request. A
+// *btcjson.RPCError from respond is sent as the call's error.
 func fakeRPCClient(t *testing.T, respond func(rpcRequest) interface{}) (*client, *rpcRequest) {
 	t.Helper()
 
@@ -52,8 +53,12 @@ func fakeRPCClient(t *testing.T, respond func(rpcRequest) interface{}) (*client,
 		body, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(body, &req)
 		last = req.rpcRequest
+		var result, rpcErr interface{} = respond(req.rpcRequest), nil
+		if e, ok := result.(*btcjson.RPCError); ok {
+			result, rpcErr = nil, e
+		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"jsonrpc": "1.0", "id": req.ID, "result": respond(req.rpcRequest), "error": nil,
+			"jsonrpc": "1.0", "id": req.ID, "result": result, "error": rpcErr,
 		})
 	}))
 	t.Cleanup(srv.Close)
@@ -94,8 +99,8 @@ func TestPendingTxCalls(t *testing.T) {
 }
 
 func TestSendUsesSendmany(t *testing.T) {
-	// sendfrom is gated on an RPC-typed chain client and fails in SPV mode,
-	// so the send must go out as sendmany (which broadcasts over P2P too).
+	// Older oyster daemons answer sendfrom with "Chain RPC is inactive" in
+	// SPV mode, so the send goes out as sendmany, which works with either backend.
 	txid := "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
 	c, last := fakeRPCClient(t, func(rpcRequest) interface{} { return txid })
 

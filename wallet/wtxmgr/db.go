@@ -8,6 +8,7 @@ package wtxmgr
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"time"
 
@@ -59,17 +60,22 @@ var byteOrder = binary.BigEndian
 var _ [32]byte = chainhash.Hash{}
 
 // Bucket names
+//
+// The name "l" is reserved: a store written by an earlier version of this package may hold a transaction label
+// bucket under it.
 var (
 	bucketBlocks         = []byte("b")
 	bucketTxRecords      = []byte("t")
-	bucketTxLabels       = []byte("l")
 	bucketCredits        = []byte("c")
 	bucketUnspent        = []byte("u")
 	bucketDebits         = []byte("d")
 	bucketUnmined        = []byte("m")
 	bucketUnminedCredits = []byte("mc")
 	bucketUnminedInputs  = []byte("mi")
-	bucketLockedOutputs  = []byte("lo")
+
+	// bucketLockedOutputs is created empty with every store and stays empty. Creating it keeps the bucket layout
+	// identical to the one earlier versions of this package create, which stored output leases in it.
+	bucketLockedOutputs = []byte("lo")
 )
 
 // Root (namespace) bucket keys
@@ -78,6 +84,10 @@ var (
 	rootVersion      = []byte("vers")
 	rootMinedBalance = []byte("bal")
 )
+
+// latestVersion is the version of the transaction store that Create writes and that openStore requires. Every
+// release has written version 1, and older releases refuse any other version, so it is never raised.
+const latestVersion uint32 = 1
 
 // The root bucket's mined balance k/v pair records the total balance for all
 // unspent credits from mined transactions.  This includes immature outputs, and
@@ -99,8 +109,7 @@ func putMinedBalance(ns walletdb.ReadWriteBucket, amt btcutil.Amount) error {
 	byteOrder.PutUint64(v, uint64(amt))
 	err := ns.Put(rootMinedBalance, v)
 	if err != nil {
-		str := "failed to put balance"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to put balance: %w", err)
 	}
 	return nil
 }
@@ -130,6 +139,21 @@ func readCanonicalOutPoint(k []byte, op *wire.OutPoint) error {
 	}
 	copy(op.Hash[:], k)
 	op.Index = byteOrder.Uint32(k[32:36])
+	return nil
+}
+
+// forEachWithPrefix calls f, in key order, with each key/value pair of bucket b whose key starts with prefix. It
+// stops at the first error f returns and returns it.
+//
+// f must not write to b, since that invalidates the cursor of the scan; writing to other buckets is fine. The keys
+// and values are only valid inside the database transaction.
+func forEachWithPrefix(b walletdb.ReadBucket, prefix []byte, f func(k, v []byte) error) error {
+	c := b.ReadCursor()
+	for k, v := c.Seek(prefix); bytes.HasPrefix(k, prefix); k, v = c.Next() {
+		if err := f(k, v); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -171,11 +195,16 @@ func appendRawBlockRecord(v []byte, txHash *chainhash.Hash) ([]byte, error) {
 	return newv, nil
 }
 
+// recordsBlock reports whether the block record value v is the record of block. A value too short to hold a block
+// hash is not.
+func recordsBlock(v []byte, block *Block) bool {
+	return len(v) >= chainhash.HashSize && bytes.Equal(v[:chainhash.HashSize], block.Hash[:])
+}
+
 func putRawBlockRecord(ns walletdb.ReadWriteBucket, k, v []byte) error {
 	err := ns.NestedReadWriteBucket(bucketBlocks).Put(k, v)
 	if err != nil {
-		str := "failed to store block"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to store block: %w", err)
 	}
 	return nil
 }
@@ -236,7 +265,7 @@ func readRawBlockRecord(k, v []byte, block *blockRecord) error {
 }
 
 type blockIterator struct {
-	c    walletdb.ReadWriteCursor
+	c    walletdb.ReadCursor
 	seek []byte
 	ck   []byte
 	cv   []byte
@@ -244,34 +273,18 @@ type blockIterator struct {
 	err  error
 }
 
-func makeBlockIterator(ns walletdb.ReadWriteBucket, height int32) blockIterator {
-	seek := make([]byte, 4)
-	byteOrder.PutUint32(seek, uint32(height))
-	c := ns.NestedReadWriteBucket(bucketBlocks).ReadWriteCursor()
-	return blockIterator{c: c, seek: seek}
-}
-
 func makeReadBlockIterator(ns walletdb.ReadBucket, height int32) blockIterator {
 	seek := make([]byte, 4)
 	byteOrder.PutUint32(seek, uint32(height))
-	c := ns.NestedReadBucket(bucketBlocks).ReadCursor()
-	return blockIterator{c: readCursor{c}, seek: seek}
+	return blockIterator{c: ns.NestedReadBucket(bucketBlocks).ReadCursor(), seek: seek}
 }
 
-// Works just like makeBlockIterator but will initially position the cursor at
-// the last k/v pair.  Use this with blockIterator.prev.
-func makeReverseBlockIterator(ns walletdb.ReadWriteBucket) blockIterator {
-	seek := make([]byte, 4)
-	byteOrder.PutUint32(seek, ^uint32(0))
-	c := ns.NestedReadWriteBucket(bucketBlocks).ReadWriteCursor()
-	return blockIterator{c: c, seek: seek}
-}
-
+// makeReadReverseBlockIterator works like makeReadBlockIterator but starts after the last block record. Use it with
+// blockIterator.prev.
 func makeReadReverseBlockIterator(ns walletdb.ReadBucket) blockIterator {
 	seek := make([]byte, 4)
 	byteOrder.PutUint32(seek, ^uint32(0))
-	c := ns.NestedReadBucket(bucketBlocks).ReadCursor()
-	return blockIterator{c: readCursor{c}, seek: seek}
+	return blockIterator{c: ns.NestedReadBucket(bucketBlocks).ReadCursor(), seek: seek}
 }
 
 func (it *blockIterator) next() bool {
@@ -336,20 +349,6 @@ func (it *blockIterator) prev() bool {
 	return true
 }
 
-// unavailable until https://github.com/boltdb/bolt/issues/620 is fixed.
-// func (it *blockIterator) delete() error {
-// 	err := it.c.Delete()
-// 	if err != nil {
-// 		str := "failed to delete block record"
-// 		storeError(ErrDatabase, str, err)
-// 	}
-// 	return nil
-// }
-
-func (it *blockIterator) reposition(height int32) {
-	it.c.Seek(keyBlockRecord(height))
-}
-
 func deleteBlockRecord(ns walletdb.ReadWriteBucket, height int32) error {
 	k := keyBlockRecord(height)
 	return ns.NestedReadWriteBucket(bucketBlocks).Delete(k)
@@ -379,20 +378,13 @@ func keyTxRecord(txHash *chainhash.Hash, block *Block) []byte {
 }
 
 func valueTxRecord(rec *TxRecord) ([]byte, error) {
-	var v []byte
-	if rec.SerializedTx == nil {
-		txSize := rec.MsgTx.SerializeSize()
-		v = make([]byte, 8, 8+txSize)
-		err := rec.MsgTx.Serialize(bytes.NewBuffer(v[8:]))
-		if err != nil {
-			str := fmt.Sprintf("unable to serialize transaction %v", rec.Hash)
-			return nil, storeError(ErrInput, str, err)
-		}
-		v = v[:cap(v)]
-	} else {
-		v = make([]byte, 8+len(rec.SerializedTx))
-		copy(v[8:], rec.SerializedTx)
+	txSize := rec.MsgTx.SerializeSize()
+	v := make([]byte, 8, 8+txSize)
+	err := rec.MsgTx.Serialize(bytes.NewBuffer(v[8:]))
+	if err != nil {
+		return nil, fmt.Errorf("unable to serialize transaction %v: %w", rec.Hash, err)
 	}
+	v = v[:cap(v)]
 	byteOrder.PutUint64(v, uint64(rec.Received.Unix()))
 	return v, nil
 }
@@ -405,17 +397,7 @@ func putTxRecord(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Block) error
 	}
 	err = ns.NestedReadWriteBucket(bucketTxRecords).Put(k, v)
 	if err != nil {
-		str := fmt.Sprintf("%s: put failed for %v", bucketTxRecords, rec.Hash)
-		return storeError(ErrDatabase, str, err)
-	}
-	return nil
-}
-
-func putRawTxRecord(ns walletdb.ReadWriteBucket, k, v []byte) error {
-	err := ns.NestedReadWriteBucket(bucketTxRecords).Put(k, v)
-	if err != nil {
-		str := fmt.Sprintf("%s: put failed", bucketTxRecords)
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("%s: put failed for %v: %w", bucketTxRecords, rec.Hash, err)
 	}
 	return nil
 }
@@ -457,22 +439,6 @@ func fetchTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block)
 	return rec, err
 }
 
-// TODO: This reads more than necessary.  Pass the pkscript location instead to
-// avoid the wire.MsgTx deserialization.
-func fetchRawTxRecordPkScript(k, v []byte, index uint32) ([]byte, error) {
-	var rec TxRecord
-	copy(rec.Hash[:], k) // Silly but need an array
-	err := readRawTxRecord(&rec.Hash, v, &rec)
-	if err != nil {
-		return nil, err
-	}
-	if int(index) >= len(rec.MsgTx.TxOut) {
-		str := "missing transaction output for credit index"
-		return nil, storeError(ErrData, str, nil)
-	}
-	return rec.MsgTx.TxOut[index].PkScript, nil
-}
-
 func existsTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block) (k, v []byte) {
 	k = keyTxRecord(txHash, block)
 	v = ns.NestedReadBucket(bucketTxRecords).Get(k)
@@ -481,6 +447,20 @@ func existsTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block
 
 func existsRawTxRecord(ns walletdb.ReadBucket, k []byte) (v []byte) {
 	return ns.NestedReadBucket(bucketTxRecords).Get(k)
+}
+
+// txRecordAtHeight returns the block and the value of a transaction record of txHash stored under a block at height,
+// whichever block that is. The value is nil if there is none.
+func txRecordAtHeight(ns walletdb.ReadBucket, txHash *chainhash.Hash, height int32) (Block, []byte) {
+	prefix := keyTxRecord(txHash, &Block{Height: height})[:36]
+	k, v := ns.NestedReadBucket(bucketTxRecords).ReadCursor().Seek(prefix)
+	if len(k) != 68 || !bytes.HasPrefix(k, prefix) {
+		return Block{}, nil
+	}
+	block := Block{Height: height}
+	copy(block.Hash[:], k[36:68])
+
+	return block, v
 }
 
 func deleteTxRecord(ns walletdb.ReadWriteBucket, txHash *chainhash.Hash, block *Block) error {
@@ -552,8 +532,7 @@ func valueUnspentCredit(cred *credit) []byte {
 func putRawCredit(ns walletdb.ReadWriteBucket, k, v []byte) error {
 	err := ns.NestedReadWriteBucket(bucketCredits).Put(k, v)
 	if err != nil {
-		str := "failed to put credit"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to put credit: %w", err)
 	}
 	return nil
 }
@@ -567,44 +546,19 @@ func putUnspentCredit(ns walletdb.ReadWriteBucket, cred *credit) error {
 	return putRawCredit(ns, k, v)
 }
 
-func extractRawCreditTxRecordKey(k []byte) []byte {
-	return k[0:68]
-}
-
-func extractRawCreditIndex(k []byte) uint32 {
-	return byteOrder.Uint32(k[68:72])
-}
-
-// fetchRawCreditAmount returns the amount of the credit.
-func fetchRawCreditAmount(v []byte) (btcutil.Amount, error) {
+// readRawCreditValue decodes the amount and flags that start every mined and unmined credit value. A missing value
+// (nil) is reported as a short one.
+func readRawCreditValue(v []byte) (CreditRecord, error) {
 	if len(v) < 9 {
 		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
 			bucketCredits, 9, len(v))
-		return 0, storeError(ErrData, str, nil)
+		return CreditRecord{}, storeError(ErrData, str, nil)
 	}
-	return btcutil.Amount(byteOrder.Uint64(v)), nil
-}
-
-// fetchRawCreditAmountSpent returns the amount of the credit and whether the
-// credit is spent.
-func fetchRawCreditAmountSpent(v []byte) (btcutil.Amount, bool, error) {
-	if len(v) < 9 {
-		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
-			bucketCredits, 9, len(v))
-		return 0, false, storeError(ErrData, str, nil)
-	}
-	return btcutil.Amount(byteOrder.Uint64(v)), v[8]&(1<<0) != 0, nil
-}
-
-// fetchRawCreditAmountChange returns the amount of the credit and whether the
-// credit is marked as change.
-func fetchRawCreditAmountChange(v []byte) (btcutil.Amount, bool, error) {
-	if len(v) < 9 {
-		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
-			bucketCredits, 9, len(v))
-		return 0, false, storeError(ErrData, str, nil)
-	}
-	return btcutil.Amount(byteOrder.Uint64(v)), v[8]&(1<<1) != 0, nil
+	return CreditRecord{
+		Amount: btcutil.Amount(byteOrder.Uint64(v)),
+		Spent:  v[8]&(1<<0) != 0,
+		Change: v[8]&(1<<1) != 0,
+	}, nil
 }
 
 // fetchRawCreditUnspentValue returns the unspent value for a raw credit key.
@@ -620,9 +574,13 @@ func fetchRawCreditUnspentValue(k []byte) ([]byte, error) {
 
 // spendRawCredit marks the credit with a given key as mined at some particular
 // block as spent by the input at some transaction incidence.  The debited
-// amount is returned.
+// amount is returned.  A missing or short credit value is an ErrData error.
 func spendCredit(ns walletdb.ReadWriteBucket, k []byte, spender *indexedIncidence) (btcutil.Amount, error) {
-	v := ns.NestedReadBucket(bucketCredits).Get(k)
+	v := existsRawCredit(ns, k)
+	cred, err := readRawCreditValue(v)
+	if err != nil {
+		return 0, err
+	}
 	newv := make([]byte, 81)
 	copy(newv, v)
 	v = newv
@@ -632,28 +590,31 @@ func spendCredit(ns walletdb.ReadWriteBucket, k []byte, spender *indexedIncidenc
 	copy(v[45:77], spender.block.Hash[:])
 	byteOrder.PutUint32(v[77:81], spender.index)
 
-	return btcutil.Amount(byteOrder.Uint64(v[0:8])), putRawCredit(ns, k, v)
+	return cred.Amount, putRawCredit(ns, k, v)
 }
 
 // unspendRawCredit rewrites the credit for the given key as unspent.  The
 // output amount of the credit is returned.  It returns without error if no
-// credit exists for the key.
+// credit exists for the key; a short credit value is an ErrData error.
 func unspendRawCredit(ns walletdb.ReadWriteBucket, k []byte) (btcutil.Amount, error) {
 	b := ns.NestedReadWriteBucket(bucketCredits)
 	v := b.Get(k)
 	if v == nil {
 		return 0, nil
 	}
+	cred, err := readRawCreditValue(v)
+	if err != nil {
+		return 0, err
+	}
 	newv := make([]byte, 9)
 	copy(newv, v)
 	newv[8] &^= 1 << 0
 
-	err := b.Put(k, newv)
+	err = b.Put(k, newv)
 	if err != nil {
-		str := "failed to put credit"
-		return 0, storeError(ErrDatabase, str, err)
+		return 0, fmt.Errorf("failed to put credit: %w", err)
 	}
-	return btcutil.Amount(byteOrder.Uint64(v[0:8])), nil
+	return cred.Amount, nil
 }
 
 func existsCredit(ns walletdb.ReadBucket, txHash *chainhash.Hash, index uint32, block *Block) (k, v []byte) {
@@ -669,90 +630,25 @@ func existsRawCredit(ns walletdb.ReadBucket, k []byte) []byte {
 func deleteRawCredit(ns walletdb.ReadWriteBucket, k []byte) error {
 	err := ns.NestedReadWriteBucket(bucketCredits).Delete(k)
 	if err != nil {
-		str := "failed to delete credit"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to delete credit: %w", err)
 	}
 	return nil
 }
 
-// creditIterator allows for in-order iteration of all credit records for a
-// mined transaction.
-//
-// Example usage:
-//
-//	prefix := keyTxRecord(txHash, block)
-//	it := makeCreditIterator(ns, prefix)
-//	for it.next() {
-//	        // Use it.elem
-//	        // If necessary, read additional details from it.ck, it.cv
-//	}
-//	if it.err != nil {
-//	        // Handle error
-//	}
-//
-// The elem's Spent field is not set to true if the credit is spent by an
-// unmined transaction.  To check for this case:
-//
-//	k := canonicalOutPoint(&txHash, it.elem.Index)
-//	it.elem.Spent = existsRawUnminedInput(ns, k) != nil
-type creditIterator struct {
-	c      walletdb.ReadWriteCursor // Set to nil after final iteration
-	prefix []byte
-	ck     []byte
-	cv     []byte
-	elem   CreditRecord
-	err    error
-}
-
-func makeCreditIterator(ns walletdb.ReadWriteBucket, prefix []byte) creditIterator {
-	c := ns.NestedReadWriteBucket(bucketCredits).ReadWriteCursor()
-	return creditIterator{c: c, prefix: prefix}
-}
-
-func makeReadCreditIterator(ns walletdb.ReadBucket, prefix []byte) creditIterator {
-	c := ns.NestedReadBucket(bucketCredits).ReadCursor()
-	return creditIterator{c: readCursor{c}, prefix: prefix}
-}
-
-func (it *creditIterator) readElem() error {
-	if len(it.ck) < 72 {
+// readRawCreditRecord decodes the credit record with key k and value v. Spent is only set for a credit spent by a
+// mined transaction: a spend by an unmined transaction is recorded in the unmined inputs bucket.
+func readRawCreditRecord(k, v []byte) (CreditRecord, error) {
+	if len(k) < 72 {
 		str := fmt.Sprintf("%s: short key (expected %d bytes, read %d)",
-			bucketCredits, 72, len(it.ck))
-		return storeError(ErrData, str, nil)
+			bucketCredits, 72, len(k))
+		return CreditRecord{}, storeError(ErrData, str, nil)
 	}
-	if len(it.cv) < 9 {
-		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
-			bucketCredits, 9, len(it.cv))
-		return storeError(ErrData, str, nil)
-	}
-	it.elem.Index = byteOrder.Uint32(it.ck[68:72])
-	it.elem.Amount = btcutil.Amount(byteOrder.Uint64(it.cv))
-	it.elem.Spent = it.cv[8]&(1<<0) != 0
-	it.elem.Change = it.cv[8]&(1<<1) != 0
-	return nil
-}
-
-func (it *creditIterator) next() bool {
-	if it.c == nil {
-		return false
-	}
-
-	if it.ck == nil {
-		it.ck, it.cv = it.c.Seek(it.prefix)
-	} else {
-		it.ck, it.cv = it.c.Next()
-	}
-	if !bytes.HasPrefix(it.ck, it.prefix) {
-		it.c = nil
-		return false
-	}
-
-	err := it.readElem()
+	cred, err := readRawCreditValue(v)
 	if err != nil {
-		it.err = err
-		return false
+		return CreditRecord{}, err
 	}
-	return true
+	cred.Index = byteOrder.Uint32(k[68:72])
+	return cred, nil
 }
 
 // The unspent index records all outpoints for mined credits which are not spent
@@ -781,8 +677,7 @@ func putUnspent(ns walletdb.ReadWriteBucket, outPoint *wire.OutPoint, block *Blo
 	v := valueUnspent(block)
 	err := ns.NestedReadWriteBucket(bucketUnspent).Put(k, v)
 	if err != nil {
-		str := "cannot put unspent"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("cannot put unspent: %w", err)
 	}
 	return nil
 }
@@ -790,8 +685,7 @@ func putUnspent(ns walletdb.ReadWriteBucket, outPoint *wire.OutPoint, block *Blo
 func putRawUnspent(ns walletdb.ReadWriteBucket, k, v []byte) error {
 	err := ns.NestedReadWriteBucket(bucketUnspent).Put(k, v)
 	if err != nil {
-		str := "cannot put unspent"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("cannot put unspent: %w", err)
 	}
 	return nil
 }
@@ -835,8 +729,7 @@ func existsRawUnspent(ns walletdb.ReadBucket, k []byte) (credKey []byte) {
 func deleteRawUnspent(ns walletdb.ReadWriteBucket, k []byte) error {
 	err := ns.NestedReadWriteBucket(bucketUnspent).Delete(k)
 	if err != nil {
-		str := "failed to delete unspent"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to delete unspent: %w", err)
 	}
 	return nil
 }
@@ -878,15 +771,9 @@ func putDebit(ns walletdb.ReadWriteBucket, txHash *chainhash.Hash, index uint32,
 
 	err := ns.NestedReadWriteBucket(bucketDebits).Put(k, v)
 	if err != nil {
-		str := fmt.Sprintf("failed to update debit %s input %d",
-			txHash, index)
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to update debit %s input %d: %w", txHash, index, err)
 	}
 	return nil
-}
-
-func extractRawDebitCreditKey(v []byte) []byte {
-	return v[8:80]
 }
 
 // existsDebit checks for the existance of a debit.  If found, the debit and
@@ -909,82 +796,27 @@ func existsDebit(ns walletdb.ReadBucket, txHash *chainhash.Hash, index uint32, b
 func deleteRawDebit(ns walletdb.ReadWriteBucket, k []byte) error {
 	err := ns.NestedReadWriteBucket(bucketDebits).Delete(k)
 	if err != nil {
-		str := "failed to delete debit"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to delete debit: %w", err)
 	}
 	return nil
 }
 
-// debitIterator allows for in-order iteration of all debit records for a
-// mined transaction.
-//
-// Example usage:
-//
-//	prefix := keyTxRecord(txHash, block)
-//	it := makeDebitIterator(ns, prefix)
-//	for it.next() {
-//	        // Use it.elem
-//	        // If necessary, read additional details from it.ck, it.cv
-//	}
-//	if it.err != nil {
-//	        // Handle error
-//	}
-type debitIterator struct {
-	c      walletdb.ReadWriteCursor // Set to nil after final iteration
-	prefix []byte
-	ck     []byte
-	cv     []byte
-	elem   DebitRecord
-	err    error
-}
-
-func makeDebitIterator(ns walletdb.ReadWriteBucket, prefix []byte) debitIterator {
-	c := ns.NestedReadWriteBucket(bucketDebits).ReadWriteCursor()
-	return debitIterator{c: c, prefix: prefix}
-}
-
-func makeReadDebitIterator(ns walletdb.ReadBucket, prefix []byte) debitIterator {
-	c := ns.NestedReadBucket(bucketDebits).ReadCursor()
-	return debitIterator{c: readCursor{c}, prefix: prefix}
-}
-
-func (it *debitIterator) readElem() error {
-	if len(it.ck) < 72 {
+// readRawDebitRecord decodes the debit record with key k and value v.
+func readRawDebitRecord(k, v []byte) (DebitRecord, error) {
+	if len(k) < 72 {
 		str := fmt.Sprintf("%s: short key (expected %d bytes, read %d)",
-			bucketDebits, 72, len(it.ck))
-		return storeError(ErrData, str, nil)
+			bucketDebits, 72, len(k))
+		return DebitRecord{}, storeError(ErrData, str, nil)
 	}
-	if len(it.cv) < 80 {
+	if len(v) < 80 {
 		str := fmt.Sprintf("%s: short read (expected %d bytes, read %d)",
-			bucketDebits, 80, len(it.cv))
-		return storeError(ErrData, str, nil)
+			bucketDebits, 80, len(v))
+		return DebitRecord{}, storeError(ErrData, str, nil)
 	}
-	it.elem.Index = byteOrder.Uint32(it.ck[68:72])
-	it.elem.Amount = btcutil.Amount(byteOrder.Uint64(it.cv))
-	return nil
-}
-
-func (it *debitIterator) next() bool {
-	if it.c == nil {
-		return false
-	}
-
-	if it.ck == nil {
-		it.ck, it.cv = it.c.Seek(it.prefix)
-	} else {
-		it.ck, it.cv = it.c.Next()
-	}
-	if !bytes.HasPrefix(it.ck, it.prefix) {
-		it.c = nil
-		return false
-	}
-
-	err := it.readElem()
-	if err != nil {
-		it.err = err
-		return false
-	}
-	return true
+	return DebitRecord{
+		Index:  byteOrder.Uint32(k[68:72]),
+		Amount: btcutil.Amount(byteOrder.Uint64(v)),
+	}, nil
 }
 
 // All unmined transactions are saved in the unmined bucket keyed by the
@@ -996,8 +828,7 @@ func (it *debitIterator) next() bool {
 func putRawUnmined(ns walletdb.ReadWriteBucket, k, v []byte) error {
 	err := ns.NestedReadWriteBucket(bucketUnmined).Put(k, v)
 	if err != nil {
-		str := "failed to put unmined record"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to put unmined record: %w", err)
 	}
 	return nil
 }
@@ -1018,8 +849,7 @@ func existsRawUnmined(ns walletdb.ReadBucket, k []byte) (v []byte) {
 func deleteRawUnmined(ns walletdb.ReadWriteBucket, k []byte) error {
 	err := ns.NestedReadWriteBucket(bucketUnmined).Delete(k)
 	if err != nil {
-		str := "failed to delete unmined record"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to delete unmined record: %w", err)
 	}
 	return nil
 }
@@ -1049,8 +879,7 @@ func valueUnminedCredit(amount btcutil.Amount, change bool) []byte {
 func putRawUnminedCredit(ns walletdb.ReadWriteBucket, k, v []byte) error {
 	err := ns.NestedReadWriteBucket(bucketUnminedCredits).Put(k, v)
 	if err != nil {
-		str := "cannot put unmined credit"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("cannot put unmined credit: %w", err)
 	}
 	return nil
 }
@@ -1063,24 +892,6 @@ func fetchRawUnminedCreditIndex(k []byte) (uint32, error) {
 	return byteOrder.Uint32(k[32:36]), nil
 }
 
-func fetchRawUnminedCreditAmount(v []byte) (btcutil.Amount, error) {
-	if len(v) < 9 {
-		str := "short unmined credit value"
-		return 0, storeError(ErrData, str, nil)
-	}
-	return btcutil.Amount(byteOrder.Uint64(v)), nil
-}
-
-func fetchRawUnminedCreditAmountChange(v []byte) (btcutil.Amount, bool, error) {
-	if len(v) < 9 {
-		str := "short unmined credit value"
-		return 0, false, storeError(ErrData, str, nil)
-	}
-	amt := btcutil.Amount(byteOrder.Uint64(v))
-	change := v[8]&(1<<1) != 0
-	return amt, change, nil
-}
-
 func existsRawUnminedCredit(ns walletdb.ReadBucket, k []byte) []byte {
 	return ns.NestedReadBucket(bucketUnminedCredits).Get(k)
 }
@@ -1088,112 +899,24 @@ func existsRawUnminedCredit(ns walletdb.ReadBucket, k []byte) []byte {
 func deleteRawUnminedCredit(ns walletdb.ReadWriteBucket, k []byte) error {
 	err := ns.NestedReadWriteBucket(bucketUnminedCredits).Delete(k)
 	if err != nil {
-		str := "failed to delete unmined credit"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to delete unmined credit: %w", err)
 	}
 	return nil
 }
 
-// unminedCreditIterator allows for cursor iteration over all credits, in order,
-// from a single unmined transaction.
-//
-//	Example usage:
-//
-//	 it := makeUnminedCreditIterator(ns, txHash)
-//	 for it.next() {
-//	         // Use it.elem, it.ck and it.cv
-//	         // Optionally, use it.delete() to remove this k/v pair
-//	 }
-//	 if it.err != nil {
-//	         // Handle error
-//	 }
-//
-// The spentness of the credit is not looked up for performance reasons (because
-// for unspent credits, it requires another lookup in another bucket).  If this
-// is needed, it may be checked like this:
-//
-//	spent := existsRawUnminedInput(ns, it.ck) != nil
-type unminedCreditIterator struct {
-	c      walletdb.ReadWriteCursor
-	prefix []byte
-	ck     []byte
-	cv     []byte
-	elem   CreditRecord
-	err    error
-}
-
-type readCursor struct {
-	walletdb.ReadCursor
-}
-
-func (r readCursor) Delete() error {
-	str := "failed to delete current cursor item from read-only cursor"
-	return storeError(ErrDatabase, str, walletdb.ErrTxNotWritable)
-}
-
-func makeUnminedCreditIterator(ns walletdb.ReadWriteBucket, txHash *chainhash.Hash) unminedCreditIterator {
-	c := ns.NestedReadWriteBucket(bucketUnminedCredits).ReadWriteCursor()
-	return unminedCreditIterator{c: c, prefix: txHash[:]}
-}
-
-func makeReadUnminedCreditIterator(ns walletdb.ReadBucket, txHash *chainhash.Hash) unminedCreditIterator {
-	c := ns.NestedReadBucket(bucketUnminedCredits).ReadCursor()
-	return unminedCreditIterator{c: readCursor{c}, prefix: txHash[:]}
-}
-
-func (it *unminedCreditIterator) readElem() error {
-	index, err := fetchRawUnminedCreditIndex(it.ck)
+// readRawUnminedCreditRecord decodes the unmined credit record with key k and value v. Spent is never set: whether
+// the credit is spent is recorded in the unmined inputs bucket.
+func readRawUnminedCreditRecord(k, v []byte) (CreditRecord, error) {
+	index, err := fetchRawUnminedCreditIndex(k)
 	if err != nil {
-		return err
+		return CreditRecord{}, err
 	}
-	amount, change, err := fetchRawUnminedCreditAmountChange(it.cv)
+	cred, err := readRawCreditValue(v)
 	if err != nil {
-		return err
+		str := "short unmined credit value"
+		return CreditRecord{}, storeError(ErrData, str, nil)
 	}
-
-	it.elem.Index = index
-	it.elem.Amount = amount
-	it.elem.Change = change
-	// Spent intentionally not set
-
-	return nil
-}
-
-func (it *unminedCreditIterator) next() bool {
-	if it.c == nil {
-		return false
-	}
-
-	if it.ck == nil {
-		it.ck, it.cv = it.c.Seek(it.prefix)
-	} else {
-		it.ck, it.cv = it.c.Next()
-	}
-	if !bytes.HasPrefix(it.ck, it.prefix) {
-		it.c = nil
-		return false
-	}
-
-	err := it.readElem()
-	if err != nil {
-		it.err = err
-		return false
-	}
-	return true
-}
-
-// unavailable until https://github.com/boltdb/bolt/issues/620 is fixed.
-// func (it *unminedCreditIterator) delete() error {
-// 	err := it.c.Delete()
-// 	if err != nil {
-// 		str := "failed to delete unmined credit"
-// 		return storeError(ErrDatabase, str, err)
-// 	}
-// 	return nil
-// }
-
-func (it *unminedCreditIterator) reposition(txHash *chainhash.Hash, index uint32) {
-	it.c.Seek(canonicalOutPoint(txHash, index))
+	return CreditRecord{Index: index, Amount: cred.Amount, Change: cred.Change}, nil
 }
 
 // Outpoints spent by unmined transactions are saved in the unmined inputs
@@ -1217,8 +940,7 @@ func putRawUnminedInput(ns walletdb.ReadWriteBucket, k, v []byte) error {
 	spendTxHashes = append(spendTxHashes, v...)
 	err := ns.NestedReadWriteBucket(bucketUnminedInputs).Put(k, spendTxHashes)
 	if err != nil {
-		str := "failed to put unmined input"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to put unmined input: %w", err)
 	}
 
 	return nil
@@ -1281,128 +1003,10 @@ func deleteRawUnminedInput(ns walletdb.ReadWriteBucket, outPointKey []byte,
 		err = unminedInputs.Put(outPointKey, newSpendHashes)
 	}
 	if err != nil {
-		str := "failed to delete unmined input spend"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to delete unmined input spend: %w", err)
 	}
 
 	return nil
-}
-
-// serializeLockedOutput serializes the value of a locked output.
-func serializeLockedOutput(id LockID, expiry time.Time) []byte {
-	var v [len(id) + 8]byte
-	copy(v[:len(id)], id[:])
-	byteOrder.PutUint64(v[len(id):], uint64(expiry.Unix()))
-	return v[:]
-}
-
-// deserializeLockedOutput deserializes the value of a locked output.
-func deserializeLockedOutput(v []byte) (LockID, time.Time) {
-	var id LockID
-	copy(id[:], v[:len(id)])
-	expiry := time.Unix(int64(byteOrder.Uint64(v[len(id):])), 0)
-	return id, expiry
-}
-
-// isLockedOutput determines whether an output is locked. If it is, its assigned
-// ID is returned, along with its absolute expiration time. If the output lock
-// exists, but its expiration has been met, then the output is considered
-// unlocked.
-func isLockedOutput(ns walletdb.ReadBucket, op wire.OutPoint,
-	timeNow time.Time) (LockID, time.Time, bool) {
-
-	// The bucket may not exist, indicating that no outputs have ever been
-	// locked, so we can just return now.
-	lockedOutputs := ns.NestedReadBucket(bucketLockedOutputs)
-	if lockedOutputs == nil {
-		return LockID{}, time.Time{}, false
-	}
-
-	// Retrieve the output lock, if any, and extract the relevant fields.
-	k := canonicalOutPoint(&op.Hash, op.Index)
-	v := lockedOutputs.Get(k)
-	if v == nil {
-		return LockID{}, time.Time{}, false
-	}
-	lockID, expiry := deserializeLockedOutput(v)
-
-	// If the output lock has already expired, delete it now.
-	if !timeNow.Before(expiry) {
-		return LockID{}, time.Time{}, false
-	}
-
-	return lockID, expiry, true
-}
-
-// lockOutput creates a lock for `duration` over an output assigned to the `id`,
-// preventing it from becoming eligible for coin selection.
-func lockOutput(ns walletdb.ReadWriteBucket, id LockID, op wire.OutPoint,
-	expiry time.Time) error {
-
-	// Create the corresponding bucket if necessary.
-	lockedOutputs, err := ns.CreateBucketIfNotExists(bucketLockedOutputs)
-	if err != nil {
-		str := "failed to create locked outputs bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-
-	// Store a mapping of outpoint -> (id, expiry).
-	k := canonicalOutPoint(&op.Hash, op.Index)
-	v := serializeLockedOutput(id, expiry)
-
-	if err := lockedOutputs.Put(k, v[:]); err != nil {
-		str := fmt.Sprintf("%s: put failed for %v", bucketLockedOutputs,
-			op)
-		return storeError(ErrDatabase, str, err)
-	}
-
-	return nil
-}
-
-// unlockOutput removes a lock over an output, making it eligible for coin
-// selection if still unspent.
-func unlockOutput(ns walletdb.ReadWriteBucket, op wire.OutPoint) error {
-	// The bucket may not exist, indicating that no outputs have ever been
-	// locked, so we can just return now.
-	lockedOutputs := ns.NestedReadWriteBucket(bucketLockedOutputs)
-	if lockedOutputs == nil {
-		return nil
-	}
-
-	// Delete the key-value pair representing the output lock.
-	k := canonicalOutPoint(&op.Hash, op.Index)
-	if err := lockedOutputs.Delete(k); err != nil {
-		str := fmt.Sprintf("%s: delete failed for %v",
-			bucketLockedOutputs, op)
-		return storeError(ErrDatabase, str, err)
-	}
-
-	return nil
-}
-
-// forEachLockedOutput iterates over all existing locked outputs and invokes the
-// callback `f` for each.
-func forEachLockedOutput(ns walletdb.ReadBucket,
-	f func(wire.OutPoint, LockID, time.Time)) error {
-
-	// The bucket may not exist, indicating that no outputs have ever been
-	// locked, so we can just return now.
-	lockedOutputs := ns.NestedReadBucket(bucketLockedOutputs)
-	if lockedOutputs == nil {
-		return nil
-	}
-
-	return lockedOutputs.ForEach(func(k, v []byte) error {
-		var op wire.OutPoint
-		if err := readCanonicalOutPoint(k, &op); err != nil {
-			return err
-		}
-		lockID, expiry := deserializeLockedOutput(v)
-
-		f(op, lockID, expiry)
-
-		return nil
-	})
 }
 
 // openStore opens an existing transaction store from the passed namespace.
@@ -1412,7 +1016,6 @@ func openStore(ns walletdb.ReadBucket) error {
 		return err
 	}
 
-	latestVersion := getLatestVersion()
 	if version < latestVersion {
 		str := fmt.Sprintf("a database upgrade is required to upgrade "+
 			"wtxmgr from recorded version %d to the latest version %d",
@@ -1429,18 +1032,18 @@ func openStore(ns walletdb.ReadBucket) error {
 	return nil
 }
 
-// createStore creates the tx store (with the latest db version) in the passed
-// namespace.  If a store already exists, ErrAlreadyExists is returned.
-func createStore(ns walletdb.ReadWriteBucket) error {
+// Create creates a new persistent transaction store, at the latest version, in
+// the walletdb namespace.  Creating the store when one already exists in this
+// namespace returns an error.
+func Create(ns walletdb.ReadWriteBucket) error {
 	// Ensure that nothing currently exists in the namespace bucket.
 	ck, cv := ns.ReadCursor().First()
 	if ck != nil || cv != nil {
-		const str = "namespace is not empty"
-		return storeError(ErrAlreadyExists, str, nil)
+		return errors.New("namespace is not empty")
 	}
 
 	// Write the latest store version.
-	if err := putVersion(ns, getLatestVersion()); err != nil {
+	if err := putVersion(ns, latestVersion); err != nil {
 		return err
 	}
 
@@ -1449,16 +1052,14 @@ func createStore(ns walletdb.ReadWriteBucket) error {
 	byteOrder.PutUint64(v[:], uint64(time.Now().Unix()))
 	err := ns.Put(rootCreateDate, v[:])
 	if err != nil {
-		str := "failed to store database creation time"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to store database creation time: %w", err)
 	}
 
 	// Write a zero balance.
 	byteOrder.PutUint64(v[:], 0)
 	err = ns.Put(rootMinedBalance, v[:])
 	if err != nil {
-		str := "failed to write zero balance"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to write zero balance: %w", err)
 	}
 
 	// Finally, create all of our required descendant buckets.
@@ -1469,84 +1070,31 @@ func createStore(ns walletdb.ReadWriteBucket) error {
 // transaction store to properly carry its duties.
 func createBuckets(ns walletdb.ReadWriteBucket) error {
 	if _, err := ns.CreateBucket(bucketBlocks); err != nil {
-		str := "failed to create blocks bucket"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to create blocks bucket: %w", err)
 	}
 	if _, err := ns.CreateBucket(bucketTxRecords); err != nil {
-		str := "failed to create tx records bucket"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to create tx records bucket: %w", err)
 	}
 	if _, err := ns.CreateBucket(bucketCredits); err != nil {
-		str := "failed to create credits bucket"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to create credits bucket: %w", err)
 	}
 	if _, err := ns.CreateBucket(bucketDebits); err != nil {
-		str := "failed to create debits bucket"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to create debits bucket: %w", err)
 	}
 	if _, err := ns.CreateBucket(bucketUnspent); err != nil {
-		str := "failed to create unspent bucket"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to create unspent bucket: %w", err)
 	}
 	if _, err := ns.CreateBucket(bucketUnmined); err != nil {
-		str := "failed to create unmined bucket"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to create unmined bucket: %w", err)
 	}
 	if _, err := ns.CreateBucket(bucketUnminedCredits); err != nil {
-		str := "failed to create unmined credits bucket"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to create unmined credits bucket: %w", err)
 	}
 	if _, err := ns.CreateBucket(bucketUnminedInputs); err != nil {
-		str := "failed to create unmined inputs bucket"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to create unmined inputs bucket: %w", err)
 	}
 	if _, err := ns.CreateBucket(bucketLockedOutputs); err != nil {
-		str := "failed to create locked outputs bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-
-	return nil
-}
-
-// deleteBuckets deletes all of the descendants buckets required for the
-// transaction store to properly carry its duties.
-func deleteBuckets(ns walletdb.ReadWriteBucket) error {
-	if err := ns.DeleteNestedBucket(bucketBlocks); err != nil {
-		str := "failed to delete blocks bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketTxRecords); err != nil {
-		str := "failed to delete tx records bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketCredits); err != nil {
-		str := "failed to delete credits bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketDebits); err != nil {
-		str := "failed to delete debits bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketUnspent); err != nil {
-		str := "failed to delete unspent bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketUnmined); err != nil {
-		str := "failed to delete unmined bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketUnminedCredits); err != nil {
-		str := "failed to delete unmined credits bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	if err := ns.DeleteNestedBucket(bucketUnminedInputs); err != nil {
-		str := "failed to delete unmined inputs bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-	err := ns.DeleteNestedBucket(bucketLockedOutputs)
-	if err != nil && err != walletdb.ErrBucketNotFound {
-		str := "failed to delete locked outputs bucket"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to create locked outputs bucket: %w", err)
 	}
 
 	return nil
@@ -1558,8 +1106,7 @@ func putVersion(ns walletdb.ReadWriteBucket, version uint32) error {
 	var v [4]byte
 	byteOrder.PutUint32(v[:], version)
 	if err := ns.Put(rootVersion, v[:]); err != nil {
-		str := "failed to store database version"
-		return storeError(ErrDatabase, str, err)
+		return fmt.Errorf("failed to store database version: %w", err)
 	}
 
 	return nil

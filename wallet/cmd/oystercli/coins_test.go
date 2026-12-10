@@ -28,7 +28,7 @@ func testCoin(n int, amount float64, address string, locked bool) coinRow {
 	return coinRow{
 		op:     op,
 		key:    op.String(),
-		meta:   coinMeta{amount: amount, address: address, spendable: true},
+		meta:   coinMeta{amount: amount, address: address},
 		known:  true,
 		confs:  10,
 		locked: locked,
@@ -53,6 +53,7 @@ func TestSearchCoins(t *testing.T) {
 
 	elided := addrSmall[20:32]
 	require.NotContains(t, coinRowLabel(small), elided, "the row must not show this part of the address")
+	require.NotContains(t, coinRowLabel(lockedBig), "spendable", "a locked row must not also read spendable")
 
 	tests := []struct {
 		name  string
@@ -287,6 +288,8 @@ func (s *coinScript) prompts() coinPrompts {
 	}
 }
 
+// resetCoinMetaCache gives the test an empty process-wide coin cache and restores the old one when it ends. Tests in
+// this package do not run in parallel, so no other test sees the swap.
 func resetCoinMetaCache(t *testing.T) {
 	t.Helper()
 	old := coinMetaCache

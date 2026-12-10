@@ -5,10 +5,9 @@
 package wtxmgr
 
 import (
-	"bytes"
 	"encoding/binary"
-	"errors"
-	"fmt"
+	"encoding/hex"
+	"slices"
 	"testing"
 	"time"
 
@@ -55,10 +54,6 @@ func (q *queryState) deepCopy() *queryState {
 func deepCopyTxDetails(d *TxDetails) *TxDetails {
 	cpy := *d
 	cpy.MsgTx = *d.MsgTx.Copy()
-	if cpy.SerializedTx != nil {
-		cpy.SerializedTx = make([]byte, len(cpy.SerializedTx))
-		copy(cpy.SerializedTx, d.SerializedTx)
-	}
 	cpy.Credits = make([]CreditRecord, len(d.Credits))
 	copy(cpy.Credits, d.Credits)
 	cpy.Debits = make([]DebitRecord, len(d.Debits))
@@ -66,49 +61,34 @@ func deepCopyTxDetails(d *TxDetails) *TxDetails {
 	return &cpy
 }
 
-func (q *queryState) compare(s *Store, ns walletdb.ReadBucket,
-	changeDesc string) error {
+// requireState requires that the store's queries report q: RangeTransactions over every height in both
+// directions, UniqueTxDetails for every recorded incidence and TxDetails for the latest one of each hash.
+func (q *queryState) requireState(t *testing.T, s *Store, ns walletdb.ReadBucket, changeDesc string) {
+	t.Helper()
 
 	fwdBlocks := q.blocks
-	revBlocks := make([][]TxDetails, len(q.blocks))
-	copy(revBlocks, q.blocks)
-	for i := 0; i < len(revBlocks)/2; i++ {
-		revBlocks[i], revBlocks[len(revBlocks)-1-i] = revBlocks[len(revBlocks)-1-i], revBlocks[i]
-	}
-	checkBlock := func(blocks [][]TxDetails) func([]TxDetails) (bool, error) {
-		return func(got []TxDetails) (bool, error) {
-			if len(fwdBlocks) == 0 {
-				return false, errors.New("entered range " +
-					"when no more details expected")
-			}
+	revBlocks := slices.Clone(q.blocks)
+	slices.Reverse(revBlocks)
+	requireRange := func(begin, end int32, blocks [][]TxDetails, direction string) {
+		t.Helper()
+
+		err := s.RangeTransactions(ns, begin, end, func(got []TxDetails) (bool, error) {
+			require.NotEmpty(t, blocks, "%s: entered range (%s) when no more details expected", changeDesc,
+				direction)
 			exp := blocks[0]
-			if len(got) != len(exp) {
-				return false, fmt.Errorf("got len(details)=%d "+
-					"in transaction range, expected %d",
-					len(got), len(exp))
-			}
+			require.Len(t, got, len(exp), "%s: len(details) in transaction range (%s)", changeDesc, direction)
 			for i := range got {
-				err := equalTxDetails(&got[i], &exp[i])
-				if err != nil {
-					return false, fmt.Errorf("failed "+
-						"comparing range of "+
-						"transaction details: %v", err)
-				}
+				requireEqualTxDetails(t, &exp[i], &got[i], "%s: range of transaction details (%s)", changeDesc,
+					direction)
 			}
 			blocks = blocks[1:]
 			return false, nil
-		}
+		})
+		require.NoError(t, err, "%s: RangeTransactions (%s iteration)", changeDesc, direction)
+		require.Empty(t, blocks, "%s: details not reached by RangeTransactions (%s)", changeDesc, direction)
 	}
-	err := s.RangeTransactions(ns, 0, -1, checkBlock(fwdBlocks))
-	if err != nil {
-		return fmt.Errorf("%s: failed in RangeTransactions (forwards "+
-			"iteration): %v", changeDesc, err)
-	}
-	err = s.RangeTransactions(ns, -1, 0, checkBlock(revBlocks))
-	if err != nil {
-		return fmt.Errorf("%s: failed in RangeTransactions (reverse "+
-			"iteration): %v", changeDesc, err)
-	}
+	requireRange(0, -1, fwdBlocks, "forwards")
+	requireRange(-1, 0, revBlocks, "reverse")
 
 	for txHash, details := range q.txDetails {
 		for _, detail := range details {
@@ -117,113 +97,48 @@ func (q *queryState) compare(s *Store, ns walletdb.ReadBucket,
 				blk = nil
 			}
 			d, err := s.UniqueTxDetails(ns, &txHash, blk)
-			if err != nil {
-				return err
-			}
-			if d == nil {
-				return fmt.Errorf("found no matching "+
-					"transaction at height %d",
-					detail.Block.Height)
-			}
-			if err := equalTxDetails(d, &detail); err != nil {
-				return fmt.Errorf("%s: failed querying latest "+
-					"details regarding transaction %v",
-					changeDesc, txHash)
-			}
+			require.NoError(t, err)
+			require.NotNil(t, d, "%s: found no matching transaction at height %d", changeDesc, detail.Block.Height)
+			requireEqualTxDetails(t, &detail, d, "%s: details of transaction %v", changeDesc, txHash)
 		}
 
 		// For the most recent tx with this hash, check that
 		// TxDetails (not looking up a tx at any particular
 		// height) matches the last.
-		detail := &details[len(details)-1]
 		d, err := s.TxDetails(ns, &txHash)
-		if err != nil {
-			return err
-		}
-		if err := equalTxDetails(d, detail); err != nil {
-			return fmt.Errorf("%s: failed querying latest details "+
-				"regarding transaction %v", changeDesc, txHash)
-		}
+		require.NoError(t, err)
+		require.NotNil(t, d, "%s: latest details of transaction %v", changeDesc, txHash)
+		requireEqualTxDetails(t, &details[len(details)-1], d, "%s: latest details of transaction %v", changeDesc,
+			txHash)
 	}
-
-	return nil
 }
 
-func equalTxDetails(got, exp *TxDetails) error {
-	// Need to avoid using reflect.DeepEqual against slices, since it
-	// returns false for nil vs non-nil zero length slices.
-	if err := equalTxs(&got.MsgTx, &exp.MsgTx); err != nil {
-		return err
-	}
+// requireEqualTxDetails requires that got has the details of exp. A nil and an empty credit or debit slice are
+// equal.
+func requireEqualTxDetails(t *testing.T, exp, got *TxDetails, msgAndArgs ...any) {
+	t.Helper()
 
-	if got.Hash != exp.Hash {
-		return fmt.Errorf("found mismatched hashes: got %v, expected %v",
-			got.Hash, exp.Hash)
-	}
-	if got.Received != exp.Received {
-		return fmt.Errorf("found mismatched receive time: got %v, "+
-			"expected %v", got.Received, exp.Received)
-	}
-	if !bytes.Equal(got.SerializedTx, exp.SerializedTx) {
-		return fmt.Errorf("found mismatched serialized txs: got %v, "+
-			"expected %v", got.SerializedTx, exp.SerializedTx)
-	}
-	if got.Block != exp.Block {
-		return fmt.Errorf("found mismatched block meta: got %v, "+
-			"expected %v", got.Block, exp.Block)
-	}
-	if len(got.Credits) != len(exp.Credits) {
-		return fmt.Errorf("credit slice lengths differ: got %d, "+
-			"expected %d", len(got.Credits), len(exp.Credits))
-	}
-	for i := range got.Credits {
-		if got.Credits[i] != exp.Credits[i] {
-			return fmt.Errorf("found mismatched credit[%d]: got %v, "+
-				"expected %v", i, got.Credits[i], exp.Credits[i])
-		}
-	}
-	if len(got.Debits) != len(exp.Debits) {
-		return fmt.Errorf("debit slice lengths differ: got %d, "+
-			"expected %d", len(got.Debits), len(exp.Debits))
-	}
-	for i := range got.Debits {
-		if got.Debits[i] != exp.Debits[i] {
-			return fmt.Errorf("found mismatched debit[%d]: got %v, "+
-				"expected %v", i, got.Debits[i], exp.Debits[i])
-		}
-	}
-
-	return nil
+	requireSameTx(t, &exp.MsgTx, &got.MsgTx, msgAndArgs...)
+	require.Equal(t, exp.Hash, got.Hash, msgAndArgs...)
+	require.Equal(t, exp.Received, got.Received, msgAndArgs...)
+	require.Equal(t, exp.Block, got.Block, msgAndArgs...)
+	require.Equal(t, append([]CreditRecord{}, exp.Credits...), append([]CreditRecord{}, got.Credits...),
+		msgAndArgs...)
+	require.Equal(t, append([]DebitRecord{}, exp.Debits...), append([]DebitRecord{}, got.Debits...),
+		msgAndArgs...)
 }
 
-func equalTxs(got, exp *wire.MsgTx) error {
-	var bufGot, bufExp bytes.Buffer
-	err := got.Serialize(&bufGot)
-	if err != nil {
-		return err
-	}
-	err = exp.Serialize(&bufExp)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(bufGot.Bytes(), bufExp.Bytes()) {
-		return fmt.Errorf("found unexpected wire.MsgTx: got: %v, "+
-			"expected %v", got, exp)
-	}
+// requireSameTx requires that got serializes to the same bytes as exp.
+func requireSameTx(t *testing.T, exp, got *wire.MsgTx, msgAndArgs ...any) {
+	t.Helper()
 
-	return nil
+	require.Equal(t, hex.EncodeToString(serializeTx(t, exp)), hex.EncodeToString(serializeTx(t, got)),
+		msgAndArgs...)
 }
 
 // Returns time.Now() with seconds resolution, this is what Store saves.
 func timeNow() time.Time {
 	return time.Unix(time.Now().Unix(), 0)
-}
-
-// Returns a copy of a TxRecord without the serialized tx.
-func stripSerializedTx(rec *TxRecord) *TxRecord {
-	ret := *rec
-	ret.SerializedTx = nil
-	return &ret
 }
 
 func makeBlockMeta(height int32) BlockMeta {
@@ -241,24 +156,32 @@ func makeBlockMeta(height int32) BlockMeta {
 	return b
 }
 
+type queryTest struct {
+	desc    string
+	updates func(ns walletdb.ReadWriteBucket) error
+	state   *queryState
+}
+
+// runQueryTests applies the updates of each test in turn, each in its own database transaction, and requires the
+// state of the test after it. The tests depend on each other, so they are not subtests.
+func runQueryTests(t *testing.T, s *Store, db walletdb.DB, tests []queryTest) {
+	t.Helper()
+
+	for _, tst := range tests {
+		commitDBTx(t, db, func(ns walletdb.ReadWriteBucket) {
+			require.NoError(t, tst.updates(ns), tst.desc)
+			tst.state.requireState(t, s, ns, tst.desc)
+		})
+	}
+}
+
 func TestStoreQueries(t *testing.T) {
 	t.Parallel()
 
-	type queryTest struct {
-		desc    string
-		updates func(ns walletdb.ReadWriteBucket) error
-		state   *queryState
-	}
 	var tests []queryTest
 
 	// Create the store and test initial state.
-	s, db, err := testStore(t)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		db.Close()
-	}()
+	s, db := testStore(t)
 
 	lastState := newQueryState()
 	tests = append(tests, queryTest{
@@ -269,15 +192,12 @@ func TestStoreQueries(t *testing.T) {
 
 	// Insert an unmined transaction.  Mark no credits yet.
 	txA := spendOutput(&chainhash.Hash{}, 0, 100e8)
-	recA, err := NewTxRecordFromMsgTx(txA, timeNow())
-	if err != nil {
-		t.Fatal(err)
-	}
+	recA := txRecord(t, txA, timeNow())
 	newState := lastState.deepCopy()
 	newState.blocks = [][]TxDetails{
 		{
 			{
-				TxRecord: *stripSerializedTx(recA),
+				TxRecord: *recA,
 				Block:    BlockMeta{Block: Block{Height: -1}},
 			},
 		},
@@ -317,14 +237,11 @@ func TestStoreQueries(t *testing.T) {
 	// Insert another unmined transaction which spends txA:0, splitting the
 	// amount into outputs of 40 and 60 PRL.
 	txB := spendOutput(&recA.Hash, 0, 40e8, 60e8)
-	recB, err := NewTxRecordFromMsgTx(txB, timeNow())
-	if err != nil {
-		t.Fatal(err)
-	}
+	recB := txRecord(t, txB, timeNow())
 	newState = lastState.deepCopy()
 	newState.blocks[0][0].Credits[0].Spent = true
 	newState.blocks[0] = append(newState.blocks[0], TxDetails{
-		TxRecord: *stripSerializedTx(recB),
+		TxRecord: *recB,
 		Block:    BlockMeta{Block: Block{Height: -1}},
 		Debits: []DebitRecord{
 			{
@@ -392,18 +309,7 @@ func TestStoreQueries(t *testing.T) {
 		state: newState,
 	})
 
-	for _, tst := range tests {
-		err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-			ns := tx.ReadWriteBucket(namespaceKey)
-			if err := tst.updates(ns); err != nil {
-				return err
-			}
-			return tst.state.compare(s, ns, tst.desc)
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	runQueryTests(t, s, db, tests)
 
 	// Run some additional query tests with the current store's state:
 	//   - Verify that querying for a transaction not in the store returns
@@ -413,23 +319,12 @@ func TestStoreQueries(t *testing.T) {
 	//   - Verify that breaking early on RangeTransactions stops further
 	//     iteration.
 
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(namespaceKey)
-
-		missingTx := spendOutput(&recB.Hash, 0, 40e8)
-		missingRec, err := NewTxRecordFromMsgTx(missingTx, timeNow())
-		if err != nil {
-			return err
-		}
+	commitDBTx(t, db, func(ns walletdb.ReadWriteBucket) {
+		missingRec := txRecord(t, spendOutput(&recB.Hash, 0, 40e8), timeNow())
 		missingBlock := makeBlockMeta(102)
 		missingDetails, err := s.TxDetails(ns, &missingRec.Hash)
-		if err != nil {
-			return err
-		}
-		if missingDetails != nil {
-			return fmt.Errorf("Expected no details, found details "+
-				"for tx %v", missingDetails.Hash)
-		}
+		require.NoError(t, err)
+		require.Nil(t, missingDetails, "details of a transaction not in the store")
 		missingUniqueTests := []struct {
 			hash  *chainhash.Hash
 			block *Block
@@ -443,47 +338,28 @@ func TestStoreQueries(t *testing.T) {
 		}
 		for _, tst := range missingUniqueTests {
 			missingDetails, err = s.UniqueTxDetails(ns, tst.hash, tst.block)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if missingDetails != nil {
-				t.Errorf("Expected no details, found details for tx %v", missingDetails.Hash)
-			}
+			require.NoError(t, err)
+			assert.Nil(t, missingDetails, "unique details of %v in block %v", tst.hash, tst.block)
 		}
 
-		iterations := 0
-		err = s.RangeTransactions(ns, 0, -1, func([]TxDetails) (bool, error) {
-			iterations++
-			return true, nil
-		})
-		if iterations != 1 {
-			t.Errorf("RangeTransactions (forwards) ran func %d times", iterations)
+		// rangeCalls returns how often RangeTransactions(begin, end) calls a function that asks it to stop.
+		rangeCalls := func(begin, end int32) int {
+			t.Helper()
+
+			iterations := 0
+			err := s.RangeTransactions(ns, begin, end, func([]TxDetails) (bool, error) {
+				iterations++
+				return true, nil
+			})
+			require.NoError(t, err)
+			return iterations
 		}
-		iterations = 0
-		err = s.RangeTransactions(ns, -1, 0, func([]TxDetails) (bool, error) {
-			iterations++
-			return true, nil
-		})
-		if iterations != 1 {
-			t.Errorf("RangeTransactions (reverse) ran func %d times", iterations)
-		}
+		assert.Equal(t, 1, rangeCalls(0, -1), "RangeTransactions (forwards) calls")
+		assert.Equal(t, 1, rangeCalls(-1, 0), "RangeTransactions (reverse) calls")
 		// Make sure it also breaks early after one iteration through unmined transactions.
-		if err := s.Rollback(ns, b101.Height); err != nil {
-			return err
-		}
-		iterations = 0
-		err = s.RangeTransactions(ns, -1, 0, func([]TxDetails) (bool, error) {
-			iterations++
-			return true, nil
-		})
-		if iterations != 1 {
-			t.Errorf("RangeTransactions (reverse) ran func %d times", iterations)
-		}
-		return nil
+		require.NoError(t, s.Rollback(ns, b101.Height))
+		assert.Equal(t, 1, rangeCalls(-1, 0), "RangeTransactions (reverse) calls with unmined transactions")
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	// None of the above tests have tested RangeTransactions with multiple
 	// txs per block, so do that now.  Start by moving tx B to block 100
@@ -516,269 +392,29 @@ func TestStoreQueries(t *testing.T) {
 		state: newState,
 	})
 
-	for _, tst := range tests {
-		err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-			ns := tx.ReadWriteBucket(namespaceKey)
-			if err := tst.updates(ns); err != nil {
-				return err
-			}
-			return tst.state.compare(s, ns, tst.desc)
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func TestPreviousPkScripts(t *testing.T) {
-	t.Parallel()
-
-	s, db, err := testStore(t)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		db.Close()
-	}()
-
-	// Invalid scripts but sufficient for testing.
-	var (
-		scriptA0 = []byte("tx A output 0")
-		scriptA1 = []byte("tx A output 1")
-		scriptB0 = []byte("tx B output 0")
-		scriptB1 = []byte("tx B output 1")
-		scriptC0 = []byte("tx C output 0")
-		scriptC1 = []byte("tx C output 1")
-	)
-
-	// Create a transaction spending two prevous outputs and generating two
-	// new outputs the passed pkScipts.  Spends outputs 0 and 1 from prevHash.
-	buildTx := func(prevHash *chainhash.Hash, script0, script1 []byte) *wire.MsgTx {
-		return &wire.MsgTx{
-			TxIn: []*wire.TxIn{
-				{PreviousOutPoint: wire.OutPoint{
-					Hash:  *prevHash,
-					Index: 0,
-				}},
-				{PreviousOutPoint: wire.OutPoint{
-					Hash: *prevHash, Index: 1,
-				}},
-			},
-			TxOut: []*wire.TxOut{
-				{Value: 1e8, PkScript: script0},
-				{Value: 1e8, PkScript: script1},
-			},
-		}
-	}
-
-	newTxRecordFromMsgTx := func(tx *wire.MsgTx) *TxRecord {
-		rec, err := NewTxRecordFromMsgTx(tx, timeNow())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return rec
-	}
-
-	// Create transactions with the fake output scripts.
-	var (
-		txA  = buildTx(&chainhash.Hash{}, scriptA0, scriptA1)
-		recA = newTxRecordFromMsgTx(txA)
-		txB  = buildTx(&recA.Hash, scriptB0, scriptB1)
-		recB = newTxRecordFromMsgTx(txB)
-		txC  = buildTx(&recB.Hash, scriptC0, scriptC1)
-		recC = newTxRecordFromMsgTx(txC)
-		txD  = buildTx(&recC.Hash, nil, nil)
-		recD = newTxRecordFromMsgTx(txD)
-	)
-
-	insertTx := func(ns walletdb.ReadWriteBucket, rec *TxRecord, block *BlockMeta) {
-		err := s.InsertTx(ns, rec, block)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	addCredit := func(ns walletdb.ReadWriteBucket, rec *TxRecord, block *BlockMeta, index uint32) {
-		err := s.AddCredit(ns, rec, block, index, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	type scriptTest struct {
-		rec     *TxRecord
-		block   *Block
-		scripts [][]byte
-	}
-	runTest := func(ns walletdb.ReadWriteBucket, tst *scriptTest) {
-		scripts, err := s.PreviousPkScripts(ns, tst.rec, tst.block)
-		if err != nil {
-			t.Fatal(err)
-		}
-		height := int32(-1)
-		if tst.block != nil {
-			height = tst.block.Height
-		}
-		if len(scripts) != len(tst.scripts) {
-			t.Errorf("Transaction %v height %d: got len(scripts)=%d, expected %d",
-				tst.rec.Hash, height, len(scripts), len(tst.scripts))
-			return
-		}
-		for i := range scripts {
-			if !bytes.Equal(scripts[i], tst.scripts[i]) {
-				// Format scripts with %s since they are (should be) ascii.
-				t.Errorf("Transaction %v height %d script %d: got '%s' expected '%s'",
-					tst.rec.Hash, height, i, scripts[i], tst.scripts[i])
-			}
-		}
-	}
-
-	dbtx, err := db.BeginReadWriteTx()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dbtx.Commit()
-	ns := dbtx.ReadWriteBucket(namespaceKey)
-
-	// Insert transactions A-C unmined, but mark no credits yet.  Until
-	// these are marked as credits, PreviousPkScripts should not return
-	// them.
-	insertTx(ns, recA, nil)
-	insertTx(ns, recB, nil)
-	insertTx(ns, recC, nil)
-
-	b100 := makeBlockMeta(100)
-	b101 := makeBlockMeta(101)
-
-	tests := []scriptTest{
-		{recA, nil, nil},
-		{recA, &b100.Block, nil},
-		{recB, nil, nil},
-		{recB, &b100.Block, nil},
-		{recC, nil, nil},
-		{recC, &b100.Block, nil},
-	}
-	for _, tst := range tests {
-		runTest(ns, &tst)
-	}
-	if t.Failed() {
-		t.Fatal("Failed after unmined tx inserts")
-	}
-
-	// Mark credits.  Tx C output 1 not marked as a credit: tx D will spend
-	// both later but when C is mined, output 1's script should not be
-	// returned.
-	addCredit(ns, recA, nil, 0)
-	addCredit(ns, recA, nil, 1)
-	addCredit(ns, recB, nil, 0)
-	addCredit(ns, recB, nil, 1)
-	addCredit(ns, recC, nil, 0)
-	tests = []scriptTest{
-		{recA, nil, nil},
-		{recA, &b100.Block, nil},
-		{recB, nil, [][]byte{scriptA0, scriptA1}},
-		{recB, &b100.Block, nil},
-		{recC, nil, [][]byte{scriptB0, scriptB1}},
-		{recC, &b100.Block, nil},
-	}
-	for _, tst := range tests {
-		runTest(ns, &tst)
-	}
-	if t.Failed() {
-		t.Fatal("Failed after marking unmined credits")
-	}
-
-	// Mine tx A in block 100.  Test results should be identical.
-	insertTx(ns, recA, &b100)
-	for _, tst := range tests {
-		runTest(ns, &tst)
-	}
-	if t.Failed() {
-		t.Fatal("Failed after mining tx A")
-	}
-
-	// Mine tx B in block 101.
-	insertTx(ns, recB, &b101)
-	tests = []scriptTest{
-		{recA, nil, nil},
-		{recA, &b100.Block, nil},
-		{recB, nil, nil},
-		{recB, &b101.Block, [][]byte{scriptA0, scriptA1}},
-		{recC, nil, [][]byte{scriptB0, scriptB1}},
-		{recC, &b101.Block, nil},
-	}
-	for _, tst := range tests {
-		runTest(ns, &tst)
-	}
-	if t.Failed() {
-		t.Fatal("Failed after mining tx B")
-	}
-
-	// Mine tx C in block 101 (same block as tx B) to test debits from the
-	// same block.
-	insertTx(ns, recC, &b101)
-	tests = []scriptTest{
-		{recA, nil, nil},
-		{recA, &b100.Block, nil},
-		{recB, nil, nil},
-		{recB, &b101.Block, [][]byte{scriptA0, scriptA1}},
-		{recC, nil, nil},
-		{recC, &b101.Block, [][]byte{scriptB0, scriptB1}},
-	}
-	for _, tst := range tests {
-		runTest(ns, &tst)
-	}
-	if t.Failed() {
-		t.Fatal("Failed after mining tx C")
-	}
-
-	// Insert tx D, which spends C:0 and C:1.  However, only C:0 is marked
-	// as a credit, and only that output script should be returned.
-	insertTx(ns, recD, nil)
-	tests = append(tests, scriptTest{recD, nil, [][]byte{scriptC0}})
-	tests = append(tests, scriptTest{recD, &b101.Block, nil})
-	for _, tst := range tests {
-		runTest(ns, &tst)
-	}
-	if t.Failed() {
-		t.Fatal("Failed after inserting tx D")
-	}
+	runQueryTests(t, s, db, tests)
 }
 
 func TestBlocks(t *testing.T) {
 	t.Parallel()
 
-	s, db, err := testStore(t)
-	require.NoError(t, err)
-	defer db.Close()
+	s, db := testStore(t)
 
 	// Record a transaction in three blocks, inserted out of order, plus an
 	// unmined one which must not show up as a block.
 	mined := []BlockMeta{makeBlockMeta(105), makeBlockMeta(100), makeBlockMeta(101)}
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(namespaceKey)
+	commitDBTx(t, db, func(ns walletdb.ReadWriteBucket) {
 		for i, block := range mined {
-			msgTx := spendOutput(&chainhash.Hash{}, uint32(i), 10e8)
-			rec, err := NewTxRecordFromMsgTx(msgTx, timeNow())
-			if err != nil {
-				return err
-			}
-			if err := s.InsertTx(ns, rec, &block); err != nil {
-				return err
-			}
+			rec := txRecord(t, spendOutput(&chainhash.Hash{}, uint32(i), 10e8), timeNow())
+			require.NoError(t, s.InsertTx(ns, rec, &block))
 		}
 
-		unmined := spendOutput(&chainhash.Hash{}, 99, 10e8)
-		rec, err := NewTxRecordFromMsgTx(unmined, timeNow())
-		if err != nil {
-			return err
-		}
-
-		return s.InsertTx(ns, rec, nil)
+		rec := txRecord(t, spendOutput(&chainhash.Hash{}, 99, 10e8), timeNow())
+		require.NoError(t, s.InsertTx(ns, rec, nil))
 	})
-	require.NoError(t, err)
 
 	var blocks []Block
-	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
 		var err error
 		blocks, err = s.Blocks(tx.ReadBucket(namespaceKey))
 

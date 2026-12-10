@@ -1,12 +1,11 @@
 package chain
 
 import (
-	"fmt"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
@@ -29,8 +28,9 @@ func (m *verdictChainService) SendTransaction(*wire.MsgTx) error {
 	return m.verdict
 }
 
-// TestNeutrinoClientSendRawTransactionVerdicts pins how the peer verdicts the wallet branches on reach it. The mempool
-// case uses bitcoind's reject wording, which no string map knows, so only its code can identify it.
+// TestNeutrinoClientSendRawTransactionVerdicts pins how the peer verdicts the wallet branches on reach it: by the code
+// pushtx parsed, whatever the peer's wording, with the peer's reason kept. Any other verdict is the chain service's
+// error itself.
 func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 	t.Parallel()
 
@@ -44,13 +44,26 @@ func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 			name:    "not relayed keeps the reason",
 			verdict: &pushtx.BroadcastError{Code: pushtx.NotRelayed, Reason: "no connected peers to relay transaction"},
 			wantErr: ErrTxNotRelayed,
-			wantMsg: "no connected peers",
+			wantMsg: "transaction not relayed to any peer: no connected peers to relay transaction",
 		},
 		{
 			name:    "already in mempool",
 			verdict: &pushtx.BroadcastError{Code: pushtx.Mempool, Reason: "rejected by peer: txn-already-in-mempool"},
 			wantErr: ErrTxAlreadyInMempool,
-			wantMsg: "already in mempool",
+			wantMsg: "transaction already in mempool: rejected by peer: txn-already-in-mempool",
+		},
+		{
+			name:    "already confirmed",
+			verdict: &pushtx.BroadcastError{Code: pushtx.Confirmed, Reason: "rejected by peer: txn-already-known"},
+			wantErr: ErrTxAlreadyConfirmed,
+			wantMsg: "transaction already confirmed: rejected by peer: txn-already-known",
+		},
+		{
+			name: "invalid",
+			verdict: &pushtx.BroadcastError{
+				Code: pushtx.Invalid, Reason: "rejected by peer: transaction has no witness data",
+			},
+			wantMsg: "rejected by peer: transaction has no witness data",
 		},
 	}
 	for _, tt := range tests {
@@ -60,54 +73,181 @@ func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 			nc := newMockNeutrinoClient()
 			nc.CS = &verdictChainService{mockChainService: &mockChainService{}, verdict: tt.verdict}
 
-			hash, err := nc.SendRawTransaction(wire.NewMsgTx(wire.TxVersion), false)
+			hash, err := nc.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
 			assert.Nil(t, hash)
+			assert.EqualError(t, err, tt.wantMsg)
+			if tt.wantErr == nil {
+				assert.Same(t, tt.verdict, err)
+				return
+			}
 			assert.ErrorIs(t, err, tt.wantErr)
-			assert.ErrorContains(t, err, tt.wantMsg)
+			var verdict *pushtx.BroadcastError
+			require.ErrorAs(t, err, &verdict)
+			assert.Same(t, tt.verdict, verdict)
 		})
 	}
+}
+
+// heightChainService is a mockChainService that knows the height of one block.
+type heightChainService struct {
+	*mockChainService
+
+	hash   chainhash.Hash
+	height int32
+}
+
+func (m *heightChainService) GetBlockHeight(hash *chainhash.Hash) (int32, error) {
+	if *hash != m.hash {
+		return 0, errNotImplemented
+	}
+	return m.height, nil
+}
+
+// TestNeutrinoClientGetBlockHeight pins that GetBlockHeight answers with the chain service's height for the hash, and
+// with its error for a hash it does not know.
+func TestNeutrinoClientGetBlockHeight(t *testing.T) {
+	t.Parallel()
+
+	nc := newMockNeutrinoClient()
+	nc.CS = &heightChainService{mockChainService: &mockChainService{}, hash: chainhash.Hash{1}, height: 42}
+
+	height, err := nc.GetBlockHeight(&chainhash.Hash{1})
+	require.NoError(t, err)
+	require.Equal(t, int32(42), height)
+
+	_, err = nc.GetBlockHeight(&chainhash.Hash{2})
+	require.ErrorIs(t, err, errNotImplemented)
+}
+
+// syncChainService is a mockChainService with set sync state. A set error fails the lookup it names.
+type syncChainService struct {
+	*mockChainService
+
+	headerHeight, filterHeight, peerHeight, connections int32
+	current                                             bool
+	bestBlockErr, headerErr, filterErr                  error
+}
+
+func (m *syncChainService) BestBlock() (*headerfs.BlockStamp, error) {
+	if m.bestBlockErr != nil {
+		return nil, m.bestBlockErr
+	}
+	return &headerfs.BlockStamp{Height: m.headerHeight, Hash: chainhash.Hash{byte(m.headerHeight)}}, nil
+}
+
+func (m *syncChainService) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	if height != int64(m.headerHeight) {
+		return nil, errNotImplemented
+	}
+	return &chainhash.Hash{byte(height)}, nil
+}
+
+func (m *syncChainService) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHeader, error) {
+	if *hash != (chainhash.Hash{byte(m.headerHeight)}) {
+		return nil, errNotImplemented
+	}
+	return &wire.BlockHeader{Version: m.headerHeight}, nil
+}
+
+func (m *syncChainService) BlockHeaderTipHeight() (int32, error)  { return m.headerHeight, m.headerErr }
+func (m *syncChainService) FilterHeaderTipHeight() (int32, error) { return m.filterHeight, m.filterErr }
+func (m *syncChainService) BestPeerHeight() int32                 { return m.peerHeight }
+func (m *syncChainService) ConnectedCount() int32                 { return m.connections }
+func (m *syncChainService) IsCurrent() bool                       { return m.current }
+
+// TestNeutrinoClientChainQueries pins that the SPV client's tip, sync, hash, header and currency queries answer with
+// the chain service's values, and with its error where the service fails.
+func TestNeutrinoClientChainQueries(t *testing.T) {
+	t.Parallel()
+
+	newClient := func(cs *syncChainService) *NeutrinoClient {
+		cs.mockChainService = &mockChainService{}
+		nc := newMockNeutrinoClient()
+		nc.CS = cs
+		return nc
+	}
+
+	t.Run("answers", func(t *testing.T) {
+		t.Parallel()
+
+		nc := newClient(&syncChainService{
+			headerHeight: 9, filterHeight: 8, peerHeight: 11, connections: 3, current: true,
+		})
+
+		hash, height, err := nc.GetBestBlock()
+		require.NoError(t, err)
+		require.Equal(t, chainhash.Hash{9}, *hash)
+		require.Equal(t, int32(9), height)
+
+		progress, err := nc.SyncProgress()
+		require.NoError(t, err)
+		require.Equal(t, &SyncProgress{HeaderHeight: 9, FilterHeaderHeight: 8, BestPeerHeight: 11, Connections: 3},
+			progress)
+
+		hash, err = nc.GetBlockHash(9)
+		require.NoError(t, err)
+		require.Equal(t, chainhash.Hash{9}, *hash)
+		_, err = nc.GetBlockHash(10)
+		require.ErrorIs(t, err, errNotImplemented)
+
+		header, err := nc.GetBlockHeader(&chainhash.Hash{9})
+		require.NoError(t, err)
+		require.Equal(t, int32(9), header.Version)
+		_, err = nc.GetBlockHeader(&chainhash.Hash{10})
+		require.ErrorIs(t, err, errNotImplemented)
+
+		require.True(t, nc.IsCurrent())
+		require.False(t, newClient(&syncChainService{}).IsCurrent())
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		t.Parallel()
+
+		errBest, errHeader, errFilter := errors.New("best"), errors.New("header"), errors.New("filter")
+
+		hash, height, err := newClient(&syncChainService{headerHeight: 9, bestBlockErr: errBest}).GetBestBlock()
+		require.ErrorIs(t, err, errBest)
+		require.Nil(t, hash)
+		require.Zero(t, height)
+
+		for _, cs := range []*syncChainService{
+			{headerErr: errHeader},
+			{headerErr: errHeader, filterErr: errFilter},
+			{filterErr: errFilter},
+		} {
+			want := cs.headerErr
+			if want == nil {
+				want = cs.filterErr
+			}
+			progress, err := newClient(cs).SyncProgress()
+			require.ErrorIs(t, err, want)
+			require.Nil(t, progress)
+		}
+	})
 }
 
 // TestNeutrinoClientSequentialStartStop ensures that the client
 // can sequentially Start and Stop without errors or races.
 func TestNeutrinoClientSequentialStartStop(t *testing.T) {
-	var (
-		nc           = newMockNeutrinoClient()
-		wantRestarts = 50
-	)
+	nc := newMockNeutrinoClient()
 
-	// callStartStop starts the neutrino client, requires no error on
-	// startup, immediately stops the client and waits for shutdown.
-	// The returned channel is closed once shutdown is complete.
-	callStartStop := func() <-chan struct{} {
-		done := make(chan struct{})
-
-		go func() {
-			defer close(done)
-
-			err := nc.Start(t.Context())
-			require.NoError(t, err)
+	// Each pass starts the client, stops it at once and waits for the shutdown. The passes run one after another,
+	// and all of them must finish within maxDur.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 50 {
+			if !assert.NoError(t, nc.Start(t.Context())) {
+				return
+			}
 			nc.Stop()
 			nc.WaitForShutdown()
-		}()
-
-		return done
-	}
-
-	// For each wanted restart, execute callStartStop and wait until the
-	// call is done before continuing to the next execution.  Waiting for
-	// a read from done forces all executions of callStartStop to be done
-	// sequentially.
-	//
-	// The test fails if all of the wanted restarts cannot be completed
-	// sequentially before the timeout is reached.
-	timeout := time.After(maxDur)
-	for i := 0; i < wantRestarts; i++ {
-		select {
-		case <-timeout:
-			t.Fatal("timed out")
-		case <-callStartStop():
 		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(maxDur):
+		require.FailNow(t, "timed out")
 	}
 }
 
@@ -115,225 +255,95 @@ func TestNeutrinoClientSequentialStartStop(t *testing.T) {
 // the client into the scanning state and that subsequent calls while scanning
 // will call Update on the client's Rescanner.
 func TestNeutrinoClientNotifyReceived(t *testing.T) {
-	var (
-		nc                      = newMockNeutrinoClient()
-		wantNotifyReceivedCalls = 50
-		wantUpdateCalls         = wantNotifyReceivedCalls - 1
-	)
+	const calls = 50
+	nc := newMockNeutrinoClient()
 
-	// executeCalls calls NotifyReceived() synchronously n times without
-	// blocking the test and requires no error after each call.
-	executeCalls := func(n int) <-chan struct{} {
-		done := make(chan struct{})
-
-		go func() {
-			defer close(done)
-
-			var addrs []btcutil.Address
-			for i := 0; i < n; i++ {
-				err := nc.NotifyReceived(addrs)
-				require.NoError(t, err)
-			}
-		}()
-
-		return done
+	for range calls {
+		require.NoError(t, nc.NotifyReceived(nil))
 	}
-
-	// Wait for all calls to complete or test to time out.
-	timeout := time.After(maxDur)
-	select {
-	case <-timeout:
-		t.Fatal("timed out")
-	case <-executeCalls(wantNotifyReceivedCalls):
-		// Require that the expected number of calls to Update were made
-		// once done sending all NotifyReceived calls.
-		mockRescan := nc.rescan.(*mockRescanner)
-		gotUpdateCalls := mockRescan.updateArgs.Len()
-		require.Equal(t, wantUpdateCalls, gotUpdateCalls)
-	}
+	require.Equal(t, calls-1, nc.rescan.(*mockRescanner).updateArgs.Len())
 }
 
 // TestNeutrinoClientNotifyReceivedRescan verifies concurrent calls to
 // NotifyBlocks, NotifyReceived and Rescan do not result in a data race
 // and that there is no panic on replacing the rescan goroutine single instance.
-//
-// Each successful method call writes a success message to a buffered channel.
-// The channel is buffered so that no concurrent reader is needed.  The buffer
-// size is exactly the number of goroutines launched because each goroutine
-// must finish successfully or else this test will fail.  Each message is read
-// out of the channel to verify the number of messages received is the number
-// expected (i.e., wantMsgs == gotMsgs).
 func TestNeutrinoClientNotifyReceivedRescan(t *testing.T) {
-	var (
-		addrs     []btcutil.Address
-		nc        = newMockNeutrinoClient()
-		wantMsgs  = 100
-		gotMsgs   = 0
-		msgCh     = make(chan string, wantMsgs)
-		msgPrefix = "successfully called"
-
-		// sendMsg writes a message to the buffered message channel.
-		sendMsg = func(s string) {
-			msgCh <- fmt.Sprintf("%s %s", msgPrefix, s)
-		}
-	)
-
-	// Define closures to wrap desired neutrino client method calls.
-
-	// cleanup is the shared cleanup function for a closure executing
-	// a neutrino client method call.  It sends a message and then
-	// decrements the wait group counter.
-	cleanup := func(wg *sync.WaitGroup, s string) {
-		defer wg.Done()
-		sendMsg(s)
-	}
-
-	// callRescan calls the Rescan() method and asserts it completes
-	// with no errors. Rescan() is called with the hash of an empty header
-	// on each call.
-	startHash := new(wire.BlockHeader).BlockHash()
-	callRescan := func(wg *sync.WaitGroup) {
-		defer cleanup(wg, "rescan")
-
-		err := nc.Rescan(&startHash, addrs, nil)
-		require.NoError(t, err)
-	}
-
-	// callNotifyReceived calls the NotifyReceived() method and asserts it
-	// completes with no errors.
-	callNotifyReceived := func(wg *sync.WaitGroup) {
-		defer cleanup(wg, "notify received")
-
-		err := nc.NotifyReceived(addrs)
-		require.NoError(t, err)
-	}
-
-	// callNotifyBlocks calls the NotifyBlocks() method and asserts it
-	// completes with no errors.
-	callNotifyBlocks := func(wg *sync.WaitGroup) {
-		defer cleanup(wg, "notify blocks")
-
-		err := nc.NotifyBlocks()
-		require.NoError(t, err)
-	}
-
-	// executeCalls launches the wanted number of goroutines, waits
-	// for them to finish and signals all done by closing the returned
-	// channel.
-	executeCalls := func(n int) <-chan struct{} {
-		done := make(chan struct{})
-
-		go func() {
-			defer close(done)
-
-			var wg sync.WaitGroup
-			defer wg.Wait()
-
-			wg.Add(n)
-			for i := 0; i < n; i++ {
-				if i%3 == 0 {
-					go callRescan(&wg)
-					continue
-				}
-
-				if i%10 == 0 {
-					go callNotifyBlocks(&wg)
-					continue
-				}
-
-				go callNotifyReceived(&wg)
-			}
-		}()
-
-		return done
-	}
-
-	// Start the client.
-	err := nc.Start(t.Context())
-	require.NoError(t, err)
-
-	// Wait for all calls to complete or test to time out.
-	timeout := time.After(maxDur)
-	select {
-	case <-timeout:
-		t.Fatal("timed out")
-	case <-executeCalls(wantMsgs):
-		// Ensure that exactly wantRoutines number of calls were made
-		// by counting the results on the message channel.
-		close(msgCh)
-		for str := range msgCh {
-			assert.Contains(t, str, msgPrefix)
-			gotMsgs++
-		}
-
-		require.Equal(t, wantMsgs, gotMsgs)
-	}
-}
-
-// advanceableChainService is a mock chain service whose best block the test
-// can advance without a BlockConnected notification.
-type advanceableChainService struct {
-	mockChainService
-
-	mu        sync.Mutex
-	bestBlock *headerfs.BlockStamp
-}
-
-func (m *advanceableChainService) BestBlock() (*headerfs.BlockStamp, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	bs := *m.bestBlock
-	return &bs, nil
-}
-
-func (m *advanceableChainService) setBestBlock(bs *headerfs.BlockStamp) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.bestBlock = bs
-}
-
-// TestNeutrinoClientBlockStampTracksChainService checks that BlockStamp
-// tracks the chain service tip with no BlockConnected notification (#322).
-func TestNeutrinoClientBlockStampTracksChainService(t *testing.T) {
-	stampAt := func(h int32) *headerfs.BlockStamp {
-		var hash chainhash.Hash
-		hash[0] = byte(h)
-		hash[1] = byte(h >> 8)
-		return &headerfs.BlockStamp{
-			Height:    h,
-			Hash:      hash,
-			Timestamp: time.Unix(int64(600*h), 0),
-		}
-	}
-
-	svc := &advanceableChainService{bestBlock: stampAt(100)}
 	nc := newMockNeutrinoClient()
-	nc.CS = svc
-
 	require.NoError(t, nc.Start(t.Context()))
-	defer func() {
+	t.Cleanup(func() {
 		nc.Stop()
 		nc.WaitForShutdown()
-	}()
+	})
 
-	bs, err := nc.BlockStamp()
-	require.NoError(t, err)
-	require.Equal(t, int32(100), bs.Height)
-	require.Equal(t, stampAt(100).Hash, bs.Hash)
+	// Rescan starts from the hash of the empty header, which is the mock chain service's tip.
+	startHash := new(wire.BlockHeader).BlockHash()
+	calls := map[string]func() error{
+		"rescan":          func() error { return nc.Rescan(&startHash, nil, nil) },
+		"notify blocks":   nc.NotifyBlocks,
+		"notify received": func() error { return nc.NotifyReceived(nil) },
+	}
 
-	svc.setBestBlock(stampAt(105))
-
-	require.Eventually(t, func() bool {
-		bs, err := nc.BlockStamp()
-		if err != nil {
-			return false
+	var wg sync.WaitGroup
+	for i := range 100 {
+		name := "notify received"
+		switch {
+		case i%3 == 0:
+			name = "rescan"
+		case i%10 == 0:
+			name = "notify blocks"
 		}
-		return bs.Height == 105 && bs.Hash == stampAt(105).Hash
-	}, maxDur, 10*time.Millisecond,
-		"BlockStamp did not advance with the chain service tip")
+		wg.Go(func() { assert.NoError(t, calls[name](), name) })
+	}
 
-	nc.Stop()
-	nc.WaitForShutdown()
-	_, err = nc.BlockStamp()
-	require.ErrorContains(t, err, "disconnected")
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(maxDur):
+		require.FailNow(t, "timed out")
+	}
+}
+
+// TestNeutrinoClientRescanFailsBeforeStart checks that a rescan which fails before its goroutine is started leaves
+// the client able to rescan again and to watch addresses. The wallet retries a failed rescan, so a client left
+// marked as scanning with no rescan object would be used by that retry.
+func TestNeutrinoClientRescanFailsBeforeStart(t *testing.T) {
+	cs := &syncChainService{mockChainService: &mockChainService{}, bestBlockErr: errNotImplemented}
+	nc := newMockNeutrinoClient()
+	nc.CS = cs
+	require.NoError(t, nc.Start(t.Context()))
+	t.Cleanup(func() {
+		nc.Stop()
+		nc.WaitForShutdown()
+	})
+
+	// The mock chain service's tip is an empty header, so any other start hash skips the "already caught up" path.
+	startHash := chainhash.Hash{1}
+	scanning := func() bool {
+		nc.clientMtx.Lock()
+		defer nc.clientMtx.Unlock()
+		return nc.scanning
+	}
+
+	// Twice: once from the idle state, and once more as the wallet's retry would.
+	for range 2 {
+		require.ErrorIs(t, nc.Rescan(&startHash, nil, nil), errNotImplemented)
+		require.False(t, scanning())
+	}
+
+	// With no rescan running, watching an address starts one.
+	require.NoError(t, nc.NotifyReceived(nil))
+	require.True(t, scanning())
+
+	// A failed restart of a running rescan is recovered from in the same way.
+	require.ErrorIs(t, nc.Rescan(&startHash, nil, nil), errNotImplemented)
+	require.False(t, scanning())
+
+	cs.bestBlockErr = nil
+	require.NoError(t, nc.Rescan(&startHash, nil, nil))
+	require.True(t, scanning())
+	require.NoError(t, nc.NotifyReceived(nil))
 }

@@ -237,7 +237,7 @@ func (s *secSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool,
 	return privKey, true, nil
 }
 
-// GetScript is required by the txscript.ScriptDB interface.
+// GetScript returns the pkScript of an address created by add.
 func (s *secSource) GetScript(addr btcutil.Address) ([]byte, error) {
 	script, ok := s.scripts[addr.String()]
 	if !ok {

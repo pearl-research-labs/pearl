@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
+	"github.com/stretchr/testify/assert"
 )
 
 // TestErrorCodeStringer tests the stringized output for the ErrorCode type.
@@ -22,7 +23,6 @@ func TestErrorCodeStringer(t *testing.T) {
 		{waddrmgr.ErrUpgrade, "ErrUpgrade"},
 		{waddrmgr.ErrKeyChain, "ErrKeyChain"},
 		{waddrmgr.ErrCrypto, "ErrCrypto"},
-		{waddrmgr.ErrInvalidKeyType, "ErrInvalidKeyType"},
 		{waddrmgr.ErrNoExist, "ErrNoExist"},
 		{waddrmgr.ErrAlreadyExists, "ErrAlreadyExists"},
 		{waddrmgr.ErrCoinTypeTooHigh, "ErrCoinTypeTooHigh"},
@@ -32,23 +32,16 @@ func TestErrorCodeStringer(t *testing.T) {
 		{waddrmgr.ErrInvalidAccount, "ErrInvalidAccount"},
 		{waddrmgr.ErrAddressNotFound, "ErrAddressNotFound"},
 		{waddrmgr.ErrAccountNotFound, "ErrAccountNotFound"},
-		{waddrmgr.ErrDuplicateAddress, "ErrDuplicateAddress"},
 		{waddrmgr.ErrDuplicateAccount, "ErrDuplicateAccount"},
 		{waddrmgr.ErrTooManyAddresses, "ErrTooManyAddresses"},
 		{waddrmgr.ErrWrongPassphrase, "ErrWrongPassphrase"},
-		{waddrmgr.ErrWrongNet, "ErrWrongNet"},
-		{waddrmgr.ErrCallBackBreak, "ErrCallBackBreak"},
 		{waddrmgr.ErrEmptyPassphrase, "ErrEmptyPassphrase"},
+		{waddrmgr.ErrUnsupportedAccountType, "ErrUnsupportedAccountType"},
+		{waddrmgr.ErrUnsupportedAddressType, "ErrUnsupportedAddressType"},
 		{0xffff, "Unknown ErrorCode (65535)"},
 	}
-	t.Logf("Running %d tests", len(tests))
-	for i, test := range tests {
-		result := test.in.String()
-		if result != test.want {
-			t.Errorf("String #%d\ngot: %s\nwant: %s", i, result,
-				test.want)
-			continue
-		}
+	for _, test := range tests {
+		assert.Equal(t, test.want, test.in.String())
 	}
 }
 
@@ -101,14 +94,8 @@ func TestManagerError(t *testing.T) {
 		},
 	}
 
-	t.Logf("Running %d tests", len(tests))
-	for i, test := range tests {
-		result := test.in.Error()
-		if result != test.want {
-			t.Errorf("Error #%d\ngot: %s\nwant: %s", i, result,
-				test.want)
-			continue
-		}
+	for _, test := range tests {
+		assert.EqualError(t, test.in, test.want)
 	}
 }
 
@@ -149,9 +136,6 @@ func TestIsError(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		got := waddrmgr.IsError(test.err, test.code)
-		if got != test.exp {
-			t.Errorf("Test %d: got %v expected %v", i, got, test.exp)
-		}
+		assert.Equal(t, test.exp, waddrmgr.IsError(test.err, test.code), "test %d", i)
 	}
 }

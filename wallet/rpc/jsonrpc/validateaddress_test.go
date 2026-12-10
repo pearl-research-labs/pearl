@@ -1,0 +1,130 @@
+// Copyright (c) 2025-2026 The Pearl Research Labs
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"testing"
+
+	"github.com/pearl-research-labs/pearl/node/btcec"
+	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
+	"github.com/pearl-research-labs/pearl/node/btcjson"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/txscript"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
+	"github.com/pearl-research-labs/pearl/wallet/walletdb"
+	"github.com/stretchr/testify/require"
+)
+
+// TestValidateAddressAndDumpPrivKey pins the result of validateaddress, as a struct and as JSON, for an external and
+// a change address of the wallet, an address that is not the wallet's and a string that is not an address, and that
+// dumpprivkey returns the WIF the wallet exports for an address of the wallet.
+func TestValidateAddressAndDumpPrivKey(t *testing.T) {
+	params := &chaincfg.SimNetParams
+	w, db := newChainTestWalletDB(t, params, nil)
+	require.NoError(t, w.Unlock([]byte("private"), 0))
+
+	// Wallet.NewAddress needs a chain client, so the addresses come from the address manager.
+	var external, change btcutil.Address
+	require.NoError(t, walletdb.Update(db, func(dbtx walletdb.ReadWriteTx) error {
+		ns := dbtx.ReadWriteBucket([]byte("waddrmgr"))
+		sm := w.Manager.ScopedKeyManager()
+		ext, err := sm.NextExternalAddresses(ns, waddrmgr.DefaultAccountNum, 1)
+		if err != nil {
+			return err
+		}
+		in, err := sm.NextInternalAddresses(ns, waddrmgr.DefaultAccountNum, 1)
+		if err != nil {
+			return err
+		}
+		external, change = ext[0].Address(), in[0].Address()
+		return nil
+	}))
+
+	foreignKey, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	foreign, err := btcutil.NewAddressTaproot(
+		schnorr.SerializePubKey(txscript.ComputeTaprootKeyNoScript(foreignKey.PubKey())), params)
+	require.NoError(t, err)
+
+	// pubKeyHex returns the compressed public key of an address of the wallet, checked against the address.
+	pubKeyHex := func(t *testing.T, addr btcutil.Address) string {
+		t.Helper()
+		ma, err := w.AddressInfo(addr)
+		require.NoError(t, err)
+		pubKey := ma.PubKey()
+		tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
+		require.Equal(t, schnorr.SerializePubKey(tapKey), addr.ScriptAddress())
+		return hex.EncodeToString(pubKey.SerializeCompressed())
+	}
+
+	tests := []struct {
+		name     string
+		address  string
+		want     btcjson.ValidateAddressWalletResult
+		wantJSON string
+	}{
+		{
+			name:    "external",
+			address: external.String(),
+			want: btcjson.ValidateAddressWalletResult{
+				IsValid: true, Address: external.String(), IsMine: true, PubKey: pubKeyHex(t, external),
+				IsCompressed: true, Account: "default",
+			},
+			wantJSON: `{"isvalid":true,"address":"` + external.String() + `","ismine":true,"pubkey":"` +
+				pubKeyHex(t, external) + `","iscompressed":true,"account":"default"}`,
+		},
+		{
+			name:    "change",
+			address: change.String(),
+			want: btcjson.ValidateAddressWalletResult{
+				IsValid: true, Address: change.String(), IsMine: true, PubKey: pubKeyHex(t, change),
+				IsCompressed: true, Account: "default",
+			},
+			wantJSON: `{"isvalid":true,"address":"` + change.String() + `","ismine":true,"pubkey":"` +
+				pubKeyHex(t, change) + `","iscompressed":true,"account":"default"}`,
+		},
+		{
+			name:     "foreign",
+			address:  foreign.String(),
+			want:     btcjson.ValidateAddressWalletResult{IsValid: true, Address: foreign.String()},
+			wantJSON: `{"isvalid":true,"address":"` + foreign.String() + `"}`,
+		},
+		{
+			name:     "invalid",
+			address:  "not an address",
+			want:     btcjson.ValidateAddressWalletResult{},
+			wantJSON: `{"isvalid":false}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run("validateaddress "+tt.name, func(t *testing.T) {
+			resp, rpcErr := callHandler(t, w, "validateaddress", tt.address)
+			require.Nil(t, rpcErr)
+			require.Equal(t, tt.want, resp)
+			got, err := json.Marshal(resp)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantJSON, string(got))
+		})
+	}
+
+	for name, addr := range map[string]btcutil.Address{"external": external, "change": change} {
+		t.Run("dumpprivkey "+name, func(t *testing.T) {
+			wantWIF, err := w.DumpWIFPrivateKey(addr)
+			require.NoError(t, err)
+			resp, rpcErr := callHandler(t, w, "dumpprivkey", addr.String())
+			require.Nil(t, rpcErr)
+			require.Equal(t, wantWIF, resp)
+		})
+	}
+
+	t.Run("dumpprivkey locked", func(t *testing.T) {
+		w.Lock()
+		_, rpcErr := callHandler(t, w, "dumpprivkey", external.String())
+		require.Equal(t, &ErrWalletUnlockNeeded, rpcErr)
+	})
+}

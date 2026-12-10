@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -23,8 +24,7 @@ type pendingChain struct {
 func newPendingChain(t *testing.T) *pendingChain {
 	t.Helper()
 
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	client := &scriptedChainClient{}
 	w.chainClient = client
 	funding := fundWallet(t, w, 100_000)
@@ -94,6 +94,9 @@ func TestPendingTxOpsRefuseNonPending(t *testing.T) {
 
 func TestRebroadcastTransaction(t *testing.T) {
 	notRelayed := fmt.Errorf("%w: no peer requested", chain.ErrTxNotRelayed)
+	inMempool := fmt.Errorf("%w: in a peer's mempool", chain.ErrTxAlreadyInMempool)
+	confirmed := fmt.Errorf("%w: in a peer's chain", chain.ErrTxAlreadyConfirmed)
+	rejected := errors.New("rejected by a peer")
 
 	// replies are the backend's verdicts in announcement order, parent first; wantAnnounced indexes that order.
 	tests := []struct {
@@ -105,15 +108,15 @@ func TestRebroadcastTransaction(t *testing.T) {
 		{name: "announces pending ancestors first", replies: []error{nil, nil}, wantAnnounced: []int{0, 1}},
 		{name: "a silent parent does not stop the child", replies: []error{notRelayed, nil}, wantAnnounced: []int{1}},
 		{name: "a silent child fails", replies: []error{notRelayed, notRelayed}, wantErr: chain.ErrTxNotRelayed},
-		{name: "a rejected parent stops it", replies: []error{chain.ErrMissingInputs}, wantErr: chain.ErrMissingInputs},
+		{name: "a rejected parent stops it", replies: []error{rejected}, wantErr: rejected},
 		{
-			name:          "already known counts as announced",
-			replies:       []error{chain.ErrTxAlreadyKnown, chain.ErrTxAlreadyKnown},
+			name:          "already in mempool counts as announced",
+			replies:       []error{inMempool, inMempool},
 			wantAnnounced: []int{0, 1},
 		},
 		{
 			name:          "already confirmed counts as announced",
-			replies:       []error{chain.ErrTxAlreadyConfirmed, chain.ErrTxAlreadyConfirmed},
+			replies:       []error{confirmed, confirmed},
 			wantAnnounced: []int{0, 1},
 		},
 	}
@@ -170,4 +173,76 @@ func TestUnminedAncestry(t *testing.T) {
 	assert.Equal(t, []*wire.MsgTx{a, b, c}, unminedAncestry(c.TxHash(), unmined))
 	assert.Equal(t, []*wire.MsgTx{a}, unminedAncestry(a.TxHash(), unmined))
 	assert.Empty(t, unminedAncestry(chainhash.Hash{0xdd}, unmined))
+}
+
+// TestRebroadcastTransactionBackendErrors pins how a rebroadcast reads each backend's answers, as the backend returns
+// them: a transaction a node or peer already holds counts as announced, and any other answer stops the rebroadcast
+// with that error.
+func TestRebroadcastTransactionBackendErrors(t *testing.T) {
+	tests := []struct {
+		name          string
+		backEnd       string
+		reply         func(*testing.T) error
+		wantAnnounced bool
+	}{
+		{
+			name: "pearld in mempool", backEnd: "pearld", wantAnnounced: true,
+			reply: func(t *testing.T) error { return pearldSendError(t, pearldInMempool) },
+		},
+		{
+			name: "pearld already confirmed", backEnd: "pearld", wantAnnounced: true,
+			reply: func(t *testing.T) error { return pearldSendError(t, pearldConfirmed) },
+		},
+		{
+			// This assertion does not say the transaction is confirmed, so it is not announced.
+			name: "pearld database assertion", backEnd: "pearld",
+			reply: func(t *testing.T) error { return pearldSendError(t, pearldDatabaseAssertion) },
+		},
+		{
+			name: "pearld double spend", backEnd: "pearld",
+			reply: func(t *testing.T) error { return pearldSendError(t, pearldDoubleSpend) },
+		},
+		{
+			name: "spv in mempool", backEnd: "neutrino", wantAnnounced: true,
+			reply: func(t *testing.T) error {
+				return spvPeerReject(t, wire.RejectDuplicate, "already have transaction in mempool")
+			},
+		},
+		{
+			name: "spv already confirmed", backEnd: "neutrino", wantAnnounced: true,
+			reply: func(t *testing.T) error {
+				return spvPeerReject(t, wire.RejectDuplicate, "transaction already exists in blockchain")
+			},
+		},
+		{
+			// This assertion does not say the transaction is confirmed, so it is not announced.
+			name: "spv database assertion", backEnd: "neutrino",
+			reply: func(t *testing.T) error {
+				return spvPeerReject(t, wire.RejectInvalid,
+					"rejected: assertion failed: database contains entry for spent tx output")
+			},
+		},
+		{name: "spv invalid", backEnd: "neutrino", reply: spvInvalid},
+		{name: "spv not relayed", backEnd: "neutrino", reply: spvNotRelayed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pc := newPendingChain(t)
+			reply := tt.reply(t)
+			pc.client.backEnd = tt.backEnd
+			pc.client.send = func(*wire.MsgTx) error { return reply }
+
+			announced, err := pc.w.RebroadcastTransaction(pc.parent.TxHash())
+			if tt.wantAnnounced {
+				require.NoError(t, err)
+				assert.Equal(t, []chainhash.Hash{pc.parent.TxHash()}, announced)
+			} else {
+				require.ErrorIs(t, err, reply)
+				assert.Nil(t, announced)
+			}
+
+			unmined, _ := walletTxState(t, pc.w)
+			assert.Len(t, unmined, 2, "a rebroadcast never removes a pending transaction")
+		})
+	}
 }

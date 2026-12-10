@@ -1,0 +1,444 @@
+// Copyright (c) 2025-2026 The Pearl Research Labs
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package jsonrpc
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pearl-research-labs/pearl/node/btcec"
+	"github.com/pearl-research-labs/pearl/node/btcjson"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
+	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/chain"
+	"github.com/pearl-research-labs/pearl/wallet/wallet"
+	"github.com/stretchr/testify/require"
+)
+
+// Addresses and transactions of the v1.1.5 simnet wallet that openV115Wallet opens.
+const (
+	v115SecondAddr  = "rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3"
+	v115RenamedAddr = "rprl1plsdx3rnq5e4c8nswkkyn6tmfy527exst670pem8rzlhy9ey8ug9q5htgvs"
+	v115MinedTx     = "84115a71d750d150bbf844ac44896c60c110508540d92c126b4410a641660749"
+	v115TipHash     = "3996114a8dddf4540c8638e4f53371defc839124f4fd38e57288454dc560940c"
+)
+
+// v115ListTransactions is the answer to listtransactions for the two newest transactions of the v1.1.5 wallet, which
+// list three entries.
+const v115ListTransactions = `[` +
+	`{"abandoned":false,"account":"default",` +
+	`"address":"rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5",` +
+	`"amount":3228.51910289,"blockhash":"` + v115TipHash + `","blocktime":1796650311,"category":"immature",` +
+	`"confirmations":1,"generated":true,"time":1796650208,"timereceived":1796650208,"trusted":false,` +
+	`"txid":"54ca102176c7910e3731e0d2a9d526ec8b58b2e88fafe6082404b81aabf45b25","vout":0,"walletconflicts":[]},` +
+	`{"abandoned":false,"account":"","address":"rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5",` +
+	`"amount":-3,"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1",` +
+	`"blocktime":1796650310,"category":"send","confirmations":2,"fee":-0.0000213,"time":1796650208,` +
+	`"timereceived":1796650208,"trusted":false,` +
+	`"txid":"050484df4fb103f330a40b08ed9d48c5cfd5c222dbdd61a8e3b5d76f5ec04c5f","vout":0,"walletconflicts":[]},` +
+	`{"abandoned":false,"account":"default",` +
+	`"address":"rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5",` +
+	`"amount":3,"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1",` +
+	`"blocktime":1796650310,"category":"receive","confirmations":2,"time":1796650208,"timereceived":1796650208,` +
+	`"trusted":false,"txid":"050484df4fb103f330a40b08ed9d48c5cfd5c222dbdd61a8e3b5d76f5ec04c5f","vout":0,` +
+	`"walletconflicts":[]}]`
+
+// rpcRequest is one request of a table test and the JSON answer, or the error, it must get.
+type rpcRequest struct {
+	name    string
+	method  string
+	params  []interface{}
+	want    string
+	wantErr *btcjson.RPCError
+}
+
+// runRequests sends each request through the handler table in order and checks its answer.
+func runRequests(t *testing.T, w *wallet.Wallet, requests []rpcRequest) {
+	t.Helper()
+	for _, r := range requests {
+		resp, rpcErr := callHandler(t, w, r.method, r.params...)
+		require.Equal(t, r.wantErr, rpcErr, "%s: %s %v", r.name, r.method, r.params)
+		if r.wantErr != nil {
+			require.Nil(t, resp, "%s", r.name)
+			continue
+		}
+		got, err := json.Marshal(resp)
+		require.NoError(t, err)
+		require.Equal(t, r.want, string(got), "%s: %s %v", r.name, r.method, r.params)
+	}
+}
+
+// answer returns the JSON answer to a request that must succeed.
+func answer(t *testing.T, w *wallet.Wallet, method string, params ...interface{}) string {
+	t.Helper()
+	resp, rpcErr := callHandler(t, w, method, params...)
+	require.Nil(t, rpcErr, "%s %v", method, params)
+	got, err := json.Marshal(resp)
+	require.NoError(t, err)
+	return string(got)
+}
+
+// TestV115ClientReads pins, on a copy of the v1.1.5 simnet wallet, the read requests oystercli and the desktop app
+// send that no other test reaches, with the parameters those clients send. It does not run in parallel, since it sets
+// the package-level key scopes.
+func TestV115ClientReads(t *testing.T) {
+	w := openV115Wallet(t)
+
+	runRequests(t, w, []rpcRequest{
+		{name: "best block", method: "getbestblock", want: `{"hash":"` + v115TipHash + `","height":114}`},
+		{name: "block count", method: "getblockcount", want: `114`},
+		{name: "best block hash", method: "getbestblockhash", want: `"` + v115TipHash + `"`},
+		{name: "no chain client", method: "chainsynced", want: `false`},
+		{name: "locked", method: "walletislocked", want: `true`},
+		{name: "nothing locked", method: "listlockunspent", want: `[]`},
+		// The desktop app sends [undefined, count, from], which JSON encodes as a null account.
+		{name: "desktop", method: "listtransactions", params: []interface{}{nil, 2, 0}, want: v115ListTransactions},
+		{name: "default count", method: "listtransactions", params: []interface{}{"*"}, want: answer(t, w,
+			"listtransactions", "*", 10, 0)},
+		{
+			name: "account", method: "listtransactions", params: []interface{}{"second"},
+			wantErr: &btcjson.RPCError{
+				Code: btcjson.ErrRPCWallet, Message: "Transactions are not yet grouped by account",
+			},
+		},
+		{
+			name: "all accounts only", method: "listalltransactions", params: []interface{}{"second"},
+			wantErr: &btcjson.RPCError{
+				Code:    btcjson.ErrRPCInvalidParameter,
+				Message: "Listing all transactions may only be done for all accounts",
+			},
+		},
+		{
+			name: "invalid parameters", method: "listtransactions", params: []interface{}{"*", "ten"},
+			wantErr: btcjson.ErrRPCInvalidRequest,
+		},
+	})
+
+	// listtransactions pages by transaction, newest first: from 1 skips the first transaction and its one entry.
+	var page, all []json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "listtransactions", "*", 1, 1)), &page))
+	require.NoError(t, json.Unmarshal([]byte(v115ListTransactions), &all))
+	require.Equal(t, all[1:], page)
+
+	// listalltransactions lists every entry, newest first, as listtransactions does.
+	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "listalltransactions")), &all))
+	require.Len(t, all, 128)
+	require.NoError(t, json.Unmarshal([]byte(v115ListTransactions), &page))
+	require.Equal(t, page, all[:len(page)])
+}
+
+// TestV115LockAndPassphrase pins, on a copy of the v1.1.5 simnet wallet, walletpassphrase, walletlock, walletislocked
+// and walletpassphrasechange as both clients use them, with the wrong-passphrase answer -14 of each. It does not run
+// in parallel, since it sets the package-level key scopes.
+func TestV115LockAndPassphrase(t *testing.T) {
+	w := openV115Wallet(t)
+
+	wrongUnlock := &btcjson.RPCError{
+		Code: btcjson.ErrRPCWalletPassphraseIncorrect, Message: "invalid passphrase for master private key",
+	}
+	wrongChange := &btcjson.RPCError{Code: btcjson.ErrRPCWalletPassphraseIncorrect, Message: "Incorrect passphrase"}
+
+	runRequests(t, w, []rpcRequest{
+		{
+			name: "wrong passphrase", method: "walletpassphrase", params: []interface{}{"wrong", 60},
+			wantErr: wrongUnlock,
+		},
+		{name: "still locked", method: "walletislocked", want: `true`},
+		{name: "unlock", method: "walletpassphrase", params: []interface{}{"t-pass", 3600}, want: `null`},
+		{name: "unlocked", method: "walletislocked", want: `false`},
+		{name: "lock", method: "walletlock", want: `null`},
+		{name: "locked", method: "walletislocked", want: `true`},
+		{name: "lock again", method: "walletlock", want: `null`},
+		{
+			name: "wrong old passphrase", method: "walletpassphrasechange", params: []interface{}{"wrong", "n-pass"},
+			wantErr: wrongChange,
+		},
+		{name: "unlock to change", method: "walletpassphrase", params: []interface{}{"t-pass", 3600}, want: `null`},
+		{name: "change", method: "walletpassphrasechange", params: []interface{}{"t-pass", "n-pass"}, want: `null`},
+		// The change leaves the wallet unlocked, although walletPassphraseChange's comment says it locks it.
+		{name: "still unlocked after the change", method: "walletislocked", want: `false`},
+		{name: "lock after the change", method: "walletlock", want: `null`},
+		{name: "old passphrase", method: "walletpassphrase", params: []interface{}{"t-pass", 60}, wantErr: wrongUnlock},
+		{
+			name: "old passphrase to change", method: "walletpassphrasechange", params: []interface{}{"t-pass", "x"},
+			wantErr: wrongChange,
+		},
+		{name: "new passphrase", method: "walletpassphrase", params: []interface{}{"n-pass", 60}, want: `null`},
+		{name: "unlocked by the new", method: "walletislocked", want: `false`},
+		{name: "lock at the end", method: "walletlock", want: `null`},
+	})
+}
+
+// TestV115LockUnspent pins lockunspent and listlockunspent, which oystercli's coin control sends, on a copy of the
+// v1.1.5 simnet wallet. It does not run in parallel, since it sets the package-level key scopes.
+func TestV115LockUnspent(t *testing.T) {
+	w := openV115Wallet(t)
+
+	output := func(txid string, vout int) []map[string]interface{} {
+		return []map[string]interface{}{{"txid": txid, "vout": vout}}
+	}
+	runRequests(t, w, []rpcRequest{
+		{name: "lock", method: "lockunspent", params: []interface{}{false, output(v115MinedTx, 0)}, want: `true`},
+		{name: "lock twice", method: "lockunspent", params: []interface{}{false, output(v115MinedTx, 0)}, want: `true`},
+		{
+			name: "lock another", method: "lockunspent", params: []interface{}{false, output(v115MinedTx, 1)},
+			want: `true`,
+		},
+		{
+			name: "unlock one", method: "lockunspent", params: []interface{}{true, output(v115MinedTx, 1)},
+			want: `true`,
+		},
+		{name: "one locked", method: "listlockunspent", want: `[{"txid":"` + v115MinedTx + `","vout":0}]`},
+		{
+			name: "bad txid", method: "lockunspent", params: []interface{}{false, output("zz", 0)},
+			wantErr: &btcjson.RPCError{
+				Code: btcjson.ErrRPCParse.Code, Message: "encoding/hex: invalid byte: U+007A 'z'",
+			},
+		},
+		{name: "unlock all", method: "lockunspent", params: []interface{}{true, []interface{}{}}, want: `true`},
+		{name: "none locked", method: "listlockunspent", want: `[]`},
+	})
+}
+
+// sendingChainService is an SPV chain service that accepts every transaction it is given and reports a fixed sync
+// progress. Its other methods are not implemented and panic.
+type sendingChainService struct {
+	chain.NeutrinoChainService
+
+	sent []chainhash.Hash
+}
+
+func (s *sendingChainService) SendTransaction(tx *wire.MsgTx) error {
+	s.sent = append(s.sent, tx.TxHash())
+	return nil
+}
+
+// sendingClient is an SPV chain client on a sendingChainService that does not watch addresses for new transactions:
+// the wallet asks it to after a send, which would start a rescan of the chain service.
+type sendingClient struct {
+	*chain.NeutrinoClient
+}
+
+func (c sendingClient) NotifyReceived([]btcutil.Address) error { return nil }
+
+func (s *sendingChainService) BlockHeaderTipHeight() (int32, error)  { return 120, nil }
+func (s *sendingChainService) FilterHeaderTipHeight() (int32, error) { return 118, nil }
+func (s *sendingChainService) BestPeerHeight() int32                 { return 121 }
+func (s *sendingChainService) ConnectedCount() int32                 { return 3 }
+
+// TestV115PendingTransaction pins, on a copy of the v1.1.5 simnet wallet with an SPV chain client, getsyncprogress and
+// the life of a payment as the desktop app makes it: sendmany from the default account, the pending entries
+// listtransactions shows for it, rebroadcasttransaction and removetransaction, after which the balance is back. It
+// does not run in parallel, since it sets the package-level key scopes.
+func TestV115PendingTransaction(t *testing.T) {
+	w := openV115Wallet(t)
+
+	runRequests(t, w, []rpcRequest{
+		{
+			name: "no chain client", method: "getsyncprogress",
+			wantErr: &btcjson.RPCError{Code: btcjson.ErrRPCWallet, Message: "chain client not available"},
+		},
+	})
+
+	service := &sendingChainService{}
+	w.SynchronizeRPC(sendingClient{&chain.NeutrinoClient{CS: service}})
+	balance := answer(t, w, "getbalance", "default", 0)
+
+	notPending := &btcjson.RPCError{
+		Code:    btcjson.ErrRPCInvalidParameter,
+		Message: "transaction is already confirmed: txid " + v115MinedTx,
+	}
+	runRequests(t, w, []rpcRequest{
+		{
+			name: "progress", method: "getsyncprogress",
+			want: `{"header_height":120,"filter_header_height":118,"block_height":114,"best_peer_height":121,` +
+				`"connections":3,"synced":false}`,
+		},
+		{name: "mined remove", method: "removetransaction", params: []interface{}{v115MinedTx}, wantErr: notPending},
+		{
+			name: "mined rebroadcast", method: "rebroadcasttransaction", params: []interface{}{v115MinedTx},
+			wantErr: notPending,
+		},
+		{
+			name: "unknown", method: "removetransaction", params: []interface{}{chainhash.Hash{1}.String()},
+			wantErr: &ErrNoTransactionInfo,
+		},
+		{
+			name: "bad txid", method: "removetransaction", params: []interface{}{"zz"},
+			wantErr: &btcjson.RPCError{
+				Code:    btcjson.ErrRPCDecodeHexString,
+				Message: "Transaction hash string decode failed: encoding/hex: invalid byte: U+007A 'z'",
+			},
+		},
+	})
+
+	// The desktop app sends from the default account with minconf 0.
+	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
+	resp, rpcErr := callHandler(t, w, "sendmany", "default", map[string]float64{v115SecondAddr: 1.5}, 0.0001, 0)
+	require.Nil(t, rpcErr)
+	txid, ok := resp.(string)
+	require.True(t, ok, "sendmany answers %T", resp)
+	w.Lock()
+	require.Len(t, service.sent, 1)
+	require.Equal(t, txid, service.sent[0].String())
+
+	var entries []btcjson.ListTransactionsResult
+	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "listtransactions", nil, 1, 0)), &entries))
+	require.NotEmpty(t, entries)
+	for _, entry := range entries {
+		require.Equal(t, txid, entry.TxID)
+		require.Zero(t, entry.Confirmations)
+		require.Empty(t, entry.BlockHash)
+	}
+	require.NotEqual(t, balance, answer(t, w, "getbalance", "default", 0))
+
+	runRequests(t, w, []rpcRequest{
+		{
+			name: "rebroadcast", method: "rebroadcasttransaction", params: []interface{}{txid},
+			want: `{"announced":["` + txid + `"]}`,
+		},
+		{
+			name: "remove", method: "removetransaction", params: []interface{}{txid},
+			want: `{"removed":["` + txid + `"]}`,
+		},
+		{name: "removed", method: "removetransaction", params: []interface{}{txid}, wantErr: &ErrNoTransactionInfo},
+		{name: "balance back", method: "getbalance", params: []interface{}{"default", 0}, want: balance},
+	})
+	require.Len(t, service.sent, 2)
+}
+
+// TestV115SignVerifyMessage pins signmessage and verifymessage, which oystercli offers, on a copy of the v1.1.5 simnet
+// wallet. Signing is deterministic, so the signature of a fixed message by a fixed address is pinned: signatures users
+// have kept must keep verifying. It does not run in parallel, since it sets the package-level key scopes.
+func TestV115SignVerifyMessage(t *testing.T) {
+	const helloSig = "AUAavhW0kL1u425eDPWT+DaN1k1PbieQBIXzewQs97ejHKdzkxU+iTp8TTdrIubTSjKZGtnLdlQNXbXpa4NnAcR8"
+	w := openV115Wallet(t)
+
+	runRequests(t, w, []rpcRequest{
+		{
+			name: "locked", method: "signmessage", params: []interface{}{v115SecondAddr, "hello"},
+			wantErr: &btcjson.RPCError{
+				Code:    btcjson.ErrRPCInvalidAddressOrKey,
+				Message: "Private key not available for address: address manager is locked",
+			},
+		},
+		{
+			name: "verify while locked", method: "verifymessage",
+			params: []interface{}{v115SecondAddr, helloSig, "hello"},
+			want:   `true`,
+		},
+	})
+
+	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
+	t.Cleanup(w.Lock)
+	_, pubKey := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
+	foreign, err := createTaprootAddress(pubKey, &chaincfg.SimNetParams)
+	require.NoError(t, err)
+	long80 := strings.Repeat("m", 80)
+	sig80 := answer(t, w, "signmessage", v115SecondAddr, long80)
+	runRequests(t, w, []rpcRequest{
+		{
+			name: "sign", method: "signmessage", params: []interface{}{v115SecondAddr, "hello"},
+			want: `"` + helloSig + `"`,
+		},
+		{
+			name: "other message", method: "verifymessage", params: []interface{}{v115SecondAddr, helloSig, "hello!"},
+			want: `false`,
+		},
+		{
+			name: "other address", method: "verifymessage", params: []interface{}{v115RenamedAddr, helloSig, "hello"},
+			want: `false`,
+		},
+		{
+			name: "80 bytes", method: "verifymessage",
+			params: []interface{}{v115SecondAddr, json.RawMessage(sig80), long80},
+			want:   `true`,
+		},
+		{
+			name: "not the wallet's", method: "signmessage", params: []interface{}{foreign.EncodeAddress(), "hello"},
+			wantErr: &btcjson.RPCError{
+				Code: btcjson.ErrRPCInvalidAddressOrKey,
+				Message: "Private key not available for address: unable to find key for addr " +
+					foreign.EncodeAddress(),
+			},
+		},
+	})
+}
+
+// TestV115HTTP sends requests the way the desktop app does, as JSON-RPC 2.0 POST bodies with Basic credentials, to
+// a server for a copy of the v1.1.5 simnet wallet, and pins the response bodies, errors included. It does not run in
+// parallel, since it sets the package-level key scopes.
+func TestV115HTTP(t *testing.T) {
+	w := openV115Wallet(t)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := NewServer(&Options{Username: "user", Password: "pass", MaxPOSTClients: 10}, w, []net.Listener{lis})
+	srv.Start()
+	t.Cleanup(srv.Stop)
+
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "balance",
+			body: `{"jsonrpc":"2.0","method":"getbalance","params":["default",1],"id":1}`,
+			want: `{"jsonrpc":"1.0","result":48440.57698065,"error":null,"id":1}`,
+		},
+		{
+			name: "null account",
+			body: `{"jsonrpc":"2.0","method":"listtransactions","params":[null,2,0],"id":2}`,
+			want: `{"jsonrpc":"1.0","result":` + v115ListTransactions + `,"error":null,"id":2}`,
+		},
+		{
+			name: "wrong passphrase",
+			body: `{"jsonrpc":"2.0","method":"walletpassphrase","params":["wrong",3600],"id":3}`,
+			want: `{"jsonrpc":"1.0","result":null,` +
+				`"error":{"code":-14,"message":"invalid passphrase for master private key"},"id":3}`,
+		},
+		{
+			name: "invalid parameters",
+			body: `{"jsonrpc":"2.0","method":"getbalance","params":["default","one"],"id":4}`,
+			want: `{"jsonrpc":"1.0","result":null,"error":{"code":-32600,"message":"Invalid request"},"id":4}`,
+		},
+		{
+			name: "unknown wallet method",
+			body: `{"jsonrpc":"2.0","method":"importprivkey","params":["x"],"id":5}`,
+			want: `{"jsonrpc":"1.0","result":null,"error":{"code":-32601,"message":"Method not found"},"id":5}`,
+		},
+		{
+			name: "chain method without pearld",
+			body: `{"jsonrpc":"2.0","method":"getpeerinfo","params":[],"id":6}`,
+			want: `{"jsonrpc":"1.0","result":null,"error":{"code":-1,"message":"Chain RPC is inactive"},"id":6}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			url := "http://" + lis.Addr().String() + "/"
+			req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(test.body))
+			require.NoError(t, err)
+			req.Header.Set("Authorization", basicAuth("user", "pass"))
+			req.Header.Set("Content-Type", "application/json")
+			// A wrong passphrase costs a full key derivation, which takes well over ten seconds on a loaded
+			// machine under the race detector.
+			resp, err := (&http.Client{Timeout: 2 * time.Minute}).Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.JSONEq(t, test.want, string(body))
+		})
+	}
+}

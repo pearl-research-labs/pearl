@@ -6,7 +6,6 @@ package main
 
 import (
 	"bufio"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -21,7 +20,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/internal/prompt"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
-	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
 )
 
@@ -36,9 +34,7 @@ func networkDir(dataDir string, chainParams *chaincfg.Params) string {
 // provided path.
 func createWallet(cfg *config) error {
 	dbDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
-	loader := wallet.NewLoader(
-		activeNet.Params, dbDir, true, cfg.DBTimeout, 250,
-	)
+	loader := wallet.NewLoader(activeNet.Params, dbDir, cfg.DBTimeout)
 
 	// Start by prompting for the private passphrase
 	reader := bufio.NewReader(os.Stdin)
@@ -75,48 +71,16 @@ func createWallet(cfg *config) error {
 	return nil
 }
 
-// createSimulationWallet is intended to be called from the rpcclient
-// and used to create a wallet for actors involved in simulations.
-func createSimulationWallet(cfg *config) error {
-	// Simulation wallet password is 'password'.
-	privPass := []byte("password")
-
-	// Public passphrase is the default.
-	pubPass := []byte(wallet.InsecurePubPassphrase)
-
-	netDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
-
-	// Create the wallet.
-	dbPath := filepath.Join(netDir, wallet.WalletDBName)
-	fmt.Println("Creating the wallet...")
-
-	// Create the wallet database backed by bolt db.
-	db, err := walletdb.Create("bdb", dbPath, true, cfg.DBTimeout, false)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	// Create the wallet.
-	err = wallet.Create(db, pubPass, privPass, nil, activeNet.Params, time.Now())
-	if err != nil {
-		return err
-	}
-
-	fmt.Println("The wallet has been created successfully.")
-	return nil
-}
-
 // createWalletFromJSON reads a JSON blob with fields:
 //
 //	{
 //	  PrivatePassphrase: string (required)
 //	  PublicPassphrase: string (optional)
-//	  Seed: string (hex, optional)
+//	  Seed: string (BIP39 mnemonic or hex, optional)
 //	  Bday: string (unix seconds, optional)
 //	}
 //
-// and creates a wallet accordingly. Returns the hex-encoded seed used.
+// and creates a wallet accordingly. Returns the seed used: the generated mnemonic, or the given seed normalised.
 func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 	var input struct {
 		PrivatePassphrase string  `json:"PrivatePassphrase"`
@@ -129,9 +93,7 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 	}
 
 	dbDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
-	loader := wallet.NewLoader(
-		activeNet.Params, dbDir, true, cfg.DBTimeout, 250,
-	)
+	loader := wallet.NewLoader(activeNet.Params, dbDir, cfg.DBTimeout)
 
 	// Validate required fields.
 	if strings.TrimSpace(input.PrivatePassphrase) == "" {
@@ -145,10 +107,11 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 		pubPass = []byte(*input.PublicPassphrase)
 	}
 
-	// Decode optional seed (mnemonic or hex) if provided.
+	// Decode optional seed (mnemonic or hex) if provided.  The normalised form is also what is returned, so a phrase
+	// is echoed back in the form that restores this wallet.
 	var seedStr string
 	if input.Seed != nil {
-		seedStr = strings.TrimSpace(*input.Seed)
+		seedStr = prompt.NormalizeMnemonic(*input.Seed)
 	}
 	var seed []byte
 	if seedStr == "" {
@@ -164,17 +127,11 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 		}
 		seedStr = mnemonic
 		seed = bip39.NewSeed(mnemonic, "")
-	} else if bip39.IsMnemonicValid(seedStr) {
-		// Input is a BIP39 mnemonic phrase — derive the 64-byte BIP32 seed via PBKDF2.
-		// This matches the standard BIP39 derivation.
-		seed = bip39.NewSeed(seedStr, "")
 	} else {
-		// Fall back to hex for backward compatibility.
-		dec, err := hex.DecodeString(strings.ToLower(seedStr))
-		if err != nil || len(dec) < hdkeychain.MinSeedBytes || len(dec) > hdkeychain.MaxSeedBytes {
-			return "", fmt.Errorf("invalid seed: must be a BIP39 mnemonic or hex string (%d-%d bits)", hdkeychain.MinSeedBytes*8, hdkeychain.MaxSeedBytes*8)
+		var err error
+		if seed, err = prompt.ParseSeed(seedStr); err != nil {
+			return "", err
 		}
-		seed = dec
 	}
 
 	// Parse optional birthday (unix seconds) if provided; default now.

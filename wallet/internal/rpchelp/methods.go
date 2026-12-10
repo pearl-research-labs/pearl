@@ -2,12 +2,15 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-//go:build !generate
-// +build !generate
-
+// Package rpchelp describes the wallet's JSON-RPC methods for the help request.
 package rpchelp
 
-import "github.com/pearl-research-labs/pearl/node/btcjson"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/pearl-research-labs/pearl/node/btcjson"
+)
 
 // Common return types.
 var (
@@ -18,14 +21,11 @@ var (
 	returnsLTRArray    = []interface{}{(*[]btcjson.ListTransactionsResult)(nil)}
 )
 
-// Methods contains all methods and result types that help is generated for,
-// for every locale.
+// Methods contains all methods and result types that help is generated for, in the order their usages are listed.
 var Methods = []struct {
 	Method      string
 	ResultTypes []interface{}
 }{
-	{"addmultisigaddress", returnsString},
-	{"createmultisig", []interface{}{(*btcjson.CreateMultiSigResult)(nil)}},
 	{"dumpprivkey", returnsString},
 	{"getaccount", returnsString},
 	{"getaccountaddress", returnsString},
@@ -36,16 +36,11 @@ var Methods = []struct {
 	{"getinfo", []interface{}{(*btcjson.InfoWalletResult)(nil)}},
 	{"getnewaddress", returnsString},
 	{"getrawchangeaddress", returnsString},
-	{"getreceivedbyaccount", returnsNumber},
 	{"getreceivedbyaddress", returnsNumber},
 	{"gettransaction", []interface{}{(*btcjson.GetTransactionResult)(nil)}},
 	{"help", append(returnsString, returnsString[0])},
-	{"importprivkey", nil},
-	{"keypoolrefill", nil},
 	{"listaccounts", []interface{}{(*map[string]float64)(nil)}},
 	{"listlockunspent", []interface{}{(*[]btcjson.TransactionInput)(nil)}},
-	{"listreceivedbyaccount", []interface{}{(*[]btcjson.ListReceivedByAccountResult)(nil)}},
-	{"listreceivedbyaddress", []interface{}{(*[]btcjson.ListReceivedByAddressResult)(nil)}},
 	{"listsinceblock", []interface{}{(*btcjson.ListSinceBlockResult)(nil)}},
 	{"listtransactions", returnsLTRArray},
 	{"listunspent", []interface{}{(*btcjson.ListUnspentResult)(nil)}},
@@ -53,18 +48,14 @@ var Methods = []struct {
 	{"sendfrom", returnsString},
 	{"sendmany", returnsString},
 	{"sendtoaddress", returnsString},
-	{"settxfee", returnsBool},
 	{"signmessage", returnsString},
-	{"signrawtransaction", []interface{}{(*btcjson.SignRawTransactionResult)(nil)}},
 	{"validateaddress", []interface{}{(*btcjson.ValidateAddressWalletResult)(nil)}},
 	{"verifymessage", returnsBool},
 	{"walletlock", nil},
 	{"walletpassphrase", nil},
 	{"walletpassphrasechange", nil},
 	{"createnewaccount", nil},
-	{"exportwatchingwallet", returnsString},
 	{"getbestblock", []interface{}{(*btcjson.GetBestBlockResult)(nil)}},
-	{"getunconfirmedbalance", returnsNumber},
 	{"listaddresstransactions", returnsLTRArray},
 	{"listalltransactions", returnsLTRArray},
 	{"renameaccount", nil},
@@ -75,11 +66,22 @@ var Methods = []struct {
 	{"rebroadcasttransaction", []interface{}{(*btcjson.RebroadcastTransactionResult)(nil)}},
 }
 
-// HelpDescs contains the locale-specific help strings along with the locale.
-var HelpDescs = []struct {
-	Locale   string // Actual locale, e.g. en_US
-	GoLocale string // Locale used in Go names, e.g. EnUS
-	Descs    map[string]string
-}{
-	{"en_US", "EnUS", helpDescsEnUS}, // helpdescs_en_US.go
+// Generate builds the help text of every method in Methods, keyed by method name, and the one-line usages of all of
+// them, one per line in the order of Methods. It fails if a method lacks a description its help needs.
+func Generate() (map[string]string, string, error) {
+	texts := make(map[string]string, len(Methods))
+	usages := make([]string, len(Methods))
+	for i, m := range Methods {
+		text, err := btcjson.GenerateHelp(m.Method, helpDescs, m.ResultTypes...)
+		if err != nil {
+			return nil, "", fmt.Errorf("help for method %q: %w", m.Method, err)
+		}
+		texts[m.Method] = text
+
+		usages[i], err = btcjson.MethodUsageText(m.Method)
+		if err != nil {
+			return nil, "", fmt.Errorf("usage for method %q: %w", m.Method, err)
+		}
+	}
+	return texts, strings.Join(usages, "\n"), nil
 }

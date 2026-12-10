@@ -1133,7 +1133,8 @@ func handleGetBlock(s *rpcServer, cmd interface{}, closeChan <-chan struct{}) (i
 		},
 	}
 
-	if *c.Verbosity == 1 {
+	// A nil verbosity, from a JSON null, means the default 1.
+	if c.Verbosity == nil || *c.Verbosity == 1 {
 		transactions := blk.Transactions()
 		txNames := make([]string, len(transactions))
 		for i, tx := range transactions {

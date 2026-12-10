@@ -36,6 +36,12 @@ func (s *Store) insertMemPoolTx(ns walletdb.ReadWriteBucket, rec *TxRecord) erro
 		}
 	}
 
+	// The backend only reports an unmined transaction it accepted, which replaced every one spending an output it
+	// spends. Remove those and their spend chains, as insertMinedTx does for a mined transaction.
+	if err := s.removeDoubleSpends(ns, rec); err != nil {
+		return err
+	}
+
 	log.Infof("Inserting unconfirmed transaction %v", rec.Hash)
 	v, err := valueTxRecord(rec)
 	if err != nil {
@@ -69,41 +75,42 @@ func (s *Store) removeDoubleSpends(ns walletdb.ReadWriteBucket, rec *TxRecord) e
 	for _, input := range rec.MsgTx.TxIn {
 		prevOut := &input.PreviousOutPoint
 		prevOutKey := canonicalOutPoint(&prevOut.Hash, prevOut.Index)
+		err := s.removeUnminedSpenders(ns, prevOutKey, rec.Hash, "Removing double spending transaction %v")
+		if err != nil {
+			return err
+		}
+	}
 
-		doubleSpendHashes := fetchUnminedInputSpendTxHashes(ns, prevOutKey)
-		for _, doubleSpendHash := range doubleSpendHashes {
-			// We'll make sure not to remove ourselves.
-			if rec.Hash == doubleSpendHash {
-				continue
-			}
+	return nil
+}
 
-			// If the spending transaction spends multiple outputs
-			// from the same transaction, we'll find duplicate
-			// entries within the store, so it's possible we're
-			// unable to find it if the conflicts have already been
-			// removed in a previous iteration.
-			doubleSpendVal := existsRawUnmined(
-				ns, doubleSpendHash[:],
-			)
-			if doubleSpendVal == nil {
-				continue
-			}
+// removeUnminedSpenders removes every unmined transaction recorded as spending the serialized outpoint, other than
+// skip, with removeConflict, so each takes its own unmined spenders with it. logFormat, with the hash of the
+// transaction as its only argument, is logged at debug level for each one.
+func (s *Store) removeUnminedSpenders(ns walletdb.ReadWriteBucket, outPointKey []byte, skip chainhash.Hash,
+	logFormat string) error {
 
-			var doubleSpend TxRecord
-			doubleSpend.Hash = doubleSpendHash
-			err := readRawTxRecord(
-				&doubleSpend.Hash, doubleSpendVal, &doubleSpend,
-			)
-			if err != nil {
-				return err
-			}
+	for _, spenderHash := range fetchUnminedInputSpendTxHashes(ns, outPointKey) {
+		if spenderHash == skip {
+			continue
+		}
 
-			log.Debugf("Removing double spending transaction %v",
-				doubleSpend.Hash)
+		// A transaction that spends several of the outpoints walked, or that spends the output of another one
+		// removed before it, is listed again after its removal.
+		spenderVal := existsRawUnmined(ns, spenderHash[:])
+		if spenderVal == nil {
+			continue
+		}
 
-			if err := s.removeConflict(ns, &doubleSpend); err != nil {
-				return err
-			}
+		var spender TxRecord
+		err := readRawTxRecord(&spenderHash, spenderVal, &spender)
+		if err != nil {
+			return err
+		}
+
+		log.Debugf(logFormat, spender.Hash)
+		if err := s.removeConflict(ns, &spender); err != nil {
+			return err
 		}
 	}
 
@@ -115,35 +122,21 @@ func (s *Store) removeDoubleSpends(ns walletdb.ReadWriteBucket, rec *TxRecord) e
 // that would otherwise result in double spend conflicts if left in the store,
 // and to remove transactions that spend coinbase transactions on reorgs.
 func (s *Store) removeConflict(ns walletdb.ReadWriteBucket, rec *TxRecord) error {
+	// Delete the record first: removeUnminedSpenders skips a transaction without one, so a corrupt store in which
+	// transactions spend each other's outputs cannot make the removal recurse forever.
+	if err := deleteRawUnmined(ns, rec.Hash[:]); err != nil {
+		return err
+	}
+
 	// For each potential credit for this record, each spender (if any) must
 	// be recursively removed as well.  Once the spenders are removed, the
 	// credit is deleted.
 	for i := range rec.MsgTx.TxOut {
 		k := canonicalOutPoint(&rec.Hash, uint32(i))
-		spenderHashes := fetchUnminedInputSpendTxHashes(ns, k)
-		for _, spenderHash := range spenderHashes {
-			// If the spending transaction spends multiple outputs
-			// from the same transaction, we'll find duplicate
-			// entries within the store, so it's possible we're
-			// unable to find it if the conflicts have already been
-			// removed in a previous iteration.
-			spenderVal := existsRawUnmined(ns, spenderHash[:])
-			if spenderVal == nil {
-				continue
-			}
-
-			var spender TxRecord
-			spender.Hash = spenderHash
-			err := readRawTxRecord(&spender.Hash, spenderVal, &spender)
-			if err != nil {
-				return err
-			}
-
-			log.Debugf("Transaction %v is part of a removed conflict "+
-				"chain -- removing as well", spender.Hash)
-			if err := s.removeConflict(ns, &spender); err != nil {
-				return err
-			}
+		err := s.removeUnminedSpenders(ns, k, rec.Hash, "Transaction %v is part of a removed conflict "+
+			"chain -- removing as well")
+		if err != nil {
+			return err
 		}
 		if err := deleteRawUnminedCredit(ns, k); err != nil {
 			return err
@@ -162,7 +155,7 @@ func (s *Store) removeConflict(ns walletdb.ReadWriteBucket, rec *TxRecord) error
 		}
 	}
 
-	return deleteRawUnmined(ns, rec.Hash[:])
+	return nil
 }
 
 // UnminedTxs returns the underlying transactions for all unmined transactions
@@ -205,10 +198,6 @@ func (s *Store) unminedTxRecords(ns walletdb.ReadBucket) (map[chainhash.Hash]*Tx
 // UnminedTxHashes returns the hashes of all transactions not known to have been
 // mined in a block.
 func (s *Store) UnminedTxHashes(ns walletdb.ReadBucket) ([]*chainhash.Hash, error) {
-	return s.unminedTxHashes(ns)
-}
-
-func (s *Store) unminedTxHashes(ns walletdb.ReadBucket) ([]*chainhash.Hash, error) {
 	var hashes []*chainhash.Hash
 	err := ns.NestedReadBucket(bucketUnmined).ForEach(func(k, v []byte) error {
 		hash := new(chainhash.Hash)

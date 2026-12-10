@@ -2,15 +2,12 @@ package chain
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs"
-	"github.com/pearl-research-labs/pearl/node/btcutil/gcs/builder"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
@@ -18,14 +15,8 @@ import (
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
-	"github.com/pearl-research-labs/pearl/spv/pushtx"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
-
-// ErrUnimplemented is returned when a certain method is not implemented for a
-// given interface.
-var ErrUnimplemented = errors.New("unimplemented")
 
 // NeutrinoClient is an implementation of the wallet's chain.Interface interface.
 type NeutrinoClient struct {
@@ -167,14 +158,6 @@ func (s *NeutrinoClient) GetBlock(hash *chainhash.Hash) (*wire.MsgBlock, error) 
 	return block.MsgBlock(), nil
 }
 
-// GetBlockHeight gets the height of a block by its hash. It serves as a
-// replacement for the use of GetBlockVerboseTxAsync for the wallet package
-// since we can't actually return a FutureGetBlockVerboseResult because the
-// underlying type is private to rpcclient.
-func (s *NeutrinoClient) GetBlockHeight(hash *chainhash.Hash) (int32, error) {
-	return s.CS.GetBlockHeight(hash)
-}
-
 // GetBestBlock replicates the RPC client's GetBestBlock command.
 func (s *NeutrinoClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 	chainTip, err := s.CS.BestBlock()
@@ -203,28 +186,6 @@ func (s *NeutrinoClient) SyncProgress() (*SyncProgress, error) {
 	}, nil
 }
 
-// BlockStamp returns the chain service's current best block, or an error if
-// the client has been shut down. It reads CS.BestBlock live rather than a
-// notification-handler snapshot.
-func (s *NeutrinoClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
-	select {
-	case <-s.quit:
-		return nil, errors.New("disconnected")
-	default:
-	}
-
-	chainTip, err := s.CS.BestBlock()
-	if err != nil {
-		return nil, err
-	}
-
-	return &waddrmgr.BlockStamp{
-		Hash:      chainTip.Hash,
-		Height:    chainTip.Height,
-		Timestamp: chainTip.Timestamp,
-	}, nil
-}
-
 // GetBlockHash returns the block hash for the given height, or an error if the
 // client has been shut down or the hash at the block height doesn't exist or
 // is unknown.
@@ -239,157 +200,41 @@ func (s *NeutrinoClient) GetBlockHeader(
 	return s.CS.GetBlockHeader(blockHash)
 }
 
+// GetBlockHeight returns the height of the block with the given hash in the chain service's header chain, or an error
+// if the header is unknown.
+func (s *NeutrinoClient) GetBlockHeight(blockHash *chainhash.Hash) (int32, error) {
+	return s.CS.GetBlockHeight(blockHash)
+}
+
 // IsCurrent returns whether the chain backend considers its view of the network
 // as "current".
 func (s *NeutrinoClient) IsCurrent() bool {
 	return s.CS.IsCurrent()
 }
 
-// SendRawTransaction replicates the RPC client's SendRawTransaction command.
-func (s *NeutrinoClient) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool) (
-	*chainhash.Hash, error) {
+// SendRawTransaction replicates the RPC client's SendRawTransaction command. A peer verdict of not relayed, already
+// in mempool or already confirmed wraps ErrTxNotRelayed, ErrTxAlreadyInMempool or ErrTxAlreadyConfirmed; any other
+// error is the chain service's own.
+func (s *NeutrinoClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	err := s.CS.SendTransaction(tx)
 	if err != nil {
-		return nil, s.MapRPCErr(err)
+		return nil, mapSPVError(err)
 	}
 	hash := tx.TxHash()
 	return &hash, nil
 }
 
-// TestMempoolAcceptCmd returns result of mempool acceptance tests indicating
-// if raw transaction(s) would be accepted by mempool.
-//
-// NOTE: This is part of the chain.Interface interface.
-func (s *NeutrinoClient) TestMempoolAccept(txns []*wire.MsgTx,
-	maxFeeRate float64) ([]*btcjson.TestMempoolAcceptResult, error) {
-
-	return nil, ErrUnimplemented
-}
-
-// FilterBlocks scans the blocks contained in the FilterBlocksRequest for any
-// addresses of interest. For each requested block, the corresponding compact
-// filter will first be checked for matches, skipping those that do not report
-// anything. If the filter returns a positive match, the full block will be
-// fetched and filtered. This method returns a FilterBlocksResponse for the first
-// block containing a matching address. If no matches are found in the range of
-// blocks requested, the returned response will be nil.
+// FilterBlocks scans the requested blocks for addresses and outpoints of interest, using the SPV chain service's
+// compact filters and blocks. See filterBlocks for the matching rules and the response.
 func (s *NeutrinoClient) FilterBlocks(
 	req *FilterBlocksRequest) (*FilterBlocksResponse, error) {
 
-	blockFilterer := NewBlockFilterer(s.chainParams, req)
-
-	// Construct the watchlist using the addresses and outpoints contained
-	// in the filter blocks request.
-	watchList, err := buildFilterBlocksWatchList(req)
-	if err != nil {
-		return nil, err
-	}
-
-	// Iterate over the requested blocks, fetching the compact filter for
-	// each one, and matching it against the watchlist generated above. If
-	// the filter returns a positive match, the full block is then requested
-	// and scanned for addresses using the block filterer.
-	for i, blk := range req.Blocks {
-		// TODO(wilmer): Investigate why polling it still necessary
-		// here. While testing, I ran into a few instances where the
-		// filter was not retrieved, leading to a panic. This should not
-		// happen in most cases thanks to the query logic revamp within
-		// Neutrino, but it seems there's still an uncovered edge case.
-		filter, err := s.pollCFilter(&blk.Hash)
-		if err != nil {
-			return nil, err
-		}
-
-		// Skip any empty filters.
-		if filter == nil || filter.N() == 0 {
-			continue
-		}
-
-		key := builder.DeriveKey(&blk.Hash)
-		matched, err := filter.MatchAny(key, watchList)
-		if err != nil {
-			return nil, err
-		} else if !matched {
-			continue
-		}
-
-		log.Infof("Fetching block height=%d hash=%v",
-			blk.Height, blk.Hash)
-
-		// TODO(conner): can optimize bandwidth by only fetching
-		// stripped blocks
-		rawBlock, err := s.GetBlock(&blk.Hash)
-		if err != nil {
-			return nil, err
-		}
-
-		if !blockFilterer.FilterBlock(rawBlock) {
-			continue
-		}
-
-		// If any external or internal addresses were detected in this
-		// block, we return them to the caller so that the rescan
-		// windows can widened with subsequent addresses. The
-		// `BatchIndex` is returned so that the caller can compute the
-		// *next* block from which to begin again.
-		resp := &FilterBlocksResponse{
-			BatchIndex:         uint32(i),
-			BlockMeta:          blk,
-			FoundExternalAddrs: blockFilterer.FoundExternal,
-			FoundInternalAddrs: blockFilterer.FoundInternal,
-			FoundOutPoints:     blockFilterer.FoundOutPoints,
-			RelevantTxns:       blockFilterer.RelevantTxns,
-		}
-
-		return resp, nil
-	}
-
-	// No addresses were found for this range.
-	return nil, nil
-}
-
-// buildFilterBlocksWatchList constructs a watchlist used for matching against a
-// cfilter from a FilterBlocksRequest. The watchlist will be populated with all
-// external addresses, internal addresses, and outpoints contained in the
-// request.
-func buildFilterBlocksWatchList(req *FilterBlocksRequest) ([][]byte, error) {
-	// Construct a watch list containing the script addresses of all
-	// internal and external addresses that were requested, in addition to
-	// the set of outpoints currently being watched.
-	watchListSize := len(req.ExternalAddrs) +
-		len(req.InternalAddrs) +
-		len(req.WatchedOutPoints)
-
-	watchList := make([][]byte, 0, watchListSize)
-
-	for _, addr := range req.ExternalAddrs {
-		p2shAddr, err := txscript.PayToAddrScript(addr)
-		if err != nil {
-			return nil, err
-		}
-
-		watchList = append(watchList, p2shAddr)
-	}
-
-	for _, addr := range req.InternalAddrs {
-		p2shAddr, err := txscript.PayToAddrScript(addr)
-		if err != nil {
-			return nil, err
-		}
-
-		watchList = append(watchList, p2shAddr)
-	}
-
-	for _, addr := range req.WatchedOutPoints {
-		addr, err := txscript.PayToAddrScript(addr)
-		if err != nil {
-			return nil, err
-		}
-
-		watchList = append(watchList, addr)
-	}
-
-	return watchList, nil
+	// TODO(wilmer): Investigate why polling it still necessary here. While testing, I ran into a few instances where
+	// the filter was not retrieved, leading to a panic. This should not happen in most cases thanks to the query logic
+	// revamp within Neutrino, but it seems there's still an uncovered edge case.
+	//
+	// TODO(conner): can optimize bandwidth by only fetching stripped blocks
+	return filterBlocks(s.chainParams, req, s.pollCFilter, s.GetBlock)
 }
 
 // pollCFilter attempts to fetch a CFilter from the neutrino client. This is
@@ -454,6 +299,17 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	s.isRescan = true
 	s.clientMtx.Unlock()
 
+	// A rescan that fails before its goroutine is started must not leave the client marked as scanning. The next
+	// Rescan or NotifyReceived call would use the rescan object, and there is none.
+	started := false
+	defer func() {
+		if !started {
+			s.clientMtx.Lock()
+			s.scanning = false
+			s.clientMtx.Unlock()
+		}
+	}()
+
 	bestBlock, err := s.CS.BestBlock()
 	if err != nil {
 		return fmt.Errorf("can't get chain service's best block: %w", err)
@@ -517,6 +373,7 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	)
 	s.rescan = newRescan
 	s.rescanErr = s.rescan.Start()
+	started = true
 	s.clientMtx.Unlock()
 
 	return nil
@@ -759,110 +616,17 @@ func (s *NeutrinoClient) dispatchRescanFinished() {
 	}
 }
 
-// notificationHandler queues and dequeues notifications. There are currently
-// no bounds on the queue, so the dequeue channel should be read continually to
-// avoid running out of memory.
+// notificationHandler runs the client's notification queue, logging the errors the running rescan ends with, until
+// Stop is called, then closes the notification channel. There are no bounds on the queue, so the dequeue channel
+// should be read continually to avoid running out of memory.
 func (s *NeutrinoClient) notificationHandler() {
-	// TODO: Rather than leaving this as an unbounded queue for all types of
-	// notifications, try dropping ones where a later enqueued notification
-	// can fully invalidate one waiting to be processed.  For example,
-	// blockconnected notifications for greater block heights can remove the
-	// need to process earlier blockconnected notifications still waiting
-	// here.
-
-	var notifications []interface{}
-	enqueue := s.enqueueNotification
-	var dequeue chan interface{}
-	var next interface{}
-out:
-	for {
+	runNotificationQueue(s.enqueueNotification, s.dequeueNotification, s.quit, func() <-chan error {
 		s.clientMtx.Lock()
-		rescanErr := s.rescanErr
-		s.clientMtx.Unlock()
-		select {
-		case n, ok := <-enqueue:
-			if !ok {
-				// If no notifications are queued for handling,
-				// the queue is finished.
-				if len(notifications) == 0 {
-					break out
-				}
-				// nil channel so no more reads can occur.
-				enqueue = nil
-				continue
-			}
-			if len(notifications) == 0 {
-				next = n
-				dequeue = s.dequeueNotification
-			}
-			notifications = append(notifications, n)
-
-		case dequeue <- next:
-			notifications[0] = nil
-			notifications = notifications[1:]
-			if len(notifications) != 0 {
-				next = notifications[0]
-			} else {
-				// If no more notifications can be enqueued, the
-				// queue is finished.
-				if enqueue == nil {
-					break out
-				}
-				dequeue = nil
-			}
-
-		case err := <-rescanErr:
-			if err != nil {
-				log.Errorf("Neutrino rescan ended with error: %s", err)
-			}
-
-		case <-s.quit:
-			break out
-		}
-	}
+		defer s.clientMtx.Unlock()
+		return s.rescanErr
+	})
 
 	s.Stop()
 	close(s.dequeueNotification)
 	s.wg.Done()
-}
-
-// MapRPCErr takes an error returned from calling RPC methods from various
-// chain backends and maps it to an defined error here. It uses the
-// `PearldErrMap`, whose keys are pearld error strings and values are errors made
-// from compatible fork error strings.
-//
-// NOTE: we assume neutrino shares the same error strings as pearld.
-func (s *NeutrinoClient) MapRPCErr(rpcErr error) error {
-	// NotRelayed is no peer verdict the string maps below could express.
-	// Keep the reason: it tells the user whether any peer was connected.
-	if pushtx.IsBroadcastError(rpcErr, pushtx.NotRelayed) {
-		return fmt.Errorf("%w: %v", ErrTxNotRelayed, rpcErr)
-	}
-
-	// The wallet counts a peer that already holds the transaction as success, so match the verdict pushtx parsed
-	// rather than its wording: the string maps below only know pearld's.
-	if pushtx.IsBroadcastError(rpcErr, pushtx.Mempool) {
-		return ErrTxAlreadyInMempool
-	}
-
-	// Iterate the map and find the matching error.
-	for pearldErr, matchedErr := range PearldErrMap {
-		// Match it against pearld's error.
-		if matchErrStr(rpcErr, pearldErr) {
-			return matchedErr
-		}
-	}
-
-	// Neutrino doesn't support version check, we will try to match the
-	// errors from the older version of `pearld`, which are also used by
-	// neutrino.
-	for pearldErr, matchedErr := range PearldErrMapPre2402 {
-		// Match it against pearld's error.
-		if matchErrStr(rpcErr, pearldErr) {
-			return matchedErr
-		}
-	}
-
-	// If not matched, return the original error wrapped.
-	return fmt.Errorf("%w: %v", ErrUndefined, rpcErr)
 }

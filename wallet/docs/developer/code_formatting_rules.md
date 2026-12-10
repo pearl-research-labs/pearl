@@ -16,9 +16,8 @@ in `Oyster` to help improve the overall readability.
 
 Blocks of code within `Oyster` should be segmented into logical stanzas of
 operation. Such spacing makes the code easier to follow at a skim, and reduces
-unnecessary line noise. Coupled with the commenting scheme specified in the
-[contribution guide](./contribution_guidelines.md#code-documentation-and-commenting),
-proper spacing allows readers to quickly scan code, extracting semantics quickly.
+unnecessary line noise. Coupled with good comments, proper spacing allows
+readers to quickly scan code, extracting semantics quickly.
 Functions should _not_ just be laid out as a bare contiguous block of code.
 
 **WRONG**
@@ -103,8 +102,9 @@ statements and select statements.
 ## Additional Style Constraints
 
 Before a PR is submitted, the proposer should ensure that the file passes the
-set of linting scripts run by `make lint`. These include `gofmt`. In addition
-to `gofmt` we've opted to enforce the following style guidelines.
+linters run by `task lint:go` from the repository root and is formatted with
+`task fmt:go`. In addition to `gofmt` we've opted to enforce the following
+style guidelines.
 
 ### 120 character line length
 

@@ -5,20 +5,24 @@
 package wallet
 
 import (
-	"bytes"
+	"fmt"
+	"math"
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/blockchain"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,570 +32,472 @@ var (
 			"02a4",
 	)
 	testBlockHeight int32 = 276425
-
-	alwaysAllowUtxo = func(utxo wtxmgr.Credit) bool { return true }
 )
 
-// TestTxToOutput checks that no new address is added to he database if we
-// request a dry run of the txToOutputs call. It also makes sure a subsequent
-// non-dry run call produces a similar transaction to the dry-run.
-func TestTxToOutputsDryRun(t *testing.T) {
-	t.Parallel()
+// syncToBlock moves the wallet's sync height up to block, as the wallet that records a transaction mined in block has
+// synced at least that far. A wallet synced further is left as it is.
+func syncToBlock(t *testing.T, w *Wallet, dbTx walletdb.ReadWriteTx, block *wtxmgr.BlockMeta) {
+	t.Helper()
 
-	w, cleanup := testWallet(t)
-	defer cleanup()
-
-	// Create an address we can use to send some coins to.
-	keyScope := waddrmgr.KeyScopeBIP0086
-	addr, err := w.CurrentAddress(0, keyScope)
-	if err != nil {
-		t.Fatalf("unable to get current address: %v", addr)
+	if w.Manager.SyncedTo().Height >= block.Height {
+		return
 	}
-	taprootAddr, err := txscript.PayToAddrScript(addr)
-	if err != nil {
-		t.Fatalf("unable to convert wallet address to p2sh: %v", err)
-	}
-
-	// Add an output paying to the wallet's address to the database.
-	txOut := wire.NewTxOut(100000, taprootAddr)
-	incomingTx := &wire.MsgTx{
-		TxIn: []*wire.TxIn{
-			{},
-		},
-		TxOut: []*wire.TxOut{
-			txOut,
-		},
-	}
-	addUtxo(t, w, incomingTx)
-
-	// Now tell the wallet to create a transaction paying to the specified
-	// outputs.
-	txOuts := []*wire.TxOut{
-		{
-			PkScript: taprootAddr,
-			Value:    10000,
-		},
-		{
-			PkScript: taprootAddr,
-			Value:    20000,
-		},
-	}
-
-	// First do a few dry-runs, making sure the number of addresses in the
-	// database us not inflated.
-	dryRunTx, err := w.txToOutputs(
-		txOuts, nil, nil, 0, 1, 1000, CoinSelectionLargest, true,
-		nil, alwaysAllowUtxo,
-	)
-	if err != nil {
-		t.Fatalf("unable to author tx: %v", err)
-	}
-	change := dryRunTx.Tx.TxOut[dryRunTx.ChangeIndex]
-
-	addresses, err := w.AccountAddresses(0)
-	if err != nil {
-		t.Fatalf("unable to get addresses: %v", err)
-	}
-
-	if len(addresses) != 1 {
-		t.Fatalf("expected 1 address, found %v", len(addresses))
-	}
-
-	dryRunTx2, err := w.txToOutputs(
-		txOuts, nil, nil, 0, 1, 1000, CoinSelectionLargest, true,
-		nil, alwaysAllowUtxo,
-	)
-	if err != nil {
-		t.Fatalf("unable to author tx: %v", err)
-	}
-	change2 := dryRunTx2.Tx.TxOut[dryRunTx2.ChangeIndex]
-
-	addresses, err = w.AccountAddresses(0)
-	if err != nil {
-		t.Fatalf("unable to get addresses: %v", err)
-	}
-
-	if len(addresses) != 1 {
-		t.Fatalf("expected 1 address, found %v", len(addresses))
-	}
-
-	// The two dry-run TXs should be invalid, since they don't have
-	// signatures.
-	err = validateMsgTx(
-		dryRunTx.Tx, dryRunTx.PrevScripts, dryRunTx.PrevInputValues,
-	)
-	if err == nil {
-		t.Fatalf("Expected tx to be invalid")
-	}
-
-	err = validateMsgTx(
-		dryRunTx2.Tx, dryRunTx2.PrevScripts, dryRunTx2.PrevInputValues,
-	)
-	if err == nil {
-		t.Fatalf("Expected tx to be invalid")
-	}
-
-	// Now we do a proper, non-dry run. This should add a change address
-	// to the database.
-	tx, err := w.txToOutputs(
-		txOuts, nil, nil, 0, 1, 1000, CoinSelectionLargest, false,
-		nil, alwaysAllowUtxo,
-	)
-	if err != nil {
-		t.Fatalf("unable to author tx: %v", err)
-	}
-	change3 := tx.Tx.TxOut[tx.ChangeIndex]
-
-	addresses, err = w.AccountAddresses(0)
-	if err != nil {
-		t.Fatalf("unable to get addresses: %v", err)
-	}
-
-	if len(addresses) != 2 {
-		t.Fatalf("expected 2 addresses, found %v", len(addresses))
-	}
-
-	err = validateMsgTx(tx.Tx, tx.PrevScripts, tx.PrevInputValues)
-	if err != nil {
-		t.Fatalf("Expected tx to be valid: %v", err)
-	}
-
-	// Finally, we check that all the transaction were using the same
-	// change address.
-	if !bytes.Equal(change.PkScript, change2.PkScript) {
-		t.Fatalf("first dry-run using different change address " +
-			"than second")
-	}
-	if !bytes.Equal(change2.PkScript, change3.PkScript) {
-		t.Fatalf("dry-run using different change address " +
-			"than wet run")
-	}
+	bs := waddrmgr.BlockStamp{Height: block.Height, Hash: block.Hash, Timestamp: block.Time}
+	require.NoError(t, w.Manager.SetSyncedTo(dbTx.ReadWriteBucket(waddrmgrNamespaceKey), &bs))
 }
 
-// addUtxo add the given transaction to the wallet's database marked as a
-// confirmed UTXO .
+// addUtxo records incomingTx in the wallet as mined at testBlockHeight, with every output a credit.
 func addUtxo(t *testing.T, w *Wallet, incomingTx *wire.MsgTx) {
-	var b bytes.Buffer
-	if err := incomingTx.Serialize(&b); err != nil {
-		t.Fatalf("unable to serialize tx: %v", err)
-	}
-	txBytes := b.Bytes()
+	t.Helper()
 
-	rec, err := wtxmgr.NewTxRecord(txBytes, time.Now())
-	if err != nil {
-		t.Fatalf("unable to create tx record: %v", err)
-	}
-
-	// The block meta will be inserted to tell the wallet this is a
-	// confirmed transaction.
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(incomingTx, time.Now())
+	require.NoError(t, err)
 	block := &wtxmgr.BlockMeta{
-		Block: wtxmgr.Block{
-			Hash:   *testBlockHash,
-			Height: testBlockHeight,
-		},
-		Time: time.Unix(1387737310, 0),
+		Block: wtxmgr.Block{Hash: *testBlockHash, Height: testBlockHeight},
+		Time:  time.Unix(1387737310, 0),
 	}
-
-	if err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+	require.NoError(t, walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
-		err = w.TxStore.InsertTx(ns, rec, block)
-		if err != nil {
+		if err := w.TxStore.InsertTx(ns, rec, block); err != nil {
 			return err
 		}
-		// Add all tx outputs as credits.
-		for i := 0; i < len(incomingTx.TxOut); i++ {
-			err = w.TxStore.AddCredit(
-				ns, rec, block, uint32(i), false,
-			)
-			if err != nil {
+		for i := range incomingTx.TxOut {
+			if err := w.TxStore.AddCredit(ns, rec, block, uint32(i), false); err != nil {
 				return err
 			}
 		}
+		syncToBlock(t, w, tx, block)
 		return nil
-	}); err != nil {
-		t.Fatalf("failed inserting tx: %v", err)
-	}
+	}))
 }
 
-// addTxAndCredit adds the given transaction to the wallet's database marked as
-// a confirmed UTXO specified by the creditIndex.
-func addTxAndCredit(t *testing.T, w *Wallet, tx *wire.MsgTx,
-	creditIndex uint32) {
-
-	var b bytes.Buffer
-	require.NoError(t, tx.Serialize(&b), "unable to serialize tx")
-
-	txBytes := b.Bytes()
-
-	rec, err := wtxmgr.NewTxRecord(txBytes, time.Now())
-	require.NoError(t, err)
-
-	// The block meta will be inserted to tell the wallet this is a
-	// confirmed transaction.
-	block := &wtxmgr.BlockMeta{
-		Block: wtxmgr.Block{
-			Hash:   *testBlockHash,
-			Height: testBlockHeight,
-		},
-		Time: time.Unix(1387737310, 0),
-	}
-
-	err = walletdb.Update(w.db, func(dbTx walletdb.ReadWriteTx) error {
-		ns := dbTx.ReadWriteBucket(wtxmgrNamespaceKey)
-		err = w.TxStore.InsertTx(ns, rec, block)
-		if err != nil {
-			return err
-		}
-
-		// Add the specified output as credit.
-		err = w.TxStore.AddCredit(ns, rec, block, creditIndex, false)
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
-	require.NoError(t, err, "failed inserting tx")
-}
-
-// TestInputYield verifies the functioning of the inputYieldsPositively.
-func TestInputYield(t *testing.T) {
+// TestCreateTxSpendsLargestFirst checks that coin selection spends the largest eligible outputs first, so a send that
+// one output covers spends only the largest one and a send that needs two spends the two largest, and that change
+// goes to a BIP0086 internal address of the same account.
+func TestCreateTxSpendsLargestFirst(t *testing.T) {
 	t.Parallel()
 
-	// Use a Taproot address for Taproot-only wallet
-	addr, _ := btcutil.DecodeAddress("prl1p5d7rjq7g6rdk2yhzks9smlaqtedr4dekq08ge8ztwac72sfr9rus7mymn2", &chaincfg.MainNetParams)
+	w := testWallet(t)
+
+	addr, err := w.CurrentAddress(0)
+	require.NoError(t, err)
 	pkScript, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)
 
-	credit := &wire.TxOut{
-		Value:    1000,
-		PkScript: pkScript,
-	}
-
-	// At 10 sat/b this input is yielding positively.
-	require.True(t, inputYieldsPositively(credit, 10000))
-
-	// At 50 sat/b this input should yield negatively for Taproot.
-	// (Higher threshold needed due to Taproot's efficiency - smaller input size)
-	require.False(t, inputYieldsPositively(credit, 50000))
-}
-
-// TestTxToOutputsRandom tests random coin selection.
-func TestTxToOutputsRandom(t *testing.T) {
-	t.Parallel()
-
-	w, cleanup := testWallet(t)
-	defer cleanup()
-
-	// Create an address we can use to send some coins to.
-	keyScope := waddrmgr.KeyScopeBIP0086
-	addr, err := w.CurrentAddress(0, keyScope)
-	if err != nil {
-		t.Fatalf("unable to get current address: %v", addr)
-	}
-	taprootAddr, err := txscript.PayToAddrScript(addr)
-	if err != nil {
-		t.Fatalf("unable to convert wallet address to p2sh: %v", err)
-	}
-
-	// Add a set of utxos to the wallet.
 	incomingTx := &wire.MsgTx{
-		TxIn: []*wire.TxIn{
-			{},
-		},
-		TxOut: []*wire.TxOut{},
-	}
-	for amt := int64(5000); amt <= 125000; amt += 10000 {
-		incomingTx.AddTxOut(wire.NewTxOut(amt, taprootAddr))
-	}
-
-	addUtxo(t, w, incomingTx)
-
-	// Now tell the wallet to create a transaction paying to the specified
-	// outputs.
-	txOuts := []*wire.TxOut{
-		{
-			PkScript: taprootAddr,
-			Value:    50000,
-		},
-		{
-			PkScript: taprootAddr,
-			Value:    100000,
-		},
-	}
-
-	const (
-		feeSatPerKb   = 100000
-		maxIterations = 100
-	)
-
-	createTx := func() *txauthor.AuthoredTx {
-		tx, err := w.txToOutputs(
-			txOuts, nil, nil, 0, 1, feeSatPerKb,
-			CoinSelectionRandom, true, nil, alwaysAllowUtxo,
-		)
-		require.NoError(t, err)
-		return tx
-	}
-
-	firstTx := createTx()
-	var isRandom bool
-	for iteration := 0; iteration < maxIterations; iteration++ {
-		tx := createTx()
-
-		// Check to see if we are getting a total input value.
-		// We consider this proof that the randomization works.
-		if tx.TotalInput != firstTx.TotalInput {
-			isRandom = true
-		}
-
-		// At the used fee rate of 100 sat/b, the 5000 sat input is
-		// negatively yielding. We don't expect it to ever be selected.
-		for _, inputValue := range tx.PrevInputValues {
-			require.NotEqual(t, inputValue, btcutil.Amount(5000))
-		}
-	}
-
-	require.True(t, isRandom)
-}
-
-// TestCreateSimpleCustomChange tests that it's possible to let the
-// CreateSimpleTx use all coins for coin selection, but specify a custom scope
-// that isn't the current default scope.
-func TestCreateSimpleCustomChange(t *testing.T) {
-	t.Parallel()
-
-	w, cleanup := testWallet(t)
-	defer cleanup()
-
-	// First, we'll make a P2TR and a P2WKH address to send some coins to
-	// (two different coin scopes).
-	p2trAddr, err := w.CurrentAddress(0, waddrmgr.KeyScopeBIP0086)
-	require.NoError(t, err)
-
-	p2trAddr2, err := w.CurrentAddress(0, waddrmgr.KeyScopeBIP0086)
-	require.NoError(t, err)
-
-	// We'll now make a transaction that'll send coins to both outputs,
-	// then "credit" the wallet for that send.
-	p2trScript, err := txscript.PayToAddrScript(p2trAddr)
-	require.NoError(t, err)
-	p2trScript2, err := txscript.PayToAddrScript(p2trAddr2)
-	require.NoError(t, err)
-
-	const testAmt = 1_000_000
-
-	incomingTx := &wire.MsgTx{
-		TxIn: []*wire.TxIn{
-			{},
-		},
+		TxIn: []*wire.TxIn{{}},
 		TxOut: []*wire.TxOut{
-			wire.NewTxOut(testAmt, p2trScript),
-			wire.NewTxOut(testAmt, p2trScript2),
+			wire.NewTxOut(10_000, pkScript),
+			wire.NewTxOut(50_000, pkScript),
+			wire.NewTxOut(30_000, pkScript),
+			wire.NewTxOut(40_000, pkScript),
 		},
 	}
 	addUtxo(t, w, incomingTx)
-
-	// With the amounts credited to the wallet, we'll now do a dry run coin
-	// selection w/o any default args.
-	targetTxOut := &wire.TxOut{
-		Value:    1_500_000,
-		PkScript: p2trScript,
-	}
-	tx1, err := w.txToOutputs(
-		[]*wire.TxOut{targetTxOut}, nil, nil, 0, 1, 1000,
-		CoinSelectionLargest, true, nil, alwaysAllowUtxo,
-	)
-	require.NoError(t, err)
-
-	// We expect that all inputs were used and also the change output is a
-	// taproot output (the current default).
-	require.Len(t, tx1.Tx.TxIn, 2)
-	require.Len(t, tx1.Tx.TxOut, 2)
-	for _, txOut := range tx1.Tx.TxOut {
-		scriptType, _, _, err := txscript.ExtractPkScriptAddrs(
-			txOut.PkScript, w.chainParams,
-		)
-		require.NoError(t, err)
-
-		require.Equal(t, scriptType, txscript.WitnessV1TaprootTy)
+	outPoint := func(index uint32) wire.OutPoint {
+		return wire.OutPoint{Hash: incomingTx.TxHash(), Index: index}
 	}
 
-	// Next, we'll do another dry run, but this time, specify a custom
-	// change key scope. We'll also require that only inputs of P2TR are used.
-	targetTxOut = &wire.TxOut{
-		Value:    500_000,
-		PkScript: p2trScript,
-	}
-	tx2, err := w.txToOutputs(
-		[]*wire.TxOut{targetTxOut}, &waddrmgr.KeyScopeBIP0086,
-		&waddrmgr.KeyScopeBIP0086, 0, 1, 1000, CoinSelectionLargest,
-		true, nil, alwaysAllowUtxo,
-	)
-	require.NoError(t, err)
-
-	// The resulting transaction should spend a single input, and use P2TR
-	// as the output script.
-	require.Len(t, tx2.Tx.TxIn, 1)
-	require.Len(t, tx2.Tx.TxOut, 2)
-	for i, txOut := range tx2.Tx.TxOut {
-		if i != tx2.ChangeIndex {
-			continue
-		}
-
-		scriptType, _, _, err := txscript.ExtractPkScriptAddrs(
-			txOut.PkScript, w.chainParams,
-		)
-		require.NoError(t, err)
-
-		require.Equal(t, scriptType, txscript.WitnessV1TaprootTy)
-	}
-}
-
-// TestSelectUtxosTxoToOutpoint tests that it is possible to use passed
-// selected utxos to craft a transaction in `txToOutpoint`.
-func TestSelectUtxosTxoToOutpoint(t *testing.T) {
-	t.Parallel()
-
-	w, cleanup := testWallet(t)
-	defer cleanup()
-
-	// First, we'll make two P2TR addresses to send some coins to.
-	p2trAddr, err := w.CurrentAddress(0, waddrmgr.KeyScopeBIP0086)
-	require.NoError(t, err)
-	p2trAddr2, err := w.CurrentAddress(0, waddrmgr.KeyScopeBIP0086)
-	require.NoError(t, err)
-
-	// We'll now make a transaction that'll send coins to both outputs,
-	// then "credit" the wallet for that send.
-	p2trScript, err := txscript.PayToAddrScript(p2trAddr)
-	require.NoError(t, err)
-
-	p2trScript2, err := txscript.PayToAddrScript(p2trAddr2)
-	require.NoError(t, err)
-
-	incomingTx := &wire.MsgTx{
-		TxIn: []*wire.TxIn{
-			{},
-		},
-		TxOut: []*wire.TxOut{
-			wire.NewTxOut(1_000_000, p2trScript2),
-			wire.NewTxOut(2_000_000, p2trScript),
-			wire.NewTxOut(3_000_000, p2trScript),
-			wire.NewTxOut(7_000_000, p2trScript),
-		},
-	}
-	addUtxo(t, w, incomingTx)
-
-	// We expect 4 unspent UTXOs.
-	unspent, err := w.ListUnspent(0, 80, "")
-	require.NoError(t, err)
-	require.Len(t, unspent, 4, "expected 4 unspent UTXOs")
-
-	tCases := []struct {
-		name        string
-		selectUTXOs []wire.OutPoint
-		errString   string
+	tests := []struct {
+		name   string
+		amount int64
+		inputs []wire.OutPoint
 	}{
-		{
-			name: "Duplicate utxo values",
-			selectUTXOs: []wire.OutPoint{
-				{
-					Hash:  incomingTx.TxHash(),
-					Index: 1,
-				},
-				{
-					Hash:  incomingTx.TxHash(),
-					Index: 1,
-				},
-			},
-			errString: "selected UTXOs contain duplicate values",
-		},
-		{
-			name: "all selected UTXOs not eligible for spending",
-			selectUTXOs: []wire.OutPoint{
-				{
-					Hash:  chainhash.Hash([32]byte{1}),
-					Index: 1,
-				},
-				{
-					Hash:  chainhash.Hash([32]byte{3}),
-					Index: 1,
-				},
-			},
-			errString: "selected outpoint not eligible for " +
-				"spending",
-		},
-		{
-			name: "some select UTXOs not eligible for spending",
-			selectUTXOs: []wire.OutPoint{
-				{
-					Hash:  chainhash.Hash([32]byte{1}),
-					Index: 1,
-				},
-				{
-					Hash:  incomingTx.TxHash(),
-					Index: 1,
-				},
-			},
-			errString: "selected outpoint not eligible for " +
-				"spending",
-		},
-		{
-			name: "select utxo, no duplicates and all eligible " +
-				"for spending",
-			selectUTXOs: []wire.OutPoint{
-				{
-					Hash:  incomingTx.TxHash(),
-					Index: 1,
-				},
-				{
-					Hash:  incomingTx.TxHash(),
-					Index: 2,
-				},
-			},
-		},
+		{name: "one input", amount: 35_000, inputs: []wire.OutPoint{outPoint(1)}},
+		{name: "two inputs", amount: 80_000, inputs: []wire.OutPoint{outPoint(1), outPoint(3)}},
 	}
-
-	for _, tc := range tCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Test by sending 200_000.
-			targetTxOut := &wire.TxOut{
-				Value:    200_000,
-				PkScript: p2trScript,
-			}
-			tx1, err := w.txToOutputs(
-				[]*wire.TxOut{targetTxOut}, nil, nil, 0, 1,
-				1000, CoinSelectionLargest, true,
-				tc.selectUTXOs, alwaysAllowUtxo,
-			)
-			if tc.errString != "" {
-				require.ErrorContains(t, err, tc.errString)
-				require.Nil(t, tx1)
-
-				return
-			}
-
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, test.amount)}, 0, 1, 1000, nil)
 			require.NoError(t, err)
-			require.NotNil(t, tx1)
 
-			// We expect all and only our select UTXOs to be input
-			// in this transaction.
-			require.Len(t, tx1.Tx.TxIn, len(tc.selectUTXOs))
-
-			lookupSelectUtxos := make(map[wire.OutPoint]struct{})
-			for _, utxo := range tc.selectUTXOs {
-				lookupSelectUtxos[utxo] = struct{}{}
+			inputs := make([]wire.OutPoint, 0, len(tx.Tx.TxIn))
+			for _, txIn := range tx.Tx.TxIn {
+				inputs = append(inputs, txIn.PreviousOutPoint)
 			}
+			require.Equal(t, test.inputs, inputs)
 
-			for _, tx := range tx1.Tx.TxIn {
-				_, ok := lookupSelectUtxos[tx.PreviousOutPoint]
-				require.True(t, ok)
-			}
-
-			// Expect two outputs, change and the actual payment to
-			// the address.
-			require.Len(t, tx1.Tx.TxOut, 2)
+			require.GreaterOrEqual(t, tx.ChangeIndex, 0)
+			_, changeAddrs, _, err := txscript.ExtractPkScriptAddrs(
+				tx.Tx.TxOut[tx.ChangeIndex].PkScript, w.chainParams,
+			)
+			require.NoError(t, err)
+			require.Len(t, changeAddrs, 1)
+			changeInfo, err := w.AddressInfo(changeAddrs[0])
+			require.NoError(t, err)
+			require.True(t, changeInfo.Internal())
+			require.Equal(t, uint32(0), changeInfo.InternalAccount())
+			scope, _ := changeInfo.DerivationInfo()
+			require.Equal(t, waddrmgr.KeyScopeBIP0086, scope)
 		})
 	}
+}
+
+// chainReadClient is a chain backend whose best block is at tip. Each call that reads the backend's chain reports its
+// name to onChainRead, if set.
+type chainReadClient struct {
+	scriptedChainClient
+
+	tip         int32
+	onChainRead func(method string)
+}
+
+var _ chain.Interface = (*chainReadClient)(nil)
+
+func (c *chainReadClient) chainRead(method string) {
+	if c.onChainRead != nil {
+		c.onChainRead(method)
+	}
+}
+
+func (c *chainReadClient) GetBestBlock() (*chainhash.Hash, int32, error) {
+	c.chainRead("GetBestBlock")
+	hash := blockHashAt(c.tip)
+	return &hash, c.tip, nil
+}
+
+func (c *chainReadClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	c.chainRead("GetBlockHash")
+	hash := blockHashAt(int32(height))
+	return &hash, nil
+}
+
+func (c *chainReadClient) GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader, error) {
+	c.chainRead("GetBlockHeader")
+	return &wire.BlockHeader{}, nil
+}
+
+func (c *chainReadClient) GetBlockHeight(*chainhash.Hash) (int32, error) {
+	c.chainRead("GetBlockHeight")
+	return c.tip, nil
+}
+
+func (c *chainReadClient) IsCurrent() bool {
+	c.chainRead("IsCurrent")
+	return true
+}
+
+func (c *chainReadClient) SyncProgress() (*chain.SyncProgress, error) {
+	c.chainRead("SyncProgress")
+	return &chain.SyncProgress{
+		HeaderHeight: c.tip, FilterHeaderHeight: c.tip, BestPeerHeight: c.tip, Connections: 1,
+	}, nil
+}
+
+// blockHashAt returns the hash the tests give the block at height.
+func blockHashAt(height int32) chainhash.Hash {
+	return chainhash.Hash{byte(height), byte(height >> 8), byte(height >> 16), byte(height >> 24), 0xbb}
+}
+
+// setSyncedTip sets the block the wallet is synced to.
+func setSyncedTip(t *testing.T, w *Wallet, height int32) {
+	t.Helper()
+
+	bs := waddrmgr.BlockStamp{Height: height, Hash: blockHashAt(height), Timestamp: time.Unix(1387737310, 0)}
+	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		return w.Manager.SetSyncedTo(tx.ReadWriteBucket(waddrmgrNamespaceKey), &bs)
+	})
+	require.NoError(t, err)
+}
+
+// unmined is the height addCredit takes for an output of a transaction that is not mined.
+const unmined = -1
+
+// addCredit records a transaction with one output of value to the wallet's current address of account 0, mined at
+// height, or not mined for height unmined, and returns the output. A coinbase transaction is recorded for coinbase.
+// Each call must pass a different height or value, so that the transactions differ.
+func addCredit(t *testing.T, w *Wallet, height int32, coinbase bool, value int64) wire.OutPoint {
+	t.Helper()
+
+	addr, err := w.CurrentAddress(0)
+	require.NoError(t, err)
+	pkScript, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	return addCreditTo(t, w, pkScript, height, coinbase, value)
+}
+
+// addCreditTo is addCredit for an output that pays pkScript.
+func addCreditTo(t *testing.T, w *Wallet, pkScript []byte, height int32, coinbase bool, value int64) wire.OutPoint {
+	t.Helper()
+
+	// Each transaction spends its own outpoint, so that the store does not drop an unmined one as a double spend of a
+	// mined one.
+	sigScript := []byte(fmt.Sprintf("%d/%d", height, value))
+	txIn := &wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{Hash: chainhash.HashH(sigScript)},
+		SignatureScript:  sigScript,
+	}
+	if coinbase {
+		txIn.PreviousOutPoint = wire.OutPoint{Index: wire.MaxPrevOutIndex}
+	}
+	msgTx := &wire.MsgTx{Version: 1, TxIn: []*wire.TxIn{txIn}, TxOut: []*wire.TxOut{wire.NewTxOut(value, pkScript)}}
+	require.Equal(t, coinbase, blockchain.IsCoinBaseTx(msgTx))
+
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(msgTx, time.Now())
+	require.NoError(t, err)
+	var block *wtxmgr.BlockMeta
+	if height != unmined {
+		block = &wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{Hash: blockHashAt(height), Height: height},
+			Time:  time.Unix(1387737310, 0),
+		}
+	}
+	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+		if err := w.TxStore.InsertTx(ns, rec, block); err != nil {
+			return err
+		}
+		return w.TxStore.AddCredit(ns, rec, block, 0, false)
+	})
+	require.NoError(t, err)
+
+	return wire.OutPoint{Hash: msgTx.TxHash(), Index: 0}
+}
+
+// eligibleOutputs returns the outputs of account that coin selection may spend with minconf confirmations.
+func eligibleOutputs(t *testing.T, w *Wallet, account uint32, minconf int32) []wtxmgr.Credit {
+	t.Helper()
+
+	var eligible []wtxmgr.Credit
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		eligible, err = w.findEligibleOutputs(tx, account, minconf)
+		return err
+	})
+	require.NoError(t, err)
+	return eligible
+}
+
+// eligibleOutPoints returns the outpoints of eligibleOutputs.
+func eligibleOutPoints(t *testing.T, w *Wallet, minconf int32) []wire.OutPoint {
+	t.Helper()
+
+	var outPoints []wire.OutPoint
+	for _, credit := range eligibleOutputs(t, w, 0, minconf) {
+		outPoints = append(outPoints, credit.OutPoint)
+	}
+	return outPoints
+}
+
+// requireSelectionMatchesBalance checks that coin selection with minconf confirmations may spend exactly the outputs
+// that listunspent lists and that the balance counts as spendable for the same number of confirmations.
+func requireSelectionMatchesBalance(t *testing.T, w *Wallet, minconf int32) {
+	t.Helper()
+
+	eligible := eligibleOutputs(t, w, 0, minconf)
+	var (
+		outPoints []wire.OutPoint
+		total     btcutil.Amount
+	)
+	for _, credit := range eligible {
+		outPoints = append(outPoints, credit.OutPoint)
+		total += credit.Amount
+	}
+
+	unspent, err := w.ListUnspent(minconf, math.MaxInt32)
+	require.NoError(t, err)
+	var listed []wire.OutPoint
+	for _, result := range unspent {
+		hash, err := chainhash.NewHashFromStr(result.TxID)
+		require.NoError(t, err)
+		listed = append(listed, wire.OutPoint{Hash: *hash, Index: result.Vout})
+	}
+	require.ElementsMatch(t, listed, outPoints, "listunspent and coin selection disagree")
+
+	balance, err := w.CalculateAccountBalance(0, minconf)
+	require.NoError(t, err)
+	require.Equal(t, balance, total, "the balance and coin selection disagree")
+}
+
+// createTxInputs creates a transaction paying amount from account 0 with minconf confirmations and returns the
+// outputs it spends.
+func createTxInputs(t *testing.T, w *Wallet, amount int64, minconf int32) ([]wire.OutPoint, error) {
+	t.Helper()
+
+	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, amount)}, 0, minconf, 1000, nil)
+	if err != nil {
+		require.Nil(t, tx)
+		return nil, err
+	}
+	inputs := make([]wire.OutPoint, 0, len(tx.Tx.TxIn))
+	for _, txIn := range tx.Tx.TxIn {
+		inputs = append(inputs, txIn.PreviousOutPoint)
+	}
+	return inputs, nil
+}
+
+// requireInsufficientFunds checks that err is coin selection's refusal for lack of eligible outputs.
+func requireInsufficientFunds(t *testing.T, err error) {
+	t.Helper()
+
+	var inputErr txauthor.InputSourceError
+	require.ErrorAs(t, err, &inputErr)
+}
+
+// TestCreateTxBackendAheadOfWallet covers a chain backend that is far ahead of the wallet, as an SPV chain service is
+// while the wallet catches up: confirmations and coinbase maturity are counted from the block the wallet is synced
+// to, so an immature coinbase output and an output below minconf are not spent, as the balance and listunspent do not
+// count them either.
+func TestCreateTxBackendAheadOfWallet(t *testing.T) {
+	t.Parallel()
+
+	w := testWallet(t)
+	const (
+		synced  = 1000
+		minconf = 6
+	)
+	maturity := int32(w.chainParams.CoinbaseMaturity)
+	w.chainClient = &chainReadClient{tip: synced + 10*maturity}
+	setSyncedTip(t, w, synced)
+
+	spendable := addCredit(t, w, synced-10, false, 20_000)
+	immature := addCredit(t, w, synced-maturity+2, true, 100_000)
+	recent := addCredit(t, w, synced-minconf+2, false, 80_000)
+
+	require.Equal(t, []wire.OutPoint{spendable}, eligibleOutPoints(t, w, minconf))
+	requireSelectionMatchesBalance(t, w, minconf)
+	// The coinbase output is immature at the wallet's sync height, so no balance counts it.
+	balance, err := w.CalculateAccountBalance(0, 0)
+	require.NoError(t, err)
+	require.Equal(t, btcutil.Amount(20_000+80_000), balance)
+
+	// The largest outputs would be spent first, were they eligible.
+	inputs, err := createTxInputs(t, w, 10_000, minconf)
+	require.NoError(t, err)
+	require.Equal(t, []wire.OutPoint{spendable}, inputs)
+	require.NotContains(t, inputs, immature)
+	require.NotContains(t, inputs, recent)
+
+	_, err = createTxInputs(t, w, 50_000, minconf)
+	requireInsufficientFunds(t, err)
+}
+
+// TestCreateTxBackendBehindWallet covers a chain backend whose tip is behind the wallet's, as a cached height that
+// missed blocks or a backend on a shorter chain is: an output with minconf confirmations and a coinbase output that is
+// mature by the wallet's sync height are spent.
+func TestCreateTxBackendBehindWallet(t *testing.T) {
+	t.Parallel()
+
+	w := testWallet(t)
+	const (
+		synced  = 1000
+		minconf = 6
+	)
+	maturity := int32(w.chainParams.CoinbaseMaturity)
+	w.chainClient = &chainReadClient{tip: synced - 2*maturity}
+	setSyncedTip(t, w, synced)
+
+	confirmed := addCredit(t, w, synced-minconf+1, false, 30_000)
+	mature := addCredit(t, w, synced-maturity+1, true, 40_000)
+
+	require.ElementsMatch(t, []wire.OutPoint{confirmed, mature}, eligibleOutPoints(t, w, minconf))
+	requireSelectionMatchesBalance(t, w, minconf)
+
+	inputs, err := createTxInputs(t, w, 60_000, minconf)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []wire.OutPoint{confirmed, mature}, inputs)
+}
+
+// TestCreateTxConfirmationBoundaries pins the minconf and coinbase maturity boundaries, counted from the block the
+// wallet is synced to, with the chain backend's tip both behind and ahead of it.
+func TestCreateTxConfirmationBoundaries(t *testing.T) {
+	t.Parallel()
+
+	const synced = 1000
+	maturity := int32(chaincfg.TestNetParams.CoinbaseMaturity)
+	tests := []struct {
+		name     string
+		height   int32
+		coinbase bool
+		minconf  int32
+		eligible bool
+	}{
+		{name: "minconf 0 unmined", height: unmined, minconf: 0, eligible: true},
+		{name: "minconf 1 unmined", height: unmined, minconf: 1, eligible: false},
+		{name: "minconf 1 at the sync height", height: synced, minconf: 1, eligible: true},
+		{name: "minconf 6 exactly", height: synced - 5, minconf: 6, eligible: true},
+		{name: "minconf 6 one short", height: synced - 4, minconf: 6, eligible: false},
+		{name: "coinbase one block short", height: synced - maturity + 2, coinbase: true, minconf: 1, eligible: false},
+		{name: "coinbase exactly mature", height: synced - maturity + 1, coinbase: true, minconf: 1, eligible: true},
+		{
+			name: "coinbase mature, minconf one short", height: synced - maturity + 1, coinbase: true,
+			minconf: maturity + 1, eligible: false,
+		},
+	}
+	backends := map[string]int32{"backend behind": synced - 2*maturity, "backend ahead": synced + 2*maturity}
+	for _, test := range tests {
+		for backend, tip := range backends {
+			t.Run(test.name+", "+backend, func(t *testing.T) {
+				t.Parallel()
+
+				w := testWallet(t)
+				w.chainClient = &chainReadClient{tip: tip}
+				setSyncedTip(t, w, synced)
+				outPoint := addCredit(t, w, test.height, test.coinbase, 50_000)
+
+				requireSelectionMatchesBalance(t, w, test.minconf)
+				inputs, err := createTxInputs(t, w, 10_000, test.minconf)
+				if !test.eligible {
+					require.Empty(t, eligibleOutPoints(t, w, test.minconf))
+					requireInsufficientFunds(t, err)
+					return
+				}
+				require.Equal(t, []wire.OutPoint{outPoint}, eligibleOutPoints(t, w, test.minconf))
+				require.NoError(t, err)
+				require.Equal(t, []wire.OutPoint{outPoint}, inputs)
+			})
+		}
+	}
+}
+
+// TestCreateTxMakesNoChainBackendCalls checks that creating and sending a transaction does not ask the chain backend
+// for its tip or any other chain data, so that a slow backend cannot hold up a creation and, with it, a wallet lock.
+func TestCreateTxMakesNoChainBackendCalls(t *testing.T) {
+	t.Parallel()
+
+	w := testWallet(t)
+	const synced = 1000
+	client := &chainReadClient{
+		tip: synced,
+		onChainRead: func(method string) {
+			assert.Fail(t, "creating a transaction called the chain backend", method)
+		},
+	}
+	client.backEnd = "pearld"
+	w.chainClient = client
+	setSyncedTip(t, w, synced)
+	funding := addCredit(t, w, synced, false, 100_000)
+
+	inputs, err := createTxInputs(t, w, 10_000, 1)
+	require.NoError(t, err)
+	require.Equal(t, []wire.OutPoint{funding}, inputs)
+
+	tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 1, 1000)
+	require.NoError(t, err)
+	require.Equal(t, funding, tx.TxIn[0].PreviousOutPoint)
+}
+
+// TestCreateTxCountsFromCommittedSyncHeight checks that coin selection counts confirmations from the sync height of
+// its own database transaction. A committed transaction that lowers the sync height, as one that disconnects a block
+// does, leaves the manager's in-memory height ahead of the database until its commit callbacks run.
+func TestCreateTxCountsFromCommittedSyncHeight(t *testing.T) {
+	t.Parallel()
+
+	w := testWallet(t)
+	const (
+		synced  = 1000
+		minconf = 2
+	)
+	w.chainClient = &chainReadClient{tip: synced + 1}
+	setSyncedTip(t, w, synced)
+	addCredit(t, w, synced, false, 100_000)
+
+	stamp := w.Manager.SyncedTo()
+	setSyncedTip(t, w, synced+1)
+	setSyncedToHeld(t, w, stamp)
+	require.Equal(t, int32(synced+1), w.Manager.SyncedTo().Height, "memory is ahead of the database")
+
+	require.Empty(t, eligibleOutPoints(t, w, minconf))
+	_, err := createTxInputs(t, w, 10_000, minconf)
+	requireInsufficientFunds(t, err)
 }

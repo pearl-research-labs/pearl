@@ -33,7 +33,7 @@ func TestRetryNotRelayedSend(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			printed := scriptedTerminal(t, "\n")
+			printed := endOfInput(t, "\n")
 			retry, err := retryNotRelayedSend(tt.err)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -55,7 +55,7 @@ func TestRetryNotRelayedSend(t *testing.T) {
 
 // An empty fee field must select the relay floor, never 0: oyster passes the
 // rate through literally, and a zero-fee transaction is rejected at broadcast
-// with "mempool min fee not met".
+// for a fee under the required amount.
 func TestParseFeeRateEmptyUsesRelayFloor(t *testing.T) {
 	rate, _, err := parseFeeRate("")
 	require.NoError(t, err)

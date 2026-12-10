@@ -22,8 +22,7 @@ func nodeStatusScreen(c *client) error {
 	)
 	err := withSpinner("Querying oyster and pearld...", func() error {
 		var err error
-		// getinfo requires the daemon's chain RPC connection; keep partial
-		// data when only some calls succeed.
+		// Keep partial data when only some calls succeed.
 		info, err = c.info()
 		if err != nil {
 			info = nil
@@ -68,7 +67,17 @@ func nodeStatusScreen(c *client) error {
 			[2]string{"Best block hash", bestHash.String()},
 		)
 	}
-	if info != nil {
+	if info != nil && info.ProtocolVersion == 0 {
+		// oyster answers getinfo without the node fields when it has no pearld connection (SPV, or before it
+		// has connected to pearld); pearld always reports a protocol version.
+		rows = append(rows,
+			[2]string{"Wallet version", fmt.Sprintf("%d", info.WalletVersion)},
+			[2]string{"Balance (1 conf)", fmtPRLFloat(info.Balance)},
+		)
+		if si == nil || !si.spv {
+			rows = append(rows, [2]string{"pearld info", "unavailable (oyster is not connected to pearld)"})
+		}
+	} else if info != nil {
 		rows = append(rows,
 			[2]string{"pearld version", fmt.Sprintf("%d", info.Version)},
 			[2]string{"Protocol version", fmt.Sprintf("%d", info.ProtocolVersion)},

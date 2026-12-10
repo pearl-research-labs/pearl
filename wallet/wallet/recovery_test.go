@@ -1,10 +1,10 @@
 package wallet_test
 
 import (
-	"runtime"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
+	"github.com/stretchr/testify/require"
 )
 
 // Harness holds the BranchRecoveryState being tested, the recovery window being
@@ -222,25 +222,21 @@ func TestBranchRecoveryState(t *testing.T) {
 }
 
 func assertHorizon(t *testing.T, i int, have, want uint32) {
-	assertHaveWant(t, i, "incorrect horizon", have, want)
+	t.Helper()
+	require.Equal(t, want, have, "step %d: incorrect horizon", i)
 }
 
 func assertDelta(t *testing.T, i int, have, want uint32) {
-	assertHaveWant(t, i, "incorrect delta", have, want)
+	t.Helper()
+	require.Equal(t, want, have, "step %d: incorrect delta", i)
 }
 
 func assertNextUnfound(t *testing.T, i int, have, want uint32) {
-	assertHaveWant(t, i, "incorrect next unfound", have, want)
+	t.Helper()
+	require.Equal(t, want, have, "step %d: incorrect next unfound", i)
 }
 
 func assertNumInvalid(t *testing.T, i int, have, want uint32) {
-	assertHaveWant(t, i, "incorrect num invalid children", have, want)
-}
-
-func assertHaveWant(t *testing.T, i int, msg string, have, want uint32) {
-	_, _, line, _ := runtime.Caller(2)
-	if want != have {
-		t.Fatalf("[line: %d, step: %d] %s: got %d, want %d",
-			line, i, msg, have, want)
-	}
+	t.Helper()
+	require.Equal(t, want, have, "step %d: incorrect num invalid children", i)
 }

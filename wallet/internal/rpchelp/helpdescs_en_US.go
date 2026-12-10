@@ -2,28 +2,10 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-//go:build !generate
-// +build !generate
-
 package rpchelp
 
-var helpDescsEnUS = map[string]string{
-	// AddMultisigAddressCmd help.
-	"addmultisigaddress--synopsis": "Generates and imports a multisig address and redeeming script to the 'imported' account.",
-	"addmultisigaddress-account":   "DEPRECATED -- Unused (all imported addresses belong to the imported account)",
-	"addmultisigaddress-keys":      "Pubkeys and/or pay-to-pubkey-hash addresses to partially control the multisig address",
-	"addmultisigaddress-nrequired": "The number of signatures required to redeem outputs paid to this address",
-	"addmultisigaddress--result0":  "The imported pay-to-script-hash address",
-
-	// CreateMultisigCmd help.
-	"createmultisig--synopsis": "Generate a multisig address and redeem script.",
-	"createmultisig-keys":      "Pubkeys and/or pay-to-pubkey-hash addresses to partially control the multisig address",
-	"createmultisig-nrequired": "The number of signatures required to redeem outputs paid to this address",
-
-	// CreateMultisigResult help.
-	"createmultisigresult-address":      "The generated pay-to-script-hash address",
-	"createmultisigresult-redeemScript": "The script required to redeem outputs paid to the multisig address",
-
+// helpDescs holds the English descriptions that the help text of every method is built from.
+var helpDescs = map[string]string{
 	// DumpPrivKeyCmd help.
 	"dumpprivkey--synopsis": "Returns the private key in WIF encoding that controls some wallet address.",
 	"dumpprivkey-address":   "The address to return a private key for",
@@ -86,20 +68,14 @@ var helpDescsEnUS = map[string]string{
 	// GetNewAddressCmd help.
 	"getnewaddress--synopsis":   "Generates and returns a new payment address.",
 	"getnewaddress-account":     "DEPRECATED -- Account name the new address will belong to (default=\"default\")",
-	"getnewaddress-addresstype": "The address type to use. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\".(default=\"legacy\")",
+	"getnewaddress-addresstype": "The wallet always returns an address of its own address type. \"bech32\" is the only accepted value",
 	"getnewaddress--result0":    "The payment address",
 
 	// GetRawChangeAddressCmd help.
 	"getrawchangeaddress--synopsis":   "Generates and returns a new internal payment address for use as a change address in raw transactions.",
 	"getrawchangeaddress-account":     "Account name the new internal address will belong to (default=\"default\")",
-	"getrawchangeaddress-addresstype": "The address type to use. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\".(default=\"legacy\")",
+	"getrawchangeaddress-addresstype": "The wallet always returns an address of its own address type. \"bech32\" is the only accepted value",
 	"getrawchangeaddress--result0":    "The internal payment address",
-
-	// GetReceivedByAccountCmd help.
-	"getreceivedbyaccount--synopsis": "DEPRECATED -- Returns the total amount received by addresses of some account, including spent outputs.",
-	"getreceivedbyaccount-account":   "Account name to query total received amount for",
-	"getreceivedbyaccount-minconf":   "Minimum number of block confirmations required before an output's value is included in the total",
-	"getreceivedbyaccount--result0":  "The total received amount valued in PRL",
 
 	// GetReceivedByAddressCmd help.
 	"getreceivedbyaddress--synopsis": "Returns the total amount received by a single address, including spent outputs.",
@@ -110,7 +86,7 @@ var helpDescsEnUS = map[string]string{
 	// GetTransactionCmd help.
 	"gettransaction--synopsis":        "Returns a JSON object with details regarding a transaction relevant to this wallet.",
 	"gettransaction-txid":             "Hash of the transaction to query",
-	"gettransaction-includewatchonly": "Also consider transactions involving watched addresses",
+	"gettransaction-includewatchonly": "Unused",
 
 	// HelpCmd help.
 	"help--synopsis":   "Returns a list of all commands or help for a specified command.",
@@ -143,16 +119,6 @@ var helpDescsEnUS = map[string]string{
 	"gettransactiondetailsresult-vout":              "The transaction output index",
 	"gettransactiondetailsresult-involveswatchonly": "Unset",
 
-	// ImportPrivKeyCmd help.
-	"importprivkey--synopsis": "Imports a WIF-encoded private key to the 'imported' account.",
-	"importprivkey-privkey":   "The WIF-encoded private key",
-	"importprivkey-label":     "Unused (must be unset or 'imported')",
-	"importprivkey-rescan":    "Rescan the blockchain (since the genesis block) for outputs controlled by the imported key",
-
-	// KeypoolRefillCmd help.
-	"keypoolrefill--synopsis": "DEPRECATED -- This request does nothing since no keypool is maintained.",
-	"keypoolrefill-newsize":   "Unused",
-
 	// ListAccountsCmd help.
 	"listaccounts--synopsis":       "DEPRECATED -- Returns a JSON object of all accounts and their balances.",
 	"listaccounts-minconf":         "Minimum number of block confirmations required before an unspent output's value is included in the balance",
@@ -167,34 +133,9 @@ var helpDescsEnUS = map[string]string{
 	"transactioninput-txid": "The transaction hash of the referenced output",
 	"transactioninput-vout": "The output index of the referenced output",
 
-	// ListReceivedByAccountCmd help.
-	"listreceivedbyaccount--synopsis":        "DEPRECATED -- Returns a JSON array of objects listing all accounts and the total amount received by each account.",
-	"listreceivedbyaccount-minconf":          "Minimum number of block confirmations required before a transaction is considered",
-	"listreceivedbyaccount-includeempty":     "Unused",
-	"listreceivedbyaccount-includewatchonly": "Unused",
-
-	// ListReceivedByAccountResult help.
-	"listreceivedbyaccountresult-account":       "The name of the account",
-	"listreceivedbyaccountresult-amount":        "Total amount received by payment addresses of the account valued in PRL",
-	"listreceivedbyaccountresult-confirmations": "Number of block confirmations of the most recent transaction relevant to the account",
-
-	// ListReceivedByAddressCmd help.
-	"listreceivedbyaddress--synopsis":        "Returns a JSON array of objects listing wallet payment addresses and their total received amounts.",
-	"listreceivedbyaddress-minconf":          "Minimum number of block confirmations required before a transaction is considered",
-	"listreceivedbyaddress-includeempty":     "Unused",
-	"listreceivedbyaddress-includewatchonly": "Unused",
-
-	// ListReceivedByAddressResult help.
-	"listreceivedbyaddressresult-account":           "DEPRECATED -- Unset",
-	"listreceivedbyaddressresult-address":           "The payment address",
-	"listreceivedbyaddressresult-amount":            "Total amount received by the payment address valued in PRL",
-	"listreceivedbyaddressresult-confirmations":     "Number of block confirmations of the most recent transaction relevant to the address",
-	"listreceivedbyaddressresult-txids":             "Transaction hashes of all transactions involving this address",
-	"listreceivedbyaddressresult-involvesWatchonly": "Unset",
-
 	// ListSinceBlockCmd help.
 	"listsinceblock--synopsis":           "Returns a JSON array of objects listing details of all wallet transactions after some block.",
-	"listsinceblock-blockhash":           "Hash of the parent block of the first block to consider transactions from, or unset to list all transactions",
+	"listsinceblock-blockhash":           "Hash of the parent block of the first block to consider transactions from, or unset or the all-zero hash to list all transactions. A hash that is not in the wallet's best chain, such as one from a reorganized branch, is answered with Block not found (-5)",
 	"listsinceblock-targetconfirmations": "Minimum number of block confirmations of the last block in the result object.  Must be 1 or greater.  Note: The transactions array in the result object is not affected by this parameter",
 	"listsinceblock-includewatchonly":    "Unused",
 	"listsinceblock--condition0":         "blockhash specified",
@@ -204,7 +145,7 @@ var helpDescsEnUS = map[string]string{
 
 	// ListSinceBlockResult help.
 	"listsinceblockresult-transactions": "JSON array of objects containing verbose details of the each transaction",
-	"listsinceblockresult-lastblock":    "Hash of the latest-synced block to be used in later calls to listsinceblock",
+	"listsinceblockresult-lastblock":    "Hash of the block with targetconfirmations confirmations, to pass as blockhash in a later call to listsinceblock, or the all-zero hash when no block has that many confirmations",
 
 	// ListTransactionsResult help.
 	"listtransactionsresult-account":            "DEPRECATED -- Unset",
@@ -253,7 +194,7 @@ var helpDescsEnUS = map[string]string{
 	"listunspentresult-redeemScript":  "Unset",
 	"listunspentresult-amount":        "The amount of the output valued in PRL",
 	"listunspentresult-confirmations": "The number of block confirmations of the transaction",
-	"listunspentresult-spendable":     "Whether the output is entirely controlled by wallet keys/scripts (false for partially controlled multisig outputs or outputs to watch-only addresses)",
+	"listunspentresult-spendable":     "Whether the wallet holds the key to spend the output (true for every taproot output the wallet lists)",
 
 	// LockUnspentCmd help.
 	"lockunspent--synopsis": "Locks or unlocks an unspent output.\n" +
@@ -300,44 +241,16 @@ var helpDescsEnUS = map[string]string{
 	"sendtoaddress-commentto":    "Unused",
 	"sendtoaddress--result0":     "The transaction hash of the sent transaction",
 
-	// SetTxFeeCmd help.
-	"settxfee--synopsis": "Modify the increment used each time more fee is required for an authored transaction.",
-	"settxfee-amount":    "The new fee increment valued in PRL",
-	"settxfee--result0":  "The boolean 'true'",
-
 	// SignMessageCmd help.
 	"signmessage--synopsis": "Signs a message using the private key of a payment address.",
 	"signmessage-address":   "Payment address of private key used to sign the message with",
 	"signmessage-message":   "Message to sign",
 	"signmessage--result0":  "The signed message encoded as a base64 string",
 
-	// SignRawTransactionCmd help.
-	"signrawtransaction--synopsis": "Signs transaction inputs using private keys from this wallet and request.\n" +
-		"The valid flags options are ALL, NONE, SINGLE, ALL|ANYONECANPAY, NONE|ANYONECANPAY, and SINGLE|ANYONECANPAY.",
-	"signrawtransaction-rawtx":    "Unsigned or partially unsigned transaction to sign encoded as a hexadecimal string",
-	"signrawtransaction-inputs":   "Additional data regarding inputs that this wallet may not be tracking",
-	"signrawtransaction-privkeys": "Additional WIF-encoded private keys to use when creating signatures",
-	"signrawtransaction-flags":    "Sighash flags",
-
-	// SignRawTransactionResult help.
-	"signrawtransactionresult-hex":      "The resulting transaction encoded as a hexadecimal string",
-	"signrawtransactionresult-complete": "Whether all input signatures have been created",
-	"signrawtransactionresult-errors":   "Script verification errors (if exists)",
-
-	// SignRawTransactionError help.
-	"signrawtransactionerror-error":     "Verification or signing error related to the input",
-	"signrawtransactionerror-sequence":  "Script sequence number",
-	"signrawtransactionerror-scriptSig": "The hex-encoded signature script",
-	"signrawtransactionerror-txid":      "The transaction hash of the referenced previous output",
-	"signrawtransactionerror-vout":      "The output index of the referenced previous output",
-
 	// ValidateAddressCmd help.
 	"validateaddress--synopsis": "Verify that an address is valid.\n" +
 		"Extra details are returned if the address is controlled by this wallet.\n" +
-		"The following fields are valid only when the address is controlled by this wallet (ismine=true): isscript, pubkey, iscompressed, account, addresses, hex, and script.\n" +
-		"The following fields are only valid when address has an associated public key: pubkey, iscompressed.\n" +
-		"The following fields are only valid when address is a pay-to-script-hash address: addresses, hex, and script.\n" +
-		"If the address is a multisig address controlled by this wallet, the multisig fields will be left unset if the wallet is locked since the redeem script cannot be decrypted.",
+		"The following fields are valid only when the address is controlled by this wallet (ismine=true): pubkey, iscompressed, and account.",
 	"validateaddress-address": "Address to validate",
 
 	// ValidateAddressWalletResult help.
@@ -345,13 +258,13 @@ var helpDescsEnUS = map[string]string{
 	"validateaddresswalletresult-address":      "The payment address (only when isvalid is true)",
 	"validateaddresswalletresult-ismine":       "Whether this address is controlled by the wallet (only when isvalid is true)",
 	"validateaddresswalletresult-iswatchonly":  "Unset",
-	"validateaddresswalletresult-isscript":     "Whether the payment address is a pay-to-script-hash address (only when isvalid is true)",
+	"validateaddresswalletresult-isscript":     "Unset",
 	"validateaddresswalletresult-pubkey":       "The associated public key of the payment address, if any (only when isvalid is true)",
 	"validateaddresswalletresult-iscompressed": "Whether the address was created by hashing a compressed public key, if any (only when isvalid is true)",
 	"validateaddresswalletresult-account":      "The account this payment address belongs to (only when isvalid is true)",
-	"validateaddresswalletresult-addresses":    "All associated payment addresses of the script if address is a multisig address (only when isvalid is true)",
-	"validateaddresswalletresult-hex":          "The redeem script ",
-	"validateaddresswalletresult-script":       "The class of redeem script for a multisig address",
+	"validateaddresswalletresult-addresses":    "Unset",
+	"validateaddresswalletresult-hex":          "Unset",
+	"validateaddresswalletresult-script":       "Unset",
 
 	// VerifyMessageCmd help.
 	"verifymessage--synopsis": "Verify a message was signed with the associated private key of some address.",
@@ -378,23 +291,12 @@ var helpDescsEnUS = map[string]string{
 		"The wallet must be unlocked for this request to succeed.",
 	"createnewaccount-account": "Name of the new account",
 
-	// ExportWatchingWalletCmd help.
-	"exportwatchingwallet--synopsis": "Creates and returns a duplicate of the wallet database without any private keys to be used as a watching-only wallet.",
-	"exportwatchingwallet-account":   "Unused (must be unset or \"*\")",
-	"exportwatchingwallet-download":  "Unused",
-	"exportwatchingwallet--result0":  "The watching-only database encoded as a base64 string",
-
 	// GetBestBlockCmd help.
 	"getbestblock--synopsis": "Returns the hash and height of the newest block in the best chain that wallet has finished syncing with.",
 
 	// GetBestBlockResult help.
 	"getbestblockresult-hash":   "The hash of the block",
 	"getbestblockresult-height": "The blockchain height of the block",
-
-	// GetUnconfirmedBalanceCmd help.
-	"getunconfirmedbalance--synopsis": "Calculates the unspent output value of all unmined transaction outputs for an account.",
-	"getunconfirmedbalance-account":   "The account to query the unconfirmed balance for (default=\"default\")",
-	"getunconfirmedbalance--result0":  "Total amount of all unmined unspent outputs of the account valued in PRL.",
 
 	// ListAddressTransactionsCmd help.
 	"listaddresstransactions--synopsis": "Returns a JSON array of objects containing verbose details for wallet transactions pertaining some addresses.",

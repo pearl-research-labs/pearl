@@ -286,11 +286,10 @@ func (c *client) send(fromAccount, toAddress string, amount btcutil.Amount, feeR
 	if err != nil {
 		return nil, err
 	}
-	// Use sendmany rather than sendfrom: oyster gates sendfrom on an
-	// RPC-typed chain client, so it fails with "Chain RPC is inactive" in
-	// SPV mode even though the broadcast itself goes out over P2P. sendmany
-	// takes the same from-account, fee rate, and minconf and works with
-	// either backend (it is also what the desktop wallet uses).
+	// Use sendmany rather than sendfrom: sendmany takes the same from-account,
+	// fee rate, and minconf, works with either backend, and is what the
+	// desktop wallet uses. Older oyster daemons also answer sendfrom with
+	// "Chain RPC is inactive" in SPV mode.
 	amounts := map[btcutil.Address]btcutil.Amount{addr: amount}
 	return traced(c, "sendmany", func() (*chainhash.Hash, error) {
 		return c.rpc.SendManyMinConf(fromAccount, amounts, feeRatePerKb, minConf)
@@ -341,17 +340,6 @@ func (c *client) lock() error {
 func (c *client) changePassphrase(old, new string) error {
 	_, err := traced(c, "walletpassphrasechange", func() (struct{}, error) {
 		return struct{}{}, c.rpc.WalletPassphraseChange(old, new)
-	})
-	return err
-}
-
-func (c *client) importPrivKey(wif string, rescan bool) error {
-	decoded, err := btcutil.DecodeWIF(wif)
-	if err != nil {
-		return fmt.Errorf("invalid WIF key: %w", err)
-	}
-	_, err = traced(c, "importprivkey", func() (struct{}, error) {
-		return struct{}{}, c.rpc.ImportPrivKeyRescan(decoded, "imported", rescan)
 	})
 	return err
 }

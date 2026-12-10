@@ -5,12 +5,11 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 )
 
 // BlockFilterer is used to iteratively scan blocks for a set of addresses of
 // interest. This is done by constructing reverse indexes mapping the
-// addresses to a ScopedIndex, which permits the reconstruction of the exact
+// addresses to their child index, which permits the reconstruction of the exact
 // child deriviation paths that reported matches.
 //
 // Once initialized, a BlockFilterer can be used to scan any number of blocks
@@ -22,8 +21,8 @@ import (
 //
 // We track internal and external addresses separately in order to conserve the
 // amount of space occupied in memory. Specifically, the account and branch
-// combined contribute only 1-bit of information when using the default scopes
-// used by the wallet. Thus we can avoid storing an additional 64-bits per
+// combined contribute only 1-bit of information when using the wallet's single
+// key scope. Thus we can avoid storing an additional 64-bits per
 // address of interest by not storing the full derivation paths, and instead
 // opting to allow the caller to contextually infer the account (DefaultAccount)
 // and branch (Internal or External).
@@ -32,25 +31,25 @@ type BlockFilterer struct {
 	Params *chaincfg.Params
 
 	// ExReverseFilter holds a reverse index mapping an external address to
-	// the scoped index from which it was derived.
-	ExReverseFilter map[string]waddrmgr.ScopedIndex
+	// the child index from which it was derived.
+	ExReverseFilter map[string]uint32
 
 	// InReverseFilter holds a reverse index mapping an internal address to
-	// the scoped index from which it was derived.
-	InReverseFilter map[string]waddrmgr.ScopedIndex
+	// the child index from which it was derived.
+	InReverseFilter map[string]uint32
 
 	// WathcedOutPoints is a global set of outpoints being tracked by the
 	// wallet. This allows the block filterer to check for spends from an
 	// outpoint we own.
 	WatchedOutPoints map[wire.OutPoint]btcutil.Address
 
-	// FoundExternal is a two-layer map recording the scope and index of
-	// external addresses found in a single block.
-	FoundExternal map[waddrmgr.KeyScope]map[uint32]struct{}
+	// FoundExternal records the child index of external addresses found in
+	// a single block.
+	FoundExternal map[uint32]struct{}
 
-	// FoundInternal is a two-layer map recording the scope and index of
-	// internal addresses found in a single block.
-	FoundInternal map[waddrmgr.KeyScope]map[uint32]struct{}
+	// FoundInternal records the child index of internal addresses found in
+	// a single block.
+	FoundInternal map[uint32]struct{}
 
 	// FoundOutPoints is a set of outpoints found in a single block whose
 	// address belongs to the wallet.
@@ -72,21 +71,21 @@ func NewBlockFilterer(params *chaincfg.Params,
 	// Construct a reverse index by address string for the requested
 	// external addresses.
 	nExAddrs := len(req.ExternalAddrs)
-	exReverseFilter := make(map[string]waddrmgr.ScopedIndex, nExAddrs)
-	for scopedIndex, addr := range req.ExternalAddrs {
-		exReverseFilter[addr.EncodeAddress()] = scopedIndex
+	exReverseFilter := make(map[string]uint32, nExAddrs)
+	for index, addr := range req.ExternalAddrs {
+		exReverseFilter[addr.EncodeAddress()] = index
 	}
 
 	// Construct a reverse index by address string for the requested
 	// internal addresses.
 	nInAddrs := len(req.InternalAddrs)
-	inReverseFilter := make(map[string]waddrmgr.ScopedIndex, nInAddrs)
-	for scopedIndex, addr := range req.InternalAddrs {
-		inReverseFilter[addr.EncodeAddress()] = scopedIndex
+	inReverseFilter := make(map[string]uint32, nInAddrs)
+	for index, addr := range req.InternalAddrs {
+		inReverseFilter[addr.EncodeAddress()] = index
 	}
 
-	foundExternal := make(map[waddrmgr.KeyScope]map[uint32]struct{})
-	foundInternal := make(map[waddrmgr.KeyScope]map[uint32]struct{})
+	foundExternal := make(map[uint32]struct{})
+	foundInternal := make(map[uint32]struct{})
 	foundOutPoints := make(map[wire.OutPoint]btcutil.Address)
 
 	return &BlockFilterer{
@@ -183,35 +182,15 @@ func (bf *BlockFilterer) FilterOutputAddrs(addrs []btcutil.Address) bool {
 	var isRelevant bool
 	for _, addr := range addrs {
 		addrStr := addr.EncodeAddress()
-		if scopedIndex, ok := bf.ExReverseFilter[addrStr]; ok {
-			bf.foundExternal(scopedIndex)
+		if index, ok := bf.ExReverseFilter[addrStr]; ok {
+			bf.FoundExternal[index] = struct{}{}
 			isRelevant = true
 		}
-		if scopedIndex, ok := bf.InReverseFilter[addrStr]; ok {
-			bf.foundInternal(scopedIndex)
+		if index, ok := bf.InReverseFilter[addrStr]; ok {
+			bf.FoundInternal[index] = struct{}{}
 			isRelevant = true
 		}
 	}
 
 	return isRelevant
-}
-
-// foundExternal marks the scoped index as found within the block filterer's
-// FoundExternal map. If this the first index found for a particular scope, the
-// scope's second layer map will be initialized before marking the index.
-func (bf *BlockFilterer) foundExternal(scopedIndex waddrmgr.ScopedIndex) {
-	if _, ok := bf.FoundExternal[scopedIndex.Scope]; !ok {
-		bf.FoundExternal[scopedIndex.Scope] = make(map[uint32]struct{})
-	}
-	bf.FoundExternal[scopedIndex.Scope][scopedIndex.Index] = struct{}{}
-}
-
-// foundInternal marks the scoped index as found within the block filterer's
-// FoundInternal map. If this the first index found for a particular scope, the
-// scope's second layer map will be initialized before marking the index.
-func (bf *BlockFilterer) foundInternal(scopedIndex waddrmgr.ScopedIndex) {
-	if _, ok := bf.FoundInternal[scopedIndex.Scope]; !ok {
-		bf.FoundInternal[scopedIndex.Scope] = make(map[uint32]struct{})
-	}
-	bf.FoundInternal[scopedIndex.Scope][scopedIndex.Index] = struct{}{}
 }

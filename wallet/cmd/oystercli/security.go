@@ -70,18 +70,7 @@ func promptUnlock(c *client) (bool, error) {
 
 // securityScreen groups the lock/passphrase/key operations.
 func securityScreen(c *client) error {
-	for {
-		const (
-			opUnlock = "unlock"
-			opLock   = "lock"
-			opChange = "change"
-			opImport = "import"
-			opDump   = "dump"
-			opSign   = "sign"
-			opVerify = "verify"
-			opBack   = "back"
-		)
-
+	describe := func() (string, error) {
 		lockState := "unknown"
 		if locked, err := c.walletLocked(); err == nil {
 			if locked {
@@ -90,54 +79,25 @@ func securityScreen(c *client) error {
 				lockState = "unlocked"
 			}
 		}
-
-		choice := opUnlock
-		submitted, err := runForm(newForm(huh.NewGroup(
-			huh.NewSelect[string]().
-				Title("Security").
-				Description("Wallet is currently "+lockState+".").
-				Options(
-					huh.NewOption("Unlock wallet", opUnlock),
-					huh.NewOption("Lock wallet", opLock),
-					huh.NewOption("Change passphrase", opChange),
-					huh.NewOption("Import private key (WIF)", opImport),
-					huh.NewOption("Reveal private key (dangerous)", opDump),
-					huh.NewOption("Sign a message", opSign),
-					huh.NewOption("Verify a message", opVerify),
-					huh.NewOption("Back", opBack),
-				).
-				Value(&choice),
-		)))
-		if err != nil {
+		return "Wallet is currently " + lockState + ".", nil
+	}
+	return runSubmenu("Security", describe,
+		submenuItem{"Unlock wallet", func() error {
+			_, err := promptUnlock(c)
 			return err
-		}
-		if !submitted || choice == opBack {
-			return nil
-		}
-
-		var opErr error
-		switch choice {
-		case opUnlock:
-			_, opErr = promptUnlock(c)
-		case opLock:
-			if opErr = c.lock(); opErr == nil {
+		}},
+		submenuItem{"Lock wallet", func() error {
+			err := c.lock()
+			if err == nil {
 				printSuccess("Wallet locked.")
 			}
-		case opChange:
-			opErr = changePassphraseFlow(c)
-		case opImport:
-			opErr = importKeyFlow(c)
-		case opDump:
-			opErr = dumpKeyFlow(c)
-		case opSign:
-			opErr = signMessageFlow(c)
-		case opVerify:
-			opErr = verifyMessageFlow(c)
-		}
-		if opErr != nil {
-			printError(opErr)
-		}
-	}
+			return err
+		}},
+		submenuItem{"Change passphrase", func() error { return changePassphraseFlow(c) }},
+		submenuItem{"Reveal private key (dangerous)", func() error { return dumpKeyFlow(c) }},
+		submenuItem{"Sign a message", func() error { return signMessageFlow(c) }},
+		submenuItem{"Verify a message", func() error { return verifyMessageFlow(c) }},
+	)
 }
 
 func changePassphraseFlow(c *client) error {
@@ -171,39 +131,6 @@ func changePassphraseFlow(c *client) error {
 		return err
 	}
 	printSuccess("Passphrase changed.")
-	return nil
-}
-
-func importKeyFlow(c *client) error {
-	var (
-		wif    string
-		rescan = true
-	)
-	ok, err := runForm(newForm(huh.NewGroup(
-		huh.NewInput().
-			Title("Private key (WIF)").
-			EchoMode(huh.EchoModePassword).
-			Validate(huh.ValidateNotEmpty()).
-			Value(&wif),
-		huh.NewConfirm().
-			Title("Rescan the chain for its history?").
-			Description("A rescan can take a long time; skip it only if the key never received funds.").
-			Affirmative("Rescan").
-			Negative("Skip").
-			Value(&rescan),
-	)))
-	if err != nil || !ok {
-		return err
-	}
-	err = withAutoUnlock(c, func() error {
-		return withSpinner("Importing key (this can take a while when rescanning)...", func() error {
-			return c.importPrivKey(strings.TrimSpace(wif), rescan)
-		})
-	})
-	if err != nil {
-		return err
-	}
-	printSuccess("Key imported into the 'imported' account.")
 	return nil
 }
 

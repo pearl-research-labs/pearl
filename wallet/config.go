@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,14 +26,13 @@ import (
 )
 
 const (
-	defaultCAFilename       = "pearld.cert"
-	defaultConfigFilename   = "oyster.conf"
-	defaultLogLevel         = "info"
-	defaultLogDirname       = "logs"
-	defaultLogFilename      = "oyster.log"
-	defaultLogSizeKB        = 10 * 1024
-	defaultRPCMaxClients    = 10
-	defaultRPCMaxWebsockets = 25
+	defaultCAFilename     = "pearld.cert"
+	defaultConfigFilename = "oyster.conf"
+	defaultLogLevel       = "info"
+	defaultLogDirname     = "logs"
+	defaultLogFilename    = "oyster.log"
+	defaultLogSizeKB      = 10 * 1024
+	defaultRPCMaxClients  = 10
 )
 
 var (
@@ -50,7 +50,6 @@ type config struct {
 	ConfigFile      *cfgutil.ExplicitString `short:"C" long:"configfile" description:"Path to configuration file"`
 	ShowVersion     bool                    `short:"V" long:"version" description:"Display version information and exit"`
 	Create          bool                    `long:"create" description:"Create the wallet if it does not exist"`
-	CreateTemp      bool                    `long:"createtemp" description:"Create a temporary simulation wallet (pass=password) in the data directory indicated; must call with --datadir"`
 	CreateFromFile  string                  `long:"createfromfile" description:"Create a wallet from a JSON file with PrivatePassphrase, optional PublicPassphrase, Seed (hex), and Bday (unix seconds as string). Prints the seed to the console."`
 	AppDataDir      *cfgutil.ExplicitString `short:"A" long:"appdata" description:"Application data directory for wallet config, databases and logs"`
 	TestNet         bool                    `long:"testnet" description:"Use the test network (default mainnet)"`
@@ -63,7 +62,7 @@ type config struct {
 	DebugLevel      string                  `short:"d" long:"debuglevel" description:"Logging level {trace, debug, info, warn, error, critical}"`
 	LogDir          string                  `long:"logdir" description:"Directory to log output."`
 	LogSize         uint32                  `long:"logsize" description:"Maximum size in KB of the log file before it is rotated (default: 10240, ~10MB)"`
-	Profile         string                  `long:"profile" description:"Enable HTTP profiling on given port -- NOTE port must be between 1024 and 65536"`
+	Profile         string                  `long:"profile" description:"Enable HTTP profiling on given port -- NOTE port must be between 1024 and 65535"`
 	DBTimeout       time.Duration           `long:"dbtimeout" description:"The timeout value to use when opening the wallet database."`
 
 	// Wallet options
@@ -75,9 +74,6 @@ type config struct {
 	DisableClientTLS bool                    `long:"noclienttls" description:"Disable TLS for the RPC client"`
 	PearldUsername   string                  `long:"pearldusername" description:"Username for pearld authentication"`
 	PearldPassword   string                  `long:"pearldpassword" default-mask:"-" description:"Password for pearld authentication"`
-	Proxy            string                  `long:"proxy" description:"Connect via SOCKS5 proxy (eg. 127.0.0.1:9050)"`
-	ProxyUser        string                  `long:"proxyuser" description:"Username for proxy server"`
-	ProxyPass        string                  `long:"proxypass" default-mask:"-" description:"Password for proxy server"`
 
 	// SPV client options
 	UseSPV       bool          `long:"usespv" description:"Enables the experimental use of SPV rather than RPC for chain synchronization"`
@@ -94,7 +90,6 @@ type config struct {
 	DisableServerTLS bool                    `long:"noservertls" description:"Disable TLS for the RPC server"`
 	RPCListeners     []string                `long:"rpclisten" description:"Listen for RPC connections on this interface/port (default port: 44207, testnet: 44209, testnet2: 44211, simnet: 18554, regtest: 18332)"`
 	RPCMaxClients    int64                   `long:"rpcmaxclients" description:"Max number of RPC clients for standard connections"`
-	RPCMaxWebsockets int64                   `long:"rpcmaxwebsockets" description:"Max number of RPC websocket connections"`
 	Username         string                  `short:"u" long:"username" description:"Username for RPC and pearld authentication (if pearldusername is unset)"`
 	Password         string                  `short:"P" long:"password" default-mask:"-" description:"Password for RPC and pearld authentication (if pearldpassword is unset)"`
 
@@ -196,6 +191,18 @@ func parseAndSetDebugLevels(debugLevel string) error {
 	return nil
 }
 
+// isLoopbackHost reports whether host refers to the local machine only: "localhost" or a loopback IP address.  An empty
+// host or a wildcard address listens on every interface, and any other host name is not resolved, so neither counts.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
 // loadConfig initializes and parses the config using a config file and command
 // line options.
 //
@@ -211,25 +218,24 @@ func parseAndSetDebugLevels(debugLevel string) error {
 func loadConfig() (*config, []string, error) {
 	// Default config.
 	cfg := config{
-		DebugLevel:       defaultLogLevel,
-		ConfigFile:       cfgutil.NewExplicitString(defaultConfigFile),
-		AppDataDir:       cfgutil.NewExplicitString(defaultAppDataDir),
-		LogDir:           defaultLogDir,
-		LogSize:          defaultLogSizeKB,
-		WalletPass:       wallet.InsecurePubPassphrase,
-		CAFile:           cfgutil.NewExplicitString(""),
-		RPCKey:           cfgutil.NewExplicitString(defaultRPCKeyFile),
-		RPCCert:          cfgutil.NewExplicitString(defaultRPCCertFile),
-		RPCMaxClients:    defaultRPCMaxClients,
-		RPCMaxWebsockets: defaultRPCMaxWebsockets,
-		DataDir:          cfgutil.NewExplicitString(defaultAppDataDir),
-		UseSPV:           false,
-		AddPeers:         []string{},
-		ConnectPeers:     []string{},
-		MaxPeers:         neutrino.MaxPeers,
-		BanDuration:      neutrino.BanDuration,
-		BanThreshold:     neutrino.BanThreshold,
-		DBTimeout:        wallet.DefaultDBTimeout,
+		DebugLevel:    defaultLogLevel,
+		ConfigFile:    cfgutil.NewExplicitString(defaultConfigFile),
+		AppDataDir:    cfgutil.NewExplicitString(defaultAppDataDir),
+		LogDir:        defaultLogDir,
+		LogSize:       defaultLogSizeKB,
+		WalletPass:    wallet.InsecurePubPassphrase,
+		CAFile:        cfgutil.NewExplicitString(""),
+		RPCKey:        cfgutil.NewExplicitString(defaultRPCKeyFile),
+		RPCCert:       cfgutil.NewExplicitString(defaultRPCCertFile),
+		RPCMaxClients: defaultRPCMaxClients,
+		DataDir:       cfgutil.NewExplicitString(defaultAppDataDir),
+		UseSPV:        false,
+		AddPeers:      []string{},
+		ConnectPeers:  []string{},
+		MaxPeers:      neutrino.MaxPeers,
+		BanDuration:   neutrino.BanDuration,
+		BanThreshold:  neutrino.BanThreshold,
+		DBTimeout:     wallet.DefaultDBTimeout,
 	}
 
 	// Pre-parse the command line options to see if an alternative config
@@ -404,6 +410,16 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
+	if cfg.Profile != "" {
+		profilePort, err := strconv.Atoi(cfg.Profile)
+		if err != nil || profilePort < 1024 || profilePort > 65535 {
+			err := fmt.Errorf("%s: the profile port must be between 1024 and 65535", funcName)
+			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(os.Stderr, usageMessage)
+			return nil, nil, err
+		}
+	}
+
 	// Initialize log rotation.  After log rotation has been initialized, the
 	// logger variables may be used.
 	initLogRotator(filepath.Join(cfg.LogDir, defaultLogFilename), int64(cfg.LogSize))
@@ -416,39 +432,12 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	// Exit if you try to use a simulation wallet with a standard
-	// data directory.
-	if !(cfg.AppDataDir.ExplicitlySet() || cfg.DataDir.ExplicitlySet()) && cfg.CreateTemp {
-		fmt.Fprintln(os.Stderr, "Tried to create a temporary simulation "+
-			"wallet, but failed to specify data directory!")
-		os.Exit(0)
-	}
-
-	// Exit if you try to use a simulation wallet on anything other than
-	// simnet.
-	if !cfg.SimNet && cfg.CreateTemp {
-		fmt.Fprintln(os.Stderr, "Tried to create a temporary simulation "+
-			"wallet for network other than simnet!")
-		os.Exit(0)
-	}
-
 	// Ensure the wallet exists or create it when the create flag is set.
 	netDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
 	dbPath := filepath.Join(netDir, wallet.WalletDBName)
 
-	createFlagsCount := 0
-	if cfg.Create {
-		createFlagsCount++
-	}
-	if cfg.CreateTemp {
-		createFlagsCount++
-	}
-	if cfg.CreateFromFile != "" {
-		createFlagsCount++
-	}
-	if createFlagsCount > 1 {
-		str := "%s: The create, createtemp, and createfromfile params can't be " +
-			"used together -- choose one of the three"
+	if cfg.Create && cfg.CreateFromFile != "" {
+		str := "%s: The create and createfromfile params can't be used together -- choose one"
 		err := fmt.Errorf(str, funcName)
 		fmt.Fprintln(os.Stderr, err)
 		parser.WriteHelp(os.Stderr)
@@ -461,30 +450,7 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	if cfg.CreateTemp { // nolint:gocritic
-		tempWalletExists := false
-
-		if dbFileExists {
-			str := fmt.Sprintf("The wallet already exists. Loading this " +
-				"wallet instead.")
-			fmt.Fprintln(os.Stdout, str)
-			tempWalletExists = true
-		}
-
-		// Ensure the data directory for the network exists.
-		if err := checkCreateDir(netDir); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
-
-		if !tempWalletExists {
-			// Perform the initial wallet creation wizard.
-			if err := createSimulationWallet(&cfg); err != nil {
-				fmt.Fprintln(os.Stderr, "Unable to create wallet:", err)
-				return nil, nil, err
-			}
-		}
-	} else if cfg.Create {
+	if cfg.Create {
 		// Error if the create flag is set and the wallet already
 		// exists.
 		if dbFileExists {
@@ -575,6 +541,14 @@ func loadConfig() (*config, []string, error) {
 		}
 
 		if cfg.DisableClientTLS {
+			if !isLoopbackHost(RPCHost) {
+				err := fmt.Errorf("%s: --noclienttls: pearld address %s (--rpcconnect) is not a loopback address; "+
+					"remove noclienttls and point --cafile at pearld's rpc.cert, or reach pearld through "+
+					"127.0.0.1 or ::1 (for example an SSH tunnel)", funcName, cfg.RPCConnect)
+				fmt.Fprintln(os.Stderr, err)
+				fmt.Fprintln(os.Stderr, usageMessage)
+				return nil, nil, err
+			}
 			if isMainnet(&cfg) {
 				fmt.Fprintln(os.Stderr, "Warning: Running on mainnet with --noclienttls is not recommended")
 			}
@@ -630,12 +604,8 @@ func loadConfig() (*config, []string, error) {
 	}
 
 	if cfg.DisableServerTLS {
-		if isMainnet(&cfg) {
-			fmt.Fprintln(os.Stderr, "Warning: Running on mainnet with --noservertls is not recommended")
-		}
-
 		for _, addr := range cfg.RPCListeners {
-			_, _, err := net.SplitHostPort(addr)
+			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
 				str := "%s: RPC listen interface '%s' is " +
 					"invalid: %v"
@@ -644,6 +614,18 @@ func loadConfig() (*config, []string, error) {
 				fmt.Fprintln(os.Stderr, usageMessage)
 				return nil, nil, err
 			}
+			if !isLoopbackHost(host) {
+				err := fmt.Errorf("%s: --noservertls: RPC listener %s is not a loopback address; remove "+
+					"noservertls (oyster generates its own TLS certificate) or listen on 127.0.0.1 or ::1 only",
+					funcName, addr)
+				fmt.Fprintln(os.Stderr, err)
+				fmt.Fprintln(os.Stderr, usageMessage)
+				return nil, nil, err
+			}
+		}
+
+		if isMainnet(&cfg) {
+			fmt.Fprintln(os.Stderr, "Warning: Running on mainnet with --noservertls is not recommended")
 		}
 	}
 
