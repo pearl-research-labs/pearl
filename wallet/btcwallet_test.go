@@ -76,8 +76,9 @@ func callRPC(t *testing.T, addr, method string) (string, string) {
 
 // TestOpenWalletAndRPC pins start-up: the RPC configuration is checked and the TLS certificate written before the
 // wallet opens, the RPC port binds only after the wallet opened, the server answers wallet methods from its first
-// request, no signal handling is installed (so an interrupt during the open ends the process), and a failure leaves
-// neither the RPC port bound nor the wallet database open.
+// request, and a failure leaves neither the RPC port bound nor the wallet database open.  That start-up installs no
+// signal handling, so an interrupt during the open ends the process, is pinned by
+// TestInterruptDuringStartUpEndsProcess.
 func TestOpenWalletAndRPC(t *testing.T) {
 	tests := []struct {
 		name string
@@ -173,7 +174,6 @@ func TestOpenWalletAndRPC(t *testing.T) {
 			loader := testLoader(dir)
 
 			w, rpcServer, err := openWalletAndRPC(loader)
-			assert.Nil(t, interruptChannel, "start-up must not install signal handling")
 
 			_, statErr := os.Stat(dir)
 			assert.Equal(t, tt.opened, statErr == nil, "whether the wallet open was attempted")

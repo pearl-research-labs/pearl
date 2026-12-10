@@ -10,6 +10,7 @@ import (
 	"net/http"
 	_ "net/http/pprof" // nolint:gosec
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 
@@ -86,17 +87,12 @@ func walletMain() error {
 	// Create and start the chain RPC client, which keeps the wallet synced.
 	go rpcClientConnectLoop(rpcServer, loader, w)
 
-	// Add an interrupt handler to shut the process components down before exiting.
-	addInterruptHandler(func() {
-		shutdown(rpcServer, loader)
-	})
-	go func() {
-		<-rpcServer.RequestProcessShutdown()
-		simulateInterrupt()
-	}()
-
-	<-interruptHandlersDone
-	log.Info("Shutdown complete")
+	// Handle the shutdown signals only now that start-up has finished: until here an interrupt, for example during a
+	// long wallet open, ends the process through the default signal action.  The handling stays installed until the
+	// process exits, so an interrupt during shutdown is ignored.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, signals...)
+	runUntilShutdown(sigs, rpcServer, loader)
 	return nil
 }
 

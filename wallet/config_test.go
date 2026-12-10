@@ -95,3 +95,26 @@ func TestLoadConfigRejectsRPCMaxWebsockets(t *testing.T) {
 		assert.Equal(t, "unknown flag `rpcmaxwebsockets'", flagsErr.Message)
 	})
 }
+
+func TestLoadConfigRejectsCreateWithCreateFromFile(t *testing.T) {
+	const conf = "[Application Options]\nusername=rpcuser\npassword=rpcpass\n"
+
+	cfg, err := runLoadConfig(t, conf, "--create", "--createfromfile=wallet.json")
+	require.Error(t, err)
+	assert.Nil(t, cfg)
+	assert.Contains(t, err.Error(), "loadConfig: The create")
+	assert.Contains(t, err.Error(), "params can't be used together -- choose one")
+}
+
+func TestLoadConfigRejectsCreateTemp(t *testing.T) {
+	const conf = "[Application Options]\nusername=rpcuser\npassword=rpcpass\n"
+
+	cfg, err := runLoadConfig(t, conf, "--createtemp")
+	require.Error(t, err)
+	assert.Nil(t, cfg)
+
+	var flagsErr *flags.Error
+	require.ErrorAs(t, err, &flagsErr)
+	assert.Equal(t, flags.ErrUnknownFlag, flagsErr.Type)
+	assert.Equal(t, "unknown flag `createtemp'", flagsErr.Message)
+}

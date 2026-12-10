@@ -20,7 +20,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/internal/prompt"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
-	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
 )
 
@@ -70,38 +69,6 @@ func createWallet(cfg *config) error {
 	}
 
 	w.Manager.Close()
-	fmt.Println("The wallet has been created successfully.")
-	return nil
-}
-
-// createSimulationWallet is intended to be called from the rpcclient
-// and used to create a wallet for actors involved in simulations.
-func createSimulationWallet(cfg *config) error {
-	// Simulation wallet password is 'password'.
-	privPass := []byte("password")
-
-	// Public passphrase is the default.
-	pubPass := []byte(wallet.InsecurePubPassphrase)
-
-	netDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
-
-	// Create the wallet.
-	dbPath := filepath.Join(netDir, wallet.WalletDBName)
-	fmt.Println("Creating the wallet...")
-
-	// Create the wallet database backed by bolt db.
-	db, err := walletdb.Create("bdb", dbPath, true, cfg.DBTimeout, false)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-
-	// Create the wallet.
-	err = wallet.Create(db, pubPass, privPass, nil, activeNet.Params, time.Now())
-	if err != nil {
-		return err
-	}
-
 	fmt.Println("The wallet has been created successfully.")
 	return nil
 }

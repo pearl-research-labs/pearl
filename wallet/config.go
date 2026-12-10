@@ -49,7 +49,6 @@ type config struct {
 	ConfigFile      *cfgutil.ExplicitString `short:"C" long:"configfile" description:"Path to configuration file"`
 	ShowVersion     bool                    `short:"V" long:"version" description:"Display version information and exit"`
 	Create          bool                    `long:"create" description:"Create the wallet if it does not exist"`
-	CreateTemp      bool                    `long:"createtemp" description:"Create a temporary simulation wallet (pass=password) in the data directory indicated; must call with --datadir"`
 	CreateFromFile  string                  `long:"createfromfile" description:"Create a wallet from a JSON file with PrivatePassphrase, optional PublicPassphrase, Seed (hex), and Bday (unix seconds as string). Prints the seed to the console."`
 	AppDataDir      *cfgutil.ExplicitString `short:"A" long:"appdata" description:"Application data directory for wallet config, databases and logs"`
 	TestNet         bool                    `long:"testnet" description:"Use the test network (default mainnet)"`
@@ -410,39 +409,12 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	// Exit if you try to use a simulation wallet with a standard
-	// data directory.
-	if !(cfg.AppDataDir.ExplicitlySet() || cfg.DataDir.ExplicitlySet()) && cfg.CreateTemp {
-		fmt.Fprintln(os.Stderr, "Tried to create a temporary simulation "+
-			"wallet, but failed to specify data directory!")
-		os.Exit(0)
-	}
-
-	// Exit if you try to use a simulation wallet on anything other than
-	// simnet.
-	if !cfg.SimNet && cfg.CreateTemp {
-		fmt.Fprintln(os.Stderr, "Tried to create a temporary simulation "+
-			"wallet for network other than simnet!")
-		os.Exit(0)
-	}
-
 	// Ensure the wallet exists or create it when the create flag is set.
 	netDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
 	dbPath := filepath.Join(netDir, wallet.WalletDBName)
 
-	createFlagsCount := 0
-	if cfg.Create {
-		createFlagsCount++
-	}
-	if cfg.CreateTemp {
-		createFlagsCount++
-	}
-	if cfg.CreateFromFile != "" {
-		createFlagsCount++
-	}
-	if createFlagsCount > 1 {
-		str := "%s: The create, createtemp, and createfromfile params can't be " +
-			"used together -- choose one of the three"
+	if cfg.Create && cfg.CreateFromFile != "" {
+		str := "%s: The create and createfromfile params can't be used together -- choose one"
 		err := fmt.Errorf(str, funcName)
 		fmt.Fprintln(os.Stderr, err)
 		parser.WriteHelp(os.Stderr)
@@ -455,30 +427,7 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	if cfg.CreateTemp { // nolint:gocritic
-		tempWalletExists := false
-
-		if dbFileExists {
-			str := fmt.Sprintf("The wallet already exists. Loading this " +
-				"wallet instead.")
-			fmt.Fprintln(os.Stdout, str)
-			tempWalletExists = true
-		}
-
-		// Ensure the data directory for the network exists.
-		if err := checkCreateDir(netDir); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
-
-		if !tempWalletExists {
-			// Perform the initial wallet creation wizard.
-			if err := createSimulationWallet(&cfg); err != nil {
-				fmt.Fprintln(os.Stderr, "Unable to create wallet:", err)
-				return nil, nil, err
-			}
-		}
-	} else if cfg.Create {
+	if cfg.Create {
 		// Error if the create flag is set and the wallet already
 		// exists.
 		if dbFileExists {
