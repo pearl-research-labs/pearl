@@ -75,10 +75,11 @@ func (w *Wallet) handleChainNotifications() {
 		})
 		if err != nil {
 			log.Errorf("Failed to update address manager sync state for height %d: %v", height, err)
+			return err
 		}
 
 		log.Info("Done catching up block hashes")
-		return err
+		return nil
 	}
 
 	waitForSync := func(birthdayBlock *waddrmgr.BlockStamp) error {
@@ -115,6 +116,20 @@ func (w *Wallet) handleChainNotifications() {
 		}
 	}
 
+	// resync checks the birthday block, so that the sync does not miss relevant events, and then syncs with the backend.
+	resync := func() error {
+		birthdayStore := &walletBirthdayStore{
+			db:      w.db,
+			manager: w.Manager,
+		}
+		birthdayBlock, err := birthdaySanityCheck(chainClient, birthdayStore)
+		if err != nil && !waddrmgr.IsError(err, waddrmgr.ErrBirthdayBlockNotSet) {
+			log.Errorf("Unable to sanity check wallet birthday block: %v", err)
+		}
+
+		return waitForSync(birthdayBlock)
+	}
+
 	for {
 		select {
 		case n, ok := <-chainClient.Notifications():
@@ -126,27 +141,7 @@ func (w *Wallet) handleChainNotifications() {
 			var err error
 			switch n := n.(type) {
 			case chain.ClientConnected:
-				// Before attempting to sync with our backend,
-				// we'll make sure that our birthday block has
-				// been set correctly to potentially prevent
-				// missing relevant events.
-				birthdayStore := &walletBirthdayStore{
-					db:      w.db,
-					manager: w.Manager,
-				}
-				birthdayBlock, err := birthdaySanityCheck(
-					chainClient, birthdayStore,
-				)
-				if err != nil && !waddrmgr.IsError(
-					err, waddrmgr.ErrBirthdayBlockNotSet,
-				) {
-
-					log.Errorf("Unable to sanity check wallet birthday block: %v",
-						err)
-				}
-
-				err = waitForSync(birthdayBlock)
-				if err != nil {
+				if err := resync(); err != nil {
 					log.Infof("Stopped waiting for wallet sync due to error: %v", err)
 
 					return
@@ -216,6 +211,21 @@ func (w *Wallet) handleChainNotifications() {
 
 				log.Errorf("Unable to process chain backend %v notification: %v", notificationName,
 					err)
+
+				// Nothing else retries a failed catch-up, and until one succeeds every connected block is
+				// dropped, so sync again after a pause.
+				if _, ok := n.(*chain.RescanFinished); ok {
+					select {
+					case <-time.After(w.syncRetryInterval):
+					case <-w.quitChan():
+						return
+					}
+					if err := resync(); err != nil {
+						log.Infof("Stopped waiting for wallet sync due to error: %v", err)
+
+						return
+					}
+				}
 			}
 		case <-w.quit:
 			return

@@ -157,19 +157,19 @@ func TestRescanCatchUpFailure(t *testing.T) {
 		c.startSync(t, w)
 		c.rescanResults <- nil
 		c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(params, rescanTestTip)), Height: rescanTestTip})
-		c.barrier(t)
 
+		// After a pause the wallet syncs again by itself, and waits in its second rescan request.
+		rescan := receive(t, c.rescans, "the second rescan request")
 		w.requireSyncedHeight(t, rescanTestSyncedHeight, "after the failed catch-up")
 		require.False(t, w.ChainSynced(), "synced after the failed catch-up")
 		require.Contains(t, logs.String(), "Unable to process chain backend rescan finished notification")
 		require.NotContains(t, logs.String(), "Finished rescan")
+		require.NotContains(t, logs.String(), "Done catching up block hashes")
 
 		// The unmined transaction is still resent once the rescan has finished.
 		require.Equal(t, w.unminedTx, receive(t, c.sent, "the unmined transaction to be resent"))
 
-		// The next sync catches up and the next block is recorded.
-		c.notify(t, chain.ClientConnected{})
-		rescan := receive(t, c.rescans, "the second rescan request")
+		// The second sync catches up and the next block is recorded.
 		require.Equal(t, rescanTestHash(params, rescanTestSyncedHeight), rescan.start)
 		c.rescanResults <- nil
 		c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(params, rescanTestTip)), Height: rescanTestTip})
