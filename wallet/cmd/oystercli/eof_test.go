@@ -23,7 +23,10 @@ import (
 
 // endOfInput puts the process in accessible mode with input on stdin followed by the end of input, as a script piped
 // into oystercli gives it. Output goes to a file, so a screen that keeps printing never blocks. printed restores the
-// terminal and returns what was printed.
+// terminal and returns what was printed, without styling.
+//
+// It swaps os.Stdin, os.Stdout and lipgloss's writer for the whole process. That is safe because t.Setenv already
+// forbids running such a test in parallel.
 func endOfInput(t *testing.T, input string) (printed func() string) {
 	t.Helper()
 	t.Setenv("ACCESSIBLE", "1")
@@ -109,9 +112,9 @@ func finish(t *testing.T, guard *runaway, run func() error) error {
 	case err := <-result:
 		return err
 	case <-guard.tripped:
-		t.Fatalf("still going after %d steps at the end of input", guard.limit)
+		require.FailNowf(t, "runaway screen", "still going after %d steps at the end of input", guard.limit)
 	case <-time.After(screenTimeout):
-		t.Fatalf("did not return at the end of input")
+		require.FailNow(t, "did not return at the end of input")
 	}
 	return nil
 }
@@ -189,28 +192,24 @@ func TestSubmenuItemAtEndOfInput(t *testing.T) {
 	assert.NotContains(t, out, "input ended")
 }
 
-// A confirm at the end of input is never an answer, whatever is preselected.
+// A confirm at the end of input is never an answer, whatever is preselected. Once input has ended every later prompt
+// fails at once, so a screen that ignores one error still cannot loop.
 func TestConfirmAtEndOfInput(t *testing.T) {
 	for _, preselected := range []bool{true, false} {
-		t.Run(map[bool]string{true: "preselected yes", false: "preselected no"}[preselected], func(t *testing.T) {
+		t.Run(fmt.Sprintf("preselected=%v", preselected), func(t *testing.T) {
 			printed := endOfInput(t, "")
-			got, err := confirm("Remove it?", "", "Remove", "Keep", preselected)
-			printed()
+
+			got, err := confirm("First?", "", "Yes", "No", preselected)
 			require.ErrorIs(t, err, io.EOF)
 			assert.False(t, got)
+
+			got, err = confirm("Second?", "", "Yes", "No", preselected)
+			require.ErrorIs(t, err, io.EOF)
+			assert.False(t, got)
+
+			assert.NotContains(t, printed(), "Second?", "a prompt after the end of input is not shown")
 		})
 	}
-}
-
-// Once input has ended every later prompt fails at once, so a screen that ignores one error still cannot loop.
-func TestEndOfInputIsSticky(t *testing.T) {
-	printed := endOfInput(t, "")
-	_, err := confirm("First?", "", "Yes", "No", true)
-	require.ErrorIs(t, err, io.EOF)
-	_, err = confirm("Second?", "", "Yes", "No", true)
-	require.ErrorIs(t, err, io.EOF)
-	out := printed()
-	assert.NotContains(t, out, "Second?", "a prompt after the end of input is not shown")
 }
 
 func TestMainMenuAtEndOfInput(t *testing.T) {

@@ -31,7 +31,8 @@ const pickPrompt = "Enter a number between"
 // scriptedSession runs the next accessible prompts against steps. It returns printed, which restores the terminal
 // once the prompts are done and reports what they printed, and sofar, which reports what has been printed up to now.
 // Each answer is written only once its prompt is on screen. Stdin stays open while a prompt still waits: at EOF the
-// screen would end with errInputEnded instead of going back.
+// screen would end with errInputEnded instead of going back. Like endOfInput it swaps the process's standard streams,
+// which t.Setenv keeps from running in parallel with another test.
 func scriptedSession(t *testing.T, steps ...promptStep) (printed, sofar func() string) {
 	t.Helper()
 	t.Setenv("ACCESSIBLE", "1")
@@ -258,7 +259,7 @@ func runScreenCases(t *testing.T, run func(*client) error, tests []screenCase) {
 			case err = <-result:
 			case <-time.After(screenTimeout):
 				// The screen is left blocked on a prompt nobody answers, rather than looping at EOF.
-				t.Fatalf("the screen still waits for input after the script; printed so far:\n%s", sofar())
+				require.FailNowf(t, "the screen still waits for input after the script", "printed so far:\n%s", sofar())
 			}
 
 			out := printed()
@@ -273,32 +274,42 @@ func runScreenCases(t *testing.T, run func(*client) error, tests []screenCase) {
 	}
 }
 
+// The account panels the Accounts screen prints above its menu, as the fake wallets below hold them.
+var (
+	defaultPanel = screen(
+		"",
+		"Accounts",
+		"╭─────────────────────╮",
+		"│  default  1.50 PRL  │",
+		"╰─────────────────────╯",
+	)
+	severalPanel = screen(
+		"",
+		"Accounts",
+		"╭───────────────────────╮",
+		"│  default   1.50 PRL   │",
+		"│  imported  0.00 PRL   │",
+		"│  savings   20.00 PRL  │",
+		"╰───────────────────────╯",
+	)
+	withSparePanel = screen(
+		"",
+		"Accounts",
+		"╭───────────────────────╮",
+		"│  default   1.50 PRL   │",
+		"│  imported  0.00 PRL   │",
+		"│  savings   20.00 PRL  │",
+		"│  spare     0.00 PRL   │",
+		"╰───────────────────────╯",
+	)
+)
+
 func TestAccountsScreen(t *testing.T) {
 	several := func() map[string]float64 { return map[string]float64{"default": 1.5, "savings": 20, "imported": 0} }
 	runScreenCases(t, accountsScreen, []screenCase{
 		{
-			name: "only the default account, Back",
-			want: screen(
-				"",
-				"Accounts",
-				"╭─────────────────────╮",
-				"│  default  1.50 PRL  │",
-				"╰─────────────────────╯",
-			) +
-				accountsMenu,
-			wantCalls: []string{"listaccounts[0]"},
-			accounts:  map[string]float64{"default": 1.5},
-			steps:     []promptStep{pick("4")},
-		},
-		{
 			name: "Enter takes the first item",
-			want: screen(
-				"",
-				"Accounts",
-				"╭─────────────────────╮",
-				"│  default  1.50 PRL  │",
-				"╰─────────────────────╯",
-			) +
+			want: defaultPanel +
 				accountsMenu +
 				screen(
 					"New account name ",
@@ -317,13 +328,7 @@ func TestAccountsScreen(t *testing.T) {
 		},
 		{
 			name: "only the default account, rename offers the one account",
-			want: screen(
-				"",
-				"Accounts",
-				"╭─────────────────────╮",
-				"│  default  1.50 PRL  │",
-				"╰─────────────────────╯",
-			) +
+			want: defaultPanel +
 				accountsMenu +
 				screen(
 					"Rename which account? ",
@@ -345,28 +350,13 @@ func TestAccountsScreen(t *testing.T) {
 		},
 		{
 			name: "several accounts: create, show addresses, rename, Back",
-			want: screen(
-				"",
-				"Accounts",
-				"╭───────────────────────╮",
-				"│  default   1.50 PRL   │",
-				"│  imported  0.00 PRL   │",
-				"│  savings   20.00 PRL  │",
-				"╰───────────────────────╯",
-			) +
+			want: severalPanel +
 				accountsMenu +
 				screen(
 					"New account name ",
 					"✓ Account \"spare\" created.",
-					"",
-					"Accounts",
-					"╭───────────────────────╮",
-					"│  default   1.50 PRL   │",
-					"│  imported  0.00 PRL   │",
-					"│  savings   20.00 PRL  │",
-					"│  spare     0.00 PRL   │",
-					"╰───────────────────────╯",
 				) +
+				withSparePanel +
 				accountsMenu +
 				screen(
 					"Account ",
@@ -381,15 +371,8 @@ func TestAccountsScreen(t *testing.T) {
 					"│  prl1ptt05u0gzvrhtzxjygk0tnzy29pmgylr6nccsl349verhcs5hzqqs26rg9s  │",
 					"│  prl1paardr2nczq0rx5rqpfwnvpzm497zvux64y0f7wjgcs7xuuuh2nnqksluzv  │",
 					"╰───────────────────────────────────────────────────────────────────╯",
-					"",
-					"Accounts",
-					"╭───────────────────────╮",
-					"│  default   1.50 PRL   │",
-					"│  imported  0.00 PRL   │",
-					"│  savings   20.00 PRL  │",
-					"│  spare     0.00 PRL   │",
-					"╰───────────────────────╯",
 				) +
+				withSparePanel +
 				accountsMenu +
 				screen(
 					"Rename which account? ",
@@ -430,28 +413,14 @@ func TestAccountsScreen(t *testing.T) {
 		},
 		{
 			name: "a failed action is printed and the menu comes back",
-			want: screen(
-				"",
-				"Accounts",
-				"╭───────────────────────╮",
-				"│  default   1.50 PRL   │",
-				"│  imported  0.00 PRL   │",
-				"│  savings   20.00 PRL  │",
-				"╰───────────────────────╯",
-			) +
+			want: severalPanel +
 				accountsMenu +
 				screen(
 					"New account name ",
 					"✗ fake failure",
 					"  RPC error -32603: fake failure",
-					"",
-					"Accounts",
-					"╭───────────────────────╮",
-					"│  default   1.50 PRL   │",
-					"│  imported  0.00 PRL   │",
-					"│  savings   20.00 PRL  │",
-					"╰───────────────────────╯",
 				) +
+				severalPanel +
 				accountsMenu +
 				screen(
 					"Account ",
@@ -461,14 +430,8 @@ func TestAccountsScreen(t *testing.T) {
 					"Enter a number between 1 and 3: ",
 					"✗ fake failure",
 					"  RPC error -32603: fake failure",
-					"",
-					"Accounts",
-					"╭───────────────────────╮",
-					"│  default   1.50 PRL   │",
-					"│  imported  0.00 PRL   │",
-					"│  savings   20.00 PRL  │",
-					"╰───────────────────────╯",
 				) +
+				severalPanel +
 				accountsMenu,
 			wantCalls: []string{
 				"listaccounts[0]",
@@ -483,13 +446,7 @@ func TestAccountsScreen(t *testing.T) {
 		},
 		{
 			name: "an account without addresses",
-			want: screen(
-				"",
-				"Accounts",
-				"╭─────────────────────╮",
-				"│  default  0.00 PRL  │",
-				"╰─────────────────────╯",
-			) +
+			want: defaultPanel +
 				accountsMenu +
 				screen(
 					"Account ",
@@ -498,15 +455,11 @@ func TestAccountsScreen(t *testing.T) {
 					"",
 					"Addresses in \"default\" (0)",
 					"No addresses yet; use Receive to generate one.",
-					"",
-					"Accounts",
-					"╭─────────────────────╮",
-					"│  default  0.00 PRL  │",
-					"╰─────────────────────╯",
 				) +
+				defaultPanel +
 				accountsMenu,
 			wantCalls: []string{"listaccounts[0]", "getaddressesbyaccount[default]", "listaccounts[0]"},
-			accounts:  map[string]float64{"default": 0},
+			accounts:  map[string]float64{"default": 1.5},
 			steps:     []promptStep{pick("3"), {"enter the number 1:", "1"}, pick("4")},
 		},
 		{
@@ -519,15 +472,7 @@ func TestAccountsScreen(t *testing.T) {
 		},
 		{
 			name: "listing the accounts fails after an action",
-			want: screen(
-				"",
-				"Accounts",
-				"╭───────────────────────╮",
-				"│  default   1.50 PRL   │",
-				"│  imported  0.00 PRL   │",
-				"│  savings   20.00 PRL  │",
-				"╰───────────────────────╯",
-			) +
+			want: severalPanel +
 				accountsMenu +
 				screen(
 					"New account name ",
@@ -544,12 +489,6 @@ func TestAccountsScreen(t *testing.T) {
 
 func TestSecurityScreen(t *testing.T) {
 	runScreenCases(t, securityScreen, []screenCase{
-		{
-			name:      "Back",
-			want:      securityMenu,
-			wantCalls: []string{"walletislocked"},
-			steps:     []promptStep{pick("7")},
-		},
 		{
 			name: "the lock state is unknown, lock, a failed lock, then Back",
 			want: securityMenu +
@@ -571,12 +510,6 @@ func TestSecurityScreen(t *testing.T) {
 
 func TestTroubleshootScreen(t *testing.T) {
 	runScreenCases(t, troubleshootScreen, []screenCase{
-		{
-			name:      "Back",
-			want:      troubleshootMenu,
-			wantCalls: nil,
-			steps:     []promptStep{pick("4")},
-		},
 		{
 			name: "logs, a missing log file, Back twice",
 			want: troubleshootMenu +

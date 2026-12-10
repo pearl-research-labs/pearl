@@ -30,8 +30,7 @@ func TestFindOysterBinary(t *testing.T) {
 	t.Run("explicit path missing errors", func(t *testing.T) {
 		cfg := &config{OysterBin: filepath.Join(t.TempDir(), "nope")}
 		_, _, err := findOysterBinary(cfg)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "--oysterbin")
+		assert.ErrorContains(t, err, "--oysterbin")
 	})
 
 	t.Run("found in PATH", func(t *testing.T) {
@@ -72,9 +71,8 @@ func TestFindOysterBinary(t *testing.T) {
 	t.Run("not found reports remedies", func(t *testing.T) {
 		cfg := &config{OysterBin: "oyster"}
 		_, _, err := findOysterBinary(cfg)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not on your $PATH")
-		assert.Contains(t, err.Error(), "--oysterbin")
+		require.ErrorContains(t, err, "not on your $PATH")
+		assert.ErrorContains(t, err, "--oysterbin")
 	})
 
 	t.Run("result is cached", func(t *testing.T) {

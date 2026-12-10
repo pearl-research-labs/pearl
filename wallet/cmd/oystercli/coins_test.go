@@ -287,6 +287,8 @@ func (s *coinScript) prompts() coinPrompts {
 	}
 }
 
+// resetCoinMetaCache gives the test an empty process-wide coin cache and restores the old one when it ends. Tests in
+// this package do not run in parallel, so no other test sees the swap.
 func resetCoinMetaCache(t *testing.T) {
 	t.Helper()
 	old := coinMetaCache
