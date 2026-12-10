@@ -75,9 +75,7 @@ func walletMain() error {
 	}
 
 	dbDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
-	loader := wallet.NewLoader(
-		activeNet.Params, dbDir, true, cfg.DBTimeout, 250,
-	)
+	loader := wallet.NewLoader(activeNet.Params, dbDir, cfg.DBTimeout)
 
 	w, rpcServer, err := openWalletAndRPC(loader)
 	if err != nil {

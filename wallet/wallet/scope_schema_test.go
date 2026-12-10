@@ -85,7 +85,7 @@ func TestOpenStoredScopeSchema(t *testing.T) {
 
 	// Create the wallet once and give every case its own copy of the database file.
 	dir := t.TempDir()
-	loader := NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
 	seed := bytes.Repeat([]byte{0x5a}, 32)
 	_, err := loader.CreateNewWallet([]byte(InsecurePubPassphrase), []byte("priv"), seed, time.Unix(1700000000, 0))
 	require.NoError(t, err)
@@ -119,7 +119,7 @@ func TestOpenStoredScopeSchema(t *testing.T) {
 			before, err := os.ReadFile(dbPath)
 			require.NoError(t, err)
 
-			loader := NewLoader(&chaincfg.TestNetParams, caseDir, true, defaultDBTimeout, 250)
+			loader := NewLoader(&chaincfg.TestNetParams, caseDir, defaultDBTimeout)
 			require.NotPanics(t, func() { _, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase)) })
 			if tc.wantErr == nil {
 				require.NoError(t, err)
@@ -179,7 +179,7 @@ func TestV115ScopeSchemas(t *testing.T) {
 			before, err := os.ReadFile(dbPath)
 			require.NoError(t, err)
 
-			loader := NewLoader(&chaincfg.SimNetParams, dir, true, defaultDBTimeout, 250)
+			loader := NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 			_, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 			if tc.wantErr == nil {
 				require.NoError(t, err)

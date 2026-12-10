@@ -43,7 +43,7 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	scope := waddrmgr.KeyScopeBIP0086
 
 	dir := copyV115Wallet(t)
-	loader := NewLoader(&chaincfg.SimNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	client := &notifyRecordingChainClient{}
@@ -187,7 +187,7 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	// Renames and the new account are stored.
 	w.Lock()
 	require.NoError(t, loader.UnloadWallet())
-	loader = NewLoader(&chaincfg.SimNetParams, dir, true, defaultDBTimeout, 250)
+	loader = NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 	w, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
@@ -208,7 +208,7 @@ func TestCurrentAddressAfterUseAndReopen(t *testing.T) {
 	dir := t.TempDir()
 	open := func(create bool) (*Wallet, *Loader, *notifyRecordingChainClient) {
 		t.Helper()
-		loader := NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+		loader := NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
 		var (
 			w   *Wallet
 			err error

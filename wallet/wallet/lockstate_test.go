@@ -437,7 +437,7 @@ func newLoaderWallet(t *testing.T) (*Wallet, *Loader) {
 	t.Helper()
 	t.Cleanup(useFastScrypt())
 
-	loader := NewLoader(&chaincfg.TestNetParams, t.TempDir(), true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.TestNetParams, t.TempDir(), defaultDBTimeout)
 	w, err := loader.CreateNewWallet([]byte("hello"), passphrase, make([]byte, 32), time.Now())
 	require.NoError(t, err)
 	w.chainClient = &mockChainClient{}

@@ -49,7 +49,7 @@ func copyImportedKeyWallet(t *testing.T) string {
 func openImportedKeyWallet(t *testing.T, dir string, client *countingChainClient) *Wallet {
 	t.Helper()
 
-	loader := NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte("hello"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
@@ -99,7 +99,7 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 	t.Parallel()
 
 	dir := copyImportedKeyWallet(t)
-	loader := NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte("hello"))
 	require.NoError(t, err)
 	w.chainClient = &mockChainClient{}
@@ -122,7 +122,7 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 	w.Lock()
 	require.NoError(t, loader.UnloadWallet())
 
-	loader = NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+	loader = NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
 	w, err = loader.OpenExistingWallet([]byte("hello"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })

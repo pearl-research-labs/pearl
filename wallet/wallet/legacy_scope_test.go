@@ -186,7 +186,7 @@ func TestV115SimnetWallet(t *testing.T) {
 	pristine := dumpWalletFileScope(t, copyV115Wallet(t), v115LegacyScope)
 
 	dir := copyV115Wallet(t)
-	loader := NewLoader(&chaincfg.SimNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	w.chainClient = &mockChainClient{}
@@ -291,7 +291,7 @@ func TestRecoveryIgnoresLeftoverScope(t *testing.T) {
 			before := dumpWalletFileScope(t, dir, v115LegacyScope)
 			numWarnings := len(warnings())
 
-			loader := NewLoader(&chaincfg.SimNetParams, dir, true, defaultDBTimeout, 250)
+			loader := NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 			w, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 			require.NoError(t, err)
 			w.chainClient = &mockChainClient{}

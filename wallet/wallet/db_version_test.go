@@ -89,7 +89,7 @@ func TestOpenStoredVersions(t *testing.T) {
 
 	// Create the wallet once and give every case its own copy of the database file.
 	dir := t.TempDir()
-	loader := NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
 	seed := bytes.Repeat([]byte{0x5a}, 32)
 	_, err := loader.CreateNewWallet([]byte(InsecurePubPassphrase), []byte("priv"), seed, time.Unix(1700000000, 0))
 	require.NoError(t, err)
@@ -181,7 +181,7 @@ func TestOpenStoredVersions(t *testing.T) {
 			before, err := os.ReadFile(dbPath)
 			require.NoError(t, err)
 
-			loader := NewLoader(&chaincfg.TestNetParams, caseDir, true, defaultDBTimeout, 250)
+			loader := NewLoader(&chaincfg.TestNetParams, caseDir, defaultDBTimeout)
 			_, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 
 			switch want := tc.wantErr.(type) {
@@ -224,7 +224,7 @@ func TestV115StoredVersions(t *testing.T) {
 	require.Equal(t, addrMgrVersion1, addrVer)
 	require.Equal(t, txStoreVersion1, txVer)
 
-	loader := NewLoader(&chaincfg.SimNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 	_, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	require.NoError(t, loader.UnloadWallet())

@@ -46,10 +46,12 @@ const (
 	// data in the waddrmgr namespace.  Transactions are not yet encrypted.
 	InsecurePubPassphrase = "public"
 
-	// recoveryBatchSize is the default number of blocks that will be
-	// scanned successively by the recovery manager, in the event that the
-	// wallet is started in recovery mode.
+	// recoveryBatchSize is the number of blocks that will be scanned
+	// successively by the recovery manager.
 	recoveryBatchSize = 2000
+
+	// recoveryWindow is the number of addresses past the last used one on each branch that recovery looks for.
+	recoveryWindow = 250
 
 	// defaultSyncRetryInterval is the default amount of time to wait
 	// between re-tries on errors during initial sync.
@@ -95,7 +97,10 @@ type Wallet struct {
 	lockedOutpoints    map[wire.OutPoint]struct{}
 	lockedOutpointsMtx sync.Mutex
 
-	recovering     atomic.Value
+	recovering atomic.Value
+
+	// recoveryWindow is the recovery look-ahead, the constant of the same name.  Tests set it to 0 to sync without
+	// recovery.
 	recoveryWindow uint32
 
 	// lockStateMu serializes the changes to the address manager's locked state made by Unlock, Lock, Stop, the relock
@@ -415,8 +420,7 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		}
 	}
 
-	// If the wallet requested an on-chain recovery of its funds, we'll do
-	// so now.
+	// Recover the wallet's addresses and funds from the chain.  Every wallet Open returns does; only tests turn it off.
 	if w.recoveryWindow > 0 {
 		if err := w.recovery(chainClient, birthdayStamp); err != nil {
 			return fmt.Errorf("unable to perform wallet recovery: %w", err)
@@ -2772,20 +2776,9 @@ func Create(db walletdb.DB, pubPass, privPass []byte,
 	})
 }
 
-// Open loads an already-created wallet from the passed database and namespaces.
-func Open(db walletdb.DB, pubPass []byte, params *chaincfg.Params,
-	recoveryWindow uint32) (*Wallet, error) {
-
-	return OpenWithRetry(
-		db, pubPass, params, recoveryWindow, defaultSyncRetryInterval,
-	)
-}
-
-// OpenWithRetry loads an already-created wallet from the passed database and
-// namespaces and re-tries on errors during initial sync.
-func OpenWithRetry(db walletdb.DB, pubPass []byte, params *chaincfg.Params,
-	recoveryWindow uint32, syncRetryInterval time.Duration) (*Wallet, error) {
-
+// Open loads an already-created wallet from the passed database and namespaces.  The wallet syncs with address
+// recovery, looking recoveryWindow addresses past the last used one on each branch.
+func Open(db walletdb.DB, pubPass []byte, params *chaincfg.Params) (*Wallet, error) {
 	var (
 		addrMgr *waddrmgr.Manager
 		txMgr   *wtxmgr.Store
@@ -2831,7 +2824,7 @@ func OpenWithRetry(db walletdb.DB, pubPass []byte, params *chaincfg.Params,
 		recoveryWindow:    recoveryWindow,
 		chainParams:       params,
 		quit:              make(chan struct{}),
-		syncRetryInterval: syncRetryInterval,
+		syncRetryInterval: defaultSyncRetryInterval,
 	}
 
 	return w, nil

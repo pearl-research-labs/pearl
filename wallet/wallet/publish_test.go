@@ -573,7 +573,7 @@ func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
 	db, err := walletdb.Open("bdb", path, true, defaultDBTimeout, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
-	reopened, err := Open(db, []byte("hello"), w.chainParams, 0)
+	reopened, err := Open(db, []byte("hello"), w.chainParams)
 	require.NoError(t, err)
 	t.Cleanup(reopened.Manager.Close)
 	reopened.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {

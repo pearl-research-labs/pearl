@@ -50,10 +50,8 @@ func testWalletWithParams(t *testing.T, params *chaincfg.Params) (*Wallet, func(
 	pubPass := []byte("hello")
 	privPass := []byte("world")
 
-	loader := NewLoader(
-		params, dir, true, defaultDBTimeout, 250,
-		WithWalletSyncRetryInterval(10*time.Millisecond),
-	)
+	loader := NewLoader(params, dir, defaultDBTimeout)
+	loader.syncRetryInterval = 10 * time.Millisecond
 	w, err := loader.CreateNewWallet(pubPass, privPass, seed, time.Now())
 	if err != nil {
 		t.Fatalf("unable to create wallet: %v", err)

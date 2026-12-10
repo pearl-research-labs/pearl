@@ -38,7 +38,7 @@ func openV115Wallet(t *testing.T) *wallet.Wallet {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, wallet.WalletDBName), db, 0o600))
 
-	loader := wallet.NewLoader(&chaincfg.SimNetParams, dir, true, time.Minute, 250)
+	loader := wallet.NewLoader(&chaincfg.SimNetParams, dir, time.Minute)
 	w, err := loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })

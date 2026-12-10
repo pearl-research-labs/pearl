@@ -304,7 +304,7 @@ func newChainTestWalletDB(t *testing.T, params *chaincfg.Params, chainClient cha
 
 	pubPass := []byte("public")
 	require.NoError(t, wallet.Create(db, pubPass, []byte("private"), nil, params, time.Now()))
-	w, err := wallet.Open(db, pubPass, params, 0)
+	w, err := wallet.Open(db, pubPass, params)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		w.Stop()

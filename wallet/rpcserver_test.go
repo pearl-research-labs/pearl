@@ -70,7 +70,7 @@ func createTestWallet(t *testing.T) string {
 
 // testLoader returns a loader for the wallet in dir.  A database left open makes an open fail after one second.
 func testLoader(dir string) *wallet.Loader {
-	return wallet.NewLoader(activeNet.Params, dir, true, time.Second, 250)
+	return wallet.NewLoader(activeNet.Params, dir, time.Second)
 }
 
 // openTestWallet creates a wallet and opens it with a loader that unloads it when the test ends.

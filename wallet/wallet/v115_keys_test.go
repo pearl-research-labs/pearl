@@ -61,7 +61,7 @@ func TestV115SimnetWalletCryptoKeys(t *testing.T) {
 	require.Equal(t, v115SecondAddr, deriveV115Addr(t, scope, 1, waddrmgr.ExternalBranch, 0).String())
 
 	dir := copyV115Wallet(t)
-	loader := NewLoader(&chaincfg.SimNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 
 	open := func() *Wallet {
 		t.Helper()

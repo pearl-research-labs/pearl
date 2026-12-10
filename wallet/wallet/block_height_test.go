@@ -31,7 +31,7 @@ func (c *heightCountingChainClient) GetBlockHeight(*chainhash.Hash) (int32, erro
 // parallel, since it sets the package-level key scopes.
 func TestV115BlockHeight(t *testing.T) {
 	useSimnetKeyScopes(t)
-	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
@@ -78,7 +78,7 @@ func TestV115BlockHeight(t *testing.T) {
 // run in parallel, since it sets the package-level key scopes.
 func TestV115ListSinceBlockSyncBlock(t *testing.T) {
 	useSimnetKeyScopes(t)
-	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })

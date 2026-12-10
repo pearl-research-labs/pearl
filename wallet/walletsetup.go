@@ -34,9 +34,7 @@ func networkDir(dataDir string, chainParams *chaincfg.Params) string {
 // provided path.
 func createWallet(cfg *config) error {
 	dbDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
-	loader := wallet.NewLoader(
-		activeNet.Params, dbDir, true, cfg.DBTimeout, 250,
-	)
+	loader := wallet.NewLoader(activeNet.Params, dbDir, cfg.DBTimeout)
 
 	// Start by prompting for the private passphrase
 	reader := bufio.NewReader(os.Stdin)
@@ -95,9 +93,7 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 	}
 
 	dbDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
-	loader := wallet.NewLoader(
-		activeNet.Params, dbDir, true, cfg.DBTimeout, 250,
-	)
+	loader := wallet.NewLoader(activeNet.Params, dbDir, cfg.DBTimeout)
 
 	// Validate required fields.
 	if strings.TrimSpace(input.PrivatePassphrase) == "" {

@@ -295,7 +295,7 @@ func openV115WalletWithZeroHash(t *testing.T) *wallet.Wallet {
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
-	loader := wallet.NewLoader(&chaincfg.SimNetParams, dir, true, time.Minute, 250)
+	loader := wallet.NewLoader(&chaincfg.SimNetParams, dir, time.Minute)
 	w, err := loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
