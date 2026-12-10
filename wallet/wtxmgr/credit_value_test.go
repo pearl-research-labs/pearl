@@ -219,3 +219,74 @@ func TestRollbackCorruptSpentCredit(t *testing.T) {
 		})
 	}
 }
+
+// TestUnspentOutputsDetails pins every field of the credits UnspentOutputs returns, the block time of a mined credit
+// included, and the two fields OutputsToWatch sets.
+func TestUnspentOutputsDetails(t *testing.T) {
+	t.Parallel()
+
+	s := newCreditTestStore(t)
+	cbBlock := BlockMeta{Block: Block{Hash: chainhash.Hash{0xcb}, Height: 801}, Time: time.Unix(1700000601, 0)}
+	cb := s.insert(t, "CB", newCoinBase(50e8), &cbBlock, []uint32{0}, nil)
+	// U spends F:2, so UnspentOutputs leaves F:2 out and lists U's credit as unmined.
+	u := s.insert(t, "U", spendOutput(s.hash("F"), 2, 25e7), nil, []uint32{0}, nil)
+	f := s.recs["F"]
+
+	credit := func(rec *TxRecord, index uint32, block BlockMeta) Credit {
+		return Credit{
+			OutPoint:     wire.OutPoint{Hash: rec.Hash, Index: index},
+			BlockMeta:    block,
+			Amount:       btcutil.Amount(rec.MsgTx.TxOut[index].Value),
+			PkScript:     rec.MsgTx.TxOut[index].PkScript,
+			Received:     rec.Received,
+			FromCoinBase: rec == cb,
+		}
+	}
+	want := []Credit{
+		credit(f, 0, s.fBlock),
+		credit(f, 1, s.fBlock),
+		credit(cb, 0, cbBlock),
+		credit(u, 0, BlockMeta{Block: Block{Height: -1}}),
+	}
+	wantWatched := []Credit{
+		{OutPoint: wire.OutPoint{Hash: f.Hash, Index: 0}, PkScript: f.MsgTx.TxOut[0].PkScript},
+		{OutPoint: wire.OutPoint{Hash: f.Hash, Index: 1}, PkScript: f.MsgTx.TxOut[1].PkScript},
+		{OutPoint: wire.OutPoint{Hash: f.Hash, Index: 2}, PkScript: f.MsgTx.TxOut[2].PkScript},
+		{OutPoint: wire.OutPoint{Hash: cb.Hash, Index: 0}, PkScript: cb.MsgTx.TxOut[0].PkScript},
+		{OutPoint: wire.OutPoint{Hash: u.Hash, Index: 0}, PkScript: u.MsgTx.TxOut[0].PkScript},
+	}
+
+	s.view(t, func(ns walletdb.ReadBucket) {
+		got, err := s.store.UnspentOutputs(ns)
+		require.NoError(t, err)
+		require.ElementsMatch(t, comparableCredits(want), comparableCredits(got))
+
+		watched, err := s.store.OutputsToWatch(ns)
+		require.NoError(t, err)
+		require.ElementsMatch(t, comparableCredits(wantWatched), comparableCredits(watched))
+	})
+}
+
+// comparableCredit is a Credit with its times as Unix seconds and its script in hex, so that equal credits compare
+// equal whatever the location of their times and whether an empty script is nil.
+type comparableCredit struct {
+	OutPoint     wire.OutPoint
+	Block        Block
+	Time         int64
+	Amount       btcutil.Amount
+	PkScript     string
+	Received     int64
+	FromCoinBase bool
+}
+
+func comparableCredits(credits []Credit) []comparableCredit {
+	out := make([]comparableCredit, 0, len(credits))
+	for _, c := range credits {
+		out = append(out, comparableCredit{
+			OutPoint: c.OutPoint, Block: c.Block, Time: c.Time.Unix(), Amount: c.Amount,
+			PkScript: hex.EncodeToString(c.PkScript), Received: c.Received.Unix(), FromCoinBase: c.FromCoinBase,
+		})
+	}
+
+	return out
+}
