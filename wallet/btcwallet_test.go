@@ -9,13 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
@@ -57,13 +54,7 @@ func requireDBClosed(t *testing.T, loader *wallet.Loader, dir string) {
 // callRPC posts method without parameters to the plain HTTP RPC server at addr and returns the JSON result and error.
 func callRPC(t *testing.T, addr, method string) (string, string) {
 	t.Helper()
-	body := fmt.Sprintf(`{"jsonrpc":"1.0","id":1,"method":%q,"params":[]}`, method)
-	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/", strings.NewReader(body))
-	require.NoError(t, err)
-	req.SetBasicAuth(cfg.Username, cfg.Password)
-	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-	require.NoError(t, err)
-	defer resp.Body.Close()
+	resp := postRPC(t, "http://"+addr+"/", cfg.Username, cfg.Password, nil, method)
 	data, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	var reply struct {

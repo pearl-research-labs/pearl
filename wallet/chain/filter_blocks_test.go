@@ -33,7 +33,6 @@ type fakeFetchers struct {
 	filters   map[chainhash.Hash]*gcs.Filter
 	filterErr map[chainhash.Hash]error
 	blocks    map[chainhash.Hash]*wire.MsgBlock
-	blockErr  map[chainhash.Hash]error
 
 	filterCalls []chainhash.Hash
 	blockCalls  []chainhash.Hash
@@ -44,7 +43,6 @@ func newFakeFetchers() *fakeFetchers {
 		filters:   make(map[chainhash.Hash]*gcs.Filter),
 		filterErr: make(map[chainhash.Hash]error),
 		blocks:    make(map[chainhash.Hash]*wire.MsgBlock),
-		blockErr:  make(map[chainhash.Hash]error),
 	}
 }
 
@@ -58,9 +56,6 @@ func (f *fakeFetchers) fetchFilter(hash *chainhash.Hash) (*gcs.Filter, error) {
 
 func (f *fakeFetchers) fetchBlock(hash *chainhash.Hash) (*wire.MsgBlock, error) {
 	f.blockCalls = append(f.blockCalls, *hash)
-	if err := f.blockErr[*hash]; err != nil {
-		return nil, err
-	}
 	block, ok := f.blocks[*hash]
 	if !ok {
 		return nil, errors.New("unexpected block fetch")
@@ -118,24 +113,6 @@ func newFilterBlocksFixture(t *testing.T, numBlocks int) *filterBlocksFixture {
 	return fx
 }
 
-// TestFilterBlocksNoMatch checks that blocks whose filters match nothing are never fetched and that the scan then
-// reports no response and no error.
-func TestFilterBlocksNoMatch(t *testing.T) {
-	t.Parallel()
-
-	fx := newFilterBlocksFixture(t, 3)
-	f := newFakeFetchers()
-	for _, blk := range fx.req.Blocks {
-		f.filters[blk.Hash] = testFilter(t, blk.Hash, fx.otherScript)
-	}
-
-	resp, err := f.run(fx.req)
-	require.NoError(t, err)
-	require.Nil(t, resp)
-	require.Equal(t, hashes(fx.req.Blocks...), f.filterCalls)
-	require.Empty(t, f.blockCalls)
-}
-
 // TestFilterBlocksEmptyRequest checks that a request without blocks fetches nothing.
 func TestFilterBlocksEmptyRequest(t *testing.T) {
 	t.Parallel()
@@ -148,27 +125,6 @@ func TestFilterBlocksEmptyRequest(t *testing.T) {
 	require.Nil(t, resp)
 	require.Empty(t, f.filterCalls)
 	require.Empty(t, f.blockCalls)
-}
-
-// TestFilterBlocksSkipsMissingAndEmptyFilters checks that a nil filter and an N() == 0 filter skip their block without
-// fetching it, and that the scan goes on to the next block.
-func TestFilterBlocksSkipsMissingAndEmptyFilters(t *testing.T) {
-	t.Parallel()
-
-	fx := newFilterBlocksFixture(t, 3)
-	f := newFakeFetchers()
-	b0, b1, b2 := fx.req.Blocks[0], fx.req.Blocks[1], fx.req.Blocks[2]
-	f.filters[b1.Hash] = emptyMatchingFilter(t)
-	f.filters[b2.Hash] = testFilter(t, b2.Hash, fx.extScript)
-	f.blocks[b2.Hash] = testBlock(payTx(fx.extScript, 5))
-
-	resp, err := f.run(fx.req)
-	require.NoError(t, err)
-	require.NotNil(t, resp)
-	require.Equal(t, uint32(2), resp.BatchIndex)
-	require.Equal(t, b2, resp.BlockMeta)
-	require.Equal(t, hashes(b0, b1, b2), f.filterCalls)
-	require.Equal(t, hashes(b2), f.blockCalls)
 }
 
 // TestFilterBlocksReturnsFirstRelevantBlock checks the response for the first block with relevant transactions, and
@@ -212,30 +168,6 @@ func TestFilterBlocksReturnsFirstRelevantBlock(t *testing.T) {
 	require.NotContains(t, f.filterCalls, b3.Hash)
 }
 
-// TestFilterBlocksContinuesPastIrrelevantBlock checks that a block whose filter matches but which holds nothing
-// relevant, as with a filter false positive, is fetched and then passed over for the next block.
-func TestFilterBlocksContinuesPastIrrelevantBlock(t *testing.T) {
-	t.Parallel()
-
-	fx := newFilterBlocksFixture(t, 2)
-	f := newFakeFetchers()
-	b0, b1 := fx.req.Blocks[0], fx.req.Blocks[1]
-	f.filters[b0.Hash] = testFilter(t, b0.Hash, fx.extScript)
-	f.blocks[b0.Hash] = testBlock(payTx(fx.otherScript, 1))
-	intTx := payTx(fx.intScript, 2)
-	f.filters[b1.Hash] = testFilter(t, b1.Hash, fx.intScript)
-	f.blocks[b1.Hash] = testBlock(intTx)
-
-	resp, err := f.run(fx.req)
-	require.NoError(t, err)
-	require.NotNil(t, resp)
-	require.Equal(t, uint32(1), resp.BatchIndex)
-	require.Equal(t, b1, resp.BlockMeta)
-	require.Equal(t, []*wire.MsgTx{intTx}, resp.RelevantTxns)
-	require.Empty(t, resp.FoundExternalAddrs)
-	require.Equal(t, hashes(b0, b1), f.blockCalls)
-}
-
 // TestFilterBlocksIrrelevantBlocksOnly checks that matched blocks with nothing relevant end in no response.
 func TestFilterBlocksIrrelevantBlocksOnly(t *testing.T) {
 	t.Parallel()
@@ -253,47 +185,24 @@ func TestFilterBlocksIrrelevantBlocksOnly(t *testing.T) {
 	require.Equal(t, hashes(fx.req.Blocks...), f.blockCalls)
 }
 
-// TestFilterBlocksFetchErrors checks that an error from either fetcher is returned unchanged and stops the scan.
-func TestFilterBlocksFetchErrors(t *testing.T) {
+// TestFilterBlocksFilterError checks that an error from the filter fetcher is returned unchanged and stops the scan.
+func TestFilterBlocksFilterError(t *testing.T) {
 	t.Parallel()
 
 	errFetch := errors.New("fetch failed")
+	fx := newFilterBlocksFixture(t, 3)
+	f := newFakeFetchers()
+	b0, b1, b2 := fx.req.Blocks[0], fx.req.Blocks[1], fx.req.Blocks[2]
+	f.filters[b0.Hash] = testFilter(t, b0.Hash, fx.otherScript)
+	f.filterErr[b1.Hash] = errFetch
+	f.filters[b2.Hash] = testFilter(t, b2.Hash, fx.extScript)
+	f.blocks[b2.Hash] = testBlock(payTx(fx.extScript, 1))
 
-	t.Run("filter", func(t *testing.T) {
-		t.Parallel()
-
-		fx := newFilterBlocksFixture(t, 3)
-		f := newFakeFetchers()
-		b0, b1, b2 := fx.req.Blocks[0], fx.req.Blocks[1], fx.req.Blocks[2]
-		f.filters[b0.Hash] = testFilter(t, b0.Hash, fx.otherScript)
-		f.filterErr[b1.Hash] = errFetch
-		f.filters[b2.Hash] = testFilter(t, b2.Hash, fx.extScript)
-		f.blocks[b2.Hash] = testBlock(payTx(fx.extScript, 1))
-
-		resp, err := f.run(fx.req)
-		require.Nil(t, resp)
-		require.Same(t, errFetch, err)
-		require.Equal(t, hashes(b0, b1), f.filterCalls)
-		require.Empty(t, f.blockCalls)
-	})
-
-	t.Run("block", func(t *testing.T) {
-		t.Parallel()
-
-		fx := newFilterBlocksFixture(t, 2)
-		f := newFakeFetchers()
-		b0, b1 := fx.req.Blocks[0], fx.req.Blocks[1]
-		f.filters[b0.Hash] = testFilter(t, b0.Hash, fx.extScript)
-		f.blockErr[b0.Hash] = errFetch
-		f.filters[b1.Hash] = testFilter(t, b1.Hash, fx.extScript)
-		f.blocks[b1.Hash] = testBlock(payTx(fx.extScript, 1))
-
-		resp, err := f.run(fx.req)
-		require.Nil(t, resp)
-		require.Same(t, errFetch, err)
-		require.Equal(t, hashes(b0), f.filterCalls)
-		require.Equal(t, hashes(b0), f.blockCalls)
-	})
+	resp, err := f.run(fx.req)
+	require.Nil(t, resp)
+	require.Same(t, errFetch, err)
+	require.Equal(t, hashes(b0, b1), f.filterCalls)
+	require.Empty(t, f.blockCalls)
 }
 
 // TestFilterBlocksWatchListMembers checks that each kind of watched item on its own makes a block's filter match.

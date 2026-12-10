@@ -6,15 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
-
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs/builder"
@@ -260,8 +256,8 @@ func TestRPCClientFilterBlocks(t *testing.T) {
 	require.ErrorIs(t, err, rpcclient.ErrClientNotConnected)
 }
 
-// fakePearld is a websocket JSON-RPC server that answers getcfilter and getblock from maps keyed by block hash and
-// records the requests in order. A hash without an entry gets an empty result.
+// fakePearld is a pearld that answers getcfilter and getblock from maps keyed by block hash and records the requests
+// in order. A hash without a filter gets empty filter data.
 type fakePearld struct {
 	filters map[chainhash.Hash][]byte
 	blocks  map[chainhash.Hash]*wire.MsgBlock
@@ -276,85 +272,38 @@ func (f *fakePearld) requests() []string {
 	return append([]string(nil), f.calls...)
 }
 
-// result returns the hex string pearld would send for the request.
-func (f *fakePearld) result(method string, hash chainhash.Hash) (string, error) {
+// answer answers a request with the hex data pearld would send for its block hash.
+func (f *fakePearld) answer(_ int, request btcjson.Request) *btcjson.Response {
+	var hashStr string
+	hash := new(chainhash.Hash)
+	if len(request.Params) == 0 || json.Unmarshal(request.Params[0], &hashStr) != nil ||
+		chainhash.Decode(hash, hashStr) != nil {
+
+		return rpcError(-1, "missing block hash")
+	}
+
 	f.mu.Lock()
-	f.calls = append(f.calls, method+" "+hash.String())
+	f.calls = append(f.calls, request.Method+" "+hash.String())
 	f.mu.Unlock()
 
-	switch method {
+	var data []byte
+	switch request.Method {
 	case "getcfilter":
-		return hex.EncodeToString(f.filters[hash]), nil
+		data = f.filters[*hash]
 	case "getblock":
-		block, ok := f.blocks[hash]
+		block, ok := f.blocks[*hash]
 		if !ok {
-			return "", errors.New("unexpected block fetch")
+			return rpcError(-1, "unexpected block fetch")
 		}
 		var buf bytes.Buffer
 		if err := block.Serialize(&buf); err != nil {
-			return "", err
+			return rpcError(-1, err.Error())
 		}
-		return hex.EncodeToString(buf.Bytes()), nil
+		data = buf.Bytes()
+	default:
+		return rpcError(-1, "unexpected method "+request.Method)
 	}
-	return "", errors.New("unexpected method " + method)
-}
-
-func (f *fakePearld) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	upgrader := websocket.Upgrader{}
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-
-	for {
-		var req struct {
-			Method string            `json:"method"`
-			Params []json.RawMessage `json:"params"`
-			ID     json.RawMessage   `json:"id"`
-		}
-		if err := conn.ReadJSON(&req); err != nil {
-			return
-		}
-
-		reply := map[string]any{"jsonrpc": "1.0", "id": req.ID, "result": nil, "error": nil}
-		var hashStr string
-		hash := new(chainhash.Hash)
-		err := errors.New("missing block hash")
-		if len(req.Params) > 0 {
-			if err = json.Unmarshal(req.Params[0], &hashStr); err == nil {
-				err = chainhash.Decode(hash, hashStr)
-			}
-		}
-		var result string
-		if err == nil {
-			result, err = f.result(req.Method, *hash)
-		}
-		if err != nil {
-			reply["error"] = map[string]any{"code": -1, "message": err.Error()}
-		} else {
-			reply["result"] = result
-		}
-		if err := conn.WriteJSON(reply); err != nil {
-			return
-		}
-	}
-}
-
-// connectedRPCClient returns a pearld chain client connected to a websocket server run by handler.
-func connectedRPCClient(t *testing.T, handler http.Handler) *RPCClient {
-	t.Helper()
-
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
-
-	host := strings.TrimPrefix(server.URL, "http://")
-	client, err := NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true)
-	require.NoError(t, err)
-	require.NoError(t, client.Connect(1))
-	t.Cleanup(client.Stop)
-
-	return client
+	return result(`"` + hex.EncodeToString(data) + `"`)
 }
 
 // TestRPCClientFilterBlocksAgainstServer drives the pearld client's FilterBlocks over a real connection: filter data
@@ -397,7 +346,7 @@ func TestRPCClientFilterBlocksAgainstServer(t *testing.T) {
 		},
 	}
 
-	resp, err := connectedRPCClient(t, server).FilterBlocks(req)
+	resp, err := connectedRPCClient(t, server.answer).FilterBlocks(req)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Equal(t, uint32(5), resp.BatchIndex)
@@ -430,7 +379,7 @@ func TestRPCClientFilterBlocksMalformedFilter(t *testing.T) {
 	// The entry count announces eight bytes and is cut short.
 	server := &fakePearld{filters: map[chainhash.Hash][]byte{req.Blocks[0].Hash: {0xff, 0, 0, 0}}}
 
-	resp, err := connectedRPCClient(t, server).FilterBlocks(req)
+	resp, err := connectedRPCClient(t, server.answer).FilterBlocks(req)
 	require.Nil(t, resp)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.Equal(t, []string{"getcfilter " + req.Blocks[0].Hash.String()}, server.requests())

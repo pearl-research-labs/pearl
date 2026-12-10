@@ -151,7 +151,7 @@ func TestInterruptDuringStartUpEndsProcess(t *testing.T) {
 		require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGINT))
 		// The interrupt ends the process; reaching the end of the wait means it was caught.
 		<-time.After(10 * time.Second)
-		t.Fatal("the interrupt did not end the process")
+		require.FailNow(t, "the interrupt did not end the process")
 	}
 
 	cmd, stdout := startChild(t, "TestInterruptDuringStartUpEndsProcess", "startup", nil)

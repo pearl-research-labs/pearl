@@ -31,12 +31,29 @@ func unconnectedRPCClient(t *testing.T) *RPCClient {
 	return client
 }
 
-// TestRPCClientGetBlockHeight pins that GetBlockHeight asks pearld for the block's header and answers with its height,
-// and with pearld's error for a block pearld does not know.
-func TestRPCClientGetBlockHeight(t *testing.T) {
-	t.Parallel()
+// pearldAnswer is how a fake pearld answers a request that arrived on its connNo-th connection, counted from 1. A nil
+// response makes the fake drop the connection without answering.
+type pearldAnswer func(connNo int, request btcjson.Request) *btcjson.Response
 
-	known := chainhash.Hash{1}
+// result is a pearld response carrying the JSON result raw.
+func result(raw string) *btcjson.Response {
+	return &btcjson.Response{Result: json.RawMessage(raw)}
+}
+
+// rpcError is a pearld response carrying an error.
+func rpcError(code btcjson.RPCErrorCode, message string) *btcjson.Response {
+	return &btcjson.Response{Error: &btcjson.RPCError{Code: code, Message: message}}
+}
+
+// fakePearldClient returns a pearld chain client, not yet connected, for a local websocket JSON-RPC server that
+// answers each request with answer. The client is stopped and the server closed when the test ends.
+func fakePearldClient(t *testing.T, answer pearldAnswer) *RPCClient {
+	t.Helper()
+
+	var (
+		mu    sync.Mutex
+		conns int
+	)
 	upgrader := websocket.Upgrader{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -44,21 +61,22 @@ func TestRPCClientGetBlockHeight(t *testing.T) {
 			return
 		}
 		defer conn.Close()
+
+		mu.Lock()
+		conns++
+		connNo := conns
+		mu.Unlock()
+
 		for {
 			var request btcjson.Request
 			if err := conn.ReadJSON(&request); err != nil {
 				return
 			}
-			var hash string
-			if request.Method != "getblockheader" || json.Unmarshal(request.Params[0], &hash) != nil {
+			response := answer(connNo, request)
+			if response == nil {
 				return
 			}
-			response := btcjson.Response{ID: &request.ID}
-			if hash == known.String() {
-				response.Result = json.RawMessage(`{"hash":"` + hash + `","height":42}`)
-			} else {
-				response.Error = &btcjson.RPCError{Code: btcjson.ErrRPCBlockNotFound, Message: "Block not found"}
-			}
+			response.ID = &request.ID
 			if err := conn.WriteJSON(response); err != nil {
 				return
 			}
@@ -69,8 +87,36 @@ func TestRPCClientGetBlockHeight(t *testing.T) {
 	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
 		nil, true)
 	require.NoError(t, err)
-	require.NoError(t, client.Connect(1))
 	t.Cleanup(client.Stop)
+
+	return client
+}
+
+// connectedRPCClient returns a pearld chain client connected to a fake pearld that answers with answer.
+func connectedRPCClient(t *testing.T, answer pearldAnswer) *RPCClient {
+	t.Helper()
+
+	client := fakePearldClient(t, answer)
+	require.NoError(t, client.Connect(1))
+	return client
+}
+
+// TestRPCClientGetBlockHeight pins that GetBlockHeight asks pearld for the block's header and answers with its height,
+// and with pearld's error for a block pearld does not know.
+func TestRPCClientGetBlockHeight(t *testing.T) {
+	t.Parallel()
+
+	known := chainhash.Hash{1}
+	client := connectedRPCClient(t, func(_ int, request btcjson.Request) *btcjson.Response {
+		var hash string
+		if request.Method != "getblockheader" || json.Unmarshal(request.Params[0], &hash) != nil {
+			return nil
+		}
+		if hash != known.String() {
+			return rpcError(btcjson.ErrRPCBlockNotFound, "Block not found")
+		}
+		return result(`{"hash":"` + hash + `","height":42}`)
+	})
 
 	height, err := client.GetBlockHeight(&known)
 	require.NoError(t, err)
@@ -78,39 +124,6 @@ func TestRPCClientGetBlockHeight(t *testing.T) {
 
 	_, err = client.GetBlockHeight(&chainhash.Hash{2})
 	require.Equal(t, &btcjson.RPCError{Code: btcjson.ErrRPCBlockNotFound, Message: "Block not found"}, err)
-}
-
-// sendRawTxClient returns a pearld chain client connected to a local fake of pearld that answers every
-// sendrawtransaction request with reply.
-func sendRawTxClient(t *testing.T, reply *btcjson.RPCError) *RPCClient {
-	t.Helper()
-
-	upgrader := websocket.Upgrader{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		for {
-			var request btcjson.Request
-			if err := conn.ReadJSON(&request); err != nil || request.Method != "sendrawtransaction" {
-				return
-			}
-			if err := conn.WriteJSON(btcjson.Response{ID: &request.ID, Error: reply}); err != nil {
-				return
-			}
-		}
-	}))
-	t.Cleanup(server.Close)
-
-	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
-		nil, true)
-	require.NoError(t, err)
-	require.NoError(t, client.Connect(1))
-	t.Cleanup(client.Stop)
-
-	return client
 }
 
 // TestRPCClientSendRawTransactionErrors pins what SendRawTransaction returns for pearld's rejections as they arrive
@@ -141,7 +154,13 @@ func TestRPCClientSendRawTransactionErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			hash, err := sendRawTxClient(t, tt.reply).SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
+			client := connectedRPCClient(t, func(_ int, request btcjson.Request) *btcjson.Response {
+				if request.Method != "sendrawtransaction" {
+					return nil
+				}
+				return &btcjson.Response{Error: tt.reply}
+			})
+			hash, err := client.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
 			require.Nil(t, hash)
 
 			var rpcErr *btcjson.RPCError
@@ -167,27 +186,10 @@ func TestRPCClientSendRawTransactionRequest(t *testing.T) {
 	txid := tx.TxHash()
 
 	requests := make(chan btcjson.Request, 1)
-	upgrader := websocket.Upgrader{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		var request btcjson.Request
-		if err := conn.ReadJSON(&request); err != nil {
-			return
-		}
+	client := connectedRPCClient(t, func(_ int, request btcjson.Request) *btcjson.Response {
 		requests <- request
-		_ = conn.WriteJSON(btcjson.Response{ID: &request.ID, Result: json.RawMessage(`"` + txid.String() + `"`)})
-	}))
-	t.Cleanup(server.Close)
-
-	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
-		nil, true)
-	require.NoError(t, err)
-	require.NoError(t, client.Connect(1))
-	t.Cleanup(client.Stop)
+		return result(`"` + txid.String() + `"`)
+	})
 
 	hash, err := client.SendRawTransaction(tx)
 	require.NoError(t, err)
@@ -204,41 +206,22 @@ func TestRPCClientSendRawTransactionRequest(t *testing.T) {
 	require.Equal(t, []string{`"` + hex.EncodeToString(buf.Bytes()) + `"`, `0.1`}, params)
 }
 
+// answerNet answers getcurrentnet with net, and every other request with an error.
+func answerNet(net wire.PearlNet) pearldAnswer {
+	return func(_ int, request btcjson.Request) *btcjson.Response {
+		if request.Method == "getcurrentnet" {
+			return result(strconv.FormatUint(uint64(net), 10))
+		}
+		return rpcError(btcjson.ErrRPCMisc, "unavailable")
+	}
+}
+
 // startRPCClient starts a pearld chain client against a local fake of pearld that reports network net and answers
 // every other request with an error. The client is stopped when the test ends.
 func startRPCClient(t *testing.T, net wire.PearlNet) (*RPCClient, error) {
 	t.Helper()
 
-	upgrader := websocket.Upgrader{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		for {
-			var request btcjson.Request
-			if err := conn.ReadJSON(&request); err != nil {
-				return
-			}
-			response := btcjson.Response{ID: &request.ID}
-			if request.Method == "getcurrentnet" {
-				response.Result = json.RawMessage(strconv.FormatUint(uint64(net), 10))
-			} else {
-				response.Error = &btcjson.RPCError{Code: btcjson.ErrRPCMisc, Message: "unavailable"}
-			}
-			if err := conn.WriteJSON(response); err != nil {
-				return
-			}
-		}
-	}))
-	t.Cleanup(server.Close)
-
-	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
-		nil, true)
-	require.NoError(t, err)
-	t.Cleanup(client.Stop)
-
+	client := fakePearldClient(t, answerNet(net))
 	return client, client.Start(t.Context())
 }
 
@@ -260,48 +243,16 @@ func TestRPCClientHandlerMakesNoRequests(t *testing.T) {
 		mu      sync.Mutex
 		methods []string
 	)
-	upgrader := websocket.Upgrader{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		for {
-			var request btcjson.Request
-			if err := conn.ReadJSON(&request); err != nil {
-				return
-			}
-			mu.Lock()
-			methods = append(methods, request.Method)
-			mu.Unlock()
-
-			response := btcjson.Response{ID: &request.ID}
-			if request.Method == "getcurrentnet" {
-				response.Result = json.RawMessage(strconv.FormatUint(uint64(chaincfg.SimNetParams.Net), 10))
-			} else {
-				response.Error = &btcjson.RPCError{Code: btcjson.ErrRPCMisc, Message: "unavailable"}
-			}
-			if err := conn.WriteJSON(response); err != nil {
-				return
-			}
-		}
-	}))
-	t.Cleanup(server.Close)
-
-	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
-		nil, true)
-	require.NoError(t, err)
+	answer := answerNet(chaincfg.SimNetParams.Net)
+	client := fakePearldClient(t, func(connNo int, request btcjson.Request) *btcjson.Response {
+		mu.Lock()
+		methods = append(methods, request.Method)
+		mu.Unlock()
+		return answer(connNo, request)
+	})
 	require.NoError(t, client.Start(t.Context()))
-	t.Cleanup(client.Stop)
 
-	select {
-	case n, ok := <-client.Notifications():
-		require.True(t, ok, "the notification channel closed")
-		require.IsType(t, ClientConnected{}, n)
-	case <-time.After(maxDur):
-		t.Fatalf("no ClientConnected notification within %v", maxDur)
-	}
+	require.IsType(t, ClientConnected{}, nextNotification(t, client))
 	mu.Lock()
 	require.Equal(t, []string{"getcurrentnet"}, methods)
 	mu.Unlock()
@@ -320,51 +271,23 @@ func TestRPCClientRescanAfterReconnect(t *testing.T) {
 
 	var (
 		mu      sync.Mutex
-		conns   int
 		methods []string
 	)
-	upgrader := websocket.Upgrader{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-
+	client := fakePearldClient(t, func(connNo int, request btcjson.Request) *btcjson.Response {
 		mu.Lock()
-		conns++
-		connNo := conns
+		methods = append(methods, strconv.Itoa(connNo)+":"+request.Method)
 		mu.Unlock()
 
-		for {
-			var request btcjson.Request
-			if err := conn.ReadJSON(&request); err != nil {
-				return
-			}
-			mu.Lock()
-			methods = append(methods, strconv.Itoa(connNo)+":"+request.Method)
-			mu.Unlock()
-
+		switch {
+		case request.Method == "getcurrentnet":
+			return result(strconv.FormatUint(uint64(chaincfg.SimNetParams.Net), 10))
+		case request.Method == "rescan" && connNo == 1:
 			// The first connection drops on the rescan without answering it.
-			if request.Method == "rescan" && connNo == 1 {
-				return
-			}
-			response := btcjson.Response{ID: &request.ID, Result: json.RawMessage("null")}
-			if request.Method == "getcurrentnet" {
-				response.Result = json.RawMessage(strconv.FormatUint(uint64(chaincfg.SimNetParams.Net), 10))
-			}
-			if err := conn.WriteJSON(response); err != nil {
-				return
-			}
+			return nil
 		}
-	}))
-	t.Cleanup(server.Close)
-
-	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
-		nil, true)
-	require.NoError(t, err)
+		return result("null")
+	})
 	require.NoError(t, client.Start(t.Context()))
-	t.Cleanup(client.Stop)
 
 	rescanDone := make(chan error, 1)
 	go func() { rescanDone <- client.Rescan(&chainhash.Hash{}, nil, nil) }()
@@ -373,10 +296,10 @@ func TestRPCClientRescanAfterReconnect(t *testing.T) {
 	case err := <-rescanDone:
 		require.ErrorIs(t, err, rpcclient.ErrRequestNotResent)
 	case <-time.After(maxDur):
-		t.Fatalf("the rescan did not return within %v of the dropped connection", maxDur)
+		require.FailNowf(t, "rescan stuck", "the rescan did not return within %v of the dropped connection", maxDur)
 	}
 
-	_, err = client.GetCurrentNet()
+	_, err := client.GetCurrentNet()
 	require.NoError(t, err)
 
 	mu.Lock()
@@ -392,6 +315,6 @@ func TestRPCClientRescanAfterReconnect(t *testing.T) {
 	select {
 	case <-stopped:
 	case <-time.After(maxDur):
-		t.Fatalf("Stop did not return within %v", maxDur)
+		require.FailNowf(t, "stop stuck", "Stop did not return within %v", maxDur)
 	}
 }

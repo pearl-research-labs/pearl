@@ -100,10 +100,8 @@ func TestLoadConfigRejectsCreateWithCreateFromFile(t *testing.T) {
 	const conf = "[Application Options]\nusername=rpcuser\npassword=rpcpass\n"
 
 	cfg, err := runLoadConfig(t, conf, "--create", "--createfromfile=wallet.json")
-	require.Error(t, err)
+	require.EqualError(t, err, "loadConfig: The create and createfromfile params can't be used together -- choose one")
 	assert.Nil(t, cfg)
-	assert.Contains(t, err.Error(), "loadConfig: The create")
-	assert.Contains(t, err.Error(), "params can't be used together -- choose one")
 }
 
 func TestLoadConfigRejectsCreateTemp(t *testing.T) {

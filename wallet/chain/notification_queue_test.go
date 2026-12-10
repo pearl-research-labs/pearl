@@ -50,7 +50,7 @@ func nextNotification(t *testing.T, client Interface) interface{} {
 		require.True(t, ok, "the notification channel closed")
 		return n
 	case <-time.After(maxDur):
-		t.Fatalf("no notification within %v", maxDur)
+		require.FailNowf(t, "no notification", "no notification within %v", maxDur)
 		return nil
 	}
 }
@@ -116,7 +116,7 @@ func TestNotificationQueueStopWhileQueued(t *testing.T) {
 			select {
 			case <-stopped:
 			case <-time.After(maxDur):
-				t.Fatalf("the client did not shut down within %v", maxDur)
+				require.FailNowf(t, "stop stuck", "the client did not shut down within %v", maxDur)
 			}
 
 			_, ok := <-c.Notifications()

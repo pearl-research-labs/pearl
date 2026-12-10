@@ -44,10 +44,11 @@ func useSimnet(t *testing.T) {
 	waddrmgr.InitKeyScopes(activeNet.Params.HDCoinType)
 }
 
-// createFromJSON runs createWalletFromJSON in a fresh data directory and returns what it returned and the path of
-// the wallet database it should have written.
+// createFromJSON runs createWalletFromJSON, with fast key derivation, in a fresh data directory and returns what it
+// returned and the path of the wallet database it should have written.
 func createFromJSON(t *testing.T, seed *string, bday string) (string, string, error) {
 	t.Helper()
+	useFastKeyGen(t)
 	appData := t.TempDir()
 	input := map[string]any{"PrivatePassphrase": testPrivPass, "Bday": bday}
 	if seed != nil {
