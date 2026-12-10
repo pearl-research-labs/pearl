@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +25,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
+	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
@@ -123,6 +126,17 @@ var (
 func pearldSendError(t *testing.T, reply *btcjson.RPCError) error {
 	t.Helper()
 
+	client := connectFakePearld(t, reply)
+	_, err := client.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
+	require.Error(t, err)
+	return err
+}
+
+// connectFakePearld returns a real chain.RPCClient connected to a local fake of pearld that answers sendrawtransaction
+// with reply.
+func connectFakePearld(t *testing.T, reply *btcjson.RPCError) *chain.RPCClient {
+	t.Helper()
+
 	upgrader := websocket.Upgrader{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -143,10 +157,7 @@ func pearldSendError(t *testing.T, reply *btcjson.RPCError) error {
 	require.NoError(t, err)
 	require.NoError(t, client.Connect(1))
 	t.Cleanup(client.Stop)
-
-	_, err = client.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
-	require.Error(t, err)
-	return err
+	return client
 }
 
 // verdictChainService is an SPV chain service whose broadcasts all end in err. Only SendTransaction is implemented.
@@ -549,6 +560,126 @@ func TestFullNodePublishOutcomes(t *testing.T) {
 			} else {
 				assert.Empty(t, unmined)
 				assert.True(t, hasOutPoint(unspent, funding))
+			}
+		})
+	}
+}
+
+// pearldShutdownError returns the error the pearld backend returns for a send through a connected client that is then
+// stopped, as the wallet's shutdown does.
+func pearldShutdownError(t *testing.T) error {
+	t.Helper()
+
+	client := connectFakePearld(t, nil)
+	client.Stop()
+
+	_, err := client.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
+	require.ErrorIs(t, err, rpcclient.ErrClientShutdown)
+	return err
+}
+
+// pearldNoAnswerErrors are send failures in which pearld gave no verdict on the transaction.
+func pearldNoAnswerErrors(t *testing.T) []error {
+	t.Helper()
+
+	return []error{
+		pearldShutdownError(t),
+		context.DeadlineExceeded,
+		io.EOF,
+		fmt.Errorf("post failed: %w", io.ErrUnexpectedEOF),
+	}
+}
+
+// captureWarnings sends the package log at warning level to the returned buffer for the rest of the test. The
+// package logger is shared, so a test that calls it must remain serial.
+func captureWarnings(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	var logOutput bytes.Buffer
+	originalLog := log
+	log = btclog.NewBackend(&logOutput).Logger("WLLT")
+	log.SetLevel(btclog.LevelWarn)
+	t.Cleanup(func() { log = originalLog })
+	return &logOutput
+}
+
+// TestFullNodeSendWithoutAnswerKeepsPayment checks that a send whose broadcast gets no answer from pearld returns the
+// payment's txid and keeps it pending, so that its inputs cannot fund a conflicting second payment.
+func TestFullNodeSendWithoutAnswerKeepsPayment(t *testing.T) {
+	logOutput := captureWarnings(t)
+	for _, sendErr := range pearldNoAnswerErrors(t) {
+		t.Run(sendErr.Error(), func(t *testing.T) {
+			logOutput.Reset()
+			w, cleanup := testWallet(t)
+			t.Cleanup(cleanup)
+			funding := fundWallet(t, w, 100_000)
+			var published *wire.MsgTx
+			w.chainClient = &scriptedChainClient{backEnd: "pearld", send: func(tx *wire.MsgTx) error {
+				published = tx.Copy()
+				return sendErr
+			}}
+
+			tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
+			require.NoError(t, err, "a broadcast without an answer must return its txid instead of a send failure")
+			require.NotNil(t, tx)
+			require.NotNil(t, published)
+			assert.Equal(t, published.TxHash(), tx.TxHash())
+			assert.Contains(t, logOutput.String(), "[WRN] WLLT: Retaining pending transaction "+tx.TxHash().String())
+			assert.Contains(t, logOutput.String(), sendErr.Error())
+
+			unmined, unspent := walletTxState(t, w)
+			require.Len(t, unmined, 1)
+			assert.Equal(t, tx.TxHash(), unmined[0].TxHash())
+			assert.False(t, hasOutPoint(unspent, funding))
+
+			// The next send cannot spend the kept payment's input.
+			w.chainClient = &scriptedChainClient{backEnd: "pearld"}
+			_, err = w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 40_000)}, 0, 1, 1000)
+			require.Error(t, err)
+		})
+	}
+}
+
+// TestFullNodeResendOutcomes checks the resend after a rescan: a transaction that gets no answer from pearld stays
+// pending and does not stop the resend of the next one, and one that pearld rejects leaves the store.
+func TestFullNodeResendOutcomes(t *testing.T) {
+	logOutput := captureWarnings(t)
+	type resendCase struct {
+		err         error
+		wantPending bool
+	}
+	tests := []resendCase{{err: pearldSendError(t, pearldDoubleSpend)}}
+	for _, err := range pearldNoAnswerErrors(t) {
+		tests = append(tests, resendCase{err: err, wantPending: true})
+	}
+	for _, tt := range tests {
+		t.Run(tt.err.Error(), func(t *testing.T) {
+			logOutput.Reset()
+			pc := newPendingChain(t)
+			pc.client.backEnd = "pearld"
+			var resent []chainhash.Hash
+			pc.client.send = func(tx *wire.MsgTx) error {
+				resent = append(resent, tx.TxHash())
+				if tx.TxHash() == pc.parent.TxHash() {
+					return tt.err
+				}
+				return nil
+			}
+
+			pc.w.resendUnminedTxsAfterRescan()
+
+			assert.Equal(t, []chainhash.Hash{pc.parent.TxHash(), pc.child.TxHash()}, resent,
+				"a failed resend must not stop the next one")
+			unmined, unspent := walletTxState(t, pc.w)
+			if tt.wantPending {
+				require.Len(t, unmined, 2)
+				assert.False(t, hasOutPoint(unspent, pc.funding))
+				assert.Contains(t, logOutput.String(),
+					"[WRN] WLLT: Retaining pending transaction "+pc.parent.TxHash().String())
+			} else {
+				assert.Empty(t, unmined)
+				assert.True(t, hasOutPoint(unspent, pc.funding))
+				assert.NotContains(t, logOutput.String(), "Retaining pending transaction")
 			}
 		})
 	}

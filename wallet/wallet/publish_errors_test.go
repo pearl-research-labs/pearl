@@ -25,8 +25,8 @@ var (
 
 // TestFullNodePublishTransactionErrors pins what PublishTransaction returns to its caller on the pearld backend for
 // each kind of broadcast outcome, and whether the transaction it recorded stays in the unmined store. A duplicate in
-// the mempool or in the chain succeeds. Every other error is returned exactly as the backend returned it, unwrapped,
-// and the record is removed.
+// the mempool or in the chain succeeds. Every other rejection from pearld is returned exactly as the backend returned
+// it, unwrapped, and the record is removed. An error that is not pearld's answer succeeds and keeps the record.
 func TestFullNodePublishTransactionErrors(t *testing.T) {
 	tests := []struct {
 		name string
@@ -69,19 +69,17 @@ func TestFullNodePublishTransactionErrors(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			// Possibly a bug: a transport failure does not say pearld rejected the transaction, which may already
-			// be in its mempool, yet the record is removed.
-			name:    "unclassified backend error",
-			sendErr: func(*testing.T) error { return errors.New("websocket connection lost") },
-			wantErr: true,
+			// A transport failure is no verdict from pearld: the transaction may already be in its mempool.
+			name:        "unclassified backend error",
+			sendErr:     func(*testing.T) error { return errors.New("websocket connection lost") },
+			wantPending: true,
 		},
 		{
-			// Known open bug: a classified outcome other than the two duplicates falls through to the generic
-			// rejection path, which removes the record. pearld's client never returns this sentinel; SPV does.
+			// pearld's client never returns this sentinel; SPV does. It carries no rejection from pearld.
 			name:         "not relayed",
 			sendErr:      func(*testing.T) error { return fmt.Errorf("%w: no peers", chain.ErrTxNotRelayed) },
 			wantSentinel: chain.ErrTxNotRelayed,
-			wantErr:      true,
+			wantPending:  true,
 		},
 	}
 	for _, tt := range tests {

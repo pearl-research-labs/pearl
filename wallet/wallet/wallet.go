@@ -2635,8 +2635,8 @@ func (w *Wallet) removeUnminedTx(tx *wire.MsgTx) {
 	}
 }
 
-// publishTransaction republishes an existing transaction. SPV relay results never remove stored payments; the pearld
-// backend keeps its existing RPC error handling.
+// publishTransaction republishes an existing transaction. SPV relay results never remove stored payments; on the
+// pearld backend only a rejection pearld answered removes it.
 func (w *Wallet) publishTransaction(tx *wire.MsgTx, chainClient chain.Interface) (*chainhash.Hash, error) {
 	txid := tx.TxHash()
 	_, rpcErr := chainClient.SendRawTransaction(tx)
@@ -2676,6 +2676,15 @@ func (w *Wallet) publishTransaction(tx *wire.MsgTx, chainClient chain.Interface)
 
 		return &txid, nil
 
+	}
+
+	// Without an answer from pearld (shutdown, timeout, dropped connection) the transaction may already be in its
+	// mempool. Keep it, so its inputs cannot fund a conflicting payment, and return its txid so the caller does not
+	// retry by signing a different transaction. The resend after the next rescan sends it again.
+	var nodeErr *btcjson.RPCError
+	if !errors.As(rpcErr, &nodeErr) {
+		log.Warnf("Retaining pending transaction %v after pearld gave no answer: %q", txid, rpcErr)
+		return &txid, nil
 	}
 
 	// Log the causing error, even if we know how to handle it.
