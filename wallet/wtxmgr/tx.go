@@ -319,6 +319,18 @@ func (s *Store) insertMinedTx(ns walletdb.ReadWriteBucket, rec *TxRecord,
 	// the transaction hash to the set of transactions from this block.
 	var err error
 	blockKey, blockValue := existsBlockRecord(ns, block.Height)
+
+	// A block record names one block. If the store holds another block at this height, the chain has replaced it:
+	// detach it and every block above it first, so that this transaction is not listed under a block it is not in.
+	if blockValue != nil && !recordsBlock(blockValue, &block.Block) {
+		log.Warnf("Block %v replaces the block recorded at height %d, rolling the transaction store back to height %d",
+			block.Hash, block.Height, block.Height-1)
+
+		if err := s.Rollback(ns, block.Height); err != nil {
+			return err
+		}
+		blockKey, blockValue = existsBlockRecord(ns, block.Height)
+	}
 	if blockValue == nil {
 		err = putBlockRecord(ns, block, &rec.Hash)
 	} else {
@@ -471,15 +483,25 @@ func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
 		for i := range b.transactions {
 			txHash := &b.transactions[i]
 
-			recKey := keyTxRecord(txHash, &b.Block)
-			recVal := existsRawTxRecord(ns, recKey)
+			// A record is keyed by the block of its block record. Earlier releases could also list, under a
+			// block the chain had replaced, a transaction recorded for the replacement, and list a transaction
+			// twice. Detach the record such a store holds at this height, and skip an entry that has none left.
+			recBlock := b.Block
+			recVal := existsRawTxRecord(ns, keyTxRecord(txHash, &recBlock))
+			displaced := recVal == nil
+			if displaced {
+				recBlock, recVal = txRecordAtHeight(ns, txHash, b.Height)
+				if recVal == nil {
+					continue
+				}
+			}
 			var rec TxRecord
 			err = readRawTxRecord(txHash, recVal, &rec)
 			if err != nil {
 				return err
 			}
 
-			err = deleteTxRecord(ns, txHash, &b.Block)
+			err = deleteTxRecord(ns, txHash, &recBlock)
 			if err != nil {
 				return err
 			}
@@ -492,7 +514,7 @@ func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
 				op := wire.OutPoint{Hash: rec.Hash}
 				for i, output := range rec.MsgTx.TxOut {
 					k, v := existsCredit(ns, &rec.Hash,
-						uint32(i), &b.Block)
+						uint32(i), &recBlock)
 					if v == nil {
 						continue
 					}
@@ -517,9 +539,14 @@ func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
 				continue
 			}
 
-			err = putRawUnmined(ns, txHash[:], recVal)
-			if err != nil {
-				return err
+			// A transaction listed twice has become unmined with its first record: it and its inputs are
+			// recorded as unmined once.
+			alreadyUnmined := displaced && existsRawUnmined(ns, txHash[:]) != nil
+			if !alreadyUnmined {
+				err = putRawUnmined(ns, txHash[:], recVal)
+				if err != nil {
+					return err
+				}
 			}
 
 			// For each debit recorded for this transaction, mark
@@ -531,16 +558,18 @@ func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
 				prevOut := &input.PreviousOutPoint
 				prevOutKey := canonicalOutPoint(&prevOut.Hash,
 					prevOut.Index)
-				err = putRawUnminedInput(ns, prevOutKey, rec.Hash[:])
-				if err != nil {
-					return err
+				if !alreadyUnmined {
+					err = putRawUnminedInput(ns, prevOutKey, rec.Hash[:])
+					if err != nil {
+						return err
+					}
 				}
 
 				// If this input is a debit, remove the debit
 				// record and mark the credit that it spent as
 				// unspent, incrementing the mined balance.
 				debKey, credKey, err := existsDebit(ns,
-					&rec.Hash, uint32(i), &b.Block)
+					&rec.Hash, uint32(i), &recBlock)
 				if err != nil {
 					return err
 				}
@@ -591,7 +620,7 @@ func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
 			// TODO: use a credit iterator
 			for i, output := range rec.MsgTx.TxOut {
 				k, v := existsCredit(ns, &rec.Hash, uint32(i),
-					&b.Block)
+					&recBlock)
 				if v == nil {
 					continue
 				}
@@ -612,13 +641,18 @@ func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
 					return err
 				}
 
-				credKey := existsRawUnspent(ns, outPointKey)
-				if credKey != nil {
+				switch {
+				case existsRawUnspent(ns, outPointKey) != nil:
 					minedBalance -= btcutil.Amount(output.Value)
 					err = deleteRawUnspent(ns, outPointKey)
 					if err != nil {
 						return err
 					}
+
+				// The balance counted an unspent output once for each block it was recorded under, and the
+				// record under the block of the block record has already taken its unspent entry.
+				case displaced && !cred.Spent:
+					minedBalance -= btcutil.Amount(output.Value)
 				}
 			}
 		}

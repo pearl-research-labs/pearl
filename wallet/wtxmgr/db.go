@@ -195,6 +195,12 @@ func appendRawBlockRecord(v []byte, txHash *chainhash.Hash) ([]byte, error) {
 	return newv, nil
 }
 
+// recordsBlock reports whether the block record value v is the record of block. A value too short to hold a block
+// hash is not.
+func recordsBlock(v []byte, block *Block) bool {
+	return len(v) >= chainhash.HashSize && bytes.Equal(v[:chainhash.HashSize], block.Hash[:])
+}
+
 func putRawBlockRecord(ns walletdb.ReadWriteBucket, k, v []byte) error {
 	err := ns.NestedReadWriteBucket(bucketBlocks).Put(k, v)
 	if err != nil {
@@ -441,6 +447,20 @@ func existsTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block
 
 func existsRawTxRecord(ns walletdb.ReadBucket, k []byte) (v []byte) {
 	return ns.NestedReadBucket(bucketTxRecords).Get(k)
+}
+
+// txRecordAtHeight returns the block and the value of a transaction record of txHash stored under a block at height,
+// whichever block that is. The value is nil if there is none.
+func txRecordAtHeight(ns walletdb.ReadBucket, txHash *chainhash.Hash, height int32) (Block, []byte) {
+	prefix := keyTxRecord(txHash, &Block{Height: height})[:36]
+	k, v := ns.NestedReadBucket(bucketTxRecords).ReadCursor().Seek(prefix)
+	if len(k) != 68 || !bytes.HasPrefix(k, prefix) {
+		return Block{}, nil
+	}
+	block := Block{Height: height}
+	copy(block.Hash[:], k[36:68])
+
+	return block, v
 }
 
 func deleteTxRecord(ns walletdb.ReadWriteBucket, txHash *chainhash.Hash, block *Block) error {
