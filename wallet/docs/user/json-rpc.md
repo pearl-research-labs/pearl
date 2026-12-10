@@ -29,7 +29,15 @@ should trust that certificate.
 | --- | --- |
 | `--rpccert`, `--rpckey` | Use this certificate pair instead of the generated one |
 | `--onetimetlskey` | Generate a new pair each startup and write only the certificate. Refuses to start if the key file already exists |
-| `--noservertls` | Serve plain HTTP |
+| `--noservertls` | Serve plain HTTP. Only allowed when every `--rpclisten` address is a loopback address |
+
+With `--noservertls`, Oyster refuses to start unless every RPC listener is a
+loopback address: `localhost`, an address in 127.0.0.0/8, or `::1`. A wildcard
+(`0.0.0.0`, `::`), an empty host (`:44207`), any other IP address and any other
+host name (host names are not resolved) are not loopback. The default
+listeners are loopback. The same rule applies to `--noclienttls`, which is
+only allowed when `--rpcconnect` (the pearld address) is a loopback address;
+in SPV mode `--rpcconnect` is not used and the option is not checked.
 
 When TLS is on, the server requires TLS 1.3 and pins ALPN to HTTP/1.1.
 Clients that only support TLS 1.2 cannot connect.

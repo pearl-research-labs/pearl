@@ -191,6 +191,18 @@ func parseAndSetDebugLevels(debugLevel string) error {
 	return nil
 }
 
+// isLoopbackHost reports whether host refers to the local machine only: "localhost" or a loopback IP address.  An empty
+// host or a wildcard address listens on every interface, and any other host name is not resolved, so neither counts.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
 // loadConfig initializes and parses the config using a config file and command
 // line options.
 //
@@ -529,6 +541,14 @@ func loadConfig() (*config, []string, error) {
 		}
 
 		if cfg.DisableClientTLS {
+			if !isLoopbackHost(RPCHost) {
+				err := fmt.Errorf("%s: --noclienttls: pearld address %s (--rpcconnect) is not a loopback address; "+
+					"remove noclienttls and point --cafile at pearld's rpc.cert, or reach pearld through "+
+					"127.0.0.1 or ::1 (for example an SSH tunnel)", funcName, cfg.RPCConnect)
+				fmt.Fprintln(os.Stderr, err)
+				fmt.Fprintln(os.Stderr, usageMessage)
+				return nil, nil, err
+			}
 			if isMainnet(&cfg) {
 				fmt.Fprintln(os.Stderr, "Warning: Running on mainnet with --noclienttls is not recommended")
 			}
@@ -584,12 +604,8 @@ func loadConfig() (*config, []string, error) {
 	}
 
 	if cfg.DisableServerTLS {
-		if isMainnet(&cfg) {
-			fmt.Fprintln(os.Stderr, "Warning: Running on mainnet with --noservertls is not recommended")
-		}
-
 		for _, addr := range cfg.RPCListeners {
-			_, _, err := net.SplitHostPort(addr)
+			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
 				str := "%s: RPC listen interface '%s' is " +
 					"invalid: %v"
@@ -598,6 +614,18 @@ func loadConfig() (*config, []string, error) {
 				fmt.Fprintln(os.Stderr, usageMessage)
 				return nil, nil, err
 			}
+			if !isLoopbackHost(host) {
+				err := fmt.Errorf("%s: --noservertls: RPC listener %s is not a loopback address; remove "+
+					"noservertls (oyster generates its own TLS certificate) or listen on 127.0.0.1 or ::1 only",
+					funcName, addr)
+				fmt.Fprintln(os.Stderr, err)
+				fmt.Fprintln(os.Stderr, usageMessage)
+				return nil, nil, err
+			}
+		}
+
+		if isMainnet(&cfg) {
+			fmt.Fprintln(os.Stderr, "Warning: Running on mainnet with --noservertls is not recommended")
 		}
 	}
 
