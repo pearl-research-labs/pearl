@@ -28,12 +28,15 @@ export default function WalletSetupStep({ onCreate, onBack }: WalletSetupStepPro
   });
 
   function validateWalletName(val: string) {
-    if (!val?.trim()) return 'Please enter a wallet name';
-    if (!isValidFilename(val)) return 'Invalid wallet name';
+    const trimmed = val?.trim();
+    if (!trimmed) return 'Please enter a wallet name';
+    if (!isValidFilename(trimmed)) return 'Invalid wallet name';
   }
 
   async function validateWalletNameAsync(val: string) {
-    const normalized = displayToFs(val);
+    const trimmed = val?.trim();
+    if (!trimmed || !isValidFilename(trimmed)) return;
+    const normalized = displayToFs(trimmed);
     const { walletNames } = await window.appBridge.manager.getExistingWallets();
     const equivalentWalletName = walletNames.find(wallet => wallet.toLowerCase() === normalized.toLowerCase());
     if (equivalentWalletName) {
