@@ -313,9 +313,17 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 		return bhs, nil
 	}
 
-	// TODO(roasbeef): below assumes index can never get ahead?
-	//  * we always update files _then_ indexes
-	//  * need to dual pointer walk back for max safety
+	// Headers are written to the file first and to the index second, and removed in the opposite order, so an
+	// interrupted update leaves the file ahead. A store written before the rollback followed that order, or a
+	// write the operating system lost, can leave the index ahead instead: bring it back to the file's tip.
+	if tipHeight > fileHeight {
+		err = bhs.truncateAbove(&latestBlockHash, fileHeight)
+		if err != nil {
+			return nil, err
+		}
+
+		return bhs, nil
+	}
 
 	// Otherwise, we'll need to truncate the file until it matches the
 	// current index tip.
@@ -459,12 +467,14 @@ func (h *blockHeaderStore) RollbackBlockHeaders(n uint32) (*BlockStamp, error) {
 		headersToTruncate[i] = &blkHash
 	}
 
-	if err := h.truncateHeaders(n, h.indexType); err != nil {
+	// The index goes first: if the file is not truncated after it, the file is ahead of the index, which the
+	// store repairs when it is next opened.
+	err = h.truncateIndices(&prevHeaderHash, headersToTruncate, true)
+	if err != nil {
 		return nil, err
 	}
 
-	err = h.truncateIndices(&prevHeaderHash, headersToTruncate, true)
-	if err != nil {
+	if err := h.truncateHeaders(n, h.indexType); err != nil {
 		return nil, err
 	}
 
@@ -896,6 +906,20 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 		return fhs, nil
 	}
 
+	// The index is ahead of the file, as a store written before the rollback updated the index first, or a write
+	// the operating system lost, can leave it. The file does not say which block its last header belongs to, so
+	// the tip cannot be set from it: start the filter headers again from the genesis block.
+	if tipHeight > fileHeight {
+		if err := fhs.file.Close(); err != nil {
+			return nil, err
+		}
+		if err := os.Remove(fhs.file.Name()); err != nil {
+			return nil, err
+		}
+
+		return NewFilterHeaderStore(filePath, db, filterType, netParams, nil)
+	}
+
 	// Otherwise, we'll need to truncate the file until it matches the
 	// current index tip.
 	err = fhs.truncateHeaders(fileHeight-tipHeight, fhs.indexType)
@@ -1151,13 +1175,14 @@ func (f *filterHeaderStore) RollbackLastBlock(
 	}
 
 	// Now that we have the information we need to return from this
-	// function, we can now truncate both the header file and the index.
-	if err := f.truncateHeaders(1, f.indexType); err != nil {
+	// function, we can now truncate both the index and the header file. The index goes first: if the file is not
+	// truncated after it, the file is ahead of the index, which the store repairs when it is next opened.
+	err = f.truncateIndices(newTip, []*chainhash.Hash{}, false)
+	if err != nil {
 		return nil, err
 	}
 
-	err = f.truncateIndices(newTip, []*chainhash.Hash{}, false)
-	if err != nil {
+	if err := f.truncateHeaders(1, f.indexType); err != nil {
 		return nil, err
 	}
 
