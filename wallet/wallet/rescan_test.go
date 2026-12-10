@@ -244,7 +244,7 @@ func (c *rescanChainClient) Notifications() <-chan interface{} {
 	return c.ntfns
 }
 
-func (c *rescanChainClient) SendRawTransaction(tx *wire.MsgTx, _ bool) (*chainhash.Hash, error) {
+func (c *rescanChainClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	hash := tx.TxHash()
 	c.sent <- hash
 	return &hash, nil

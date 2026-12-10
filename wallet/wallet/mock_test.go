@@ -60,7 +60,7 @@ func (m *mockChainClient) FilterBlocks(*chain.FilterBlocksRequest) (
 	return nil, nil
 }
 
-func (m *mockChainClient) SendRawTransaction(*wire.MsgTx, bool) (
+func (m *mockChainClient) SendRawTransaction(*wire.MsgTx) (
 	*chainhash.Hash, error) {
 	return nil, nil
 }

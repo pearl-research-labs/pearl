@@ -245,7 +245,7 @@ func readCAFile() []byte {
 func startChainRPC(certs []byte) (*chain.RPCClient, error) {
 	log.Infof("Attempting RPC client connection to %v", cfg.RPCConnect)
 	rpcc, err := chain.NewRPCClient(activeNet.Params, cfg.RPCConnect,
-		cfg.PearldUsername, cfg.PearldPassword, certs, cfg.DisableClientTLS, 0)
+		cfg.PearldUsername, cfg.PearldPassword, certs, cfg.DisableClientTLS)
 	if err != nil {
 		return nil, err
 	}

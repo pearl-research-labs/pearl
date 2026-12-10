@@ -46,7 +46,7 @@ type scriptedChainClient struct {
 
 var _ chain.Interface = (*scriptedChainClient)(nil)
 
-func (c *scriptedChainClient) SendRawTransaction(tx *wire.MsgTx, _ bool) (*chainhash.Hash, error) {
+func (c *scriptedChainClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	if c.send != nil {
 		if err := c.send(tx); err != nil {
 			return nil, err
@@ -87,8 +87,8 @@ type neutrinoSendClient struct {
 
 var _ chain.Interface = (*neutrinoSendClient)(nil)
 
-func (c *neutrinoSendClient) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool) (*chainhash.Hash, error) {
-	return c.neutrino.SendRawTransaction(tx, allowHighFees)
+func (c *neutrinoSendClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
+	return c.neutrino.SendRawTransaction(tx)
 }
 
 func (c *neutrinoSendClient) BackEnd() string {
@@ -139,12 +139,12 @@ func pearldSendError(t *testing.T, reply *btcjson.RPCError) error {
 	t.Cleanup(server.Close)
 
 	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user",
-		"pass", nil, true, 1)
+		"pass", nil, true)
 	require.NoError(t, err)
 	require.NoError(t, client.Connect(1))
 	t.Cleanup(client.Stop)
 
-	_, err = client.SendRawTransaction(wire.NewMsgTx(wire.TxVersion), false)
+	_, err = client.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
 	require.Error(t, err)
 	return err
 }
@@ -165,7 +165,7 @@ func spvSendError(t *testing.T, verdict error) error {
 	t.Helper()
 
 	nc := &chain.NeutrinoClient{CS: verdictChainService{err: verdict}}
-	_, err := nc.SendRawTransaction(wire.NewMsgTx(wire.TxVersion), false)
+	_, err := nc.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
 	require.Error(t, err)
 	return err
 }

@@ -1,6 +1,8 @@
 package chain
 
 import (
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +24,7 @@ import (
 func unconnectedRPCClient(t *testing.T) *RPCClient {
 	t.Helper()
 
-	client, err := NewRPCClient(&chaincfg.SimNetParams, "127.0.0.1:1", "user", "pass", nil, true, 0)
+	client, err := NewRPCClient(&chaincfg.SimNetParams, "127.0.0.1:1", "user", "pass", nil, true)
 	require.NoError(t, err)
 
 	return client
@@ -64,7 +66,7 @@ func TestRPCClientGetBlockHeight(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
-		nil, true, 1)
+		nil, true)
 	require.NoError(t, err)
 	require.NoError(t, client.Connect(1))
 	t.Cleanup(client.Stop)
@@ -102,7 +104,7 @@ func sendRawTxClient(t *testing.T, reply *btcjson.RPCError) *RPCClient {
 	t.Cleanup(server.Close)
 
 	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
-		nil, true, 1)
+		nil, true)
 	require.NoError(t, err)
 	require.NoError(t, client.Connect(1))
 	t.Cleanup(client.Stop)
@@ -138,7 +140,7 @@ func TestRPCClientSendRawTransactionErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			hash, err := sendRawTxClient(t, tt.reply).SendRawTransaction(wire.NewMsgTx(wire.TxVersion), false)
+			hash, err := sendRawTxClient(t, tt.reply).SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
 			require.Nil(t, hash)
 
 			var rpcErr *btcjson.RPCError
@@ -152,6 +154,99 @@ func TestRPCClientSendRawTransactionErrors(t *testing.T) {
 			require.Equal(t, tt.wantErr.Error()+": "+tt.reply.Error(), err.Error())
 		})
 	}
+}
+
+// TestRPCClientSendRawTransactionRequest pins the request SendRawTransaction sends pearld: the serialized transaction
+// in hex and the default maximum fee rate of 0.1 PRL/kvB, and that the txid pearld answers with is returned.
+func TestRPCClientSendRawTransactionRequest(t *testing.T) {
+	t.Parallel()
+
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxOut(wire.NewTxOut(5, []byte{0x51}))
+	txid := tx.TxHash()
+
+	requests := make(chan btcjson.Request, 1)
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var request btcjson.Request
+		if err := conn.ReadJSON(&request); err != nil {
+			return
+		}
+		requests <- request
+		_ = conn.WriteJSON(btcjson.Response{ID: &request.ID, Result: json.RawMessage(`"` + txid.String() + `"`)})
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
+		nil, true)
+	require.NoError(t, err)
+	require.NoError(t, client.Connect(1))
+	t.Cleanup(client.Stop)
+
+	hash, err := client.SendRawTransaction(tx)
+	require.NoError(t, err)
+	require.Equal(t, &txid, hash)
+
+	request := <-requests
+	require.Equal(t, "sendrawtransaction", request.Method)
+	params := make([]string, 0, len(request.Params))
+	for _, param := range request.Params {
+		params = append(params, string(param))
+	}
+	var buf bytes.Buffer
+	require.NoError(t, tx.Serialize(&buf))
+	require.Equal(t, []string{`"` + hex.EncodeToString(buf.Bytes()) + `"`, `0.1`}, params)
+}
+
+// startRPCClient starts a pearld chain client against a local fake of pearld that reports network net and answers
+// every other request with an error. The client is stopped when the test ends.
+func startRPCClient(t *testing.T, net wire.PearlNet) (*RPCClient, error) {
+	t.Helper()
+
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			var request btcjson.Request
+			if err := conn.ReadJSON(&request); err != nil {
+				return
+			}
+			response := btcjson.Response{ID: &request.ID}
+			if request.Method == "getcurrentnet" {
+				response.Result = json.RawMessage(strconv.FormatUint(uint64(net), 10))
+			} else {
+				response.Error = &btcjson.RPCError{Code: btcjson.ErrRPCMisc, Message: "unavailable"}
+			}
+			if err := conn.WriteJSON(response); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
+		nil, true)
+	require.NoError(t, err)
+	t.Cleanup(client.Stop)
+
+	return client, client.Start(t.Context())
+}
+
+// TestRPCClientStartMismatchedNetwork checks that Start connects, then fails against a pearld on another network.
+func TestRPCClientStartMismatchedNetwork(t *testing.T) {
+	t.Parallel()
+
+	_, err := startRPCClient(t, chaincfg.MainNetParams.Net)
+	require.EqualError(t, err, "mismatched networks")
 }
 
 // TestRPCClientHandlerMakesNoRequests checks that a started pearld client delivers notifications without asking pearld
@@ -194,7 +289,7 @@ func TestRPCClientHandlerMakesNoRequests(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
-		nil, true, 1)
+		nil, true)
 	require.NoError(t, err)
 	require.NoError(t, client.Start(t.Context()))
 	t.Cleanup(client.Stop)

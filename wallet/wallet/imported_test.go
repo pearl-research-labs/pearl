@@ -64,7 +64,7 @@ type countingChainClient struct {
 	sent []chainhash.Hash
 }
 
-func (c *countingChainClient) SendRawTransaction(tx *wire.MsgTx, _ bool) (*chainhash.Hash, error) {
+func (c *countingChainClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	hash := tx.TxHash()
 	c.sent = append(c.sent, hash)
 	return &hash, nil

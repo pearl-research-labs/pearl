@@ -327,7 +327,7 @@ func newChainTestWalletDB(t *testing.T, params *chaincfg.Params, chainClient cha
 // with rpcclient.ErrClientNotConnected.
 func unconnectedRPCClient(t *testing.T) *chain.RPCClient {
 	t.Helper()
-	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, "127.0.0.1:1", "user", "pass", nil, true, 0)
+	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, "127.0.0.1:1", "user", "pass", nil, true)
 	require.NoError(t, err)
 	return client
 }
@@ -347,7 +347,7 @@ func disconnectedRPCClient(t *testing.T) *chain.RPCClient {
 	}))
 
 	host := strings.TrimPrefix(server.URL, "http://")
-	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true, 1)
+	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true)
 	require.NoError(t, err)
 	require.NoError(t, client.Connect(1))
 	t.Cleanup(client.Stop)

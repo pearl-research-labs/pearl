@@ -2639,7 +2639,7 @@ func (w *Wallet) removeUnminedTx(tx *wire.MsgTx) {
 // backend keeps its existing RPC error handling.
 func (w *Wallet) publishTransaction(tx *wire.MsgTx, chainClient chain.Interface) (*chainhash.Hash, error) {
 	txid := tx.TxHash()
-	_, rpcErr := chainClient.SendRawTransaction(tx, false)
+	_, rpcErr := chainClient.SendRawTransaction(tx)
 	if rpcErr == nil {
 		return &txid, nil
 	}

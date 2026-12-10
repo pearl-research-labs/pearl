@@ -349,7 +349,7 @@ func connectedRPCClient(t *testing.T, handler http.Handler) *RPCClient {
 	t.Cleanup(server.Close)
 
 	host := strings.TrimPrefix(server.URL, "http://")
-	client, err := NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true, 1)
+	client, err := NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true)
 	require.NoError(t, err)
 	require.NoError(t, client.Connect(1))
 	t.Cleanup(client.Stop)
@@ -379,6 +379,8 @@ func TestRPCClientFilterBlocksAgainstServer(t *testing.T) {
 		return data
 	}
 	extTx := payTx(extScript, 42)
+	// b[0] has no entry, so the fake answers with empty data as pearld does for a block its filter index lacks. That
+	// the block is skipped unscanned pins a known bug: "no filter" is treated as "no match".
 	server := &fakePearld{
 		filters: map[chainhash.Hash][]byte{
 			b[1].Hash: {0, 0, 0},

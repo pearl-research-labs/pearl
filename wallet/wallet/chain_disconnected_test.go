@@ -30,7 +30,7 @@ func disconnectedRPCClient(t *testing.T) *chain.RPCClient {
 	}))
 
 	host := strings.TrimPrefix(server.URL, "http://")
-	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true, 1)
+	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true)
 	require.NoError(t, err)
 	require.NoError(t, client.Connect(1))
 	t.Cleanup(client.Stop)

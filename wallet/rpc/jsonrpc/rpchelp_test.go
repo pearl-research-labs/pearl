@@ -122,7 +122,7 @@ func observedRPCClient(t *testing.T) (*chain.RPCClient, *chainObserver, string) 
 	t.Cleanup(server.Close)
 
 	host := strings.TrimPrefix(server.URL, "http://")
-	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true, 0)
+	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true)
 	require.NoError(t, err)
 	t.Cleanup(client.Stop)
 	return client, obs, host

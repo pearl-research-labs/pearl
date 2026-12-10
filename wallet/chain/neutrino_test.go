@@ -75,7 +75,7 @@ func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 			nc := newMockNeutrinoClient()
 			nc.CS = &verdictChainService{mockChainService: &mockChainService{}, verdict: tt.verdict}
 
-			hash, err := nc.SendRawTransaction(wire.NewMsgTx(wire.TxVersion), false)
+			hash, err := nc.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
 			assert.Nil(t, hash)
 			assert.EqualError(t, err, tt.wantMsg)
 			if tt.wantErr == nil {

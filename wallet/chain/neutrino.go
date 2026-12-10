@@ -215,8 +215,7 @@ func (s *NeutrinoClient) IsCurrent() bool {
 // SendRawTransaction replicates the RPC client's SendRawTransaction command. A peer verdict of not relayed, already
 // in mempool or already confirmed wraps ErrTxNotRelayed, ErrTxAlreadyInMempool or ErrTxAlreadyConfirmed; any other
 // error is the chain service's own.
-func (s *NeutrinoClient) SendRawTransaction(tx *wire.MsgTx, allowHighFees bool) (
-	*chainhash.Hash, error) {
+func (s *NeutrinoClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	err := s.CS.SendTransaction(tx)
 	if err != nil {
 		return nil, mapSPVError(err)
@@ -617,67 +616,15 @@ func (s *NeutrinoClient) dispatchRescanFinished() {
 	}
 }
 
-// notificationHandler queues and dequeues notifications. There are currently
-// no bounds on the queue, so the dequeue channel should be read continually to
-// avoid running out of memory.
+// notificationHandler runs the client's notification queue, logging the errors the running rescan ends with, until
+// Stop is called, then closes the notification channel. There are no bounds on the queue, so the dequeue channel
+// should be read continually to avoid running out of memory.
 func (s *NeutrinoClient) notificationHandler() {
-	// TODO: Rather than leaving this as an unbounded queue for all types of
-	// notifications, try dropping ones where a later enqueued notification
-	// can fully invalidate one waiting to be processed.  For example,
-	// blockconnected notifications for greater block heights can remove the
-	// need to process earlier blockconnected notifications still waiting
-	// here.
-
-	var notifications []interface{}
-	enqueue := s.enqueueNotification
-	var dequeue chan interface{}
-	var next interface{}
-out:
-	for {
+	runNotificationQueue(s.enqueueNotification, s.dequeueNotification, s.quit, func() <-chan error {
 		s.clientMtx.Lock()
-		rescanErr := s.rescanErr
-		s.clientMtx.Unlock()
-		select {
-		case n, ok := <-enqueue:
-			if !ok {
-				// If no notifications are queued for handling,
-				// the queue is finished.
-				if len(notifications) == 0 {
-					break out
-				}
-				// nil channel so no more reads can occur.
-				enqueue = nil
-				continue
-			}
-			if len(notifications) == 0 {
-				next = n
-				dequeue = s.dequeueNotification
-			}
-			notifications = append(notifications, n)
-
-		case dequeue <- next:
-			notifications[0] = nil
-			notifications = notifications[1:]
-			if len(notifications) != 0 {
-				next = notifications[0]
-			} else {
-				// If no more notifications can be enqueued, the
-				// queue is finished.
-				if enqueue == nil {
-					break out
-				}
-				dequeue = nil
-			}
-
-		case err := <-rescanErr:
-			if err != nil {
-				log.Errorf("Neutrino rescan ended with error: %s", err)
-			}
-
-		case <-s.quit:
-			break out
-		}
-	}
+		defer s.clientMtx.Unlock()
+		return s.rescanErr
+	})
 
 	s.Stop()
 	close(s.dequeueNotification)
