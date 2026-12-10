@@ -270,7 +270,11 @@ func (w *Wallet) disconnectBlock(dbtx walletdb.ReadWriteTx, b wtxmgr.BlockMeta) 
 			}
 			bs.Hash = *hash
 
-			client := w.ChainClient()
+			// Stop clears the chain client while this handler can still be running.
+			client, err := w.requireChainClient()
+			if err != nil {
+				return err
+			}
 			header, err := client.GetBlockHeader(hash)
 			if err != nil {
 				return err
