@@ -267,9 +267,19 @@ func TestFilterFromNBytes(t *testing.T) {
 	t.Run("too short", func(t *testing.T) {
 		t.Parallel()
 
-		for _, data := range [][]byte{nil, {}, emptyBytes, {3, 1, 2}} {
+		for _, data := range [][]byte{emptyBytes, {3, 1, 2}} {
 			filter, err := filterFromNBytes(data)
 			require.NoError(t, err)
+			require.Nil(t, filter)
+		}
+	})
+
+	t.Run("no data", func(t *testing.T) {
+		t.Parallel()
+
+		for _, data := range [][]byte{nil, {}} {
+			filter, err := filterFromNBytes(data)
+			require.ErrorIs(t, err, errNoFilter)
 			require.Nil(t, filter)
 		}
 	})

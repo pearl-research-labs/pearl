@@ -211,14 +211,21 @@ func (c *RPCClient) FilterBlocks(
 	return filterBlocks(c.chainParams, req, fetchFilter, c.GetBlock)
 }
 
-// filterFromNBytes deserializes a regular compact filter as pearld serves it. Data too short to hold a filter yields
-// a nil filter and no error, so the block is skipped.
+// filterFromNBytes deserializes a regular compact filter as pearld serves it. pearld answers with no data at all for a
+// block its filter index lacks, such as one that has left its best chain, which is an error: skipping the block could
+// miss a transaction. Other data too short to hold a filter yields a nil filter and no error, so the block is skipped.
 func filterFromNBytes(data []byte) (*gcs.Filter, error) {
+	if len(data) == 0 {
+		return nil, errNoFilter
+	}
 	if len(data) < 4 {
 		return nil, nil
 	}
 	return gcs.FromNBytes(builder.DefaultP, builder.DefaultM, data)
 }
+
+// errNoFilter is returned by the pearld client's FilterBlocks for a block pearld has no filter for.
+var errNoFilter = errors.New("pearld has no filter for the block")
 
 // parseBlock parses a btcws definition of the block a tx is mined it to the
 // Block structure of the wtxmgr package, and the block index.  This is done

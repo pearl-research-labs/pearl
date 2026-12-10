@@ -308,7 +308,8 @@ func (f *fakePearld) answer(_ int, request btcjson.Request) *btcjson.Response {
 
 // TestRPCClientFilterBlocksAgainstServer drives the pearld client's FilterBlocks over a real connection: filter data
 // too short to decode, a filter without entries and a filter without a match skip their blocks, a matching block with
-// nothing relevant is fetched and passed over, and the first relevant block is returned.
+// nothing relevant is fetched and passed over, and the first relevant block is returned.  A block pearld has no
+// filter for fails the request.
 func TestRPCClientFilterBlocksAgainstServer(t *testing.T) {
 	t.Parallel()
 
@@ -328,10 +329,9 @@ func TestRPCClientFilterBlocksAgainstServer(t *testing.T) {
 		return data
 	}
 	extTx := payTx(extScript, 42)
-	// b[0] has no entry, so the fake answers with empty data as pearld does for a block its filter index lacks. That
-	// the block is skipped unscanned pins a known bug: "no filter" is treated as "no match".
 	server := &fakePearld{
 		filters: map[chainhash.Hash][]byte{
+			b[0].Hash: {0},
 			b[1].Hash: {0, 0, 0},
 			b[2].Hash: {0, 0, 0, 0},
 			b[3].Hash: nBytes(b[3].Hash, otherScript),
@@ -365,6 +365,12 @@ func TestRPCClientFilterBlocksAgainstServer(t *testing.T) {
 		}
 	}
 	require.Equal(t, want, server.requests())
+
+	// Without an entry the fake answers with empty data, as pearld does for a block its filter index lacks.
+	delete(server.filters, b[0].Hash)
+	resp, err = connectedRPCClient(t, server.answer).FilterBlocks(req)
+	require.ErrorIs(t, err, errNoFilter)
+	require.Nil(t, resp)
 }
 
 // TestRPCClientFilterBlocksMalformedFilter checks that the pearld client fails on filter data it cannot decode,
