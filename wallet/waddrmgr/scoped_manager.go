@@ -509,12 +509,26 @@ func (s *ScopedKeyManager) loadAddress(ns walletdb.ReadBucket, address btcutil.A
 	return s.chainAddressRowToManaged(ns, row)
 }
 
+// isTaproot reports whether address is a taproot address, as every address of the manager is. An address row is keyed
+// by the 32-byte witness program alone, so the address type is checked before a row is looked up.
+func isTaproot(address btcutil.Address) bool {
+	_, ok := address.(*btcutil.AddressTaproot)
+	return ok
+}
+
+// errNotTaproot is the error of a lookup of an address that is not a taproot address.
+var errNotTaproot = managerError(ErrAddressNotFound, "address not found", nil)
+
 // Address returns a managed address given the passed address if it is known to
 // the address manager.  A managed address differs from the passed address in
 // that it also potentially contains extra information needed to sign
 // transactions such as the associated private key.
 func (s *ScopedKeyManager) Address(ns walletdb.ReadBucket,
 	address btcutil.Address) (ManagedAddress, error) {
+
+	if !isTaproot(address) {
+		return nil, errNotTaproot
+	}
 
 	// Return the address from cache if it's available.
 	//
@@ -538,6 +552,9 @@ func (s *ScopedKeyManager) Address(ns walletdb.ReadBucket,
 func (s *ScopedKeyManager) AddrAccount(ns walletdb.ReadBucket,
 	address btcutil.Address) (uint32, error) {
 
+	if !isTaproot(address) {
+		return 0, errNotTaproot
+	}
 	account, err := fetchAddrAccount(ns, &s.scope, address.ScriptAddress())
 	if err != nil {
 		return 0, maybeConvertDbError(err)
