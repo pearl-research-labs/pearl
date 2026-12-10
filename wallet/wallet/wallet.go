@@ -1842,6 +1842,17 @@ func (w *Wallet) ListSinceBlock(start, end int32) ([]btcjson.ListTransactionsRes
 	return entries, syncBlock, err
 }
 
+// storedSyncHeight returns the height the wallet is synced to as dbtx holds it, which is the height the transactions
+// read through dbtx were recorded at. The manager's in-memory height moves only once a write transaction has
+// committed, so it need not be the height dbtx holds.
+func storedSyncHeight(dbtx walletdb.ReadTx) (int32, error) {
+	syncedTo, err := waddrmgr.FetchSyncedTo(dbtx.ReadBucket(waddrmgrNamespaceKey))
+	if err != nil {
+		return 0, err
+	}
+	return syncedTo.Height, nil
+}
+
 // BlockHeight returns the height of the block with the given hash in the wallet's best chain. The genesis block is at
 // height 0. The wallet stores the hashes of its most recent waddrmgr.MaxReorgDepth blocks, and these are searched
 // first, from the sync height down. A hash that is not among them is looked up through a connected chain backend,
@@ -1856,9 +1867,14 @@ func (w *Wallet) BlockHeight(hash *chainhash.Hash) (int32, error) {
 	}
 
 	// lowest ends at the lowest height of the stored hashes that run without a gap down from the sync height.
-	height, lowest := int32(-1), w.Manager.SyncedTo().Height+1
+	height, lowest := int32(-1), int32(0)
 	zeroHeights := make(map[int32]bool)
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		synced, err := storedSyncHeight(tx)
+		if err != nil {
+			return err
+		}
+		lowest = synced + 1
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		for h := lowest - 1; h >= 0; h-- {
 			stored, err := w.Manager.BlockHash(ns, h)
@@ -1955,7 +1971,10 @@ func (w *Wallet) TxDetails(txHash *chainhash.Hash) (*wtxmgr.TxDetails, error) {
 func (w *Wallet) ListTransactions(from, count int) ([]btcjson.ListTransactionsResult, error) {
 	entries := []btcjson.ListTransactionsResult{}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		syncHeight := w.Manager.SyncedTo().Height
+		syncHeight, err := storedSyncHeight(tx)
+		if err != nil {
+			return err
+		}
 		skipped, listed := 0, 0
 		for details, err := range w.newestFirst(tx.ReadBucket(wtxmgrNamespaceKey)) {
 			if err != nil {
@@ -1988,7 +2007,10 @@ func (w *Wallet) ListAddressTransactions(scriptAddrs map[string]struct{}) ([]btc
 	entries := []btcjson.ListTransactionsResult{}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
-		syncHeight := w.Manager.SyncedTo().Height
+		syncHeight, err := storedSyncHeight(tx)
+		if err != nil {
+			return err
+		}
 		return w.TxStore.RangeTransactions(txmgrNs, 0, -1, func(details []wtxmgr.TxDetails) (bool, error) {
 			for i := range details {
 				if !w.paysAnyOf(&details[i], scriptAddrs) {
@@ -2024,7 +2046,10 @@ func (w *Wallet) paysAnyOf(details *wtxmgr.TxDetails, scriptAddrs map[string]str
 func (w *Wallet) ListAllTransactions() ([]btcjson.ListTransactionsResult, error) {
 	entries := []btcjson.ListTransactionsResult{}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		syncHeight := w.Manager.SyncedTo().Height
+		syncHeight, err := storedSyncHeight(tx)
+		if err != nil {
+			return err
+		}
 		for details, err := range w.newestFirst(tx.ReadBucket(wtxmgrNamespaceKey)) {
 			if err != nil {
 				return err
@@ -2416,7 +2441,10 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 
-		syncBlock := w.Manager.SyncedTo()
+		synced, err := storedSyncHeight(tx)
+		if err != nil {
+			return err
+		}
 
 		var (
 			addrStr    = addr.EncodeAddress()
@@ -2424,7 +2452,7 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 		)
 
 		if minConf > 0 {
-			stopHeight = syncBlock.Height - minConf + 1
+			stopHeight = synced - minConf + 1
 			// No block has minConf confirmations. A negative stop height would range over every transaction.
 			if stopHeight < 0 {
 				return nil

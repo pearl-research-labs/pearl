@@ -400,8 +400,8 @@ func TestV115ListSinceBlockAfterReorg(t *testing.T) {
 	client.ntfns <- chain.BlockDisconnected(block(*tip, 114))
 	client.ntfns <- chain.BlockConnected(block(branch114, 114))
 	client.ntfns <- chain.BlockConnected(block(branch115, 115))
-	// The manager's sync state changes before the database transaction that stores the hash commits, so wait for
-	// listsinceblock itself to answer with the new tip.
+	// The notifications are handled on another goroutine, so wait for listsinceblock itself to answer with the new
+	// tip.
 	require.Eventually(t, func() bool {
 		resp, rpcErr := callHandler(t, w, "listsinceblock")
 		return rpcErr == nil && resp.(btcjson.ListSinceBlockResult).LastBlock == branch115.String()
