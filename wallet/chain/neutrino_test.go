@@ -1,6 +1,7 @@
 package chain
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -118,6 +119,113 @@ func TestNeutrinoClientGetBlockHeight(t *testing.T) {
 
 	_, err = nc.GetBlockHeight(&chainhash.Hash{2})
 	require.ErrorIs(t, err, errNotImplemented)
+}
+
+// syncChainService is a mockChainService with set sync state. A set error fails the lookup it names.
+type syncChainService struct {
+	*mockChainService
+
+	headerHeight, filterHeight, peerHeight, connections int32
+	current                                             bool
+	bestBlockErr, headerErr, filterErr                  error
+}
+
+func (m *syncChainService) BestBlock() (*headerfs.BlockStamp, error) {
+	if m.bestBlockErr != nil {
+		return nil, m.bestBlockErr
+	}
+	return &headerfs.BlockStamp{Height: m.headerHeight, Hash: chainhash.Hash{byte(m.headerHeight)}}, nil
+}
+
+func (m *syncChainService) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	if height != int64(m.headerHeight) {
+		return nil, errNotImplemented
+	}
+	return &chainhash.Hash{byte(height)}, nil
+}
+
+func (m *syncChainService) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHeader, error) {
+	if *hash != (chainhash.Hash{byte(m.headerHeight)}) {
+		return nil, errNotImplemented
+	}
+	return &wire.BlockHeader{Version: m.headerHeight}, nil
+}
+
+func (m *syncChainService) BlockHeaderTipHeight() (int32, error)  { return m.headerHeight, m.headerErr }
+func (m *syncChainService) FilterHeaderTipHeight() (int32, error) { return m.filterHeight, m.filterErr }
+func (m *syncChainService) BestPeerHeight() int32                 { return m.peerHeight }
+func (m *syncChainService) ConnectedCount() int32                 { return m.connections }
+func (m *syncChainService) IsCurrent() bool                       { return m.current }
+
+// TestNeutrinoClientChainQueries pins that the SPV client's tip, sync, hash, header and currency queries answer with
+// the chain service's values, and with its error where the service fails.
+func TestNeutrinoClientChainQueries(t *testing.T) {
+	t.Parallel()
+
+	newClient := func(cs *syncChainService) *NeutrinoClient {
+		cs.mockChainService = &mockChainService{}
+		nc := newMockNeutrinoClient()
+		nc.CS = cs
+		return nc
+	}
+
+	t.Run("answers", func(t *testing.T) {
+		t.Parallel()
+
+		nc := newClient(&syncChainService{
+			headerHeight: 9, filterHeight: 8, peerHeight: 11, connections: 3, current: true,
+		})
+
+		hash, height, err := nc.GetBestBlock()
+		require.NoError(t, err)
+		require.Equal(t, chainhash.Hash{9}, *hash)
+		require.Equal(t, int32(9), height)
+
+		progress, err := nc.SyncProgress()
+		require.NoError(t, err)
+		require.Equal(t, &SyncProgress{HeaderHeight: 9, FilterHeaderHeight: 8, BestPeerHeight: 11, Connections: 3},
+			progress)
+
+		hash, err = nc.GetBlockHash(9)
+		require.NoError(t, err)
+		require.Equal(t, chainhash.Hash{9}, *hash)
+		_, err = nc.GetBlockHash(10)
+		require.ErrorIs(t, err, errNotImplemented)
+
+		header, err := nc.GetBlockHeader(&chainhash.Hash{9})
+		require.NoError(t, err)
+		require.Equal(t, int32(9), header.Version)
+		_, err = nc.GetBlockHeader(&chainhash.Hash{10})
+		require.ErrorIs(t, err, errNotImplemented)
+
+		require.True(t, nc.IsCurrent())
+		require.False(t, newClient(&syncChainService{}).IsCurrent())
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		t.Parallel()
+
+		errBest, errHeader, errFilter := errors.New("best"), errors.New("header"), errors.New("filter")
+
+		hash, height, err := newClient(&syncChainService{headerHeight: 9, bestBlockErr: errBest}).GetBestBlock()
+		require.ErrorIs(t, err, errBest)
+		require.Nil(t, hash)
+		require.Zero(t, height)
+
+		for _, cs := range []*syncChainService{
+			{headerErr: errHeader},
+			{headerErr: errHeader, filterErr: errFilter},
+			{filterErr: errFilter},
+		} {
+			want := cs.headerErr
+			if want == nil {
+				want = cs.filterErr
+			}
+			progress, err := newClient(cs).SyncProgress()
+			require.ErrorIs(t, err, want)
+			require.Nil(t, progress)
+		}
+	})
 }
 
 // TestNeutrinoClientSequentialStartStop ensures that the client

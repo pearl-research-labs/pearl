@@ -7,11 +7,9 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs"
-	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
-	"github.com/pearl-research-labs/pearl/spv/banman"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
 )
 
@@ -107,54 +105,6 @@ func (m *mockChainService) GetCFilter(chainhash.Hash,
 	wire.FilterType, ...neutrino.QueryOption) (*gcs.Filter, error) {
 
 	return nil, errNotImplemented
-}
-
-func (m *mockChainService) GetUtxo(
-	_ ...neutrino.RescanOption) (*neutrino.SpendReport, error) {
-
-	return nil, errNotImplemented
-}
-
-func (m *mockChainService) BanPeer(string, banman.Reason) error {
-	return errNotImplemented
-}
-
-func (m *mockChainService) IsBanned(addr string) bool {
-	panic(errNotImplemented)
-}
-
-func (m *mockChainService) AddPeer(*neutrino.ServerPeer) {
-	panic(errNotImplemented)
-}
-
-func (m *mockChainService) AddBytesSent(uint64) {
-	panic(errNotImplemented)
-}
-
-func (m *mockChainService) AddBytesReceived(uint64) {
-	panic(errNotImplemented)
-}
-
-func (m *mockChainService) NetTotals() (uint64, uint64) {
-	panic(errNotImplemented)
-}
-
-func (m *mockChainService) UpdatePeerHeights(*chainhash.Hash,
-	int32, *neutrino.ServerPeer,
-) {
-	panic(errNotImplemented)
-}
-
-func (m *mockChainService) ChainParams() chaincfg.Params {
-	panic(errNotImplemented)
-}
-
-func (m *mockChainService) Stop() error {
-	panic(errNotImplemented)
-}
-
-func (m *mockChainService) PeerByAddr(string) *neutrino.ServerPeer {
-	panic(errNotImplemented)
 }
 
 func (m *mockChainService) BestPeerHeight() int32 {
