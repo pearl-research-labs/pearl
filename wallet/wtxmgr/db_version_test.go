@@ -26,28 +26,20 @@ func TestStoreVersion(t *testing.T) {
 			version: []byte{0, 0, 0, 1},
 		},
 		{
-			name: "version missing",
-			wantErr: Error{
-				Code: ErrNoExists,
-				Desc: "no transaction store exists in namespace",
-			},
+			name:    "version missing",
+			wantErr: storeError(ErrNoExists, "no transaction store exists in namespace", nil),
 		},
 		{
 			name:    "version 0",
 			version: []byte{0, 0, 0, 0},
-			wantErr: Error{
-				Code: ErrNeedsUpgrade,
-				Desc: "a database upgrade is required to upgrade wtxmgr from recorded version 0 to the latest " +
-					"version 1",
-			},
+			wantErr: storeError(ErrNeedsUpgrade, "a database upgrade is required to upgrade wtxmgr from recorded "+
+				"version 0 to the latest version 1", nil),
 		},
 		{
 			name:    "version 2",
 			version: []byte{0, 0, 0, 2},
-			wantErr: Error{
-				Code: ErrUnknownVersion,
-				Desc: "version recorded version 2 is newer that latest understood version 1",
-			},
+			wantErr: storeError(ErrUnknownVersion, "version recorded version 2 is newer that latest understood "+
+				"version 1", nil),
 		},
 	}
 

@@ -370,8 +370,7 @@ func (s *Store) insertMinedTx(ns walletdb.ReadWriteBucket, rec *TxRecord,
 // inserted into the store.
 func (s *Store) AddCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *BlockMeta, index uint32, change bool) error {
 	if int(index) >= len(rec.MsgTx.TxOut) {
-		str := "transaction output does not exist"
-		return storeError(ErrInput, str, nil)
+		return errors.New("transaction output does not exist")
 	}
 
 	txOutAmt := btcutil.Amount(rec.MsgTx.TxOut[index].Value)
@@ -733,12 +732,11 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 		if err != nil {
 			// Check if it's already a storeError, otherwise wrap
 			// it.
-			if _, ok := err.(Error); ok {
+			if _, ok := err.(kindError); ok {
 				return nil, err
 			}
 
-			str := "failed iterating unspent bucket"
-			return nil, storeError(ErrDatabase, str, err)
+			return nil, fmt.Errorf("failed iterating unspent bucket: %w", err)
 		}
 	}
 
@@ -807,11 +805,10 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 		if err != nil {
 			// Check if it's already a storeError, otherwise wrap
 			// it.
-			if _, ok := err.(Error); ok {
+			if _, ok := err.(kindError); ok {
 				return nil, err
 			}
-			str := "failed iterating unmined credits bucket"
-			return nil, storeError(ErrDatabase, str, err)
+			return nil, fmt.Errorf("failed iterating unmined credits bucket: %w", err)
 		}
 	}
 
@@ -877,11 +874,10 @@ func (s *Store) Balance(ns walletdb.ReadBucket, minConf int32, syncHeight int32)
 		return nil
 	})
 	if err != nil {
-		if _, ok := err.(Error); ok {
+		if _, ok := err.(kindError); ok {
 			return 0, err
 		}
-		str := "failed iterating unspent outputs"
-		return 0, storeError(ErrDatabase, str, err)
+		return 0, fmt.Errorf("failed iterating unspent outputs: %w", err)
 	}
 
 	// Decrement the balance for any unspent credit with less than
@@ -961,11 +957,10 @@ func (s *Store) Balance(ns walletdb.ReadBucket, minConf int32, syncHeight int32)
 			return nil
 		})
 		if err != nil {
-			if _, ok := err.(Error); ok {
+			if _, ok := err.(kindError); ok {
 				return 0, err
 			}
-			str := "failed to iterate over unmined credits bucket"
-			return 0, storeError(ErrDatabase, str, err)
+			return 0, fmt.Errorf("failed to iterate over unmined credits bucket: %w", err)
 		}
 	}
 

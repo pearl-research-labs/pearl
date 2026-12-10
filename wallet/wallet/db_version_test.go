@@ -26,6 +26,14 @@ var (
 	txStoreVersion1 = []byte{0, 0, 0, 1}
 )
 
+// txStoreError is an expected transaction store error: errors.Is matches kind, and the text is text.
+type txStoreError struct {
+	kind error
+	text string
+}
+
+func (e txStoreError) Error() string { return e.text }
+
 // storedVersions returns the raw version values of the address manager and the transaction store in the wallet
 // database at dbPath, nil for a value that is not stored.
 func storedVersions(t *testing.T, dbPath string) ([]byte, []byte) {
@@ -137,29 +145,21 @@ func TestOpenStoredVersions(t *testing.T) {
 		{
 			name:    "transaction store version missing",
 			addrVer: addrMgrVersion1,
-			wantErr: wtxmgr.Error{
-				Code: wtxmgr.ErrNoExists,
-				Desc: "no transaction store exists in namespace",
-			},
+			wantErr: txStoreError{wtxmgr.ErrNoExists, "no transaction store exists in namespace"},
 		},
 		{
 			name:    "transaction store version 0",
 			addrVer: addrMgrVersion1,
 			txVer:   []byte{0, 0, 0, 0},
-			wantErr: wtxmgr.Error{
-				Code: wtxmgr.ErrNeedsUpgrade,
-				Desc: "a database upgrade is required to upgrade wtxmgr from recorded version 0 to the latest " +
-					"version 1",
-			},
+			wantErr: txStoreError{wtxmgr.ErrNeedsUpgrade, "a database upgrade is required to upgrade wtxmgr from " +
+				"recorded version 0 to the latest version 1"},
 		},
 		{
 			name:    "transaction store version 2",
 			addrVer: addrMgrVersion1,
 			txVer:   []byte{0, 0, 0, 2},
-			wantErr: wtxmgr.Error{
-				Code: wtxmgr.ErrUnknownVersion,
-				Desc: "version recorded version 2 is newer that latest understood version 1",
-			},
+			wantErr: txStoreError{wtxmgr.ErrUnknownVersion, "version recorded version 2 is newer that latest " +
+				"understood version 1"},
 		},
 		{
 			name:    "both version 2",
@@ -196,11 +196,9 @@ func TestOpenStoredVersions(t *testing.T) {
 				require.Equal(t, want, got)
 				require.Equal(t, want.Error(), err.Error())
 
-			case wtxmgr.Error:
-				var got wtxmgr.Error
-				require.True(t, errors.As(err, &got), "%T: %v", err, err)
-				require.Equal(t, want, got)
-				require.Equal(t, want.Error(), err.Error())
+			case txStoreError:
+				require.ErrorIs(t, err, want.kind)
+				require.EqualError(t, err, want.text)
 			}
 
 			addrVer, txVer := storedVersions(t, dbPath)

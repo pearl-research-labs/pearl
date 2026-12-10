@@ -197,7 +197,7 @@ func (w *spenderWorld) corruptUnmined(t *testing.T, s *scanTestStore, name strin
 	})
 }
 
-var errShortUnmined = Error{Code: ErrData, Desc: "t: short read (expected 8 bytes, read 3)"}
+var errShortUnmined = storeError(ErrData, "t: short read (expected 8 bytes, read 3)", nil)
 
 // spenderCase is one removal: the store is built from setup, act runs in one database transaction, and the store
 // must then hold the same bytes as a store built from want.

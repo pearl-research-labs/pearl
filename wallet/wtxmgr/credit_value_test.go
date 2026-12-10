@@ -159,7 +159,7 @@ func TestSpendCorruptCredit(t *testing.T) {
 			err = walletdb.Update(s.db, func(dbtx walletdb.ReadWriteTx) error {
 				return s.store.InsertTx(dbtx.ReadWriteBucket(namespaceKey), rec, &s.sBlock)
 			})
-			require.Equal(t, Error{Code: ErrData, Desc: tc.want}, err)
+			require.Equal(t, storeError(ErrData, tc.want, nil), err)
 
 			s.view(t, func(ns walletdb.ReadBucket) {
 				require.Equal(t, before, bucketEntries(t, ns, bucketCredits, nil))
@@ -202,7 +202,7 @@ func TestRollbackCorruptSpentCredit(t *testing.T) {
 				return s.store.Rollback(dbtx.ReadWriteBucket(namespaceKey), s.sBlock.Height)
 			})
 			if tc.want != "" {
-				require.Equal(t, Error{Code: ErrData, Desc: tc.want}, err)
+				require.Equal(t, storeError(ErrData, tc.want, nil), err)
 				return
 			}
 			require.NoError(t, err)

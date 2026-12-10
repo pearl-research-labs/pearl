@@ -591,7 +591,7 @@ func TestTxDetailsMalformedRecords(t *testing.T) {
 				require.NoError(t, tc.write(ns, &rec.Hash))
 			})
 
-			wantErr := Error{Code: ErrData, Desc: tc.want}
+			wantErr := storeError(ErrData, tc.want, nil)
 			s.view(t, func(ns walletdb.ReadBucket) {
 				d, err := s.store.TxDetails(ns, &rec.Hash)
 				require.Equal(t, wantErr, err, "TxDetails")
