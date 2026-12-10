@@ -5,9 +5,14 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"charm.land/lipgloss/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Log lines carry remote-controlled strings (peer user agents), so the viewer
@@ -39,4 +44,36 @@ func TestColorizeLogLineSanitizes(t *testing.T) {
 	out := colorizeLogLine("[INF] peer (\x1b]0;spoofed\x07)")
 	assert.NotContains(t, out, "\x1b]0;", "OSC sequence must not survive")
 	assert.Contains(t, out, "spoofed", "text content is kept visible")
+}
+
+// In accessible mode the Enter that stops "Follow live" comes through the same reader as the menu answers. With the
+// answers piped in together, that reader has already taken the Enter from standard input, so reading it again from
+// standard input would wait for a line that never comes. The input stays open, as a script's does while it runs.
+func TestFollowLogStopsOnPipedEnter(t *testing.T) {
+	t.Setenv("ACCESSIBLE", "1")
+	cfg := configWithWalletDB(t)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfg.logFilePath()), 0o700))
+	require.NoError(t, os.WriteFile(cfg.logFilePath(), []byte("line\n"), 0o600))
+
+	in, inW, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = in.Close(); _ = inW.Close() })
+	_, err = inW.WriteString("3\n\n5\n") // Follow live, Enter to stop, Back
+	require.NoError(t, err)
+	out, err := os.Create(filepath.Join(t.TempDir(), "out"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = out.Close() })
+
+	oldIn, oldOut, oldWriter := os.Stdin, os.Stdout, lipgloss.Writer.Forward
+	os.Stdin, os.Stdout, lipgloss.Writer.Forward = in, out, out
+	t.Cleanup(func() { os.Stdin, os.Stdout, lipgloss.Writer.Forward = oldIn, oldOut, oldWriter })
+
+	done := make(chan error, 1)
+	go func() { done <- logsScreen(cfg) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "still following the log after the piped Enter")
+	}
 }

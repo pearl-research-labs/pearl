@@ -122,10 +122,14 @@ func followLog(path string) {
 
 	lipgloss.Println(th.subtle.Render("Following " + path + " — press enter to stop."))
 
+	// In accessible mode the Enter comes through the reader the prompts share, which may already hold it.
+	var input io.Reader = os.Stdin
+	if accessibleMode() {
+		input = accessibleInput()
+	}
 	stop := make(chan struct{})
 	go func() {
-		reader := bufio.NewReader(os.Stdin)
-		_, _ = reader.ReadString('\n')
+		_, _ = bufio.NewReader(input).ReadString('\n')
 		close(stop)
 	}()
 
