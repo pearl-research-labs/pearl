@@ -104,7 +104,8 @@ func (c *RPCClient) SyncProgress() (*SyncProgress, error) {
 
 // Start establishes a client connection with the remote server, retrying with a growing backoff (at most one minute)
 // until it succeeds, so it blocks for as long as the server cannot be reached. Once connected, it checks that the
-// server runs on the client's network and starts the goroutine that queues the notifications the server sends.
+// server runs on the client's network and starts the goroutine that queues the notifications the server sends. When
+// the check fails the client is stopped, so it does not reconnect, and it cannot be started again.
 func (c *RPCClient) Start(_ context.Context) error {
 	err := c.Connect(0)
 	if err != nil {
@@ -114,11 +115,11 @@ func (c *RPCClient) Start(_ context.Context) error {
 	// Verify that the server is running on the expected network.
 	net, err := c.GetCurrentNet()
 	if err != nil {
-		c.Disconnect()
+		c.Stop()
 		return err
 	}
 	if net != c.chainParams.Net {
-		c.Disconnect()
+		c.Stop()
 		return errors.New("mismatched networks")
 	}
 

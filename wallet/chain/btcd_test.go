@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -317,4 +318,47 @@ func TestRPCClientRescanAfterReconnect(t *testing.T) {
 	case <-time.After(maxDur):
 		require.FailNowf(t, "stop stuck", "Stop did not return within %v", maxDur)
 	}
+}
+
+// TestRPCClientStartMismatchedNetworkStops checks that a client whose Start failed on the network check holds no
+// connection afterwards: it is stopped rather than disconnected, so its automatic reconnect does not dial pearld again.
+func TestRPCClientStartMismatchedNetworkStops(t *testing.T) {
+	t.Parallel()
+
+	var conns, open atomic.Int32
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conns.Add(1)
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		open.Add(1)
+		defer open.Add(-1)
+		defer conn.Close()
+		for {
+			var request btcjson.Request
+			if err := conn.ReadJSON(&request); err != nil {
+				return
+			}
+			response := answerNet(chaincfg.MainNetParams.Net)(1, request)
+			response.ID = &request.ID
+			if err := conn.WriteJSON(response); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
+		nil, true)
+	require.NoError(t, err)
+	require.EqualError(t, client.Start(t.Context()), "mismatched networks")
+
+	require.Eventually(t, func() bool { return open.Load() == 0 }, 5*time.Second, 10*time.Millisecond,
+		"the connection stayed open")
+	time.Sleep(500 * time.Millisecond)
+	require.Equal(t, int32(1), conns.Load(), "the client dialed pearld again")
+	require.Equal(t, int32(0), open.Load())
+	client.Stop()
 }

@@ -167,7 +167,7 @@ func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader, w *w
 			var neutrinoClient *chain.NeutrinoClient
 			neutrinoClient, stopSPV, err = newSPVChainClient(networkDir(cfg.AppDataDir.Value, activeNet.Params))
 			if err != nil {
-				time.Sleep(spvRetryDelay)
+				time.Sleep(retryDelay)
 				continue
 			}
 			chainClient = neutrinoClient
@@ -179,6 +179,7 @@ func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader, w *w
 			chainClient, err = startChainRPC(certs)
 			if err != nil {
 				log.Errorf("Unable to open connection to consensus RPC server: %v", err)
+				time.Sleep(retryDelay)
 				continue
 			}
 		}
@@ -213,8 +214,9 @@ func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader, w *w
 	}
 }
 
-// spvRetryDelay is how long rpcClientConnectLoop waits before it tries again to create the SPV chain service.
-const spvRetryDelay = 5 * time.Second
+// retryDelay is how long rpcClientConnectLoop waits before it tries again to create the SPV chain service or to start
+// the pearld client.
+const retryDelay = 5 * time.Second
 
 // newSPVChainClient opens neutrino.db in netDir and creates the SPV chain service on it.  It returns a chain client
 // for the service and the function that stops the service and then closes the database, to be called once the
