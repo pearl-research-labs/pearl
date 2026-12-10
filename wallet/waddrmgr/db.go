@@ -619,6 +619,10 @@ func deserializeAccountRow(accountID []byte, serializedAccount []byte) (*dbAccou
 	row := dbAccountRow{}
 	row.acctType = accountType(serializedAccount[0])
 	rdlen := binary.LittleEndian.Uint32(serializedAccount[1:5])
+	if uint64(rdlen) > uint64(len(serializedAccount)-5) {
+		str := fmt.Sprintf("malformed serialized account for key %x", accountID)
+		return nil, managerError(ErrDatabase, str, nil)
+	}
 	row.rawData = make([]byte, rdlen)
 	copy(row.rawData, serializedAccount[5:5+rdlen])
 
@@ -662,12 +666,29 @@ func deserializeDefaultAccountRow(accountID []byte, row *dbAccountRow) (*dbDefau
 		dbAccountRow: *row,
 	}
 
+	// fits reports whether the fixed fields and variable fields of the given lengths fit in the raw data.
+	fits := func(lens ...uint32) bool {
+		total := uint64(20)
+		for _, l := range lens {
+			total += uint64(l)
+		}
+		return total <= uint64(len(row.rawData))
+	}
+
 	pubLen := binary.LittleEndian.Uint32(row.rawData[0:4])
+	if !fits(pubLen) {
+		str := fmt.Sprintf("malformed serialized bip0044 account for key %x", accountID)
+		return nil, managerError(ErrDatabase, str, nil)
+	}
 	retRow.pubKeyEncrypted = make([]byte, pubLen)
 	copy(retRow.pubKeyEncrypted, row.rawData[4:4+pubLen])
 	offset := 4 + pubLen
 	privLen := binary.LittleEndian.Uint32(row.rawData[offset : offset+4])
 	offset += 4
+	if !fits(pubLen, privLen) {
+		str := fmt.Sprintf("malformed serialized bip0044 account for key %x", accountID)
+		return nil, managerError(ErrDatabase, str, nil)
+	}
 	retRow.privKeyEncrypted = make([]byte, privLen)
 	copy(retRow.privKeyEncrypted, row.rawData[offset:offset+privLen])
 	offset += privLen
@@ -677,6 +698,10 @@ func deserializeDefaultAccountRow(accountID []byte, row *dbAccountRow) (*dbDefau
 	offset += 4
 	nameLen := binary.LittleEndian.Uint32(row.rawData[offset : offset+4])
 	offset += 4
+	if !fits(pubLen, privLen, nameLen) {
+		str := fmt.Sprintf("malformed serialized bip0044 account for key %x", accountID)
+		return nil, managerError(ErrDatabase, str, nil)
+	}
 	retRow.name = string(row.rawData[offset : offset+nameLen])
 
 	return &retRow, nil
@@ -899,6 +924,10 @@ func fetchAccountName(ns walletdb.ReadBucket, scope *KeyScope,
 		return "", managerError(ErrAccountNotFound, str, nil)
 	}
 
+	if len(val) < 4 || uint64(binary.LittleEndian.Uint32(val[0:4])) > uint64(len(val)-4) {
+		str := fmt.Sprintf("malformed account name stored for account %d", account)
+		return "", managerError(ErrDatabase, str, nil)
+	}
 	offset := uint32(0)
 	nameLen := binary.LittleEndian.Uint32(val[offset : offset+4])
 	offset += 4
@@ -1192,6 +1221,9 @@ func deserializeAddressRow(serializedAddress []byte) (*dbAddressRow, error) {
 	row.addTime = binary.LittleEndian.Uint64(serializedAddress[5:13])
 	row.syncStatus = syncStatus(serializedAddress[13])
 	rdlen := binary.LittleEndian.Uint32(serializedAddress[14:18])
+	if uint64(rdlen) > uint64(len(serializedAddress)-18) {
+		return nil, managerError(ErrDatabase, "malformed serialized address", nil)
+	}
 	row.rawData = make([]byte, rdlen)
 	copy(row.rawData, serializedAddress[18:18+rdlen])
 
