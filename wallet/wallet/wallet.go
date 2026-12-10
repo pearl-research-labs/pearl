@@ -155,14 +155,15 @@ func (w *Wallet) Start() {
 // This method is unstable and will be removed when all syncing logic is moved
 // outside of the wallet package.
 func (w *Wallet) SynchronizeRPC(chainClient chain.Interface) {
+	// Hold quitMu until the notification handler is counted in wg, so Stop cannot close quit, and WaitForShutdown
+	// cannot wait on wg, between the check and the wg.Add.
 	w.quitMu.Lock()
+	defer w.quitMu.Unlock()
 	select {
 	case <-w.quit:
-		w.quitMu.Unlock()
 		return
 	default:
 	}
-	w.quitMu.Unlock()
 
 	// TODO: Ignoring the new client when one is already set breaks callers
 	// who are replacing the client, perhaps after a disconnect.
@@ -250,14 +251,19 @@ func (w *Wallet) quitChan() <-chan struct{} {
 func (w *Wallet) Stop() {
 	<-w.endRecovery()
 
+	// Close quit under quitMu, so that SynchronizeRPC either counts its handler in wg first or sees quit closed.
 	w.quitMu.Lock()
 	quit := w.quit
-	w.quitMu.Unlock()
-
+	stopping := false
 	select {
 	case <-quit:
 	default:
 		close(quit)
+		stopping = true
+	}
+	w.quitMu.Unlock()
+
+	if stopping {
 		w.chainClientLock.Lock()
 		if w.chainClient != nil {
 			w.chainClient.Stop()
