@@ -42,6 +42,64 @@ announcement for the exact verifier and miner artifact revisions.
   Verify the active hash at the first replacement height before resuming services.
   Miners also need the corresponding FP8 gateway and proof stack.
 
+
+Use the applicable RPC control configuration to check both heights. After
+recovery, the second hash must match the announced replacement.
+
+~~~sh
+bin/prlctl --testnet --configfile="$FP8_TESTNET_CTL" getblockhash 67414
+bin/prlctl --testnet --configfile="$FP8_TESTNET_CTL" getblockhash 67415
+bin/prlctl --testnet2 --configfile="$FP8_TESTNET2_CTL" getblockhash 150282
+bin/prlctl --testnet2 --configfile="$FP8_TESTNET2_CTL" getblockhash 150283
+~~~
+
+### Clean sync when rewind is unavailable
+
+Use a fresh chain-only datadir if the node is pruned, the active branch is
+unknown, undo data is missing, or the host cannot complete the rewind within its
+memory budget. Stop the existing node and preserve its datadir and config.
+Choose an empty path for the stock node and keep the existing wallet appdata,
+`wallet.db`, seeds, keys, and signing state in place. Wait for the recovery
+operators to supply a full, updated peer for that network which has verified the
+predecessor and replacement. Restrict the initial sync to that P2P address.
+
+~~~sh
+bin/pearld --testnet --datadir="$FP8_FRESH_TESTNET_DATA" \
+  --nolisten --nodnsseed --connect="$FP8_UPDATED_TESTNET_P2P"
+bin/pearld --testnet2 --datadir="$FP8_FRESH_TESTNET2_DATA" \
+  --nolisten --nodnsseed --connect="$FP8_UPDATED_TESTNET2_P2P"
+~~~
+
+Run only the command for the network you operate. Use your normal private RPC
+configuration for the fresh node. Verify both hashes above and catch up to the
+updated peer's tip before restoring the normal peer configuration or restarting
+dependent services.
+
+### Blockbook index and Oyster wallet gates
+
+- **Blockbook.** Stop the affected indexer until its private stock pearld
+  backend is on the published replacement. Compare its indexed hashes and tip
+  with the backend. Both Pearl testnet configurations keep 300 blocks of
+  rollback records by default. If every required undo record exists, let
+  Blockbook reconcile from the recovered backend and verify its indexed hashes.
+  If the fork is deeper than its available undo records or rewind fails, keep
+  the stopped RocksDB and rebuild into a fresh index directory. On the managed
+  fleet move only `/var/lib/blockchain/apps/blockbook-<network>/db` out of the
+  app's datadir before redeploying the app. Verify the backend and index at
+  the predecessor, the replacement, and the current tip through
+  `/api/v2` and `/api/v2/block/<height>` before restoring public traffic.
+- **Oyster.** Upgrade to the approved wallet build and preserve an encrypted
+  wallet backup. The desktop app's **Testnet** selection uses Testnet2. Quit
+  the desktop app and Oyster before changing local files. Restart the existing
+  wallet on recovered peers or an updated RPC backend and let synchronization
+  finish. If a stale SPV cache blocks recovery, close both processes and move
+  `neutrino.db`, `block_headers.bin` and `reg_filter_headers.bin` together
+  out of the affected network's wallet data subdirectory. Preserve
+  `wallet.db`, seeds, keys, and other signing state. Reopen and resync, then
+  check transaction history and confirmations against the recovered network
+  before spending. Standalone Oyster users should confirm their actual
+  `--testnet` or `--testnet2` setting.
+
 ## Isolated mining canary
 
 Repeat independently for each testnet. The operators producing the first
@@ -129,12 +187,15 @@ Consensus rejects timestamps over five minutes in the future.
    recorded candidate hash and height, and persistence after clean restart.
    Keep any failed canary isolated and preserve its proof, logs and scratch
    database for diagnosis.
-4. Stage updated testnet peers and public services only after operator sign-off
-   on the stock-node results for both networks. Publish the network-specific
-   hashes, artifact revisions and rollback instructions. Check that updated
-   peers converge, that stock `getblocktemplate` works with a connected peer,
-   and that stock verification accepts the next normally mined block. Retire
-   the temporary binary and gateway after recovery.
+4. Recover Testnet first. After sign-off on its stock-node result, stage an
+   updated anchor and a second peer, admit the Testnet replacement, and
+   check convergence. Verify stock `getblocktemplate` with a connected peer
+   and stock acceptance of the next normally mined block. Publish Testnet's
+   hashes, artifact revisions and recovery instructions once all gates pass.
+   Start Testnet2 rollout only after Testnet completes end to end. Apply the
+   same stock-node, peer, mining, Blockbook and wallet checks to Testnet2 before
+   publishing its replacement. Retire each temporary binary and gateway after
+   that network recovers.
 
 For the raw-block handoff, set each control configuration to the matching
 private RPC endpoint and credentials. Read the accepted hash from
