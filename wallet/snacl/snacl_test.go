@@ -5,112 +5,77 @@
 package snacl
 
 import (
-	"bytes"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 var (
 	password = []byte("sikrit")
 	message  = []byte("this is a secret message of sorts")
-	key      *SecretKey
-	params   []byte
-	blob     []byte
 )
 
-func TestNewSecretKey(t *testing.T) {
-	var err error
-	key, err = NewSecretKey(&password, DefaultN, DefaultR, DefaultP)
-	if err != nil {
-		t.Error(err)
-		return
-	}
+// newTestKey returns a key derived from password with the default scrypt parameters.
+func newTestKey(t *testing.T) *SecretKey {
+	t.Helper()
+	key, err := NewSecretKey(&password, DefaultN, DefaultR, DefaultP)
+	require.NoError(t, err)
+	return key
 }
 
-func TestMarshalSecretKey(t *testing.T) {
-	params = key.Marshal()
-}
+// TestSecretKeyUnmarshal checks that the marshalled parameters derive the same key from the right password and
+// reject a wrong one.
+func TestSecretKeyUnmarshal(t *testing.T) {
+	key := newTestKey(t)
+	params := key.Marshal()
 
-func TestUnmarshalSecretKey(t *testing.T) {
 	var sk SecretKey
-	if err := sk.Unmarshal(params); err != nil {
-		t.Errorf("unexpected unmarshal error: %v", err)
-		return
-	}
+	require.NoError(t, sk.Unmarshal(params))
+	require.NoError(t, sk.DeriveKey(&password))
+	require.Equal(t, key.Key[:], sk.Key[:])
 
-	if err := sk.DeriveKey(&password); err != nil {
-		t.Errorf("unexpected DeriveKey error: %v", err)
-		return
-	}
-
-	if !bytes.Equal(sk.Key[:], key.Key[:]) {
-		t.Errorf("keys not equal")
-	}
-}
-
-func TestUnmarshalSecretKeyInvalid(t *testing.T) {
-	var sk SecretKey
-	if err := sk.Unmarshal(params); err != nil {
-		t.Errorf("unexpected unmarshal error: %v", err)
-		return
-	}
-
+	var wrong SecretKey
+	require.NoError(t, wrong.Unmarshal(params))
 	p := []byte("wrong password")
-	if err := sk.DeriveKey(&p); err != ErrInvalidPassword {
-		t.Errorf("wrong password didn't fail")
-		return
-	}
+	require.ErrorIs(t, wrong.DeriveKey(&p), ErrInvalidPassword)
 }
 
-func TestEncrypt(t *testing.T) {
-	var err error
-
-	blob, err = key.Encrypt(message)
-	if err != nil {
-		t.Error(err)
-		return
-	}
+func TestSecretKeyUnmarshalMalformed(t *testing.T) {
+	params := newTestKey(t).Marshal()
+	var sk SecretKey
+	require.ErrorIs(t, sk.Unmarshal(params[:len(params)-1]), ErrMalformed)
 }
 
-func TestDecrypt(t *testing.T) {
-	decryptedMessage, err := key.Decrypt(blob)
-	if err != nil {
-		t.Error(err)
-		return
-	}
+func TestSecretKeyEncryptDecrypt(t *testing.T) {
+	key := newTestKey(t)
 
-	if !bytes.Equal(decryptedMessage, message) {
-		t.Errorf("decryption failed")
-		return
-	}
+	blob, err := key.Encrypt(message)
+	require.NoError(t, err)
+
+	decrypted, err := key.Decrypt(blob)
+	require.NoError(t, err)
+	require.Equal(t, message, decrypted)
+
+	blob[len(blob)-15]++
+	_, err = key.Decrypt(blob)
+	require.ErrorIs(t, err, ErrDecryptFailed)
+
+	_, err = key.Decrypt(blob[:NonceSize-1])
+	require.ErrorIs(t, err, ErrMalformed)
 }
 
-func TestDecryptCorrupt(t *testing.T) {
-	blob[len(blob)-15] = blob[len(blob)-15] + 1
-	_, err := key.Decrypt(blob)
-	if err == nil {
-		t.Errorf("corrupt message decrypted")
-		return
-	}
-}
-
-func TestZero(t *testing.T) {
-	var zeroKey [32]byte
+// TestSecretKeyZeroAndDerive checks that Zero clears the key and that DeriveKey restores it only from the right
+// password.
+func TestSecretKeyZeroAndDerive(t *testing.T) {
+	key := newTestKey(t)
+	want := *key.Key
 
 	key.Zero()
-	if !bytes.Equal(key.Key[:], zeroKey[:]) {
-		t.Errorf("zero key failed")
-	}
-}
+	require.Equal(t, [KeySize]byte{}, [KeySize]byte(*key.Key))
 
-func TestDeriveKey(t *testing.T) {
-	if err := key.DeriveKey(&password); err != nil {
-		t.Errorf("unexpected DeriveKey key failure: %v", err)
-	}
-}
+	bogus := []byte("bogus")
+	require.ErrorIs(t, key.DeriveKey(&bogus), ErrInvalidPassword)
 
-func TestDeriveKeyInvalid(t *testing.T) {
-	bogusPass := []byte("bogus")
-	if err := key.DeriveKey(&bogusPass); err != ErrInvalidPassword {
-		t.Errorf("unexpected DeriveKey key failure: %v", err)
-	}
+	require.NoError(t, key.DeriveKey(&password))
+	require.Equal(t, want, *key.Key)
 }

@@ -6,7 +6,6 @@ package waddrmgr
 
 import (
 	"encoding/hex"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -197,26 +197,6 @@ var (
 	defaultDBTimeout = 10 * time.Second
 )
 
-// checkManagerError ensures the passed error is a ManagerError with an error
-// code that matches the passed  error code.
-func checkManagerError(t *testing.T, testName string, gotErr error,
-	wantErrCode ErrorCode) bool {
-
-	merr, ok := gotErr.(ManagerError)
-	if !ok {
-		t.Errorf("%s: unexpected error type - got %T, want %T",
-			testName, gotErr, ManagerError{})
-		return false
-	}
-	if merr.ErrorCode != wantErrCode {
-		t.Errorf("%s: unexpected error code - got %s (%s), want %s",
-			testName, merr.ErrorCode, merr.Description, wantErrCode)
-		return false
-	}
-
-	return true
-}
-
 // hexToBytes is a wrapper around hex.DecodeString that panics if there is an
 // error.  It MUST only be used with hard coded values in the tests.
 func hexToBytes(origHex string) []byte {
@@ -227,57 +207,47 @@ func hexToBytes(origHex string) []byte {
 	return buf
 }
 
-func emptyDB(t *testing.T) (tearDownFunc func(), db walletdb.DB) {
-	dirName := t.TempDir()
-	dbPath := filepath.Join(dirName, "mgrtest.db")
-	db, err := walletdb.Create(
-		"bdb", dbPath, true, defaultDBTimeout, false,
-	)
-	if err != nil {
-		_ = os.RemoveAll(dirName)
-		t.Fatalf("createDbNamespace: unexpected error: %v", err)
-	}
-	tearDownFunc = func() {
-		db.Close()
-	}
-	return
+// emptyDB creates an empty wallet database, closed when the test ends.
+func emptyDB(t *testing.T) walletdb.DB {
+	t.Helper()
+
+	db, err := walletdb.Create("bdb", filepath.Join(t.TempDir(), "mgrtest.db"), true, defaultDBTimeout, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	return db
 }
 
-// setupManager creates a new address manager and returns a teardown function
-// that should be invoked to ensure it is closed and removed upon completion.
-func setupManager(t *testing.T) (tearDownFunc func(), db walletdb.DB, mgr *Manager) {
-	// Create a new manager in a temp directory.
-	dirName := t.TempDir()
+// setupManager creates a manager database and opens the manager, locked. Both are closed when the test ends.
+func setupManager(t *testing.T) (walletdb.DB, *Manager) {
+	t.Helper()
 
-	dbPath := filepath.Join(dirName, "mgrtest.db")
-	db, err := walletdb.Create("bdb", dbPath, true, defaultDBTimeout, false)
-	if err != nil {
-		_ = os.RemoveAll(dirName)
-		t.Fatalf("createDbNamespace: unexpected error: %v", err)
+	db := createManagerDB(t)
+	mgr, err := openManager(t, db)
+	require.NoError(t, err)
+	t.Cleanup(mgr.Close)
+
+	return db, mgr
+}
+
+// dumpNamespace returns every key/value pair under the waddrmgr namespace of db, keyed by bucket path and key.
+func dumpNamespace(t *testing.T, db walletdb.DB) map[string][]byte {
+	t.Helper()
+
+	rows := make(map[string][]byte)
+	var walk func(path string, b walletdb.ReadBucket) error
+	walk = func(path string, b walletdb.ReadBucket) error {
+		return b.ForEach(func(k, v []byte) error {
+			if v == nil {
+				return walk(path+"/"+string(k), b.NestedReadBucket(k))
+			}
+			rows[path+"/"+string(k)] = append([]byte(nil), v...)
+			return nil
+		})
 	}
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		err = Create(
-			ns, rootKey, pubPassphrase, privPassphrase,
-			&chaincfg.MainNetParams, fastScrypt, time.Time{},
-		)
-		if err != nil {
-			return err
-		}
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		return err
+	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+		return walk("", tx.ReadBucket(waddrmgrNamespaceKey))
 	})
-	if err != nil {
-		db.Close()
-		_ = os.RemoveAll(dirName)
-		t.Fatalf("Failed to create Manager: %v", err)
-	}
-	tearDownFunc = func() {
-		mgr.Close()
-		db.Close()
-	}
-	return tearDownFunc, db, mgr
+	require.NoError(t, err)
+	return rows
 }

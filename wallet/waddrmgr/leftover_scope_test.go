@@ -8,10 +8,8 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/btcsuite/btclog"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
@@ -358,27 +356,10 @@ func legacyScopeVariants() []legacyScopeVariant {
 func createLegacyScopeDB(t *testing.T, v legacyScopeVariant) walletdb.DB {
 	t.Helper()
 
-	db, err := walletdb.Create("bdb", filepath.Join(t.TempDir(), "mgrtest.db"), true, defaultDBTimeout, false)
+	db := createManagerDB(t)
+	mgr, err := openManager(t, db)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-
-	var mgr *Manager
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		err = Create(ns, rootKey, pubPassphrase, privPassphrase, &chaincfg.MainNetParams, fastScrypt, time.Time{})
-		if err != nil {
-			return err
-		}
-		mgr, err = Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		if err != nil {
-			return err
-		}
-		return mgr.Unlock(ns, privPassphrase)
-	})
-	require.NoError(t, err)
+	updateNS(t, db, func(ns walletdb.ReadWriteBucket) error { return mgr.Unlock(ns, privPassphrase) })
 	v.add(t, db, mgr)
 	mgr.Close()
 
@@ -587,10 +568,10 @@ func TestOpenWithoutBIP0086Scope(t *testing.T) {
 func TestScopedKeyManager(t *testing.T) {
 	t.Parallel()
 
-	teardown, _, mgr := setupManager(t)
-	defer teardown()
+	_, mgr := setupManager(t)
 
 	sm := mgr.ScopedKeyManager()
 	require.Equal(t, KeyScopeBIP0086, sm.Scope())
 	require.Same(t, sm, mgr.ScopedKeyManager())
+	require.Same(t, mgr.ChainParams(), sm.ChainParams())
 }

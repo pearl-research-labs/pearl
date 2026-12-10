@@ -11,10 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
@@ -51,22 +49,10 @@ type branchTestEnv struct {
 func newBranchTestEnv(t *testing.T, unlocked bool) *branchTestEnv {
 	t.Helper()
 
-	db, err := walletdb.Create(
-		"bdb", filepath.Join(t.TempDir(), "mgrtest.db"), true, defaultDBTimeout, false,
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
-		if err != nil {
-			return err
-		}
-		return Create(ns, rootKey, pubPassphrase, privPassphrase, &chaincfg.MainNetParams, fastScrypt, time.Time{})
-	})
-	require.NoError(t, err)
+	db := createManagerDB(t)
 
 	key := rootKey
+	var err error
 	for _, child := range []uint32{KeyScopeBIP0086.Purpose, KeyScopeBIP0086.Coin, DefaultAccountNum} {
 		key, err = key.Derive(child + hdkeychain.HardenedKeyStart)
 		require.NoError(t, err)
@@ -670,13 +656,13 @@ func TestExtendToCoveredIndex(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			before := snapshotNamespace(t, e.db)
+			before := dumpNamespace(t, e.db)
 			for _, lastIndex := range []uint32{0, 2, 4} {
 				err := e.update(func(ns walletdb.ReadWriteBucket) error {
 					return e.extend(ns, internal, lastIndex)
 				})
 				require.NoError(t, err)
-				require.Empty(t, diffSnapshots(before, snapshotNamespace(t, e.db)), "extend to %d", lastIndex)
+				require.Equal(t, before, dumpNamespace(t, e.db), "extend to %d", lastIndex)
 				e.requireConsistent(branchNext(5))
 			}
 

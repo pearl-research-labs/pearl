@@ -67,36 +67,13 @@ func putTestImportedKey(t *testing.T, db walletdb.DB, mgr *Manager, scope *KeySc
 	require.NoError(t, err)
 }
 
-// dumpNamespace returns every key/value pair under the waddrmgr namespace of db, keyed by bucket path and key.
-func dumpNamespace(t *testing.T, db walletdb.DB) map[string][]byte {
-	t.Helper()
-
-	rows := make(map[string][]byte)
-	var walk func(path string, b walletdb.ReadBucket) error
-	walk = func(path string, b walletdb.ReadBucket) error {
-		return b.ForEach(func(k, v []byte) error {
-			if v == nil {
-				return walk(path+"/"+string(k), b.NestedReadBucket(k))
-			}
-			rows[path+"/"+string(k)] = append([]byte(nil), v...)
-			return nil
-		})
-	}
-	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
-		return walk("", tx.ReadBucket(waddrmgrNamespaceKey))
-	})
-	require.NoError(t, err)
-	return rows
-}
-
 // TestImportedKeysIgnored checks that a manager whose database holds an imported key, stored the way releases that
 // could import keys stored it, opens and treats the imported address and the imported account as unknown, keeps the
 // name and number of the imported account reserved, and leaves every stored row as it was.
 func TestImportedKeysIgnored(t *testing.T) {
 	t.Parallel()
 
-	teardown, db, mgr := setupManager(t)
-	defer teardown()
+	db, mgr := setupManager(t)
 
 	scope := KeyScopeBIP0086
 	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
@@ -136,7 +113,7 @@ func TestImportedKeysIgnored(t *testing.T) {
 			return nil
 		}))
 		require.NoError(t, mgr.ForEachAccountAddress(ns, ImportedAddrAccount, func(ManagedAddress) error {
-			t.Fatal("ForEachAccountAddress returned an address of the imported account")
+			require.Fail(t, "ForEachAccountAddress returned an address of the imported account")
 			return nil
 		}))
 

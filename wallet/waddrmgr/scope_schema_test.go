@@ -6,7 +6,7 @@ package waddrmgr
 
 import (
 	"bytes"
-	"path/filepath"
+	"encoding/hex"
 	"testing"
 	"time"
 
@@ -20,11 +20,8 @@ import (
 func createManagerDB(t *testing.T) walletdb.DB {
 	t.Helper()
 
-	db, err := walletdb.Create("bdb", filepath.Join(t.TempDir(), "mgrtest.db"), true, defaultDBTimeout, false)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+	db := emptyDB(t)
+	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns, err := tx.CreateTopLevelBucket(waddrmgrNamespaceKey)
 		if err != nil {
 			return err
@@ -199,82 +196,64 @@ func TestOpenScopeSchema(t *testing.T) {
 	}
 }
 
+// requireExpectedAddr checks every part of ma against the fixed values of want. The private key and its WIF are
+// checked when unlocked is set.
+func requireExpectedAddr(t *testing.T, ma ManagedAddress, want expectedAddr, unlocked bool) {
+	t.Helper()
+
+	require.Equal(t, want.address, ma.Address().String())
+	require.Equal(t, want.addressHash, ma.AddrHash(), want.address)
+	require.Equal(t, want.internal, ma.Internal(), want.address)
+	require.Equal(t, want.derivationInfo.InternalAccount, ma.InternalAccount(), want.address)
+	require.Equal(t, want.pubKey, ma.PubKey().SerializeCompressed(), want.address)
+	require.Equal(t, hex.EncodeToString(want.pubKey), ma.ExportPubKey(), want.address)
+	_, path := ma.DerivationInfo()
+	require.Equal(t, want.derivationInfo, path, want.address)
+	if !unlocked {
+		return
+	}
+	privKey, err := ma.PrivKey()
+	require.NoError(t, err)
+	require.Equal(t, want.privKey, privKey.Serialize(), want.address)
+	wif, err := ma.ExportPrivKey()
+	require.NoError(t, err)
+	require.Equal(t, want.privKeyWIF, wif.String(), want.address)
+}
+
 // TestDerivedAddressesUnchanged checks the addresses the manager derives from the test seed on both branches of the
-// default account, unlocked so that each new address is also validated, and again when they are loaded back from the
-// database after a reopen. The expected addresses were derived by the release that still carried an address type
-// per branch, so they pin that dropping it changed no address.
+// default account, with their keys, against fixed values: unlocked as they are created, so that each new address is
+// also validated, and locked when they are loaded back from the database after a reopen.
 func TestDerivedAddressesUnchanged(t *testing.T) {
 	t.Parallel()
 
-	wantExternal := []string{
-		"prl1psayn40fkp3f3szxztahxwszhyjfxe3u9tqxycujd6q2zcw4uc99sm7r4na",
-		"prl1pvdtcl546a64kk9p06nc75vrwlqfrl3m9myhl07wd69zvfma6fq3q9aduze",
-		"prl1penz3j6q2rvnh02axv4ysxp6z789qtteezuq0jnm2nr5w562uaywqp6a2pw",
-		"prl1pdl6palz9pxn5zdufcx9wguuz95wruwwu2awmdkpjf5p2lvdk2snsq5kd62",
-		"prl1p0qmn60e5r5y55ztcna3p7vnwdq5c2pp4xa69a0e7gxt5vvr5mspq9rv6jt",
-	}
-	wantInternal := []string{
-		"prl1pya7e4s6kl2tpf5awz34687j6cngw0lgrqd3qq927w2qzusxmgcgs4yad5m",
-		"prl1pen8y8ph9jtqzn885qv4tlczmf5kg6k9cc53kkevu3wxenaq6zy0qs6rdc5",
-		"prl1pqz2jravv8q56wx2rpu8u84sdug5rah7rkt8dzqdvdndpclza0ysserpyel",
-		"prl1pdcl4mszx3c44ywv75ff4nhk6mnvnt9gu298reyqk70p6murvvagsyt898x",
-		"prl1plv3kmy9z60d7etcmwapjjfk0g0ahy8m9llt35pucs3zjdpkvffmqcgrxkq",
-	}
-
-	db := createManagerDB(t)
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		mgr, err := Open(ns, pubPassphrase, &chaincfg.MainNetParams)
-		if err != nil {
-			return err
-		}
-		defer mgr.Close()
-		if err := mgr.Unlock(ns, privPassphrase); err != nil {
-			return err
-		}
-
-		sm := mgr.ScopedKeyManager()
-		for _, internal := range []bool{false, true} {
-			next, want := sm.NextExternalAddresses, wantExternal
-			if internal {
-				next, want = sm.NextInternalAddresses, wantInternal
-			}
-			addrs, err := next(ns, DefaultAccountNum, uint32(len(want)))
-			if err != nil {
-				return err
-			}
-			got := make([]string, len(addrs))
-			for i, a := range addrs {
-				got[i] = a.Address().String()
-				require.Equal(t, internal, a.Internal())
-			}
-			require.Equal(t, want, got, "internal %v", internal)
+	db, mgr := setupManager(t)
+	sm := mgr.ScopedKeyManager()
+	updateNS(t, db, func(ns walletdb.ReadWriteBucket) error {
+		require.NoError(t, mgr.Unlock(ns, privPassphrase))
+		ext, err := sm.NextExternalAddresses(ns, DefaultAccountNum, uint32(len(expectedExternalAddrs)))
+		require.NoError(t, err)
+		in, err := sm.NextInternalAddresses(ns, DefaultAccountNum, uint32(len(expectedInternalAddrs)))
+		require.NoError(t, err)
+		created := append(ext, in...)
+		require.Len(t, created, len(expectedAddrs))
+		for i, ma := range created {
+			requireExpectedAddr(t, ma, expectedAddrs[i], true)
 		}
 		return nil
 	})
-	require.NoError(t, err)
+	mgr.Close()
 
 	mgr, err := openManager(t, db)
 	require.NoError(t, err)
 	defer mgr.Close()
 	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		for branch, want := range map[uint32][]string{ExternalBranch: wantExternal, InternalBranch: wantInternal} {
-			for i, s := range want {
-				decoded, err := btcutil.DecodeAddress(s, &chaincfg.MainNetParams)
-				if err != nil {
-					return err
-				}
-				addr, err := mgr.ScopedKeyManager().Address(ns, decoded)
-				if err != nil {
-					return err
-				}
-				require.Equal(t, s, addr.Address().String())
-				require.Equal(t, branch == InternalBranch, addr.Internal())
-				_, path := addr.DerivationInfo()
-				require.Equal(t, branch, path.Branch)
-				require.Equal(t, uint32(i), path.Index)
-			}
+		for _, want := range expectedAddrs {
+			decoded, err := btcutil.DecodeAddress(want.address, &chaincfg.MainNetParams)
+			require.NoError(t, err)
+			ma, err := mgr.ScopedKeyManager().Address(ns, decoded)
+			require.NoError(t, err)
+			requireExpectedAddr(t, ma, want, false)
 		}
 		return nil
 	})

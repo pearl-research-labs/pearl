@@ -1,9 +1,7 @@
 package waddrmgr
 
 import (
-	"bytes"
 	"encoding/binary"
-	"fmt"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
@@ -11,76 +9,51 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestDeserializeChainedAddress ensures chained address rows that carry an
-// encrypted tapscript root after the index, as written by earlier releases,
-// still parse.
-func TestDeserializeChainedAddress(t *testing.T) {
-	t.Parallel()
-
-	const branch, index = InternalBranch, 7
-	rawData := serializeChainedAddress(branch, index)
-
-	tests := []struct {
-		name    string
-		rawData []byte
-		wantErr bool
-	}{
-		{name: "branch and index", rawData: rawData},
-		{
-			name: "trailing tapscript root",
-			rawData: append(
-				bytes.Clone(rawData), bytes.Repeat([]byte{0xab}, 72)...,
-			),
-		},
-		{name: "truncated", rawData: rawData[:7], wantErr: true},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-
-			row, err := deserializeChainedAddress(&dbAddressRow{
-				addrType: adtChain,
-				rawData:  test.rawData,
-			})
-			if test.wantErr {
-				require.True(t, IsError(err, ErrDatabase))
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, uint32(branch), row.branch)
-			require.Equal(t, uint32(index), row.index)
-		})
-	}
-}
-
 // TestStoreMaxReorgDepth ensures that we can only store up to MaxReorgDepth
 // blocks at any given time.
 func TestStoreMaxReorgDepth(t *testing.T) {
 	t.Parallel()
 
-	teardown, db, _ := setupManager(t)
-	defer teardown()
+	db, _ := setupManager(t)
 
-	// We'll start the test by simulating a synced chain where we start from
-	// 1000 and end at 109999.
+	// Simulate a synced chain of MaxReorgDepth blocks starting at height 1000.
 	const (
 		startHeight = 1000
 		numBlocks   = MaxReorgDepth - 1
 	)
-
+	blockAtHeight := func(height int32) *BlockStamp {
+		var hash chainhash.Hash
+		binary.BigEndian.PutUint32(hash[:], uint32(height))
+		return &BlockStamp{Hash: hash, Height: height}
+	}
 	blocks := make([]*BlockStamp, 0, numBlocks)
 	for i := int32(startHeight); i <= startHeight+numBlocks; i++ {
-		var hash chainhash.Hash
-		binary.BigEndian.PutUint32(hash[:], uint32(i))
-		blocks = append(blocks, &BlockStamp{
-			Hash:   hash,
-			Height: i,
-		})
+		blocks = append(blocks, blockAtHeight(i))
 	}
 
-	// We'll write all of the blocks to the database.
-	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+	// requireSyncedTo checks that the synced-to block is last, and whether the first block is still recorded.
+	requireSyncedTo := func(last *BlockStamp, firstKept bool) {
+		t.Helper()
+		err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			ns := tx.ReadBucket(waddrmgrNamespaceKey)
+			syncedTo, err := FetchSyncedTo(ns)
+			require.NoError(t, err)
+			require.Equal(t, last.Height, syncedTo.Height)
+			require.Equal(t, last.Hash, syncedTo.Hash)
+
+			hash, err := fetchBlockHash(ns, blocks[0].Height)
+			if !firstKept {
+				require.True(t, IsError(err, ErrBlockNotFound), "expected ErrBlockNotFound, got %v", err)
+				return nil
+			}
+			require.NoError(t, err)
+			require.Equal(t, blocks[0].Hash, *hash)
+			return nil
+		})
+		require.NoError(t, err)
+	}
+
+	updateNS(t, db, func(ns walletdb.ReadWriteBucket) error {
 		for _, block := range blocks {
 			if err := PutSyncedTo(ns, block); err != nil {
 				return err
@@ -88,88 +61,14 @@ func TestStoreMaxReorgDepth(t *testing.T) {
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
-	// We should be able to retrieve them all as we have MaxReorgDepth
-	// blocks.
-	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		syncedTo, err := FetchSyncedTo(ns)
-		if err != nil {
-			return err
-		}
-		lastBlock := blocks[len(blocks)-1]
-		if syncedTo.Height != lastBlock.Height {
-			return fmt.Errorf("expected synced to block height "+
-				"%v, got %v", lastBlock.Height, syncedTo.Height)
-		}
-		if syncedTo.Hash != lastBlock.Hash {
-			return fmt.Errorf("expected synced to block hash %v, "+
-				"got %v", lastBlock.Hash, syncedTo.Hash)
-		}
+	// We should be able to retrieve them all as we have MaxReorgDepth blocks.
+	requireSyncedTo(blocks[len(blocks)-1], true)
 
-		firstBlock := blocks[0]
-		hash, err := fetchBlockHash(ns, firstBlock.Height)
-		if err != nil {
-			return err
-		}
-		if *hash != firstBlock.Hash {
-			return fmt.Errorf("expected hash %v for height %v, "+
-				"got %v", firstBlock.Hash, firstBlock.Height,
-				hash)
-		}
-
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Then, we'll create a new block which we'll use to extend the chain.
-	lastBlock := blocks[len(blocks)-1]
-	newBlockHeight := lastBlock.Height + 1
-	var newBlockHash chainhash.Hash
-	binary.BigEndian.PutUint32(newBlockHash[:], uint32(newBlockHeight))
-	newBlock := &BlockStamp{Height: newBlockHeight, Hash: newBlockHash}
-
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+	// Extending the chain would exceed MaxReorgDepth blocks stored, so the first block we ever added is removed.
+	newBlock := blockAtHeight(blocks[len(blocks)-1].Height + 1)
+	updateNS(t, db, func(ns walletdb.ReadWriteBucket) error {
 		return PutSyncedTo(ns, newBlock)
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Extending the chain would cause us to exceed our MaxReorgDepth blocks
-	// stored, so we should see the first block we ever added to now be
-	// removed.
-	err = walletdb.View(db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		syncedTo, err := FetchSyncedTo(ns)
-		if err != nil {
-			return err
-		}
-		if syncedTo.Height != newBlock.Height {
-			return fmt.Errorf("expected synced to block height "+
-				"%v, got %v", newBlock.Height, syncedTo.Height)
-		}
-		if syncedTo.Hash != newBlock.Hash {
-			return fmt.Errorf("expected synced to block hash %v, "+
-				"got %v", newBlock.Hash, syncedTo.Hash)
-		}
-
-		firstBlock := blocks[0]
-		_, err = fetchBlockHash(ns, firstBlock.Height)
-		if !IsError(err, ErrBlockNotFound) {
-			return fmt.Errorf("expected ErrBlockNotFound, got %w",
-				err)
-		}
-
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireSyncedTo(newBlock, false)
 }

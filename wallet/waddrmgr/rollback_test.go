@@ -26,8 +26,7 @@ func blockAt(branch byte, height int32) *BlockStamp {
 func TestManagerRollback(t *testing.T) {
 	t.Parallel()
 
-	teardown, db, mgr := setupManager(t)
-	defer teardown()
+	db, mgr := setupManager(t)
 
 	// Sync over blocks 1 through 20.
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
@@ -80,8 +79,7 @@ func TestManagerRollback(t *testing.T) {
 func TestManagerRollbackPastPrunedHistory(t *testing.T) {
 	t.Parallel()
 
-	teardown, db, mgr := setupManager(t)
-	defer teardown()
+	db, mgr := setupManager(t)
 
 	// Only blocks 100 through 110 are still recorded, and a birthday block
 	// exists, which is what turns on SetSyncedTo's continuity check.
