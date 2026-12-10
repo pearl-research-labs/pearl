@@ -91,8 +91,8 @@ func locateOysterBinary(cfg *config) (string, error) {
 		if ferr != nil {
 			return "", ferr
 		}
-		// Re-check outside the form: huh's accessible mode skips field
-		// validators when stdin reaches EOF, handing back an empty value.
+		// Re-check outside the form: it can end without a validated value (Esc), and the file can go away after
+		// the prompt.
 		path = cleanAndExpandPath(strings.TrimSpace(entered))
 		if !ok || !isExecutableFile(path) {
 			return "", err

@@ -1385,8 +1385,7 @@ func walletPassphrase(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // re-encrypting each private key with an AES key derived from the new
 // passphrase.
 //
-// If the old passphrase is correct and the passphrase is changed, all
-// wallets will be immediately locked.
+// The wallet's lock state is left as it was.
 func walletPassphraseChange(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.WalletPassphraseChangeCmd)
 

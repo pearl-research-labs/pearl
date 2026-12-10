@@ -64,8 +64,7 @@ func (rm *RecoveryManager) Resurrect(ns walletdb.ReadBucket,
 	//
 	// Load the current account properties, using the default account
 	// number.
-	// TODO(conner): rescan for all created accounts if we allow
-	// users to use non-default address
+	// TODO: recovery covers the default account only; addresses of other accounts are not rederived here.
 	state := rm.state
 	acctProperties, err := scopedMgr.AccountProperties(
 		ns, waddrmgr.DefaultAccountNum,
