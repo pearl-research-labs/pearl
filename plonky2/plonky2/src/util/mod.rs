@@ -7,6 +7,7 @@ use plonky2_maybe_rayon::*;
 #[doc(inline)]
 pub use plonky2_util::*;
 
+use crate::field::extension::{Extendable, FieldExtension};
 use crate::field::polynomial::{PolynomialCoeffs, PolynomialValues};
 use crate::field::types::Field;
 use crate::hash::hash_types::RichField;
@@ -97,29 +98,88 @@ pub fn transpose_bitrev<T: Send + Sync + Copy>(matrix: &[Vec<T>]) -> Vec<Vec<T>>
 /// Evaluate multiple polynomials at multiple points.
 ///
 /// Returns `ret: Vec<Vec<F>>` indexed as `ret[point_idx][poly_idx]`.
-pub(crate) fn evaluate_polynomials_at_points<F: Field>(
+pub(crate) fn evaluate_polynomials_at_points<F: RichField>(
     polynomials: &[PolynomialCoeffs<F>],
     points: &[F],
 ) -> Vec<Vec<F>> {
     if polynomials.is_empty() {
         return vec![vec![]; points.len()];
     }
+    let len = max_len(polynomials);
+    // p(x) = c[0] + c[1]*x + c[2]*x^2 + ... is the dot product of the coefficients with
+    // [1, x, x^2, ...]. Each point's powers are built once and reused for every polynomial.
+    let powers_by_point: Vec<Vec<u64>> = points
+        .par_iter()
+        .map(|point| {
+            point
+                .powers()
+                .take(len)
+                .map(|power| power.to_noncanonical_u64())
+                .collect()
+        })
+        .collect();
     let evals_per_poly: Vec<Vec<F>> = polynomials
         .par_iter()
         .map(|poly| {
-            points
-                .par_iter()
-                .map(|&x| {
-                    poly.coeffs
-                        .iter()
-                        .rev()
-                        .fold(F::ZERO, |acc, &coeff| acc * x + coeff)
-                })
+            powers_by_point
+                .iter()
+                .map(|powers| lazy_dot(&poly.coeffs, powers))
                 .collect()
         })
         .collect();
 
     transpose(&evals_per_poly)
+}
+
+/// Evaluate multiple base-field polynomials at one extension-field point.
+pub(crate) fn evaluate_polynomials_at_ext_point<F: RichField + Extendable<D>, const D: usize>(
+    polynomials: &[PolynomialCoeffs<F>],
+    x: F::Extension,
+) -> Vec<F::Extension> {
+    let len = max_len(polynomials);
+    // An extension element is stored as D base-field values; for D = 2, x^i = [a[i], b[i]]
+    // means a[i] + b[i]*u. Build [1, x, x^2, ...] once (the only extension multiplications)
+    // and keep it per component: powers_by_component[j][i] is component j of x^i.
+    let mut powers_by_component: [_; D] = core::array::from_fn(|_| Vec::with_capacity(len));
+    for power in x.powers().take(len) {
+        let components = power.to_basefield_array();
+        for j in 0..D {
+            powers_by_component[j].push(components[j].to_noncanonical_u64());
+        }
+    }
+
+    // The coefficients are base-field, so the components never mix:
+    // p(x) = sum(c[i] * x^i) = [sum(c[i] * a[i]), sum(c[i] * b[i])].
+    // Each component is one lazy_dot, instead of a serial chain of extension multiplications.
+    polynomials
+        .par_iter()
+        .map(|poly| {
+            F::Extension::from_basefield_array(core::array::from_fn(|i| {
+                lazy_dot(&poly.coeffs, &powers_by_component[i])
+            }))
+        })
+        .collect()
+}
+
+fn max_len<F: Field>(polynomials: &[PolynomialCoeffs<F>]) -> usize {
+    polynomials.iter().map(|p| p.len()).max().unwrap_or(0)
+}
+
+/// `sum(coeffs[i] * powers[i]) mod p`, reducing once at the end instead of once per term:
+/// - a u64 * u64 product is below 2^128, so a u128 holds it exactly;
+/// - adding it to the u128 running sum wraps past 2^128 at most once, so `carries` counts the
+///   wraps (+0 or +1 per term);
+/// - the exact sum is `carries * 2^128 + lo`, reduced mod p in the last line.
+#[inline]
+fn lazy_dot<F: RichField>(coeffs: &[F], powers: &[u64]) -> F {
+    let (mut lo, mut carries) = (0u128, 0u64);
+    for (&c, &p) in coeffs.iter().zip(powers) {
+        let (sum, overflow) = lo.overflowing_add(c.to_noncanonical_u64() as u128 * p as u128);
+        lo = sum;
+        carries += overflow as u64;
+    }
+    let two_128 = F::from_noncanonical_u128(1 << 64).square();
+    F::from_noncanonical_u128(lo) + F::from_noncanonical_u64(carries) * two_128
 }
 
 pub(crate) const fn reverse_bits(n: usize, num_bits: usize) -> usize {
@@ -159,6 +219,52 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+    use crate::field::goldilocks_field::GoldilocksField as F;
+    use crate::field::types::Sample;
+
+    #[test]
+    fn test_lazy_dot_wraps() {
+        // With maximal raw inputs, every addition after the first wraps the 128-bit sum.
+        let n = 1 << 14;
+        let max = F(u64::MAX);
+        let coeffs = vec![max; n];
+        let powers = vec![u64::MAX; n];
+        let expected = max * max * F::from_canonical_usize(n);
+        assert_eq!(lazy_dot(&coeffs, &powers), expected);
+    }
+
+    fn sample_polynomials() -> [PolynomialCoeffs<F>; 4] {
+        [0, 1, 7, 8192].map(|len| PolynomialCoeffs::new(F::rand_vec(len)))
+    }
+
+    #[test]
+    fn test_evaluate_polynomials_at_points() {
+        let polys = sample_polynomials();
+        let points = F::rand_vec(14);
+        let expected: Vec<Vec<_>> = points
+            .iter()
+            .map(|&x| polys.iter().map(|p| p.eval(x)).collect())
+            .collect();
+        assert_eq!(evaluate_polynomials_at_points(&polys, &points), expected);
+        assert_eq!(
+            evaluate_polynomials_at_points::<F>(&[], &points),
+            vec![vec![]; points.len()]
+        );
+    }
+
+    #[test]
+    fn test_evaluate_polynomials_at_ext_point() {
+        let polys = sample_polynomials();
+        let zeta = <F as Extendable<2>>::Extension::rand();
+        let expected: Vec<_> = polys
+            .iter()
+            .map(|p| p.to_extension::<2>().eval(zeta))
+            .collect();
+        assert_eq!(
+            evaluate_polynomials_at_ext_point::<_, 2>(&polys, zeta),
+            expected
+        );
+    }
 
     #[test]
     fn test_reverse_bits() {

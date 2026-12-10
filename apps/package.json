@@ -1,7 +1,7 @@
 {
   "private": true,
   "engines": {
-    "node": ">=22.0.0",
+    "node": ">=22.22.1",
     "pnpm": ">=8.15.6"
   },
   "scripts": {
@@ -24,26 +24,27 @@
     "manypkg:fix": "manypkg fix"
   },
   "devDependencies": {
-    "@changesets/cli": "^2.29.7",
-    "@esbuild/darwin-arm64": "0.25.12",
+    "@changesets/cli": "^2.31.1",
+    "@esbuild/darwin-arm64": "0.28.2",
     "@manypkg/cli": "^0.25.1",
-    "eslint": "^9.33.0",
+    "eslint": "^9.39.5",
     "husky": "^9.1.7",
-    "lint-staged": "^16.1.5",
-    "prettier": "^3.6.2",
-    "prettier-plugin-tailwindcss": "^0.6.14",
+    "lint-staged": "^17.6.3",
+    "prettier": "^3.10.2",
+    "prettier-plugin-tailwindcss": "^0.8.1",
     "tailwindcss-animate": "^1.0.7",
-    "tslib": "^2.8.1",
-    "turbo": "^2.5.5",
-    "vite-plugin-node-polyfills": "^0.22.0"
+    "tailwindcss": "^3.4.19",
+    "tslib": "^2.9.1",
+    "turbo": "^2.11.13",
+    "vite-plugin-node-polyfills": "^0.28.0"
   },
   "packageManager": "pnpm@8.15.6",
   "name": "with-vite",
   "pnpm": {
     "overrides": {
-      "@types/react": "^18.3.27",
-      "@types/react-dom": "^18.3.0",
-      "protobufjs": "^7.5.5"
+      "@types/react": "^19.3.3",
+      "@types/react-dom": "^19.3.0",
+      "protobufjs": "^7.6.6"
     }
   },
   "lint-staged": {

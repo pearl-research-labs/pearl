@@ -12,7 +12,9 @@ import (
 
 const (
 	// ProtocolVersion is the latest protocol version this package supports.
-	ProtocolVersion uint32 = 3
+	//
+	// TODO: Increase it to 3 in the release that sets chaincfg.MainNetParams.Fp8ForkHeight.
+	ProtocolVersion uint32 = 2
 )
 
 const (

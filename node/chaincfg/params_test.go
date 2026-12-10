@@ -201,15 +201,13 @@ func TestFp8ForkDisabled(t *testing.T) {
 }
 
 func TestShippedNetworksFp8ForkHeights(t *testing.T) {
-	for name, params := range map[string]*Params{
-		"mainnet": &MainNetParams,
-	} {
-		require.Zerof(t, params.Fp8ForkHeight, "%s must ship with Fp8ForkHeight disabled", name)
-	}
+	require.Zero(t, MainNetParams.Fp8ForkHeight, "mainnet must ship with Fp8ForkHeight disabled")
 	require.Equal(t, int32(67415), TestNetParams.Fp8ForkHeight,
 		"testnet FP8 fork height changed")
 	require.Greater(t, TestNetParams.Fp8ForkHeight, TestNetParams.SaltedSeedForkHeight,
 		"testnet FP8 fork must follow the salted-seed fork")
+	require.Equal(t, int32(150283), TestNet2Params.Fp8ForkHeight,
+		"testnet2 FP8 fork height changed")
 	require.Equal(t, int32(1), RegressionNetParams.Fp8ForkHeight,
 		"regtest must require V4 certificates from genesis")
 	require.Equal(t, int32(1), SimNetParams.Fp8ForkHeight,
@@ -261,6 +259,28 @@ func TestShippedNetworksRankPenaltyOrdering(t *testing.T) {
 		}
 		require.GreaterOrEqualf(t, params.RankPenaltyForkHeight, params.MoEForkHeight,
 			"%s must not activate the rank-penalty fork before the MoE fork", name)
+	}
+}
+
+// TestShippedNetworksFp8ForkOrdering asserts that no shipped network activates the FP8 fork before the cutover it
+// supersedes: V4 replaces V3, or V2 on a network where the salted-seed fork is disabled.
+func TestShippedNetworksFp8ForkOrdering(t *testing.T) {
+	for name, params := range map[string]*Params{
+		"mainnet":  &MainNetParams,
+		"testnet":  &TestNetParams,
+		"testnet2": &TestNet2Params,
+		"regtest":  &RegressionNetParams,
+		"simnet":   &SimNetParams,
+	} {
+		if params.Fp8ForkHeight == 0 {
+			continue
+		}
+		predecessor := params.SaltedSeedForkHeight
+		if predecessor == 0 {
+			predecessor = params.MoEForkHeight
+		}
+		require.GreaterOrEqualf(t, params.Fp8ForkHeight, predecessor,
+			"%s must not activate the FP8 fork before the V3/V2 cutover it supersedes", name)
 	}
 }
 

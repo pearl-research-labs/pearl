@@ -494,6 +494,14 @@ func checkBlockSanity(block *btcutil.Block, chainParams *chaincfg.Params, timeSo
 		existingTxHashes[*hash] = struct{}{}
 	}
 
+	// A V4 certificate can never be valid on a network with no FP8 fork height. These checks do not know the block
+	// height, so reject it here: otherwise the V4 verifier runs on the block before CheckCertificateRules rejects it.
+	if cert != nil && cert.Version() == wire.CertificateVersionV4 && chainParams.Fp8ForkHeight == 0 {
+		str := fmt.Sprintf("certificate version %d is not allowed: the FP8 fork is not scheduled on %s",
+			cert.Version(), chainParams.Name)
+		return ruleError(ErrDisallowedCertVersion, str)
+	}
+
 	// certificate verification is compute intensive, so we ensure it is performed last.
 	return CheckBlockHeaderSanity(header, cert, chainParams.PowLimit, timeSource, chainParams.MaxTimeOffsetMinutes, flags)
 }
@@ -502,6 +510,37 @@ func checkBlockSanity(block *btcutil.Block, chainParams *chaincfg.Params, timeSo
 // sane before continuing with block processing.  These checks are context free.
 func CheckBlockSanity(block *btcutil.Block, chainParams *chaincfg.Params, timeSource MedianTimeSource) error {
 	return checkBlockSanity(block, chainParams, timeSource, BFNone)
+}
+
+// checkCertVersionAtHeight enforces the certificate version that the height requires. It reads only the version, so
+// it is safe to run on a certificate that has not been verified yet.
+func checkCertVersionAtHeight(cert wire.BlockCertificate, height int32, params *chaincfg.Params) error {
+	want := params.RequiredCertVersion(height)
+	if cert.Version() != want {
+		str := fmt.Sprintf("certificate version %d is not allowed at height %d "+
+			"(require version %d)", cert.Version(), height, want)
+		return ruleError(ErrDisallowedCertVersion, str)
+	}
+	return nil
+}
+
+// checkV4CertHeight rejects a V4 certificate on a block whose parent is known and whose height is below the FP8 fork
+// height. ProcessBlock runs it ahead of checkBlockSanity, which verifies the certificate without knowing the height:
+// CheckCertificateRules rejects such a block anyway, but only after the V4 verifier has run on it.
+//
+// Two cases are left to the later checks. On a network with no FP8 fork height, checkBlockSanity rejects every V4
+// certificate. A block whose parent is unknown has no height yet, so it is still verified before it is kept as an
+// orphan.
+func (b *BlockChain) checkV4CertHeight(msgBlock *wire.MsgBlock) error {
+	cert := msgBlock.BlockCertificate()
+	if cert == nil || cert.Version() != wire.CertificateVersionV4 || b.chainParams.Fp8ForkHeight == 0 {
+		return nil
+	}
+	prevNode := b.index.LookupNode(&msgBlock.BlockHeader().PrevBlock)
+	if prevNode == nil {
+		return nil
+	}
+	return checkCertVersionAtHeight(cert, prevNode.height+1, b.chainParams)
 }
 
 // CheckCertificateRules enforces the height-gated rules a block certificate
@@ -533,11 +572,8 @@ func CheckCertificateRules(header *wire.BlockHeader, cert wire.BlockCertificate,
 	if cert == nil {
 		return ruleError(ErrCertificateMissing, "block has no certificate")
 	}
-	want := params.RequiredCertVersion(height)
-	if cert.Version() != want {
-		str := fmt.Sprintf("certificate version %d is not allowed at height %d "+
-			"(require version %d)", cert.Version(), height, want)
-		return ruleError(ErrDisallowedCertVersion, str)
+	if err := checkCertVersionAtHeight(cert, height, params); err != nil {
+		return err
 	}
 
 	if cert.IsMoE() && params.IsDenseOnlyForkActive(height) {
