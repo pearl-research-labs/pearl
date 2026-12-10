@@ -37,8 +37,11 @@ activation heights. Blocks through the predecessor stay on the recovered chain.
 | Testnet2 | `141308b03b9e1778d95441789dcc40619efa83e97438d92d2894cb0d20960be9` | `764f8c01eef28c2df5ee31fe3942b9ed8ac5d5863801fe0bdd40b04310b45b93` |
 
 The predecessor timestamps are 2026-11-17 22:23:57 UTC on Testnet and
-2026-11-18 15:25:36 UTC on Testnet2. The protocol rehearsal uses stock candidate
-`v1.6.1-fp8-testnet-rc.1` built from verifier commit
+2026-11-18 15:25:36 UTC on Testnet2.
+
+The final candidate is `v1.6.1-fp8-testnet-rc.2`, built from commit
+`4d4a3e971fbb56a67c525b47f804c0278b585ca4`. The timed rewinds and private
+rehearsals in this guide used `v1.6.1-fp8-testnet-rc.1`, built from
 `8954be4d5448212b27e725d842eb97b758c63c65`. Use the canonical replacement
 hashes and artifact revisions from the recovery announcement. Blocks produced
 in an isolated rehearsal have their own hashes.
