@@ -1,0 +1,45 @@
+name: FP8 testnet canary scratch build
+
+on:
+  push:
+    branches: [release/fp8-canary-build]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fp8-canary-ubuntu-amd64
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/release/fp8-canary-build'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: Build offline testnet canary
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(go env GOOS)/$(go env GOARCH)" = linux/amd64
+          task build:zk-gobind build:libxmss
+          python3 tools/testnet-fp8/build_overlay.py "$RUNNER_TEMP/fp8-overlay"
+          mkdir -p dist
+          CGO_ENABLED=1 CGO_LDFLAGS_ALLOW='.*zk_pow_ffi.*' \
+            go build -tags xmss,zkpow -trimpath -overlay "$RUNNER_TEMP/fp8-overlay/overlay.json" \
+            -o dist/pearld-fp8-bootstrap ./node
+          file dist/pearld-fp8-bootstrap | grep -F 'x86-64'
+          go version -m dist/pearld-fp8-bootstrap
+          git rev-parse HEAD > dist/commit.txt
+          (cd dist && sha256sum pearld-fp8-bootstrap > sha256.txt)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: fp8-canary-linux-amd64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
