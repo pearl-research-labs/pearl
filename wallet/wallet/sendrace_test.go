@@ -20,7 +20,7 @@ import (
 func TestConcurrentSendsDoNotDoubleSpend(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	w.chainClient = &scriptedChainClient{}
 
 	addr, err := w.CurrentAddress(0)

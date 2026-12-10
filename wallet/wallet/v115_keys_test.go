@@ -5,12 +5,10 @@
 package wallet
 
 import (
-	"encoding/hex"
 	"testing"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
-	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -21,22 +19,7 @@ import (
 func deriveV115WIF(t *testing.T, scope waddrmgr.KeyScope, account, branch, index uint32) string {
 	t.Helper()
 
-	seed, err := hex.DecodeString(v115Seed)
-	require.NoError(t, err)
-	key, err := hdkeychain.NewMaster(seed, &chaincfg.SimNetParams)
-	require.NoError(t, err)
-	path := []uint32{
-		scope.Purpose + hdkeychain.HardenedKeyStart,
-		scope.Coin + hdkeychain.HardenedKeyStart,
-		account + hdkeychain.HardenedKeyStart,
-		branch,
-		index,
-	}
-	for _, child := range path {
-		key, err = key.DeriveNonStandard(child) // nolint:staticcheck
-		require.NoError(t, err)
-	}
-	privKey, err := key.ECPrivKey()
+	privKey, err := deriveV115Key(t, scope, account, branch, index).ECPrivKey()
 	require.NoError(t, err)
 	wif, err := btcutil.NewWIF(privKey, &chaincfg.SimNetParams, true)
 	require.NoError(t, err)

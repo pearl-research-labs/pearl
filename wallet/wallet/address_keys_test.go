@@ -40,7 +40,7 @@ func getKey(t *testing.T, w *Wallet, addr btcutil.Address) (*btcec.PrivateKey, b
 func TestAddressPrivateKeys(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	external, err := w.NewAddress(waddrmgr.DefaultAccountNum)
 	require.NoError(t, err)
 	change, err := w.NewChangeAddress(waddrmgr.DefaultAccountNum)

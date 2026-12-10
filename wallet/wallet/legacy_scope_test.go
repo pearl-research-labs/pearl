@@ -144,9 +144,9 @@ func dumpWalletFileScope(t *testing.T, dir string, scope waddrmgr.KeyScope) map[
 	return dumpKeyScope(t, db, scope)
 }
 
-// deriveV115Addr returns the taproot address of the key m/purpose'/coin'/account'/branch/index of the v1.1.5 wallet's
-// seed, derived the way the address manager derives its addresses.
-func deriveV115Addr(t *testing.T, scope waddrmgr.KeyScope, account, branch, index uint32) *btcutil.AddressTaproot {
+// deriveV115Key returns the extended key m/purpose'/coin'/account'/branch/index of the v1.1.5 wallet's seed, derived
+// the way the address manager derives its keys.
+func deriveV115Key(t *testing.T, scope waddrmgr.KeyScope, account, branch, index uint32) *hdkeychain.ExtendedKey {
 	t.Helper()
 
 	seed, err := hex.DecodeString(v115Seed)
@@ -164,7 +164,15 @@ func deriveV115Addr(t *testing.T, scope waddrmgr.KeyScope, account, branch, inde
 		key, err = key.DeriveNonStandard(child) // nolint:staticcheck
 		require.NoError(t, err)
 	}
-	pubKey, err := key.ECPubKey()
+	return key
+}
+
+// deriveV115Addr returns the taproot address of the key m/purpose'/coin'/account'/branch/index of the v1.1.5 wallet's
+// seed, derived the way the address manager derives its addresses.
+func deriveV115Addr(t *testing.T, scope waddrmgr.KeyScope, account, branch, index uint32) *btcutil.AddressTaproot {
+	t.Helper()
+
+	pubKey, err := deriveV115Key(t, scope, account, branch, index).ECPubKey()
 	require.NoError(t, err)
 	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
 	addr, err := btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), &chaincfg.SimNetParams)

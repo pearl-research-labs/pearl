@@ -5,6 +5,7 @@
 package txauthor
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -231,42 +232,22 @@ func TestNewUnsignedTransaction(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		inputSource := makeInputSource(test.UnspentOutputs)
-		tx, err := NewUnsignedTransaction(test.Outputs, test.RelayFee, inputSource, changeSource)
-		switch e := err.(type) {
-		case nil:
-		case InputSourceError:
-			if !test.InputSourceError {
-				t.Errorf("Test %d: Returned InputSourceError but expected "+
-					"change output with amount %v", i, test.ChangeAmount)
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			tx, err := NewUnsignedTransaction(test.Outputs, test.RelayFee, makeInputSource(test.UnspentOutputs),
+				changeSource)
+			if test.InputSourceError {
+				var inputSourceErr InputSourceError
+				require.ErrorAs(t, err, &inputSourceErr)
+				return
 			}
-			continue
-		default:
-			t.Errorf("Test %d: Unexpected error: %v", i, e)
-			continue
-		}
-		if tx.ChangeIndex < 0 {
-			if test.ChangeAmount != 0 {
-				t.Errorf("Test %d: No change output added but expected output with amount %v",
-					i, test.ChangeAmount)
-				continue
-			}
-		} else {
-			changeAmount := btcutil.Amount(tx.Tx.TxOut[tx.ChangeIndex].Value)
+			require.NoError(t, err)
 			if test.ChangeAmount == 0 {
-				t.Errorf("Test %d: Included change output with value %v but expected no change",
-					i, changeAmount)
-				continue
+				assert.Negative(t, tx.ChangeIndex, "change output added")
+			} else {
+				require.GreaterOrEqual(t, tx.ChangeIndex, 0, "no change output added")
+				assert.Equal(t, test.ChangeAmount, btcutil.Amount(tx.Tx.TxOut[tx.ChangeIndex].Value))
 			}
-			if changeAmount != test.ChangeAmount {
-				t.Errorf("Test %d: Got change amount %v, Expected %v",
-					i, changeAmount, test.ChangeAmount)
-				continue
-			}
-		}
-		if len(tx.Tx.TxIn) != test.InputCount {
-			t.Errorf("Test %d: Used %d outputs from input source, Expected %d",
-				i, len(tx.Tx.TxIn), test.InputCount)
-		}
+			assert.Len(t, tx.Tx.TxIn, test.InputCount)
+		})
 	}
 }

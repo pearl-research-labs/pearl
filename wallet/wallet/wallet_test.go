@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -78,28 +77,13 @@ func TestLocateBirthdayBlock(t *testing.T) {
 		},
 	}
 
+	chainConn := createMockChainConn(chainParams.GenesisBlock, numBlocks, blockInterval)
 	for _, testCase := range testCases {
-		testCase := testCase
-		success := t.Run(testCase.name, func(t *testing.T) {
-			chainConn := createMockChainConn(
-				chainParams.GenesisBlock, numBlocks, blockInterval,
-			)
-			birthdayBlock, err := locateBirthdayBlock(
-				chainConn, testCase.birthday,
-			)
-			if err != nil {
-				t.Fatalf("unable to locate birthday block: %v",
-					err)
-			}
-			if birthdayBlock.Height != testCase.birthdayHeight {
-				t.Fatalf("expected birthday block with height "+
-					"%d, got %d", testCase.birthdayHeight,
-					birthdayBlock.Height)
-			}
+		t.Run(testCase.name, func(t *testing.T) {
+			birthdayBlock, err := locateBirthdayBlock(chainConn, testCase.birthday)
+			require.NoError(t, err)
+			require.Equal(t, testCase.birthdayHeight, birthdayBlock.Height)
 		})
-		if !success {
-			break
-		}
 	}
 }
 
@@ -164,8 +148,7 @@ func TestCalcConf(t *testing.T) {
 // TestDuplicateAddressDerivation tests that duplicate addresses are not
 // derived when multiple goroutines are concurrently requesting new addresses.
 func TestDuplicateAddressDerivation(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	var (
 		m           sync.Mutex
@@ -178,7 +161,7 @@ func TestDuplicateAddressDerivation(t *testing.T) {
 		for n := 0; n < 10; n++ {
 			eg.Go(func() error {
 				addrs := make([]btcutil.Address, 10)
-				for i := 0; i < 10; i++ {
+				for i := range addrs {
 					addr, err := w.NewAddress(0)
 					if err != nil {
 						return err
@@ -193,10 +176,7 @@ func TestDuplicateAddressDerivation(t *testing.T) {
 				for idx := range addrs {
 					addrStr := addrs[idx].String()
 					if a, ok := globalAddrs[addrStr]; ok {
-						return fmt.Errorf("duplicate "+
-							"address! already "+
-							"have %v, want to "+
-							"add %v", a, addrs[idx])
+						return fmt.Errorf("duplicate address: already have %v, want to add %v", a, addrs[idx])
 					}
 
 					globalAddrs[addrStr] = addrs[idx]
@@ -226,7 +206,7 @@ func TestEndRecovery(t *testing.T) {
 	// when using Oyster with a fresh seed, because it requires an early
 	// birthday to be set or established.
 
-	w, cleanup := testWallet(t)
+	w := testWallet(t)
 
 	blockHashCalled := make(chan struct{})
 
@@ -249,16 +229,12 @@ func TestEndRecovery(t *testing.T) {
 	}()
 
 	getBlockHashCalls := func(expCalls int) {
-		var i int
-		for {
+		t.Helper()
+		for range expCalls {
 			select {
 			case <-blockHashCalled:
-				i++
 			case <-time.After(time.Second):
-				t.Fatal("expected BlockHash to be called")
-			}
-			if i == expCalls {
-				break
+				require.FailNow(t, "expected BlockHash to be called")
 			}
 		}
 	}
@@ -280,11 +256,9 @@ func TestEndRecovery(t *testing.T) {
 	case <-blockHashCalled:
 	case <-recoveryDone:
 	}
-	cleanup()
 
 	// Try again.
-	w, cleanup = testWallet(t)
-	defer cleanup()
+	w = testWallet(t)
 
 	// We'll catch the error to make sure we're hitting our desired path. The
 	// WaitGroup isn't required for the test, but does show how it completes
@@ -324,19 +298,15 @@ func TestEndRecovery(t *testing.T) {
 	select {
 	case <-waitedForShutdown:
 	case <-time.After(time.Second):
-		t.Fatal("WaitForShutdown never returned")
+		require.FailNow(t, "WaitForShutdown never returned")
 	}
-
-	if !strings.EqualFold(err.Error(), "recovery: forced shutdown") {
-		t.Fatal("wrong error")
-	}
+	require.EqualError(t, err, "recovery: forced shutdown")
 }
 
 // TestListTransactions pins the listing rules and paging. Callers page by the transactions they were shown, so a
 // transaction listing several entries or none must not shift what from and count select.
 func TestListTransactions(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 
 	var receives []string
 	for i := range 3 {

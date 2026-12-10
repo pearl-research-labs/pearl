@@ -63,7 +63,7 @@ type unspentFixture struct {
 func newUnspentFixture(t *testing.T) *unspentFixture {
 	t.Helper()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	setSyncedTip(t, w, unspentFixtureSynced)
 	account, err := w.NextAccount("second")
 	require.NoError(t, err)
@@ -355,9 +355,12 @@ func TestOwnedUnspentListUnspentMaxConf(t *testing.T) {
 	}
 }
 
-// calculateAccountBalance returns the balance getbalance gives for account, or the error.
-func calculateAccountBalance(w *Wallet, account uint32, minconf int32) (btcutil.Amount, error) {
-	return w.CalculateAccountBalance(account, minconf)
+// bip86ScopeBucket returns the bucket of key scopes in the address manager namespace of tx, and the key of BIP0086's.
+func bip86ScopeBucket(tx walletdb.ReadWriteTx) (scopes walletdb.ReadWriteBucket, key []byte) {
+	var scopeKey [8]byte
+	binary.LittleEndian.PutUint32(scopeKey[:4], waddrmgr.KeyScopeBIP0086.Purpose)
+	binary.LittleEndian.PutUint32(scopeKey[4:], waddrmgr.KeyScopeBIP0086.Coin)
+	return tx.ReadWriteBucket(waddrmgrNamespaceKey).NestedReadWriteBucket([]byte("scope")), scopeKey[:]
 }
 
 // TestOwnedUnspentAgree checks that, for each minconf, the wallet balance is the sum of the account balances and of
@@ -448,12 +451,8 @@ func TestOwnedUnspentAddrAccountError(t *testing.T) {
 
 	f := newUnspentFixture(t)
 	require.NoError(t, walletdb.Update(f.w.db, func(tx walletdb.ReadWriteTx) error {
-		scope := waddrmgr.KeyScopeBIP0086
-		var scopeKey [8]byte
-		binary.LittleEndian.PutUint32(scopeKey[:4], scope.Purpose)
-		binary.LittleEndian.PutUint32(scopeKey[4:], scope.Coin)
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return ns.NestedReadWriteBucket([]byte("scope")).DeleteNestedBucket(scopeKey[:])
+		scopes, key := bip86ScopeBucket(tx)
+		return scopes.DeleteNestedBucket(key)
 	}))
 	requireScopeNotFound := func(t *testing.T, err error, call string) {
 		t.Helper()
@@ -465,7 +464,7 @@ func TestOwnedUnspentAddrAccountError(t *testing.T) {
 			_, err := f.w.CalculateBalance(minconf)
 			requireScopeNotFound(t, err, "CalculateBalance")
 			for account := range uint32(2) {
-				_, err = calculateAccountBalance(f.w, account, minconf)
+				_, err = f.w.CalculateAccountBalance(account, minconf)
 				requireScopeNotFound(t, err, fmt.Sprintf("account %d balance", account))
 			}
 			// AccountBalances already fails reading the last account, before it walks the outputs.
@@ -496,14 +495,8 @@ func TestListUnspentAccountNameError(t *testing.T) {
 
 	f := newUnspentFixture(t)
 	require.NoError(t, walletdb.Update(f.w.db, func(tx walletdb.ReadWriteTx) error {
-		scope := waddrmgr.KeyScopeBIP0086
-		var scopeKey [8]byte
-		binary.LittleEndian.PutUint32(scopeKey[:4], scope.Purpose)
-		binary.LittleEndian.PutUint32(scopeKey[4:], scope.Coin)
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		idx := ns.NestedReadWriteBucket([]byte("scope")).NestedReadWriteBucket(scopeKey[:]).
-			NestedReadWriteBucket([]byte("acctididx"))
-		return idx.Delete([]byte{1, 0, 0, 0})
+		scopes, key := bip86ScopeBucket(tx)
+		return scopes.NestedReadWriteBucket(key).NestedReadWriteBucket([]byte("acctididx")).Delete([]byte{1, 0, 0, 0})
 	}))
 
 	_, err := f.w.ListUnspent(0, math.MaxInt32)

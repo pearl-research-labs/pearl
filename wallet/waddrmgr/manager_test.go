@@ -96,7 +96,8 @@ func TestChangePassphraseKeyGenFails(t *testing.T) {
 	t.Cleanup(func() { SetSecretKeyGen(oldKeyGen) })
 
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		return mgr.ChangePassphrase(tx.ReadWriteBucket(waddrmgrNamespaceKey), privPassphrase, privPassphrase2, fastScrypt)
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		return mgr.ChangePassphrase(ns, privPassphrase, privPassphrase2, fastScrypt)
 	})
 	require.True(t, IsError(err, ErrCrypto), "ChangePassphrase: %v", err)
 }

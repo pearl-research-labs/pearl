@@ -33,7 +33,7 @@ func TestBalanceMatchesUnspentOutputs(t *testing.T) {
 
 	for seed := int64(1); seed <= 8; seed++ {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
-			w, _ := testWallet(t)
+			w := testWallet(t)
 			rng := rand.New(rand.NewSource(seed))
 
 			var scripts [][]byte

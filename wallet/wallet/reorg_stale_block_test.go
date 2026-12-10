@@ -308,8 +308,7 @@ func TestLowestStaleBlockHeight(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w, cleanup := testWallet(t)
-			defer cleanup()
+			w := testWallet(t)
 
 			for _, rec := range tt.records {
 				mineCoinbase(t, w, rec.branch, rec.height)
@@ -323,12 +322,10 @@ func TestLowestStaleBlockHeight(t *testing.T) {
 	}
 }
 
-// TestRollbackToChainOrphanedCoinbase covers the reported failure: a coinbase
-// from an orphaned block survives in the store while the address manager has
-// long since been advanced over the canonical branch.
+// TestRollbackToChainOrphanedCoinbase checks the rollback when a coinbase from an orphaned block is still in the
+// store while the address manager has been advanced over the canonical branch.
 func TestRollbackToChainOrphanedCoinbase(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
 	canonical := mineCoinbase(t, w, canonicalBranch, forkHeight+10)
@@ -356,8 +353,7 @@ func TestRollbackToChainOrphanedCoinbase(t *testing.T) {
 // unspent output of its own: it only spends one, which leaves a live UTXO
 // wrongly marked as spent.
 func TestRollbackToChainSpentOnlyBlock(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	spendable := mineCoinbase(t, w, canonicalBranch, forkHeight-5)
 	spender := spendCoinbase(t, w, orphanedBranch, forkHeight, spendable)
@@ -380,8 +376,7 @@ func TestRollbackToChainSpentOnlyBlock(t *testing.T) {
 // TestRollbackToChainDeepStaleBlock ensures a mismatch further below the tip
 // than the manager keeps block hashes for is still repaired.
 func TestRollbackToChainDeepStaleBlock(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	tip := forkHeight + waddrmgr.MaxReorgDepth
 	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
@@ -398,8 +393,7 @@ func TestRollbackToChainDeepStaleBlock(t *testing.T) {
 // TestRollbackToChainCanonicalStore ensures a wallet that agrees with the
 // chain is left untouched.
 func TestRollbackToChainCanonicalStore(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	coinbase := mineCoinbase(t, w, canonicalBranch, forkHeight+10)
 	syncManagerTo(t, w, canonicalBranch, forkHeight, tipHeight)
@@ -412,11 +406,9 @@ func TestRollbackToChainCanonicalStore(t *testing.T) {
 	assert.Equal(t, tipHeight, w.Manager.SyncedTo().Height)
 }
 
-// TestRollbackToChainStaleManager is a regression test for the pre-existing
-// repair path, where the address manager itself holds the stale hashes.
+// TestRollbackToChainStaleManager checks the rollback when the address manager itself holds the stale hashes.
 func TestRollbackToChainStaleManager(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	coinbase := mineCoinbase(t, w, canonicalBranch, forkHeight+10)
 	syncManagerTo(t, w, orphanedBranch, forkHeight-1, forkHeight+20)
@@ -429,11 +421,10 @@ func TestRollbackToChainStaleManager(t *testing.T) {
 	assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
 }
 
-// TestDisconnectBlockNotChainSynced pins the current behavior of the live
-// disconnect path, which this change only instruments.
+// TestDisconnectBlockNotChainSynced checks that the live disconnect path changes nothing while the wallet is not chain
+// synced: the block's credits stay and the sync height does not move.
 func TestDisconnectBlockNotChainSynced(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
 	syncManagerTo(t, w, orphanedBranch, forkHeight, forkHeight)
@@ -453,8 +444,7 @@ func TestDisconnectBlockNotChainSynced(t *testing.T) {
 // hash, height and header time of the new tip, the hash recorded at the disconnected height stays until a block
 // replaces it, and the transactions of the disconnected block are rolled back.
 func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight+1)
 	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight+1)

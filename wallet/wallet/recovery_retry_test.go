@@ -63,7 +63,7 @@ func (c *filterScriptChainClient) FilterBlocks(req *chain.FilterBlocksRequest) (
 func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 
 	scopedMgr := w.Manager.ScopedKeyManager()
 

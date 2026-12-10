@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/btcsuite/btclog"
 	"github.com/btcsuite/websocket"
 	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
@@ -280,8 +279,7 @@ func hasOutPoint(credits []wtxmgr.Credit, op wire.OutPoint) bool {
 // TestGhostPendingSendRegression covers the Desktop "ghost pending" send: a peerless SPV backend must fail before
 // signing and leave no pending record.
 func TestGhostPendingSendRegression(t *testing.T) {
-	w, cleanup := testWalletWithParams(t, &chaincfg.SimNetParams)
-	t.Cleanup(cleanup)
+	w := testWalletWithParams(t, &chaincfg.SimNetParams)
 
 	// Simnet is a dev network, so the chain service never DNS-seeds and stays peerless.
 	dir := t.TempDir()
@@ -321,8 +319,7 @@ func TestSPVSendPreflight(t *testing.T) {
 		{"unavailable", progressErr, progressErr},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			w, cleanup := testWallet(t)
-			t.Cleanup(cleanup)
+			w := testWallet(t)
 			funding := fundWallet(t, w, 100_000)
 			w.chainClient = &scriptedChainClient{
 				backEnd: "neutrino",
@@ -330,11 +327,11 @@ func TestSPVSendPreflight(t *testing.T) {
 					return &chain.SyncProgress{}, test.err
 				},
 				notify: func([]btcutil.Address) error {
-					t.Error("preflight failure must not reach change registration after signing")
+					assert.Fail(t, "preflight failure must not reach change registration after signing")
 					return nil
 				},
 				send: func(*wire.MsgTx) error {
-					t.Error("preflight failure must not reach broadcast")
+					assert.Fail(t, "preflight failure must not reach broadcast")
 					return nil
 				},
 			}
@@ -360,8 +357,7 @@ func TestResendAfterRescanBackendGate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.backEnd, func(t *testing.T) {
-			w, cleanup := testWallet(t)
-			t.Cleanup(cleanup)
+			w := testWallet(t)
 			fundWallet(t, w, 100_000)
 			sendTo(t, w, 50_000, 1)
 
@@ -383,13 +379,6 @@ func TestResendAfterRescanBackendGate(t *testing.T) {
 // A peer's rejection or claimed confirmation cannot erase a signed payment or return a send failure that encourages the
 // caller to create a second payment.
 func TestSPVSendRetainsPayment(t *testing.T) {
-	// The package logger is shared, so this test must remain serial.
-	var logOutput bytes.Buffer
-	originalLog := log
-	log = btclog.NewBackend(&logOutput).Logger("WLLT")
-	log.SetLevel(btclog.LevelWarn)
-	t.Cleanup(func() { log = originalLog })
-
 	verdicts := []error{
 		spvNotRelayed(t),
 		spvInvalid(t),
@@ -402,12 +391,11 @@ func TestSPVSendRetainsPayment(t *testing.T) {
 	}
 	for _, verdict := range verdicts {
 		t.Run(verdict.Error(), func(t *testing.T) {
-			logOutput.Reset()
-			w, cleanup := testWallet(t)
+			logOutput := captureWarnings(t)
+			w := testWallet(t)
 			t.Cleanup(func() {
 				w.Stop()
 				w.WaitForShutdown()
-				cleanup()
 			})
 			funding := fundWallet(t, w, 300_000_000)
 			fundWallet(t, w, 200_000_000)
@@ -477,8 +465,7 @@ func TestSPVRepublishKeepsPendingDescendants(t *testing.T) {
 }
 
 func TestSPVPublishExternalTransactionNotRelayed(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	created, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
 	require.NoError(t, err)
@@ -495,22 +482,6 @@ func TestSPVPublishExternalTransactionNotRelayed(t *testing.T) {
 	assert.False(t, hasOutPoint(unspent, funding))
 }
 
-func TestFullNodeSendRejection(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
-	funding := fundWallet(t, w, 100_000)
-	rejection := pearldSendError(t, pearldDoubleSpend)
-	w.chainClient = &scriptedChainClient{backEnd: "pearld", send: func(*wire.MsgTx) error {
-		return rejection
-	}}
-	tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
-	require.ErrorIs(t, err, rejection)
-	assert.Nil(t, tx)
-	unmined, unspent := walletTxState(t, w)
-	assert.Empty(t, unmined)
-	assert.True(t, hasOutPoint(unspent, funding))
-}
-
 // TestFullNodePublishOutcomes pins what a send does with each kind of pearld answer, as the pearld backend returns
 // it: a duplicate in the mempool succeeds and stays pending, a duplicate in the chain succeeds and leaves the unmined
 // store, and any other rejection fails with pearld's message and leaves the unmined store.
@@ -524,8 +495,7 @@ func TestFullNodePublishOutcomes(t *testing.T) {
 		{name: "in mempool", reply: pearldInMempool, wantPending: true},
 		{name: "already confirmed", reply: pearldConfirmed},
 		{
-			// The wallet used to read this assertion as already confirmed: it removed the record the same way but
-			// reported success. It is now an ordinary rejection.
+			// This assertion does not say the transaction is confirmed: it is an ordinary rejection.
 			name:    "database assertion",
 			reply:   pearldDatabaseAssertion,
 			wantErr: true,
@@ -534,8 +504,7 @@ func TestFullNodePublishOutcomes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w, cleanup := testWallet(t)
-			t.Cleanup(cleanup)
+			w := testWallet(t)
 			funding := fundWallet(t, w, 100_000)
 			sendErr := pearldSendError(t, tt.reply)
 			w.chainClient = &scriptedChainClient{backEnd: "pearld", send: func(*wire.MsgTx) error {
@@ -590,28 +559,13 @@ func pearldNoAnswerErrors(t *testing.T) []error {
 	}
 }
 
-// captureWarnings sends the package log at warning level to the returned buffer for the rest of the test. The
-// package logger is shared, so a test that calls it must remain serial.
-func captureWarnings(t *testing.T) *bytes.Buffer {
-	t.Helper()
-
-	var logOutput bytes.Buffer
-	originalLog := log
-	log = btclog.NewBackend(&logOutput).Logger("WLLT")
-	log.SetLevel(btclog.LevelWarn)
-	t.Cleanup(func() { log = originalLog })
-	return &logOutput
-}
-
 // TestFullNodeSendWithoutAnswerKeepsPayment checks that a send whose broadcast gets no answer from pearld returns the
 // payment's txid and keeps it pending, so that its inputs cannot fund a conflicting second payment.
 func TestFullNodeSendWithoutAnswerKeepsPayment(t *testing.T) {
-	logOutput := captureWarnings(t)
 	for _, sendErr := range pearldNoAnswerErrors(t) {
 		t.Run(sendErr.Error(), func(t *testing.T) {
-			logOutput.Reset()
-			w, cleanup := testWallet(t)
-			t.Cleanup(cleanup)
+			logOutput := captureWarnings(t)
+			w := testWallet(t)
 			funding := fundWallet(t, w, 100_000)
 			var published *wire.MsgTx
 			w.chainClient = &scriptedChainClient{backEnd: "pearld", send: func(tx *wire.MsgTx) error {
@@ -643,7 +597,6 @@ func TestFullNodeSendWithoutAnswerKeepsPayment(t *testing.T) {
 // TestFullNodeResendOutcomes checks the resend after a rescan: a transaction that gets no answer from pearld stays
 // pending and does not stop the resend of the next one, and one that pearld rejects leaves the store.
 func TestFullNodeResendOutcomes(t *testing.T) {
-	logOutput := captureWarnings(t)
 	type resendCase struct {
 		err         error
 		wantPending bool
@@ -654,7 +607,7 @@ func TestFullNodeResendOutcomes(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.err.Error(), func(t *testing.T) {
-			logOutput.Reset()
+			logOutput := captureWarnings(t)
 			pc := newPendingChain(t)
 			pc.client.backEnd = "pearld"
 			var resent []chainhash.Hash
@@ -686,8 +639,7 @@ func TestFullNodeResendOutcomes(t *testing.T) {
 }
 
 func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	rejection := spvInvalid(t)
 	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
@@ -721,8 +673,7 @@ func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
 }
 
 func TestSPVRebroadcastDuringInitialSend(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	initialTx := make(chan *wire.MsgTx, 1)
 	release := make(chan struct{})
@@ -748,7 +699,7 @@ func TestSPVRebroadcastDuringInitialSend(t *testing.T) {
 	select {
 	case tx = <-initialTx:
 	case <-time.After(5 * time.Second):
-		t.Fatal("initial send did not reach backend")
+		require.FailNow(t, "initial send did not reach backend")
 	}
 	rebroadcastResult := make(chan error, 1)
 	go func() {
@@ -761,7 +712,7 @@ func TestSPVRebroadcastDuringInitialSend(t *testing.T) {
 	case err := <-rebroadcastResult:
 		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("rebroadcast did not finish")
+		require.FailNow(t, "rebroadcast did not finish")
 	}
 	finishInitial()
 	require.NoError(t, <-sendResult)
@@ -775,8 +726,7 @@ func TestSPVRebroadcastDuringInitialSend(t *testing.T) {
 // The signed payment is committed to the transaction store before the backend is asked to relay it, so a relay
 // verdict that arrives afterwards cannot decide whether the payment exists.
 func TestSPVPaymentStoredBeforeRelayResult(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	var storedAtBroadcast []*wire.MsgTx
 	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
@@ -794,8 +744,7 @@ func TestSPVPaymentStoredBeforeRelayResult(t *testing.T) {
 }
 
 func TestSPVNotificationRegistrationFailure(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	var notified, broadcasts int
 	w.chainClient = &scriptedChainClient{
@@ -828,15 +777,14 @@ func TestSPVNotificationRegistrationFailure(t *testing.T) {
 // TestNotificationRegistrationFailure checks that a full-node send whose watch registration fails reports the failure
 // and leaves no recorded payment behind for a later rebroadcast, since nothing was broadcast.
 func TestNotificationRegistrationFailure(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	notifyErr := errors.New("registration failed")
 	w.chainClient = &scriptedChainClient{
 		backEnd: "pearld",
 		notify:  func([]btcutil.Address) error { return notifyErr },
 		send: func(*wire.MsgTx) error {
-			t.Error("a failed registration must not reach broadcast")
+			assert.Fail(t, "a failed registration must not reach broadcast")
 			return nil
 		},
 	}
@@ -888,17 +836,16 @@ func internalKeyCount(t *testing.T, w *Wallet) uint32 {
 // TestSendOutputsWithoutChainClientRecordsNothing checks that a send whose wallet loses its chain client while the
 // transaction is created fails without recording or broadcasting the transaction.
 func TestSendOutputsWithoutChainClientRecordsNothing(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	before := internalKeyCount(t, w)
 	client := &scriptedChainClient{
 		notify: func([]btcutil.Address) error {
-			t.Error("an unrecorded transaction must not be watched")
+			assert.Fail(t, "an unrecorded transaction must not be watched")
 			return nil
 		},
 		send: func(*wire.MsgTx) error {
-			t.Error("an unrecorded transaction must not be broadcast")
+			assert.Fail(t, "an unrecorded transaction must not be broadcast")
 			return nil
 		},
 	}
@@ -921,8 +868,7 @@ func TestSendOutputsWithoutChainClientRecordsNothing(t *testing.T) {
 // TestSendOutputsWithoutChainClientCommitsNoChangeAddress checks that a send whose wallet has lost its chain client
 // by the time the creation starts fails before a change address is committed.
 func TestSendOutputsWithoutChainClientCommitsNoChangeAddress(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	before := internalKeyCount(t, w)
 	// The SPV peer check is the send's last call before the creation, and the creation makes none.

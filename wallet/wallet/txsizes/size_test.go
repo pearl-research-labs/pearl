@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestEstimateSerializeSizeTaproot(t *testing.T) {
@@ -54,11 +55,8 @@ func TestEstimateSerializeSizeTaproot(t *testing.T) {
 				outputs = append(outputs, wire.NewTxOut(0, script))
 			}
 
-			estimated := EstimateSerializeSize(test.inputCount, outputs, test.addChangeOutput)
-			if estimated != test.expectedSizeEstimate {
-				t.Errorf("Expected estimated size to be %d, got %d",
-					test.expectedSizeEstimate, estimated)
-			}
+			estimate := EstimateSerializeSize(test.inputCount, outputs, test.addChangeOutput)
+			assert.Equal(t, test.expectedSizeEstimate, estimate)
 		})
 	}
 }
@@ -97,12 +95,8 @@ func TestEstimateVirtualSizeTaproot(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			// Use legacy signature but only pass P2TR inputs
 			estimated := EstimateVirtualSize(0, test.numP2TRIns, 0, 0, test.outputs, test.changeScriptSize)
-			if estimated != test.expectedVSize {
-				t.Errorf("Expected virtual size to be %d, got %d",
-					test.expectedVSize, estimated)
-			}
+			assert.Equal(t, test.expectedVSize, estimated)
 		})
 	}
 }

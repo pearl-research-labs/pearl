@@ -75,7 +75,7 @@ func TestUnlockTimeout(t *testing.T) {
 
 	t.Run("timed unlock relocks", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, shortTimeout))
 		require.False(t, w.Locked())
 		require.Eventually(t, w.Locked, eventualWait, tick)
@@ -84,7 +84,7 @@ func TestUnlockTimeout(t *testing.T) {
 
 	t.Run("untimed unlock stays unlocked", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, 0))
 		require.False(t, relockPending(w))
 		require.Never(t, w.Locked, quietPeriod, tick)
@@ -92,7 +92,7 @@ func TestUnlockTimeout(t *testing.T) {
 
 	t.Run("negative timeout is refused", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, shortTimeout))
 		gen := currentRelockGen(w)
 
@@ -111,7 +111,7 @@ func TestUnlockReplacesTimeout(t *testing.T) {
 
 	t.Run("short then long", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, shortTimeout))
 		require.NoError(t, w.Unlock(passphrase, 10*time.Minute))
 		require.Never(t, w.Locked, quietPeriod, tick)
@@ -119,7 +119,7 @@ func TestUnlockReplacesTimeout(t *testing.T) {
 
 	t.Run("timed then untimed", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, shortTimeout))
 		require.NoError(t, w.Unlock(passphrase, 0))
 		require.Never(t, w.Locked, quietPeriod, tick)
@@ -127,7 +127,7 @@ func TestUnlockReplacesTimeout(t *testing.T) {
 
 	t.Run("untimed then timed", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, 0))
 		require.NoError(t, w.Unlock(passphrase, shortTimeout))
 		require.Eventually(t, w.Locked, eventualWait, tick)
@@ -135,7 +135,7 @@ func TestUnlockReplacesTimeout(t *testing.T) {
 
 	t.Run("long then short", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, 10*time.Minute))
 		require.NoError(t, w.Unlock(passphrase, shortTimeout))
 		require.Eventually(t, w.Locked, eventualWait, tick)
@@ -145,7 +145,7 @@ func TestUnlockReplacesTimeout(t *testing.T) {
 	// callback directly stands in for that.
 	t.Run("replaced timer callback does nothing", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, 10*time.Minute))
 		staleGen := currentRelockGen(w)
 		require.NoError(t, w.Unlock(passphrase, 0))
@@ -159,7 +159,7 @@ func TestUnlockReplacesTimeout(t *testing.T) {
 func TestFailedUnlockKeepsTimeout(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	require.NoError(t, w.Unlock(passphrase, 2*shortTimeout))
 	gen := currentRelockGen(w)
 
@@ -176,7 +176,7 @@ func TestFailedUnlockKeepsTimeout(t *testing.T) {
 func TestLockCancelsTimeout(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	require.NoError(t, w.Unlock(passphrase, shortTimeout))
 	w.Lock()
 	require.True(t, w.Locked())
@@ -194,7 +194,7 @@ func TestExpiredTimeoutWaitsForTxCreation(t *testing.T) {
 
 	t.Run("relock waits", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, shortTimeout/2))
 
 		w.lockStateMu.Lock()
@@ -208,7 +208,7 @@ func TestExpiredTimeoutWaitsForTxCreation(t *testing.T) {
 	// of the two takes the mutex first.
 	t.Run("waiting creation fails", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		fundWallet(t, w, 100_000)
 		require.NoError(t, w.Unlock(passphrase, shortTimeout/2))
 
@@ -230,7 +230,7 @@ func TestExpiredTimeoutWaitsForTxCreation(t *testing.T) {
 func TestCreateTxLockedWallet(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	fundWallet(t, w, 100_000)
 	w.Lock()
 
@@ -245,7 +245,7 @@ func TestCreateTxLockedWallet(t *testing.T) {
 func TestLockStateWaitsForTxCreation(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	fundWallet(t, w, 100_000)
 	require.NoError(t, w.Unlock(passphrase, 0))
 
@@ -305,7 +305,7 @@ func TestLockStateWaitsForTxCreation(t *testing.T) {
 func TestLockStateConcurrency(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	for range 4 {
 		fundWallet(t, w, 100_000)
 	}
@@ -317,8 +317,8 @@ func TestLockStateConcurrency(t *testing.T) {
 			defer wg.Done()
 			for range 10 {
 				_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 1, 1000, nil)
-				if err != nil && !waddrmgr.IsError(err, waddrmgr.ErrLocked) {
-					t.Errorf("createTx: %v", err)
+				if !waddrmgr.IsError(err, waddrmgr.ErrLocked) {
+					assert.NoError(t, err, "createTx")
 				}
 			}
 		}()
@@ -326,15 +326,11 @@ func TestLockStateConcurrency(t *testing.T) {
 	changes := []func(i int){
 		func(int) { w.Lock() },
 		func(i int) {
-			if err := w.Unlock(passphrase, time.Duration(i%3)*time.Millisecond); err != nil {
-				t.Errorf("Unlock: %v", err)
-			}
+			assert.NoError(t, w.Unlock(passphrase, time.Duration(i%3)*time.Millisecond), "Unlock")
 		},
 		func(int) { w.Locked() },
 		func(int) {
-			if err := w.ChangePrivatePassphrase(passphrase, passphrase); err != nil {
-				t.Errorf("ChangePrivatePassphrase: %v", err)
-			}
+			assert.NoError(t, w.ChangePrivatePassphrase(passphrase, passphrase), "ChangePrivatePassphrase")
 		},
 	}
 	for _, change := range changes {
@@ -355,7 +351,7 @@ func TestStopLocksWallet(t *testing.T) {
 	for _, timeout := range []time.Duration{0, 2 * shortTimeout, 10 * time.Minute} {
 		t.Run(timeout.String(), func(t *testing.T) {
 			t.Parallel()
-			w, _ := testWallet(t)
+			w := testWallet(t)
 			require.NoError(t, w.Unlock(passphrase, timeout))
 			staleGen := currentRelockGen(w)
 
@@ -388,15 +384,15 @@ func TestStopLocksWallet(t *testing.T) {
 func TestUnlockRacingStop(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	for range 20 {
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			err := w.Unlock(passphrase, 0)
-			if err != nil && !errors.Is(err, ErrWalletShuttingDown) {
-				t.Errorf("Unlock: %v", err)
+			if !errors.Is(err, ErrWalletShuttingDown) {
+				assert.NoError(t, err, "Unlock")
 			}
 		}()
 		go func() {
@@ -417,7 +413,7 @@ func TestUnlockRacingStop(t *testing.T) {
 func TestLockStateOnStoppedWallet(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	fundWallet(t, w, 100_000)
 	stopWallet(w)
 
@@ -485,7 +481,7 @@ func TestChangePrivatePassphraseKeepsLockState(t *testing.T) {
 
 	t.Run("unlocked", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, 0))
 		require.NoError(t, w.ChangePrivatePassphrase(passphrase, []byte("new")))
 		require.False(t, w.Locked())
@@ -499,7 +495,7 @@ func TestChangePrivatePassphraseKeepsLockState(t *testing.T) {
 
 	t.Run("locked", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		w.Lock()
 		require.NoError(t, w.ChangePrivatePassphrase(passphrase, []byte("new")))
 		require.True(t, w.Locked())
@@ -508,7 +504,7 @@ func TestChangePrivatePassphraseKeepsLockState(t *testing.T) {
 
 	t.Run("wrong old passphrase", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, 0))
 		err := w.ChangePrivatePassphrase([]byte("wrong"), []byte("new"))
 		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrWrongPassphrase), "change: %v", err)
@@ -518,7 +514,7 @@ func TestChangePrivatePassphraseKeepsLockState(t *testing.T) {
 
 	t.Run("pending timeout survives", func(t *testing.T) {
 		t.Parallel()
-		w, _ := testWallet(t)
+		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, 2*shortTimeout))
 		require.NoError(t, w.ChangePrivatePassphrase(passphrase, []byte("new")))
 		require.Eventually(t, w.Locked, eventualWait, tick)
@@ -532,7 +528,7 @@ func TestChangePrivatePassphraseKeepsLockState(t *testing.T) {
 func TestCreateTxCountsFromTipAfterWaiting(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	const synced = 1000
 	w.chainClient = &chainReadClient{tip: synced}
 	setSyncedTip(t, w, synced)

@@ -18,7 +18,7 @@ import (
 // TestTxDetails pins the stored details the wallet returns for one transaction: those the transaction store holds for
 // a mined and for an unmined transaction, and nil, with no error, for a transaction the wallet does not have.
 func TestTxDetails(t *testing.T) {
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	setSyncedTip(t, w, 60)
 	mined := addCredit(t, w, 50, false, 1_000)
 	pending := addCredit(t, w, unmined, false, 2_000)

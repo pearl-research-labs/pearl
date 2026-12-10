@@ -84,8 +84,7 @@ func TestFullNodePublishTransactionErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w, cleanup := testWallet(t)
-			t.Cleanup(cleanup)
+			w := testWallet(t)
 			funding := fundWallet(t, w, 100_000)
 			created, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
 			require.NoError(t, err)

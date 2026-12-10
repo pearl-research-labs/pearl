@@ -47,7 +47,7 @@ func disconnectedRPCClient(t *testing.T) *chain.RPCClient {
 // TestCurrentAddressWhilePearldDisconnected checks that the current receive address is still returned while the
 // pearld connection is down, and that a new one is refused, and not created, once the current one has been used.
 func TestCurrentAddressWhilePearldDisconnected(t *testing.T) {
-	w, _ := testWallet(t)
+	w := testWallet(t)
 
 	current, err := w.CurrentAddress(0)
 	require.NoError(t, err)
@@ -72,7 +72,7 @@ func TestCurrentAddressWhilePearldDisconnected(t *testing.T) {
 		case r := <-done:
 			return r.addr, r.err
 		case <-time.After(10 * time.Second):
-			t.Fatal("CurrentAddress is still waiting for pearld")
+			require.FailNow(t, "CurrentAddress is still waiting for pearld")
 			return nil, nil
 		}
 	}
