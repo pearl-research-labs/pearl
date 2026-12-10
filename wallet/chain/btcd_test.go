@@ -16,6 +16,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
+	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/stretchr/testify/require"
 )
@@ -309,4 +310,88 @@ func TestRPCClientHandlerMakesNoRequests(t *testing.T) {
 	client.WaitForShutdown()
 	_, ok := <-client.Notifications()
 	require.False(t, ok, "the notification channel is open after Stop")
+}
+
+// TestRPCClientRescanAfterReconnect checks that a rescan in flight when the connection to pearld drops returns
+// rpcclient.ErrRequestNotResent once the client has reconnected, instead of waiting forever, and that the client
+// keeps working on the new connection, where pearld is not asked for the rescan again.
+func TestRPCClientRescanAfterReconnect(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu      sync.Mutex
+		conns   int
+		methods []string
+	)
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		mu.Lock()
+		conns++
+		connNo := conns
+		mu.Unlock()
+
+		for {
+			var request btcjson.Request
+			if err := conn.ReadJSON(&request); err != nil {
+				return
+			}
+			mu.Lock()
+			methods = append(methods, strconv.Itoa(connNo)+":"+request.Method)
+			mu.Unlock()
+
+			// The first connection drops on the rescan without answering it.
+			if request.Method == "rescan" && connNo == 1 {
+				return
+			}
+			response := btcjson.Response{ID: &request.ID, Result: json.RawMessage("null")}
+			if request.Method == "getcurrentnet" {
+				response.Result = json.RawMessage(strconv.FormatUint(uint64(chaincfg.SimNetParams.Net), 10))
+			}
+			if err := conn.WriteJSON(response); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user", "pass",
+		nil, true)
+	require.NoError(t, err)
+	require.NoError(t, client.Start(t.Context()))
+	t.Cleanup(client.Stop)
+
+	rescanDone := make(chan error, 1)
+	go func() { rescanDone <- client.Rescan(&chainhash.Hash{}, nil, nil) }()
+
+	select {
+	case err := <-rescanDone:
+		require.ErrorIs(t, err, rpcclient.ErrRequestNotResent)
+	case <-time.After(maxDur):
+		t.Fatalf("the rescan did not return within %v of the dropped connection", maxDur)
+	}
+
+	_, err = client.GetCurrentNet()
+	require.NoError(t, err)
+
+	mu.Lock()
+	require.Equal(t, []string{"1:getcurrentnet", "1:rescan", "2:getcurrentnet"}, methods)
+	mu.Unlock()
+
+	stopped := make(chan struct{})
+	go func() {
+		client.Stop()
+		client.WaitForShutdown()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(maxDur):
+		t.Fatalf("Stop did not return within %v", maxDur)
+	}
 }
