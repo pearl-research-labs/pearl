@@ -63,7 +63,9 @@ func logsScreen(cfg *config) error {
 				huh.NewInput().
 					Title("Log file path").
 					Validate(func(s string) error {
-						if !fileExists(cleanAndExpandPath(strings.TrimSpace(s))) {
+						// An empty answer keeps the current file: in accessible mode it is the only way back.
+						s = strings.TrimSpace(s)
+						if s != "" && !fileExists(cleanAndExpandPath(s)) {
 							return fmt.Errorf("file does not exist")
 						}
 						return nil
@@ -73,7 +75,7 @@ func logsScreen(cfg *config) error {
 			if err != nil {
 				return err
 			}
-			if ok {
+			if ok && strings.TrimSpace(newPath) != "" {
 				path = cleanAndExpandPath(strings.TrimSpace(newPath))
 			}
 		}

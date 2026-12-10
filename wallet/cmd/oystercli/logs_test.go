@@ -77,3 +77,18 @@ func TestFollowLogStopsOnPipedEnter(t *testing.T) {
 		require.FailNow(t, "still following the log after the piped Enter")
 	}
 }
+
+// An empty answer to the log path prompt keeps the current file and returns to the Logs menu. In accessible mode it is
+// the only way back from the prompt short of naming an existing file.
+func TestLogPathEmptyAnswerKeepsFile(t *testing.T) {
+	cfg := configWithWalletDB(t)
+	require.NoError(t, os.MkdirAll(filepath.Dir(cfg.logFilePath()), 0o700))
+	require.NoError(t, os.WriteFile(cfg.logFilePath(), []byte("current-log-line\n"), 0o600))
+	printed := endOfInput(t, "4\n\n1\n5\n") // Use a different log file, Enter, Show the last 40 lines, Back
+
+	require.NoError(t, logsScreen(cfg))
+	out := printed()
+
+	assert.NotContains(t, out, "file does not exist")
+	assert.Contains(t, out, "current-log-line")
+}
