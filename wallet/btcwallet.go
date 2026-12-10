@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
@@ -158,37 +159,18 @@ func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader, w *w
 	for {
 		var (
 			chainClient chain.Interface
+			stopSPV     = func() {}
 			err         error
 		)
 
 		if cfg.UseSPV {
-			var (
-				chainService *neutrino.ChainService
-				spvdb        walletdb.DB
-			)
-			netDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
-			spvdb, err = walletdb.Create(
-				"bdb", filepath.Join(netDir, "neutrino.db"),
-				true, cfg.DBTimeout, false,
-			)
+			var neutrinoClient *chain.NeutrinoClient
+			neutrinoClient, stopSPV, err = newSPVChainClient(networkDir(cfg.AppDataDir.Value, activeNet.Params))
 			if err != nil {
-				log.Errorf("Unable to create Neutrino DB: %s", err)
+				time.Sleep(spvRetryDelay)
 				continue
 			}
-			defer spvdb.Close()
-			chainService, err = neutrino.NewChainService(
-				neutrino.Config{
-					DataDir:      netDir,
-					Database:     spvdb,
-					ChainParams:  *activeNet.Params,
-					ConnectPeers: cfg.ConnectPeers,
-					AddPeers:     cfg.AddPeers,
-				})
-			if err != nil {
-				log.Errorf("Couldn't create Neutrino ChainService: %s", err)
-				continue
-			}
-			chainClient = chain.NewNeutrinoClient(activeNet.Params, chainService)
+			chainClient = neutrinoClient
 			err = chainClient.Start(context.Background())
 			if err != nil {
 				log.Errorf("Couldn't start Neutrino client: %s", err)
@@ -206,11 +188,14 @@ func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader, w *w
 
 		chainClient.WaitForShutdown()
 
+		// The SPV chain service is stopped on every path, but only once the wallet no longer uses the chain client.
 		loadedWallet, ok := loader.LoadedWallet()
 		if ok {
 			// Do not attempt a reconnect when the wallet was
 			// explicitly stopped.
 			if loadedWallet.ShuttingDown() {
+				loadedWallet.WaitForShutdown()
+				stopSPV()
 				return
 			}
 
@@ -220,8 +205,58 @@ func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader, w *w
 			// does not require stopping and restarting everything.
 			loadedWallet.Stop()
 			loadedWallet.WaitForShutdown()
+			stopSPV()
 			loadedWallet.Start()
+		} else {
+			stopSPV()
 		}
+	}
+}
+
+// spvRetryDelay is how long rpcClientConnectLoop waits before it tries again to create the SPV chain service.
+const spvRetryDelay = 5 * time.Second
+
+// newSPVChainClient opens neutrino.db in netDir and creates the SPV chain service on it.  It returns a chain client
+// for the service and the function that stops the service and then closes the database, to be called once the
+// started client has shut down and the wallet no longer uses it.  On an error it has logged the error and closed
+// the database again.
+func newSPVChainClient(netDir string) (*chain.NeutrinoClient, func(), error) {
+	spvdb, err := walletdb.Create("bdb", filepath.Join(netDir, "neutrino.db"), true, cfg.DBTimeout, false)
+	if err != nil {
+		log.Errorf("Unable to create Neutrino DB: %s", err)
+		return nil, nil, err
+	}
+	chainService, err := neutrino.NewChainService(
+		neutrino.Config{
+			DataDir:      netDir,
+			Database:     spvdb,
+			ChainParams:  *activeNet.Params,
+			ConnectPeers: cfg.ConnectPeers,
+			AddPeers:     cfg.AddPeers,
+		})
+	if err != nil {
+		log.Errorf("Couldn't create Neutrino ChainService: %s", err)
+		closeSPVDB(spvdb)
+		return nil, nil, err
+	}
+	stop := func() { stopChainService(chainService, spvdb) }
+	return chain.NewNeutrinoClient(activeNet.Params, chainService), stop, nil
+}
+
+// stopChainService stops the SPV chain service and then closes the database it runs on, so that no goroutine of the
+// service uses the database once it is closed.  The service must have been started: ChainService.Stop waits for
+// goroutines that only Start launches.
+func stopChainService(chainService interface{ Stop() error }, spvdb walletdb.DB) {
+	if err := chainService.Stop(); err != nil {
+		log.Errorf("Failed to stop Neutrino ChainService: %v", err)
+	}
+	closeSPVDB(spvdb)
+}
+
+// closeSPVDB closes neutrino.db, logging a failure.
+func closeSPVDB(spvdb walletdb.DB) {
+	if err := spvdb.Close(); err != nil {
+		log.Errorf("Failed to close Neutrino DB: %v", err)
 	}
 }
 
