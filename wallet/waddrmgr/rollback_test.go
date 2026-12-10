@@ -72,6 +72,58 @@ func TestManagerRollback(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestManagerRollbackBirthday tests which birthday blocks a rollback moves: one above the rollback point, or at its
+// height on another branch, moves back to the rollback point and is marked verified; one below it, or the rollback
+// point itself, stays.
+func TestManagerRollbackBirthday(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		birthday *BlockStamp
+		moves    bool
+	}{
+		{name: "above", birthday: blockAt(0xaa, 7), moves: true},
+		{name: "same height, other branch", birthday: blockAt(0xaa, 5), moves: true},
+		{name: "rollback point", birthday: blockAt(0xbb, 5)},
+		{name: "below", birthday: blockAt(0xaa, 4)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			db, mgr := setupManager(t)
+			err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+				for height := int32(1); height <= 10; height++ {
+					if err := mgr.SetSyncedTo(ns, blockAt(0xaa, height)); err != nil {
+						return err
+					}
+				}
+				if err := mgr.SetBirthdayBlock(ns, *test.birthday, false); err != nil {
+					return err
+				}
+				return mgr.Rollback(ns, blockAt(0xbb, 5))
+			})
+			require.NoError(t, err)
+
+			want, wantVerified := *test.birthday, false
+			if test.moves {
+				want, wantVerified = *blockAt(0xbb, 5), true
+			}
+			err = walletdb.View(db, func(tx walletdb.ReadTx) error {
+				birthday, verified, err := mgr.BirthdayBlock(tx.ReadBucket(waddrmgrNamespaceKey))
+				require.NoError(t, err)
+				assert.Equal(t, want.Height, birthday.Height)
+				assert.Equal(t, want.Hash, birthday.Hash)
+				assert.Equal(t, wantVerified, verified)
+				return nil
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
 // TestManagerRollbackPastPrunedHistory covers a rollback whose target predates
 // the hashes the manager still holds. SetSyncedTo rejects this because it
 // requires the preceding block, but going backwards is not the discontinuity

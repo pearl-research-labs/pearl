@@ -44,6 +44,7 @@ func TestSecretKeyUnmarshalMalformed(t *testing.T) {
 	params := newTestKey(t).Marshal()
 	var sk SecretKey
 	require.ErrorIs(t, sk.Unmarshal(params[:len(params)-1]), ErrMalformed)
+	require.ErrorIs(t, sk.Unmarshal(append(params, 0)), ErrMalformed)
 }
 
 func TestSecretKeyEncryptDecrypt(t *testing.T) {
