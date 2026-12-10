@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"sync"
 	"time"
 
@@ -124,6 +125,7 @@ func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient ch
 			if err != nil {
 				return nil, btcjson.ErrRPCInvalidRequest
 			}
+			defaultNullParams(request, cmd)
 			resp, err := handler(cmd, w)
 			if err != nil {
 				return nil, jsonError(err)
@@ -154,6 +156,30 @@ func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient ch
 			return nil, jsonError(err)
 		}
 		return &resp, nil
+	}
+}
+
+// defaultNullParams gives each optional parameter that request sets to JSON null the value it has when omitted, as
+// Bitcoin Core does. btcjson.UnmarshalCmd leaves such a parameter nil, where an omitted one gets its jsonrpcdefault,
+// and the handlers rely on that default. Optional parameters are the pointer fields of cmd, so a pointer field that is
+// still nil although its parameter was given was given as null. A null required parameter is left as it is.
+func defaultNullParams(request *btcjson.Request, cmd interface{}) {
+	fields := reflect.ValueOf(cmd).Elem()
+	for i := range request.Params {
+		field := fields.Field(i)
+		if field.Kind() != reflect.Ptr || !field.IsNil() {
+			continue
+		}
+
+		// Unmarshalling only the parameters before this one fills it, and every later one, with its default. It
+		// cannot fail, since the same parameters already unmarshalled as part of the whole request.
+		omitted, err := btcjson.UnmarshalCmd(&btcjson.Request{
+			Jsonrpc: request.Jsonrpc, Method: request.Method, Params: request.Params[:i], ID: request.ID,
+		})
+		if err != nil {
+			return
+		}
+		field.Set(reflect.ValueOf(omitted).Elem().Field(i))
 	}
 }
 

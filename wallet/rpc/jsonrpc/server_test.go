@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"io"
+	stdlog "log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -360,4 +362,41 @@ func TestThrottle(t *testing.T) {
 	}
 
 	require.Equal(t, map[int]int{200: 1, 429: 1}, got)
+}
+
+// TestStopAfterHandlerPanic pins that a request whose handler panics does not keep Stop from returning: net/http
+// recovers the panic and drops the connection, and the server no longer counts the request as in flight. It swaps a
+// handler in the package-level table, so it does not run in parallel.
+func TestStopAfterHandlerPanic(t *testing.T) {
+	saved := rpcHandlers["getbalance"]
+	rpcHandlers["getbalance"] = func(interface{}, *wallet.Wallet) (interface{}, error) {
+		panic("handler panic")
+	}
+	t.Cleanup(func() { rpcHandlers["getbalance"] = saved })
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	opts := &Options{Username: "user", Password: "pass", MaxPOSTClients: 10}
+	srv := NewServer(opts, newChainTestWallet(t, &chaincfg.SimNetParams, nil), []net.Listener{lis})
+	srv.httpServer.ErrorLog = stdlog.New(io.Discard, "", 0) // Keep net/http's panic report out of the test output.
+	srv.Start()
+	t.Cleanup(srv.Stop)
+
+	req, err := http.NewRequest(http.MethodPost, "http://"+lis.Addr().String()+"/",
+		strings.NewReader(`{"jsonrpc":"1.0","id":1,"method":"getbalance","params":[]}`))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", basicAuth("user", "pass"))
+	_, err = (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	require.ErrorIs(t, err, io.EOF, "the panicking request drops the connection")
+
+	stopped := make(chan struct{})
+	go func() {
+		srv.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "Stop did not return after a handler panic")
+	}
 }

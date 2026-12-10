@@ -81,8 +81,8 @@ func NewServer(opts *Options, w *wallet.Wallet, listeners []net.Listener) *Serve
 				return
 			}
 			server.wg.Add(1)
+			defer server.wg.Done()
 			server.postClientRPC(w, r)
-			server.wg.Done()
 		}))
 
 	return server
