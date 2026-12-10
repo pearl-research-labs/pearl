@@ -53,6 +53,41 @@ bin/prlctl --testnet2 --configfile="$FP8_TESTNET2_CTL" getblockhash 150282
 bin/prlctl --testnet2 --configfile="$FP8_TESTNET2_CTL" getblockhash 150283
 ~~~
 
+
+### Monitor a deep rewind through completion
+
+Use an authenticated RPC client with a long timeout for `invalidateblock`.
+The command can outlast the normal 60-second control-client timeout. In the
+Testnet2 rehearsal, stopping the daemon after a client timeout interrupted the
+rewind. After restart the tip was still above the expected predecessor, but
+the same invalidation returned immediately because the original block had
+already been marked invalid.
+
+Run the following against a private endpoint with no public peers after
+verifying that the old hash is active. Set `FP8_OLD_BLOCK` to the old first
+V4 hash from the applicable table row. Set `FP8_PRIVATE_RPC_URL` to the
+authenticated RPC endpoint. Put the credentials in a private netrc file
+(`chmod 600`) at `FP8_RPC_NETRC`, with a `machine` entry for that endpoint's
+host and `login` and `password` fields. Keep the credentials out of the
+URL, command line, logs and shared artifacts.
+
+~~~sh
+printf '{"jsonrpc":"1.0","id":"rewind","method":"invalidateblock","params":["%s"]}\n' "$FP8_OLD_BLOCK" |
+  curl --silent --show-error --fail-with-body --max-time 900 \
+    --netrc-file "$FP8_RPC_NETRC" --header 'Content-Type: application/json' \
+    --data-binary @- "$FP8_PRIVATE_RPC_URL"
+~~~
+
+Check the RPC response's `error` and verify the exact active predecessor
+with `getbestblock` even when the RPC returns successfully. If the client
+times out, keep the daemon running, monitor its process and rewind logs, and
+poll `getbestblock` when RPC responds until the predecessor hash is active.
+A timeout is not evidence the server stopped the operation. If a restarted
+node remains at an intermediate tip, use a fresh chain-only sync or restore a
+consistent pre-rewind backup into scratch storage and retry with a long
+timeout. `reconsiderblock` re-enables the discarded branch and is unsuitable
+for this recovery.
+
 ### Clean sync when rewind is unavailable
 
 Use a fresh chain-only datadir if the node is pruned, the active branch is
