@@ -260,7 +260,7 @@ func TestIsSyncCandidate(t *testing.T) {
 			want:  true,
 		},
 		{name: "no flags"},
-		{name: "different flag", flags: wire.SFNodeBloom},
+		{name: "different flag", flags: wire.SFNodeCF},
 	}
 
 	for _, params := range []*chaincfg.Params{&chaincfg.RegressionNetParams, &chaincfg.SimNetParams} {

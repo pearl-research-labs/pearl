@@ -64,12 +64,6 @@ func TestMessage(t *testing.T) {
 	msgPong := NewMsgPong(123123)
 	msgGetHeaders := NewMsgGetHeaders()
 	msgHeaders := NewMsgHeaders()
-	msgMemPool := NewMsgMemPool()
-	msgFilterAdd := NewMsgFilterAdd([]byte{0x01})
-	msgFilterClear := NewMsgFilterClear()
-	msgFilterLoad := NewMsgFilterLoad([]byte{0x01}, 10, 0, BloomUpdateNone)
-	bh := NewBlockHeader(1, &chainhash.Hash{}, &chainhash.Hash{}, 0)
-	msgMerkleBlock := NewMsgMerkleBlock(bh)
 	msgReject := NewMsgReject("block", RejectDuplicate, "duplicate block")
 	msgGetCFilters := NewMsgGetCFilters(GCSFilterRegular, 0, &chainhash.Hash{})
 	msgGetCFHeaders := NewMsgGetCFHeaders(GCSFilterRegular, 0, &chainhash.Hash{})
@@ -100,11 +94,6 @@ func TestMessage(t *testing.T) {
 		{msgPong, msgPong, pver, MainNet, 32},
 		{msgGetHeaders, msgGetHeaders, pver, MainNet, 62},
 		{msgHeaders, msgHeaders, pver, MainNet, 25},
-		{msgMemPool, msgMemPool, pver, MainNet, 24},
-		{msgFilterAdd, msgFilterAdd, pver, MainNet, 26},
-		{msgFilterClear, msgFilterClear, pver, MainNet, 24},
-		{msgFilterLoad, msgFilterLoad, pver, MainNet, 35},
-		{msgMerkleBlock, msgMerkleBlock, pver, MainNet, 138}, // 24 msg header + 108 header + 4 txcount + 1+1 varints
 		{msgReject, msgReject, pver, MainNet, 79},
 		{msgGetCFilters, msgGetCFilters, pver, MainNet, 61},
 		{msgGetCFHeaders, msgGetCFHeaders, pver, MainNet, 61},
@@ -409,6 +398,25 @@ func TestReadMessageTrailingBytes(t *testing.T) {
 	assert.Contains(t, msgErr.Description, "extra bytes")
 }
 
+// TestReadV2MessageRetiredMessages verifies that the BIP0037 and BIP0035 messages decode as unknown messages, by
+// their BIP0324 short IDs and by their long-form commands, so that a peer ignores them.
+func TestReadV2MessageRetiredMessages(t *testing.T) {
+	for _, id := range []byte{6, 7, 8, 15, 16} {
+		_, _, err := ReadV2MessageN([]byte{id, 0x01}, ProtocolVersion, LatestEncoding)
+		require.ErrorIs(t, err, ErrUnknownMessage, "short ID %d", id)
+	}
+
+	for _, cmd := range []string{"filteradd", "filterclear", "filterload", "mempool", "merkleblock"} {
+		_, exists := v2Messages[cmd]
+		require.False(t, exists, "%s must have no short ID", cmd)
+
+		plaintext := make([]byte, 1+CommandSize, 2+CommandSize)
+		copy(plaintext[1:], cmd)
+		_, _, err := ReadV2MessageN(append(plaintext, 0x01), ProtocolVersion, LatestEncoding)
+		require.ErrorIs(t, err, ErrUnknownMessage, cmd)
+	}
+}
+
 func TestReadV2MessageTrailingBytes(t *testing.T) {
 	t.Parallel()
 
@@ -536,11 +544,6 @@ func TestMessageSizeMatchesEncoding(t *testing.T) {
 	cfCheckpt.AddCFHeader(&hash)
 
 	// merkleblock with two transaction hashes and three flag bytes.
-	merkleBlock := NewMsgMerkleBlock(NewBlockHeader(1, &hash, &hash2, 1))
-	merkleBlock.Transactions = 2
-	merkleBlock.AddTxHash(&hash)
-	merkleBlock.AddTxHash(&hash2)
-	merkleBlock.Flags = []byte{0x01, 0x02, 0x03}
 
 	// reject carrying a hash (block rejection) and one without.
 	rejectBlock := NewMsgReject(CmdBlock, RejectDuplicate, "duplicate")
@@ -591,7 +594,6 @@ func TestMessageSizeMatchesEncoding(t *testing.T) {
 		{"notfound", notFound},
 		{"cfilter", cfilter},
 		{"cfcheckpt", cfCheckpt},
-		{"merkleblock", merkleBlock},
 		{"reject with hash", rejectBlock},
 		{"reject without hash", rejectMisc},
 		{"headers", headers},
@@ -625,7 +627,6 @@ func TestReadV2MessageTruncatedCountsDoNotPreallocate(t *testing.T) {
 		// The count is the length of the rejected command's name, the first field.
 		{CmdReject, 0, MaxMessagePayload, 1},
 		// The count is the number of hashes, after the block header and the transaction total.
-		{CmdMerkleBlock, 112, maxTxPerBlock, chainhash.HashSize},
 		// The count is the number of transactions, after the certificate and the block header.
 		{CmdBlock, 112, maxTxPerBlock, minTxPayload},
 		// The count is the number of inventory vectors, the first field.
