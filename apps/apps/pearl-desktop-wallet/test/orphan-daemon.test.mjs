@@ -206,6 +206,8 @@ test('killExistingWalletProcesses terminates an orphan daemon that holds no port
   walletProcess.getBinaryPath = () => BINARY;
   walletProcess.process = {pid: 502};
   walletProcess.setupChild = {pid: 503};
+  // A stop in flight owns the tracked daemon.
+  walletProcess.stoppingPromise = Promise.resolve();
 
   const fake = fakeKill({501: ['SIGTERM'], 502: ['SIGTERM'], 503: ['SIGTERM']});
   await withFakeKill(fake, () => walletProcess.killExistingWalletProcesses());
@@ -215,6 +217,29 @@ test('killExistingWalletProcesses terminates an orphan daemon that holds no port
     commands.map(command => command[0]),
     ['ps', 'lsof']
   );
+});
+
+test('killExistingWalletProcesses terminates a tracked daemon left by a start that never became ready', async () => {
+  const WalletProcess = loadWalletProcess(command => {
+    if (command === 'ps') {
+      return fakeSpawnProcess(
+        [
+          `  502 ${BINARY} --usespv --appdata=${DATA_DIR} --configfile=/c`,
+          `  503 ${BINARY} --usespv --appdata=${DATA_DIR} --createfromfile=/s`,
+        ].join('\n')
+      );
+    }
+    return fakeSpawnProcess('', 1);
+  });
+  const walletProcess = new WalletProcess({dataDir: DATA_DIR, rpcUser: 'u', rpcPassword: 'p'}, {});
+  walletProcess.getBinaryPath = () => BINARY;
+  walletProcess.process = {pid: 502};
+  walletProcess.setupChild = {pid: 503};
+
+  const fake = fakeKill({502: ['SIGTERM'], 503: ['SIGTERM']});
+  await withFakeKill(fake, () => walletProcess.killExistingWalletProcesses());
+
+  assert.deepEqual(fake.signals, [[502, 'SIGTERM']]);
 });
 
 test('killExistingWalletProcesses on win32 does not run ps', async () => {
