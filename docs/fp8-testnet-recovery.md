@@ -96,19 +96,23 @@ memory budget. Stop the existing node and preserve its datadir and config.
 Choose an empty path for the stock node and keep the existing wallet appdata,
 `wallet.db`, seeds, keys, and signing state in place. Wait for the recovery
 operators to supply a full, updated peer for that network which has verified the
-predecessor and replacement. Restrict the initial sync to that P2P address.
+predecessor and replacement. Restrict initial sync to that P2P address.
+Use a dedicated private config with the appropriate RPC settings and scratch
+logs. Set `FP8_CLEAN_CONF` to its path and `FP8_CLEAN_LOGS` to a scratch
+log directory.
 
 ~~~sh
-bin/pearld --testnet --datadir="$FP8_FRESH_TESTNET_DATA" \
+bin/pearld --testnet --configfile="$FP8_CLEAN_CONF" \
+  --datadir="$FP8_FRESH_TESTNET_DATA" --logdir="$FP8_CLEAN_LOGS" \
   --nolisten --nodnsseed --connect="$FP8_UPDATED_TESTNET_P2P"
-bin/pearld --testnet2 --datadir="$FP8_FRESH_TESTNET2_DATA" \
+bin/pearld --testnet2 --configfile="$FP8_CLEAN_CONF" \
+  --datadir="$FP8_FRESH_TESTNET2_DATA" --logdir="$FP8_CLEAN_LOGS" \
   --nolisten --nodnsseed --connect="$FP8_UPDATED_TESTNET2_P2P"
 ~~~
 
-Run only the command for the network you operate. Use your normal private RPC
-configuration for the fresh node. Verify both hashes above and catch up to the
-updated peer's tip before restoring the normal peer configuration or restarting
-dependent services.
+Run only the command for the network you operate. Verify both hashes above and
+catch up to the updated peer's tip before restoring the normal peer configuration
+or restarting dependent services.
 
 ### Blockbook index and Oyster wallet gates
 
