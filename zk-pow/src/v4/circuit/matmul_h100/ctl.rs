@@ -96,11 +96,11 @@ pub fn matmul_lut_lookups<F: Field>() -> Vec<LutLookup<F>> {
         ])),
         // E_GRID includes the M branch and the Hopper Z branch for every local c.
         LutLookup::rc16(Column::linear_combination([(m.e_grid, one), (m.e_cell, neg)])),
-        // The shared grid uses 18 fractional bits: Hopper's 13-bit ULP contributes +5.
+        // The shared grid uses 19 fractional bits: Hopper's 13-bit ULP contributes +6.
         LutLookup::rc16_filtered(
             Column::linear_combination_with_constant(
                 [(m.e_grid, one), (m.group_output_exponent, neg)],
-                -F::from_canonical_u64(5),
+                -F::from_canonical_u64(6),
             ),
             nonzero_local.clone(),
         ),
@@ -217,7 +217,7 @@ pub fn matmul_lut_lookups<F: Field>() -> Vec<LutLookup<F>> {
                 Column::linear_combination([
                     (m.e_grid, one),
                     (m.lane_binades[i], neg),
-                    (m.cell_nonzero, -F::from_canonical_u64(5)),
+                    (m.cell_nonzero, -F::from_canonical_u64(6)),
                 ]),
             ],
             values: vec![],

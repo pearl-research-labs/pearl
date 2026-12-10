@@ -237,8 +237,8 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulStarkH100<F, D> {
                             row.lane_binades[i] = F::from_canonical_u64(lane_binade);
                             e_cell = e_cell.max(lane_binade);
                             if lane_binade != 0 {
-                                // Add 5 to convert e(product)+139 to Hopper's grid encoding e(product)-13+157.
-                                e_z_window = e_z_window.max(lane_binade + 5);
+                                // Add 6 to convert e(product)+139 to Hopper's grid encoding e(product)-13+158.
+                                e_z_window = e_z_window.max(lane_binade + 6);
                             }
                         }
 
@@ -340,8 +340,8 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulStarkH100<F, D> {
                         // M covers each exact unrounded C+c, while Z covers each chained local c.
                         e_cell = e_cell.max(exact_binade);
                         if out.sig14 != 0 {
-                            // Add 5 to convert e(c)+139 to Hopper's grid encoding e(c)-13+157.
-                            e_z_window = e_z_window.max(out.exp + 5);
+                            // Add 6 to convert e(c)+139 to Hopper's grid encoding e(c)-13+158.
+                            e_z_window = e_z_window.max(out.exp + 6);
                         }
                         if is_window_final {
                             e_z_windows.push(e_z_window);
@@ -536,8 +536,8 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulStarkH100<F, D> {
                         row.lane_binades[i] = F::from_canonical_u64(lane_binade);
                         e_cell = e_cell.max(lane_binade);
                         if lane_binade != 0 {
-                            // Add 5 to convert e(product)+139 to Hopper's grid encoding e(product)-13+157.
-                            e_z_window = e_z_window.max(lane_binade + 5);
+                            // Add 6 to convert e(product)+139 to Hopper's grid encoding e(product)-13+158.
+                            e_z_window = e_z_window.max(lane_binade + 6);
                         }
                     }
 
@@ -639,8 +639,8 @@ impl<F: RichField + Extendable<D>, const D: usize> MatmulStarkH100<F, D> {
                     // M covers each exact unrounded C+c, while Z covers each chained local c.
                     e_cell = e_cell.max(exact_binade);
                     if out.sig14 != 0 {
-                        // Add 5 to convert e(c)+139 to Hopper's grid encoding e(c)-13+157.
-                        e_z_window = e_z_window.max(out.exp + 5);
+                        // Add 6 to convert e(c)+139 to Hopper's grid encoding e(c)-13+158.
+                        e_z_window = e_z_window.max(out.exp + 6);
                     }
                     if is_window_final {
                         e_z_windows.push(e_z_window);
@@ -1493,10 +1493,10 @@ pub(crate) fn eval_matmul_constraints<V, S, E>(
     // ---- M15 — per-lane skip flags (jackpot check 4). Boolean; pinned to 0 on padding rows
     // and on zero cells (a zero cell never counts as skipped). On a nonzero cell, lane u is
     // skipped exactly when
-    //   LAMBDA_A + LAMBDA_B < 128*E_GRID + 45952,
+    //   LAMBDA_A + LAMBDA_B < 128*E_GRID + 45824,
     // using the consolidated M/Z threshold and InputQuant's summand scores.
     // Claiming non-skip costs the lane's RC16 (ctl.rs) on the key
-    //   LAMBDA_A + LAMBDA_B - 128*E_GRID - 45952,
+    //   LAMBDA_A + LAMBDA_B - 128*E_GRID - 45824,
     // filter `CELL_NONZERO * (1 - SKIP_FLAG)`: a true skip makes the key negative, wrapping
     // it far outside [0, 2^16) and forcing the flag to 1. Satisfiable traces keep honest
     // non-skip keys below 2^16 (LAMBDA <= 54207, and E_CELL >= 121 on nonzero cells).
@@ -2197,7 +2197,7 @@ mod tests {
                 assert_eq!(v.cell_nonzero, F::from_bool(expected_grid != 0), "cell {cell}");
                 for i in 0..GROUP_WIDTH {
                     let u = atom * GROUP_WIDTH + i;
-                    let skipped = expected_grid != 0 && a_lambdas[r * k + u] + b_lambdas[c * k + u] < 128 * expected_grid + 45952;
+                    let skipped = expected_grid != 0 && a_lambdas[r * k + u] + b_lambdas[c * k + u] < 128 * expected_grid + 45824;
                     assert_eq!(v.skip_flag[i], F::from_bool(skipped), "cell {cell} atom {atom} lane {i}");
                     expected_skips += u64::from(skipped);
                 }
@@ -2240,7 +2240,7 @@ mod tests {
         let last: &MatmulColumnsView<F> = rows[8].borrow();
         assert_eq!(first.e_grid, first.e_cell);
         assert_eq!(last.e_grid, first.e_cell);
-        assert_eq!(to_u64(large.e_grid), to_u64(first.e_cell) + 5);
+        assert_eq!(to_u64(large.e_grid), to_u64(first.e_cell) + 6);
     }
 
     #[test]
