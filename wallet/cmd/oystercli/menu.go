@@ -102,6 +102,53 @@ func runMenu(c *client) error {
 	}
 }
 
+// submenuItem is one entry of a submenu: its label and what choosing it does.
+type submenuItem struct {
+	label string
+	run   func() error
+}
+
+// runSubmenu shows a submenu of items followed by Back, with the first item preselected, until the user picks Back or
+// backs out. Each pass first calls prepare, when set, which may print a panel above the menu and returns the menu's
+// description. An error from prepare or from the prompt itself leaves the submenu with that error; an error from an
+// item is printed and the menu shows again.
+func runSubmenu(title string, prepare func() (string, error), items ...submenuItem) error {
+	for {
+		description := ""
+		if prepare != nil {
+			var err error
+			if description, err = prepare(); err != nil {
+				return err
+			}
+		}
+
+		back := len(items)
+		opts := make([]huh.Option[int], 0, len(items)+1)
+		for i, item := range items {
+			opts = append(opts, huh.NewOption(item.label, i))
+		}
+		opts = append(opts, huh.NewOption("Back", back))
+
+		choice := 0
+		submitted, err := runForm(newForm(huh.NewGroup(
+			huh.NewSelect[int]().
+				Title(title).
+				Description(description).
+				Options(opts...).
+				Value(&choice),
+		)))
+		if err != nil {
+			return err
+		}
+		if !submitted || choice == back {
+			return nil
+		}
+		if err := items[choice].run(); err != nil {
+			printError(err)
+		}
+	}
+}
+
 // statusHeader renders the persistent status bar shown above the main menu.
 func statusHeader(c *client) string {
 	network := th.accent.Render("● " + c.cfg.activeNet.Params.Name)

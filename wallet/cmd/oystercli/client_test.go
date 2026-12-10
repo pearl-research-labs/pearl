@@ -39,7 +39,8 @@ type rpcRequest struct {
 }
 
 // fakeRPCClient dials a client against an in-process JSON-RPC server that
-// answers every call with respond(request) and records the last request.
+// answers every call with respond(request) and records the last request. A
+// *btcjson.RPCError from respond is sent as the call's error.
 func fakeRPCClient(t *testing.T, respond func(rpcRequest) interface{}) (*client, *rpcRequest) {
 	t.Helper()
 
@@ -52,8 +53,12 @@ func fakeRPCClient(t *testing.T, respond func(rpcRequest) interface{}) (*client,
 		body, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(body, &req)
 		last = req.rpcRequest
+		var result, rpcErr interface{} = respond(req.rpcRequest), nil
+		if e, ok := result.(*btcjson.RPCError); ok {
+			result, rpcErr = nil, e
+		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"jsonrpc": "1.0", "id": req.ID, "result": respond(req.rpcRequest), "error": nil,
+			"jsonrpc": "1.0", "id": req.ID, "result": result, "error": rpcErr,
 		})
 	}))
 	t.Cleanup(srv.Close)
