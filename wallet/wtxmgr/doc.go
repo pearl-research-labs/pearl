@@ -6,9 +6,9 @@
 // spend tracking for a Pearl wallet.  Its primary purpose is to save
 // transactions with outputs spendable with wallet keys and transactions that
 // are signed by wallet keys in memory, handle spend tracking for unspent
-// outputs and newly-inserted transactions, and report the spendable balance
-// from each unspent transaction output. It uses walletdb as the backend for
-// storing the serialized transaction objects in buckets.
+// outputs and newly-inserted transactions, and report the unspent transaction
+// outputs the wallet computes its spendable balance from. It uses walletdb as
+// the backend for storing the serialized transaction objects in buckets.
 //
 // Transaction outputs which are spendable by wallet keys are called credits
 // (because they credit to a wallet's total spendable balance).  Transaction

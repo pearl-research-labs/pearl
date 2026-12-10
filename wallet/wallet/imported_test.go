@@ -191,9 +191,13 @@ func TestImportedKeyCredits(t *testing.T) {
 		TxOut: []*wire.TxOut{wire.NewTxOut(int64(defaultCredit), defScript)},
 	})
 
-	// The transaction store holds all three coins.
+	// The transaction store holds all three coins unspent.
 	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		bal, err := w.TxStore.Balance(tx.ReadBucket(wtxmgrNamespaceKey), 0, syncedTo.Height)
+		unspent, err := w.TxStore.UnspentOutputs(tx.ReadBucket(wtxmgrNamespaceKey))
+		var bal btcutil.Amount
+		for _, c := range unspent {
+			bal += c.Amount
+		}
 		require.Equal(t, 100000+50000+defaultCredit, bal)
 		return err
 	})

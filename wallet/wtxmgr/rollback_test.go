@@ -193,7 +193,8 @@ type storeSnapshot struct {
 	Unspent []string
 	// Unmined holds the names of the unmined transactions, sorted.
 	Unmined []string
-	// Balance1 and Balance0 are Balance with one and zero confirmations at the sync height of the snapshot.
+	// Balance1 and Balance0 are the balances with one and zero confirmations at the sync height of the snapshot, as
+	// released binaries compute them from the stored mined balance (see Store.balance).
 	Balance1 int64
 	Balance0 int64
 }
@@ -244,10 +245,11 @@ func (c *rollbackChain) snapshotOf(t *testing.T, ns walletdb.ReadBucket, syncHei
 	}
 	sort.Strings(snap.Unmined)
 
-	bal1, err := c.store.Balance(ns, 1, syncHeight)
+	requireStoredBalance(t, ns)
+	bal1, err := c.store.balance(ns, 1, syncHeight)
 	require.NoError(t, err)
 	snap.Balance1 = coins(bal1)
-	bal0, err := c.store.Balance(ns, 0, syncHeight)
+	bal0, err := c.store.balance(ns, 0, syncHeight)
 	require.NoError(t, err)
 	snap.Balance0 = coins(bal0)
 
@@ -256,7 +258,8 @@ func (c *rollbackChain) snapshotOf(t *testing.T, ns walletdb.ReadBucket, syncHei
 
 // TestRollbackAcrossBlocks pins what Store.Rollback leaves behind when it detaches one or more blocks holding
 // credits, debits and spends, as seen through Blocks, RangeTransactions in both directions, UnspentOutputs,
-// UnminedTxHashes and Balance, and that mining the detached blocks again restores the original state.
+// UnminedTxHashes and the balance of released binaries, and that mining the detached blocks again restores the original
+// state.
 func TestRollbackAcrossBlocks(t *testing.T) {
 	t.Parallel()
 

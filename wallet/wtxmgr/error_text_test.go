@@ -67,9 +67,8 @@ func TestErrorTexts(t *testing.T) {
 		_, err := s.store.OutputsToWatch(ns)
 		return err
 	}
-	balance := func(ns walletdb.ReadWriteBucket, s *scanTestStore) error {
-		_, err := s.store.Balance(ns, 0, 600)
-		return err
+	rollback := func(ns walletdb.ReadWriteBucket, s *scanTestStore) error {
+		return s.store.Rollback(ns, 0)
 	}
 
 	tests := []struct {
@@ -84,7 +83,7 @@ func TestErrorTexts(t *testing.T) {
 			run: func(t *testing.T, s *scanTestStore) error {
 				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
 					require.NoError(t, ns.Delete(rootMinedBalance))
-					return balance(ns, s)
+					return rollback(ns, s)
 				})
 			},
 			want: func(*scanTestStore) string { return "balance: short read (expected 8 bytes, read 0)" },
@@ -100,31 +99,11 @@ func TestErrorTexts(t *testing.T) {
 			want: func(*scanTestStore) string { return "short canonical outpoint" },
 		},
 		{
-			name: "short unspent key, balance",
-			run: func(t *testing.T, s *scanTestStore) error {
-				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
-					require.NoError(t, putRawUnspent(ns, []byte{1, 2, 3}, valueUnspent(&block.Block)))
-					return balance(ns, s)
-				})
-			},
-			want: func(*scanTestStore) string { return "short canonical outpoint" },
-		},
-		{
 			name: "short unspent value, outputs to watch",
 			run: func(t *testing.T, s *scanTestStore) error {
 				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
 					require.NoError(t, putRawUnspent(ns, canonicalOutPoint(&missing, 0), make([]byte, 35)))
 					return outputsToWatch(ns, s)
-				})
-			},
-			want: func(*scanTestStore) string { return "short unspent value" },
-		},
-		{
-			name: "short unspent value, balance",
-			run: func(t *testing.T, s *scanTestStore) error {
-				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
-					require.NoError(t, putRawUnspent(ns, canonicalOutPoint(&missing, 0), make([]byte, 35)))
-					return balance(ns, s)
 				})
 			},
 			want: func(*scanTestStore) string { return "short unspent value" },
@@ -186,22 +165,24 @@ func TestErrorTexts(t *testing.T) {
 			cause: io.ErrUnexpectedEOF,
 		},
 		{
-			name: "short unmined credit key, balance",
+			name: "short unmined credit key, outputs to watch",
 			run: func(t *testing.T, s *scanTestStore) error {
 				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
 					k := append(missing[:], 0, 1)
 					require.NoError(t, putRawUnminedCredit(ns, k, valueUnminedCredit(1e8, false)))
-					return balance(ns, s)
+					return outputsToWatch(ns, s)
 				})
 			},
 			want: func(*scanTestStore) string { return "short canonical outpoint" },
 		},
 		{
-			name: "short unmined credit value, balance",
+			name: "short unmined credit value, details",
 			run: func(t *testing.T, s *scanTestStore) error {
+				h := unminedCredit(t, s)
 				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
-					require.NoError(t, putRawUnminedCredit(ns, canonicalOutPoint(&missing, 0), make([]byte, 8)))
-					return balance(ns, s)
+					require.NoError(t, putRawUnminedCredit(ns, canonicalOutPoint(h, 0), make([]byte, 8)))
+					_, err := s.store.TxDetails(ns, h)
+					return err
 				})
 			},
 			want: func(*scanTestStore) string { return "short unmined credit value" },
@@ -211,7 +192,7 @@ func TestErrorTexts(t *testing.T) {
 			run: func(t *testing.T, s *scanTestStore) error {
 				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
 					require.NoError(t, putRawBlockRecord(ns, []byte{0xff, 0xff, 0xff}, make([]byte, 44)))
-					return balance(ns, s)
+					return rollback(ns, s)
 				})
 			},
 			want: func(*scanTestStore) string { return "b: short key (expected 4 bytes, read 3)" },
@@ -221,7 +202,7 @@ func TestErrorTexts(t *testing.T) {
 			run: func(t *testing.T, s *scanTestStore) error {
 				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
 					require.NoError(t, putRawBlockRecord(ns, keyBlockRecord(700), make([]byte, 10)))
-					return balance(ns, s)
+					return rollback(ns, s)
 				})
 			},
 			want: func(*scanTestStore) string { return "b: short read (expected 44 bytes, read 10)" },
@@ -233,7 +214,7 @@ func TestErrorTexts(t *testing.T) {
 					v := make([]byte, 44)
 					byteOrder.PutUint32(v[40:44], 2)
 					require.NoError(t, putRawBlockRecord(ns, keyBlockRecord(700), v))
-					return balance(ns, s)
+					return rollback(ns, s)
 				})
 			},
 			want: func(*scanTestStore) string { return "b: short read (expected 108 bytes, read 44)" },

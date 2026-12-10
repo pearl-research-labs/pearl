@@ -22,11 +22,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestBalanceMatchesStoreBalance checks that, for a wallet whose coins all pay its own addresses,
-// Wallet.CalculateBalance returns what wtxmgr.Store.Balance returns. Each case fills a transaction store with random
-// mined, coinbase and unmined credits, credits spent by mined and by unmined transactions, and blocks above the
-// synced height, then compares both for several confirmation targets and synced heights.
-func TestBalanceMatchesStoreBalance(t *testing.T) {
+// TestBalanceMatchesUnspentOutputs checks that, for a wallet whose coins all pay its own addresses,
+// Wallet.CalculateBalance returns the total of the transaction store's unspent outputs with enough confirmations,
+// leaving out immature coinbase outputs. Each case fills a transaction store with random mined, coinbase and unmined
+// credits, credits spent by mined and by unmined transactions, and blocks above the synced height, then compares both
+// for several confirmation targets and synced heights. TestStoredMinedBalanceRandom in wtxmgr checks that the balance
+// released binaries compute from the stored mined balance gives the same total.
+func TestBalanceMatchesUnspentOutputs(t *testing.T) {
 	const tipHeight = 1000
 
 	for seed := int64(1); seed <= 8; seed++ {
@@ -149,16 +151,20 @@ func TestBalanceMatchesStoreBalance(t *testing.T) {
 			for _, syncHeight := range []int32{tipHeight - 3, tipHeight, tipHeight + 50} {
 				setSyncedTip(t, w, syncHeight)
 				for _, minConf := range []int32{0, 1, 2, 6, 100} {
-					// Store.Balance gives an output in a block more than one above syncHeight fewer than zero
-					// confirmations, and so leaves it out at minConf 0, where the wallet counts it with zero
-					// confirmations. Before, the wallet's balance left it out too.
-					if minConf == 0 && syncHeight < tipHeight+4 {
-						continue
-					}
+					// An unmined output and one in a block above syncHeight have no confirmations.
+					maturity := int32(w.chainParams.CoinbaseMaturity)
 					var want btcutil.Amount
 					err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-						var err error
-						want, err = w.TxStore.Balance(tx.ReadBucket(wtxmgrNamespaceKey), minConf, syncHeight)
+						unspent, err := w.TxStore.UnspentOutputs(tx.ReadBucket(wtxmgrNamespaceKey))
+						for _, c := range unspent {
+							var confs int32
+							if c.Height != -1 && c.Height <= syncHeight {
+								confs = syncHeight - c.Height + 1
+							}
+							if confs >= minConf && (!c.FromCoinBase || confs >= maturity) {
+								want += c.Amount
+							}
+						}
 						return err
 					})
 					require.NoError(t, err)

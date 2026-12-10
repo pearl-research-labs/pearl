@@ -588,14 +588,14 @@ func TestInsertsCreditsDebitsRollbacks(t *testing.T) {
 				t.Fatalf("%s: got error: %v", test.name, err)
 			}
 			s = tmpStore
-			bal, err := s.Balance(ns, 1, TstRecvCurrentHeight)
+			bal, err := s.balance(ns, 1, TstRecvCurrentHeight)
 			if err != nil {
 				t.Fatalf("%s: Confirmed Balance failed: %v", test.name, err)
 			}
 			if bal != test.bal {
 				t.Fatalf("%s: balance mismatch: expected: %d, got: %d", test.name, test.bal, bal)
 			}
-			unc, err := s.Balance(ns, 0, TstRecvCurrentHeight)
+			unc, err := s.balance(ns, 0, TstRecvCurrentHeight)
 			if err != nil {
 				t.Fatalf("%s: Unconfirmed Balance failed: %v", test.name, err)
 			}
@@ -688,7 +688,7 @@ func TestFindingSpentCredits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bal, err := s.Balance(ns, 1, TstSignedTxBlockDetails.Height)
+	bal, err := s.balance(ns, 1, TstSignedTxBlockDetails.Height)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -871,9 +871,9 @@ func TestCoinbases(t *testing.T) {
 		},
 	}
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.balance(ns, tst.minConf, tst.height)
 		if err != nil {
-			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
+			t.Fatalf("Balance test %d: balance failed: %v", i, err)
 		}
 		if bal != tst.bal {
 			t.Errorf("Balance test %d: Got %v Expected %v", i, bal, tst.bal)
@@ -952,9 +952,9 @@ func TestCoinbases(t *testing.T) {
 	}
 	balTestsBeforeMaturity := balTests
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.balance(ns, tst.minConf, tst.height)
 		if err != nil {
-			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
+			t.Fatalf("Balance test %d: balance failed: %v", i, err)
 		}
 		if bal != tst.bal {
 			t.Errorf("Balance test %d: Got %v Expected %v", i, bal, tst.bal)
@@ -1035,9 +1035,9 @@ func TestCoinbases(t *testing.T) {
 		},
 	}
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.balance(ns, tst.minConf, tst.height)
 		if err != nil {
-			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
+			t.Fatalf("Balance test %d: balance failed: %v", i, err)
 		}
 		if bal != tst.bal {
 			t.Errorf("Balance test %d: Got %v Expected %v", i, bal, tst.bal)
@@ -1068,9 +1068,9 @@ func TestCoinbases(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.balance(ns, tst.minConf, tst.height)
 		if err != nil {
-			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
+			t.Fatalf("Balance test %d: balance failed: %v", i, err)
 		}
 		if bal != tst.bal {
 			t.Errorf("Balance test %d: Got %v Expected %v", i, bal, tst.bal)
@@ -1088,9 +1088,9 @@ func TestCoinbases(t *testing.T) {
 	}
 	balTests = balTestsBeforeMaturity
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.balance(ns, tst.minConf, tst.height)
 		if err != nil {
-			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
+			t.Fatalf("Balance test %d: balance failed: %v", i, err)
 		}
 		if bal != tst.bal {
 			t.Errorf("Balance test %d: Got %v Expected %v", i, bal, tst.bal)
@@ -1134,9 +1134,9 @@ func TestCoinbases(t *testing.T) {
 		},
 	}
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.balance(ns, tst.minConf, tst.height)
 		if err != nil {
-			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
+			t.Fatalf("Balance test %d: balance failed: %v", i, err)
 		}
 		if bal != tst.bal {
 			t.Errorf("Balance test %d: Got %v Expected %v", i, bal, tst.bal)
@@ -1309,9 +1309,9 @@ func TestMoveMultipleToSameBlock(t *testing.T) {
 		},
 	}
 	for i, tst := range balTests {
-		bal, err := s.Balance(ns, tst.minConf, tst.height)
+		bal, err := s.balance(ns, tst.minConf, tst.height)
 		if err != nil {
-			t.Fatalf("Balance test %d: Store.Balance failed: %v", i, err)
+			t.Fatalf("Balance test %d: balance failed: %v", i, err)
 		}
 		if bal != tst.bal {
 			t.Errorf("Balance test %d: Got %v Expected %v", i, bal, tst.bal)
@@ -1445,7 +1445,7 @@ func TestRemoveUnminedTx(t *testing.T) {
 		commitDBTx(t, store, db, func(ns walletdb.ReadWriteBucket) {
 			t.Helper()
 
-			b, err := store.Balance(ns, minConfs, maturityHeight)
+			b, err := store.balance(ns, minConfs, maturityHeight)
 			if err != nil {
 				t.Fatalf("unable to retrieve balance: %v", err)
 			}
