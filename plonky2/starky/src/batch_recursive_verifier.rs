@@ -26,7 +26,7 @@ use crate::batch_proof::{
 };
 use crate::batch_prover::BatchStarkPreprocessedVerifierData;
 use crate::batch_stark::{BatchOracle, BatchRole, BatchStark, BatchStarkLayout};
-use crate::config::StarkConfig;
+use crate::config::{BatchStarkConfig, StarkConfig};
 use crate::cross_table_lookup::{
     verify_cross_table_lookups_circuit, CrossTableLookup, CtlCheckVarsTarget,
 };
@@ -162,7 +162,7 @@ impl<const D: usize> BatchKnownColumnsTarget<D> {
 pub fn add_virtual_batch_stark_proof_with_pis<F, const D: usize, const N: usize>(
     builder: &mut CircuitBuilder<F, D>,
     starks: &[&dyn BatchStark<F, D>; N],
-    config: &StarkConfig,
+    config: &BatchStarkConfig,
     degree_bits: &[usize],
     prep_columns: &[Vec<usize>],
     cross_table_lookups: &[CrossTableLookup<F>],
@@ -175,7 +175,7 @@ where
     let proof = add_virtual_batch_stark_proof(
         builder,
         starks,
-        config,
+        &config.stark_config,
         degree_bits,
         prep_columns,
         cross_table_lookups,
@@ -276,6 +276,8 @@ where
         auxiliary_polys_caps,
         quotient_polys_caps,
         openings,
+        ctl_pow_witness: builder.add_virtual_target(),
+        ood_pow_witness: builder.add_virtual_target(),
         opening_proof,
         degree_bits: degree_bits.to_vec(),
     })
@@ -302,7 +304,7 @@ where
 pub fn verify_batch_stark_proof_circuit<F, C, const D: usize, const N: usize>(
     builder: &mut CircuitBuilder<F, D>,
     starks: &[&dyn BatchStark<F, D>; N],
-    config: &StarkConfig,
+    batch_config: &BatchStarkConfig,
     proof_with_pis: &BatchStarkProofWithPublicInputsTarget<D>,
     cross_table_lookups: &[CrossTableLookup<F>],
     grouped_tables: &[usize],
@@ -315,6 +317,7 @@ where
     C: GenericConfig<D, F = F>,
     C::Hasher: AlgebraicHasher<F>,
 {
+    let config = &batch_config.stark_config;
     let proof = &proof_with_pis.proof;
     let public_inputs = &proof_with_pis.public_inputs;
     ensure!(proof.openings.len() == N);
@@ -388,11 +391,14 @@ where
     if let Some(known) = known_columns {
         known.observe(builder, &mut challenger);
     }
-    config.observe_target(builder, &mut challenger);
+    batch_config.observe_target(builder, &mut challenger);
     for cap in &proof.trace_caps {
         challenger.observe_cap(cap);
     }
 
+    challenger.observe_element(proof.ctl_pow_witness);
+    let ctl_pow_response = challenger.get_challenge(builder);
+    builder.verify_proof_of_work(ctl_pow_response, batch_config.ctl_proof_of_work_bits);
     let challenge_set = has_aux.then(|| {
         get_grand_product_challenge_set_target(builder, &mut challenger, config.num_challenges)
     });
@@ -496,6 +502,9 @@ where
             challenger.observe_cap(cap);
         }
     }
+    challenger.observe_element(proof.ood_pow_witness);
+    let ood_pow_response = challenger.get_challenge(builder);
+    builder.verify_proof_of_work(ood_pow_response, batch_config.ood_proof_of_work_bits);
     let zeta = challenger.get_extension_challenge(builder);
 
     // Observe the openings table by table (canonical, profile-independent order).
@@ -713,6 +722,8 @@ where
         }
     }
 
+    witness.set_target(proof_target.ctl_pow_witness, proof.ctl_pow_witness)?;
+    witness.set_target(proof_target.ood_pow_witness, proof.ood_pow_witness)?;
     ensure!(proof_target.openings.len() == proof.openings.len());
     for (ot, os) in proof_target.openings.iter().zip(&proof.openings) {
         for (&t, &v) in ot.local_values.iter().zip_eq(&os.local_values) {

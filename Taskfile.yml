@@ -114,14 +114,15 @@ tasks:
       - go tool -modfile tools/go.mod gotestsum --format {{.GOTESTSUM_FORMAT}} {{if .GOTESTSUM_JUNITFILE}}--junitfile {{.GOTESTSUM_JUNITFILE}}{{end}} -- -race -tags=rpctest,xmss,zkpow -test.timeout=45m ./...
 
   test:python:basic:
-    desc: Run Python tests (excludes integration, performance, and slow)
+    desc: Run CPU-safe Python miner tests (excludes integration, performance, slow, and GPU-only suites)
     cmds:
-      - uv run pytest -m "not integration and not performance and not slow" miner/
+      - uv run pytest -m "not integration and not performance and not slow" miner/miner-base miner/pearl-gateway
 
   test:python:
-    desc: Run full Python test suite
+    desc: Run the full Python miner test suite (needs an SM100 GPU for vllm-miner and pearl_gemm)
     cmds:
       - uv run pytest miner/
+      - uv run --package pearl-gemm --extra cuda pytest miner/pearl-gemm/tests
 
   fmt:rust:
     desc: Format Rust code

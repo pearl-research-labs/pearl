@@ -40,6 +40,10 @@ pub struct BatchStarkProof<F: RichField + Extendable<D>, C: GenericConfig<D, F =
     /// table `t` (online and preprocessed columns interleaved back in their
     /// original positions).
     pub openings: Vec<StarkOpeningSet<F, D>>,
+    /// Grinding nonce absorbed before the lookup challenges.
+    pub ctl_pow_witness: F,
+    /// Grinding nonce absorbed before the opening point.
+    pub ood_pow_witness: F,
     /// A single batched FRI argument for all openings of all tables.
     pub opening_proof: FriProof<F, C::Hasher, D>,
     /// The trace degree bits of each table, in table-index order.
@@ -75,6 +79,10 @@ pub struct BatchStarkProofTarget<const D: usize> {
     /// `Target`s for the purported values of each table's polynomials at the
     /// challenge points.
     pub openings: Vec<StarkOpeningSetTarget<D>>,
+    /// `Target` of the grinding nonce absorbed before the lookup challenges.
+    pub ctl_pow_witness: Target,
+    /// `Target` of the grinding nonce absorbed before the opening point.
+    pub ood_pow_witness: Target,
     /// `Target`s for the batched FRI argument of all tables.
     pub opening_proof: FriProofTarget<D>,
     /// The trace degree bits of each table, in table-index order. Batch proofs

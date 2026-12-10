@@ -3,10 +3,11 @@ Test submission service functionality.
 """
 
 import dataclasses
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import pearl_mining
 import pytest
-from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
+from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion, ZKCertificate
 from pearl_gateway.submission_service import PoolSubmissionService, SubmissionService
 
 
@@ -39,6 +40,29 @@ def create_mock_block(hex_data: str):
     return mock_block
 
 
+@pytest.mark.parametrize("pooled", [False, True])
+@pytest.mark.parametrize("count", [0, 3])
+async def test_build_block_preserves_the_proof_chain(
+    mock_pearl_client, sample_block_template, pooled, count
+):
+    headers = tuple(bytes([i + 1]) * 108 for i in range(count))
+    plain_proof = Mock(
+        spec=pearl_mining.PlainProofV4,
+        ancestor_chain=[pearl_mining.BlockHeader.from_bytes(h) for h in headers],
+    )
+    template = dataclasses.replace(
+        sample_block_template, required_cert_version=CertificateVersion.PLAIN_FP8
+    )
+    pool = Mock(prove=AsyncMock(return_value=(b"public", b"proof"))) if pooled else None
+    service = SubmissionService(mock_pearl_client, proof_pool=pool)
+    with patch(
+        "pearl_gateway.submission_service.prove_in_process", return_value=(b"public", b"proof")
+    ):
+        block = await service._build_block(plain_proof, template)
+    certificate = ZKCertificate.deserialize(block.zk_certificate.serialize())
+    assert tuple(h.serialize() for h in certificate.ancestor_headers) == headers
+
+
 class TestBlockSubmission:
     """Test block submission functionality."""
 
@@ -56,7 +80,7 @@ class TestBlockSubmission:
         mock_pearl_client.submit_block.return_value = "accepted"
 
         with patch(
-            "pearl_gateway.proof_generator.ProofGenerator.build_block",
+            "pearl_gateway.submission_service.build_block",
             return_value=sample_pearl_block,
         ) as mock_build_block:
             result = await submission_service.submit_plain_proof(
@@ -74,7 +98,7 @@ class TestBlockSubmission:
         )
         # The block is assembled in-process from the worker's proof bytes.
         mock_build_block.assert_called_once_with(
-            b"public-data", b"proof-data", sample_block_template
+            b"public-data", b"proof-data", sample_block_template, ()
         )
         mock_pearl_client.submit_block.assert_called_once_with(sample_pearl_block.serialize().hex())
 
@@ -91,7 +115,7 @@ class TestBlockSubmission:
         mock_pearl_client.submit_block.return_value = "rejected: invalid proof"
 
         with patch(
-            "pearl_gateway.proof_generator.ProofGenerator.build_block",
+            "pearl_gateway.submission_service.build_block",
             return_value=sample_pearl_block,
         ):
             result = await submission_service.submit_plain_proof(
@@ -112,11 +136,9 @@ class TestBlockSubmission:
         """Test block submission when pearl client raises an exception."""
         mock_pearl_client.submit_block.side_effect = ConnectionError("Connection failed")
 
-        with (
-            patch(
-                "pearl_gateway.proof_generator.ProofGenerator.build_block",
-                return_value=sample_pearl_block,
-            ),
+        with patch(
+            "pearl_gateway.submission_service.build_block",
+            return_value=sample_pearl_block,
         ):
             result = await submission_service.submit_plain_proof(
                 sample_plain_proof, sample_block_template
@@ -166,14 +188,14 @@ class TestCrossoverEnforcement:
         mock_pearl_client.submit_block.return_value = "accepted"
 
         with patch(
-            "pearl_gateway.proof_generator.ProofGenerator.build_block",
+            "pearl_gateway.submission_service.build_block",
             return_value=sample_pearl_block,
         ) as mock_generate:
             result = await submission_service.submit_plain_proof(sample_plain_proof, v1_template)
 
         assert result["status"] == "accepted"
         # The block must be assembled for the V1-required template
-        # (build_block signature: public_data, proof_data, template).
+        # (build_block signature: public_data, proof_data, template, ancestor_headers).
         passed_template = mock_generate.call_args.args[2]
         assert passed_template.required_cert_version == CertificateVersion.ZK_DENSE
 
@@ -191,7 +213,6 @@ class TestSubmissionServiceIntegration:
         sample_pearl_block,
     ):
         """Test a complete submission workflow with multiple blocks."""
-        # Configure different responses
         mock_pearl_client.submit_block.side_effect = [
             "accepted",
             "rejected: duplicate",
@@ -203,9 +224,9 @@ class TestSubmissionServiceIntegration:
 
         # Submit 4 blocks - clear submission_log each time to simulate different blocks
         for _ in range(4):
-            submission_service.submission_log.clear()  # Clear to simulate different blocks
+            submission_service.submission_log.clear()
             with patch(
-                "pearl_gateway.proof_generator.ProofGenerator.build_block",
+                "pearl_gateway.submission_service.build_block",
                 return_value=sample_pearl_block,
             ):
                 try:
@@ -214,12 +235,8 @@ class TestSubmissionServiceIntegration:
                     )
                     results.append(result)
                 except Exception:
-                    # The service should handle exceptions internally
                     pass
 
-        # Check final metrics
-
-        # Check results
         assert len(results) == 4
         assert results[0]["status"] == "accepted"
         assert results[1]["status"] == "rejected: duplicate"
@@ -253,7 +270,7 @@ class TestPoolSubmission:
         service = self._service(pool_client, fake_proof_pool, sample_block_template)
 
         with patch(
-            "pearl_gateway.proof_generator.ProofGenerator.build_block",
+            "pearl_gateway.submission_service.build_block",
             return_value=sample_pearl_block,
         ) as mock_build_block:
             result = await service.submit_plain_proof(sample_plain_proof, sample_block_template)
@@ -266,7 +283,7 @@ class TestPoolSubmission:
             False,
         )
         mock_build_block.assert_called_once_with(
-            b"public-data", b"proof-data", sample_block_template
+            b"public-data", b"proof-data", sample_block_template, ()
         )
         _, kwargs = pool_client.submit_zk_cert.call_args
         assert kwargs["job_id"] == "job-1"
@@ -288,7 +305,7 @@ class TestPoolSubmission:
         service = self._service(pool_client, fake_proof_pool, sample_block_template)
 
         with patch(
-            "pearl_gateway.proof_generator.ProofGenerator.build_block",
+            "pearl_gateway.submission_service.build_block",
             return_value=sample_pearl_block,
         ):
             await service.submit_plain_proof(sample_plain_proof, sample_block_template)
@@ -308,7 +325,7 @@ class TestPoolSubmission:
         service = self._service(pool_client, fake_proof_pool, MagicMock(job_id="job-2"))
 
         with patch(
-            "pearl_gateway.proof_generator.ProofGenerator.build_block",
+            "pearl_gateway.submission_service.build_block",
             return_value=sample_pearl_block,
         ):
             result = await service.submit_plain_proof(sample_plain_proof, sample_block_template)
@@ -328,7 +345,7 @@ class TestPoolSubmission:
         service = self._service(pool_client, fake_proof_pool, MagicMock(job_id="job-1"))
 
         with patch(
-            "pearl_gateway.proof_generator.ProofGenerator.build_block",
+            "pearl_gateway.submission_service.build_block",
             return_value=sample_pearl_block,
         ):
             result = await service.submit_plain_proof(sample_plain_proof, sample_block_template)
@@ -349,7 +366,7 @@ class TestPoolSubmission:
         service = self._service(pool_client, fake_proof_pool, sample_block_template)
 
         with patch(
-            "pearl_gateway.proof_generator.ProofGenerator.build_block",
+            "pearl_gateway.submission_service.build_block",
             return_value=sample_pearl_block,
         ):
             result = await service.submit_plain_proof(sample_plain_proof, sample_block_template)
