@@ -116,3 +116,29 @@ func TestLoadConfigRejectsCreateTemp(t *testing.T) {
 	assert.Equal(t, flags.ErrUnknownFlag, flagsErr.Type)
 	assert.Equal(t, "unknown flag `createtemp'", flagsErr.Message)
 }
+
+func TestLoadConfigProfilePort(t *testing.T) {
+	const conf = "[Application Options]\nusername=rpcuser\npassword=rpcpass\n"
+
+	for _, port := range []string{"1024", "6062", "65535"} {
+		t.Run("accepts "+port, func(t *testing.T) {
+			cfg, err := runLoadConfig(t, conf, "--profile="+port)
+			require.NoError(t, err)
+			assert.Equal(t, port, cfg.Profile)
+		})
+	}
+
+	for _, port := range []string{"0", "80", "1023", "65536", "-1", "abc", "127.0.0.1:6062", ":6062"} {
+		t.Run("rejects "+port, func(t *testing.T) {
+			cfg, err := runLoadConfig(t, conf, "--profile="+port)
+			require.EqualError(t, err, "loadConfig: the profile port must be between 1024 and 65535")
+			assert.Nil(t, cfg)
+		})
+	}
+
+	t.Run("unset", func(t *testing.T) {
+		cfg, err := runLoadConfig(t, conf)
+		require.NoError(t, err)
+		assert.Empty(t, cfg.Profile)
+	})
+}

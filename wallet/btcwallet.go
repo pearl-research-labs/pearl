@@ -65,7 +65,7 @@ func walletMain() error {
 
 	if cfg.Profile != "" {
 		go func() {
-			listenAddr := net.JoinHostPort("", cfg.Profile)
+			listenAddr := profileListenAddr(cfg.Profile)
 			log.Infof("Profile server listening on %s", listenAddr)
 			profileRedirect := http.RedirectHandler("/debug/pprof",
 				http.StatusSeeOther)
@@ -92,6 +92,12 @@ func walletMain() error {
 	signal.Notify(sigs, signals...)
 	runUntilShutdown(sigs, rpcServer, loader)
 	return nil
+}
+
+// profileListenAddr returns the address of the profiling server for the given port.  It listens on loopback only, as
+// pearld's does.
+func profileListenAddr(port string) string {
+	return net.JoinHostPort("127.0.0.1", port)
 }
 
 // openWalletAndRPC opens the wallet and then serves the JSON-RPC server for it.  The RPC credentials and the TLS key
