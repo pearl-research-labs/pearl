@@ -549,20 +549,8 @@ class WalletProcess {
 
       // Unready daemons still hold the wallet DB and RPC port, so stop by handle rather than isProcessRunning.
       const proc = this.process;
-      if (!proc) {
-        return;
-      }
-
-      const stopTimeoutMs = options.force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS;
-      const exited = await shutdownProcess(proc, {
-        requestStop: () => this.walletService.stopDaemon(stopTimeoutMs),
-        stopTimeoutMs,
-        signalTimeoutMs: SIGNAL_TIMEOUT_MS,
-        // A termination request would meet the same slow shutdown as the stop request.
-        skipTerminate: options.force,
-      });
-      if (!exited) {
-        console.warn(`Wallet process ${proc.pid} did not exit`);
+      if (proc) {
+        await this.shutdownDaemon(proc, options);
       }
     })().finally(() => {
       if (this.stoppingPromise === promise) {
@@ -574,14 +562,43 @@ class WalletProcess {
     return promise;
   }
 
+  private async shutdownDaemon(proc: ChildProcess, options: { force?: boolean }): Promise<void> {
+    const stopTimeoutMs = options.force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS;
+    const exited = await shutdownProcess(proc, {
+      requestStop: () => this.walletService.stopDaemon(stopTimeoutMs),
+      stopTimeoutMs,
+      signalTimeoutMs: SIGNAL_TIMEOUT_MS,
+      // A termination request would meet the same slow shutdown as the stop request.
+      skipTerminate: options.force,
+    });
+    if (!exited) {
+      console.warn(`Wallet process ${proc.pid} did not exit`);
+    }
+  }
+
+  // start() gets here only while the wallet is neither running nor starting, so a daemon it still tracks is left from
+  // a start that never became ready. It is shut down as stop() does it, and registered as the shutdown in flight, so
+  // a stop() that arrives meanwhile joins it instead of starting a second one. A stop already in flight is waited for.
+  private stopLeftoverDaemon(): Promise<void> {
+    const proc = this.process;
+    if (proc && !this.stoppingPromise) {
+      const promise = this.shutdownDaemon(proc, {}).finally(() => {
+        if (this.stoppingPromise === promise) {
+          this.stoppingPromise = null;
+        }
+      });
+      this.stoppingPromise = promise;
+    }
+    return (this.stoppingPromise ?? Promise.resolve()).catch(() => {});
+  }
+
   // The daemon opens wallet.db before it binds the RPC port, so a leftover daemon that is still opening the database
-  // holds the lock without showing up in the port check below. start() gets here only while the wallet is neither
-  // running nor starting, so a daemon it still tracks is a leftover too (a start that never became ready), unless a
-  // stop in flight is already ending it.
+  // holds the lock without showing up in the port check below. The tracked daemon is handled through its handle
+  // first, and is never signalled by pid.
   private async terminateOrphanDaemons(): Promise<void> {
     try {
-      const stopping = this.stoppingPromise ? this.process?.pid : undefined;
-      const ours = [stopping, this.setupChild?.pid].filter((pid): pid is number => pid !== undefined);
+      await this.stopLeftoverDaemon();
+      const ours = [this.process?.pid, this.setupChild?.pid].filter((pid): pid is number => pid !== undefined);
       const pids = await findOrphanDaemons(this.getBinaryPath(), this.config.dataDir, ours);
       await terminateProcesses(pids, { timeoutMs: SIGNAL_TIMEOUT_MS });
     } catch {}

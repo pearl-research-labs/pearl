@@ -206,7 +206,7 @@ test('killExistingWalletProcesses terminates an orphan daemon that holds no port
   walletProcess.getBinaryPath = () => BINARY;
   walletProcess.process = {pid: 502};
   walletProcess.setupChild = {pid: 503};
-  // A stop in flight owns the tracked daemon.
+  // A stop in flight owns the tracked daemon: it is waited for, and the daemon is not signalled by pid.
   walletProcess.stoppingPromise = Promise.resolve();
 
   const fake = fakeKill({501: ['SIGTERM'], 502: ['SIGTERM'], 503: ['SIGTERM']});
@@ -219,7 +219,34 @@ test('killExistingWalletProcesses terminates an orphan daemon that holds no port
   );
 });
 
-test('killExistingWalletProcesses terminates a tracked daemon left by a start that never became ready', async () => {
+// FakeChild stands in for the ChildProcess handle of the tracked daemon.
+class FakeChild extends EventEmitter {
+  constructor(pid, exitsOn = []) {
+    super();
+    this.pid = pid;
+    this.exitCode = null;
+    this.signalCode = null;
+    this.exitsOn = exitsOn;
+    this.signals = [];
+  }
+
+  kill(signal) {
+    this.signals.push(signal);
+    if (this.exitsOn.includes(signal)) setImmediate(() => this.exit(null, signal));
+    return true;
+  }
+
+  exit(code, signal = null) {
+    if (this.exitCode !== null || this.signalCode !== null) return;
+    this.exitCode = code;
+    this.signalCode = signal;
+    this.emit('exit', code, signal);
+  }
+}
+
+// trackedLeftover builds a WalletProcess whose tracked daemon is still alive while the wallet is neither running nor
+// starting, as after a start that never became ready. ps lists the tracked daemon and the setup child.
+function trackedLeftover(child, stopDaemon) {
   const WalletProcess = loadWalletProcess(command => {
     if (command === 'ps') {
       return fakeSpawnProcess(
@@ -231,15 +258,75 @@ test('killExistingWalletProcesses terminates a tracked daemon left by a start th
     }
     return fakeSpawnProcess('', 1);
   });
-  const walletProcess = new WalletProcess({dataDir: DATA_DIR, rpcUser: 'u', rpcPassword: 'p'}, {});
+  const walletProcess = new WalletProcess({dataDir: DATA_DIR, rpcUser: 'u', rpcPassword: 'p'}, {stopDaemon});
   walletProcess.getBinaryPath = () => BINARY;
-  walletProcess.process = {pid: 502};
+  walletProcess.process = child;
   walletProcess.setupChild = {pid: 503};
+  return walletProcess;
+}
 
+test('killExistingWalletProcesses shuts down a tracked daemon left by a start that never became ready', async () => {
+  const child = new FakeChild(502, ['SIGTERM']);
+  let stopCalls = 0;
+  const walletProcess = trackedLeftover(child, async () => {
+    stopCalls++;
+    throw new Error('Cannot connect to RPC server: http://127.0.0.1:8335');
+  });
+
+  // The daemon is asked to stop over RPC first and signalled through its handle, never by pid.
   const fake = fakeKill({502: ['SIGTERM'], 503: ['SIGTERM']});
   await withFakeKill(fake, () => walletProcess.killExistingWalletProcesses());
 
-  assert.deepEqual(fake.signals, [[502, 'SIGTERM']]);
+  assert.equal(stopCalls, 1);
+  assert.deepEqual(child.signals, [process.platform === 'win32' ? 'SIGKILL' : 'SIGTERM']);
+  assert.deepEqual(fake.signals, []);
+  assert.equal(walletProcess.isStopping(), false);
+});
+
+test('a stop() during the leftover shutdown joins it and the daemon is not signalled', async () => {
+  const child = new FakeChild(502);
+  let stopCalls = 0;
+  const walletProcess = trackedLeftover(child, async () => {
+    stopCalls++;
+    // The daemon accepted the stop and is flushing.
+    setTimeout(() => child.exit(0), 40);
+  });
+
+  const fake = fakeKill({502: ['SIGTERM', 'SIGKILL'], 503: ['SIGTERM']});
+  await withFakeKill(fake, async () => {
+    const killing = walletProcess.killExistingWalletProcesses();
+    assert.equal(walletProcess.isStopping(), true);
+    const stopping = walletProcess.stop();
+    await Promise.all([killing, stopping]);
+  });
+
+  assert.equal(stopCalls, 1);
+  assert.equal(child.exitCode, 0);
+  assert.deepEqual(child.signals, []);
+  assert.deepEqual(fake.signals, []);
+  assert.equal(walletProcess.isStopping(), false);
+});
+
+test('the leftover search waits for a stop() already in flight instead of starting a second shutdown', async () => {
+  const child = new FakeChild(502);
+  let stopCalls = 0;
+  const walletProcess = trackedLeftover(child, async () => {
+    stopCalls++;
+    setTimeout(() => child.exit(0), 40);
+  });
+
+  const fake = fakeKill({502: ['SIGTERM', 'SIGKILL'], 503: ['SIGTERM']});
+  await withFakeKill(fake, async () => {
+    const stopping = walletProcess.stop();
+    await walletProcess.killExistingWalletProcesses();
+    assert.equal(child.exitCode, 0);
+    await stopping;
+  });
+
+  assert.equal(stopCalls, 1);
+  assert.deepEqual(child.signals, []);
+  // stop() also drops the setup child, which the search then treats as any other leftover.
+  assert.deepEqual(fake.signals, [[503, 'SIGTERM']]);
 });
 
 test('killExistingWalletProcesses on win32 does not run ps', async () => {
