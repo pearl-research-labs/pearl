@@ -648,6 +648,16 @@ func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
 	return putMinedBalance(ns, minedBalance)
 }
 
+// creditOutput returns the output of rec that the credit op names, or an ErrData error, as TxDetails returns, if rec
+// has no such output.
+func creditOutput(rec *TxRecord, op wire.OutPoint) (*wire.TxOut, error) {
+	if int(op.Index) >= len(rec.MsgTx.TxOut) {
+		str := "saved credit index exceeds number of outputs"
+		return nil, storeError(ErrData, str, nil)
+	}
+	return rec.MsgTx.TxOut[op.Index], nil
+}
+
 // fetchCredits retrieves credits from the store based on the provided filters.
 // It iterates over both mined (unspent) and unmined credits.
 //
@@ -697,7 +707,10 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 					"for mined credit: %w", op.Hash, err)
 			}
 
-			txOut := rec.MsgTx.TxOut[op.Index]
+			txOut, err := creditOutput(rec, op)
+			if err != nil {
+				return err
+			}
 			cred := Credit{
 				OutPoint: op,
 				PkScript: txOut.PkScript,
@@ -780,7 +793,10 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 					err)
 			}
 
-			txOut := rec.MsgTx.TxOut[op.Index]
+			txOut, err := creditOutput(&rec, op)
+			if err != nil {
+				return err
+			}
 			cred := Credit{
 				OutPoint: op,
 				PkScript: txOut.PkScript,

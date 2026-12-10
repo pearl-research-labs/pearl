@@ -165,6 +165,28 @@ func TestErrorTexts(t *testing.T) {
 			cause: io.ErrUnexpectedEOF,
 		},
 		{
+			name: "unspent output past the outputs of its transaction",
+			run: func(t *testing.T, s *scanTestStore) error {
+				h := minedCredit(t, s)
+				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
+					require.NoError(t, putUnspent(ns, &wire.OutPoint{Hash: *h, Index: 2}, &block.Block))
+					return unspentOutputs(ns, s)
+				})
+			},
+			want: func(*scanTestStore) string { return "saved credit index exceeds number of outputs" },
+		},
+		{
+			name: "unmined credit past the outputs of its transaction",
+			run: func(t *testing.T, s *scanTestStore) error {
+				h := unminedCredit(t, s)
+				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
+					require.NoError(t, putRawUnminedCredit(ns, canonicalOutPoint(h, 7), valueUnminedCredit(1e8, false)))
+					return outputsToWatch(ns, s)
+				})
+			},
+			want: func(*scanTestStore) string { return "saved credit index exceeds number of outputs" },
+		},
+		{
 			name: "short unmined credit key, outputs to watch",
 			run: func(t *testing.T, s *scanTestStore) error {
 				return s.rw(t, func(ns walletdb.ReadWriteBucket) error {
