@@ -398,11 +398,9 @@ func coinRowLabel(row coinRow) string {
 		state = th.warn.Render("locked")
 	}
 
-	amount, spend := "-", "-"
-	spendStyle := th.subtle
+	amount := "-"
 	if row.known {
 		amount = fmtPRLFloat(row.meta.amount)
-		spend, spendStyle = "spendable", th.good
 	}
 
 	confs := "-"
@@ -410,11 +408,10 @@ func coinRowLabel(row coinRow) string {
 		confs = fmtConfs(row.confs)
 	}
 
-	return fmt.Sprintf("%s  %s  %s  %s  %s  %s",
+	return fmt.Sprintf("%s  %s  %s  %s  %s",
 		state,
 		th.value.Render(fmt.Sprintf("%16s", amount)),
 		th.subtle.Render(fmt.Sprintf("%-12s", confs)),
-		spendStyle.Render(fmt.Sprintf("%-9s", spend)),
 		th.accent.Render(fmt.Sprintf("%-24s", shortID(row.meta.address, 24))),
 		th.subtle.Render(fmt.Sprintf("%s:%d", shortID(row.op.Hash.String(), 16), row.op.Index)),
 	)

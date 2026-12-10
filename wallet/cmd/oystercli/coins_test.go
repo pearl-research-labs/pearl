@@ -53,6 +53,7 @@ func TestSearchCoins(t *testing.T) {
 
 	elided := addrSmall[20:32]
 	require.NotContains(t, coinRowLabel(small), elided, "the row must not show this part of the address")
+	require.NotContains(t, coinRowLabel(lockedBig), "spendable", "a locked row must not also read spendable")
 
 	tests := []struct {
 		name  string
