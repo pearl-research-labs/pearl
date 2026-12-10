@@ -17,6 +17,7 @@ import {
 } from './setup-file';
 import { assertPathContained } from './wallet-paths';
 import { shutdownProcess } from './process-shutdown';
+import { findOrphanDaemons, terminateProcesses } from './orphan-daemon';
 
 // Oyster exits within moments of being asked to, unless the wallet is in the middle of a recovery batch.
 const STOP_TIMEOUT_MS = 10_000;
@@ -573,7 +574,18 @@ class WalletProcess {
     return promise;
   }
 
+  // The daemon opens wallet.db before it binds the RPC port, so a leftover daemon that is still opening the database
+  // holds the lock without showing up in the port check below.
+  private async terminateOrphanDaemons(): Promise<void> {
+    try {
+      const ours = [this.process?.pid, this.setupChild?.pid].filter((pid): pid is number => pid !== undefined);
+      const pids = await findOrphanDaemons(this.getBinaryPath(), this.config.dataDir, ours);
+      await terminateProcesses(pids, { timeoutMs: SIGNAL_TIMEOUT_MS });
+    } catch {}
+  }
+
   async killExistingWalletProcesses() {
+    await this.terminateOrphanDaemons();
     return new Promise<void>(resolve => {
       const lsofProcess = spawn('lsof', ['-i', ':8335'], { stdio: 'pipe' });
       let output = '';
