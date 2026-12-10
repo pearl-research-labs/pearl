@@ -52,7 +52,7 @@ func BIP322SignMessageSimple(privKey *btcec.PrivateKey, addr *btcutil.AddressTap
 	toSign.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&toSpendHash, 0), nil, nil))
 
 	// Output: OP_RETURN with the message
-	messageScript, err := txscript.NullDataScript([]byte(message))
+	messageScript, err := messageNullData(message)
 	if err != nil {
 		return "", fmt.Errorf("failed to create message script: %w", err)
 	}
@@ -125,7 +125,7 @@ func BIP322VerifyMessageSimple(addr *btcutil.AddressTaproot, signature, message 
 	toSign.AddTxIn(toSignInput)
 
 	// Output: OP_RETURN with the message
-	messageScript, err := txscript.NullDataScript([]byte(message))
+	messageScript, err := messageNullData(message)
 	if err != nil {
 		return false, fmt.Errorf("failed to create message script: %w", err)
 	}
@@ -151,6 +151,16 @@ func BIP322VerifyMessageSimple(addr *btcutil.AddressTaproot, signature, message 
 	}
 
 	return true, nil // Signature is valid
+}
+
+// messageNullData returns the OP_RETURN script of to_sign that carries message. A message of at most 80 bytes gets
+// the standard null-data script, as in every release, so its signatures stay the same. A longer one is pushed whole;
+// the script is never executed or relayed, so only the script size limit applies.
+func messageNullData(message string) ([]byte, error) {
+	if len(message) <= txscript.MaxDataCarrierSize {
+		return txscript.NullDataScript([]byte(message))
+	}
+	return txscript.NewScriptBuilder().AddOp(txscript.OP_RETURN).AddFullData([]byte(message)).Script()
 }
 
 // SerializeWitnessStack serializes a witness stack into bytes for BIP-322 signature format.
