@@ -22,6 +22,11 @@ var (
 	// ErrDuplicateTx is returned when attempting to record a mined or
 	// unmined transaction that is already recorded.
 	ErrDuplicateTx = errors.New("transaction already exists")
+
+	// ErrBlockReplaced is returned when a transaction is recorded as mined in a block other than the one the store
+	// holds at that height. The chain has replaced one of the two blocks, which only the caller can tell: it has to
+	// roll back to the chain before it records the transaction.
+	ErrBlockReplaced = errors.New("the transaction store holds another block at this height")
 )
 
 // Block contains the minimum amount of data to uniquely identify any block on
@@ -320,16 +325,12 @@ func (s *Store) insertMinedTx(ns walletdb.ReadWriteBucket, rec *TxRecord,
 	var err error
 	blockKey, blockValue := existsBlockRecord(ns, block.Height)
 
-	// A block record names one block. If the store holds another block at this height, the chain has replaced it:
-	// detach it and every block above it first, so that this transaction is not listed under a block it is not in.
-	if blockValue != nil && !recordsBlock(blockValue, &block.Block) {
-		log.Warnf("Block %v replaces the block recorded at height %d, rolling the transaction store back to height %d",
-			block.Hash, block.Height, block.Height-1)
-
-		if err := s.Rollback(ns, block.Height); err != nil {
-			return err
-		}
-		blockKey, blockValue = existsBlockRecord(ns, block.Height)
+	// A block record names one block. Appending this transaction to the record of another block at this height
+	// would list it under a block it is not in, and the next rollback of this height would not find its record. A
+	// record too short to name a block is left to appendRawBlockRecord, which reports it.
+	if len(blockValue) >= chainhash.HashSize && !recordsBlock(blockValue, &block.Block) {
+		return fmt.Errorf("%w: height %d, recording a transaction of block %v", ErrBlockReplaced, block.Height,
+			block.Hash)
 	}
 	if blockValue == nil {
 		err = putBlockRecord(ns, block, &rec.Hash)

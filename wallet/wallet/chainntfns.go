@@ -6,6 +6,7 @@ package wallet
 
 import (
 	"bytes"
+	"errors"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
@@ -213,8 +214,10 @@ func (w *Wallet) handleChainNotifications() {
 					err)
 
 				// Nothing else retries a failed catch-up, and until one succeeds every connected block is
-				// dropped, so sync again after a pause.
-				if _, ok := n.(*chain.RescanFinished); ok {
+				// dropped, so sync again after a pause. The same goes for a transaction of a block that replaced
+				// one the wallet holds: the sync rolls the wallet back to the chain and scans from there.
+				_, finished := n.(*chain.RescanFinished)
+				if finished || errors.Is(err, wtxmgr.ErrBlockReplaced) {
 					select {
 					case <-time.After(w.syncRetryInterval):
 					case <-w.quitChan():

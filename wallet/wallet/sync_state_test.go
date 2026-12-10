@@ -10,6 +10,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
+	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -246,4 +247,61 @@ func TestReadersUseCommittedSyncHeight(t *testing.T) {
 	release()
 	require.Equal(t, next.Height, w.Manager.SyncedTo().Height)
 	require.Equal(t, want, read(t))
+}
+
+// TestReplacedBlockTransactionResyncs delivers a transaction mined in a block that replaced one the wallet holds,
+// with no disconnect before it, as a reorganization during a rescan does. The transaction store refuses to list it
+// under the block it holds, and the wallet must sync again by itself: the sync rolls the replaced block back and
+// rescans, and the transaction is then recorded in its own block.
+func TestReplacedBlockTransactionResyncs(t *testing.T) {
+	logs := captureLog(t)
+	w := newRescanTestWallet(t)
+	params := w.ChainParams()
+	const height = rescanTestSyncedHeight + 2
+
+	pkScript, err := txscript.PayToAddrScript(w.fundingAddr)
+	require.NoError(t, err)
+	newRecord := func(prevIndex uint32) *wtxmgr.TxRecord {
+		rec, err := wtxmgr.NewTxRecordFromMsgTx(&wire.MsgTx{
+			TxIn:  []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Index: prevIndex}}},
+			TxOut: []*wire.TxOut{wire.NewTxOut(70_000, pkScript)},
+		}, time.Now())
+		require.NoError(t, err)
+
+		return rec
+	}
+
+	c := newRescanChainClient(params, "pearld")
+	w.SynchronizeRPC(c)
+	c.notify(t, chain.ClientConnected{})
+	receive(t, c.rescans, "the rescan request")
+
+	// Once the sync has compared the wallet with the chain, the wallet comes to hold a block at this height that
+	// is not on the chain, with one transaction.
+	replaced := newRecord(7)
+	stamp := rescanTestStamp(params, height)
+	replacedBlock := &wtxmgr.BlockMeta{
+		Block: wtxmgr.Block{Hash: chainhash.Hash{0xde, 0xad}, Height: height}, Time: stamp.Timestamp,
+	}
+	require.NoError(t, walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		return w.TxStore.InsertTx(tx.ReadWriteBucket(wtxmgrNamespaceKey), replaced, replacedBlock)
+	}))
+	c.rescanResults <- nil
+
+	// The rescan reports a transaction of the chain's block at that height.
+	found := newRecord(8)
+	block := &wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: stamp.Hash, Height: height}, Time: stamp.Timestamp}
+	c.notify(t, chain.RelevantTx{TxRecord: found, Block: block})
+
+	// The wallet syncs again by itself and waits in its second rescan request, the replaced block rolled back.
+	rescan := receive(t, c.rescans, "the second rescan request")
+	require.Contains(t, logs.String(), "Unable to process chain backend relevant transaction notification")
+	require.Equal(t, rescanTestHash(params, rescanTestSyncedHeight), rescan.start)
+	require.Equal(t, int32(-1), txDetails(t, w.Wallet, replaced.Hash).Block.Height)
+	c.rescanResults <- nil
+
+	// The second rescan reports the transaction again, and it is recorded in its block.
+	c.notify(t, chain.RelevantTx{TxRecord: found, Block: block})
+	c.barrier(t)
+	require.Equal(t, block.Block, txDetails(t, w.Wallet, found.Hash).Block.Block)
 }

@@ -16,8 +16,8 @@ import (
 
 // A block record names one block, and the records of its transactions are keyed by that block. These tests cover a
 // transaction mined in a block that replaced the one the store holds at that height, with no rollback in between:
-// the store must detach the replaced block first, and a rollback must still work on a store in which an earlier
-// release listed the transaction under the replaced block.
+// the store must refuse it, and a rollback must still work on a store in which an earlier release listed the
+// transaction under the replaced block.
 
 // replacedBlockWorld returns the transactions of these tests: F funds A and B, and S spends A.
 func replacedBlockWorld(t *testing.T) *spenderWorld {
@@ -96,9 +96,9 @@ func rollback(t *testing.T, s *scanTestStore, height int32) {
 	})
 }
 
-// TestInsertMinedTxInReplacementBlock records transactions mined in a block that replaced the one the store holds
-// at that height. The store must end as if the replaced block and the block above it had been rolled back first.
-func TestInsertMinedTxInReplacementBlock(t *testing.T) {
+// TestInsertMinedTxRefusesReplacementBlock records a transaction mined in a block other than the one the store holds
+// at that height. The store must refuse it and change nothing, and take it once the caller has rolled back.
+func TestInsertMinedTxRefusesReplacementBlock(t *testing.T) {
 	t.Parallel()
 
 	w := replacedBlockWorld(t)
@@ -109,16 +109,18 @@ func TestInsertMinedTxInReplacementBlock(t *testing.T) {
 	w.insertAt(t, s, w.block(100), "F")
 	w.insertAt(t, s, old, "A")
 	w.insertAt(t, s, above, "S")
-	// B is new to the store; A was mined in the replaced block as well.
-	w.insertAt(t, s, replacement, "B", "A")
 
-	want := newScanTestStore(t)
-	w.insertAt(t, want, w.block(100), "F")
-	w.insertAt(t, want, old, "A")
-	w.insertAt(t, want, above, "S")
-	rollback(t, want, old.Height)
-	w.insertAt(t, want, replacement, "B", "A")
-	require.Equal(t, dumpStore(t, want), dumpStore(t, s))
+	// B is new to the store; A was mined in the recorded block as well.
+	before := dumpStore(t, s)
+	for _, name := range []string{"B", "A"} {
+		s.update(t, func(ns walletdb.ReadWriteBucket) {
+			require.ErrorIs(t, s.store.InsertTx(ns, w.recs[name], replacement), ErrBlockReplaced, name)
+		})
+	}
+	require.Equal(t, before, dumpStore(t, s))
+
+	rollback(t, s, old.Height)
+	w.insertAt(t, s, replacement, "B", "A")
 
 	s.view(t, func(ns walletdb.ReadBucket) {
 		_, v := existsBlockRecord(ns, old.Height)
@@ -128,18 +130,16 @@ func TestInsertMinedTxInReplacementBlock(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, replacement.Block, details.Block.Block)
 
-		// S spent an output of A in the block above the replaced one, so it is unmined again.
+		// S spent an output of A in the block above the replaced one, so the rollback made it unmined again.
 		details, err = s.store.TxDetails(ns, w.hash("S"))
 		require.NoError(t, err)
 		assert.Equal(t, int32(-1), details.Block.Height)
 	})
 
-	// The same block again is no replacement: nothing is rolled back.
-	before := dumpStore(t, s)
+	// The same block again is no replacement.
 	s.update(t, func(ns walletdb.ReadWriteBucket) {
 		require.NoError(t, s.store.InsertTx(ns, w.recs["A"], replacement))
 	})
-	require.Equal(t, before, dumpStore(t, s))
 }
 
 // TestRollbackDetachesDisplacedRecords rolls back a store in which an earlier release recorded transactions of a
