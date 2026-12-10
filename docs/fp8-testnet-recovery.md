@@ -1,6 +1,29 @@
 # FP8 testnet recovery
 
-The updated FP8 verifier requires replacement V4 blocks starting at the existing
+## For node and miner operators
+
+Upgrade to the stock `pearld` release named in the recovery announcement,
+then check the active block at the first replacement height against the
+published replacement hash for your network.
+
+- **The replacement hash matches and the tip is advancing.** Recovery is
+  complete. Resume your usual node operation. Miners also need the FP8 gateway
+  and proof stack named in the announcement.
+- **The published old hash is active and your node is archival.** Pause mining,
+  isolate the node from old peers, and take a consistent backup. Follow the
+  isolated rewind procedure below. Check the exact predecessor before connecting
+  to updated peers or submitting the published replacement.
+- **The node is pruned, the hash is missing or different, or rewind failed.**
+  Start a fresh chain-only sync with a pinned updated peer. Preserve your
+  existing wallet and signing state.
+
+If the replacement matches but the tip has stopped advancing, check the node's
+updated peers and compare your height and tip with a recovered peer before
+resuming dependent services.
+
+## Reference heights and hashes
+
+The updated verifier requires replacement V4 blocks starting at the existing
 activation heights. Blocks through the predecessor stay on the recovered chain.
 
 | Network | Preserved through | First replacement height |
@@ -8,40 +31,17 @@ activation heights. Blocks through the predecessor stay on the recovered chain.
 | Testnet | 67,414 | 67,415 |
 | Testnet2 | 150,282 | 150,283 |
 
-
 | Network | Verified predecessor hash | Old first V4 hash |
 | --- | --- | --- |
 | Testnet | `e2819ebe9dfa8da0f43f63171da31fd3b00b0807282fbaba0743e8ef4816be74` | `1f6e799e6e50618798eaee715aa969021f69a2b6bee9c037ceb816db21f88923` |
 | Testnet2 | `141308b03b9e1778d95441789dcc40619efa83e97438d92d2894cb0d20960be9` | `764f8c01eef28c2df5ee31fe3942b9ed8ac5d5863801fe0bdd40b04310b45b93` |
 
 The predecessor timestamps are 2026-11-17 22:23:57 UTC on Testnet and
-2026-11-18 15:25:36 UTC on Testnet2. The planned stock candidate is
-`v1.6.1-fp8-testnet-rc.1`, built from verifier commit
-`8954be4d5448212b27e725d842eb97b758c63c65`. Replacement hashes will be
-published after mining and independent stock-node verification.
-
-## For node and miner operators
-
-Use the stock `pearld` release named in the recovery announcement. Pause
-testnet mining and take a consistent backup before changing chain state. The
-announcement must provide each network's full predecessor hash, old first V4
-block hash or affected branch hashes, and accepted replacement hash. Use the
-announcement for the exact verifier and miner artifact revisions.
-
-- When syncing a fresh node from updated peers, check the predecessor and
-  replacement hashes at the heights above before resuming use.
-- If an existing node has the old branch, isolate it from old peers. Use
-  `getblockhash` at both heights and compare the results to the announcement.
-  When its active branch contains the announced old block, invalidate that block
-  with `invalidateblock <old-first-v4-hash>`. A competing branch can become
-  active, so verify the predecessor and check `getchaintips`. If the hashes
-  differ from the announcement, keep the backup and use the branch or snapshot
-  supplied by the recovery operators.
-- Restart on the stock release and connect to updated peers, or submit the
-  published replacement block bytes with the stock node's `submitblock` RPC.
-  Verify the active hash at the first replacement height before resuming services.
-  Miners also need the corresponding FP8 gateway and proof stack.
-
+2026-11-18 15:25:36 UTC on Testnet2. The protocol rehearsal uses stock candidate
+`v1.6.1-fp8-testnet-rc.1` built from verifier commit
+`8954be4d5448212b27e725d842eb97b758c63c65`. Use the canonical replacement
+hashes and artifact revisions from the recovery announcement. Blocks produced
+in an isolated rehearsal have their own hashes.
 
 Use the applicable RPC control configuration to check both heights. After
 recovery, the second hash must match the announced replacement.
@@ -53,6 +53,14 @@ bin/prlctl --testnet2 --configfile="$FP8_TESTNET2_CTL" getblockhash 150282
 bin/prlctl --testnet2 --configfile="$FP8_TESTNET2_CTL" getblockhash 150283
 ~~~
 
+### Rewind an archival node
+
+With the old block still active and the node isolated, use
+`invalidateblock <old-first-v4-hash>` as described below. A competing branch
+can become active, so check `getchaintips` and the predecessor's exact
+height and hash. Once verified, connect to updated peers or submit the
+announced replacement bytes with stock `submitblock`. Verify the replacement
+hash and an advancing tip before resuming services.
 
 ### Monitor a deep rewind through completion
 
@@ -62,6 +70,12 @@ Testnet2 rehearsal, stopping the daemon after a client timeout interrupted the
 rewind. After restart the tip was still above the expected predecessor, but
 the same invalidation returned immediately because the original block had
 already been marked invalid.
+
+On the isolated Linux amd64 rehearsal VM, Testnet rewound from 77,176 to
+67,414 in 20 seconds with 2.11 GiB of peak service memory. A fresh Testnet2
+clone rewound from 166,798 to 150,282 in 102 seconds with 2.85 GiB of peak
+service memory. Both exact predecessors persisted after restart. These
+measurements come from one VM and will vary with the database and host.
 
 Run the following against a private endpoint with no public peers after
 verifying that the old hash is active. Set `FP8_OLD_BLOCK` to the old first
@@ -100,6 +114,10 @@ predecessor and replacement. Restrict initial sync to that P2P address.
 Use a dedicated private config with the appropriate RPC settings and scratch
 logs. Set `FP8_CLEAN_CONF` to its path and `FP8_CLEAN_LOGS` to a scratch
 log directory.
+
+Use a compatible peer from the start of sync. In rehearsal, an unchanged peer
+advertised an old V4 tip while the fresh node was at height 500. The upgraded
+node rejected the old proof and disconnected before reaching the fork height.
 
 ~~~sh
 bin/pearld --testnet --configfile="$FP8_CLEAN_CONF" \
@@ -235,6 +253,12 @@ Consensus rejects timestamps over five minutes in the future.
    same stock-node, peer, mining, Blockbook and wallet checks to Testnet2 before
    publishing its replacement. Retire each temporary binary and gateway after
    that network recovers.
+
+If cutover is delayed long enough that the rehearsal tip is stale and stock
+`getblocktemplate` refuses work, start again from a clean copy of the retained
+predecessor. Mine a fresh replacement with the exact-parent canary, verify it
+with stock, and mine its fresh successor with stock. Publish only the hashes
+of the branch actually adopted at cutover.
 
 For the raw-block handoff, set each control configuration to the matching
 private RPC endpoint and credentials. Read the accepted hash from

@@ -5,7 +5,6 @@ import argparse
 import json
 from pathlib import Path
 
-
 CONFIGURE = """
 // configureFP8Bootstrap runs only in the locally built bootstrap canary.
 func configureFP8Bootstrap() error {
