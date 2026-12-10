@@ -204,45 +204,6 @@ func newSecretKey(passphrase *[]byte,
 	return secretKeyGen(passphrase, config)
 }
 
-// EncryptorDecryptor provides an abstraction on top of snacl.CryptoKey so that
-// our tests can use dependency injection to force the behaviour they need.
-type EncryptorDecryptor interface {
-	Encrypt(in []byte) ([]byte, error)
-	Decrypt(in []byte) ([]byte, error)
-	Bytes() []byte
-	CopyBytes([]byte)
-	Zero()
-}
-
-// cryptoKey extends snacl.CryptoKey to implement EncryptorDecryptor.
-type cryptoKey struct {
-	snacl.CryptoKey
-}
-
-// Bytes returns a copy of this crypto key's byte slice.
-func (ck *cryptoKey) Bytes() []byte {
-	return ck.CryptoKey[:]
-}
-
-// CopyBytes copies the bytes from the given slice into this CryptoKey.
-func (ck *cryptoKey) CopyBytes(from []byte) {
-	copy(ck.CryptoKey[:], from)
-}
-
-// defaultNewCryptoKey returns a new CryptoKey.  See newCryptoKey.
-func defaultNewCryptoKey() (EncryptorDecryptor, error) {
-	key, err := snacl.GenerateCryptoKey()
-	if err != nil {
-		return nil, err
-	}
-	return &cryptoKey{*key}, nil
-}
-
-// newCryptoKey is used as a way to replace the new crypto key generation
-// function used so tests can provide a version that fails for testing error
-// paths.
-var newCryptoKey = defaultNewCryptoKey
-
 // Manager represents a concurrency safe crypto currency address manager and
 // key store.
 type Manager struct {
@@ -281,14 +242,14 @@ type Manager struct {
 
 	// cryptoKeyPub is the key used to encrypt public extended keys and
 	// addresses.
-	cryptoKeyPub EncryptorDecryptor
+	cryptoKeyPub *snacl.CryptoKey
 
 	// cryptoKeyPriv is the key used to encrypt private data such as the
 	// master hierarchical deterministic extended key.
 	//
 	// This key will be zeroed when the address manager is locked.
 	cryptoKeyPrivEncrypted []byte
-	cryptoKeyPriv          EncryptorDecryptor
+	cryptoKeyPriv          *snacl.CryptoKey
 
 	// cryptoKeyScriptEncrypted is the encrypted key for script data. The manager stores no script data and
 	// encrypts nothing with the key; Create writes it and ChangePassphrase re-encrypts it so that the database
@@ -450,13 +411,13 @@ func (m *Manager) ChainParams() *chaincfg.Params {
 
 // CryptoKeyPub returns the public crypto key used to encrypt/decrypt public
 // extended keys and addresses.
-func (m *Manager) CryptoKeyPub() EncryptorDecryptor {
+func (m *Manager) CryptoKeyPub() *snacl.CryptoKey {
 	return m.cryptoKeyPub
 }
 
 // CryptoKeyPriv returns the private crypto key used to encrypt/decrypt private
 // key material. The underlying key is zeroed when the manager is locked.
-func (m *Manager) CryptoKeyPriv() EncryptorDecryptor {
+func (m *Manager) CryptoKeyPriv() *snacl.CryptoKey {
 	return m.cryptoKeyPriv
 }
 
@@ -648,7 +609,7 @@ func (m *Manager) Unlock(ns walletdb.ReadBucket, passphrase []byte) error {
 		str := "failed to decrypt crypto private key"
 		return managerError(ErrCrypto, str, err)
 	}
-	m.cryptoKeyPriv.CopyBytes(decryptedKey)
+	copy(m.cryptoKeyPriv[:], decryptedKey)
 	zero.Bytes(decryptedKey)
 
 	// Use the crypto private key to decrypt all of the account private
@@ -680,7 +641,7 @@ func ValidateAccountName(name string) error {
 
 // newManager returns a new locked address manager with the given parameters.
 func newManager(chainParams *chaincfg.Params, masterKeyPub *snacl.SecretKey,
-	masterKeyPriv *snacl.SecretKey, cryptoKeyPub EncryptorDecryptor,
+	masterKeyPriv *snacl.SecretKey, cryptoKeyPub *snacl.CryptoKey,
 	cryptoKeyPrivEncrypted, cryptoKeyScriptEncrypted []byte, startBlock, syncedTo BlockStamp,
 	birthday time.Time, privPassphraseSalt [saltSize]byte,
 	scopedManager *ScopedKeyManager) *Manager {
@@ -694,7 +655,7 @@ func newManager(chainParams *chaincfg.Params, masterKeyPub *snacl.SecretKey,
 		masterKeyPriv:            masterKeyPriv,
 		cryptoKeyPub:             cryptoKeyPub,
 		cryptoKeyPrivEncrypted:   cryptoKeyPrivEncrypted,
-		cryptoKeyPriv:            &cryptoKey{},
+		cryptoKeyPriv:            &snacl.CryptoKey{},
 		cryptoKeyScriptEncrypted: cryptoKeyScriptEncrypted,
 		privPassphraseSalt:       privPassphraseSalt,
 		scopedManager:            scopedManager,
@@ -869,13 +830,13 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	}
 
 	// Use the master public key to decrypt the crypto public key.
-	cryptoKeyPub := &cryptoKey{snacl.CryptoKey{}}
+	cryptoKeyPub := &snacl.CryptoKey{}
 	cryptoKeyPubCT, err := masterKeyPub.Decrypt(cryptoKeyPubEnc)
 	if err != nil {
 		str := "failed to decrypt crypto public key"
 		return nil, managerError(ErrCrypto, str, err)
 	}
-	cryptoKeyPub.CopyBytes(cryptoKeyPubCT)
+	copy(cryptoKeyPub[:], cryptoKeyPubCT)
 	zero.Bytes(cryptoKeyPubCT)
 
 	// Generate private passphrase salt.
@@ -977,7 +938,7 @@ func Open(ns walletdb.ReadBucket, pubPassphrase []byte,
 // multiple address derivation schems to be maintained concurrently.
 func createManagerKeyScope(ns walletdb.ReadWriteBucket,
 	scope KeyScope, root *hdkeychain.ExtendedKey,
-	cryptoKeyPub, cryptoKeyPriv EncryptorDecryptor) error {
+	cryptoKeyPub, cryptoKeyPriv *snacl.CryptoKey) error {
 
 	// Derive the cointype key according to the passed scope.
 	coinTypeKeyPriv, err := deriveCoinTypeKey(root, scope)
@@ -1139,14 +1100,14 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	// and private keys are used to protect the actual public and private
 	// data such as addresses and extended keys.  The script key protects no
 	// data, but it is part of the database layout.
-	cryptoKeyPub, err := newCryptoKey()
+	cryptoKeyPub, err := snacl.GenerateCryptoKey()
 	if err != nil {
 		str := "failed to generate crypto public key"
 		return managerError(ErrCrypto, str, err)
 	}
 
 	// Encrypt the crypto keys with the associated master keys.
-	cryptoKeyPubEnc, err := masterKeyPub.Encrypt(cryptoKeyPub.Bytes())
+	cryptoKeyPubEnc, err := masterKeyPub.Encrypt(cryptoKeyPub[:])
 	if err != nil {
 		str := "failed to encrypt crypto public key"
 		return managerError(ErrCrypto, str, err)
@@ -1179,13 +1140,13 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 		return managerError(ErrCrypto, str, err)
 	}
 
-	cryptoKeyPriv, err := newCryptoKey()
+	cryptoKeyPriv, err := snacl.GenerateCryptoKey()
 	if err != nil {
 		str := "failed to generate crypto private key"
 		return managerError(ErrCrypto, str, err)
 	}
 	defer cryptoKeyPriv.Zero()
-	cryptoKeyScript, err := newCryptoKey()
+	cryptoKeyScript, err := snacl.GenerateCryptoKey()
 	if err != nil {
 		str := "failed to generate crypto script key"
 		return managerError(ErrCrypto, str, err)
@@ -1193,13 +1154,13 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	defer cryptoKeyScript.Zero()
 
 	cryptoKeyPrivEnc, err :=
-		masterKeyPriv.Encrypt(cryptoKeyPriv.Bytes())
+		masterKeyPriv.Encrypt(cryptoKeyPriv[:])
 	if err != nil {
 		str := "failed to encrypt crypto private key"
 		return managerError(ErrCrypto, str, err)
 	}
 	cryptoKeyScriptEnc, err :=
-		masterKeyPriv.Encrypt(cryptoKeyScript.Bytes())
+		masterKeyPriv.Encrypt(cryptoKeyScript[:])
 	if err != nil {
 		str := "failed to encrypt crypto script key"
 		return managerError(ErrCrypto, str, err)

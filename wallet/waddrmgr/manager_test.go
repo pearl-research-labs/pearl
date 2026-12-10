@@ -1583,6 +1583,82 @@ func TestLockUnlockRace(t *testing.T) {
 	wg.Wait()
 }
 
+// requireZeroCryptoKey checks that key is all zeros: what it encrypts, the all-zero key decrypts.
+func requireZeroCryptoKey(t *testing.T, key interface{ Encrypt([]byte) ([]byte, error) }) {
+	t.Helper()
+
+	ct, err := key.Encrypt([]byte("probe"))
+	require.NoError(t, err)
+	var zeroKey snacl.CryptoKey
+	_, err = zeroKey.Decrypt(ct)
+	require.NoError(t, err, "the crypto key is not zero")
+}
+
+// TestCryptoKeysZeroed tests that Lock zeroes the crypto private key and keeps the crypto public key, that Unlock
+// restores the crypto private key, and that Close zeroes both, whether the manager is locked or unlocked when closed.
+func TestCryptoKeysZeroed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+
+		// lockBeforeClose is whether the manager is locked again before Close.
+		lockBeforeClose bool
+	}{
+		{name: "closed while unlocked"},
+		{name: "closed while locked", lockBeforeClose: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			teardown, db, mgr := setupManager(t)
+			defer teardown()
+
+			unlock := func() {
+				t.Helper()
+				err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+					return mgr.Unlock(tx.ReadBucket(waddrmgrNamespaceKey), privPassphrase)
+				})
+				require.NoError(t, err)
+			}
+
+			msg := []byte("secret")
+			unlock()
+			privCT, err := mgr.cryptoKeyPriv.Encrypt(msg)
+			require.NoError(t, err)
+			pubCT, err := mgr.cryptoKeyPub.Encrypt(msg)
+			require.NoError(t, err)
+			var zeroKey snacl.CryptoKey
+			_, err = zeroKey.Decrypt(privCT)
+			require.ErrorIs(t, err, snacl.ErrDecryptFailed)
+			_, err = zeroKey.Decrypt(pubCT)
+			require.ErrorIs(t, err, snacl.ErrDecryptFailed)
+
+			require.NoError(t, mgr.Lock())
+			requireZeroCryptoKey(t, mgr.cryptoKeyPriv)
+			_, err = mgr.cryptoKeyPriv.Decrypt(privCT)
+			require.ErrorIs(t, err, snacl.ErrDecryptFailed)
+			got, err := mgr.cryptoKeyPub.Decrypt(pubCT)
+			require.NoError(t, err)
+			require.Equal(t, msg, got)
+
+			unlock()
+			got, err = mgr.cryptoKeyPriv.Decrypt(privCT)
+			require.NoError(t, err)
+			require.Equal(t, msg, got)
+
+			if test.lockBeforeClose {
+				require.NoError(t, mgr.Lock())
+			}
+			mgr.Close()
+			requireZeroCryptoKey(t, mgr.cryptoKeyPriv)
+			requireZeroCryptoKey(t, mgr.cryptoKeyPub)
+		})
+	}
+}
+
 // TestExtendAddressesUnlocked tests that addresses extended while the manager
 // is unlocked yield their private keys.
 func TestExtendAddressesUnlocked(t *testing.T) {

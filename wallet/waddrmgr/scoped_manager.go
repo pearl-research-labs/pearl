@@ -9,6 +9,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/internal/zero"
+	"github.com/pearl-research-labs/pearl/wallet/snacl"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
 
@@ -94,8 +95,8 @@ func InitKeyScopes(coinType uint32) {
 type KeyManagerRoot interface {
 	IsLocked() bool
 	ChainParams() *chaincfg.Params
-	CryptoKeyPub() EncryptorDecryptor
-	CryptoKeyPriv() EncryptorDecryptor
+	CryptoKeyPub() *snacl.CryptoKey
+	CryptoKeyPriv() *snacl.CryptoKey
 }
 
 // (m/purpose'/cointype'). This abstraction allows higher-level applications
@@ -167,7 +168,7 @@ func (s *ScopedKeyManager) Lock() {
 
 // Unlock decrypts and restores all account private keys. It is the inverse of
 // Lock.
-func (s *ScopedKeyManager) Unlock(cryptoKeyPriv EncryptorDecryptor) error {
+func (s *ScopedKeyManager) Unlock(cryptoKeyPriv *snacl.CryptoKey) error {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 
@@ -325,7 +326,7 @@ func (s *ScopedKeyManager) loadAccountInfo(ns walletdb.ReadBucket,
 		return nil, maybeConvertDbError(err)
 	}
 
-	decryptKey := func(cryptoKey EncryptorDecryptor,
+	decryptKey := func(cryptoKey *snacl.CryptoKey,
 		encryptedKey []byte) (*hdkeychain.ExtendedKey, error) {
 
 		serializedKey, err := cryptoKey.Decrypt(encryptedKey)
