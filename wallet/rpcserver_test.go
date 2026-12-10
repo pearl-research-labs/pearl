@@ -16,8 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/internal/cfgutil"
+	"github.com/pearl-research-labs/pearl/wallet/snacl"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,21 +44,60 @@ func useTestConfig(t *testing.T) {
 		Password:      "rpcpass",
 		RPCListeners:  []string{"127.0.0.1:0"},
 		RPCMaxClients: defaultRPCMaxClients,
+		WalletPass:    wallet.InsecurePubPassphrase,
 	}
 }
 
-func testLoader(t *testing.T) *wallet.Loader {
+// createTestWallet creates a simnet wallet database with the default public passphrase in a new directory, using
+// fast key derivation, and returns the directory.
+func createTestWallet(t *testing.T) string {
 	t.Helper()
-	return wallet.NewLoader(&chaincfg.SimNetParams, t.TempDir(), true, time.Minute, 250)
+	useSimnet(t)
+	fastKeyGen := func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
+		fast := waddrmgr.FastScryptOptions
+		return snacl.NewSecretKey(passphrase, fast.N, fast.R, fast.P)
+	}
+	oldKeyGen := waddrmgr.SetSecretKeyGen(fastKeyGen)
+	t.Cleanup(func() { waddrmgr.SetSecretKeyGen(oldKeyGen) })
+
+	dir := t.TempDir()
+	loader := testLoader(dir)
+	_, err := loader.CreateNewWallet([]byte(wallet.InsecurePubPassphrase), []byte(testPrivPass), nil, time.Now())
+	require.NoError(t, err)
+	require.NoError(t, loader.UnloadWallet())
+	return dir
+}
+
+// testLoader returns a loader for the wallet in dir.  A database left open makes an open fail after one second.
+func testLoader(dir string) *wallet.Loader {
+	return wallet.NewLoader(activeNet.Params, dir, true, time.Second, 250)
+}
+
+// openTestWallet creates a wallet and opens it with a loader that unloads it when the test ends.
+func openTestWallet(t *testing.T) (*wallet.Loader, *wallet.Wallet) {
+	t.Helper()
+	loader := testLoader(createTestWallet(t))
+	w, err := loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := loader.UnloadWallet()
+		if err != wallet.ErrNotLoaded {
+			require.NoError(t, err)
+		}
+	})
+	return loader, w
 }
 
 func serveTestRPC(t *testing.T) string {
 	t.Helper()
-	listeners, err := openRPCListeners()
+	_, w := openTestWallet(t)
+	listen, err := prepareRPC()
+	require.NoError(t, err)
+	listeners, err := openRPCListeners(listen)
 	require.NoError(t, err)
 	require.NotEmpty(t, listeners)
 
-	server := serveRPC(testLoader(t), listeners)
+	server := serveRPC(w, listeners)
 	t.Cleanup(func() { server.Stop() })
 	return listeners[0].Addr().String()
 }
@@ -104,7 +144,7 @@ func assertJSONRPCReply(t *testing.T, resp *http.Response) {
 	assert.NotEmpty(t, payload.Error.Message)
 }
 
-func TestStartRPCServerRequiresCredentials(t *testing.T) {
+func TestPrepareRPCRequiresCredentials(t *testing.T) {
 	tests := []struct {
 		name string
 		user string
@@ -120,10 +160,10 @@ func TestStartRPCServerRequiresCredentials(t *testing.T) {
 			cfg.Username = tt.user
 			cfg.Password = tt.pass
 
-			server, err := startRPCServer(testLoader(t))
+			listen, err := prepareRPC()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "username and password")
-			assert.Nil(t, server)
+			assert.Nil(t, listen)
 		})
 	}
 }

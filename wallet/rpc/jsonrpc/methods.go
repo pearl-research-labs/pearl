@@ -118,7 +118,7 @@ type lazyHandler func() (interface{}, *btcjson.RPCError)
 // consensus RPC server when the chainClient is not nil.
 func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient chain.Interface) lazyHandler {
 	handler, ok := rpcHandlers[request.Method]
-	if ok && w != nil {
+	if ok {
 		return func() (interface{}, *btcjson.RPCError) {
 			cmd, err := btcjson.UnmarshalCmd(request)
 			if err != nil {

@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sync"
 
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
@@ -79,41 +78,17 @@ func walletMain() error {
 		activeNet.Params, dbDir, true, cfg.DBTimeout, 250,
 	)
 
-	rpcServer, err := startRPCServer(loader)
+	w, rpcServer, err := openWalletAndRPC(loader)
 	if err != nil {
-		log.Errorf("Unable to create RPC server: %v", err)
 		return err
 	}
 
-	// Create and start chain RPC client so it's ready to connect to
-	// the wallet when loaded later.
-	go rpcClientConnectLoop(rpcServer, loader)
+	// Create and start the chain RPC client, which keeps the wallet synced.
+	go rpcClientConnectLoop(rpcServer, loader, w)
 
-	loader.RunAfterLoad(func(w *wallet.Wallet) {
-		rpcServer.RegisterWallet(w)
-	})
-
-	// Load the wallet database.  It must have been created already
-	// or this will return an appropriate error.
-	_, err = loader.OpenExistingWallet([]byte(cfg.WalletPass))
-	if err != nil {
-		log.Error(err)
-		return err
-	}
-
-	// Add interrupt handlers to shutdown the various process components
-	// before exiting.  Interrupt handlers run in LIFO order, so the wallet
-	// (which should be closed last) is added first.
+	// Add an interrupt handler to shut the process components down before exiting.
 	addInterruptHandler(func() {
-		err := loader.UnloadWallet()
-		if err != nil && err != wallet.ErrNotLoaded {
-			log.Errorf("Failed to close wallet: %v", err)
-		}
-	})
-	addInterruptHandler(func() {
-		log.Warn("Stopping RPC server...")
-		rpcServer.Stop()
-		log.Info("RPC server shutdown")
+		shutdown(rpcServer, loader)
 	})
 	go func() {
 		<-rpcServer.RequestProcessShutdown()
@@ -125,13 +100,56 @@ func walletMain() error {
 	return nil
 }
 
+// openWalletAndRPC opens the wallet and then serves the JSON-RPC server for it.  The RPC credentials and the TLS key
+// pair are checked before the wallet opens, so a configuration error does not wait for the open.  The RPC listeners
+// bind after it, and when none binds the wallet is unloaded again, which closes its database.
+func openWalletAndRPC(loader *wallet.Loader) (*wallet.Wallet, *jsonrpc.Server, error) {
+	listen, err := prepareRPC()
+	if err != nil {
+		log.Errorf("Unable to create RPC server: %v", err)
+		return nil, nil, err
+	}
+
+	// Load the wallet database.  It must have been created already or this will return an appropriate error.
+	w, err := loader.OpenExistingWallet([]byte(cfg.WalletPass))
+	if err != nil {
+		log.Error(err)
+		return nil, nil, err
+	}
+
+	listeners, err := openRPCListeners(listen)
+	if err != nil {
+		log.Errorf("Unable to create RPC server: %v", err)
+		unloadWallet(loader)
+		return nil, nil, err
+	}
+	return w, serveRPC(w, listeners), nil
+}
+
+// shutdown stops the RPC server, which stops the wallet and the chain client, and then unloads the wallet, which
+// closes its database.
+func shutdown(rpcServer *jsonrpc.Server, loader *wallet.Loader) {
+	log.Warn("Stopping RPC server...")
+	rpcServer.Stop()
+	log.Info("RPC server shutdown")
+	unloadWallet(loader)
+}
+
+// unloadWallet unloads the wallet and closes its database, logging a failure.
+func unloadWallet(loader *wallet.Loader) {
+	err := loader.UnloadWallet()
+	if err != nil && err != wallet.ErrNotLoaded {
+		log.Errorf("Failed to close wallet: %v", err)
+	}
+}
+
 // rpcClientConnectLoop continuously attempts a connection to the consensus RPC
 // server.  When a connection is established, the client is used to sync the
-// loaded wallet, either immediately or when loaded at a later time.
+// opened wallet w.
 //
 // The connected chain RPC client is associated with the wallet RPC server for
 // passthrough and to enable methods that require chain state.
-func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader) {
+func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader, w *wallet.Wallet) {
 	var certs []byte
 	if !cfg.UseSPV {
 		certs = readCAFile()
@@ -183,31 +201,10 @@ func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader) {
 			}
 		}
 
-		// Rather than inlining this logic directly into the loader
-		// callback, a function variable is used to avoid running any of
-		// this after the client disconnects by setting it to nil.  This
-		// prevents the callback from associating a wallet loaded at a
-		// later time with a client that has already disconnected.  A
-		// mutex is used to make this concurrent safe.
-		associateRPCClient := func(w *wallet.Wallet) {
-			w.SynchronizeRPC(chainClient)
-			rpcServer.SetChainServer(chainClient)
-		}
-		mu := new(sync.Mutex)
-		loader.RunAfterLoad(func(w *wallet.Wallet) {
-			mu.Lock()
-			associate := associateRPCClient
-			mu.Unlock()
-			if associate != nil {
-				associate(w)
-			}
-		})
+		w.SynchronizeRPC(chainClient)
+		rpcServer.SetChainServer(chainClient)
 
 		chainClient.WaitForShutdown()
-
-		mu.Lock()
-		associateRPCClient = nil
-		mu.Unlock()
 
 		loadedWallet, ok := loader.LoadedWallet()
 		if ok {

@@ -63,16 +63,11 @@ func WithWalletSyncRetryInterval(interval time.Duration) LoaderOption {
 	}
 }
 
-// Loader implements the creating of new and opening of existing wallets, while
-// providing a callback system for other subsystems to handle the loading of a
-// wallet.  This is primarily intended for use by the RPC servers, to enable
-// methods and services which require the wallet when the wallet is loaded by
-// another subsystem.
+// Loader implements the creating of new and opening of existing wallets.
 //
 // Loader is safe for concurrent access.
 type Loader struct {
 	cfg            *loaderConfig
-	callbacks      []func(*Wallet)
 	chainParams    *chaincfg.Params
 	dbDirPath      string
 	noFreelistSync bool
@@ -102,32 +97,6 @@ func NewLoader(chainParams *chaincfg.Params, dbDirPath string,
 		noFreelistSync: noFreelistSync,
 		timeout:        timeout,
 		recoveryWindow: recoveryWindow,
-	}
-}
-
-// onLoaded executes each added callback and prevents loader from loading any
-// additional wallets.  Requires mutex to be locked.
-func (l *Loader) onLoaded(w *Wallet) {
-	for _, fn := range l.callbacks {
-		fn(w)
-	}
-
-	l.wallet = w
-	l.callbacks = nil // not needed anymore
-}
-
-// RunAfterLoad adds a function to be executed when the loader creates or opens
-// a wallet.  Functions are executed in a single goroutine in the order they are
-// added.
-func (l *Loader) RunAfterLoad(fn func(*Wallet)) {
-	l.mu.Lock()
-	if l.wallet != nil {
-		w := l.wallet
-		l.mu.Unlock()
-		fn(w)
-	} else {
-		l.callbacks = append(l.callbacks, fn)
-		l.mu.Unlock()
 	}
 }
 
@@ -206,7 +175,7 @@ func (l *Loader) CreateNewWallet(pubPassphrase, privPassphrase, seed []byte,
 	}
 	w.Start()
 
-	l.onLoaded(w)
+	l.wallet = w
 	return w, nil
 }
 
@@ -253,7 +222,7 @@ func (l *Loader) OpenExistingWallet(pubPassphrase []byte) (*Wallet, error) {
 	}
 	w.Start()
 
-	l.onLoaded(w)
+	l.wallet = w
 	return w, nil
 }
 

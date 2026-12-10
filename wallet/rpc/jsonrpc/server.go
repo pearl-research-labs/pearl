@@ -24,11 +24,10 @@ import (
 // Server holds the items the RPC server may need to access (auth,
 // config, shutdown, etc.)
 type Server struct {
-	httpServer   http.Server
-	wallet       *wallet.Wallet
-	walletLoader *wallet.Loader
-	chainClient  chain.Interface
-	handlerMu    sync.Mutex
+	httpServer  http.Server
+	wallet      *wallet.Wallet
+	chainClient chain.Interface
+	handlerMu   sync.Mutex // Guards chainClient.
 
 	listeners []net.Listener
 	creds     credentials
@@ -48,8 +47,8 @@ func jsonAuthFail(w http.ResponseWriter) {
 	http.Error(w, "401 Unauthorized.", http.StatusUnauthorized)
 }
 
-// NewServer creates a new server for serving RPC client connections over HTTP POST.
-func NewServer(opts *Options, walletLoader *wallet.Loader, listeners []net.Listener) *Server {
+// NewServer creates a new server for serving RPC client connections over HTTP POST for the opened wallet w.
+func NewServer(opts *Options, w *wallet.Wallet, listeners []net.Listener) *Server {
 	serveMux := http.NewServeMux()
 	const rpcAuthTimeoutSeconds = 10
 
@@ -61,7 +60,7 @@ func NewServer(opts *Options, walletLoader *wallet.Loader, listeners []net.Liste
 			// handshake within the allowed timeframe.
 			ReadTimeout: time.Second * rpcAuthTimeoutSeconds,
 		},
-		walletLoader:   walletLoader,
+		wallet:         w,
 		maxPostClients: opts.MaxPOSTClients,
 		listeners:      listeners,
 		// A keyed MAC of the credentials is kept for a constant-time comparison.
@@ -109,14 +108,6 @@ func (s *Server) serve(lis net.Listener) {
 	}()
 }
 
-// RegisterWallet associates the RPC server with the wallet.  This
-// function must be called before any wallet RPCs can be called by clients.
-func (s *Server) RegisterWallet(w *wallet.Wallet) {
-	s.handlerMu.Lock()
-	s.wallet = w
-	s.handlerMu.Unlock()
-}
-
 // Stop gracefully shuts down the rpc server by closing its listeners and waiting for in-flight requests,
 // disconnecting the chain server connection, and closing the wallet's account files.  This blocks until shutdown
 // completes.
@@ -129,14 +120,11 @@ func (s *Server) Stop() {
 	default:
 	}
 
-	// Stop the connected wallet and chain server, if any.
+	// Stop the wallet and the connected chain server, if any.
 	s.handlerMu.Lock()
-	wallet := s.wallet
 	chainClient := s.chainClient
 	s.handlerMu.Unlock()
-	if wallet != nil {
-		wallet.Stop()
-	}
+	s.wallet.Stop()
 	if chainClient != nil {
 		chainClient.Stop()
 	}
@@ -154,11 +142,8 @@ func (s *Server) Stop() {
 	close(s.quit)
 	s.quitMtx.Unlock()
 
-	// First wait for the wallet and chain server to stop, if they
-	// were ever set.
-	if wallet != nil {
-		wallet.WaitForShutdown()
-	}
+	// First wait for the wallet and the chain server, if any, to stop.
+	s.wallet.WaitForShutdown()
 	if chainClient != nil {
 		chainClient.WaitForShutdown()
 	}
@@ -168,9 +153,8 @@ func (s *Server) Stop() {
 }
 
 // SetChainServer sets the chain server client component needed to run a fully
-// functional wallet RPC server.  This can be called to enable RPC
-// passthrough even before a loaded wallet is set, but the wallet's RPC client
-// is preferred.
+// functional wallet RPC server.  Until it is called, the wallet's chain client
+// is used.
 func (s *Server) SetChainServer(chainClient chain.Interface) {
 	s.handlerMu.Lock()
 	s.chainClient = chainClient
@@ -186,16 +170,15 @@ func (s *Server) SetChainServer(chainClient chain.Interface) {
 // known) and handled accordingly.
 func (s *Server) handlerClosure(request *btcjson.Request) lazyHandler {
 	s.handlerMu.Lock()
-	// With the lock held, make copies of these pointers for the closure.
-	wallet := s.wallet
+	// With the lock held, make a copy of the chain client for the closure.
 	chainClient := s.chainClient
-	if wallet != nil && chainClient == nil {
-		chainClient = wallet.ChainClient()
+	if chainClient == nil {
+		chainClient = s.wallet.ChainClient()
 		s.chainClient = chainClient
 	}
 	s.handlerMu.Unlock()
 
-	return lazyApplyHandler(request, wallet, chainClient)
+	return lazyApplyHandler(request, s.wallet, chainClient)
 }
 
 // authenticate reports whether r carries valid HTTP Basic credentials.

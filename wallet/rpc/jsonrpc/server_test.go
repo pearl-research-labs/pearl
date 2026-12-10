@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -154,7 +155,7 @@ func TestPostHandshakeAuth(t *testing.T) {
 		Password:       "pass",
 		MaxPOSTClients: 10,
 	}
-	srv := NewServer(opts, nil, []net.Listener{lis})
+	srv := NewServer(opts, newChainTestWallet(t, &chaincfg.SimNetParams, nil), []net.Listener{lis})
 	srv.Start()
 	defer srv.Stop()
 
@@ -179,8 +180,8 @@ func TestPostHandshakeAuth(t *testing.T) {
 	assert.Equal(t, http.StatusOK, post("user", "pass", true))
 }
 
-// startTestServer starts a server with no wallet or chain client that accepts user:pass on a loopback listener and
-// returns it with its address.
+// startTestServer starts a server for a new wallet without a chain client that accepts user:pass on a loopback
+// listener and returns it with its address.
 func startTestServer(t *testing.T) (*Server, string) {
 	t.Helper()
 
@@ -192,7 +193,7 @@ func startTestServer(t *testing.T) (*Server, string) {
 		Password:       "pass",
 		MaxPOSTClients: 10,
 	}
-	srv := NewServer(opts, nil, []net.Listener{lis})
+	srv := NewServer(opts, newChainTestWallet(t, &chaincfg.SimNetParams, nil), []net.Listener{lis})
 	srv.Start()
 	t.Cleanup(srv.Stop)
 	return srv, lis.Addr().String()
@@ -285,10 +286,18 @@ func TestPostRequests(t *testing.T) {
 		shutdown bool
 	}{
 		{
-			// No chain client is configured, so a method passed through to pearld reports that.
-			name:   "ordinary method",
+			// The wallet answers its methods from the first request.
+			name:   "wallet method",
 			auth:   basicAuth("user", "pass"),
-			body:   `{"jsonrpc":"1.0","id":1,"method":"getinfo","params":[]}`,
+			body:   `{"jsonrpc":"1.0","id":1,"method":"getbalance","params":[]}`,
+			status: http.StatusOK,
+			reply:  `{"jsonrpc":"1.0","result":0,"error":null,"id":1}`,
+		},
+		{
+			// No chain client is configured, so a method passed through to pearld reports that.
+			name:   "passthrough method",
+			auth:   basicAuth("user", "pass"),
+			body:   `{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[0]}`,
 			status: http.StatusOK,
 			reply:  `{"jsonrpc":"1.0","result":null,"error":{"code":-1,"message":"Chain RPC is inactive"},"id":1}`,
 		},
