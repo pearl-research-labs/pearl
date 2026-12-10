@@ -8,6 +8,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"os"
@@ -30,16 +31,93 @@ func accessibleMode() bool {
 // newForm builds a huh form with the shared theme, keymap, and accessibility
 // setting applied. All interactive prompts go through this.
 func newForm(groups ...*huh.Group) *huh.Form {
-	return huh.NewForm(groups...).
+	f := huh.NewForm(groups...).
 		WithTheme(oysterTheme()).
 		WithKeyMap(oysterKeyMap()).
 		WithAccessible(accessibleMode())
+	if accessibleMode() {
+		f = f.WithInput(accessibleInput())
+	}
+	return f
+}
+
+// errInputEnded ends the session when standard input ends in accessible mode. huh takes an unanswered accessible
+// prompt's default as its answer, so without it every menu would choose its preselected item again and again.
+var errInputEnded = errors.New("input ended")
+
+// lineInput feeds accessible prompts from a file one line per Read. huh reads every prompt through a new
+// bufio.Scanner, which would swallow the lines after the first one when they arrive together, as they do from a pipe;
+// one line per Read keeps the rest for the next prompt. It also records in err why the input ended, which huh does
+// not report.
+type lineInput struct {
+	file    *os.File
+	r       *bufio.Reader
+	pending []byte
+	err     error
+}
+
+func newLineInput(file *os.File) *lineInput {
+	return &lineInput{file: file, r: bufio.NewReader(file)}
+}
+
+func (l *lineInput) Read(p []byte) (int, error) {
+	if len(l.pending) == 0 {
+		if l.err != nil {
+			return 0, l.err
+		}
+		line, err := l.r.ReadBytes('\n')
+		if len(line) == 0 {
+			l.err = err
+			return 0, err
+		}
+		if line[len(line)-1] != '\n' {
+			// A last line without its newline is still an answer; the end shows on the next read.
+			line = append(line, '\n')
+		}
+		l.pending = line
+	}
+	n := copy(p, l.pending)
+	l.pending = l.pending[n:]
+	return n, nil
+}
+
+// Fd lets huh read passphrases from the terminal itself. A terminal returns one line per read, so nothing is left
+// buffered here when it does.
+func (l *lineInput) Fd() uintptr {
+	return l.file.Fd()
+}
+
+// stdinInput is the lineInput over os.Stdin that every accessible form shares, so a line read ahead is not lost
+// between forms. It is made again when os.Stdin is replaced, as tests do.
+var stdinInput *lineInput
+
+func accessibleInput() *lineInput {
+	if stdinInput == nil || stdinInput.file != os.Stdin {
+		stdinInput = newLineInput(os.Stdin)
+	}
+	return stdinInput
+}
+
+// inputEnded returns an error wrapping errInputEnded once standard input has ended in accessible mode, and nil before
+// and in the full-screen mode.
+func inputEnded() error {
+	if !accessibleMode() || accessibleInput().err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", errInputEnded, accessibleInput().err)
 }
 
 // runForm runs a form and reports whether it was submitted. Aborting with
-// Esc/Ctrl+C is not an error; it simply means "go back".
+// Esc/Ctrl+C is not an error; it simply means "go back". Input that ends
+// before the form is answered is an error wrapping errInputEnded.
 func runForm(f *huh.Form) (bool, error) {
+	if err := inputEnded(); err != nil {
+		return false, err
+	}
 	err := f.Run()
+	if err == nil {
+		err = inputEnded()
+	}
 	if err == nil {
 		return true, nil
 	}

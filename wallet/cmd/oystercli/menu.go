@@ -35,7 +35,7 @@ const (
 
 // runMenu drives the top level navigation loop. Every screen returns to the
 // menu; Esc anywhere backs out one level, and Esc (or Quit) on the main menu
-// exits.
+// exits. The end of input in accessible mode returns its error from anywhere.
 func runMenu(c *client) error {
 	for {
 		lipgloss.Println("\n" + statusHeader(c))
@@ -96,6 +96,9 @@ func runMenu(c *client) error {
 			lipgloss.Println(th.subtle.Render("\nGoodbye.\n"))
 			return nil
 		}
+		if errors.Is(screenErr, errInputEnded) {
+			return screenErr
+		}
 		if screenErr != nil {
 			printError(screenErr)
 		}
@@ -110,8 +113,8 @@ type submenuItem struct {
 
 // runSubmenu shows a submenu of items followed by Back, with the first item preselected, until the user picks Back or
 // backs out. Each pass first calls prepare, when set, which may print a panel above the menu and returns the menu's
-// description. An error from prepare or from the prompt itself leaves the submenu with that error; an error from an
-// item is printed and the menu shows again.
+// description. An error from prepare or from the prompt itself leaves the submenu with that error, as does the end of
+// input in an item; any other error from an item is printed and the menu shows again.
 func runSubmenu(title string, prepare func() (string, error), items ...submenuItem) error {
 	for {
 		description := ""
@@ -143,7 +146,9 @@ func runSubmenu(title string, prepare func() (string, error), items ...submenuIt
 		if !submitted || choice == back {
 			return nil
 		}
-		if err := items[choice].run(); err != nil {
+		if err := items[choice].run(); errors.Is(err, errInputEnded) {
+			return err
+		} else if err != nil {
 			printError(err)
 		}
 	}

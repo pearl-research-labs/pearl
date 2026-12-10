@@ -91,7 +91,7 @@ func TestFriendlyError(t *testing.T) {
 }
 
 // scriptedTerminal makes the next accessible prompt read input, and returns a function that restores the terminal and
-// reports what the prompt printed. Each accessible prompt buffers all of stdin, so a script answers one prompt.
+// reports what the prompt printed. Stdin ends after input.
 func scriptedTerminal(t *testing.T, input string) (printed func() string) {
 	t.Helper()
 	t.Setenv("ACCESSIBLE", "1")

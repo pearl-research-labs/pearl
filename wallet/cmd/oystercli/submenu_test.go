@@ -30,8 +30,8 @@ const pickPrompt = "Enter a number between"
 
 // scriptedSession runs the next accessible prompts against steps. It returns printed, which restores the terminal
 // once the prompts are done and reports what they printed, and sofar, which reports what has been printed up to now.
-// Every accessible prompt reads stdin through a buffer of its own, so each answer is written only once its prompt is
-// on screen. Stdin stays open while a prompt still waits: at EOF the menus loop forever instead of going back.
+// Each answer is written only once its prompt is on screen. Stdin stays open while a prompt still waits: at EOF the
+// screen would end with errInputEnded instead of going back.
 func scriptedSession(t *testing.T, steps ...promptStep) (printed, sofar func() string) {
 	t.Helper()
 	t.Setenv("ACCESSIBLE", "1")
