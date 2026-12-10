@@ -140,3 +140,19 @@ func TestConfirm(t *testing.T) {
 		})
 	}
 }
+
+// Accessible mode prints the descriptions that carry state or a warning, which huh leaves out: a submenu's (the
+// Security lock state) and a confirmation's.
+func TestAccessibleModePrintsDescriptions(t *testing.T) {
+	wallet := newFakeWallet(map[string]float64{"default": 1})
+	c, _ := fakeRPCClient(t, wallet.respond)
+	printed := endOfInput(t, "7\n") // Back
+	require.NoError(t, securityScreen(c))
+	assert.Contains(t, printed(), "Wallet is currently")
+
+	printed = endOfInput(t, "n\n")
+	ok, err := confirm("Remove it?", "Its inputs become spendable again.", "Remove", "Cancel", false)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Contains(t, printed(), "Its inputs become spendable again.")
+}

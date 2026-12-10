@@ -491,14 +491,16 @@ func TestSecurityScreen(t *testing.T) {
 	runScreenCases(t, securityScreen, []screenCase{
 		{
 			name: "the lock state is unknown, lock, a failed lock, then Back",
-			want: securityMenu +
+			want: screen("Wallet is currently unknown.") + securityMenu +
 				screen(
 					"✓ Wallet locked.",
+					"Wallet is currently locked.",
 				) +
 				securityMenu +
 				screen(
 					"✗ fake failure",
 					"  RPC error -32603: fake failure",
+					"Wallet is currently locked.",
 				) +
 				securityMenu,
 			wantCalls: []string{"walletislocked", "walletlock", "walletislocked", "walletlock", "walletislocked"},
@@ -513,9 +515,10 @@ func TestTroubleshootScreen(t *testing.T) {
 		{
 			name: "logs, a missing log file, Back twice",
 			want: troubleshootMenu +
-				logsMenu +
+				screen("logs/mainnet/oyster.log") + logsMenu +
 				screen(
 					"✗ open logs/mainnet/oyster.log: no such file or directory",
+					"logs/mainnet/oyster.log",
 				) +
 				logsMenu +
 				troubleshootMenu,

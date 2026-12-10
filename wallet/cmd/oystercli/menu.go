@@ -133,6 +133,7 @@ func runSubmenu(title string, prepare func() (string, error), items ...submenuIt
 		opts = append(opts, huh.NewOption("Back", back))
 
 		choice := 0
+		printAccessibleDescription(description)
 		submitted, err := runForm(newForm(huh.NewGroup(
 			huh.NewSelect[int]().
 				Title(title).

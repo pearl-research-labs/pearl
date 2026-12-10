@@ -107,6 +107,14 @@ func inputEnded() error {
 	return fmt.Errorf("%w: %w", errInputEnded, accessibleInput().err)
 }
 
+// printAccessibleDescription prints a field's description in accessible mode, where huh prints only the title. Call it
+// before the form for descriptions that carry state or a warning.
+func printAccessibleDescription(description string) {
+	if accessibleMode() && description != "" {
+		fmt.Println(description)
+	}
+}
+
 // runForm runs a form and reports whether it was submitted. Aborting with
 // Esc/Ctrl+C is not an error; it simply means "go back". Input that ends
 // before the form is answered is an error wrapping errInputEnded.
@@ -131,6 +139,7 @@ func runForm(f *huh.Form) (bool, error) {
 // It reports false when the user declines or backs out with Esc.
 func confirm(title, description, yes, no string, preselected bool) (bool, error) {
 	answer := preselected
+	printAccessibleDescription(description)
 	ok, err := runForm(confirmForm(&answer, title, description, yes, no))
 	return ok && answer, err
 }

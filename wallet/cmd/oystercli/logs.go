@@ -30,6 +30,7 @@ func logsScreen(cfg *config) error {
 			opBack   = "back"
 		)
 		choice := opTail // first option, where huh starts the cursor
+		printAccessibleDescription(path)
 		submitted, err := runForm(newForm(huh.NewGroup(
 			huh.NewSelect[string]().
 				Title("Logs").
