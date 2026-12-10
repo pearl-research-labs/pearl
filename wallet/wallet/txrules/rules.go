@@ -55,7 +55,14 @@ func CheckOutput(output *wire.TxOut, relayFeePerKb btcutil.Amount) error {
 // FeeForSerializeSize calculates the required fee for a transaction of some
 // arbitrary size given a mempool's relay fee policy.
 func FeeForSerializeSize(relayFeePerKb btcutil.Amount, txSerializeSize int) btcutil.Amount {
-	fee := relayFeePerKb * btcutil.Amount(txSerializeSize) / 1000
+	// relayFeePerKb * size / 1000, split so that the product cannot wrap: a fee rate an RPC accepts can be close to
+	// MaxInt64. A fee beyond MaxGrain either way is clamped below.
+	size := btcutil.Amount(txSerializeSize)
+	perKb := relayFeePerKb / 1000
+	if size > 0 && (perKb > btcutil.MaxGrain/size || perKb < -btcutil.MaxGrain/size) {
+		return btcutil.MaxGrain
+	}
+	fee := perKb*size + relayFeePerKb%1000*size/1000
 
 	if fee == 0 && relayFeePerKb > 0 {
 		fee = relayFeePerKb

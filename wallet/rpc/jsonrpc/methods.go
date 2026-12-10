@@ -25,6 +25,7 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/internal/rpchelp"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
+	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 )
 
@@ -1062,6 +1063,9 @@ func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint
 	if err != nil {
 		if err == txrules.ErrAmountNegative {
 			return "", ErrNeedPositiveAmount
+		}
+		if errors.Is(err, txauthor.ErrOutputValueOverflow) {
+			return "", InvalidParameterError{err}
 		}
 		if waddrmgr.IsError(err, waddrmgr.ErrLocked) {
 			return "", &ErrWalletUnlockNeeded

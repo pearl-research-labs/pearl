@@ -5,6 +5,7 @@
 package txauthor
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"testing"
@@ -62,8 +63,17 @@ func TestSumOutputValues(t *testing.T) {
 	}{
 		{name: "sums values", outputs: p2trOutputs(1e8, 2e8), want: 3e8},
 		{name: "accepts a zero value", outputs: p2trOutputs(0, 1e8), want: 1e8},
-		{name: "accepts a total of MaxInt64", outputs: p2trOutputs(math.MaxInt64-1, 1), want: math.MaxInt64},
-		{name: "rejects an overflowing total", outputs: p2trOutputs(math.MaxInt64, 1), wantErr: ErrOutputValueOverflow},
+		{name: "accepts a total of MaxGrain", outputs: p2trOutputs(btcutil.MaxGrain-1, 1), want: btcutil.MaxGrain},
+		{
+			name:    "rejects a total above MaxGrain",
+			outputs: p2trOutputs(btcutil.MaxGrain, 1),
+			wantErr: ErrOutputValueOverflow,
+		},
+		{
+			name:    "rejects a total that does not fit int64",
+			outputs: p2trOutputs(math.MaxInt64, 1),
+			wantErr: ErrOutputValueOverflow,
+		},
 		{name: "rejects a negative value", outputs: p2trOutputs(1e8, -1), wantErr: txrules.ErrAmountNegative},
 	}
 	for _, tt := range tests {
@@ -248,6 +258,92 @@ func TestNewUnsignedTransaction(t *testing.T) {
 				assert.Equal(t, test.ChangeAmount, btcutil.Amount(tx.Tx.TxOut[tx.ChangeIndex].Value))
 			}
 			assert.Len(t, tx.Tx.TxIn, test.InputCount)
+		})
+	}
+}
+
+// TestNewUnsignedTransactionAmountLimits checks that input selection ends for every request: outputs whose total
+// exceeds the money supply are refused before any input is selected, a target that the fee lifts above the money
+// supply is answered with insufficient funds before any input is selected, and an input source that stops adding
+// value ends the selection. The input source fails the test after a few calls, so a selection that does not end
+// cannot hang it.
+func TestNewUnsignedTransactionAmountLimits(t *testing.T) {
+	t.Parallel()
+
+	const maxCalls = 100
+	quarter := btcutil.Amount(btcutil.MaxGrain / 4)
+
+	tests := []struct {
+		name    string
+		outputs []*wire.TxOut
+		feeRate btcutil.Amount
+		// total is the value of the one input the input source returns on every call.
+		total btcutil.Amount
+		// wantErr is the error expected; nil expects insufficient funds after calls calls of the input source.
+		wantErr error
+		calls   int
+	}{
+		{
+			name:    "outputs totalling more than MaxGrain",
+			outputs: p2trOutputs(btcutil.MaxGrain, 1),
+			feeRate: 1e3,
+			wantErr: ErrOutputValueOverflow,
+		},
+		{
+			name:    "outputs totalling MaxGrain",
+			outputs: p2trOutputs(quarter, quarter, quarter, quarter),
+			feeRate: 1e3,
+		},
+		{
+			name:    "an output of MaxGrain at the largest fee rate",
+			outputs: p2trOutputs(btcutil.MaxGrain),
+			feeRate: math.MaxInt64,
+		},
+		{
+			name:    "a small output at the largest fee rate",
+			outputs: p2trOutputs(1e6),
+			feeRate: math.MaxInt64,
+			total:   1e8,
+			calls:   1,
+		},
+		{
+			// The total meets the first target but not the fee of the inputs it brings.
+			name:    "an input source that keeps returning the same total",
+			outputs: p2trOutputs(1e6),
+			feeRate: 1e5,
+			total: 1e6 + txrules.FeeForSerializeSize(1e5,
+				txsizes.EstimateVirtualSize(0, 0, 1, 0, p2trOutputs(1e6), txsizes.P2TRPkScriptSize)),
+			calls: 2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			calls := 0
+			source := func(btcutil.Amount) (btcutil.Amount, []*wire.TxIn, []btcutil.Amount, [][]byte, error) {
+				calls++
+				if calls > maxCalls {
+					return 0, nil, nil, nil, errors.New("input selection does not end")
+				}
+				inputs := []*wire.TxIn{wire.NewTxIn(&wire.OutPoint{}, nil, nil)}
+				return tt.total, inputs, []btcutil.Amount{tt.total}, [][]byte{p2trOutputs(0)[0].PkScript}, nil
+			}
+			changeSource := &ChangeSource{
+				NewScript:  func() ([]byte, error) { return make([]byte, txsizes.P2TRPkScriptSize), nil },
+				ScriptSize: txsizes.P2TRPkScriptSize,
+			}
+
+			tx, err := NewUnsignedTransaction(tt.outputs, tt.feeRate, source, changeSource)
+			require.Nil(t, tx)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.Zero(t, calls, "inputs were selected for outputs that exceed the money supply")
+				return
+			}
+			var sourceErr InputSourceError
+			require.ErrorAs(t, err, &sourceErr)
+			require.Equal(t, tt.calls, calls)
 		})
 	}
 }

@@ -17,11 +17,11 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txsizes"
 )
 
-// ErrOutputValueOverflow is returned when summing TxOut values wraps int64.
-var ErrOutputValueOverflow = errors.New("sum of output values overflows")
+// ErrOutputValueOverflow is returned when the TxOut values sum to more than btcutil.MaxGrain.
+var ErrOutputValueOverflow = errors.New("sum of transaction output amounts exceeds maximum value")
 
-// SumOutputValues sums TxOut values. A wrap would become targetAmount and
-// under-fund the authored transaction.
+// SumOutputValues sums TxOut values. A total above btcutil.MaxGrain is refused, as consensus rejects such a
+// transaction.
 func SumOutputValues(outputs []*wire.TxOut) (btcutil.Amount, error) {
 	var totalOutput btcutil.Amount
 	for _, txOut := range outputs {
@@ -29,12 +29,10 @@ func SumOutputValues(outputs []*wire.TxOut) (btcutil.Amount, error) {
 		if v < 0 {
 			return 0, txrules.ErrAmountNegative
 		}
-
-		sum := totalOutput + v
-		if sum < totalOutput {
+		if v > btcutil.MaxGrain-totalOutput {
 			return 0, ErrOutputValueOverflow
 		}
-		totalOutput = sum
+		totalOutput += v
 	}
 	return totalOutput, nil
 }
@@ -116,11 +114,17 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, feeRatePerKb btcutil.Amount,
 	targetFee := txrules.FeeForSerializeSize(feeRatePerKb, estimatedSize)
 
 	for {
-		inputAmount, inputs, inputValues, scripts, err := fetchInputs(targetAmount + targetFee)
+		// targetAmount and targetFee are each at most MaxGrain, so the sum cannot wrap. No transaction can spend
+		// more than MaxGrain, and each pass raises targetFee, so the selection ends.
+		target := targetAmount + targetFee
+		if target > btcutil.MaxGrain {
+			return nil, insufficientFundsError{}
+		}
+		inputAmount, inputs, inputValues, scripts, err := fetchInputs(target)
 		if err != nil {
 			return nil, err
 		}
-		if inputAmount < targetAmount+targetFee {
+		if inputAmount < target {
 			return nil, insufficientFundsError{}
 		}
 
