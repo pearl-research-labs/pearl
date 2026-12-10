@@ -4,6 +4,7 @@ import time
 
 from miner_utils import get_logger
 
+from pearl_gateway import metrics
 from pearl_gateway.config import PearlConfig
 from pearl_gateway.pearl_client import PearlNodeClient
 from pearl_gateway.work_cache import WorkCache
@@ -107,6 +108,7 @@ class TemplateScheduler:
 
         except Exception as e:
             logger.error(f"Failed to refresh template: {e}")
+            metrics.getblocktemplate_errors.inc()
             return False
 
     def get_time_from_last_refresh(self) -> float | None:

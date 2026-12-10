@@ -3,6 +3,7 @@ from typing import Any
 import torch
 import triton.language as tl
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from miner_base.noisy_gemm import inner_hash_per_matmul
 from pearl_gemm import get_host_signal_sync_size
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -302,6 +303,7 @@ class PearlMoEExperts(mk.FusedMoEExpertsModular):
         tile_n = pearl_config.settings.tile_size_n
         tile_k = pearl_config.settings.tile_size_k
 
+        hashes = 0
         try:
             for expert_index in range(E):
                 routing_start, expert_slot_count = layout.expert_slice(expert_index)
@@ -337,6 +339,7 @@ class PearlMoEExperts(mk.FusedMoEExpertsModular):
                     tile_size_n=tile_n,
                     tile_size_k=tile_k,
                 )
+                hashes += inner_hash_per_matmul(ctx.matmul_config, expert_slot_count, N, K)
 
                 expert_slot_indices = layout.slot_indices[
                     routing_start : routing_start + expert_slot_count
@@ -349,6 +352,7 @@ class PearlMoEExperts(mk.FusedMoEExpertsModular):
             for header_tensor in pow_headers:
                 get_pinned_pool().release(header_tensor)
             raise
+        get_async_manager().increment_inner_hashes(hashes)
 
         if not submit:
             for header_tensor in pow_headers:

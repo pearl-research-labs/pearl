@@ -40,6 +40,10 @@ class MiningClient(AbstractContextManager):
             {"plain_proof": plain_proof.to_base64(), "mining_job": mining_job.to_dict()},
         )
 
+    def increment_inner_hash_counter(self, amount: int) -> None:
+        """Report inner hashes performed since the last report."""
+        self.client.call("incrementInnerHashCounter", {"amount": amount})
+
     def close(self) -> None:
         """Close the underlying client connection."""
         self.client.close()

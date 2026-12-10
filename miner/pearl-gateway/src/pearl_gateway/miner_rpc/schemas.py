@@ -45,7 +45,16 @@ SUBMIT_PLAIN_PROOF_SCHEMA = {
     "additionalProperties": False,
 }
 
+# Schema for incrementInnerHashCounter request: inner hashes done since the last report
+INCREMENT_INNER_HASH_COUNTER_SCHEMA = {
+    "type": "object",
+    "required": ["amount"],
+    "properties": {"amount": {"type": "integer", "minimum": 0}},
+    "additionalProperties": False,
+}
+
 # Pre-compile validators for better performance
 validate_jsonrpc = fastjsonschema.compile(JSON_RPC_SCHEMA)
 validate_get_mining_info = fastjsonschema.compile(GET_MINING_INFO_SCHEMA)
 validate_submit_plain_proof = fastjsonschema.compile(SUBMIT_PLAIN_PROOF_SCHEMA)
+validate_increment_inner_hash_counter = fastjsonschema.compile(INCREMENT_INNER_HASH_COUNTER_SCHEMA)
