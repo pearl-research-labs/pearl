@@ -1,0 +1,453 @@
+// Copyright (c) 2025-2026 The Pearl Research Labs
+// Copyright (c) 2015-2016 The Decred developers
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package wallet
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/txscript"
+	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/chain"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
+	"github.com/pearl-research-labs/pearl/wallet/walletdb"
+	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
+)
+
+// activeData returns the addresses and outputs to watch during a rescan.
+func (w *Wallet) activeData(dbtx walletdb.ReadTx) ([]btcutil.Address, []wtxmgr.Credit, error) {
+	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
+	txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
+
+	var addrs []btcutil.Address
+	err := w.Manager.ForEachActiveAddress(
+		addrmgrNs, func(addr btcutil.Address) error {
+			addrs = append(addrs, addr)
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	unspent, err := w.TxStore.OutputsToWatch(txmgrNs)
+	return addrs, unspent, err
+}
+
+// syncWithChain brings the wallet up to date with the current chain server
+// connection. It creates a rescan request and blocks until the rescan has
+// finished. The birthday block can be passed in, if set, to ensure we can
+// properly detect if it gets rolled back.
+func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
+	chainClient, err := w.requireChainClient()
+	if err != nil {
+		return err
+	}
+
+	// Neutrino relies on the information given to it by the cfheader server
+	// so it knows exactly whether it's synced up to the server's state or
+	// not, even on dev chains. To recover a Neutrino wallet, we need to
+	// make sure it's synced before we start scanning for addresses,
+	// otherwise we might miss some if we only scan up to its current sync
+	// point.
+	neutrinoRecovery := w.recoveryWindow > 0
+
+	// We'll wait until the backend is synced to ensure we get the latest
+	// MaxReorgDepth blocks to store. We don't do this for development
+	// environments as we can't guarantee a lively chain, except for
+	// Neutrino, where the cfheader server tells us what it believes the
+	// chain tip is.
+	if !w.isDevEnv() || neutrinoRecovery {
+		log.Debug("Waiting for chain backend to sync to tip")
+		if err := w.waitUntilBackendSynced(chainClient); err != nil {
+			return err
+		}
+		log.Debug("Chain backend synced to tip!")
+	}
+
+	// If we've yet to find our birthday block, we'll do so now.
+	if birthdayStamp == nil {
+		var err error
+		birthdayStamp, err = locateBirthdayBlock(
+			chainClient, w.Manager.Birthday(),
+		)
+		if err != nil {
+			return fmt.Errorf("unable to locate birthday block: %w",
+				err)
+		}
+
+		// Recovery begins with the block after the checkpoint. Include
+		// the birthday block, even when it contains the first payment.
+		startHeight := max(int32(0), birthdayStamp.Height-1)
+
+		// With the starting height obtained, get the remaining block
+		// details required by the wallet.
+		startHash, err := chainClient.GetBlockHash(int64(startHeight))
+		if err != nil {
+			return err
+		}
+		startHeader, err := chainClient.GetBlockHeader(startHash)
+		if err != nil {
+			return err
+		}
+
+		err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+			err := w.Manager.SetSyncedTo(ns, &waddrmgr.BlockStamp{
+				Hash:      *startHash,
+				Height:    startHeight,
+				Timestamp: startHeader.Timestamp,
+			})
+			if err != nil {
+				return err
+			}
+			return w.Manager.SetBirthdayBlock(ns, *birthdayStamp, true)
+		})
+		if err != nil {
+			return fmt.Errorf("unable to persist initial sync data: %w", err)
+		}
+	}
+
+	// Compare previously-seen blocks against the current chain and roll back the ones it no longer has. This comes
+	// before recovery, which scans upward from the wallet's tip and relies on that tip still being on the chain.
+	if err := w.rollbackToChain(chainClient); err != nil {
+		return err
+	}
+
+	// Recover the wallet's addresses and funds from the chain.  Every wallet Open returns does; only tests turn it off.
+	if w.recoveryWindow > 0 {
+		if err := w.recovery(chainClient, birthdayStamp); err != nil {
+			return fmt.Errorf("unable to perform wallet recovery: %w", err)
+		}
+	}
+
+	// Serialize watch installation with receive address issuance.
+	w.newAddrMtx.Lock()
+	defer w.newAddrMtx.Unlock()
+
+	// Finally, we'll trigger a wallet rescan and request notifications for
+	// transactions sending to all wallet addresses and spending all wallet
+	// UTXOs.
+	var (
+		addrs   []btcutil.Address
+		unspent []wtxmgr.Credit
+	)
+	err = walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
+		addrs, unspent, err = w.activeData(dbtx)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	outpoints := make(map[wire.OutPoint]btcutil.Address, len(unspent))
+	for _, output := range unspent {
+		_, outputAddrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript, w.chainParams)
+		if err != nil {
+			return err
+		}
+
+		if len(outputAddrs) != 1 {
+			return fmt.Errorf("expected one address for watched output %v", output.OutPoint)
+		}
+		outpoints[output.OutPoint] = outputAddrs[0]
+	}
+
+	// The rescan starts at the manager's sync tip. The RescanProgress and RescanFinished notifications it produces
+	// are handled by handleChainNotifications once this call returns.
+	startStamp := w.Manager.SyncedTo()
+	log.Infof("Started rescan from block %v (height %d) for %d addrs, %d outpoints", startStamp.Hash,
+		startStamp.Height, len(addrs), len(outpoints))
+
+	err = chainClient.Rescan(&startStamp.Hash, addrs, outpoints)
+	if err != nil {
+		log.Errorf("Rescan for %d addrs, %d outpoints failed: %v", len(addrs), len(outpoints), err)
+	}
+	return err
+}
+
+// rollbackToChain compares the blocks the wallet has previously seen against
+// the current chain and rolls back the ones that are no longer part of it, so
+// that the rescan which follows re-applies the canonical chain.
+func (w *Wallet) rollbackToChain(chainClient chainConn) error {
+	// The address manager's hash history is overwritten with canonical
+	// hashes as blocks are connected, so a reorg the wallet never applied
+	// survives only in the transaction store.
+	var blocks []wtxmgr.Block
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		blocks, err = w.TxStore.Blocks(tx.ReadBucket(wtxmgrNamespaceKey))
+
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("unable to read the wallet's recorded blocks: %w", err)
+	}
+
+	// Verify those blocks with no database transaction held, as this
+	// queries the backend once per recorded block.
+	_, bestHeight, err := chainClient.GetBestBlock()
+	if err != nil {
+		return err
+	}
+	staleHeight, err := lowestStaleBlockHeight(chainClient, blocks, bestHeight)
+	if err != nil {
+		return fmt.Errorf("unable to verify the wallet's %d recorded blocks against the chain: %w", len(blocks), err)
+	}
+
+	syncedTo := w.Manager.SyncedTo()
+
+	var target waddrmgr.BlockStamp
+	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		target, err = w.forkPoint(tx.ReadBucket(waddrmgrNamespaceKey), chainClient, min(syncedTo.Height, bestHeight))
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	// A stale block at or below the fork point has to be detached
+	// as well, so rewind under it and let the rescan replay those
+	// heights from the canonical chain.
+	if staleHeight > 0 && staleHeight <= target.Height {
+		target, err = canonicalStampAt(chainClient, staleHeight-1)
+		if err != nil {
+			return fmt.Errorf("unable to fetch the parent of stale block at height %d: %w", staleHeight, err)
+		}
+	}
+
+	// Nothing diverged, so there is nothing to detach.
+	if target.Height == syncedTo.Height && staleHeight == 0 {
+		return nil
+	}
+
+	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		txmgrNs := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+		current, err := waddrmgr.FetchSyncedTo(addrmgrNs)
+		if err != nil {
+			return err
+		}
+		if current.Hash != syncedTo.Hash {
+			return wtxmgr.ErrBlockReplaced
+		}
+		if err := w.Manager.Rollback(addrmgrNs, &target); err != nil {
+			return fmt.Errorf("unable to roll back the address manager to height %d: %w", target.Height, err)
+		}
+
+		// Rollback unconfirms transactions at and beyond the height it
+		// is given, so start one above the wallet's new tip to leave
+		// that block's transactions confirmed.
+		if err := w.TxStore.Rollback(txmgrNs, target.Height+1); err != nil {
+			return fmt.Errorf("unable to roll back the transaction store to height %d: %w", target.Height+1, err)
+		}
+
+		return nil
+	})
+}
+
+// forkPoint returns the highest block at or below the given height that both
+// the address manager and the chain have recorded.
+func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, height int32) (waddrmgr.BlockStamp, error) {
+	for {
+		hash, err := w.Manager.BlockHash(ns, height)
+		if err != nil {
+			return waddrmgr.BlockStamp{}, err
+		}
+
+		stamp, err := canonicalStampAt(chainClient, height)
+		if err != nil {
+			return waddrmgr.BlockStamp{}, fmt.Errorf(
+				"unable to fetch the chain's block at height %d while finding the fork point: %w", height, err)
+		}
+
+		if *hash == stamp.Hash {
+			return stamp, nil
+		}
+
+		height--
+	}
+}
+
+// nextBlock checks the link even at the first height of a new batch. A
+// branch may have changed since rollbackToChain selected the starting tip.
+func nextBlock(client chainConn, prev waddrmgr.BlockStamp) (waddrmgr.BlockStamp, error) {
+	height := prev.Height + 1
+	hash, err := client.GetBlockHash(int64(height))
+	if err != nil {
+		return waddrmgr.BlockStamp{}, err
+	}
+	header, err := client.GetBlockHeader(hash)
+	if err != nil {
+		return waddrmgr.BlockStamp{}, err
+	}
+	if header.PrevBlock != prev.Hash {
+		return waddrmgr.BlockStamp{}, fmt.Errorf("%w: block %d does not extend %v", wtxmgr.ErrBlockReplaced, height, prev.Hash)
+	}
+	return waddrmgr.BlockStamp{Height: height, Hash: *hash, Timestamp: header.Timestamp}, nil
+}
+
+// canonicalStampAt returns the block stamp the chain has at the given height.
+func canonicalStampAt(chainClient chainConn, height int32) (waddrmgr.BlockStamp, error) {
+	hash, err := chainClient.GetBlockHash(int64(height))
+	if err != nil {
+		return waddrmgr.BlockStamp{}, err
+	}
+	header, err := chainClient.GetBlockHeader(hash)
+	if err != nil {
+		return waddrmgr.BlockStamp{}, err
+	}
+
+	return waddrmgr.BlockStamp{
+		Hash:      *hash,
+		Height:    height,
+		Timestamp: header.Timestamp,
+	}, nil
+}
+
+// lowestStaleBlockHeight returns the height of the lowest given block that the
+// chain no longer has, or zero when the chain still has all of them. The
+// blocks must be ordered by ascending height.
+func lowestStaleBlockHeight(chainClient chainConn, blocks []wtxmgr.Block, bestHeight int32) (int32, error) {
+
+	started := time.Now()
+	for _, b := range blocks {
+		// Genesis cannot be reorged out, and skipping it keeps the
+		// parent of a stale block a real height.
+		if b.Height <= 0 {
+			continue
+		}
+
+		if b.Height <= bestHeight {
+			hash, err := chainClient.GetBlockHash(int64(b.Height))
+			if err != nil {
+				return 0, err
+			}
+			if *hash == b.Hash {
+				continue
+			}
+		}
+
+		log.Warnf("Block %v at height %d is no longer on the chain, rolling back a reorg that was never applied",
+			b.Hash, b.Height)
+
+		return b.Height, nil
+	}
+
+	log.Infof("Verified the wallet's %d recorded blocks against the chain in %v", len(blocks), time.Since(started))
+
+	return 0, nil
+}
+
+// isDevEnv determines whether the wallet is currently under a local developer
+// environment, e.g. simnet or regtest.
+func (w *Wallet) isDevEnv() bool {
+	switch uint32(w.ChainParams().Net) {
+	case uint32(chaincfg.RegressionNetParams.Net):
+	case uint32(chaincfg.SimNetParams.Net):
+	default:
+		return false
+	}
+	return true
+}
+
+// waitUntilBackendSynced blocks until the chain backend considers itself
+// "current".
+func (w *Wallet) waitUntilBackendSynced(chainClient chain.Interface) error {
+	// We'll poll every second to determine if our chain considers itself
+	// "current".
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+
+	for {
+		if chainClient.IsCurrent() {
+			return nil
+		}
+		select {
+		case <-t.C:
+		case <-w.quitChan():
+			return ErrWalletShuttingDown
+		}
+	}
+}
+
+// locateBirthdayBlock returns a block that meets the given birthday timestamp
+// by a margin of +/-2 hours. This is safe to do as the timestamp is already 2
+// days in the past of the actual timestamp.
+func locateBirthdayBlock(chainClient chainConn, birthday time.Time) (*waddrmgr.BlockStamp, error) {
+	// Retrieve the lookup range for our block.
+	startHeight := int32(0)
+	_, bestHeight, err := chainClient.GetBestBlock()
+	if err != nil {
+		return nil, err
+	}
+
+	log.Debugf("Locating suitable block for birthday %v between blocks %v-%v", birthday, startHeight, bestHeight)
+
+	var (
+		birthdayBlock *waddrmgr.BlockStamp
+		left, right   = startHeight, bestHeight
+	)
+
+	// Binary search for a block that meets the birthday timestamp by a
+	// margin of +/-2 hours.
+	for {
+		// Retrieve the timestamp for the block halfway through our
+		// range.
+		mid := left + (right-left)/2
+		hash, err := chainClient.GetBlockHash(int64(mid))
+		if err != nil {
+			return nil, err
+		}
+		header, err := chainClient.GetBlockHeader(hash)
+		if err != nil {
+			return nil, err
+		}
+
+		log.Debugf("Checking candidate block: height=%v, hash=%v, timestamp=%v", mid, hash, header.Timestamp)
+
+		// If the search happened to reach either of our range extremes,
+		// then we'll just use that as there's nothing left to search.
+		if mid == startHeight || mid == bestHeight || mid == left {
+			birthdayBlock = &waddrmgr.BlockStamp{
+				Hash:      *hash,
+				Height:    mid,
+				Timestamp: header.Timestamp,
+			}
+			break
+		}
+
+		// The block's timestamp is more than 2 hours after the
+		// birthday, so look for a lower block.
+		if header.Timestamp.Sub(birthday) > birthdayBlockDelta {
+			right = mid
+			continue
+		}
+
+		// The birthday is more than 2 hours before the block's
+		// timestamp, so look for a higher block.
+		if header.Timestamp.Sub(birthday) < -birthdayBlockDelta {
+			left = mid
+			continue
+		}
+
+		birthdayBlock = &waddrmgr.BlockStamp{
+			Hash:      *hash,
+			Height:    mid,
+			Timestamp: header.Timestamp,
+		}
+		break
+	}
+
+	log.Debugf("Found birthday block: height=%d, hash=%v, timestamp=%v",
+		birthdayBlock.Height, birthdayBlock.Hash,
+		birthdayBlock.Timestamp)
+
+	return birthdayBlock, nil
+}

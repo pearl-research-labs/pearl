@@ -39,13 +39,9 @@ type Interface interface {
 	SyncProgress() (*SyncProgress, error)
 }
 
-// Notification types.  These are defined here and processed from from reading
-// a notificationChan to avoid handling these notifications directly in
-// rpcclient callbacks, which isn't very Go-like and doesn't allow
-// blocking client calls.
+// The wallet applies notifications from its SPV client in order.
 type (
-	// ClientConnected is a notification for when a client connection is
-	// opened or reestablished to the chain server.
+	// ClientConnected starts wallet synchronization after service startup.
 	ClientConnected struct{}
 
 	// FilteredBlockConnected carries every block, including empty matches.
@@ -70,7 +66,7 @@ type (
 		Block      *wire.MsgBlock
 	}
 
-	// BlockDisconnected is a notifcation that the block described by the
+	// BlockDisconnected is a notification that the block described by the
 	// BlockStamp was reorganized out of the best chain.
 	BlockDisconnected wtxmgr.BlockMeta
 

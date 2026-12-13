@@ -76,7 +76,7 @@ func NewNeutrinoClient(chainParams *chaincfg.Params,
 	}
 }
 
-// Start replicates the RPC client's Start method.
+// Start starts the SPV service and wallet notification queue.
 func (s *NeutrinoClient) Start(ctx context.Context) error {
 	err := s.CS.Start(ctx)
 	if err != nil {
@@ -140,11 +140,8 @@ func (s *NeutrinoClient) WaitForShutdown() {
 	}
 }
 
-// GetBlock replicates the RPC client's GetBlock command.
+// GetBlock fetches a block matched by a compact filter.
 func (s *NeutrinoClient) GetBlock(hash *chainhash.Hash) (*wire.MsgBlock, error) {
-	// TODO(roasbeef): add a block cache?
-	//  * which evication strategy? depends on use case
-	//  Should the block cache be INSIDE neutrino instead of in the wallet?
 	block, err := s.CS.GetBlock(*hash)
 	if err != nil {
 		return nil, err
@@ -152,7 +149,7 @@ func (s *NeutrinoClient) GetBlock(hash *chainhash.Hash) (*wire.MsgBlock, error) 
 	return block.MsgBlock(), nil
 }
 
-// GetBestBlock replicates the RPC client's GetBestBlock command.
+// GetBestBlock returns the best block known to the chain service.
 func (s *NeutrinoClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 	chainTip, err := s.CS.BestBlock()
 	if err != nil {
@@ -214,9 +211,7 @@ func (s *NeutrinoClient) IsCurrent() bool {
 	return s.CS.IsCurrent()
 }
 
-// SendRawTransaction replicates the RPC client's SendRawTransaction command. A peer verdict of not relayed, already
-// in mempool or already confirmed wraps ErrTxNotRelayed, ErrTxAlreadyInMempool or ErrTxAlreadyConfirmed; any other
-// error is the chain service's own.
+// SendRawTransaction announces a signed transaction once to connected peers.
 func (s *NeutrinoClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	err := s.CS.SendTransaction(tx)
 	if err != nil {
@@ -273,7 +268,7 @@ func (s *NeutrinoClient) pollCFilter(hash *chainhash.Hash) (*gcs.Filter, error) 
 	return nil, err
 }
 
-// Rescan replicates the RPC client's Rescan command.
+// Rescan starts a scan for the given addresses and outpoints.
 func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Address,
 	outPoints map[wire.OutPoint]btcutil.Address) error {
 
@@ -377,7 +372,7 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	return nil
 }
 
-// NotifyReceived replicates the RPC client's NotifyReceived command.
+// NotifyReceived adds addresses to the current scan or starts a new scan.
 func (s *NeutrinoClient) NotifyReceived(addrs []btcutil.Address) error {
 	// Obtain and hold the rescan mutex lock for the duration of the call.
 	s.rescanMtx.Lock()
@@ -419,7 +414,7 @@ func (s *NeutrinoClient) NotifyReceived(addrs []btcutil.Address) error {
 	return nil
 }
 
-// Notifications replicates the RPC client's Notifications method.
+// Notifications provides ordered wallet events.
 func (s *NeutrinoClient) Notifications() <-chan interface{} {
 	return s.dequeueNotification
 }

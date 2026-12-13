@@ -28,7 +28,7 @@ func (w *Wallet) handleChainNotifications() {
 
 	chainClient, err := w.requireChainClient()
 	if err != nil {
-		log.Errorf("handleChainNotifications called without RPC client")
+		log.Errorf("handleChainNotifications called without a chain client")
 		return
 	}
 
