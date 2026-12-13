@@ -49,14 +49,14 @@ func TestSendManyTotalAboveSupply(t *testing.T) {
 	}
 	const supply = 21e9
 
-	resp, rpcErr := callHandler(t, w, "sendmany", defaultAccountName, amounts(supply/2+1), 0)
+	resp, rpcErr := callHandler(t, w, "sendmany", defaultAccountName, amounts(supply/2+1), 0.00001)
 	require.Nil(t, resp)
 	require.Equal(t, &btcjson.RPCError{
 		Code:    btcjson.ErrRPCInvalidParameter,
 		Message: "sum of transaction output amounts exceeds maximum value",
 	}, rpcErr)
 
-	resp, rpcErr = callHandler(t, w, "sendmany", defaultAccountName, amounts(supply/2), 0)
+	resp, rpcErr = callHandler(t, w, "sendmany", defaultAccountName, amounts(supply/2), 0.00001)
 	require.Nil(t, resp)
 	require.Equal(t, &btcjson.RPCError{
 		Code:    btcjson.ErrRPCInternal.Code,

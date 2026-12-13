@@ -14,6 +14,7 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/mempool"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
@@ -61,6 +62,7 @@ type InputSigner interface {
 type AuthoredTx struct {
 	Tx          *wire.MsgTx
 	TotalInput  btcutil.Amount
+	Fee         btcutil.Amount
 	VSize       int64
 	ChangeIndex int // -1 when no change is needed
 	inputs      []Input
@@ -78,6 +80,17 @@ type ChangeSource struct {
 func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Seq[Input],
 	change ChangeSource) (*AuthoredTx, error) {
 
+	return selectInputs(outputs, rate, candidates, &change)
+}
+
+// NewMaxTransaction pays one recipient the net value of economic inputs.
+// The caller's output is never modified.
+func NewMaxTransaction(script []byte, rate btcutil.Amount, candidates iter.Seq[Input]) (*AuthoredTx, error) {
+	return selectInputs([]*wire.TxOut{wire.NewTxOut(0, script)}, rate, candidates, nil)
+}
+
+// A nil change source means to maximize the single recipient output.
+func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Seq[Input], change *ChangeSource) (*AuthoredTx, error) {
 	if len(outputs) == 0 {
 		return nil, ErrNoOutputs
 	}
@@ -98,15 +111,36 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidat
 		if input.Previous.Value < 0 || btcutil.Amount(input.Previous.Value) > btcutil.MaxGrain-a.TotalInput {
 			return nil, errors.New("input value out of range")
 		}
+		in := wire.NewTxIn(&input.OutPoint, nil, nil)
+		nextBase := base + in.SerializeSize()
+		nextWitness := witness + input.Signer.WitnessSize()
+		stripped := nextBase + wire.VarIntSerializeSize(uint64(len(tx.TxIn)+1))
+		vsize := blockchain.CalcVsize(stripped, nextWitness)
+		if vsize > mempool.MaxStandardTxVsize {
+			if change == nil {
+				break
+			}
+			return nil, errors.New("payment exceeds maximum standard transaction size")
+		}
+		fee := txrules.FeeForSerializeSize(rate, int(vsize))
+		if change == nil {
+			// Include the fixed cost only once. Several inputs together may
+			// be economic even when none can pay for the output on its own.
+			prevSize := blockchain.CalcVsize(base+wire.VarIntSerializeSize(uint64(len(tx.TxIn))), witness)
+			marginal := fee - txrules.FeeForSerializeSize(rate, int(prevSize))
+			if btcutil.Amount(input.Previous.Value) <= marginal {
+				continue
+			}
+		}
 		a.inputs = append(a.inputs, input)
 		a.TotalInput += btcutil.Amount(input.Previous.Value)
-		in := wire.NewTxIn(&input.OutPoint, nil, nil)
 		tx.AddTxIn(in)
-		base += in.SerializeSize()
-		witness += input.Signer.WitnessSize()
-		stripped := base + wire.VarIntSerializeSize(uint64(len(tx.TxIn)))
-		a.VSize = blockchain.CalcVsize(stripped, witness)
-		fee := txrules.FeeForSerializeSize(rate, int(a.VSize))
+		base, witness = nextBase, nextWitness
+		a.VSize = vsize
+		if change == nil {
+			a.Fee = fee
+			continue
+		}
 		remaining := a.TotalInput - amount
 		if remaining < fee {
 			continue
@@ -118,27 +152,55 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidat
 		fee = txrules.FeeForSerializeSize(rate, int(blockchain.CalcVsize(withChange, witness)))
 		out.Value = int64(remaining - fee)
 		if out.Value <= 0 || txrules.IsDustOutput(out, txrules.DefaultRelayFeePerKb) {
+			a.Fee = remaining
 			return a, nil
 		}
 		a.VSize = blockchain.CalcVsize(withChange, witness)
-		out.PkScript, err = change.NewScript()
-		if err != nil {
-			return nil, err
+		if a.VSize > mempool.MaxStandardTxVsize {
+			return nil, errors.New("change exceeds maximum standard transaction size")
 		}
-		if len(out.PkScript) != len(change.Template) || txscript.GetScriptClass(out.PkScript) != txscript.GetScriptClass(change.Template) {
-			return nil, errors.New("change script does not match fee estimate")
+		a.Fee = fee
+		a.ChangeIndex = len(outputs)
+		tx.TxOut = append(outputs[:len(outputs):len(outputs)], out)
+		if change.NewScript != nil {
+			script, err := change.NewScript()
+			if err != nil {
+				return nil, err
+			}
+			if err := a.SetChange(script); err != nil {
+				return nil, err
+			}
 		}
-		i := len(outputs)
-		tx.TxOut = append(outputs[:i:i], out)
-		position, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
-		if err != nil {
-			return nil, err
-		}
-		a.ChangeIndex = int(position.Int64())
-		tx.TxOut[i], tx.TxOut[a.ChangeIndex] = tx.TxOut[a.ChangeIndex], out
 		return a, nil
 	}
+	if change == nil && a.TotalInput > a.Fee {
+		tx.TxOut[0].Value = int64(a.TotalInput - a.Fee)
+		if !txrules.IsDustOutput(tx.TxOut[0], txrules.DefaultRelayFeePerKb) {
+			return a, nil
+		}
+	}
 	return nil, ErrInsufficientFunds
+}
+
+// SetChange replaces the sizing template only after the wallet has
+// approved a real payment. A quote does not need a key or randomness.
+func (a *AuthoredTx) SetChange(script []byte) error {
+	i := a.ChangeIndex
+	if i < 0 || i >= len(a.Tx.TxOut) {
+		return errors.New("no change output to replace")
+	}
+	out := a.Tx.TxOut[i]
+	if len(script) != len(out.PkScript) || txscript.GetScriptClass(script) != txscript.GetScriptClass(out.PkScript) {
+		return errors.New("change script does not match fee estimate")
+	}
+	position, err := rand.Int(rand.Reader, big.NewInt(int64(len(a.Tx.TxOut))))
+	if err != nil {
+		return err
+	}
+	out.PkScript = script
+	a.ChangeIndex = int(position.Int64())
+	a.Tx.TxOut[i], a.Tx.TxOut[a.ChangeIndex] = a.Tx.TxOut[a.ChangeIndex], out
+	return nil
 }
 
 // Sign builds and verifies all witnesses against the same previous outputs.
@@ -174,6 +236,20 @@ func (a *AuthoredTx) Sign() error {
 		if err := vm.Execute(); err != nil {
 			return fmt.Errorf("cannot validate transaction input %d: %w", i, err)
 		}
+	}
+	actual := btcutil.NewTx(tx)
+	if err := blockchain.CheckTransactionSanity(actual); err != nil {
+		return err
+	}
+	if blockchain.GetTransactionVsize(actual) != a.VSize {
+		return errors.New("signed transaction size differs from estimate")
+	}
+	outputs, err := SumOutputValues(tx.TxOut)
+	if err != nil {
+		return err
+	}
+	if a.Fee < 0 || a.TotalInput-outputs != a.Fee {
+		return errors.New("signed transaction fee differs from estimate")
 	}
 	return nil
 }
