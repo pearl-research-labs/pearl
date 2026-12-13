@@ -61,6 +61,7 @@ type InputSigner interface {
 type AuthoredTx struct {
 	Tx          *wire.MsgTx
 	TotalInput  btcutil.Amount
+	VSize       int64
 	ChangeIndex int // -1 when no change is needed
 	inputs      []Input
 }
@@ -104,7 +105,8 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidat
 		base += in.SerializeSize()
 		witness += input.Signer.WitnessSize()
 		stripped := base + wire.VarIntSerializeSize(uint64(len(tx.TxIn)))
-		fee := txrules.FeeForSerializeSize(rate, int(blockchain.CalcVsize(stripped, witness)))
+		a.VSize = blockchain.CalcVsize(stripped, witness)
+		fee := txrules.FeeForSerializeSize(rate, int(a.VSize))
 		remaining := a.TotalInput - amount
 		if remaining < fee {
 			continue
@@ -118,6 +120,7 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidat
 		if out.Value <= 0 || txrules.IsDustOutput(out, txrules.DefaultRelayFeePerKb) {
 			return a, nil
 		}
+		a.VSize = blockchain.CalcVsize(withChange, witness)
 		out.PkScript, err = change.NewScript()
 		if err != nil {
 			return nil, err

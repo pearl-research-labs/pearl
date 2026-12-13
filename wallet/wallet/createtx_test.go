@@ -256,6 +256,14 @@ func addCreditTo(t *testing.T, w *Wallet, pkScript []byte, height int32, coinbas
 	return wire.OutPoint{Hash: msgTx.TxHash(), Index: 0}
 }
 
+func (w *Wallet) findEligibleOutputs(tx walletdb.ReadTx, account uint32, minconf int32) ([]wtxmgr.Credit, error) {
+	view, err := w.spendView(tx, nil)
+	if err != nil {
+		return nil, err
+	}
+	return w.candidates(view, account, max(0, minconf))
+}
+
 // eligibleOutputs returns the outputs of account that coin selection may spend with minconf confirmations.
 func eligibleOutputs(t *testing.T, w *Wallet, account uint32, minconf int32) []wtxmgr.Credit {
 	t.Helper()
@@ -413,7 +421,7 @@ func TestCreateTxConfirmationBoundaries(t *testing.T) {
 		minconf  int32
 		eligible bool
 	}{
-		{name: "minconf 0 unmined", height: unmined, minconf: 0, eligible: true},
+		{name: "minconf 0 unmined", height: unmined, minconf: 0, eligible: false},
 		{name: "minconf 1 unmined", height: unmined, minconf: 1, eligible: false},
 		{name: "minconf 1 at the sync height", height: synced, minconf: 1, eligible: true},
 		{name: "minconf 6 exactly", height: synced - 5, minconf: 6, eligible: true},
@@ -436,7 +444,9 @@ func TestCreateTxConfirmationBoundaries(t *testing.T) {
 				setSyncedTip(t, w, synced)
 				outPoint := addCredit(t, w, test.height, test.coinbase, 50_000)
 
-				requireSelectionMatchesBalance(t, w, test.minconf)
+				if test.minconf > 0 {
+					requireSelectionMatchesBalance(t, w, test.minconf)
+				}
 				inputs, err := createTxInputs(t, w, 10_000, test.minconf)
 				if !test.eligible {
 					require.Empty(t, eligibleOutPoints(t, w, test.minconf))

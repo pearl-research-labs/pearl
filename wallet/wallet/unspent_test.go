@@ -248,7 +248,7 @@ func TestOwnedUnspentEntryPoints(t *testing.T) {
 	// noAddr was listed under the default account, as unspendable, and counted in account 0's balance; the wallet
 	// balance left out unmined at a minconf below 0 and above2 at minconf 0.
 	const (
-		allListed = "unmined:default:0 above2:second:0 above1:default:0 tip:default:1 conf2:second:2 " +
+		allListed = "unmined:default:0:unspendable above2:second:0:unspendable above1:default:0:unspendable tip:default:1 conf2:second:2 " +
 			"conf10:default:10 cbMature:default:100 old:second:501"
 		minedListed = "tip:default:1 conf2:second:2 conf10:default:10 cbMature:default:100 old:second:501"
 	)
@@ -260,7 +260,7 @@ func TestOwnedUnspentEntryPoints(t *testing.T) {
 			"second":  "conf2 above2 locked old",
 		},
 		listUnspent: allListed,
-		eligible:    [2]string{"unmined tip conf10 above1 cbMature", "conf2 above2 old"},
+		eligible:    [2]string{"tip conf10 cbMature", "conf2 old"},
 	}
 	from11 := unspentView{
 		balance:      "cbMature locked old",
@@ -335,11 +335,11 @@ func TestOwnedUnspentListUnspentMaxConf(t *testing.T) {
 		minconf, maxconf int32
 		want             string
 	}{
-		{0, 0, "unmined:default:0 above2:second:0 above1:default:0"},
-		{-1, 0, "unmined:default:0 above2:second:0 above1:default:0"},
+		{0, 0, "unmined:default:0:unspendable above2:second:0:unspendable above1:default:0:unspendable"},
+		{-1, 0, "unmined:default:0:unspendable above2:second:0:unspendable above1:default:0:unspendable"},
 		{-1, -1, ""},
 		{1, 1, "tip:default:1"},
-		{0, 2, "unmined:default:0 above2:second:0 above1:default:0 tip:default:1 conf2:second:2"},
+		{0, 2, "unmined:default:0:unspendable above2:second:0:unspendable above1:default:0:unspendable tip:default:1 conf2:second:2"},
 		// Both listed noAddr:default:7:unspendable.
 		{2, 100, "conf2:second:2 conf10:default:10 cbMature:default:100"},
 		{7, 7, ""},   // noAddr
@@ -366,8 +366,7 @@ func bip86ScopeBucket(tx walletdb.ReadWriteTx) (scopes walletdb.ReadWriteBucket,
 }
 
 // TestOwnedUnspentAgree checks that, for each minconf, the wallet balance is the sum of the account balances and of
-// listaccounts, and that listunspent lists exactly the outputs coin selection may spend from either account, which
-// are the outputs the balance counts except the locked one.
+// listaccounts, and that listunspent marks only outputs eligible for selection as spendable.
 func TestOwnedUnspentAgree(t *testing.T) {
 	t.Parallel()
 
@@ -398,8 +397,11 @@ func TestOwnedUnspentAgree(t *testing.T) {
 			for _, result := range unspent {
 				hash, err := chainhash.NewHashFromStr(result.TxID)
 				require.NoError(t, err)
-				unspentPoints = append(unspentPoints, wire.OutPoint{Hash: *hash, Index: result.Vout})
-				unspentTotal += f.output(t, unspentPoints[len(unspentPoints)-1]).amount
+				op := wire.OutPoint{Hash: *hash, Index: result.Vout}
+				unspentTotal += f.output(t, op).amount
+				if result.Spendable {
+					unspentPoints = append(unspentPoints, op)
+				}
 			}
 
 			var eligiblePoints []wire.OutPoint

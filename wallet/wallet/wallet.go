@@ -1740,8 +1740,10 @@ func creditOlder(a, b *wtxmgr.Credit) bool {
 	switch {
 	case a.OutPoint.Hash == b.OutPoint.Hash:
 		return a.OutPoint.Index < b.OutPoint.Index
-	case a.Height == -1 && b.Height == -1:
+	case a.Height == -1 && b.Height == -1 && !a.Received.Equal(b.Received):
 		return a.Received.Before(b.Received)
+	case a.Height == b.Height:
+		return bytes.Compare(a.OutPoint.Hash[:], b.OutPoint.Hash[:]) > 0
 	case a.Height == -1:
 		return false
 	case b.Height == -1:
@@ -1754,20 +1756,27 @@ func creditOlder(a, b *wtxmgr.Credit) bool {
 // ListUnspent returns the wallet's unlocked unspent outputs with at least minconf and at most maxconf confirmations,
 // newest first: unmined outputs, then by block height.
 func (w *Wallet) ListUnspent(minconf, maxconf int32) ([]*btcjson.ListUnspentResult, error) {
+	submitting := w.submissions()
 	var results []*btcjson.ListUnspentResult
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		manager := w.Manager.ScopedKeyManager()
 
-		owned, err := w.ownedUnspent(tx)
+		view, err := w.spendView(tx, submitting)
 		if err != nil {
 			return err
+		}
+		owned := make([]ownedOutput, 0, len(view.outputs))
+		for op, out := range view.outputs {
+			if _, locked := view.locked[op]; !locked && len(view.reserved[op]) == 0 && w.mature(out) {
+				owned = append(owned, *out)
+			}
 		}
 		sort.Slice(owned, func(i, j int) bool { return creditOlder(&owned[j].Credit, &owned[i].Credit) })
 
 		results = make([]*btcjson.ListUnspentResult, 0, len(owned))
 		for _, output := range owned {
-			if output.Confs < minconf || output.Confs > maxconf || w.LockedOutpoint(output.OutPoint) {
+			if output.Confs < minconf || output.Confs > maxconf {
 				continue
 			}
 			accountName, err := manager.AccountName(addrmgrNs, output.Account)
@@ -1783,8 +1792,7 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32) ([]*btcjson.ListUnspentResu
 				ScriptPubKey:  hex.EncodeToString(output.PkScript),
 				Amount:        output.Amount.ToPRL(),
 				Confirmations: int64(output.Confs),
-				// The wallet holds the private key of every address it knows, so its taproot outputs are spendable.
-				Spendable: txscript.GetScriptClass(output.PkScript) == txscript.WitnessV1TaprootTy,
+				Spendable:     w.eligible(view, &output, minconf),
 			})
 		}
 		return nil

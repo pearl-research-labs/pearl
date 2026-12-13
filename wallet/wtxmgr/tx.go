@@ -868,3 +868,24 @@ func (s *Store) UnspentOutputs(ns walletdb.ReadBucket) ([]Credit, error) {
 	// transaction. It requires full credit details.
 	return s.fetchCredits(ns, false, true)
 }
+
+// SpendingCredits includes the funding outputs of pending transactions.
+// Keep their reservations separate so the wallet can verify a parent without
+// ever offering a reserved coin for selection.
+func (s *Store) SpendingCredits(ns walletdb.ReadBucket) ([]Credit, map[wire.OutPoint][]chainhash.Hash, error) {
+	credits, err := s.fetchCredits(ns, true, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	reserved := make(map[wire.OutPoint][]chainhash.Hash)
+	for _, c := range credits {
+		key := canonicalOutPoint(&c.OutPoint.Hash, c.Index)
+		if raw := existsRawUnminedInput(ns, key); raw != nil {
+			if len(raw) == 0 || len(raw)%chainhash.HashSize != 0 {
+				return nil, nil, fmt.Errorf("invalid reservation for %v", c.OutPoint)
+			}
+			reserved[c.OutPoint] = fetchUnminedInputSpendTxHashes(ns, key)
+		}
+	}
+	return credits, reserved, nil
+}
