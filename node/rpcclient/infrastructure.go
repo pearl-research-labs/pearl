@@ -792,7 +792,14 @@ out:
 func (c *Client) handleSendPostMessage(ctx context.Context, jReq *jsonRequest) {
 	tries := c.config.HTTPPostTries
 	if tries < 1 {
-		tries = 10
+		// Oyster may have committed the payment before the reply was
+		// lost. Replaying the same request could pay a second time.
+		switch jReq.method {
+		case "sendfrom", "sendmany", "sendtoaddress", "rebroadcasttransaction", "removetransaction":
+			tries = 1
+		default:
+			tries = 10
+		}
 	}
 	c.sendPostRequestAndRespond(ctx, jReq, tries)
 }
@@ -888,7 +895,14 @@ retryloop:
 }
 
 func (c *Client) sendPostRequestAndRespond(ctx context.Context, jReq *jsonRequest, tries int) {
-	res, err := sendPostRequestWithRetry(ctx, jReq, tries, c.httpClient, c.config, c.httpURL, c.batch)
+	client := c.httpClient
+	if jReq.method == "rebroadcasttransaction" {
+		// Up to 25 sequential announcements can take five seconds each.
+		relayClient := *client
+		relayClient.Timeout = 3 * time.Minute
+		client = &relayClient
+	}
+	res, err := sendPostRequestWithRetry(ctx, jReq, tries, client, c.config, c.httpURL, c.batch)
 
 	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), ErrClientShutdown) {
 		err = ErrClientShutdown
@@ -1300,8 +1314,8 @@ type ConnConfig struct {
 
 	// HTTPPostTries is the number of times an HTTP POST request is attempted
 	// before giving up.  Values less than one fall back to the default of
-	// 10.  A value of one disables retries, which is appropriate for
-	// one-shot clients that prefer to fail fast.
+	// 10, or one for individual wallet payment, removal and rebroadcast
+	// requests. Use one to disable retries for the whole client.
 	HTTPPostTries int
 
 	// ExtraHeaders specifies the extra headers when perform request. It's

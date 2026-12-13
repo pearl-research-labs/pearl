@@ -200,7 +200,14 @@ func (c *client) removeTransaction(txid string, descendants []string) ([]string,
 func (c *client) rebroadcastTransaction(txid string, parents []string) (*btcjson.RebroadcastTransactionResult, error) {
 	var res btcjson.RebroadcastTransactionResult
 	err := c.rawCall("rebroadcasttransaction", &res, txid, parents)
-	return &res, err
+	var rpcErr *btcjson.RPCError
+	if errors.As(err, &rpcErr) {
+		return nil, err
+	}
+	if err != nil || res.Announced == nil {
+		return nil, errors.New("missing rebroadcast reply. Some or all transactions may already have been announced")
+	}
+	return &res, nil
 }
 
 func (c *client) quote(account, address string, amount, rate btcutil.Amount, maximum bool) (*btcjson.GetPaymentQuoteResult, error) {

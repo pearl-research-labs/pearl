@@ -75,6 +75,27 @@ func newPostTestRequest() *jsonRequest {
 	}
 }
 
+func TestWalletPaymentLostReply(t *testing.T) {
+	for _, method := range []string{"sendfrom", "sendmany", "sendtoaddress", "rebroadcasttransaction", "removetransaction"} {
+		calls := 0
+		c := newPostModeTestClient(postRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if method == "rebroadcasttransaction" {
+				deadline, ok := r.Context().Deadline()
+				require.True(t, ok)
+				require.Greater(t, time.Until(deadline), 125*time.Second)
+			}
+			return nil, io.ErrUnexpectedEOF
+		}))
+		req := newPostTestRequest()
+		req.method = method
+		c.handleSendPostMessage(t.Context(), req)
+		require.ErrorIs(t, (<-req.responseChan).err, io.ErrUnexpectedEOF)
+		require.Equal(t, 1, calls, method)
+		require.Zero(t, c.httpClient.Timeout)
+	}
+}
+
 func waitForRequestContextCancellation(ctx context.Context, stage string) error {
 	select {
 	case <-ctx.Done():

@@ -135,8 +135,23 @@ class WalletRpcMethods {
     return this.rpc.call<{removed: string[]}>('removetransaction', [txid, descendants]).then(r => r.removed);
   }
 
-  rebroadcastTransaction(txid: string, ancestors: string[]) {
-    return this.rpc.call<{announced: string[]; warning?: string}>('rebroadcasttransaction', [txid, ancestors]);
+  async rebroadcastTransaction(txid: string, ancestors: string[] = []) {
+    // Announcements are sequential. An already-known transaction can
+    // leave a peer silent for five seconds before Oyster tries the next.
+    try {
+      const result = await this.rpc.call<{announced: string[]; warning?: string}>(
+        'rebroadcasttransaction',
+        [txid, ancestors],
+        180_000
+      );
+      if (Array.isArray(result?.announced)) return result;
+    } catch (err) {
+      if (err instanceof RpcError) throw err;
+    }
+    return {
+      announced: [],
+      warning: 'Missing rebroadcast reply. Some or all transactions may already have been announced.',
+    };
   }
 
   async validateAddress(address: string) {

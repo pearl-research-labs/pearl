@@ -6,10 +6,12 @@ import {loadSource} from './load-source.mjs';
 function walletBridge(reply) {
   const handlers = new Map();
   const requests = [];
+  const timeouts = [];
   let bridge;
   const load = loadSource({
     axios: {
-      post: async (_url, request) => {
+      post: async (_url, request, config) => {
+        timeouts.push(config.timeout);
         requests.push(request);
         if (reply instanceof Error) throw reply;
         return {data: reply};
@@ -42,7 +44,7 @@ function walletBridge(reply) {
   const rpc = new RpcClient({rpcHost: 'http://127.0.0.1', rpcPort: 0, rpcUser: 'test', rpcPassword: 'test'});
   registerWalletIpc({ensureWalletService: () => new WalletRpcMethods(rpc)});
   load('src/preload/index.ts');
-  return {bridge, requests};
+  return {bridge, requests, timeouts};
 }
 
 const review = {
@@ -111,6 +113,15 @@ test('desktop converts exact decimals without rounding a grain', () => {
   assert.equal(parseGrains('0.00000001'), 1);
   assert.equal(formatGrains(298221), '0.00298221 PRL');
   for (const value of ['0', '0.000000001', '1e3', '1.2.3', '-1', '999999999']) assert.throws(() => parseGrains(value));
+});
+
+test('manual relay allows a full chain and a lost reply stays uncertain', async () => {
+  const {bridge, requests, timeouts} = walletBridge(new Error('timeout'));
+  const parents = Array.from({length: 24}, (_, i) => String(i).padStart(64, '0'));
+  const result = await bridge.wallet.rebroadcastTransaction('ab'.repeat(32), parents);
+  assert.equal(requests.length, 1);
+  assert.ok(timeouts[0] > 25 * 5000);
+  assert.match(result.warning, /may already have been announced/);
 });
 
 test('rebroadcast failure stays generic even when its message contains not relayed', async () => {

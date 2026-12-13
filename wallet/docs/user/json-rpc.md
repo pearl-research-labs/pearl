@@ -152,7 +152,9 @@ Oyster submits only the new transaction and never retries automatically.
 
 #### Manage a pending payment
 
-After a lost reply, check history before submitting another payment.
+Disable automatic HTTP retries for wallet writes. For the Go RPC client,
+set `HTTPPostTries: 1` and submit each payment separately. A lost reply
+can mean the payment was recorded. Check history before submitting again.
 `gettransaction` with `[txid, false, true]` includes pending `ancestors` and
 `descendants` when present. Show the affected IDs and get explicit approval.
 
@@ -160,7 +162,8 @@ After a lost reply, check history before submitting another payment.
   signed bytes, parents first. A silent peer may already have the payment.
   Check `announced` for the IDs requested by peers. A `warning` can
   accompany an empty list when no peer requested the payment, or a partial
-  list if the relay stopped early.
+  list if the relay stopped early. Allow three minutes for a full chain
+  of 25 transactions. A lost reply leaves the relay outcome uncertain.
 - `removetransaction` takes `[txid, descendants]`. It forgets the payment
   and those pending descendants locally and releases their inputs. **This
   cannot guarantee cancellation.** Peers may still confirm the original.
