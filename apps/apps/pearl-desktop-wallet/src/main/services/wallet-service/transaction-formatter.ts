@@ -14,7 +14,7 @@ export type RawTransaction = {
   generated?: boolean;
 };
 
-export function formatTransaction(tx: RawTransaction): Transaction {
+function formatTransaction(tx: RawTransaction): Transaction {
   const isReceived = tx.category === 'receive' || tx.category === 'generate';
 
   return {
@@ -36,6 +36,10 @@ export function sortNewestFirst(transactions: Transaction[]): Transaction[] {
   return transactions.sort((a: Transaction, b: Transaction) => b.time - a.time);
 }
 
-export function formatAndSortTransactions(transactions: any[]): Transaction[] {
-  return sortNewestFirst(transactions.map((tx: any) => formatTransaction(tx)));
+// Oyster omits change. Fee is zero for both free payments and transactions
+// with unknown input values. Only the category identifies a payment.
+export function activityRows(transactions: RawTransaction[]): Transaction[] {
+  return transactions
+    .filter(tx => tx.category === 'send' || tx.category === 'receive' || tx.category === 'generate')
+    .map(formatTransaction);
 }
