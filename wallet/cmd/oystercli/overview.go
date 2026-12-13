@@ -15,23 +15,17 @@ import (
 // overviewScreen shows per-account balances and the most recent activity.
 func overviewScreen(c *client) error {
 	var (
-		accounts    map[string]btcutil.Amount
-		spendable   btcutil.Amount
-		pending     btcutil.Amount
-		recent      []btcjson.ListTransactionsResult
-		fetchErr    error
-		pendingKnow bool
+		accounts map[string]btcutil.Amount
+		snapshot *btcjson.GetBalanceSnapshotResult
+		recent   []btcjson.ListTransactionsResult
+		fetchErr error
 	)
 	err := withSpinner("Fetching wallet state...", func() error {
 		if accounts, fetchErr = c.listAccounts(1); fetchErr != nil {
 			return fetchErr
 		}
-		if spendable, fetchErr = c.balance(1); fetchErr != nil {
+		if snapshot, fetchErr = c.snapshot(); fetchErr != nil {
 			return fetchErr
-		}
-		if total, err := c.balance(0); err == nil {
-			pending = total - spendable
-			pendingKnow = true
 		}
 		recent, fetchErr = c.listTransactions(5, 0)
 		return fetchErr
@@ -46,9 +40,19 @@ func overviewScreen(c *client) error {
 	for _, name := range sortedKeys(accounts) {
 		rows = append(rows, [2]string{name, fmtPRL(accounts[name])})
 	}
-	rows = append(rows, [2]string{"total spendable", fmtPRL(spendable)})
-	if pendingKnow && pending != 0 {
-		rows = append(rows, [2]string{"pending", fmtPRL(pending)})
+	rows = append(rows, [2]string{"Available (1 conf)", fmtPRL(btcutil.Amount(snapshot.Available))})
+	for _, row := range []struct {
+		label string
+		value int64
+	}{
+		{"Locked", snapshot.Locked}, {"Immature", snapshot.Immature}, {"Reserved", snapshot.Reserved}, {"Pending change", snapshot.VerifiedChange}, {"Pending receipts", snapshot.Pending},
+	} {
+		if row.value != 0 {
+			rows = append(rows, [2]string{row.label, fmtPRL(btcutil.Amount(row.value))})
+		}
+	}
+	if !snapshot.Status.Synced {
+		printWarn("Balances reflect the last verified block and may be stale.")
 	}
 	printBox(kvLines(rows))
 

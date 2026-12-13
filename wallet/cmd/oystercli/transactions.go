@@ -267,7 +267,7 @@ func showTransactionDetail(c *client, txid string) error {
 	if tx.Confirmations > 0 || !spendsWalletCoins(tx) {
 		return nil
 	}
-	return pendingTxActions(c, tx.TxID)
+	return pendingTxActions(c, tx)
 }
 
 // spendsWalletCoins reports whether the transaction spends wallet-owned outputs (a send-category debit). A send detail
@@ -283,7 +283,7 @@ func spendsWalletCoins(tx *btcjson.GetTransactionResult) bool {
 
 // pendingTxActions lets the user re-announce or remove a pending transaction. Under SPV the daemon announces a
 // transaction exactly once, so anything further is the user's explicit call.
-func pendingTxActions(c *client, txid string) error {
+func pendingTxActions(c *client, tx *btcjson.GetTransactionResult) error {
 	const (
 		opBack        = "back"
 		opRebroadcast = "rebroadcast"
@@ -293,7 +293,7 @@ func pendingTxActions(c *client, txid string) error {
 	submitted, err := runForm(newForm(huh.NewGroup(
 		huh.NewSelect[string]().
 			Title("Pending transaction").
-			Description("Under SPV the daemon announces a transaction once when sent and never again on its own.").
+			Description("Oyster only resends a payment when you ask.").
 			Options(
 				huh.NewOption("Back", opBack),
 				huh.NewOption("Rebroadcast to the network", opRebroadcast),
@@ -307,38 +307,43 @@ func pendingTxActions(c *client, txid string) error {
 
 	switch choice {
 	case opRebroadcast:
-		return rebroadcastPendingTx(c, txid)
+		return rebroadcastPendingTx(c, tx)
 	case opRemove:
-		return removePendingTx(c, txid)
+		return removePendingTx(c, tx)
 	}
 	return nil
 }
 
-func rebroadcastPendingTx(c *client, txid string) error {
-	var announced []string
-	err := withSpinner("Announcing to peers...", func() error {
-		var callErr error
-		announced, callErr = c.rebroadcastTransaction(txid)
-		return callErr
-	})
+func rebroadcastPendingTx(c *client, tx *btcjson.GetTransactionResult) error {
+	if len(tx.Ancestors) > 0 {
+		printWarn("This payment depends on these pending parents. A peer may be missing them.")
+		for _, id := range tx.Ancestors {
+			fmt.Println(id)
+		}
+		ok, err := confirm("Rebroadcast payment and parents?", "Oyster will submit the original signed parents first.", "Rebroadcast", "Cancel", false)
+		if err != nil || !ok {
+			return err
+		}
+	}
+	res, err := c.rebroadcastTransaction(tx.TxID, tx.Ancestors)
 	if err != nil {
 		return err
 	}
-
-	if len(announced) > 1 {
-		printSuccess(fmt.Sprintf("A peer requested the transaction and %d pending ancestor(s).",
-			len(announced)-1))
-	} else {
-		printSuccess("A peer requested the transaction.")
+	for _, id := range res.Announced {
+		fmt.Println("Announced", id)
+	}
+	if res.Warning != "" {
+		printWarn(res.Warning)
 	}
 	return nil
 }
 
-func removePendingTx(c *client, txid string) error {
-	confirmed, err := confirm("Remove this pending transaction from the wallet?",
-		"Its inputs become spendable again, and any pending transaction spending from it is\n"+
-			"removed too. The network is not consulted: if a peer already holds this transaction\n"+
-			"it may still confirm, and spending the freed inputs again is a double-spend attempt.",
+func removePendingTx(c *client, tx *btcjson.GetTransactionResult) error {
+	for _, id := range tx.Descendants {
+		fmt.Println("Also removed", id)
+	}
+	confirmed, err := confirm("Remove this payment locally?",
+		"This releases the inputs and cannot guarantee cancellation. Peers may still confirm the original. Reusing the inputs can cause a duplicate payment.",
 		"Remove it", "Cancel", false)
 	if err != nil {
 		return err
@@ -351,7 +356,7 @@ func removePendingTx(c *client, txid string) error {
 	var removed []string
 	err = withSpinner("Removing...", func() error {
 		var callErr error
-		removed, callErr = c.removeTransaction(txid)
+		removed, callErr = c.removeTransaction(tx.TxID, tx.Descendants)
 		return callErr
 	})
 	if err != nil {

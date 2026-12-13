@@ -87,26 +87,24 @@ func TestPendingTxCalls(t *testing.T) {
 		return nil
 	})
 
-	removed, err := c.removeTransaction(txid)
+	removed, err := c.removeTransaction(txid, []string{})
 	require.NoError(t, err)
-	assert.Equal(t, rpcRequest{"removetransaction", []interface{}{txid}}, *last)
+	assert.Equal(t, rpcRequest{"removetransaction", []interface{}{txid, []interface{}{}}}, *last)
 	assert.Equal(t, []string{txid}, removed)
 
-	announced, err := c.rebroadcastTransaction(txid)
+	announced, err := c.rebroadcastTransaction(txid, []string{parent})
 	require.NoError(t, err)
-	assert.Equal(t, rpcRequest{"rebroadcasttransaction", []interface{}{txid}}, *last)
-	assert.Equal(t, []string{parent, txid}, announced)
+	assert.Equal(t, rpcRequest{"rebroadcasttransaction", []interface{}{txid, []interface{}{parent}}}, *last)
+	assert.Equal(t, []string{parent, txid}, announced.Announced)
 }
 
 func TestSendUsesSendmany(t *testing.T) {
-	// Older oyster daemons answer sendfrom with "Chain RPC is inactive" in
-	// SPV mode, so the send goes out as sendmany, which works with either backend.
 	txid := "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
-	c, last := fakeRPCClient(t, func(rpcRequest) interface{} { return txid })
+	c, last := fakeRPCClient(t, func(rpcRequest) interface{} { return btcjson.ReviewedSendResult{TxID: txid} })
 
 	addr := "prl1ptt05u0gzvrhtzxjygk0tnzy29pmgylr6nccsl349verhcs5hzqqs26rg9s"
-	hash, err := c.send("default", addr, 100000000, 0, 1)
+	hash, err := c.send("default", addr, 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 100000000, Fee: 154})
 	require.NoError(t, err)
 	assert.Equal(t, "sendmany", last.Method)
-	assert.Equal(t, txid, hash.String())
+	assert.Equal(t, txid, hash.TxID)
 }

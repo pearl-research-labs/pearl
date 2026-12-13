@@ -10,15 +10,11 @@ import (
 	"strings"
 
 	"charm.land/huh/v2"
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
-	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 )
 
-// minRelayFeeRate is the network's minimum relay fee rate in PRL/kB
-// (1000 grain/kB, mempool.DefaultMinRelayTxFee). oyster's send RPCs treat the
-// fee rate as a literal value with no daemon-side default — passing 0 builds
-// a zero-fee transaction that every mempool rejects — so this floor is what
-// an empty fee field selects.
+// The local default follows the network relay floor in PRL per 1,000 vB.
 const minRelayFeeRate = 1e-5
 
 // sendScreen walks through paying a single recipient: pick the source account, enter and validate the destination and
@@ -64,10 +60,13 @@ func sendScreen(c *client) error {
 			huh.NewInput().
 				Title("Amount").
 				DescriptionFunc(func() string {
-					return "Available: " + fmtPRL(accounts[fromAccount])
+					return "Confirmed balance " + fmtPRL(accounts[fromAccount]) + ". Enter Max to spend available funds after fees."
 				}, &fromAccount).
 				Placeholder("0.00 PRL").
 				Validate(func(s string) error {
+					if strings.EqualFold(strings.TrimSpace(s), "max") {
+						return nil
+					}
 					amt, err := parsePRL(s)
 					if err != nil {
 						return err
@@ -81,7 +80,7 @@ func sendScreen(c *client) error {
 				Value(&amountStr),
 			huh.NewInput().
 				Title("Fee rate (optional)").
-				Description("PRL per kB; leave empty for the network minimum (0.00001).").
+				Description("PRL per 1,000 vB. Leave empty for the local default of 0.00001.").
 				Placeholder("0.00001").
 				Validate(validateFeeRate).
 				Value(&feeRateStr),
@@ -93,26 +92,40 @@ func sendScreen(c *client) error {
 	}
 
 	address = strings.TrimSpace(address)
-	amount, err := parsePRL(amountStr)
-	if err != nil {
-		return err
+	maximum := strings.EqualFold(strings.TrimSpace(amountStr), "max")
+	var amount btcutil.Amount
+	if !maximum {
+		amount, err = parsePRL(amountStr)
+		if err != nil {
+			return err
+		}
 	}
 	feeRate, feeLabel, err := parseFeeRate(feeRateStr)
 	if err != nil {
 		return err
 	}
 
+	rate, err := btcutil.NewAmount(feeRate)
+	if err != nil {
+		return err
+	}
+	quote, err := c.quote(fromAccount, address, amount, rate, maximum)
+	if err != nil {
+		return err
+	}
+	amount = btcutil.Amount(quote.Amount)
 	printBox(kvLines([][2]string{
 		{"From account", fromAccount},
 		{"To", address},
 		{"Amount", fmtPRL(amount)},
 		{"Fee rate", feeLabel},
+		{"Fee", fmtPRL(btcutil.Amount(quote.Fee))},
+		{"Total debit", fmtPRL(btcutil.Amount(quote.TotalDebit))},
+		{"Change", fmtPRL(btcutil.Amount(quote.Change))},
+		{"Size", fmt.Sprintf("%d vB", quote.VSize)},
 		{"Network", c.cfg.activeNet.Params.Name},
 	}))
 
-	// Default to Send: this confirm is the final step of a transaction the user just built and reviewed, so Enter
-	// should commit it (matching the Enter-to-advance rhythm of the fields above). When the wallet is locked, the
-	// passphrase prompt in withAutoUnlock is the real gate.
 	confirmed, err := confirm("Broadcast this transaction?", "This cannot be undone once confirmed by the network.",
 		"Send", "Cancel", true)
 	if err != nil {
@@ -123,31 +136,32 @@ func sendScreen(c *client) error {
 		return nil
 	}
 
-	var txid *chainhash.Hash
-	for {
-		err = withAutoUnlock(c, func() error {
-			return withSpinner("Signing and broadcasting...", func() error {
-				var sendErr error
-				txid, sendErr = c.send(fromAccount, address, amount, feeRate, 1)
-				return sendErr
-			})
-		})
-		if err == nil {
-			break
+	locked, err := c.walletLocked()
+	if err != nil {
+		return err
+	}
+	if locked {
+		unlocked, err := promptUnlock(c)
+		if err != nil || !unlocked {
+			return err
 		}
-
-		retry, askErr := retryNotRelayedSend(err)
-		if askErr != nil {
-			return askErr
-		}
-		if !retry {
-			printWarn(sendCancelledMessage)
-			return nil
-		}
+	}
+	var result *btcjson.ReviewedSendResult
+	err = withSpinner("Signing and announcing once...", func() error {
+		var err error
+		result, err = c.send(fromAccount, address, rate, maximum, quote)
+		return err
+	})
+	if err != nil {
+		printWarn("Check Transactions before submitting another payment. Oyster may already have recorded it.")
+		return err
+	}
+	if result.Warning != "" {
+		printWarn(result.Warning)
 	}
 	printSuccess("Payment created and pending.")
 	printBox(kvLines([][2]string{
-		{"Txid", txid.String()},
+		{"Txid", result.TxID},
 		{"Amount", fmtPRL(amount)},
 		{"To", address},
 	}))
@@ -157,18 +171,6 @@ func sendScreen(c *client) error {
 }
 
 const sendCancelledMessage = "Send cancelled. Nothing was broadcast."
-
-const sendNotRelayedMessage = "No peers are connected. Nothing was signed or sent and your funds are untouched. " +
-	"Check your connection and try again."
-
-func retryNotRelayedSend(err error) (bool, error) {
-	if !isNotRelayedError(err) {
-		return false, err
-	}
-	printWarn(sendNotRelayedMessage)
-	printWarn(rawErrorDetail(err))
-	return confirm("Try again?", "Uses the same amount, address, and fee rate.", "Retry", "Cancel", true)
-}
 
 // validateRecipient checks the address decodes and belongs to the active
 // network. Validation is local so it can run on every submit attempt without
@@ -207,11 +209,11 @@ func validateFeeRate(s string) error {
 func parseFeeRate(s string) (float64, string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return minRelayFeeRate, fmtPRLFloat(minRelayFeeRate) + "/kB (network minimum)", nil
+		return minRelayFeeRate, fmtPRLFloat(minRelayFeeRate) + "/1,000 vB (local default)", nil
 	}
 	v, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return 0, "", fmt.Errorf("invalid fee rate")
 	}
-	return v, fmtPRLFloat(v) + "/kB", nil
+	return v, fmtPRLFloat(v) + "/1,000 vB", nil
 }

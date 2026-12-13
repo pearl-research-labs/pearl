@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 )
 
@@ -107,16 +108,16 @@ func fmtPeerCount(peers int32) string {
 // height, falling back to raw heights when peers haven't reported yet. The
 // value is truncated (not rounded) to one decimal so it never displays
 // "100.0%" while still behind — e.g. 86840/86864 shows 99.9%, not 100.0%.
-func syncPercent(si *syncInfo) string {
-	if si.peerHeight > 0 {
-		pct := float64(si.height) / float64(si.peerHeight) * 100
+func syncPercent(si *btcjson.GetSyncProgressResult) string {
+	if si.BestPeerHeight > 0 {
+		pct := float64(si.BlockHeight) / float64(si.BestPeerHeight) * 100
 		pct = math.Floor(pct*10) / 10
 		if pct > 100 {
 			pct = 100
 		}
-		return fmt.Sprintf("%.1f%% (%d/%d)", pct, si.height, si.peerHeight)
+		return fmt.Sprintf("%.1f%% (%d/%d)", pct, si.BlockHeight, si.BestPeerHeight)
 	}
-	return fmt.Sprintf("height %d", si.height)
+	return fmt.Sprintf("height %d", si.BlockHeight)
 }
 
 // sortedKeys returns the map keys in sorted order with the default account

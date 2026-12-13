@@ -13,7 +13,6 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
-	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	"github.com/pearl-research-labs/pearl/node/wire"
 )
@@ -124,70 +123,10 @@ func (c *client) walletLocked() (bool, error) {
 	return locked, err
 }
 
-// chainSynced reports the wallet's own caught-up flag. Unlike
-// getsyncprogress it works for both SPV and pearld-backed daemons.
-func (c *client) chainSynced() (bool, error) {
-	var synced bool
-	err := c.rawCall("chainsynced", &synced)
-	return synced, err
-}
-
-// syncInfo is a backend-agnostic view of the wallet's sync state.
-type syncInfo struct {
-	synced     bool
-	height     int32 // wallet height (best effort; 0 when unknown)
-	peerHeight int32 // best known peer height; only meaningful in SPV mode
-	peers      int32 // connected peer count; only meaningful in SPV mode
-	spv        bool  // true when getsyncprogress (SPV detail) was available
-}
-
-// fetchSyncInfo prefers the detailed SPV progress and falls back to the
-// chainsynced flag plus the wallet's best block for pearld-backed daemons,
-// where getsyncprogress always errors.
-func (c *client) fetchSyncInfo() (*syncInfo, error) {
-	if sp, err := c.syncStatus(); err == nil {
-		return &syncInfo{
-			synced:     sp.Synced,
-			height:     sp.BlockHeight,
-			peerHeight: sp.BestPeerHeight,
-			peers:      sp.Connections,
-			spv:        true,
-		}, nil
-	}
-
-	synced, err := c.chainSynced()
-	if err != nil {
-		return nil, err
-	}
-	info := &syncInfo{synced: synced}
-	if _, height, err := c.bestBlock(); err == nil {
-		info.height = height
-	}
-	return info, nil
-}
-
-func (c *client) info() (*btcjson.InfoWalletResult, error) {
-	return traced(c, "getinfo", c.rpc.GetInfo)
-}
-
-func (c *client) bestBlock() (*chainhash.Hash, int32, error) {
-	type result struct {
-		hash   *chainhash.Hash
-		height int32
-	}
-	res, err := traced(c, "getbestblock", func() (result, error) {
-		hash, height, err := c.rpc.GetBestBlock()
-		return result{hash, height}, err
-	})
-	return res.hash, res.height, err
-}
-
-// --- Balances and accounts ---
-
-func (c *client) balance(minConf int) (btcutil.Amount, error) {
-	return traced(c, "getbalance", func() (btcutil.Amount, error) {
-		return c.rpc.GetBalanceMinConf("*", minConf)
-	})
+func (c *client) snapshot() (*btcjson.GetBalanceSnapshotResult, error) {
+	var result btcjson.GetBalanceSnapshotResult
+	err := c.rawCall("getbalancesnapshot", &result, "*", 1)
+	return &result, err
 }
 
 func (c *client) listAccounts(minConf int) (map[string]btcutil.Amount, error) {
@@ -247,53 +186,35 @@ func (c *client) listTransactions(count, from int) ([]btcjson.ListTransactionsRe
 }
 
 func (c *client) transaction(txid string) (*btcjson.GetTransactionResult, error) {
-	hash, err := chainhash.NewHashFromStr(txid)
-	if err != nil {
-		return nil, err
-	}
-	return traced(c, "gettransaction", func() (*btcjson.GetTransactionResult, error) {
-		return c.rpc.GetTransaction(hash)
-	})
+	var tx btcjson.GetTransactionResult
+	err := c.rawCall("gettransaction", &tx, txid, false, true)
+	return &tx, err
 }
 
-// removeTransaction forgets a pending transaction and its pending dependents
-// on the daemon; the returned hashes are the removed ones, txid first.
-func (c *client) removeTransaction(txid string) ([]string, error) {
+func (c *client) removeTransaction(txid string, descendants []string) ([]string, error) {
 	var res btcjson.RemoveTransactionResult
-	if err := c.rawCall("removetransaction", &res, txid); err != nil {
-		return nil, err
-	}
-	return res.Removed, nil
+	err := c.rawCall("removetransaction", &res, txid, descendants)
+	return res.Removed, err
 }
 
-// rebroadcastTransaction announces a pending transaction again, pending
-// ancestors first; the returned hashes are the ones a peer requested.
-func (c *client) rebroadcastTransaction(txid string) ([]string, error) {
+func (c *client) rebroadcastTransaction(txid string, parents []string) (*btcjson.RebroadcastTransactionResult, error) {
 	var res btcjson.RebroadcastTransactionResult
-	if err := c.rawCall("rebroadcasttransaction", &res, txid); err != nil {
-		return nil, err
-	}
-	return res.Announced, nil
+	err := c.rawCall("rebroadcasttransaction", &res, txid, parents)
+	return &res, err
 }
 
-// isNotRelayedError recognizes the fresh-send preflight code, which guarantees no transaction was signed.
-func isNotRelayedError(err error) bool {
-	return isRPCErrorCode(err, btcjson.ErrRPCClientNotConnected)
+func (c *client) quote(account, address string, amount, rate btcutil.Amount, maximum bool) (*btcjson.GetPaymentQuoteResult, error) {
+	var res btcjson.GetPaymentQuoteResult
+	err := c.rawCall("getpaymentquote", &res, account, address, int64(amount), int64(rate), 1, maximum)
+	return &res, err
 }
 
-func (c *client) send(fromAccount, toAddress string, amount btcutil.Amount, feeRatePerKb float64, minConf int) (*chainhash.Hash, error) {
-	addr, err := btcutil.DecodeAddress(toAddress, c.cfg.activeNet.Params)
-	if err != nil {
-		return nil, err
-	}
-	// Use sendmany rather than sendfrom: sendmany takes the same from-account,
-	// fee rate, and minconf, works with either backend, and is what the
-	// desktop wallet uses. Older oyster daemons also answer sendfrom with
-	// "Chain RPC is inactive" in SPV mode.
-	amounts := map[btcutil.Address]btcutil.Amount{addr: amount}
-	return traced(c, "sendmany", func() (*chainhash.Hash, error) {
-		return c.rpc.SendManyMinConf(fromAccount, amounts, feeRatePerKb, minConf)
-	})
+func (c *client) send(account, address string, rate btcutil.Amount, maximum bool, q *btcjson.GetPaymentQuoteResult) (*btcjson.ReviewedSendResult, error) {
+	amounts := map[string]float64{address: btcutil.Amount(q.Amount).ToPRL()}
+	review := btcjson.PaymentReview{FeeLimit: q.Fee, Max: maximum, Ancestors: q.Ancestors}
+	var res btcjson.ReviewedSendResult
+	err := c.rawCall("sendmany", &res, account, amounts, rate.ToPRL(), 1, "", review)
+	return &res, err
 }
 
 // --- Coins ---

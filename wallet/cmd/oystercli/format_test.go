@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -94,13 +95,13 @@ func TestFmtPeerCount(t *testing.T) {
 }
 
 func TestSyncPercent(t *testing.T) {
-	assert.Equal(t, "50.0% (50/100)", syncPercent(&syncInfo{height: 50, peerHeight: 100}))
+	assert.Equal(t, "50.0% (50/100)", syncPercent(&btcjson.GetSyncProgressResult{BlockHeight: 50, BestPeerHeight: 100}))
 	// Nearly-but-not-fully synced must not round up to 100.0%.
-	assert.Equal(t, "99.9% (86840/86864)", syncPercent(&syncInfo{height: 86840, peerHeight: 86864}))
+	assert.Equal(t, "99.9% (86840/86864)", syncPercent(&btcjson.GetSyncProgressResult{BlockHeight: 86840, BestPeerHeight: 86864}))
 	// Genuinely at the tip shows 100.0%; ahead of the peer is capped.
-	assert.Equal(t, "100.0% (100/100)", syncPercent(&syncInfo{height: 100, peerHeight: 100}))
-	assert.Equal(t, "100.0% (120/100)", syncPercent(&syncInfo{height: 120, peerHeight: 100}))
-	assert.Equal(t, "height 42", syncPercent(&syncInfo{height: 42}))
+	assert.Equal(t, "100.0% (100/100)", syncPercent(&btcjson.GetSyncProgressResult{BlockHeight: 100, BestPeerHeight: 100}))
+	assert.Equal(t, "100.0% (120/100)", syncPercent(&btcjson.GetSyncProgressResult{BlockHeight: 120, BestPeerHeight: 100}))
+	assert.Equal(t, "height 42", syncPercent(&btcjson.GetSyncProgressResult{BlockHeight: 42}))
 }
 
 func TestFmtUnixTime(t *testing.T) {

@@ -270,9 +270,15 @@ func TestSendAtEndOfInput(t *testing.T) {
 			guard := newRunaway(50)
 			wallet := newFakeWallet(map[string]float64{"default": 5})
 			c, _ := fakeRPCClient(t, guard.counting(func(req rpcRequest) any {
+				if req.Method == "getpaymentquote" {
+					return map[string]any{"amount": 100000000, "fee": 154}
+				}
+				if req.Method == "walletislocked" {
+					return false
+				}
 				if req.Method == "sendmany" {
 					wallet.respond(req)
-					return txid
+					return map[string]any{"txid": txid}
 				}
 				return wallet.respond(req)
 			}))
