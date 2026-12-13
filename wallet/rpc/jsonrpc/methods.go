@@ -879,48 +879,22 @@ func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	var start int32
+	var after *chainhash.Hash
 	if cmd.BlockHash != nil {
 		hash, err := chainhash.NewHashFromStr(*cmd.BlockHash)
 		if err != nil {
 			return nil, DeserializationError{err}
 		}
-		if *hash != (chainhash.Hash{}) {
-			height, err := w.BlockHeight(hash)
-			if errors.Is(err, wallet.ErrBlockNotFound) {
-				return nil, &btcjson.RPCError{
-					Code:    btcjson.ErrRPCInvalidAddressOrKey,
-					Message: "Block not found",
-				}
-			}
-			if err != nil {
-				return nil, err
-			}
-			start = height + 1
-		}
+		after = hash
 	}
-
-	// lastblock is placed from the sync block that the transaction list was read with, so that it never names a block
-	// whose transactions the list could not hold yet.
-	txInfoList, syncBlock, err := w.ListSinceBlock(start, -1)
+	entries, cursor, err := w.ListSinceBlock(after, targetConf)
+	if errors.Is(err, wallet.ErrBlockNotFound) {
+		return nil, &btcjson.RPCError{Code: btcjson.ErrRPCInvalidAddressOrKey, Message: "Block not found"}
+	}
 	if err != nil {
 		return nil, err
 	}
-
-	var lastBlock chainhash.Hash
-	if height := int64(syncBlock.Height) + 1 - targetConf; height >= 0 {
-		hash, err := w.BlockHashAt(int32(height))
-		if err != nil {
-			return nil, err
-		}
-		lastBlock = *hash
-	}
-
-	res := btcjson.ListSinceBlockResult{
-		Transactions: txInfoList,
-		LastBlock:    lastBlock.String(),
-	}
-	return res, nil
+	return btcjson.ListSinceBlockResult{Transactions: entries, LastBlock: cursor.String()}, nil
 }
 
 // listTransactions handles a listtransactions request by returning an
