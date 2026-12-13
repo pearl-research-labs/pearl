@@ -247,8 +247,8 @@ func TestPostRequests(t *testing.T) {
 			reply:  `{"jsonrpc":"1.0","result":0,"error":null,"id":1}`,
 		},
 		{
-			// No chain client is configured, so a method passed through to pearld reports that.
-			name:   "passthrough method",
+			// Wallet RPC never forwards node methods.
+			name:   "node method",
 			auth:   basicAuth("user", "pass"),
 			body:   `{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[0]}`,
 			status: http.StatusOK,

@@ -406,7 +406,7 @@ func hashStrings(hashes []chainhash.Hash) []string {
 // getInfo reports the wallet's verified height. Node fields retain their zero values.
 func getInfo(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	info := &btcjson.InfoWalletResult{
-		Blocks: w.Manager.SyncedTo().Height, TestNet: w.ChainParams().Net == wire.TestNet,
+		Blocks: w.Manager.SyncedTo().Height, TestNet: w.ChainParams().Net == wire.TestNet || w.ChainParams().Net == wire.TestNet2,
 	}
 	bal, err := w.CalculateBalance(1)
 	if err != nil {
@@ -461,12 +461,8 @@ func getAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	return acctName, nil
 }
 
-// getAccountAddress handles a getaccountaddress by returning the most
-// recently-created chained address that has not yet been used (does not yet
-// appear in the blockchain, or any tx that has arrived in the pearld mempool).
-// If the most recently-requested address has been used, a new address (the
-// next chained address in the keypool) is used.  This can fail if the keypool
-// runs out (and will return btcjson.ErrRPCWalletKeypoolRanOut if that happens).
+// getAccountAddress reuses the latest external address until the wallet
+// records a payment to it. SPV does not monitor the mempool.
 func getAccountAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.GetAccountAddressCmd)
 
@@ -632,8 +628,7 @@ var loadHelp = sync.OnceValues(func() (walletHelp, error) {
 	return walletHelp{texts: texts, usages: usages}, err
 })
 
-// help handles the help request by returning one line usage of all available methods, or full help for a specific
-// method. It answers from the wallet's own help on every chain backend: pearld's methods are described by pearld.
+// help lists wallet methods or describes a single method.
 func help(icmd interface{}, _ *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.HelpCmd)
 
@@ -936,17 +931,14 @@ func isNilOrEmpty(s *string) bool {
 	return s == nil || *s == ""
 }
 
-// validateAndConvertFeeRate validates the fee rate is non-negative and converts it to grains.
-func validateAndConvertFeeRate(feeRatePerKbBTC float64) (btcutil.Amount, error) {
-	if feeRatePerKbBTC < 0 {
+// validateAndConvertFeeRate converts legacy PRL rates to grains per 1,000 vB.
+func validateAndConvertFeeRate(rate float64) (btcutil.Amount, error) {
+	feeRate, err := btcutil.NewAmount(rate)
+	if err != nil || feeRate < txrules.DefaultRelayFeePerKb {
 		return 0, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInvalidParameter,
-			Message: "FeeRatePerKb must be non-negative",
+			Message: fmt.Sprintf("FeeRatePerKb must be at least %.8f PRL per 1,000 virtual bytes", txrules.DefaultRelayFeePerKb.ToPRL()),
 		}
-	}
-	feeRate, err := btcutil.NewAmount(feeRatePerKbBTC)
-	if err != nil {
-		return 0, err
 	}
 	return feeRate, nil
 }

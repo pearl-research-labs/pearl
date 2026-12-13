@@ -17,8 +17,8 @@ var helpDescs = map[string]string{
 	"getaccount--result0":  "The name of the account that 'address' belongs to",
 
 	// GetAccountAddressCmd help.
-	"getaccountaddress--synopsis": "DEPRECATED -- Returns the most recent external payment address for an account that has not been seen publicly.\n" +
-		"A new address is generated for the account if the most recently generated address has been seen on the blockchain or in mempool.",
+	"getaccountaddress--synopsis": "DEPRECATED -- Returns the latest external address for the account.\n" +
+		"A new address is generated if the wallet has recorded a payment to that address. Incoming payments are normally detected when mined.",
 	"getaccountaddress-account":  "The account of the returned address",
 	"getaccountaddress--result0": "The unused address for 'account'",
 
@@ -45,7 +45,7 @@ var helpDescs = map[string]string{
 	"getblockcount--result0":  "The blockchain height of the most recent synced-to block",
 
 	// GetInfoCmd help.
-	"getinfo--synopsis": "Returns a JSON object containing various state info.",
+	"getinfo--synopsis": "Returns wallet information. Node-only fields are empty or zero. Use getsyncprogress for live peer information.",
 
 	// InfoWalletResult help.
 	"infowalletresult-version":         "The version of the server",
@@ -58,7 +58,7 @@ var helpDescs = map[string]string{
 	"infowalletresult-testnet":         "Whether or not server is using testnet",
 	"infowalletresult-relayfee":        "The minimum relay fee for non-free transactions in PRL/KB",
 	"infowalletresult-errors":          "Any current errors",
-	"infowalletresult-paytxfee":        "The increment used each time more fee is required for an authored transaction",
+	"infowalletresult-paytxfee":        "The default minimum relay rate in grains per 1,000 virtual bytes",
 	"infowalletresult-balance":         "The balance of all accounts calculated with one block confirmation",
 	"infowalletresult-walletversion":   "The version of the address manager database",
 	"infowalletresult-unlocked_until":  "Unset",
@@ -118,7 +118,7 @@ var helpDescs = map[string]string{
 	"gettransactiondetailsresult-address":           "The output address, if known",
 	"gettransactiondetailsresult-category":          `The kind of detail: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "receive" for all other received outputs`,
 	"gettransactiondetailsresult-amount":            "The output amount in PRL, negative for sends",
-	"gettransactiondetailsresult-fee":               "The total transaction fee in PRL, repeated on each send as a negative amount or zero if unknown",
+	"gettransactiondetailsresult-fee":               "The transaction fee in PRL on the first send entry only, negative or zero if unknown",
 	"gettransactiondetailsresult-vout":              "The transaction output index",
 	"gettransactiondetailsresult-involveswatchonly": "Unset",
 
@@ -155,7 +155,7 @@ var helpDescs = map[string]string{
 	"listtransactionsresult-address":            "Payment address for a transaction output",
 	"listtransactionsresult-category":           `The kind of transaction: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "receive" for all other received outputs.  Note: A single output may be included multiple times under different categories`,
 	"listtransactionsresult-amount":             "The output amount in PRL, negative for sends",
-	"listtransactionsresult-fee":                "The total transaction fee in PRL, repeated on each send as a negative amount or zero if unknown",
+	"listtransactionsresult-fee":                "The transaction fee in PRL on the first send entry only, negative or zero if unknown",
 	"listtransactionsresult-confirmations":      "The number of block confirmations of the transaction",
 	"listtransactionsresult-generated":          "Whether the transaction output is a coinbase output",
 	"listtransactionsresult-blockhash":          "The hash of the containing block, omitted for pending transactions",
@@ -197,7 +197,7 @@ var helpDescs = map[string]string{
 	"listunspentresult-redeemScript":  "Unset",
 	"listunspentresult-amount":        "The amount of the output valued in PRL",
 	"listunspentresult-confirmations": "The number of block confirmations of the transaction",
-	"listunspentresult-spendable":     "Whether the wallet holds the key to spend the output (true for every taproot output the wallet lists)",
+	"listunspentresult-spendable":     "Whether this output is eligible for selection at the requested confirmation depth",
 
 	// LockUnspentCmd help.
 	"lockunspent--synopsis": "Locks or unlocks an unspent output.\n" +
@@ -214,7 +214,7 @@ var helpDescs = map[string]string{
 	"sendfrom-fromaccount":  "Account to pick unspent outputs from",
 	"sendfrom-toaddress":    "Address to pay",
 	"sendfrom-amount":       "Amount to send to the payment address valued in PRL",
-	"sendfrom-feerateperkb": "Fee rate in PRL per kilobyte for the transaction",
+	"sendfrom-feerateperkb": "Fee rate in PRL per 1,000 virtual bytes (minimum 0.00001)",
 	"sendfrom-minconf":      "Minimum number of block confirmations required before a transaction output is eligible to be spent",
 	"sendfrom-comment":      "Unused",
 	"sendfrom-commentto":    "Unused",
@@ -224,7 +224,7 @@ var helpDescs = map[string]string{
 	"getpaymentquote-account":                  "Account to spend from",
 	"getpaymentquote-address":                  "Recipient address",
 	"getpaymentquote-amount":                   "Amount in grains, zero for Max",
-	"getpaymentquote-feerate":                  "Grains per 1,000 virtual bytes",
+	"getpaymentquote-feerate":                  "Grains per 1,000 virtual bytes (minimum 1,000)",
 	"getpaymentquote-minconf":                  "Minimum confirmations. Zero allows verified pending change.",
 	"getpaymentquote-max":                      "Pay the maximum after fees",
 	"getpaymentquote--result0":                 "",
@@ -268,7 +268,7 @@ var helpDescs = map[string]string{
 	"sendmany-amounts--desc":  "JSON object using payment addresses as keys and output amounts valued in PRL to send to each address",
 	"sendmany-amounts--key":   "Address to pay",
 	"sendmany-amounts--value": "Amount to send to the payment address valued in PRL",
-	"sendmany-feerateperkb":   "Fee rate in PRL per kilobyte for the transaction",
+	"sendmany-feerateperkb":   "Fee rate in PRL per 1,000 virtual bytes (minimum 0.00001)",
 	"sendmany-minconf":        "Minimum number of block confirmations required before a transaction output is eligible to be spent",
 	"sendmany-comment":        "Unused",
 	"sendmany--result0":       "The transaction hash of the sent transaction",
@@ -279,7 +279,7 @@ var helpDescs = map[string]string{
 		"A change output is automatically included to send extra output value back to the original account.",
 	"sendtoaddress-address":      "Address to pay",
 	"sendtoaddress-amount":       "Amount to send to the payment address valued in PRL",
-	"sendtoaddress-feerateperkb": "Fee rate in PRL per kilobyte for the transaction",
+	"sendtoaddress-feerateperkb": "Fee rate in PRL per 1,000 virtual bytes (minimum 0.00001)",
 	"sendtoaddress-comment":      "Unused",
 	"sendtoaddress-commentto":    "Unused",
 	"sendtoaddress--result0":     "The transaction hash of the sent transaction",

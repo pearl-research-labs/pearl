@@ -224,10 +224,6 @@ func (s *Server) postClientRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// First check whether wallet has a handler for this request's method.
-	// If unfound, the request is sent to the chain server for further
-	// processing.  While checking the methods, disallow authenticate
-	// requests, as they are invalid for HTTP POST clients.
 	var req btcjson.Request
 	err = json.Unmarshal(rpcRequest, &req)
 	if err != nil {

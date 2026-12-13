@@ -33,11 +33,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// pearldRejection is an error the pearld backend returns from a send as pearld's own *btcjson.RPCError, with
-// pearld's code. The wallet's RPC must still answer with its own code.
-var pearldRejection = &btcjson.RPCError{
-	Code:    btcjson.ErrRPCTxRejected,
-	Message: "TX rejected: output already spent in mempool: output=" + chainhash.Hash{1}.String() + ":0",
+func TestSendRate(t *testing.T) {
+	for _, rate := range []float64{-1, 0, 0.00000999, math.Inf(1)} {
+		_, err := validateAndConvertFeeRate(rate)
+		require.Error(t, err)
+		assert.Equal(t, btcjson.ErrRPCInvalidParameter, jsonError(err).Code)
+	}
+	rate, err := validateAndConvertFeeRate(0.00001)
+	require.NoError(t, err)
+	assert.Equal(t, txrules.DefaultRelayFeePerKb, rate)
 }
 
 func TestSendTxError(t *testing.T) {
@@ -51,9 +55,6 @@ func TestSendTxError(t *testing.T) {
 		{"wrapped preflight", wrapped, btcjson.ErrRPCClientNotConnected},
 		{"text lookalike", errors.New("peer says not relayed"), btcjson.ErrRPCInternal.Code},
 		{"other", errors.New("db closed"), btcjson.ErrRPCInternal.Code},
-		{"pearld rejection", pearldRejection, btcjson.ErrRPCInternal.Code},
-		{"wrapped pearld rejection", fmt.Errorf("%w: %w", chain.ErrTxAlreadyInMempool, pearldRejection),
-			btcjson.ErrRPCInternal.Code},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			rpcErr := jsonError(sendTxError(tt.err))
@@ -96,12 +97,6 @@ func TestPendingTxError(t *testing.T) {
 			err:      errors.New("db closed"),
 			wantCode: btcjson.ErrRPCInternal.Code,
 			wantMsg:  "db closed",
-		},
-		{
-			name:     "pearld rejection",
-			err:      pearldRejection,
-			wantCode: btcjson.ErrRPCInternal.Code,
-			wantMsg:  pearldRejection.Error(),
 		},
 		{
 			name:     "spv rejection",
@@ -275,15 +270,14 @@ func callHandler(t *testing.T, w *wallet.Wallet, method string,
 	return lazyApplyHandler(request, w)()
 }
 
-// TestGetInfoWithoutChainRPC pins that getinfo answers from the wallet when it has no pearld chain client, leaving
-// the node fields zero.
-func TestGetInfoWithoutChainRPC(t *testing.T) {
+// Node-only fields stay empty even with a live SPV client.
+func TestGetInfoWalletFields(t *testing.T) {
 	networks := []struct {
 		params  *chaincfg.Params
 		testnet bool
 	}{
 		{&chaincfg.TestNetParams, true},
-		{&chaincfg.TestNet2Params, false},
+		{&chaincfg.TestNet2Params, true},
 		{&chaincfg.MainNetParams, false},
 	}
 	backends := []struct {
@@ -317,9 +311,7 @@ func TestGetInfoWithoutChainRPC(t *testing.T) {
 	}
 }
 
-// TestListSinceBlockWithAnyChainClient pins that listsinceblock answers from the wallet's stored block hashes with
-// every chain backend, and that a pearld client which cannot answer only turns a block the wallet does not store into
-// Block not found.
+// Stored block hashes remain usable offline.
 func TestListSinceBlockWithAnyChainClient(t *testing.T) {
 	backends := []struct {
 		name        string
@@ -389,11 +381,11 @@ func TestSendFromWithAnyChainClient(t *testing.T) {
 			Message: "wallet is not connected to a chain backend",
 		}
 
-		resp, rpcErr := callHandler(t, w, "sendfrom", defaultAccountName, addr.EncodeAddress(), 1, 0)
+		resp, rpcErr := callHandler(t, w, "sendfrom", defaultAccountName, addr.EncodeAddress(), 1, 0.00001)
 		require.Nil(t, resp)
 		require.Equal(t, want, rpcErr)
 
-		resp, rpcErr = callHandler(t, w, "sendmany", defaultAccountName, map[string]float64{addr.EncodeAddress(): 1}, 0)
+		resp, rpcErr = callHandler(t, w, "sendmany", defaultAccountName, map[string]float64{addr.EncodeAddress(): 1}, 0.00001)
 		require.Nil(t, resp)
 		require.Equal(t, want, rpcErr)
 	})
