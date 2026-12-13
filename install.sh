@@ -358,7 +358,7 @@ write_config() {
 ; Default mainnet configuration for pearld.
 ; RPC is bound to localhost only. TLS remains enabled by default.
 ; P2P still listens on all interfaces so the node can sync with the network.
-; txindex helps prlctl / explorers; oyster defaults to SPV and does not require it.
+; txindex helps prlctl and explorers. Oyster uses P2P and does not require it.
 
 rpcuser=${RPC_USER}
 rpcpass=${RPC_PASS}
@@ -462,6 +462,25 @@ install_default_configs() {
 
 	for name in $CONFIGS; do
 		dest=$(config_path "$name")
+		# Even a wallet file without credentials can restrict peer selection.
+		if [ "$name" = oyster ] && [ -f "$dest" ]; then
+			info "kept existing config -> ${dest}"
+			if ! config_has_secrets "$name" "$dest"; then
+				info "check username and password in oyster.conf or supply wallet RPC credentials at launch"
+			fi
+			obsolete=$(awk -F= 'NF >= 2 {
+				key = tolower($1)
+				gsub(/[[:space:]]/, "", key)
+				if (key ~ /^(usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls)$/) {
+					print key
+					exit
+				}
+			}' "$dest")
+			if [ -n "$obsolete" ]; then
+				info "P2P-only Oyster rejects $obsolete. Remove obsolete settings and use connect=host:port for exclusive P2P."
+			fi
+			continue
+		fi
 		if config_has_secrets "$name" "$dest"; then
 			info "kept existing config -> ${dest}"
 			continue
@@ -472,7 +491,7 @@ install_default_configs() {
 	done
 
 	if [ "$created" -eq 1 ]; then
-		info "RPC username/password were auto-generated; no -u/-P flags needed"
+		info "New config files include RPC credentials"
 	fi
 }
 
@@ -486,15 +505,15 @@ Binaries:
   ${BIN_DIR}/prlctl
   ${BIN_DIR}/oyster$([ -f "${BIN_DIR}/oystercli" ] && printf '\n  %s' "${BIN_DIR}/oystercli")
 
-Configs (OS default locations, shared RPC credentials):
+Configs (OS default locations):
   $(config_path pearld)
   $(config_path oyster)
   $(config_path prlctl)
 
-Next steps (no -u/-P/-C needed):
+First run with default settings:
   pearld
   oyster --create
-  oyster                 # SPV sync by default
+  oyster                 # P2P sync with automatic peer discovery
   prlctl getinfo
   prlctl --wallet getinfo$([ -f "${BIN_DIR}/oystercli" ] && printf '\n  %s' 'oystercli              # interactive wallet UI')
 EOF

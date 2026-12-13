@@ -127,7 +127,7 @@ function Get-ConfigBody([string]$Name) {
 ; Default mainnet configuration for pearld.
 ; RPC is bound to localhost only. TLS remains enabled by default.
 ; P2P still listens on all interfaces so the node can sync with the network.
-; txindex helps prlctl / explorers; oyster defaults to SPV and does not require it.
+; txindex helps prlctl and explorers. Oyster uses P2P and does not require it.
 
 rpcuser=$RpcUser
 rpcpass=$RpcPass
@@ -303,6 +303,20 @@ Examples:
 	$created = $false
 	foreach ($name in @('pearld', 'oyster', 'prlctl')) {
 		$dest = Get-AppConfigPath $name
+		# Even a wallet file without credentials can restrict peer selection.
+		if ($name -eq 'oyster' -and (Test-Path -LiteralPath $dest -PathType Leaf)) {
+			Write-InstallLog "kept existing config -> $dest"
+			if (-not (Test-ConfigHasSecrets $name $dest)) {
+				Write-InstallLog 'check username and password in oyster.conf or supply wallet RPC credentials at launch'
+			}
+			foreach ($line in Get-Content -LiteralPath $dest) {
+				if ($line -match '^\s*(usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls)\s*=') {
+					Write-InstallLog "P2P-only Oyster rejects $($Matches[1]). Remove obsolete settings and use connect=host:port for exclusive P2P."
+					break
+				}
+			}
+			continue
+		}
 		if (Test-ConfigHasSecrets $name $dest) {
 			Write-InstallLog "kept existing config -> $dest"
 			continue
@@ -312,7 +326,7 @@ Examples:
 		$created = $true
 	}
 	if ($created) {
-		Write-InstallLog 'RPC username/password were auto-generated; no -u/-P flags needed'
+		Write-InstallLog 'New config files include RPC credentials'
 	}
 
 	$installedBins = $Binaries + ($OptionalBinaries | Where-Object { Test-Path -LiteralPath (Join-Path $BinDir "$_.exe") })
@@ -329,13 +343,13 @@ pearl-install: done ($Version)
 Binaries:
 $binLines
 
-Configs (OS default locations, shared RPC credentials):
+Configs (OS default locations):
 $configLines
 
-Next steps (no -u/-P/-C needed):
+First run with default settings:
   pearld
   oyster --create
-  oyster                 # SPV sync by default
+  oyster                 # P2P sync with automatic peer discovery
   prlctl getinfo
   prlctl --wallet getinfo$oystercliLine
 "@ | Write-Host
