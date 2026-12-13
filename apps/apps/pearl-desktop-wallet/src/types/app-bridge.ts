@@ -111,7 +111,7 @@ interface ManagerApi {
 
   create: (options: {name: string; password: string}) => Promise<{seed: string}>;
 
-  import: (options: {name: string; seed: string; password?: string}) => Promise<{name: string}>;
+  import: (options: {name: string; seed: string; password?: string; accountCount?: number}) => Promise<{name: string}>;
 
   getExistingWallets: () => Promise<{
     walletNames: string[];

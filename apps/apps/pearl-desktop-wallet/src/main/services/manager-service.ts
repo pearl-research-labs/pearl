@@ -197,12 +197,12 @@ class ManagerService implements ManagerApi {
     return { seed: result.seed };
   }
 
-  async import({ name, seed, password }: { name: string; seed: string; password?: string }) {
+  async import({ name, seed, password, accountCount = 1 }: Parameters<ManagerApi['import']>[0]) {
     if (!seed?.trim()) {
       throw new Error('Seed phrase is required');
     }
     const wallet = await this.loadWallet(name, 'create');
-    const result = await wallet.importWalletFromSeed(seed, password);
+    const result = await wallet.importWalletFromSeed(seed, password, accountCount);
     if (!result.success) {
       throw new Error(result.error);
     }

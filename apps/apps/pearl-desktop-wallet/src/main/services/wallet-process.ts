@@ -142,13 +142,14 @@ class WalletProcess {
     return this.runSetupProcess(passphrase);
   }
 
-  importWalletFromSeed(seed: string, passphrase?: string) {
-    return this.runSetupProcess(passphrase, seed);
+  importWalletFromSeed(seed: string, passphrase?: string, accountCount = 1) {
+    return this.runSetupProcess(passphrase, seed, accountCount);
   }
 
   private async runSetupProcess(
     passphrase: string = 'walletpass',
-    seed?: string
+    seed?: string,
+    accountCount = 1
   ): Promise<{ success: true; message: string; seed?: string } | { success: false; error: string }> {
     const binaryPath = this.getBinaryPath();
 
@@ -166,8 +167,12 @@ class WalletProcess {
       if (isImport && !seed.trim()) {
         return { success: false, error: 'A seed phrase is required to import a wallet' };
       }
+      if (!Number.isSafeInteger(accountCount) || accountCount < 1 || accountCount > 2147483647) {
+        return { success: false, error: 'Enter a positive account count including the default account' };
+      }
       const walletConfig = {
         seed,
+        AccountCount: isImport ? accountCount : undefined,
         privatepassphrase: passphrase,
         // Older bundled daemons assume today if the birthday is omitted.
         bday: isImport ? '0' : undefined,

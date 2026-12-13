@@ -15,6 +15,7 @@ type ImportStep = 'seed-input' | 'passphrase-setup';
 export default function ImportAccount() {
   const [step, setStep] = useState<ImportStep>('seed-input');
   const [seed, setSeed] = useState('');
+  const [accountCount, setAccountCount] = useState('1');
   const [normalizedSeed, setNormalizedSeed] = useState('');
   const [walletName, setWalletName] = useState('');
   const [passphrase, setPassphrase] = useState('');
@@ -57,9 +58,7 @@ export default function ImportAccount() {
         if (!isValidFilename(trimmedName)) {
           setWalletNameError('Invalid wallet name');
         } else if (existingWallets.map(wallet => wallet.toLowerCase()).includes(trimmedName.toLowerCase())) {
-          setWalletNameError(
-            `A wallet named "${trimmedName}" already exists. Please choose a different name.`
-          );
+          setWalletNameError(`A wallet named "${trimmedName}" already exists. Please choose a different name.`);
         } else {
           setWalletNameError(null);
         }
@@ -73,6 +72,10 @@ export default function ImportAccount() {
   }, [walletName, existingWallets]);
 
   const handleSeedSubmit = async () => {
+    if (!/^\d+$/.test(accountCount) || Number(accountCount) < 1 || Number(accountCount) > 2147483647) {
+      setError('Enter a positive account count including the default account.');
+      return;
+    }
     if (!walletName.trim()) {
       setError('Please enter a wallet name');
       return;
@@ -128,6 +131,7 @@ export default function ImportAccount() {
       await window.appBridge.manager.import({
         name,
         seed: normalizedSeed || seed.trim(),
+        accountCount: Number(accountCount),
         password: passphrase,
       });
     } catch (error) {
@@ -156,16 +160,13 @@ export default function ImportAccount() {
           <div className="mx-auto flex w-full max-w-md flex-shrink-0 flex-col items-center py-4 sm:py-8">
             {/* Add top spacing for small screens */}
             <div className="h-4 flex-shrink-0 sm:h-8"></div>
-            <div className="bg-brand-green mb-6 rounded-2xl p-4">
+            <div className="mb-6 rounded-2xl bg-brand-green p-4">
               <KeyRound className="h-10 w-10" />
             </div>
 
-            <h2 className="mb-2 text-center text-xl font-bold text-gray-900 sm:text-2xl">
-              Enter Your recovery phrase
-            </h2>
+            <h2 className="mb-2 text-center text-xl font-bold text-gray-900 sm:text-2xl">Enter Your recovery phrase</h2>
             <p className="mb-6 text-center text-sm text-gray-600 sm:mb-8 sm:text-base">
-              Enter your 12- or 24-word BIP39 mnemonic (15/18/21 also supported), or a hex seed,
-              to restore your wallet
+              Enter your 12- or 24-word BIP39 mnemonic (15/18/21 also supported), or a hex seed, to restore your wallet
             </p>
 
             <div className="w-full space-y-4">
@@ -179,10 +180,9 @@ export default function ImportAccount() {
                     placeholder="My Pearl Wallet"
                     value={walletName}
                     onChange={e => setWalletName(e.target.value)}
-                    className={`focus:border-brand-green focus:ring-brand-green/20 mt-2 border-gray-300 bg-white text-gray-900 placeholder-gray-400 shadow-sm focus:ring-2 ${walletNameError
-                      ? 'border-red-500 focus:border-red-500 focus:ring-red-500/20'
-                      : ''
-                      }`}
+                    className={`mt-2 border-gray-300 bg-white text-gray-900 placeholder-gray-400 shadow-sm focus:border-brand-green focus:ring-2 focus:ring-brand-green/20 ${
+                      walletNameError ? 'border-red-500 focus:border-red-500 focus:ring-red-500/20' : ''
+                    }`}
                   />
                   {isCheckingWalletName && (
                     <div className="absolute right-3 top-1/2 -translate-y-1/2">
@@ -209,9 +209,28 @@ export default function ImportAccount() {
                   placeholder="Enter your recovery phrase here..."
                   value={seed}
                   onChange={e => setSeed(e.target.value)}
-                  className="focus:border-brand-green focus:ring-brand-green/20 mt-2 h-32 w-full resize-none rounded-lg border border-gray-300 bg-white p-3 text-gray-900 placeholder-gray-400 shadow-sm focus:outline-none focus:ring-2"
+                  className="mt-2 h-32 w-full resize-none rounded-lg border border-gray-300 bg-white p-3 text-gray-900 placeholder-gray-400 shadow-sm focus:border-brand-green focus:outline-none focus:ring-2 focus:ring-brand-green/20"
                   rows={4}
                 />
+              </div>
+
+              <div>
+                <Label htmlFor="account-count" className="text-gray-900">
+                  Accounts to restore
+                </Label>
+                <input
+                  id="account-count"
+                  className="mt-2 w-full rounded-lg border border-gray-300 bg-white p-3 text-gray-900"
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={accountCount}
+                  onChange={event => setAccountCount(event.target.value)}
+                />
+                <p className="mt-1 text-xs text-gray-600">
+                  Include the default account. Additional accounts are named account-1, account-2 and so on. Use
+                  oystercli to manage them.
+                </p>
               </div>
 
               {error && <div className="text-center text-sm text-red-400">{error}</div>}
@@ -219,9 +238,7 @@ export default function ImportAccount() {
               <Button
                 onClick={handleSeedSubmit}
                 className="h-12 w-full"
-                disabled={
-                  !seed.trim() || !walletName.trim() || !!walletNameError || isCheckingWalletName
-                }
+                disabled={!seed.trim() || !walletName.trim() || !!walletNameError || isCheckingWalletName}
               >
                 {isCheckingWalletName ? 'Checking wallet name...' : 'Continue'}
               </Button>
@@ -241,9 +258,7 @@ export default function ImportAccount() {
               <Lock className="h-10 w-10 text-white" />
             </div>
 
-            <h2 className="mb-2 text-center text-xl font-bold sm:text-2xl">
-              Set Wallet Passphrase
-            </h2>
+            <h2 className="mb-2 text-center text-xl font-bold sm:text-2xl">Set Wallet Passphrase</h2>
             <p className="mb-6 text-center text-sm text-gray-600 sm:mb-8 sm:text-base">
               Create a secure passphrase to encrypt and protect your wallet
             </p>
@@ -260,7 +275,7 @@ export default function ImportAccount() {
                     placeholder="Enter a secure passphrase..."
                     value={passphrase}
                     onChange={e => setPassphrase(e.target.value)}
-                    className="focus:border-brand-green focus:ring-brand-green/20 mt-2 border-gray-300 bg-white pr-12 text-gray-900 placeholder-gray-400 shadow-sm focus:ring-2"
+                    className="mt-2 border-gray-300 bg-white pr-12 text-gray-900 placeholder-gray-400 shadow-sm focus:border-brand-green focus:ring-2 focus:ring-brand-green/20"
                   />
                   <button
                     type="button"
@@ -288,18 +303,14 @@ export default function ImportAccount() {
                     placeholder="Confirm your passphrase..."
                     value={confirmPassphrase}
                     onChange={e => setConfirmPassphrase(e.target.value)}
-                    className="focus:border-brand-green focus:ring-brand-green/20 mt-2 border-gray-300 bg-white pr-12 text-gray-900 placeholder-gray-400 shadow-sm focus:ring-2"
+                    className="mt-2 border-gray-300 bg-white pr-12 text-gray-900 placeholder-gray-400 shadow-sm focus:border-brand-green focus:ring-2 focus:ring-brand-green/20"
                   />
                   <button
                     type="button"
                     onClick={() => setShowConfirmPassphrase(!showConfirmPassphrase)}
                     className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-gray-500 transition-colors hover:text-gray-700"
                   >
-                    {showConfirmPassphrase ? (
-                      <EyeOff className="h-5 w-5" />
-                    ) : (
-                      <Eye className="h-5 w-5" />
-                    )}
+                    {showConfirmPassphrase ? <EyeOff className="h-5 w-5" /> : <Eye className="h-5 w-5" />}
                   </button>
                 </div>
               </div>
@@ -333,8 +344,8 @@ export default function ImportAccount() {
 
             <div className="mt-6 rounded-lg border border-amber-300 bg-amber-50 p-4 shadow-sm">
               <p className="text-center text-sm text-amber-800">
-                <strong>Important:</strong> Remember this passphrase! You'll need it to unlock your
-                wallet and make transactions.
+                <strong>Important:</strong> Remember this passphrase! You'll need it to unlock your wallet and make
+                transactions.
               </p>
             </div>
 
@@ -352,25 +363,16 @@ export default function ImportAccount() {
     <div className="flex h-full w-full flex-col overflow-hidden bg-transparent text-gray-900">
       {/* Header */}
       <div className="flex flex-shrink-0 items-center gap-4 px-4 py-4 sm:px-8 sm:py-6">
-        <Button
-          variant="ghost"
-          size="sm"
-          asChild
-          className="text-gray-700 hover:bg-gray-100 hover:text-gray-900"
-        >
+        <Button variant="ghost" size="sm" asChild className="text-gray-700 hover:bg-gray-100 hover:text-gray-900">
           <Link to="/">
             <ArrowLeft className="h-4 w-4" />
           </Link>
         </Button>
-        <h1 className="text-xl font-semibold">
-          {step === 'seed-input' ? 'Import Wallet' : 'Set Passphrase'}
-        </h1>
+        <h1 className="text-xl font-semibold">{step === 'seed-input' ? 'Import Wallet' : 'Set Passphrase'}</h1>
       </div>
 
       {/* Main Content with Scroll */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-4 sm:px-8 sm:pb-8">
-        {renderStep()}
-      </div>
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-4 sm:px-8 sm:pb-8">{renderStep()}</div>
     </div>
   );
 }

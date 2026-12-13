@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,11 +32,12 @@ func createWalletWizard(cfg *config) error {
 		modeImport = "import"
 	)
 	var (
-		mode       = modeNew
-		seedInput  string
-		birthday   string
-		passphrase string
-		repeated   string
+		mode         = modeNew
+		seedInput    string
+		birthday     string
+		accountCount string
+		passphrase   string
+		repeated     string
 	)
 	// Sequential forms: accessible mode prompts every group of a form even
 	// when hidden, so the import-only questions live in their own form.
@@ -65,6 +67,18 @@ func createWalletWizard(cfg *config) error {
 				Placeholder("2026-05-01").
 				Validate(validateBirthday).
 				Value(&birthday),
+			huh.NewInput().Title("Accounts to recover").
+				Description("Include the default account. Leave empty for one. Additional accounts are named account-1, account-2 and so on.").
+				Placeholder("1").Validate(func(value string) error {
+				if strings.TrimSpace(value) == "" {
+					return nil
+				}
+				n, err := strconv.ParseUint(strings.TrimSpace(value), 10, 31)
+				if err != nil || n == 0 {
+					return fmt.Errorf("enter a positive account count")
+				}
+				return nil
+			}).Value(&accountCount),
 		)))
 		if err != nil || !submitted {
 			return err
@@ -93,9 +107,16 @@ func createWalletWizard(cfg *config) error {
 		return err
 	}
 
-	setup := map[string]string{"PrivatePassphrase": passphrase}
+	setup := map[string]any{"PrivatePassphrase": passphrase}
 	if mode == modeImport {
 		setup["Seed"] = strings.TrimSpace(seedInput)
+		if text := strings.TrimSpace(accountCount); text != "" {
+			count, err := strconv.ParseUint(text, 10, 31)
+			if err != nil {
+				return err
+			}
+			setup["AccountCount"] = count
+		}
 		setup["Bday"] = fmt.Sprintf("%d", importBirthday(cfg, birthday).Unix())
 	}
 
@@ -123,7 +144,7 @@ func createWalletWizard(cfg *config) error {
 
 // runOysterCreate writes the wallet-setup JSON to a private temp file, runs
 // the daemon in --createfromfile mode, and extracts the seed it prints.
-func runOysterCreate(cfg *config, binPath string, setup map[string]string) (string, error) {
+func runOysterCreate(cfg *config, binPath string, setup map[string]any) (string, error) {
 	// The setup blob carries the private passphrase and seed, and
 	// oyster --createfromfile only accepts a file path. Put it in a
 	// private 0700 directory (so other users cannot even observe the
