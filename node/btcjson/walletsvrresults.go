@@ -155,6 +155,8 @@ type GetTransactionResult struct {
 	TimeReceived    int64                         `json:"timereceived"`
 	Details         []GetTransactionDetailsResult `json:"details"`
 	Hex             string                        `json:"hex"`
+	Ancestors       []string                      `json:"ancestors,omitempty"`
+	Descendants     []string                      `json:"descendants,omitempty"`
 }
 
 type ScanningOrFalse struct {
@@ -365,6 +367,7 @@ type RemoveTransactionResult struct {
 type RebroadcastTransactionResult struct {
 	// Announced lists the hashes a peer requested, pending ancestors first and the requested transaction last.
 	Announced []string `json:"announced"`
+	Warning   string   `json:"warning,omitempty"`
 }
 
 // BalanceDetailsResult models the details data from the `getbalances` command.

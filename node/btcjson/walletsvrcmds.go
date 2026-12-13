@@ -316,6 +316,7 @@ func NewGetReceivedByAddressCmd(address string, minConf *int) *GetReceivedByAddr
 type GetTransactionCmd struct {
 	Txid             string
 	IncludeWatchOnly *bool `jsonrpcdefault:"false"`
+	Dependencies     *bool
 }
 
 // NewGetTransactionCmd returns a new instance which can be used to issue a
@@ -1110,7 +1111,8 @@ func NewGetSyncProgressCmd() *GetSyncProgressCmd {
 
 // RemoveTransactionCmd defines the removetransaction JSON-RPC command.
 type RemoveTransactionCmd struct {
-	TxID string
+	TxID        string
+	Descendants *[]string
 }
 
 // NewRemoveTransactionCmd returns a new instance which can be used to issue a removetransaction JSON-RPC command.
@@ -1120,7 +1122,8 @@ func NewRemoveTransactionCmd(txID string) *RemoveTransactionCmd {
 
 // RebroadcastTransactionCmd defines the rebroadcasttransaction JSON-RPC command.
 type RebroadcastTransactionCmd struct {
-	TxID string
+	TxID      string
+	Ancestors *[]string
 }
 
 // NewRebroadcastTransactionCmd returns a new instance which can be used to

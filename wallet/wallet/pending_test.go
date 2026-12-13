@@ -43,7 +43,7 @@ func TestRemoveTransaction(t *testing.T) {
 	t.Run("takes pending dependents and frees the inputs", func(t *testing.T) {
 		pc := newPendingChain(t)
 
-		removed, err := pc.w.RemoveTransaction(pc.parent.TxHash())
+		removed, err := pc.w.RemoveTransaction(pc.parent.TxHash(), pc.child.TxHash())
 		require.NoError(t, err)
 		assert.Equal(t, []chainhash.Hash{pc.parent.TxHash(), pc.child.TxHash()}, removed)
 
@@ -71,7 +71,7 @@ func TestRemoveTransaction(t *testing.T) {
 func TestPendingTxOpsRefuseNonPending(t *testing.T) {
 	tests := []struct {
 		name string
-		op   func(*Wallet, chainhash.Hash) ([]chainhash.Hash, error)
+		op   func(*Wallet, chainhash.Hash, ...chainhash.Hash) ([]chainhash.Hash, error)
 	}{
 		{"remove", (*Wallet).RemoveTransaction},
 		{"rebroadcast", (*Wallet).RebroadcastTransaction},
@@ -134,7 +134,7 @@ func TestRebroadcastTransaction(t *testing.T) {
 				return tt.replies[len(sent)-1]
 			}
 
-			announced, err := pc.w.RebroadcastTransaction(pc.child.TxHash())
+			announced, err := pc.w.RebroadcastTransaction(pc.child.TxHash(), pc.parent.TxHash())
 			assert.Equal(t, order[:len(tt.replies)], sent)
 			if tt.wantErr != nil {
 				assert.ErrorIs(t, err, tt.wantErr)
@@ -226,4 +226,39 @@ func TestRebroadcastTransactionBackendErrors(t *testing.T) {
 			assert.Len(t, unmined, 2, "a rebroadcast never removes a pending transaction")
 		})
 	}
+}
+
+func TestPendingReviewChangesAndPartialRelay(t *testing.T) {
+	pc := newPendingChain(t)
+	pc.w.Lock()
+	parent, child := pc.parent.TxHash(), pc.child.TxHash()
+	preview, err := pc.w.TransactionDetails(&parent, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{child.String()}, preview.Descendants)
+	preview, err = pc.w.TransactionDetails(&child, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{parent.String()}, preview.Ancestors)
+	_, err = pc.w.RemoveTransaction(parent)
+	require.ErrorIs(t, err, ErrDependenciesChanged)
+	var sent []chainhash.Hash
+	pc.client.send = func(tx *wire.MsgTx) error {
+		sent = append(sent, tx.WitnessHash())
+		if len(sent) == 2 {
+			return chain.ErrTxNotRelayed
+		}
+		return nil
+	}
+	_, err = pc.w.RebroadcastTransaction(child)
+	require.ErrorIs(t, err, ErrDependenciesChanged)
+	require.Empty(t, sent)
+	announced, err := pc.w.RebroadcastTransaction(child, parent)
+	require.ErrorIs(t, err, chain.ErrTxNotRelayed)
+	require.Equal(t, []chainhash.Hash{parent}, announced)
+	require.Equal(t, []chainhash.Hash{pc.parent.WitnessHash(), pc.child.WitnessHash()}, sent)
+	_, err = pc.w.RemoveTransaction(child)
+	require.NoError(t, err)
+	_, err = pc.w.RemoveTransaction(parent, child)
+	require.ErrorIs(t, err, ErrDependenciesChanged)
+	pending, _ := walletTxState(t, pc.w)
+	require.Len(t, pending, 1)
 }

@@ -84,9 +84,12 @@ var helpDescs = map[string]string{
 	"getreceivedbyaddress--result0":  "The total received amount valued in PRL",
 
 	// GetTransactionCmd help.
-	"gettransaction--synopsis":        "Returns a JSON object with details regarding a transaction relevant to this wallet.",
-	"gettransaction-txid":             "Hash of the transaction to query",
-	"gettransaction-includewatchonly": "Unused",
+	"gettransaction--synopsis":         "Returns a JSON object with details regarding a transaction relevant to this wallet.",
+	"gettransaction-dependencies":      "Include pending ancestor and descendant transaction IDs",
+	"gettransactionresult-ancestors":   "Pending parents to approve for rebroadcast, in relay order",
+	"gettransactionresult-descendants": "Pending payments also removed by local removal",
+	"gettransaction-txid":              "Hash of the transaction to query",
+	"gettransaction-includewatchonly":  "Unused",
 
 	// HelpCmd help.
 	"help--synopsis":   "Returns a list of all commands or help for a specified command.",
@@ -333,15 +336,16 @@ var helpDescs = map[string]string{
 	"getsyncprogress--result0":                   "",
 
 	// RemoveTransactionCmd help.
-	"removetransaction--synopsis": "Forgets an unconfirmed transaction, and every unconfirmed transaction spending from it, so the inputs they used become spendable again.\n" +
-		"The network is not consulted: a peer that already holds the transaction may still mine it, and spending the freed inputs again is then a double-spend attempt. Only remove a transaction you are sure never left this machine or that you intend to replace.",
+	"removetransaction--synopsis":     "Remove a pending payment and its reviewed descendants locally. Peers may still confirm it. Reusing the inputs can lead to duplicate payment.",
+	"removetransaction-descendants":   "Exact descendant IDs shown by gettransaction. Omitting this list approves no descendants.",
 	"removetransaction-txid":          "Hash of the unconfirmed transaction to remove",
 	"removetransactionresult-removed": "Hashes of the removed transactions, the requested one first",
 	"removetransaction--result0":      "",
 
 	// RebroadcastTransactionCmd help.
-	"rebroadcasttransaction--synopsis": "Announces an unconfirmed transaction to the network again, preceded by any of its unconfirmed ancestors in dependency order.\n" +
-		"Under SPV a transaction is announced exactly once when sent and never again automatically; this is the explicit way to try again. Fails with the daemon's not-relayed error when no peer requests it, which is ambiguous by construction: peers that already hold the transaction stay silent. A rejection is reported and the transaction kept; removetransaction drops it.",
+	"rebroadcasttransaction--synopsis":       "Announce the original signed payment once, including approved pending parents first. No request from peers may mean they already hold it. The payment remains pending.",
+	"rebroadcasttransaction-ancestors":       "Exact pending parent IDs shown by gettransaction. Omitting this list approves no parents.",
+	"rebroadcasttransactionresult-warning":   "Reason a partially completed relay stopped",
 	"rebroadcasttransaction-txid":            "Hash of the unconfirmed transaction to announce",
 	"rebroadcasttransactionresult-announced": "Hashes a peer requested, unconfirmed ancestors first and the requested transaction last",
 	"rebroadcasttransaction--result0":        "",

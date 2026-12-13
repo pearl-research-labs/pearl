@@ -16,6 +16,28 @@ import (
 // pending transaction is asked of one that is already mined.
 var ErrTxConfirmed = errors.New("transaction is already confirmed")
 
+// ErrDependenciesChanged requires a fresh preview before a manual action.
+var ErrDependenciesChanged = errors.New("pending dependencies differ from approval, review gettransaction again")
+
+// Pending transactions with independent parents may have more than one
+// valid topological order. Compare the exact set and reject duplicates.
+func approvedIDs(actual, approved []chainhash.Hash) bool {
+	if len(actual) != len(approved) {
+		return false
+	}
+	ids := make(map[chainhash.Hash]bool, len(approved))
+	for _, id := range approved {
+		ids[id] = true
+	}
+	for _, id := range actual {
+		if !ids[id] {
+			return false
+		}
+		delete(ids, id)
+	}
+	return true
+}
+
 var errSubmitting = errors.New("transaction is still being submitted")
 
 // pendingTxDetails loads txHash and rejects anything that is not a pending transaction of this wallet.
@@ -39,7 +61,7 @@ func (w *Wallet) pendingTxDetails(ns walletdb.ReadBucket, txHash chainhash.Hash)
 //
 // The network is not consulted: a peer that already holds the transaction may still mine it, in which case spending the
 // freed inputs again is a double-spend attempt. Callers must have warned the user before calling.
-func (w *Wallet) RemoveTransaction(txHash chainhash.Hash) ([]chainhash.Hash, error) {
+func (w *Wallet) RemoveTransaction(txHash chainhash.Hash, expected ...chainhash.Hash) ([]chainhash.Hash, error) {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
 	if w.submitting[txHash] {
@@ -80,6 +102,9 @@ func (w *Wallet) RemoveTransaction(txHash chainhash.Hash) ([]chainhash.Hash, err
 				removed = append(removed, *hash)
 			}
 		}
+		if !approvedIDs(removed[1:], expected) {
+			return ErrDependenciesChanged
+		}
 		return nil
 	})
 	if err != nil {
@@ -96,13 +121,13 @@ func (w *Wallet) RemoveTransaction(txHash chainhash.Hash) ([]chainhash.Hash, err
 // An ancestor that no peer requests does not stop it, since peers that already hold the ancestor stay silent; any other
 // failure does. It sends through the backend directly to report this attempt's relay result while retaining the
 // existing record. Dropping a pending spend is the user's call via RemoveTransaction.
-func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash) ([]chainhash.Hash, error) {
+func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash, expected ...chainhash.Hash) ([]chainhash.Hash, error) {
 	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return nil, err
 	}
 
-	toAnnounce, err := w.paymentsToRelay(txHash)
+	toAnnounce, err := w.paymentsToRelay(txHash, expected)
 	if err != nil {
 		return nil, err
 	}
@@ -112,15 +137,22 @@ func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash) ([]chainhash.Hash
 			w.finishSubmission(tx.TxHash())
 		}
 	}()
-	announced := make([]chainhash.Hash, 0, len(toAnnounce))
+	var announced []chainhash.Hash
 	for i, tx := range toAnnounce {
-		err := relayTransaction(chainClient, tx)
+		progress, err := chainClient.SyncProgress()
+		if err != nil {
+			return announced, err
+		}
+		if progress.Connections == 0 || progress.RelayPeers == 0 {
+			return announced, fmt.Errorf("%w: no connected relay peer", chain.ErrTxNotRelayed)
+		}
+		err = relayTransaction(chainClient, tx)
 		switch {
 		case err == nil:
 			announced = append(announced, tx.TxHash())
 
 		case !errors.Is(err, chain.ErrTxNotRelayed) || i == len(toAnnounce)-1:
-			return nil, err
+			return announced, err
 		}
 	}
 
@@ -128,7 +160,7 @@ func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash) ([]chainhash.Hash
 }
 
 // paymentsToRelay reserves only the reviewed payment and its pending ancestors.
-func (w *Wallet) paymentsToRelay(id chainhash.Hash) ([]*wire.MsgTx, error) {
+func (w *Wallet) paymentsToRelay(id chainhash.Hash, expected []chainhash.Hash) ([]*wire.MsgTx, error) {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
 	var txs []*wire.MsgTx
@@ -145,6 +177,16 @@ func (w *Wallet) paymentsToRelay(id chainhash.Hash) ([]*wire.MsgTx, error) {
 		return nil, err
 	}
 	txs = unminedAncestry(id, txs)
+	if len(txs) == 0 {
+		return nil, ErrNoTx
+	}
+	var parents []chainhash.Hash
+	for _, p := range txs[:len(txs)-1] {
+		parents = append(parents, p.TxHash())
+	}
+	if !approvedIDs(parents, expected) {
+		return nil, ErrDependenciesChanged
+	}
 	for _, tx := range txs {
 		if w.submitting[tx.TxHash()] {
 			return nil, errSubmitting
@@ -177,4 +219,26 @@ func unminedAncestry(txHash chainhash.Hash, unmined []*wire.MsgTx) []*wire.MsgTx
 	slices.Reverse(ancestry)
 
 	return ancestry
+}
+
+// pendingRelatives reads ancestors and descendants from the same
+// dependency-ordered set as the requested transaction.
+func pendingRelatives(id chainhash.Hash, txs []*wire.MsgTx) (parents, children []string) {
+	for _, tx := range unminedAncestry(id, txs) {
+		if tx.TxHash() != id {
+			parents = append(parents, tx.TxHash().String())
+		}
+	}
+	spends := map[chainhash.Hash]bool{id: true}
+	for _, tx := range txs {
+		for _, in := range tx.TxIn {
+			if spends[in.PreviousOutPoint.Hash] {
+				child := tx.TxHash()
+				spends[child] = true
+				children = append(children, child.String())
+				break
+			}
+		}
+	}
+	return parents, children
 }

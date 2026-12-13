@@ -313,11 +313,29 @@ func pendingTxError(err error) error {
 	switch {
 	case errors.Is(err, wallet.ErrNoTx):
 		return &ErrNoTransactionInfo
-	case errors.Is(err, wallet.ErrTxConfirmed):
+	case errors.Is(err, wallet.ErrTxConfirmed), errors.Is(err, wallet.ErrDependenciesChanged):
 		return InvalidParameterError{err}
 	default:
 		return internalError(err)
 	}
+}
+
+func decodeIDs(ids *[]string) ([]chainhash.Hash, error) {
+	if ids == nil {
+		return nil, nil
+	}
+	hashes := make([]chainhash.Hash, len(*ids))
+	for i, id := range *ids {
+		if len(id) != chainhash.MaxHashStringSize {
+			return nil, InvalidParameterError{errors.New("approval requires full transaction IDs")}
+		}
+		h, err := decodeTxHash(id)
+		if err != nil {
+			return nil, err
+		}
+		hashes[i] = *h
+	}
+	return hashes, nil
 }
 
 // removeTransaction handles a removetransaction request by forgetting a pending transaction and its pending dependents
@@ -330,7 +348,11 @@ func removeTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) 
 		return nil, err
 	}
 
-	removed, err := w.RemoveTransaction(*txHash)
+	expected, err := decodeIDs(cmd.Descendants)
+	if err != nil {
+		return nil, err
+	}
+	removed, err := w.RemoveTransaction(*txHash, expected...)
 	if err != nil {
 		return nil, pendingTxError(err)
 	}
@@ -352,7 +374,14 @@ func rebroadcastTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, er
 		return nil, err
 	}
 
-	announced, err := w.RebroadcastTransaction(*txHash)
+	expected, err := decodeIDs(cmd.Ancestors)
+	if err != nil {
+		return nil, err
+	}
+	announced, err := w.RebroadcastTransaction(*txHash, expected...)
+	if err != nil && len(announced) > 0 {
+		return &btcjson.RebroadcastTransactionResult{Announced: hashStrings(announced), Warning: err.Error()}, nil
+	}
 	if err != nil {
 		return nil, pendingTxError(err)
 	}
@@ -577,7 +606,7 @@ func getTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		return nil, err
 	}
 
-	result, err := w.GetTransaction(txHash)
+	result, err := w.TransactionDetails(txHash, cmd.Dependencies != nil && *cmd.Dependencies)
 	if err != nil {
 		return nil, err
 	}

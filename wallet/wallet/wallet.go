@@ -1506,6 +1506,12 @@ func (w *Wallet) BlockHeight(hash *chainhash.Hash) (int32, error) {
 // GetTransaction reports the wallet's net payment excluding known fees.
 // Read the confirmation height, credits and per-output details together.
 func (w *Wallet) GetTransaction(hash *chainhash.Hash) (*btcjson.GetTransactionResult, error) {
+	return w.TransactionDetails(hash, false)
+}
+
+// TransactionDetails optionally includes IDs to review before manual
+// rebroadcast or removal, read together with the pending transaction.
+func (w *Wallet) TransactionDetails(hash *chainhash.Hash, dependencies bool) (*btcjson.GetTransactionResult, error) {
 	var result *btcjson.GetTransactionResult
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		d, err := w.TxStore.TxDetails(tx.ReadBucket(wtxmgrNamespaceKey), hash)
@@ -1545,6 +1551,12 @@ func (w *Wallet) GetTransaction(hash *chainhash.Hash) (*btcjson.GetTransactionRe
 			result.BlockHash = d.Block.Hash.String()
 			result.BlockTime = d.Block.Time.Unix()
 			result.Confirmations = int64(calcConf(d.Block.Height, height))
+		} else if dependencies {
+			txs, err := w.TxStore.UnminedTxs(tx.ReadBucket(wtxmgrNamespaceKey))
+			if err != nil {
+				return err
+			}
+			result.Ancestors, result.Descendants = pendingRelatives(*hash, txs)
 		}
 		for i, entry := range entries {
 			result.Details[i] = btcjson.GetTransactionDetailsResult{
