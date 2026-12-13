@@ -45,21 +45,11 @@ test('valid value loads that network', () => {
   assert.equal(loadSavedNetwork(file), 'mainnet');
 });
 
-test('malformed JSON falls back to mainnet and logs', () => {
-  for (const data of ['{"network": "testnet"', '', 'null', '"testnet"', '[]']) {
+test('damaged or unknown network cannot silently switch to mainnet', () => {
+  for (const data of ['{', 'null', '{}', '{"network":"testnet2"}', '{"network":true}']) {
     const file = tempFile();
     writeRaw(file, data);
-    errors.length = 0;
-    assert.equal(loadSavedNetwork(file), 'mainnet', `data ${JSON.stringify(data)}`);
-    assert.equal(errors.length, 1, `data ${JSON.stringify(data)}`);
-  }
-});
-
-test('unknown value falls back to mainnet', () => {
-  for (const network of ['testnet2', 'Testnet', 'regtest', '', 1, null, ['testnet'], {}]) {
-    const file = tempFile();
-    writeRaw(file, JSON.stringify({network}));
-    assert.equal(loadSavedNetwork(file), 'mainnet', `network ${JSON.stringify(network)}`);
+    assert.throws(() => loadSavedNetwork(file));
   }
 });
 
@@ -70,4 +60,51 @@ test('save then load round-trips and creates the directory', () => {
 
   saveSelectedNetwork('mainnet', file);
   assert.equal(loadSavedNetwork(file), 'mainnet');
+});
+
+test('private and legacy settings prevent all external calls, changing policy aborts active requests', async () => {
+  const load = loadSource({
+    electron: {app: {getVersion: () => '3.0.0'}},
+    'electron-log': {warn() {}, info() {}},
+  });
+  const settings = load('src/main/config/peer-settings.ts');
+  const {setCurrentNetwork} = load('src/main/config/network-config.ts');
+  const {BlockbookClient} = load('src/main/clients/blockbook-client.ts');
+  const {UpdateService} = load('src/main/services/update-service/update-service.ts');
+  const updater = new UpdateService({owner: 'org', repo: 'project', tagPrefix: 'test-v'});
+  const file = path.join(path.dirname(NETWORK_SETTINGS_FILE), 'peer-settings.json');
+  let requests = 0;
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async () => { requests++; throw new Error('unexpected fetch'); };
+  try {
+    settings.applyPeerPolicy();
+    const signal = settings.externalSignal();
+    assert.ok(signal);
+    settings.setCustomPeer('::1', 44108);
+    settings.applyPeerPolicy();
+    assert.ok(signal.aborted);
+    assert.deepEqual(settings.getCustomPeer(), {address: '::1', port: 44108});
+    updater.notifyWindowFocus();
+    await updater.checkForUpdates({force: true});
+    await assert.rejects(BlockbookClient.estimateFee(1));
+    assert.equal(requests, 0);
+    setCurrentNetwork('testnet');
+    settings.applyPeerPolicy();
+    assert.equal(settings.getCustomPeer(), null);
+    assert.ok(settings.externalSignal());
+    for (const testnet of [{customPeerAddress:'old.node', customPeerPort:44112}, {mode:'exclusive'}, {mode:'other'}]) {
+      writeRaw(file, JSON.stringify({mainnet: {}, testnet}));
+      settings.applyPeerPolicy();
+      assert.equal(settings.externalSignal(), undefined);
+      assert.throws(() => settings.getCustomPeer());
+    }
+    settings.resetToDefaultPeer();
+    settings.applyPeerPolicy();
+    assert.ok(settings.externalSignal());
+    writeRaw(file, '{');
+    assert.throws(() => settings.applyPeerPolicy());
+    assert.equal(settings.externalSignal(), undefined);
+  } finally {
+    globalThis.fetch = oldFetch;
+  }
 });

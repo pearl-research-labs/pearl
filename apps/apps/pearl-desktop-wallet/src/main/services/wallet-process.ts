@@ -127,9 +127,9 @@ class WalletProcess {
       '--noservertls',
     ];
 
-    // Only pass --addpeer when the user has configured a custom peer; otherwise the daemon uses DNS seeding.
     if (this.config.peerAddress && this.config.peerPort) {
-      args.push(`--addpeer=${this.config.peerAddress}:${this.config.peerPort}`);
+      const host = this.config.peerAddress;
+      args.push('--connect=' + (host.includes(':') ? '[' + host + ']' : host) + ':' + this.config.peerPort);
     }
 
     if (networkConfig.walletFlag) {

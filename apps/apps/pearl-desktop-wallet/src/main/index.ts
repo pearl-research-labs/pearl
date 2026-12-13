@@ -1,4 +1,5 @@
-import { app, BrowserWindow } from 'electron';
+import { applyPeerPolicy } from './config/peer-settings';
+import { app, BrowserWindow, dialog } from 'electron';
 import { electronApp, optimizer } from '@electron-toolkit/utils';
 import log from 'electron-log';
 import { registerWalletIpc } from './ipc/register-wallet-ipc';
@@ -86,7 +87,15 @@ let updateService: UpdateService | null = null;
 
 app.whenReady().then(() => {
   // Restore the last selected network before any window or service reads it.
-  setCurrentNetwork(loadSavedNetwork());
+  try {
+    setCurrentNetwork(loadSavedNetwork());
+    applyPeerPolicy();
+  } catch (error) {
+    dialog.showErrorBox('Cannot load wallet settings',
+      'Check network-settings.json and peer-settings.json in ~/.pearl-wallet/settings before restarting.\n' + String(error));
+    app.quit();
+    return;
+  }
   log.info(`Network: ${getCurrentNetwork()}`);
 
   electronApp.setAppUserModelId('com.pearl.wallet');

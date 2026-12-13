@@ -10,7 +10,7 @@ interface PeerSettingsModalProps {
 export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
     const [peerAddress, setPeerAddress] = useState('');
     const [peerPort, setPeerPort] = useState('');
-    const [isCustom, setIsCustom] = useState(false);
+    const [needsReview, setNeedsReview] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const [network, setNetwork] = useState('');
 
@@ -25,7 +25,7 @@ export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
             const settings = await window.appBridge.manager.getPeerSettings();
             setPeerAddress(settings.customPeerAddress ?? '');
             setPeerPort(settings.customPeerPort ? String(settings.customPeerPort) : '');
-            setIsCustom(settings.isCustom);
+            setNeedsReview(settings.needsReview);
             setNetwork(settings.network);
         } catch (error) {
             console.error('Failed to load peer settings:', error);
@@ -36,31 +36,13 @@ export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
         const address = peerAddress.trim();
         const portStr = peerPort.trim();
 
-        // Both fields empty → clear the custom peer and fall back to DNS seeders
-        if (!address && !portStr) {
-            setIsSaving(true);
-            try {
-                await window.appBridge.manager.resetPeerToDefault();
-                await loadPeerSettings();
-                alert('Custom peer cleared. Peers will be discovered automatically via DNS seeders. Please restart the wallet for changes to take effect.');
-                onClose();
-            } catch (error) {
-                console.error('Failed to clear peer settings:', error);
-                alert('Failed to clear settings');
-            } finally {
-                setIsSaving(false);
-            }
-            return;
-        }
-
-        // If one field is filled, the other must be too
         if (!address || !portStr) {
-            alert('Please fill in both peer address and port, or leave both empty to use automatic discovery.');
+            alert('Please fill in both peer address and port.');
             return;
         }
 
-        const port = parseInt(portStr, 10);
-        if (isNaN(port) || port < 1 || port > 65535) {
+        const port = Number(portStr);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
             alert('Invalid port number');
             return;
         }
@@ -69,11 +51,10 @@ export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
         try {
             await window.appBridge.manager.setCustomPeerAddress(address, port);
             await loadPeerSettings();
-            alert('Peer settings saved! Please restart the wallet for changes to take effect.');
             onClose();
         } catch (error) {
             console.error('Failed to save peer settings:', error);
-            alert('Failed to save settings');
+            alert(String(error));
         } finally {
             setIsSaving(false);
         }
@@ -84,7 +65,7 @@ export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
         try {
             await window.appBridge.manager.resetPeerToDefault();
             await loadPeerSettings();
-            alert('Reset to automatic discovery. Please restart the wallet for changes to take effect.');
+            onClose();
         } catch (error) {
             console.error('Failed to reset peer settings:', error);
             alert('Failed to reset settings');
@@ -118,25 +99,25 @@ export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
 
                 {/* Form */}
                 <div className="space-y-4">
-                    {/* Default Peer Discovery */}
+                    {/* Automatic */}
                     <div className="rounded-lg border border-gray-200 bg-gray-50 p-3">
                         <div className="mb-1 flex items-center gap-2">
                             <Globe className="h-4 w-4 text-green-600" />
-                            <span className="text-sm font-semibold text-gray-700">Default Peer Discovery</span>
+                            <span className="text-sm font-semibold text-gray-700">Automatic</span>
                         </div>
                         <p className="text-xs text-gray-500">
                             By default, the wallet automatically discovers peers via Pearl DNS seeders.
                         </p>
                     </div>
 
-                    {/* Custom Peer (optional) */}
+                    {/* Only my node */}
                     <div>
                         <div className="mb-2 flex items-center gap-2">
                             <Server className="h-4 w-4 text-gray-500" />
-                            <label className="text-sm font-medium text-gray-700">Custom Peer (optional)</label>
+                            <label className="text-sm font-medium text-gray-700">Only my node</label>
                         </div>
                         <p className="mb-2 text-xs text-gray-500">
-                            Add a specific peer (IP address or hostname) to connect to at startup. Leave empty to use automatic discovery.
+                            Use only this P2P endpoint. No public fallback, update checks or external fee estimates. A hostname uses DNS.
                         </p>
                         <div className="space-y-2">
                             <input
@@ -150,16 +131,16 @@ export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
                                 type="number"
                                 value={peerPort}
                                 onChange={(e) => setPeerPort(e.target.value)}
-                                placeholder="Port (e.g. 44108)"
+                                placeholder={network === 'testnet' ? 'P2P port 44112' : 'P2P port 44108'}
                                 className="w-full rounded-lg border border-gray-300 px-3 py-2 text-gray-900 focus:border-green-500 focus:outline-none focus:ring-2 focus:ring-green-500/20"
                             />
                         </div>
                     </div>
 
-                    {isCustom && (
+                    {needsReview && (
                         <div className="rounded-lg bg-blue-50 p-3">
                             <p className="text-sm text-blue-700">
-                                A custom peer is currently configured. The wallet will connect to it in addition to DNS-discovered peers.
+                                Review your previous peer setting. Choose Automatic or Only my node before opening the wallet.
                             </p>
                         </div>
                     )}
@@ -169,11 +150,11 @@ export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
                         <Button
                             onClick={handleReset}
                             variant="outline"
-                            disabled={isSaving || !isCustom}
+                            disabled={isSaving}
                             className="flex-1"
                         >
                             <RotateCcw className="mr-2 h-4 w-4" />
-                            Use Automatic Discovery
+                            Automatic
                         </Button>
 
                         <Button
@@ -182,12 +163,12 @@ export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
                             className="flex-1 bg-green-600 hover:bg-green-700"
                         >
                             <Save className="mr-2 h-4 w-4" />
-                            {isSaving ? 'Saving...' : 'Save'}
+                            {isSaving ? 'Saving...' : 'Only my node'}
                         </Button>
                     </div>
 
                     <p className="text-xs text-gray-500">
-                        Note: You'll need to restart the wallet after changing peer settings.
+                        Changing this setting closes the current wallet.
                     </p>
                 </div>
             </div>

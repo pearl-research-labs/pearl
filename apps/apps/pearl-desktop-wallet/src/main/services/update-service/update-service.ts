@@ -1,3 +1,4 @@
+import { externalSignal } from '../../config/peer-settings';
 import { app, shell } from 'electron';
 import { EventEmitter } from 'node:events';
 import log from 'electron-log';
@@ -116,6 +117,7 @@ class UpdateService extends EventEmitter {
   // `force: true` bypasses the throttle. Used by the renderer's manual
   // "Check now" action so the user isn't silently ignored.
   async checkForUpdates(options: { force?: boolean } = {}): Promise<UpdateStatus> {
+    if (!externalSignal()) return { ...this.status, error: 'Updates disabled by peer settings' };
     if (this.inFlight) return this.inFlight;
     if (!options.force && !this.isThrottleExpired()) return this.status;
     this.lastAttemptAt = Date.now();
@@ -138,6 +140,7 @@ class UpdateService extends EventEmitter {
   }
 
   async openReleasePage(): Promise<void> {
+    if (!externalSignal()) throw new Error('Updates disabled by peer settings');
     const url = resolveGithubReleaseUrl(
       this.status.releaseUrl,
       this.options.owner,
@@ -215,6 +218,8 @@ class UpdateService extends EventEmitter {
   private async fetchReleases(): Promise<GithubRelease[]> {
     const { owner, repo, requestTimeoutMs } = this.options;
     const url = `https://api.github.com/repos/${owner}/${repo}/releases?per_page=30`;
+    const policy = externalSignal();
+    if (!policy) throw new Error('Updates disabled by peer settings');
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
     try {
@@ -224,7 +229,7 @@ class UpdateService extends EventEmitter {
           'X-GitHub-Api-Version': '2022-11-28',
           'User-Agent': `pearl-desktop-wallet/${app.getVersion()}`,
         },
-        signal: controller.signal,
+        signal: AbortSignal.any([policy, controller.signal]),
       });
       if (!response.ok) {
         throw new Error(`GitHub releases API returned ${response.status}`);

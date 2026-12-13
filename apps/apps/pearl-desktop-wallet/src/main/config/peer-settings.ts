@@ -1,139 +1,94 @@
-/**
- * Peer settings management.
- *
- * By default the wallet relies on the oyster daemon's built-in DNS seeding
- * — no --addpeer flag is passed. Users can optionally configure a custom peer
- * (IPv4 or CNAME) that is forwarded to the daemon via --addpeer.
- */
 import * as fs from 'fs';
+import { isIP } from 'net';
 import * as path from 'path';
-import * as os from 'os';
-import { getCurrentNetwork } from './network-config';
-import { LEGACY_MAINNET_PEER_ADDRESSES, LEGACY_TESTNET_PEER_ADDRESSES } from './consts';
+import { getCurrentNetwork, type Network } from './network-config';
+import { NETWORK_SETTINGS_FILE, saveSettings } from './network-settings';
 
-interface NetworkPeerSettings {
+type Profile = {
+  mode?: 'automatic' | 'exclusive';
   customPeerAddress?: string;
   customPeerPort?: number;
-}
+};
 
-interface AllNetworksPeerSettings {
-  mainnet: NetworkPeerSettings;
-  testnet: NetworkPeerSettings;
-}
+const file = path.join(path.dirname(NETWORK_SETTINGS_FILE), 'peer-settings.json');
 
-const SETTINGS_DIR = path.join(os.homedir(), '.pearl-wallet', 'settings');
-const SETTINGS_FILE = path.join(SETTINGS_DIR, 'peer-settings.json');
-
-// Ensure settings directory exists
-function ensureSettingsDir() {
-  if (!fs.existsSync(SETTINGS_DIR)) {
-    fs.mkdirSync(SETTINGS_DIR, { recursive: true });
+function profiles(): Record<Network, Profile> {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { mainnet: {}, testnet: {} };
+    throw error;
   }
-}
-
-// Returns true when the saved custom peer is one of the legacy hardcoded
-// hosts. Those addresses are no longer valid defaults, so stale
-// peer-settings.json entries are cleared on load (migration).
-function isLegacyPeer(address: string): boolean {
-  const network = getCurrentNetwork();
-  const legacy =
-    network === 'mainnet' ? LEGACY_MAINNET_PEER_ADDRESSES : LEGACY_TESTNET_PEER_ADDRESSES;
-  return legacy.includes(address);
-}
-
-function loadAllNetworksPeerSettings(): AllNetworksPeerSettings {
-  ensureSettingsDir();
-
-  if (fs.existsSync(SETTINGS_FILE)) {
-    try {
-      const data = fs.readFileSync(SETTINGS_FILE, 'utf-8');
-      const parsed = JSON.parse(data);
-      return {
-        mainnet: parsed.mainnet ?? {},
-        testnet: parsed.testnet ?? {},
-      };
-    } catch (error) {
-      console.error('Failed to load peer settings:', error);
+  const all = JSON.parse(raw);
+  for (const profile of [all?.mainnet, all?.testnet]) {
+    if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
+      throw new Error('Invalid profile in ' + file);
     }
   }
-
-  return { mainnet: {}, testnet: {} };
+  return all;
 }
 
-// Load peer settings for the current network, migrating stale legacy entries.
-function loadPeerSettings(): NetworkPeerSettings {
-  const allSettings = loadAllNetworksPeerSettings();
-  const settings = allSettings[getCurrentNetwork()] ?? {};
-
-  // Migration: if the saved custom peer is a legacy hardcoded host, clear it
-  // so the wallet falls back to DNS seeding. This only runs on load — the
-  // user can still intentionally save any address afterwards.
-  if (settings.customPeerAddress && isLegacyPeer(settings.customPeerAddress)) {
-    delete settings.customPeerAddress;
-    delete settings.customPeerPort;
-  }
-
-  return settings;
+function validPeer(address: string, port: number): boolean {
+  if (typeof address !== 'string' || !Number.isInteger(port) || port < 1 || port > 65535) return false;
+  if (isIP(address)) return address !== '0.0.0.0' && address !== '::' && !address.includes('%');
+  return address.length <= 253 && !/^[0-9.]+$/.test(address) && !/\.onion\.?$/i.test(address) &&
+    address.replace(/\.$/, '').split('.').every(label => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
 }
 
-// Save peer settings for the current network
-function savePeerSettings(settings: NetworkPeerSettings) {
-  ensureSettingsDir();
-
-  const peerSettings = loadAllNetworksPeerSettings();
-  peerSettings[getCurrentNetwork()] = settings;
-
-  try {
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(peerSettings, null, 2), 'utf-8');
-  } catch (error) {
-    console.error('Failed to save peer settings:', error);
-  }
-}
-
-export interface CustomPeer {
-  address: string;
-  port: number;
-}
-
-// Get the user-configured custom peer, or null when none is set (in which case
-// the daemon falls back to DNS seeding).
-export function getCustomPeer(): CustomPeer | null {
-  const settings = loadPeerSettings();
-  const address = settings.customPeerAddress?.trim();
-  const port = settings.customPeerPort;
-
-  if (!address || !port) {
-    return null;
-  }
-
-  return { address, port };
-}
-
-// Set custom peer address for the active network only
-export function setCustomPeer(address: string, port: number) {
-  const settings = loadPeerSettings();
-  settings.customPeerAddress = address;
-  settings.customPeerPort = port;
-  savePeerSettings(settings);
-}
-
-// Reset to default (DNS seeders) for the active network only
-export function resetToDefaultPeer() {
-  const settings = loadPeerSettings();
-  delete settings.customPeerAddress;
-  delete settings.customPeerPort;
-  savePeerSettings(settings);
-}
-
-// Get peer settings info for the active network
 export function getPeerSettings() {
   const network = getCurrentNetwork();
-  const customPeer = getCustomPeer();
-
+  const profile = profiles()[network];
+  const address = profile.customPeerAddress ?? '';
+  const port = profile.customPeerPort;
+  const automatic = Object.keys(profile).length === 0 ||
+    (profile.mode === 'automatic' && Object.keys(profile).length === 1);
+  const exclusive = profile.mode === 'exclusive' && validPeer(address, port ?? 0);
   return {
     network,
-    customPeerAddress: customPeer?.address ?? '',
-    customPeerPort: customPeer?.port,
-    isCustom: customPeer !== null,
+    customPeerAddress: typeof address === 'string' ? address : '',
+    customPeerPort: typeof port === 'number' ? port : undefined,
+    isCustom: !automatic,
+    needsReview: !automatic && !exclusive,
   };
+}
+
+export function getCustomPeer() {
+  const settings = getPeerSettings();
+  if (settings.needsReview) throw new Error('Choose Automatic or Only my node in Peer Settings first.');
+  if (!settings.isCustom) return null;
+  return { address: settings.customPeerAddress, port: settings.customPeerPort! };
+}
+
+function save(profile: Profile) {
+  const all = profiles();
+  all[getCurrentNetwork()] = profile;
+  saveSettings(file, all);
+}
+
+export function setCustomPeer(address: string, port: number) {
+  if (!validPeer(address, port)) throw new Error('Enter a valid IP address or hostname and P2P port.');
+  save({ mode: 'exclusive', customPeerAddress: address, customPeerPort: port });
+}
+
+export function resetToDefaultPeer() {
+  save({ mode: 'automatic' });
+}
+
+// Start closed. Revoke the previous signal before changing a network or
+// stopping its daemon, including requests started by manual IPC actions.
+let external: AbortController | undefined;
+
+export function suspendExternalRequests() {
+  external?.abort();
+  external = undefined;
+}
+
+export function applyPeerPolicy() {
+  suspendExternalRequests();
+  if (!getPeerSettings().isCustom) external = new AbortController();
+}
+
+export function externalSignal() {
+  return external?.signal;
 }

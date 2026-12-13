@@ -49,7 +49,6 @@ const managerIpc: Ipc<ManagerApi> = {
   getNetworkInfo: () => ipcRenderer.invoke('get-network-info'),
   setNetwork: network => ipcRenderer.invoke('set-network', network),
   getPeerSettings: () => ipcRenderer.invoke('get-peer-settings'),
-  validatePeerAddress: (address, port) => ipcRenderer.invoke('validate-peer', address, port),
   setCustomPeerAddress: (address, port) => ipcRenderer.invoke('set-custom-peer', address, port),
   resetPeerToDefault: () => ipcRenderer.invoke('reset-peer-to-default'),
 };

@@ -14,7 +14,6 @@ function registerManagerIpc(ms: ManagerService) {
 
   // Peer settings management
   ipcMain.handle('get-peer-settings', () => ms.getPeerSettings());
-  ipcMain.handle('validate-peer', (_, address, port) => ms.validatePeerAddress(address, port));
   ipcMain.handle('set-custom-peer', (_, address, port) => ms.setCustomPeerAddress(address, port));
   ipcMain.handle('reset-peer-to-default', () => ms.resetPeerToDefault());
 }

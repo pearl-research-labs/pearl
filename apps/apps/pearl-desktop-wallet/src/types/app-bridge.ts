@@ -105,9 +105,9 @@ interface ManagerApi {
     customPeerAddress: string;
     customPeerPort?: number;
     isCustom: boolean;
+    needsReview: boolean;
   }>;
 
-  validatePeerAddress: (address: string, port: number) => Promise<{ valid: boolean; error?: string }>;
 
   setCustomPeerAddress: (address: string, port: number) => Promise<{ success: boolean }>;
 
