@@ -1064,7 +1064,7 @@ func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint
 		if err == txrules.ErrAmountNegative {
 			return "", ErrNeedPositiveAmount
 		}
-		if errors.Is(err, txauthor.ErrOutputValueOverflow) {
+		if errors.Is(err, txauthor.ErrOutputValueOverflow) || errors.Is(err, txauthor.ErrNoOutputs) {
 			return "", InvalidParameterError{err}
 		}
 		if waddrmgr.IsError(err, waddrmgr.ErrLocked) {

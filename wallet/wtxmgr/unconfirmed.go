@@ -6,10 +6,27 @@
 package wtxmgr
 
 import (
+	"fmt"
+
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
+
+// CheckLocalSpend rejects proposals that would evict an existing spend.
+// Call it in the same write transaction that records the new payment.
+func (s *Store) CheckLocalSpend(ns walletdb.ReadBucket, rec *TxRecord) error {
+	for _, in := range rec.MsgTx.TxIn {
+		op := in.PreviousOutPoint
+		key := canonicalOutPoint(&op.Hash, op.Index)
+		for _, spender := range fetchUnminedInputSpendTxHashes(ns, key) {
+			if spender != rec.Hash {
+				return fmt.Errorf("output %v is already spent by pending transaction %v", op, spender)
+			}
+		}
+	}
+	return nil
+}
 
 // insertMemPoolTx inserts the unmined transaction record.  It also marks
 // previous outputs referenced by the inputs as spent.

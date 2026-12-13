@@ -17,6 +17,9 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txsizes"
 )
 
+// ErrNoOutputs rejects requests that would pay only change and a fee.
+var ErrNoOutputs = errors.New("at least one recipient is required")
+
 // ErrOutputValueOverflow is returned when the TxOut values sum to more than btcutil.MaxGrain.
 var ErrOutputValueOverflow = errors.New("sum of transaction output amounts exceeds maximum value")
 
@@ -104,6 +107,9 @@ type ChangeSource struct {
 func NewUnsignedTransaction(outputs []*wire.TxOut, feeRatePerKb btcutil.Amount,
 	fetchInputs InputSource, changeSource *ChangeSource) (*AuthoredTx, error) {
 
+	if len(outputs) == 0 {
+		return nil, ErrNoOutputs
+	}
 	targetAmount, err := SumOutputValues(outputs)
 	if err != nil {
 		return nil, err

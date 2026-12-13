@@ -483,8 +483,8 @@ func TestSPVPublishExternalTransactionNotRelayed(t *testing.T) {
 }
 
 // TestFullNodePublishOutcomes pins what a send does with each kind of pearld answer, as the pearld backend returns
-// it: a duplicate in the mempool succeeds and stays pending, a duplicate in the chain succeeds and leaves the unmined
-// store, and any other rejection fails with pearld's message and leaves the unmined store.
+// it: a duplicate in the mempool succeeds and stays pending, a duplicate in the chain stays reserved until the
+// confirmation is recorded, and any other rejection fails with pearld's message and leaves the unmined store.
 func TestFullNodePublishOutcomes(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -493,7 +493,7 @@ func TestFullNodePublishOutcomes(t *testing.T) {
 		wantPending bool
 	}{
 		{name: "in mempool", reply: pearldInMempool, wantPending: true},
-		{name: "already confirmed", reply: pearldConfirmed},
+		{name: "already confirmed", reply: pearldConfirmed, wantPending: true},
 		{
 			// This assertion does not say the transaction is confirmed: it is an ordinary rejection.
 			name:    "database assertion",
@@ -594,47 +594,24 @@ func TestFullNodeSendWithoutAnswerKeepsPayment(t *testing.T) {
 	}
 }
 
-// TestFullNodeResendOutcomes checks the resend after a rescan: a transaction that gets no answer from pearld stays
-// pending and does not stop the resend of the next one, and one that pearld rejects leaves the store.
-func TestFullNodeResendOutcomes(t *testing.T) {
-	type resendCase struct {
-		err         error
-		wantPending bool
-	}
-	tests := []resendCase{{err: pearldSendError(t, pearldDoubleSpend)}}
-	for _, err := range pearldNoAnswerErrors(t) {
-		tests = append(tests, resendCase{err: err, wantPending: true})
-	}
-	for _, tt := range tests {
-		t.Run(tt.err.Error(), func(t *testing.T) {
-			logOutput := captureWarnings(t)
-			pc := newPendingChain(t)
-			pc.client.backEnd = "pearld"
-			var resent []chainhash.Hash
-			pc.client.send = func(tx *wire.MsgTx) error {
-				resent = append(resent, tx.TxHash())
-				if tx.TxHash() == pc.parent.TxHash() {
-					return tt.err
-				}
-				return nil
+// A resend, even if rejected or reported as mined, cannot undo an earlier broadcast.
+func TestFullNodeResendKeepsPayments(t *testing.T) {
+	for _, reply := range []error{chain.ErrTxAlreadyConfirmed, pearldDoubleSpend, errors.New("disconnected")} {
+		pc := newPendingChain(t)
+		pc.client.backEnd = "pearld"
+		var resent []chainhash.Hash
+		pc.client.send = func(tx *wire.MsgTx) error {
+			resent = append(resent, tx.TxHash())
+			if tx.TxHash() == pc.parent.TxHash() {
+				return reply
 			}
-
-			pc.w.resendUnminedTxsAfterRescan()
-
-			assert.Equal(t, []chainhash.Hash{pc.parent.TxHash(), pc.child.TxHash()}, resent,
-				"a failed resend must not stop the next one")
-			unmined, unspent := walletTxState(t, pc.w)
-			if tt.wantPending {
-				require.Len(t, unmined, 2)
-				assert.False(t, hasOutPoint(unspent, pc.funding))
-				assert.Contains(t, logOutput.String(),
-					"[WRN] WLLT: Retaining pending transaction "+pc.parent.TxHash().String())
-			} else {
-				assert.Empty(t, unmined)
-				assert.True(t, hasOutPoint(unspent, pc.funding))
-				assert.NotContains(t, logOutput.String(), "Retaining pending transaction")
-			}
-		})
+			return nil
+		}
+		pc.w.resendUnminedTxsAfterRescan()
+		require.Equal(t, []chainhash.Hash{pc.parent.TxHash(), pc.child.TxHash()}, resent)
+		unmined, unspent := walletTxState(t, pc.w)
+		require.Len(t, unmined, 2)
+		require.False(t, hasOutPoint(unspent, pc.funding))
 	}
 }
 
@@ -782,7 +759,10 @@ func TestNotificationRegistrationFailure(t *testing.T) {
 	notifyErr := errors.New("registration failed")
 	w.chainClient = &scriptedChainClient{
 		backEnd: "pearld",
-		notify:  func([]btcutil.Address) error { return notifyErr },
+		notify: func([]btcutil.Address) error {
+			w.resendUnminedTxsAfterRescan()
+			return notifyErr
+		},
 		send: func(*wire.MsgTx) error {
 			assert.Fail(t, "a failed registration must not reach broadcast")
 			return nil
