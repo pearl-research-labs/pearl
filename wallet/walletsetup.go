@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -66,8 +67,23 @@ func createWallet(cfg *config) error {
 		return err
 	}
 
+	count := uint32(1)
+	if restored {
+		fmt.Print("Accounts to recover, including default [1] — ")
+		line, err := reader.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return err
+		}
+		if text := strings.TrimSpace(line); text != "" {
+			value, err := strconv.ParseUint(text, 10, 32)
+			if err != nil || value == 0 {
+				return fmt.Errorf("account count must be a positive integer")
+			}
+			count = uint32(value)
+		}
+	}
 	fmt.Println("Creating the wallet...")
-	_, err = loader.CreateNewWallet(pubPass, privPass, seed, defaultBirthday(restored))
+	_, err = loader.CreateWithAccounts(pubPass, privPass, seed, defaultBirthday(restored), count)
 	if err != nil {
 		return err
 	}
@@ -86,11 +102,13 @@ func createWallet(cfg *config) error {
 //	  PublicPassphrase: string (optional)
 //	  Seed: string (BIP39 mnemonic or hex, optional)
 //	  Bday: string (unix seconds, optional)
+//	  AccountCount: integer (seed restore only, defaults to one)
 //	}
 //
 // and creates a wallet accordingly. Returns the seed used: the generated mnemonic, or the given seed normalised.
 func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 	var input struct {
+		AccountCount      json.RawMessage `json:"AccountCount"`
 		PrivatePassphrase string          `json:"PrivatePassphrase"`
 		PublicPassphrase  *string         `json:"PublicPassphrase"`
 		Seed              json.RawMessage `json:"Seed"`
@@ -118,6 +136,16 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 	// Only an omitted Seed requests generation. A blank or null value
 	// from a failed import must never silently create a different wallet.
 	restored := input.Seed != nil
+	count := uint32(1)
+	if input.AccountCount != nil {
+		if !restored {
+			return "", fmt.Errorf("AccountCount requires a seed")
+		}
+		count = 0
+		if err := json.Unmarshal(input.AccountCount, &count); err != nil || count == 0 {
+			return "", fmt.Errorf("AccountCount must be a positive integer including the default account")
+		}
+	}
 	var seedStr string
 	var seed []byte
 	var err error
@@ -144,7 +172,7 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 	}
 
 	// Create the wallet via loader.
-	if _, err := loader.CreateNewWallet(pubPass, privPass, seed, birthday); err != nil {
+	if _, err := loader.CreateWithAccounts(pubPass, privPass, seed, birthday, count); err != nil {
 		return "", fmt.Errorf("unable to create wallet: %w", err)
 	}
 

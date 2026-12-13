@@ -14,6 +14,7 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
 
@@ -72,6 +73,15 @@ func NewLoader(chainParams *chaincfg.Params, dbDirPath string, timeout time.Dura
 // this seed.  If nil, a secure random seed is generated.
 func (l *Loader) CreateNewWallet(pubPassphrase, privPassphrase, seed []byte,
 	bday time.Time) (*Wallet, error) {
+	return l.CreateWithAccounts(pubPassphrase, privPassphrase, seed, bday, 1)
+}
+
+// CreateWithAccounts initializes all requested accounts atomically. Count
+// includes the default account. Additional accounts require a supplied seed.
+func (l *Loader) CreateWithAccounts(pubPassphrase, privPassphrase, seed []byte, bday time.Time, count uint32) (*Wallet, error) {
+	if count == 0 || count > waddrmgr.MaxAccountNum+1 || (seed == nil && count > 1) {
+		return nil, fmt.Errorf("invalid account count %d", count)
+	}
 
 	var (
 		rootKey *hdkeychain.ExtendedKey
@@ -130,8 +140,8 @@ func (l *Loader) CreateNewWallet(pubPassphrase, privPassphrase, seed []byte,
 	}()
 
 	// Initialize the newly created database for the wallet before opening.
-	err = Create(
-		db, pubPassphrase, privPassphrase, rootKey, l.chainParams, bday,
+	err = createWalletDB(
+		db, pubPassphrase, privPassphrase, rootKey, l.chainParams, bday, count,
 	)
 	if err != nil {
 		return nil, err

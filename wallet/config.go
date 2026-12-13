@@ -47,7 +47,7 @@ type config struct {
 	ConfigFile      *cfgutil.ExplicitString `short:"C" long:"configfile" description:"Path to configuration file"`
 	ShowVersion     bool                    `short:"V" long:"version" description:"Display version information and exit"`
 	Create          bool                    `long:"create" description:"Create the wallet if it does not exist"`
-	CreateFromFile  string                  `long:"createfromfile" description:"Create a wallet from a JSON file with PrivatePassphrase, optional PublicPassphrase, Seed (mnemonic or hex), and Bday (Unix seconds as a string). Restores scan from genesis by default. Prints the seed to the console."`
+	CreateFromFile  string                  `long:"createfromfile" description:"Create a wallet from a JSON file with PrivatePassphrase, optional PublicPassphrase, Seed (mnemonic or hex), Bday (Unix seconds as a string) and AccountCount (including default). Restores scan from genesis by default. Prints the seed to the console."`
 	AppDataDir      *cfgutil.ExplicitString `short:"A" long:"appdata" description:"Application data directory for wallet config, databases and logs"`
 	TestNet         bool                    `long:"testnet" description:"Use the test network (default mainnet)"`
 	TestNet2        bool                    `long:"testnet2" description:"Use the test network v2 (default mainnet)"`

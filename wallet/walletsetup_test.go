@@ -167,3 +167,30 @@ func TestCreateWalletFromJSONInvalidSeed(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreAccountCount(t *testing.T) {
+	useSimnet(t)
+	useFastKeyGen(t)
+	cfg := &config{AppDataDir: cfgutil.NewExplicitString(t.TempDir()), DBTimeout: time.Second}
+	input := map[string]any{"PrivatePassphrase": testPrivPass, "Seed": testMnemonic}
+	for _, count := range []any{nil, 0, -1, 1.5, "2", 2147483648} {
+		input["AccountCount"] = count
+		data, err := json.Marshal(input)
+		require.NoError(t, err)
+		_, err = createWalletFromJSON(cfg, data)
+		require.Error(t, err)
+		require.NoFileExists(t, filepath.Join(networkDir(cfg.AppDataDir.Value, activeNet.Params), wallet.WalletDBName))
+	}
+	input["AccountCount"] = 2
+	data, err := json.Marshal(input)
+	require.NoError(t, err)
+	_, err = createWalletFromJSON(cfg, data)
+	require.NoError(t, err)
+	loader := wallet.NewLoader(activeNet.Params, networkDir(cfg.AppDataDir.Value, activeNet.Params), time.Second)
+	w, err := loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase))
+	require.NoError(t, err)
+	defer loader.UnloadWallet()
+	id, err := w.AccountNumber("account-1")
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), id)
+}

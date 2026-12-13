@@ -976,33 +976,9 @@ func (s *ScopedKeyManager) newAccount(ns walletdb.ReadWriteBucket,
 		return managerError(ErrKeyChain, str, err)
 	}
 
-	// Derive the account key using the cointype key
-	acctKeyPriv, err := deriveAccountKey(coinTypeKeyPriv, account)
-	coinTypeKeyPriv.Zero()
-	if err != nil {
-		str := "failed to convert private key for account"
-		return managerError(ErrKeyChain, str, err)
-	}
-	acctKeyPub, err := acctKeyPriv.Neuter()
-	if err != nil {
-		str := "failed to convert public key for account"
-		return managerError(ErrKeyChain, str, err)
-	}
-
-	// Encrypt the default account keys with the associated crypto keys.
-	acctPubEnc, err := s.rootManager.CryptoKeyPub().Encrypt(
-		[]byte(acctKeyPub.String()),
-	)
-	if err != nil {
-		str := "failed to  encrypt public key for account"
-		return managerError(ErrCrypto, str, err)
-	}
-	acctPrivEnc, err := s.rootManager.CryptoKeyPriv().Encrypt(
-		[]byte(acctKeyPriv.String()),
-	)
-	if err != nil {
-		str := "failed to encrypt private key for account"
-		return managerError(ErrCrypto, str, err)
+	defer coinTypeKeyPriv.Zero()
+	if err := storeAccount(ns, s.scope, coinTypeKeyPriv, account, name, s.rootManager.CryptoKeyPub(), s.rootManager.CryptoKeyPriv()); err != nil {
+		return err
 	}
 
 	// The transaction creating the account sees the account before it as the last one, and accounts are never
@@ -1017,15 +993,6 @@ func (s *ScopedKeyManager) newAccount(ns walletdb.ReadWriteBucket,
 
 		delete(s.uncommittedAccts, account)
 	})
-
-	// We have the encrypted account extended keys, so save them to the
-	// database
-	err = putDefaultAccountInfo(
-		ns, &s.scope, account, acctPubEnc, acctPrivEnc, 0, 0, name,
-	)
-	if err != nil {
-		return err
-	}
 
 	// Save last account metadata
 	return putLastAccount(ns, &s.scope, account)

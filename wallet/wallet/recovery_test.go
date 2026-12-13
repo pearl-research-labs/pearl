@@ -2,8 +2,10 @@ package wallet
 
 import (
 	"testing"
+	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
@@ -85,4 +87,42 @@ func recoverBlock(t *testing.T, w *Wallet, txs []*wire.MsgTx) {
 	}
 	require.NoError(t, w.recovery(c, testBirthdayStamp()))
 	require.Equal(t, c.tip, w.SyncedTo().Height)
+}
+
+func TestRestoreSecondAccountBeforeFirstScan(t *testing.T) {
+	t.Cleanup(useFastScrypt())
+	seed := make([]byte, 32)
+	pub, priv := []byte("public"), []byte("private")
+	newLoader := func() *Loader {
+		loader := NewLoader(&chaincfg.TestNetParams, t.TempDir(), defaultDBTimeout)
+		t.Cleanup(func() { _ = loader.UnloadWallet() })
+		return loader
+	}
+	original, err := newLoader().CreateNewWallet(pub, priv, seed, time.Unix(0, 0))
+	require.NoError(t, err)
+	original.chainClient = &mockChainClient{}
+	require.NoError(t, original.Unlock(priv, 0))
+	id, err := original.NextAccount("savings")
+	require.NoError(t, err)
+	addr, err := original.NewAddress(id)
+	require.NoError(t, err)
+	loader := newLoader()
+	w, err := loader.CreateWithAccounts(pub, priv, seed, time.Unix(0, 0), 2)
+	require.NoError(t, err)
+	require.True(t, w.Locked())
+	w.recoveryWindow = 3
+	recoverBlock(t, w, []*wire.MsgTx{recoveryTransaction(t, addr)})
+	require.NoError(t, loader.UnloadWallet())
+	w, err = loader.OpenExistingWallet(pub)
+	require.NoError(t, err)
+	name, err := w.AccountName(id)
+	require.NoError(t, err)
+	require.Equal(t, "account-1", name)
+	balance, err := w.CalculateAccountBalance(id, 1)
+	require.NoError(t, err)
+	require.Equal(t, btcutil.Amount(100000), balance)
+	require.NoError(t, w.Unlock(priv, 0))
+	next, err := w.NextAccount("third")
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), next)
 }

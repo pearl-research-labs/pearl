@@ -2218,13 +2218,16 @@ func (w *Wallet) SyncedTo() waddrmgr.BlockStamp {
 	return w.Manager.SyncedTo()
 }
 
-// Create creates an new wallet, writing it to an empty database.  If the passed
+// Create creates a new wallet, writing it to an empty database.  If the passed
 // root key is non-nil, it is used.  Otherwise, a secure random seed of the
 // recommended length is generated.
 func Create(db walletdb.DB, pubPass, privPass []byte,
 	rootKey *hdkeychain.ExtendedKey, params *chaincfg.Params,
 	birthday time.Time) error {
+	return createWalletDB(db, pubPass, privPass, rootKey, params, birthday, 1)
+}
 
+func createWalletDB(db walletdb.DB, pubPass, privPass []byte, rootKey *hdkeychain.ExtendedKey, params *chaincfg.Params, birthday time.Time, count uint32) error {
 	// If no root key was provided, we create one now from a random seed.
 	if rootKey == nil {
 		hdSeed, err := hdkeychain.GenerateSeed(
@@ -2257,9 +2260,9 @@ func Create(db walletdb.DB, pubPass, privPass []byte,
 			return err
 		}
 
-		err = waddrmgr.Create(
+		err = waddrmgr.CreateWithAccounts(
 			addrmgrNs, rootKey, pubPass, privPass, params, nil,
-			birthday,
+			birthday, count,
 		)
 		if err != nil {
 			return err

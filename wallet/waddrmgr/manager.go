@@ -930,13 +930,38 @@ func Open(ns walletdb.ReadBucket, pubPassphrase []byte,
 	return loadManager(ns, pubPassphrase, chainParams)
 }
 
-// createManagerKeyScope creates a new key scoped for a target manager's scope.
-// This partitions key derivation for a particular purpose+coin tuple, allowing
-// multiple address derivation schems to be maintained concurrently.
-func createManagerKeyScope(ns walletdb.ReadWriteBucket,
-	scope KeyScope, root *hdkeychain.ExtendedKey,
-	cryptoKeyPub, cryptoKeyPriv *snacl.CryptoKey) error {
+// storeAccount creates the same account row for initial restoration and
+// later account creation. Callers update the last account in the same write.
+func storeAccount(ns walletdb.ReadWriteBucket, scope KeyScope, coin *hdkeychain.ExtendedKey,
+	account uint32, name string, pub, priv *snacl.CryptoKey) error {
+	key, err := deriveAccountKey(coin, account)
+	if err == nil {
+		defer key.Zero()
+		err = checkBranchKeys(key)
+	}
+	if err == hdkeychain.ErrInvalidChild {
+		return managerError(ErrKeyChain, "the provided seed is unusable", hdkeychain.ErrUnusableSeed)
+	}
+	if err != nil {
+		return managerError(ErrKeyChain, "cannot derive account or branch", err)
+	}
+	public, err := key.Neuter()
+	if err != nil {
+		return managerError(ErrKeyChain, "cannot derive public account key", err)
+	}
+	pubEnc, err := pub.Encrypt([]byte(public.String()))
+	if err != nil {
+		return managerError(ErrCrypto, "cannot encrypt public account key", err)
+	}
+	privEnc, err := priv.Encrypt([]byte(key.String()))
+	if err != nil {
+		return managerError(ErrCrypto, "cannot encrypt private account key", err)
+	}
+	return putDefaultAccountInfo(ns, &scope, account, pubEnc, privEnc, 0, 0, name)
+}
 
+func createManagerKeyScope(ns walletdb.ReadWriteBucket, scope KeyScope, root *hdkeychain.ExtendedKey,
+	cryptoKeyPub, cryptoKeyPriv *snacl.CryptoKey, count uint32) error {
 	// Derive the cointype key according to the passed scope.
 	coinTypeKeyPriv, err := deriveCoinTypeKey(root, scope)
 	if err != nil {
@@ -944,42 +969,6 @@ func createManagerKeyScope(ns walletdb.ReadWriteBucket,
 		return managerError(ErrKeyChain, str, err)
 	}
 	defer coinTypeKeyPriv.Zero()
-
-	// Derive the account key for the first account according our
-	// BIP0044-like derivation.
-	acctKeyPriv, err := deriveAccountKey(coinTypeKeyPriv, 0)
-	if err != nil {
-		// The seed is unusable if the any of the children in the
-		// required hierarchy can't be derived due to invalid child.
-		if err == hdkeychain.ErrInvalidChild {
-			str := "the provided seed is unusable"
-			return managerError(ErrKeyChain, str,
-				hdkeychain.ErrUnusableSeed)
-		}
-
-		return err
-	}
-
-	// Ensure the branch keys can be derived for the provided seed according
-	// to our BIP0044-like derivation.
-	if err := checkBranchKeys(acctKeyPriv); err != nil {
-		// The seed is unusable if the any of the children in the
-		// required hierarchy can't be derived due to invalid child.
-		if err == hdkeychain.ErrInvalidChild {
-			str := "the provided seed is unusable"
-			return managerError(ErrKeyChain, str,
-				hdkeychain.ErrUnusableSeed)
-		}
-
-		return err
-	}
-
-	// The address manager needs the public extended key for the account.
-	acctKeyPub, err := acctKeyPriv.Neuter()
-	if err != nil {
-		str := "failed to convert private key for account 0"
-		return managerError(ErrKeyChain, str, err)
-	}
 
 	// Encrypt the cointype keys with the associated crypto keys.
 	coinTypeKeyPub, err := coinTypeKeyPriv.Neuter()
@@ -998,30 +987,22 @@ func createManagerKeyScope(ns walletdb.ReadWriteBucket,
 		return managerError(ErrCrypto, str, err)
 	}
 
-	// Encrypt the default account keys with the associated crypto keys.
-	acctPubEnc, err := cryptoKeyPub.Encrypt([]byte(acctKeyPub.String()))
-	if err != nil {
-		str := "failed to  encrypt public key for account 0"
-		return managerError(ErrCrypto, str, err)
-	}
-	acctPrivEnc, err := cryptoKeyPriv.Encrypt([]byte(acctKeyPriv.String()))
-	if err != nil {
-		str := "failed to encrypt private key for account 0"
-		return managerError(ErrCrypto, str, err)
-	}
-
 	// Save the encrypted cointype keys to the database.
 	err = putCoinTypeKeys(ns, &scope, coinTypePubEnc, coinTypePrivEnc)
 	if err != nil {
 		return err
 	}
 
-	// Save the information for the default account to the database.
-	err = putDefaultAccountInfo(
-		ns, &scope, DefaultAccountNum, acctPubEnc, acctPrivEnc, 0, 0,
-		defaultAccountName,
-	)
-	if err != nil {
+	for account := uint32(0); account < count; account++ {
+		name := defaultAccountName
+		if account != 0 {
+			name = fmt.Sprintf("account-%d", account)
+		}
+		if err := storeAccount(ns, scope, coinTypeKeyPriv, account, name, cryptoKeyPub, cryptoKeyPriv); err != nil {
+			return err
+		}
+	}
+	if err := putLastAccount(ns, &scope, count-1); err != nil {
 		return err
 	}
 
@@ -1056,6 +1037,15 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	pubPassphrase, privPassphrase []byte,
 	chainParams *chaincfg.Params, config *ScryptOptions,
 	birthday time.Time) error {
+	return CreateWithAccounts(ns, rootKey, pubPassphrase, privPassphrase, chainParams, config, birthday, 1)
+}
+
+// CreateWithAccounts initializes consecutive BIP86 accounts before any scan.
+func CreateWithAccounts(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
+	pubPassphrase, privPassphrase []byte, chainParams *chaincfg.Params, config *ScryptOptions, birthday time.Time, count uint32) error {
+	if count == 0 || count > MaxAccountNum+1 {
+		return managerError(ErrAccountNumTooHigh, "invalid account count", nil)
+	}
 
 	// The root key is what every account and address is derived from.
 	if rootKey == nil {
@@ -1174,9 +1164,9 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	}
 
 	// Next, we'll create the hardened cointype key of the BIP0086
-	// scope, as well as its first default account.
+	// scope and the requested accounts.
 	err = createManagerKeyScope(
-		ns, scope, rootKey, cryptoKeyPub, cryptoKeyPriv,
+		ns, scope, rootKey, cryptoKeyPub, cryptoKeyPriv, count,
 	)
 	if err != nil {
 		return maybeConvertDbError(err)
