@@ -59,6 +59,13 @@ test('invalid exclusive peers leave the running wallet and network policy untouc
   assert.equal(manager.currentWallet, wallet);
   assert.equal(signal.aborted, false);
 
+  const stop = manager.stopWalletProcess;
+  manager.stopWalletProcess = async () => { throw new Error('still running'); };
+  await assert.rejects(manager.setCustomPeerAddress('my-node.example', 44108), /still running/);
+  assert.equal(manager.currentWallet, wallet);
+  assert.deepEqual(events, []);
+  assert.equal(settings.getCustomPeer(), null);
+  manager.stopWalletProcess = stop;
   await manager.setCustomPeerAddress('my-node.example', 44108);
   assert.deepEqual(events, ['stop', 'save']);
   assert.deepEqual(settings.getCustomPeer(), {address: 'my-node.example', port: 44108});

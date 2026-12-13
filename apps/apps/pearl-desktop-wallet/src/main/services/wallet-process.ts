@@ -327,10 +327,8 @@ class WalletProcess {
     const promise = (async (): Promise<StartResult> => {
       const binaryPath = this.getBinaryPath();
 
-      try {
-        await this.killExistingWalletProcesses();
-        await new Promise(resolve => setTimeout(resolve, STARTUP_SETTLE_MS));
-      } catch {}
+      await this.killExistingWalletProcesses();
+      await new Promise(resolve => setTimeout(resolve, STARTUP_SETTLE_MS));
 
       if (generation !== this.startGeneration) {
         return { success: false, message: 'Wallet start cancelled' };
@@ -435,14 +433,15 @@ class WalletProcess {
         }, STARTUP_HARD_TIMEOUT_MS);
 
         proc.on('error', error => {
+          // A failed kill also emits error. Keep a live child's handle
+          // and credentials until exit is confirmed.
+          if (proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) return;
           if (this.process === proc) {
             this.isProcessRunning = false;
             this.process = null;
           }
-          if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) {
-            cleanupRpcConfig();
-          }
-          settleReject(new Error(`Failed to start wallet: ${error.message}`));
+          cleanupRpcConfig();
+          settleReject(new Error('Failed to start wallet. ' + error.message));
         });
 
         proc.on('exit', () => {
@@ -566,7 +565,7 @@ class WalletProcess {
       skipTerminate: options.force,
     });
     if (!exited) {
-      console.warn(`Wallet process ${proc.pid} did not exit`);
+      throw new Error('The previous wallet is still running. Wait for it to stop and try again.');
     }
   }
 
@@ -575,7 +574,7 @@ class WalletProcess {
   // shutdown for the daemon and still stops the setup child itself; a stop already in flight is waited for.
   private stopLeftoverDaemon(): Promise<void> {
     if (this.stoppingPromise) {
-      return this.stoppingPromise.catch(() => {});
+      return this.stoppingPromise;
     }
     const proc = this.process;
     if (proc && !this.leftoverShutdown) {
@@ -586,7 +585,7 @@ class WalletProcess {
       });
       this.leftoverShutdown = promise;
     }
-    return (this.leftoverShutdown ?? Promise.resolve()).catch(() => {});
+    return this.leftoverShutdown ?? Promise.resolve();
   }
 
   // A daemon may hold the database lock before it binds an RPC port.

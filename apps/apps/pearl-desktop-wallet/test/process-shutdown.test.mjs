@@ -243,6 +243,25 @@ test('a throwing proc.kill does not reject shutdownProcess', async () => {
   assert.deepEqual(proc.signals, ['SIGTERM', 'SIGKILL']);
 });
 
+test('a failed shutdown preserves the live handle and prevents a replacement', async () => {
+  const proc = new FakeProcess();
+  const WalletProcess = loadWalletProcess({
+    './process-shutdown': {shutdownProcess: async () => false},
+    child_process: {spawn: () => proc},
+  });
+  const wallet = new WalletProcess({dataDir: '/tmp/w', rpcUser: 'u', rpcPassword: 'p'}, {getBalance: async () => 1});
+  wallet.getBinaryPath = () => '/fake/oyster';
+  const started = await wallet.spawnAndWaitForReady('/fake/oyster', wallet.startGeneration);
+  assert.equal(started.success, true);
+  proc.emit('error', new Error('kill failed'));
+  await assert.rejects(wallet.stop(), /still running/);
+  assert.equal(wallet.process, proc);
+  assert.ok(wallet.isRunning());
+  await assert.rejects(wallet.killExistingWalletProcesses(), /still running/);
+  proc.exit(0);
+  assert.equal(wallet.process, null);
+});
+
 test('concurrent WalletProcess.stop calls share one shutdown and clear state afterward', async () => {
   const WalletProcess = loadWalletProcess();
   let activeProc = new FakeProcess();
