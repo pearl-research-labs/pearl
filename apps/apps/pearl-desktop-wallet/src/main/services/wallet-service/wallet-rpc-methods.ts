@@ -84,8 +84,14 @@ class WalletRpcMethods {
     return this.rpc.call<void>('walletpassphrasechange', [oldPassphrase, newPassphrase]);
   }
 
-  getBalanceSnapshot() {
-    return this.rpc.call<BalanceSnapshot>('getbalancesnapshot', ['default', 0]);
+  async getBalanceSnapshot() {
+    const snapshot = await this.rpc.call<BalanceSnapshot>('getbalancesnapshot', ['default', 0]);
+    const {confirmed, verified_change, pending, immature, reserved, locked, available} = snapshot;
+    const amounts = [confirmed, verified_change, pending, immature, reserved, locked, available];
+    if (!amounts.every(Number.isSafeInteger) || !Number.isSafeInteger(confirmed + verified_change + pending)) {
+      throw new Error('This balance exceeds the desktop wallet’s exact amount range.');
+    }
+    return snapshot;
   }
 
   async quotePayment(address: string, amount: number, rate: number, max: boolean) {

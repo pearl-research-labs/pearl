@@ -1,73 +1,42 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Transaction } from '../../../types/transaction';
+import {useCallback, useEffect, useRef, useState} from 'react';
+import type {Transaction} from '../../../types/transaction';
 
-// A transaction can list several rows (a payment to several addresses), so match rows already shown by row, not txid.
-const rowKey = (tx: Transaction) => `${tx.type}_${tx.txid}_${tx.address}_${tx.amount}`;
-
-interface UsePaginationOptions {
-  pageSize?: number;
-}
-
-interface UsePaginationResult {
-  activities: Transaction[];
-  loading: boolean;
-  hasMore: boolean;
-  loadMore: () => Promise<void>;
-  reload: () => Promise<void>;
-}
-
-export function usePagination(options: UsePaginationOptions = {}): UsePaginationResult {
-  const { pageSize = 20 } = options;
-
+// The service sorts the full history before slicing it. Reload the visible
+// rows together so a newly confirmed or removed transaction cannot shift
+// the next page or hide another payment to the same address.
+export function usePagination({pageSize = 20} = {}) {
   const [activities, setActivities] = useState<Transaction[]>([]);
-  const [count] = useState<number>(pageSize);
-  const [offset, setOffset] = useState<number>(0);
-  const [loading, setLoading] = useState<boolean>(false);
-  const [hasMore, setHasMore] = useState<boolean>(true);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const limit = useRef(pageSize);
+  const current = useRef(0);
 
-  const loadMore = useCallback(async () => {
-    if (loading || !hasMore) return;
-    setLoading(true);
-
-    try {
-      const txs = await window.appBridge.wallet.listTransactions(count, offset);
-      setActivities(prev => {
-        const existingRows = new Set(prev.map(rowKey));
-        const newRows = txs.filter(tx => !existingRows.has(rowKey(tx)));
-        return [...prev, ...newRows];
-      });
-      setOffset(offset + count);
-      if (txs.length < count) {
-        setHasMore(false);
-      }
-    } catch (err) {
-      console.error('Failed to load activities:', err);
-      setHasMore(false);
-    } finally {
-      setLoading(false);
-    }
-  }, [loading, hasMore, count, offset]);
-
-  // Refetch everything loaded so far in one request so the list keeps its length and the user's scroll position.
   const reload = useCallback(async () => {
+    const request = ++current.current;
     setLoading(true);
     try {
-      const loaded = Math.max(offset, count);
-      const txs = await window.appBridge.wallet.listTransactions(loaded, 0);
-      setActivities(txs);
-      setOffset(loaded);
-      setHasMore(txs.length >= loaded);
-    } catch (err) {
-      console.error('Failed to reload activities:', err);
+      const rows = await window.appBridge.wallet.listTransactions(limit.current + 1, 0);
+      if (request !== current.current) return;
+      setActivities(rows.slice(0, limit.current));
+      setHasMore(rows.length > limit.current);
+      setFailed(false);
+    } catch {
+      if (request === current.current) setFailed(true);
     } finally {
-      setLoading(false);
+      if (request === current.current) setLoading(false);
     }
-  }, [count, offset]);
-
-  useEffect(() => {
-    loadMore();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  return { activities, loading, hasMore, loadMore, reload };
+  function loadMore() {
+    if (loading || !hasMore) return;
+    limit.current += pageSize;
+    return reload();
+  }
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  return {activities, loading, failed, hasMore, loadMore, reload};
 }

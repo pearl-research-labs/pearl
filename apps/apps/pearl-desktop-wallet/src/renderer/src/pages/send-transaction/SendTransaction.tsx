@@ -72,7 +72,7 @@ export default function SendTransaction() {
       );
     } finally {
       setBusy(false);
-      void syncWalletData();
+      void syncWalletData(true);
     }
   }
 

@@ -49,7 +49,7 @@ interface PendingNotice {
 }
 
 export default function ActivityPage({onBack}: ActivityPageProps) {
-  const {activities, loading, hasMore, loadMore, reload} = usePagination({
+  const {activities, loading, failed, hasMore, loadMore, reload} = usePagination({
     pageSize: 10,
   });
   const {syncWalletData} = useWalletStore();
@@ -75,7 +75,8 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
       });
     } finally {
       setBusy(null);
-      await Promise.all([reload(), syncWalletData()]);
+      void syncWalletData(true);
+      await reload();
     }
   };
 
@@ -153,7 +154,12 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
 
       {/* Content - Scrollable */}
       <div className="flex-1 overflow-y-auto p-6">
-        {loading && activities.length === 0 ? (
+        {failed ? (
+          <div role="alert" className="space-y-4 py-12 text-center text-gray-700">
+            <p>Activity is unavailable. If a payment lost its reply, check its status before sending again.</p>
+            <Button onClick={reload} disabled={loading}>{loading ? 'Loading…' : 'Retry'}</Button>
+          </div>
+        ) : loading && activities.length === 0 ? (
           <div className="py-12 text-center text-gray-500">
             <p>Loading activities...</p>
           </div>

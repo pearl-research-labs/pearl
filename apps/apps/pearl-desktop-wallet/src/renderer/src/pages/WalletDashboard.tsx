@@ -233,7 +233,9 @@ export default function WalletDashboard() {
 
             {/* Real Activity Data */}
             <div className="space-y-3">
-              {activitiesPreview.length === 0 ? (
+              {!activitiesPreview ? (
+                <p className="text-center text-sm text-gray-500">Recent activity unavailable</p>
+              ) : activitiesPreview.length === 0 ? (
                 <div className="rounded-lg border border-gray-200 bg-white py-8 text-center shadow-sm">
                   <p className="text-sm text-gray-500">No recent activity</p>
                 </div>

@@ -144,3 +144,11 @@ test('activity keeps zero-fee sends and excludes immature mining rewards', () =>
     [['payment', 'sent', 1]]
   );
 });
+
+test('a balance or total outside the exact range is unavailable', async () => {
+  const base = {confirmed: 0, verified_change: 0, pending: 0, immature: 0, reserved: 0, locked: 0, available: 0};
+  for (const extra of [{reserved: 2 ** 53}, {confirmed: Number.MAX_SAFE_INTEGER, pending: 1}]) {
+    const {bridge} = walletBridge({result: {...base, ...extra}});
+    await assert.rejects(bridge.wallet.getBalanceSnapshot(), /exact amount range/);
+  }
+});
