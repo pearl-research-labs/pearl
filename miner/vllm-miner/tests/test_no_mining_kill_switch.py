@@ -272,7 +272,7 @@ def test_hit_signal_allocates_normal_tensors_during_inference_mode(monkeypatch):
     monkeypatch.setattr(pipeline, "_HIT_SIGNALS", {})
 
     with torch.inference_mode():
-        acquired = pipeline._hit_signal_for(torch.device("cuda:0"))
+        acquired = pipeline.hit_signal_for(torch.device("cuda:0"))
 
     assert isinstance(acquired, FakeSignal)
     # Hit-signal buffers size to the largest k any committed tile can prove
@@ -290,7 +290,7 @@ def test_hit_signal_allocates_normal_tensors_during_inference_mode(monkeypatch):
             return False
 
     monkeypatch.setattr(pipeline, "_hit_signal_lock", PrimedLookupMustNotLock())
-    assert pipeline._hit_signal_for(torch.device("cuda:0")) is acquired
+    assert pipeline.hit_signal_for(torch.device("cuda:0")) is acquired
 
 
 def test_hit_signal_concurrent_first_access_constructs_once(monkeypatch):
@@ -318,7 +318,7 @@ def test_hit_signal_concurrent_first_access_constructs_once(monkeypatch):
 
     def acquire():
         start.wait()
-        results.append(pipeline._hit_signal_for(torch.device("cuda:0")))
+        results.append(pipeline.hit_signal_for(torch.device("cuda:0")))
 
     threads = [threading.Thread(target=acquire) for _ in range(8)]
     for thread in threads:
@@ -364,7 +364,7 @@ def test_pipeline_warmup_reports_completion_or_stops(
     )
     monkeypatch.setattr(pipeline, "_ready_variants", set())
     monkeypatch.setattr(pipeline, "_failed_variants", set())
-    monkeypatch.setattr(pipeline, "_hit_signal_for", lambda _device: object())
+    monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: object())
     monkeypatch.setattr(pipeline, "_launch_stages", launch_once)
     monkeypatch.setattr(pipeline.torch, "zeros", lambda *_args, **_kwargs: object())
     monkeypatch.setattr(pipeline.torch.cuda, "Event", FakeEvent)
@@ -378,6 +378,7 @@ def test_pipeline_warmup_reports_completion_or_stops(
         committed_device=Device.BLACKWELL,
         layer_name="test.mined.layer",
         layer_id=1,
+        unmined_workspace=None,
     )
 
     ready = pipeline.warmup_layer_variants(state)

@@ -21,6 +21,7 @@ from vllm_miner.mining_config import (
     threshold_bytes_for,
     tile_indices,
 )
+from vllm_miner.state import BOpening
 from vllm_miner.winners import WinnerCheckCallback
 
 # Host-only: every configuration commits one explicit device.
@@ -45,8 +46,9 @@ class _Signal:
     def __init__(self, hit=None) -> None:
         self.hit = hit
         self.resets = 0
+        self.device = torch.device("cpu")
 
-    def take_owned_hit(self, owner=None):
+    def take_owned_hit(self, owner=None, *, moe_slot=None):
         hit = self.hit
         if hit is None:
             return None
@@ -84,8 +86,8 @@ def test_winner_callback_rearms_before_slow_validation(monkeypatch):
             return self
 
     class Signal(_Signal):
-        def take_owned_hit(self, owner=None):
-            hit = super().take_owned_hit(owner)
+        def take_owned_hit(self, owner=None, *, moe_slot=None):
+            hit = super().take_owned_hit(owner, moe_slot=moe_slot)
             order.append("reset")
             return hit
 
@@ -201,12 +203,14 @@ def test_validated_persistent_hit_builds_canonical_opening(
         target=job.target,
         job=job,
         b_proof=SimpleNamespace(
-            prebuilt_commitment=lambda: prebuilt, ancestor_header=job.parent_header
+            opening=lambda: BOpening(b.int_values, b.scales, prebuilt, None),
+            ancestor_header=job.parent_header,
         ),
     )
     state = SimpleNamespace(
         layer_name="test.layer",
         layer_id=7,
+        experts=0,
         n=b.int_values.shape[0],
         lottery_n=b.int_values.shape[0],
         k=k,
@@ -339,7 +343,13 @@ def test_hit_stamped_with_a_stale_b_seed_is_dropped(monkeypatch):
     config = mining_configuration(2048, 256, device=_DEVICE)
     ctx = SimpleNamespace(job=job, config=config, seed_b=b"\x01" * 32)
     state = SimpleNamespace(
-        layer_name="test.layer", n=256, lottery_n=256, k=2048, lock=threading.Lock(), job_ctx=ctx
+        layer_name="test.layer",
+        experts=0,
+        n=256,
+        lottery_n=256,
+        k=2048,
+        lock=threading.Lock(),
+        job_ctx=ctx,
     )
     hit = SimpleNamespace(
         layer_id=3,
@@ -363,7 +373,7 @@ def test_winner_callback_consumes_only_its_launch_record():
     owners = []
 
     class Signal(_Signal):
-        def take_owned_hit(self, owner=None):
+        def take_owned_hit(self, owner=None, *, moe_slot=None):
             owners.append(owner)
             return None
 
@@ -447,7 +457,9 @@ def _moe_winner_fixture(group_id: int):
         target=job.target,
         job=job,
         b_proof=SimpleNamespace(
-            prebuilt_commitment=lambda: PrebuiltCommitment(comm_b, key_b),
+            opening=lambda: BOpening(
+                b.int_values, b.scales, PrebuiltCommitment(comm_b, key_b), None
+            ),
             ancestor_header=job.parent_header,
         ),
     )
@@ -479,6 +491,7 @@ def _moe_winner_fixture(group_id: int):
         target=threshold_bytes_for(job, k, n_e, device=_DEVICE),
         codes=None,
         scales=None,
+        moe_launch=None,  # an eager launch's record: no epilogue froze it
     )
     moe = MoeLaunch(routing, a.int_values, a.scales)
     return job, state, hit, moe, per_expert
@@ -551,9 +564,12 @@ def test_moe_hit_opens_the_routed_tokens_and_expert_rows(monkeypatch, previous_h
 def test_moe_hit_outside_the_expert_range_is_dropped():
     job, state, hit, moe, _ = _moe_winner_fixture(4)
     manager = SimpleNamespace(get_mining_job=lambda: job)
-    assert winners._matching_context(hit, state, manager, moe=moe) is None
-    # A dense check never opens a payload-less record.
     assert winners._matching_context(hit, state, manager) is None
+    # A dense layer never opens a payload-less record.
+    assert (
+        winners._matching_context(hit, SimpleNamespace(**{**vars(state), "experts": 0}), manager)
+        is None
+    )
 
 
 def test_launch_asks_submission_gate_about_its_captured_job(monkeypatch):
@@ -588,7 +604,7 @@ def test_launch_asks_submission_gate_about_its_captured_job(monkeypatch):
     output.add_.side_effect = lambda candidate: order.append(("bias", candidate)) or output
     launch_args = []
     monkeypatch.setattr(pipeline, "get_async_manager", lambda: manager)
-    monkeypatch.setattr(pipeline, "_hit_signal_for", lambda _device: object())
+    monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: object())
     monkeypatch.setattr(pipeline, "_ensure_completion_worker_started", lambda: None)
     activation = MagicMock()
     monkeypatch.setattr(pipeline.torch, "empty", lambda *_args, **_kwargs: activation)
@@ -691,7 +707,7 @@ def test_serving_activation_writes_live_prefix_and_zeros_only_tail(monkeypatch):
     )
     ctx = SimpleNamespace(config=object())
     monkeypatch.setattr(pipeline, "_ensure_completion_worker_started", lambda: None)
-    monkeypatch.setattr(pipeline, "_hit_signal_for", lambda _device: object())
+    monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: object())
     monkeypatch.setattr(pipeline, "register_mining_completion", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(pipeline.torch.cuda, "Event", Event)
     # This test drives the activation/callback plumbing with a toy (n, k); the
@@ -828,7 +844,7 @@ def test_unretained_launches_decline_before_allocation_when_completions_are_full
     monkeypatch.setattr(pipeline, "_ensure_completion_worker_started", lambda: None)
     monkeypatch.setattr(pipeline.torch, "empty", allocate)
     monkeypatch.setattr(pipeline, "effective_work_per_matmul", lambda *_a, **_k: 0)
-    monkeypatch.setattr(pipeline, "_hit_signal_for", lambda _device: object())
+    monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: object())
     monkeypatch.setattr(
         pipeline,
         "_launch_stages",
@@ -1121,3 +1137,82 @@ def test_winner_retention_uses_its_own_configured_capacity(monkeypatch):
     assert pipeline.mine_launch(state, ctx, 256, 8, lambda _activation: None) is None
     leases.try_acquire.assert_called_once_with(9)
     allocate.assert_not_called()
+
+
+def test_moe_hit_on_a_regenerated_b_opens_a_verifying_proof(monkeypatch):
+    """MINER_PIN_MINING_JOB: the layer keeps no host planes; its B proof context holds CPU B's
+    retained subtree values and re-encodes the opened rows from the plane source. The winner
+    opening carries a lazy B, regenerates only the subtrees the tile touches, and the proof
+    is byte-identical to the host-plane one and accepted by the cert-v4 verifier."""
+    from miner_base import commitment
+    from miner_base.block_submission import create_proof
+    from miner_base.commitment import retain_planes
+    from pearl_mining import (
+        CERT_VERSION_PLAIN_FP8,
+        IncompleteBlockHeader,
+        verify_plain_proof_for_cert_version,
+    )
+    from vllm_miner.state import BProofContext
+
+    monkeypatch.setattr(commitment, "SUBTREE_BYTES", 64 * 1024)
+    w = 1
+    job, state, hit, moe, _ = _moe_winner_fixture(w)
+    ctx = state.job_ctx
+    codes, scales = state.weight_cpu, state.weight_scale_cpu
+    reads: list[slice] = []
+
+    def regenerate(rows: slice) -> tuple[torch.Tensor, torch.Tensor]:
+        reads.append(rows)
+        return codes[rows].clone(), scales[rows].clone()
+
+    host_proof = ctx.b_proof
+    ctx.b_proof = BProofContext(
+        key_b=ctx.key_b,
+        ancestor_header=bytes(job.parent_header),
+        seed_b=ctx.seed_b,
+        p_b=ctx.config.p_b(state.n),
+        codes=None,
+        scales=None,
+        commit_leaf=ctx.config.chunk_size,
+        retained=retain_planes([codes, scales], ctx.key_b, ctx.config.b_hash_id, threads=4),
+        regenerate=regenerate,
+    )
+    state.weight_cpu = state.weight_scale_cpu = None
+    submitted = []
+
+    class Manager:
+        @staticmethod
+        def get_mining_job():
+            return job
+
+        @staticmethod
+        def handle_submit_block(opening, _job, *, timeout):
+            submitted.append(opening)
+            return True
+
+    monkeypatch.setattr(winners, "lookup_state_by_layer_id", lambda _layer_id: state)
+    WinnerCheckCallback(
+        signal=_Signal(hit),
+        leases=_Leases(),
+        manager=Manager(),
+        pow_key_host=torch.zeros(32, dtype=torch.uint8),
+        moe=moe,
+    )._handle_hit(hit)
+
+    (opening,) = submitted
+    assert opening.b_codes is None and opening.b_regenerated is not None
+    assert reads == []  # nothing regenerated until the proof opens B
+    header = IncompleteBlockHeader.from_bytes(job.incomplete_header_bytes)
+    proof = create_proof(opening.owned_copy(), header, job.parent_header)
+    assert len(reads) == 1 and reads[0].stop - reads[0].start < state.n
+    host_b = host_proof.opening()
+    host_opening = replace(
+        opening,
+        b_codes=host_b.codes,
+        b_scales=host_b.scales,
+        b_commitment=host_b.commitment,
+        b_regenerated=None,
+    )
+    assert proof.to_base64() == create_proof(host_opening, header, job.parent_header).to_base64()
+    accepted, message = verify_plain_proof_for_cert_version(CERT_VERSION_PLAIN_FP8, header, proof)
+    assert accepted, message

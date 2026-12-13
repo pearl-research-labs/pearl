@@ -12,12 +12,14 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import from_dlpack
 
+from .._utils._arch import Arch
 from .._utils._compile import get_or_compile
 from .._utils._stream import get_stream
 from .._utils._validation import require_tensor
 from ..noisy_quant._host import (
     NoisyQuantConfig,
     _launch_prep,
+    noisy_quant_workspace_shapes,
 )
 from ..noisy_quant._quantization_ops import _L_E2, _noise_base_words
 from ..protocol_constants import R
@@ -41,10 +43,25 @@ _B_SIDE_NAMES = (
     "e2",
     "b_prime",
     "b_peel",
+    "bf1_partials",
+    "counters",
 )
 
 _gram_cache: dict[tuple, object] = {}
 _fixup_cache: dict[tuple, object] = {}
+
+
+def noisy_quant_b_workspace_shapes(
+    n: int, k: int, config: NoisyQuantBConfig | None = None, arch: Arch | None = None
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """Return caller-owned partial, counter, and gram workspace shapes.
+
+    The first two mirror the A side (``config=None`` sizes for the family
+    default ``noisy_quant_b(..., config=None)`` launches on ``arch``, the
+    current device's family when omitted); ``gram`` is the peel epilogue's
+    f32 ``F2 @ F1^T`` factor (see ``_kernel.py``).
+    """
+    return (*noisy_quant_workspace_shapes(n, k, config, arch), (R, R))
 
 
 def noisy_quant_b(
@@ -59,14 +76,14 @@ def noisy_quant_b(
     e2: torch.Tensor,
     b_prime: torch.Tensor,
     b_peel: torch.Tensor,
+    bf1_partials: torch.Tensor,
+    counters: torch.Tensor,
     gram: torch.Tensor,
     *,
     config: NoisyQuantBConfig | None = None,
+    row_base: int = 0,
 ) -> None:
-    """Launch B-side noising into caller-owned outputs.
-
-    ``gram`` is the one caller-owned workspace: the peel epilogue's ``(R, R)``
-    f32 ``F2 @ F1^T`` factor (see ``_kernel.py``).
+    """Launch B-side noising into caller-owned outputs and workspaces.
 
     ``codes`` and ``scales`` are the two committed block-scaled weight planes
     (``PrequantMatrix``'s int8 codes and BF16 group scales) and ``commit_stats``
@@ -82,11 +99,10 @@ def noisy_quant_b(
     BF16 and ``mixed_gemm`` requires a contiguous FP32 operand.
 
     ``c_b`` is B's 32-byte noise-line key (``Subkey("noise-line", noise
-    seedB)``). The launch covers the whole matrix -- E2 rows are addressed by
-    global row index -- so cancellation granularity is the launch.
-
-    The producer chain is ``pre_quant`` -> ``tensor_hash_plus_stats_b`` ->
-    ``noise_lines``.
+    seedB)``). Cancellation granularity is one launch.
+    ``row_base`` marks the launch as rows ``[row_base, row_base + n)``
+    of a larger stacked B (one EP rank's experts): E2 lines are drawn at
+    those global rows. It is a compile constant (one variant per rank).
     """
     n, k = codes.shape
     device = codes.device
@@ -110,9 +126,12 @@ def noisy_quant_b(
         e2,
         b_prime,
         b_peel,
+        bf1_partials,
+        counters,
         entry="noisy_quant_b",
         names=_B_SIDE_NAMES,
         msg_base=_noise_base_words(_L_E2),
+        row_base=row_base,
         config=config,
     )
 

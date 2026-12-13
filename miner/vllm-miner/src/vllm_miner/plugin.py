@@ -71,9 +71,52 @@ def install_pearl_worker_runtime_hook() -> None:
         wrap_callable_once(WorkerWrapperBase, "init_device", make_wrapper)
 
 
+def install_strict_cadence_scheduler() -> None:
+    """Make ``StrictCadenceAsyncScheduler`` vLLM's default scheduler class.
+
+    Wraps ``SchedulerConfig.get_scheduler_cls``, which the engine core calls once, after
+    ``VllmConfig`` has settled async scheduling. A ``--scheduler-cls`` the user gave wins.
+    """
+    from vllm.config import SchedulerConfig
+
+    def make_wrapper(original: Callable) -> Callable:
+        def get_scheduler_cls(self: SchedulerConfig) -> type:
+            if self.scheduler_cls is not None:
+                _LOGGER.info(
+                    f"Scheduler: --scheduler-cls {self.scheduler_cls} (user-given); "
+                    "Pearl strict prefill cadence is off"
+                )
+                return original(self)
+            if not self.async_scheduling:
+                # The serving setup is async; there is no sync-scheduler variant.
+                _LOGGER.warning(
+                    "Scheduler: vLLM chose synchronous scheduling; "
+                    "Pearl strict prefill cadence is off"
+                )
+                return original(self)
+            from .scheduler import StrictCadenceAsyncScheduler
+
+            _LOGGER.info(
+                "Scheduler: Pearl StrictCadenceAsyncScheduler "
+                f"(prefill_schedule_interval={self.prefill_schedule_interval})"
+            )
+            return StrictCadenceAsyncScheduler
+
+        return get_scheduler_cls
+
+    with _install_lock:
+        wrap_callable_once(SchedulerConfig, "get_scheduler_cls", make_wrapper)
+
+
 def register_pearl_miner_layer() -> None:
-    """Register the Pearl quantization method and defer CUDA runtime setup to init_device."""
+    """Register the Pearl quantization method, scheduler and engine reload boundary; defer
+    CUDA runtime setup to init_device."""
+    from .engine_lifecycle import install_engine_reload_boundary
+
     install_pearl_worker_runtime_hook()
+    install_strict_cadence_scheduler()
+    with _install_lock:
+        install_engine_reload_boundary()
     if MinerSettings().register_quantization:
         from vllm.model_executor.layers.quantization import register_quantization_config
 

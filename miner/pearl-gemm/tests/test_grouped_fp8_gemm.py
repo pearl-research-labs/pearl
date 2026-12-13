@@ -14,7 +14,13 @@ from pearl_gemm import (
     grouped_fp8_gemm_scale_shapes,
 )
 from pearl_gemm._utils._arch import Arch, arch_of
-from pearl_gemm.grouped_fp8_gemm import MAX_GROUPED_ROWS, WIDE_TILE_MIN_TOKENS_PER_GROUP
+from pearl_gemm.grouped_fp8_gemm import (
+    MAX_GROUPED_ROWS,
+    SMALL_TILE_MAX_TOKENS_PER_GROUP,
+    WIDE_TILE_MIN_TOKENS_PER_GROUP,
+    _kernel_blockwise,
+)
+from pearl_gemm.grouped_fp8_gemm._host import _sched_counter
 from pearl_gemm.grouped_fp8_gemm._kernel import GroupedGemmSm100
 
 _ON_SM100 = arch_of() is Arch.SM100
@@ -26,7 +32,7 @@ _SHAPES = [
     # E, tokens/expert, n, k  (tokens/expert multiple of 4)
     (4, 4, 256, 256),
     (8, 8, 512, 256),
-    (32, 4, 4096, 6144),  # GLM-5.2 fused gate+up, m_total=128
+    (32, 4, 4096, 6144),  # a fused gate+up, m_total=128
 ]
 
 
@@ -220,8 +226,8 @@ def test_wide_tile_ragged_groups(mode, mma_sm, tile_n, cluster_n):
 
 
 @sm100_only
-def test_wide_tile_glm_shape():
-    """GLM-5.2 gate+up at 256 tokens/expert on the 2-CTA 256x256 / (2,2) config."""
+def test_wide_tile_gate_up_shape():
+    """A 32-expert gate+up at 256 tokens/expert on the 2-CTA 256x256 / (2,2) config."""
     torch.manual_seed(5)
     a, b, a_scale, b_scale, m_indptr, out = _buffers(32, 256, 4096, 6144)
     config = GroupedFp8GemmConfig(mma_sm=2, full_k_acc=True, tile_n=256, cluster_n=2)
@@ -237,11 +243,74 @@ def test_config_rejects_wide_tile_without_full_k():
 
 @pytest.mark.parametrize("mma_sm", [1, 2])
 def test_config_rejects_dynamic_schedule_with_n_cluster(mma_sm):
-    """The dynamic claim is shared across the M pair only."""
+    """The blockwise order's dynamic claim is shared across the M pair only."""
     with pytest.raises(ValueError, match="cluster_n=1"):
         GroupedFp8GemmConfig(scheduler="dynamic", cluster_n=2, mma_sm=mma_sm)
     with pytest.raises(ValueError, match="cluster_n=1"):
-        GroupedGemmSm100(scale_major_k=False, mma_sm=mma_sm, scheduler="dynamic", cluster_n=2)
+        _kernel_blockwise.GroupedGemmSm100(
+            scale_major_k=False, mma_sm=mma_sm, scheduler="dynamic", cluster_n=2
+        )
+
+
+def test_config_rejects_512_wide_tile_off_the_cta_pair():
+    with pytest.raises(ValueError, match="mma_sm=2"):
+        GroupedFp8GemmConfig(tile_n=512, full_k_acc=True)
+
+
+@sm100_only
+def test_512_wide_tile_requires_n_multiple_of_512():
+    a, b, a_scale, b_scale, m_indptr, out = _buffers(2, 256, 768, 256)
+    config = GroupedFp8GemmConfig(mma_sm=2, tile_n=512, full_k_acc=True)
+    with pytest.raises(ValueError, match="multiple of 512"):
+        grouped_fp8_gemm(a, b, a_scale, b_scale, m_indptr, out, config=config)
+
+
+# K-tile counts for the 512-wide tile: odd, and a multiple of its ring depth.
+_WIDE_512_K_TILES = [3, 8]
+
+
+@pytest.mark.parametrize("k_tiles", _WIDE_512_K_TILES, ids=[f"k{t}" for t in _WIDE_512_K_TILES])
+@pytest.mark.parametrize("mode", ["MN", "K"])
+@sm100_only
+def test_512_wide_tile_matches_256_wide_tile_bitwise(k_tiles, mode):
+    """The 2-CTA 512-wide tile (two UMMA N atoms into one TMEM stage, epilogue
+    over the 512-column span) computes the same bits as the 256-wide tile on
+    ragged, partial and empty groups, an odd N-tile count, and writes nothing
+    behind the last group; ``auto``-shaped configs and the dynamic schedule
+    included."""
+    torch.manual_seed(500 + k_tiles)
+    counts = [20, 0, 300, 4, 0, 132, 260, 64]
+    num_groups, n, k = len(counts), 1536, 128 * k_tiles
+    m = sum(counts)
+    a, b, a_scale, b_scale, m_indptr, out_big = _ragged_inputs(counts, n, k, mode, sentinel_tail=64)
+    a_scale, b_scale = _k_constant_scales(a_scale.shape, b_scale.shape, m, n, num_groups, mode)
+    ref = _scaled_ref(a, b, a_scale, b_scale, m_indptr, mode)
+    narrow = GroupedFp8GemmConfig(scale_major_mode=mode, mma_sm=2, tile_n=256, full_k_acc=True)
+    grouped_fp8_gemm(a, b, a_scale, b_scale, m_indptr, out_big[:m], config=narrow)
+    torch.cuda.synchronize()
+    expected = out_big[:m].clone()
+    _assert_close(expected, ref)
+    for scheduler in ("static", "dynamic"):
+        wide = GroupedFp8GemmConfig(
+            scale_major_mode=mode, mma_sm=2, tile_n=512, scheduler=scheduler, full_k_acc=True
+        )
+        out_big.fill_(12345.0)
+        grouped_fp8_gemm(a, b, a_scale, b_scale, m_indptr, out_big[:m], config=wide)
+        torch.cuda.synchronize()
+        assert torch.equal(out_big[:m], expected), scheduler
+        assert torch.all(out_big[m:] == 12345.0), "rows behind the last group were written"
+
+
+def test_config_rejects_dynamic_schedule_past_a_cluster_of_two():
+    """The full-K dynamic claim is relayed through one mailbox, so it spans two CTAs:
+    the M pair or the N pair, never a cluster of four."""
+    with pytest.raises(ValueError, match="cluster of at most two"):
+        GroupedFp8GemmConfig(scheduler="dynamic", cluster_n=2, mma_sm=2, full_k_acc=True)
+    with pytest.raises(ValueError, match="cluster of at most two"):
+        GroupedGemmSm100(scale_major_k=False, mma_sm=2, scheduler="dynamic", cluster_n=2)
+    # The 1-SM N pair carries the mailbox and is accepted.
+    GroupedFp8GemmConfig(scheduler="dynamic", cluster_n=2, mma_sm=1, full_k_acc=True)
+    GroupedGemmSm100(scale_major_k=False, mma_sm=1, scheduler="dynamic", cluster_n=2)
 
 
 @pytest.mark.parametrize("knob", ["mma_sm", "tile_n", "cluster_n"])
@@ -266,13 +335,21 @@ def test_non_tensor_operands_raise_type_error(bad):
         grouped_fp8_gemm(operands["a"], operands["b"], a_scale, b_scale, m_indptr, out)
 
 
-@pytest.mark.parametrize("mma_sm", [1, 2])
+# (mma_sm, cluster_n): every cluster of at most two CTAs -- one CTA, the M
+# pair and the N pair.
+_DYNAMIC_CLUSTERS = [(1, 1), (2, 1), (1, 2)]
+
+
+@pytest.mark.parametrize(
+    "mma_sm,cluster_n", _DYNAMIC_CLUSTERS, ids=[f"sm{s}_c{c}" for s, c in _DYNAMIC_CLUSTERS]
+)
 @pytest.mark.parametrize("group_order", ["index", "lpt"])
 @sm100_only
-def test_dynamic_schedule_matches_static_bitwise(mma_sm, group_order):
+def test_dynamic_schedule_matches_static_bitwise(mma_sm, cluster_n, group_order):
     """More tiles than clusters (the dynamic fetch path and the counter reset
     are exercised), skewed groups spanning several 31-group scan windows:
-    every schedule and visiting order yields the same bits, launch after launch."""
+    every schedule and visiting order yields the same bits, launch after launch,
+    and every launch leaves the shared scheduler counters zeroed for the next."""
     torch.manual_seed(11)
     counts = [4 * ((7 * g) % 23 + 1) for g in range(40)]
     counts[3], counts[17], counts[30], counts[38] = 1000, 0, 520, 0
@@ -295,15 +372,21 @@ def test_dynamic_schedule_matches_static_bitwise(mma_sm, group_order):
     torch.cuda.synchronize()
     expected = out.clone()
     _assert_close(expected, _scaled_ref(a, b, a_scale, b_scale, m_indptr, "MN"))
-    dynamic = GroupedFp8GemmConfig(mma_sm=mma_sm, full_k_acc=True, scheduler="dynamic")
-    for config in (static, dynamic):
-        for _ in range(4):
+    counter = _sched_counter(a.device)
+    for config in (
+        GroupedFp8GemmConfig(mma_sm=mma_sm, cluster_n=cluster_n, full_k_acc=True),
+        GroupedFp8GemmConfig(
+            mma_sm=mma_sm, cluster_n=cluster_n, scheduler="dynamic", full_k_acc=True
+        ),
+    ):
+        for _ in range(8):
             out.zero_()
             grouped_fp8_gemm(
                 a, b, a_scale, b_scale, m_indptr, out, config=config, group_order=order
             )
             torch.cuda.synchronize()
             assert torch.equal(out, expected)
+            assert torch.count_nonzero(counter).item() == 0, "scheduler counters left non-zero"
 
 
 @pytest.mark.parametrize("scheduler", ["static", "dynamic"])
@@ -514,6 +597,12 @@ def test_rejects_tile_schedules_past_the_int32_scheduler():
             *placeholders,
             config=GroupedFp8GemmConfig(mma_sm=1, tile_n=256, full_k_acc=True),
         )
+    # The pinned 64-row tile doubles the M tiles: 2**16 + 1 of them x 2**14 N
+    # tiles leaves no headroom, though the 128-row tile's count would fit.
+    small = GroupedFp8GemmConfig.auto(64, 8, full_k_acc=True, mma_sm=1, cluster_n=1, tile_n=128)
+    assert small.tile_m == 64
+    with pytest.raises(ValueError, match="no headroom"):
+        grouped_fp8_gemm(_expanded(2**22, k), stacked_b(1, 2**21), *placeholders, config=small)
 
 
 def test_scheduler_geometry_bounds():
@@ -555,7 +644,7 @@ def test_auto_config_selects_the_wide_tile_by_average_tokens_per_group():
     below, at = WIDE_TILE_MIN_TOKENS_PER_GROUP * e - 1, WIDE_TILE_MIN_TOKENS_PER_GROUP * e
     assert GroupedFp8GemmConfig.auto(at, e) == GroupedFp8GemmConfig()
     assert GroupedFp8GemmConfig.auto(below, e, full_k_acc=True) == GroupedFp8GemmConfig(
-        full_k_acc=True
+        full_k_acc=True, cluster_n=2
     )
     assert GroupedFp8GemmConfig.auto(at, e, full_k_acc=True) == GroupedFp8GemmConfig(
         full_k_acc=True, mma_sm=2, tile_n=256
@@ -563,6 +652,103 @@ def test_auto_config_selects_the_wide_tile_by_average_tokens_per_group():
     assert GroupedFp8GemmConfig.auto(
         at, e, full_k_acc=True, tile_n=128, scheduler="dynamic"
     ) == GroupedFp8GemmConfig(full_k_acc=True, mma_sm=2, tile_n=128, scheduler="dynamic")
+
+
+def test_auto_config_pairs_the_1sm_tile_between_the_small_and_the_wide_tile():
+    """``cluster_n=2`` on the 1-SM tile strictly between
+    ``SMALL_TILE_MAX_TOKENS_PER_GROUP`` and ``WIDE_TILE_MIN_TOKENS_PER_GROUP``
+    tokens per group; the 64-row tile and the 2-CTA tile stay single; an
+    explicit ``cluster_n`` wins."""
+    e = 32
+    small_max, wide_min = SMALL_TILE_MAX_TOKENS_PER_GROUP * e, WIDE_TILE_MIN_TOKENS_PER_GROUP * e
+    assert GroupedFp8GemmConfig.auto(small_max, e, full_k_acc=True) == GroupedFp8GemmConfig(
+        full_k_acc=True
+    )
+    paired = GroupedFp8GemmConfig.auto(small_max + 1, e, full_k_acc=True)
+    assert paired == GroupedFp8GemmConfig(cluster_n=2, full_k_acc=True)
+    assert paired.tile_m == 128
+    assert GroupedFp8GemmConfig.auto(
+        small_max + 1, e, mma_sm=2, full_k_acc=True
+    ) == GroupedFp8GemmConfig(mma_sm=2, full_k_acc=True)
+    assert GroupedFp8GemmConfig.auto(
+        small_max + 1, e, cluster_n=1, full_k_acc=True
+    ) == GroupedFp8GemmConfig(full_k_acc=True)
+    assert GroupedFp8GemmConfig.auto(wide_min - 1, e, full_k_acc=True).cluster_n == 2
+
+
+def test_auto_config_widens_the_paired_tile_where_n_fills_the_grid():
+    """In the paired band ``tile_n=256`` needs ``n`` (a multiple of 256) whose
+    256-wide layout fills the last wave of the persistent grid at least as
+    well as the 128-wide one: E=48, n=6144 at 128 tokens/expert does
+    (``wide_fill``), E=32, n=4096 does not (``narrow_fill``); ``n`` unknown or
+    explicit ``tile_n`` keep 128."""
+    if torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count != 148:
+        pytest.skip("the wave fills below assume a 148-SM device")
+    wide_fill = GroupedFp8GemmConfig.auto(48 * 128, 48, n=6144, full_k_acc=True)
+    assert wide_fill == GroupedFp8GemmConfig(tile_n=256, cluster_n=2, full_k_acc=True)
+    assert wide_fill.tile_m == 128
+    assert (
+        GroupedFp8GemmConfig.auto(48 * 128, 48, n=6144, cluster_n=1, full_k_acc=True).tile_n == 256
+    )
+    narrow_fill = GroupedFp8GemmConfig.auto(32 * 128, 32, n=4096, full_k_acc=True)
+    assert narrow_fill == GroupedFp8GemmConfig(cluster_n=2, full_k_acc=True)
+    assert GroupedFp8GemmConfig.auto(48 * 128, 48, full_k_acc=True).tile_n == 128
+    assert GroupedFp8GemmConfig.auto(48 * 128, 48, n=6144 + 128, full_k_acc=True).tile_n == 128
+    assert (
+        GroupedFp8GemmConfig.auto(48 * 128, 48, n=6144, tile_n=128, full_k_acc=True).tile_n == 128
+    )
+    assert GroupedFp8GemmConfig.auto(48 * 64, 48, n=6144, full_k_acc=True).tile_n == 128
+    # At the 2-CTA crossover the same n widens the pair to 512.
+    assert GroupedFp8GemmConfig.auto(48 * 160, 48, n=6144, full_k_acc=True) == GroupedFp8GemmConfig(
+        mma_sm=2, tile_n=512, full_k_acc=True
+    )
+    assert GroupedFp8GemmConfig.auto(48 * 160, 48, full_k_acc=True).tile_n == 256
+
+
+@pytest.mark.parametrize("n", [0, -512, 512.0])
+def test_auto_config_rejects_a_non_positive_or_non_int_n(n):
+    """Rejected up front in every regime, not only where the wave-fill
+    arithmetic would divide by the tile count."""
+    for cum_m in (48 * 16, 48 * 128, 48 * 160):
+        with pytest.raises(ValueError, match="n must be a positive int"):
+            GroupedFp8GemmConfig.auto(cum_m, 48, n=n, full_k_acc=True)
+
+
+# (mma_sm, tile_n, n): every tile shape that has a cluster pair, with an N
+# tile count that leaves the last pair half empty.
+_PAIRED_SHAPES = [(1, 128, 1152), (1, 256, 1280), (2, 256, 1280)]
+
+
+@pytest.mark.parametrize(
+    "mma_sm,tile_n,n", _PAIRED_SHAPES, ids=[f"sm{s}_n{t}" for s, t, _ in _PAIRED_SHAPES]
+)
+@pytest.mark.parametrize("mode", ["MN", "K"])
+@sm100_only
+def test_cluster_pair_matches_single_cta_bitwise(mode, mma_sm, tile_n, n):
+    """``cluster_n=2`` (A multicast across the N-adjacent pair) computes the
+    same bits as ``cluster_n=1`` on ragged, partial and empty groups with an
+    odd K-tile count, and writes nothing behind the last group."""
+    torch.manual_seed(23 + mma_sm + tile_n)
+    counts = [20, 0, 300, 4, 0, 132, 260, 64]
+    num_groups, k = len(counts), 128 * 5
+    m = sum(counts)
+    a, b, a_scale, b_scale, m_indptr, out_big = _ragged_inputs(counts, n, k, mode, sentinel_tail=64)
+    a_scale, b_scale = _k_constant_scales(a_scale.shape, b_scale.shape, m, n, num_groups, mode)
+    single = GroupedFp8GemmConfig(
+        scale_major_mode=mode, mma_sm=mma_sm, tile_n=tile_n, full_k_acc=True
+    )
+    grouped_fp8_gemm(a, b, a_scale, b_scale, m_indptr, out_big[:m], config=single)
+    torch.cuda.synchronize()
+    expected = out_big[:m].clone()
+    _assert_close(expected, _scaled_ref(a, b, a_scale, b_scale, m_indptr, mode))
+    out_big.fill_(12345.0)
+    paired = GroupedFp8GemmConfig(
+        scale_major_mode=mode, mma_sm=mma_sm, tile_n=tile_n, cluster_n=2, full_k_acc=True
+    )
+    grouped_fp8_gemm(a, b, a_scale, b_scale, m_indptr, out_big[:m], config=paired)
+    torch.cuda.synchronize()
+    assert torch.equal(out_big[:m], expected)
+    assert torch.all(out_big[m:] == 12345.0), "rows behind the last group were written"
 
 
 @sm100_only

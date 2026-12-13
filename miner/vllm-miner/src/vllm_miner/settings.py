@@ -108,6 +108,13 @@ def set_miner_settings(settings: MinerSettings) -> None:
     _miner_settings = settings
 
 
+def pinned_regeneration() -> bool:
+    """MINER_PIN_MINING_JOB with mining on: each layer's B is prepared once at load and its
+    host planes give way to regeneration from the checkpoint."""
+    settings = miner_settings()
+    return settings.pin_mining_job and not settings.no_mining
+
+
 @cache
 def _compiled(entry: str) -> re.Pattern[str]:
     return re.compile(entry[3:])

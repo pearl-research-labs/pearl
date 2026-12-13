@@ -4,12 +4,15 @@ work already in flight. Pure host logic: no GPU needed."""
 import threading
 import time
 from collections import deque
+from types import SimpleNamespace
 
 import pytest
+import torch
 import vllm_miner.capture as gcs
 from miner_base.async_loop_manager import AsyncLoopManager
 from miner_base.settings import MinerSettings
 from pearl_gateway.config import MinerRpcConfig
+from vllm_miner import graph_replay, linear_op, pipeline
 from vllm_miner.capture import (
     gpu_mining_producer,
     graph_setup_no_mining,
@@ -343,3 +346,35 @@ def test_nested_producer_slots_keep_the_holder_named(_open_admission):
         assert gcs._producer_slots, "the outer holder must still be named"
     assert gcs.mining_gpu_work_idle()
     assert not gcs._producer_slots, "every slot released, so no holder remains"
+
+
+def test_capture_window_admits_captured_launches_while_the_gate_holds(monkeypatch):
+    """Mining in CUDA graphs keeps the gate's default: during capture_model the eager
+    producers stay refused, and only launches the capture window admits
+    record (into the graph, not onto the GPU)."""
+    # Imported before hit_signal_for is patched: lps binds pipeline.hit_signal_for at import.
+    import vllm_miner.lps  # noqa: F401
+
+    monkeypatch.setattr(graph_replay, "_captures_graphs", True)
+    monkeypatch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=False))
+    monkeypatch.setattr(graph_replay, "_install_capture_end_hooks", lambda: None)
+    monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: None)
+    monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
+    monkeypatch.setattr(gcs, "wait_for_mining_producers_idle", lambda _timeout: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    state = SimpleNamespace(
+        layer_id=3,
+        layer_name="model.layers.3.self_attn.o_proj",
+        mineable=True,
+        experts=0,
+        n=6144,
+        k=16384,
+        job_ctx=SimpleNamespace(job=object()),
+        lock=threading.Lock(),
+    )
+    with gcs.mining_suspended_for_capture("capture_model"), graph_replay.capture_window():
+        with gpu_mining_producer() as admitted:
+            assert not admitted
+        assert linear_op._eager_mining_blocked(state, 4096)
+        assert linear_op._captured_admission(state, 4096) == (4096, state.job_ctx)
+    assert linear_op._captured_admission(state, 4096) is None

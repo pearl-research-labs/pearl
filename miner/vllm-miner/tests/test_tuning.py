@@ -247,7 +247,7 @@ def test_pipeline_configs_are_resolved_once_per_device_shape(monkeypatch):
 
 
 def test_pipeline_rejects_invalid_noisy_quant_record(monkeypatch):
-    """Config-time validation used to live in ``noisy_quant_workspace_shapes``."""
+    """The pipeline rejects an invalid ``noisy_quant`` tuning record."""
 
     def resolve(_name, kernel, *, legal=None, require_legal=False, exact=False, **shape):
         if kernel == "noisy_quant":

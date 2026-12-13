@@ -31,6 +31,7 @@ _process_global_depth = 0
 _launch_suspension_depth = 0
 _capture_launch_suspended = False
 _producer_permanently_suspended = False
+_producers_suspended = False
 _admission_closed = False
 _active_producers = 0
 _producer_slots: collections.Counter[str] = collections.Counter()
@@ -86,7 +87,12 @@ def suspend_mining_launches() -> Iterator[None]:
             _launch_suspension_depth -= 1
 
 
-def _will_capture_cuda_graphs() -> bool:
+def in_suspend_mining_launches() -> bool:
+    """Whether a ``suspend_mining_launches()`` scope (worker warm-up) is open."""
+    return _launch_suspension_depth > 0
+
+
+def will_capture_cuda_graphs() -> bool:
     try:
         from vllm.config import get_current_vllm_config
         from vllm.config.compilation import CUDAGraphMode
@@ -107,7 +113,7 @@ def _will_capture_cuda_graphs() -> bool:
 def suspend_submissions_until_capture_complete() -> None:
     """Suspend mined launches across model-load -> capture_model when graphs are enabled."""
     global _capture_launch_suspended
-    if not _will_capture_cuda_graphs():
+    if not will_capture_cuda_graphs():
         return
     with _STATE:
         _capture_launch_suspended = True
@@ -120,15 +126,38 @@ def resume_submissions_after_capture() -> None:
         _capture_launch_suspended = False
 
 
+def suspend_mining_producers(reason: str) -> None:
+    """Close producer admission across separate framework hooks (vLLM sleep to wake-up)."""
+    global _producers_suspended
+    with _STATE:
+        _producers_suspended = True
+        _STATE.notify_all()
+    _LOGGER.debug(f"Mining producers suspended ({reason})")
+
+
+def resume_mining_producers() -> None:
+    global _producers_suspended
+    with _STATE:
+        _producers_suspended = False
+        _STATE.notify_all()
+    _LOGGER.debug("Mining producers resumed")
+
+
 def mining_launches_suspended() -> bool:
     return (
-        _launch_suspension_depth > 0 or _capture_launch_suspended or _producer_permanently_suspended
+        in_suspend_mining_launches()
+        or _capture_launch_suspended
+        or _producer_permanently_suspended
+        or _producers_suspended
     )
 
 
 def mining_producer_admission_open() -> bool:
     return (
-        not _admission_closed and _process_global_depth == 0 and not _producer_permanently_suspended
+        not _admission_closed
+        and _process_global_depth == 0
+        and not _producer_permanently_suspended
+        and not _producers_suspended
     )
 
 

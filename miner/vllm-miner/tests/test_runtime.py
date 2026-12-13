@@ -138,7 +138,7 @@ def test_gpu_runtime_release_waits_for_memory_safety(
         wait_for_continuations,
     )
 
-    safe, error = runtime._gpu_runtime_safe_to_release(1.0)
+    safe, error = runtime.wait_for_gpu_runtime_quiesced(1.0)
 
     assert safe is expected
     assert (error is None) is expected
@@ -167,7 +167,7 @@ def test_delete_state_cannot_reopen_admission_from_concurrent_flush(monkeypatch)
     monkeypatch.setattr(runtime, "_async_manager", manager)
     monkeypatch.setattr(runtime, "_runtime_poisoned", False)
     monkeypatch.setattr(runtime, "close_mining_admission", close_admission)
-    monkeypatch.setattr(runtime, "_gpu_runtime_safe_to_release", lambda _timeout: (True, None))
+    monkeypatch.setattr(runtime, "wait_for_gpu_runtime_quiesced", lambda _timeout: (True, None))
 
     flush_result: list[bool] = []
     flush = threading.Thread(
@@ -196,7 +196,7 @@ def test_delete_state_poisons_when_safety_query_raises(monkeypatch):
     monkeypatch.setattr(runtime, "_runtime_poisoned", False)
     monkeypatch.setattr(
         runtime,
-        "_gpu_runtime_safe_to_release",
+        "wait_for_gpu_runtime_quiesced",
         Mock(side_effect=RuntimeError("CUDA query failed")),
     )
 

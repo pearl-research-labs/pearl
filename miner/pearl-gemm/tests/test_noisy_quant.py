@@ -10,12 +10,17 @@ The kernel reads the committed codes and scales blobs and opens them in
 registers, so the bit-exact gates also pin the in-kernel decode.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 
 from pearl_gemm import (
+    PAD_RECORD_WORDS,
     NoiseLoadMode,
     NoisyQuantConfig,
+    PadScatter,
+    default_noisy_quant_config,
     noisy_quant,
     pack_noise_factor,
     pre_quant,
@@ -23,9 +28,16 @@ from pearl_gemm import (
     validate_noisy_quant_config,
 )
 from pearl_gemm._utils._arch import Arch, arch_of
-from pearl_gemm.protocol_constants import R
+from pearl_gemm.noisy_quant import resolve_noisy_quant_config
+from pearl_gemm.protocol_constants import PACKED_NOISE_K, R
 from tests.helpers.chain import commit_a, f_bases
 from tests.helpers.digests import blackwell_digests, digest, fixture_input
+from tests.helpers.preprocess import a_workspaces as _workspaces
+
+_SM100_ONLY = pytest.mark.skipif(
+    not torch.cuda.is_available() or arch_of(torch.device("cuda")) is not Arch.SM100,
+    reason="SM100-only",
+)
 
 
 def _rel(got: torch.Tensor, ref: torch.Tensor) -> float:
@@ -95,6 +107,7 @@ def _assert_chain_matches_pinned(a: torch.Tensor, case: str, config_fields=None)
         e1_out,
         a_prime,
         a_peel,
+        *_workspaces(m, k, config),
         config=config,
     )
     torch.cuda.synchronize()
@@ -196,6 +209,7 @@ def test_consistency():
             e1_out,
             a_prime,
             a_peel,
+            *_workspaces(m, k, config),
             config=config,
         )
         torch.cuda.synchronize()
@@ -227,11 +241,244 @@ def test_rejects_invalid_config_fields(config, match):
 
 
 def test_rejects_resident_slice_exceeding_shared_memory():
-    """RESIDENT keeps a row block's whole k extent in smem, so a large k
-    must fail validation instead of silently changing the layout."""
+    """RESIDENT keeps a row block's whole k-slice in smem, so a k no fitting
+    ksplit divides (124 tiles of 128; ksplit 8 would fit) must fail
+    validation instead of silently changing the layout."""
     with pytest.raises(ValueError, match="shared memory"):
         validate_noisy_quant_config(
             256,
-            65536,
+            15872,
             NoisyQuantConfig(noise_load_mode="resident"),
         )
+
+
+@_SM100_ONLY
+@pytest.mark.parametrize("m,k,pad", [(256, 6144, 64), (128, 2048, 4096)])
+def test_row_strided_a_prime_matches_contiguous(m, k, pad):
+    """A' written through a row-strided view (packed dispatch rows) is the
+    contiguous launch's A' byte for byte, every other output identical, and
+    the bytes between rows untouched."""
+    torch.manual_seed(m + k)
+    a = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    codes, scales, committed = _commit(a)
+    f1, f2 = f_bases(k)
+
+    def launch(a_prime):
+        outs = (
+            torch.zeros(m, dtype=torch.bfloat16, device="cuda"),
+            torch.zeros(m, dtype=torch.bfloat16, device="cuda"),
+            torch.zeros(m, R, dtype=torch.float8_e4m3fn, device="cuda"),
+            a_prime,
+            torch.zeros(m, 2 * R, dtype=torch.bfloat16, device="cuda"),
+        )
+        noisy_quant(
+            codes, scales, committed.noise_key_a_dev, committed.commit_stats,
+            pack_noise_factor(f1), f2, *outs, *_workspaces(m, k),
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        return outs
+
+    want = launch(torch.zeros(m, k, dtype=torch.float8_e4m3fn, device="cuda"))
+    rows = torch.full((m, k + pad), 0x5A, dtype=torch.uint8, device="cuda")
+    got = launch(rows.view(torch.float8_e4m3fn)[:, :k])
+    for left, right in zip(want, got, strict=True):
+        assert torch.equal(left.view(torch.uint8), right.view(torch.uint8))
+    assert bool((rows[:, k:] == 0x5A).all())
+
+
+def _zero_inputs(m, k):
+    """Well-shaped zero inputs for checks the host refuses before any launch:
+    codes, scales, key, commit stats, packed F1, F2."""
+    return (
+        torch.zeros(m, k, dtype=torch.int8, device="cuda"),
+        torch.zeros(m, k // 8, dtype=torch.bfloat16, device="cuda"),
+        torch.zeros(32, dtype=torch.uint8, device="cuda"),
+        torch.zeros(2 * (m * k // 512), dtype=torch.float32, device="cuda"),
+        torch.zeros(k, PACKED_NOISE_K, dtype=torch.int8, device="cuda"),
+        torch.zeros(R, k, dtype=torch.float8_e4m3fn, device="cuda"),
+    )
+
+
+def test_row_strided_a_prime_rejects_unaligned_rows():
+    m, k = 64, 2048
+    rows = torch.zeros(m, k + 8, dtype=torch.uint8, device="cuda")
+    outs = list(_launch_outputs(m, k))
+    outs[3] = rows.view(torch.float8_e4m3fn)[:, :k]
+    with pytest.raises(ValueError, match="row stride"):
+        noisy_quant(*_zero_inputs(m, k), *outs, *_workspaces(m, k))
+
+
+_NONCE_TAIL = 64  # the pad plane's nonce: the last row's last 64 elements
+
+
+def _pad_plane(m, k, seed):
+    """A zero-pad plane: zero rows, with random values in the last row's tail."""
+    a = torch.zeros(m, k, dtype=torch.bfloat16, device="cuda")
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    a[-1, -_NONCE_TAIL:] = torch.randn(_NONCE_TAIL, generator=generator, device="cuda").to(a)
+    return a
+
+
+def _launch_outputs(m, k):
+    """alpha, beta, E1, A', and an a_peel sentinel (pad_only never writes it)."""
+    return (
+        torch.zeros(m, dtype=torch.bfloat16, device="cuda"),
+        torch.zeros(m, dtype=torch.bfloat16, device="cuda"),
+        torch.zeros(m, R, dtype=torch.float8_e4m3fn, device="cuda"),
+        torch.zeros(m, k, dtype=torch.float8_e4m3fn, device="cuda"),
+        torch.full((m, 2 * R), 7.0, dtype=torch.bfloat16, device="cuda"),
+    )
+
+
+def _assert_same_bytes(left, right):
+    for x, y in zip(left, right, strict=True):
+        assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
+
+
+@_SM100_ONLY
+@pytest.mark.parametrize(
+    "m,k,config_fields",
+    [
+        (256, 6144, {}),
+        (256, 6144, {"noise_rows": 16, "noise_bk": 256, "noise_ksplit": 4}),
+        (256, 2048, {"noise_rows": 16, "noise_bk": 256, "noise_ksplit": 4}),
+        (256, 2048, {"noise_rows": 32, "noise_ksplit": 8, "noise_load_mode": "merged"}),
+        (128, 2048, {"noise_rows": 16, "noise_load_mode": "ring", "noise_ksplit": 1}),
+        (128, 2048, {"noise_load_mode": "resident", "noise_ksplit": 2}),
+    ],
+)
+def test_pad_only_matches_full_launch_on_pad_plane(m, k, config_fields):
+    """On a zero-pad plane, pad_only's A', alpha, beta and E1 are the full
+    launch's bit for bit, and it leaves a_peel untouched."""
+    codes, scales, committed = _commit(_pad_plane(m, k, seed=m + k))
+    f1, f2 = f_bases(k)
+    config = NoisyQuantConfig(**config_fields)
+
+    def launch(**pad):
+        outs = _launch_outputs(m, k)
+        noisy_quant(
+            codes, scales, committed.noise_key_a_dev, committed.commit_stats,
+            pack_noise_factor(f1), f2, *outs, *_workspaces(m, k, config), config=config, **pad,
+        )  # fmt: skip
+        torch.cuda.synchronize()
+        return outs
+
+    full = launch()
+    pad = launch(pad_only=True)
+    _assert_same_bytes(full[:4], pad[:4])
+    assert bool((pad[4] == 7.0).all())
+    assert not bool((full[4] == 7.0).all())
+
+
+@_SM100_ONLY
+def test_pad_scatter_matches_scatter_then_pad_only():
+    """The absorbed scatter lands the record's keys, HR || HO and last-row
+    tails, and the launch reads the scattered tails: its outputs equal a
+    pad_only launch over the plane the record describes."""
+    m, k = 256, 6144
+    stale = _pad_plane(m, k, seed=1)
+    fresh = stale.clone()
+    fresh[-1, -_NONCE_TAIL:] = _pad_plane(m, k, seed=2)[-1, -_NONCE_TAIL:]
+    codes, scales, stale_commit = _commit(stale)
+    want_codes, want_scales, fresh_commit = _commit(fresh)
+    stats = stale_commit.commit_stats.clone()
+    f1, f2 = f_bases(k)
+
+    record = torch.randint(0, 2**31, (PAD_RECORD_WORDS,), dtype=torch.int64, device="cuda").to(
+        torch.uint32
+    )
+    record[40:56] = want_codes[-1, -_NONCE_TAIL:].view(torch.uint32)
+    record[56:60] = want_scales[-1, -_NONCE_TAIL // 8 :].view(torch.uint32)
+    record[60:62] = fresh_commit.commit_stats[-2:].view(torch.uint32)
+    key = record.view(torch.uint8)[32:64]
+    scatter = PadScatter(
+        record,
+        torch.zeros(24, dtype=torch.uint32, device="cuda"),
+        torch.zeros(16, dtype=torch.uint32, device="cuda"),
+    )
+
+    got = _launch_outputs(m, k)
+    noisy_quant(
+        codes, scales, key, stats, pack_noise_factor(f1), f2, *got, *_workspaces(m, k),
+        pad_only=True, scatter=scatter,
+    )  # fmt: skip
+    want = _launch_outputs(m, k)
+    noisy_quant(
+        want_codes, want_scales, key, fresh_commit.commit_stats, pack_noise_factor(f1), f2,
+        *want, *_workspaces(m, k), pad_only=True,
+    )  # fmt: skip
+    torch.cuda.synchronize()
+
+    _assert_same_bytes(got, want)
+    assert torch.equal(scatter.a_keys, record[:24])
+    assert torch.equal(scatter.routing, record[24:40])
+    assert torch.equal(codes, want_codes)
+    assert torch.equal(scales.view(torch.uint16), want_scales.view(torch.uint16))
+    assert torch.equal(stats.view(torch.uint32), fresh_commit.commit_stats.view(torch.uint32))
+
+
+@_SM100_ONLY
+@pytest.mark.parametrize(
+    "config_fields",
+    [{}, {"noise_stages": 2, "noise_load_mode": "ring"}],
+    ids=["default", "ring-shorter-than-tile"],
+)
+def test_pad_only_rejects_the_direct_orientation(config_fields):
+    """pad_only supports only the transposed (rows < 64) consumer, rejecting
+    64-row half-tile rings shallower than their tile."""
+    m, k = 128, 2048
+    config = NoisyQuantConfig(noise_rows=64, **config_fields)
+    with pytest.raises(ValueError, match="noise_rows 16 or 32"):
+        noisy_quant(
+            *_zero_inputs(m, k), *_launch_outputs(m, k), *_workspaces(m, k, config),
+            config=config, pad_only=True,
+        )  # fmt: skip
+
+
+def test_pad_scatter_requires_pad_only():
+    m, k = 64, 2048
+    words = torch.zeros(PAD_RECORD_WORDS, dtype=torch.uint32, device="cuda")
+    with pytest.raises(ValueError, match="scatter requires pad_only"):
+        noisy_quant(
+            *_zero_inputs(m, k), *_launch_outputs(m, k), *_workspaces(m, k),
+            scatter=PadScatter(words, words[:24], words[24:40]),
+        )  # fmt: skip
+
+
+@_SM100_ONLY
+@pytest.mark.parametrize("alias", ["key", "record"])
+def test_pad_scatter_rejects_destinations_aliasing_its_sources(alias):
+    """Every CTA reads the key and the record while one CTA scatters it: a
+    destination overlapping either is refused."""
+    m, k = 256, 6144
+    inputs = list(_zero_inputs(m, k))
+    record = torch.zeros(PAD_RECORD_WORDS, dtype=torch.uint32, device="cuda")
+    a_keys = torch.zeros(24, dtype=torch.uint32, device="cuda")
+    if alias == "key":
+        inputs[2] = a_keys.view(torch.uint8)[32:64]
+    else:
+        a_keys = record[:24]
+    scatter = PadScatter(record, a_keys, torch.zeros(16, dtype=torch.uint32, device="cuda"))
+    with pytest.raises(ValueError, match="must not overlap"):
+        noisy_quant(
+            *inputs, *_launch_outputs(m, k), *_workspaces(m, k), pad_only=True, scatter=scatter
+        )
+
+
+def test_non_resident_request_without_fit_raises():
+    config = replace(
+        default_noisy_quant_config(Arch.SM120),
+        noise_load_mode=NoiseLoadMode.RING,
+        noise_rows=64,
+        noise_bk=256,
+        noise_stages=4,
+        noise_out_stages=4,
+    )
+    with pytest.raises(ValueError, match="shared memory"):
+        resolve_noisy_quant_config(4096, 4096, config, arch=Arch.SM120)
+
+
+def test_ksplit_halves_until_it_divides_k():
+    config = replace(default_noisy_quant_config(Arch.SM100), noise_ksplit=32)
+    resolved = resolve_noisy_quant_config(256, 1024, config, arch=Arch.SM100)
+    assert resolved.noise_ksplit == 8

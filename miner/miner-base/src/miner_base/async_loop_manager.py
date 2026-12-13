@@ -297,12 +297,26 @@ class AsyncLoopManager:
         with self._mining_job_lock:
             return self._mining_job
 
+    def wait_for_mining_job(self, timeout: float) -> MiningJob | None:
+        """The current mining job, waiting up to ``timeout`` seconds for one to be published."""
+        with self._submission_condition:
+            self._submission_condition.wait_for(lambda: self._mining_job is not None, timeout)
+            return self._mining_job
+
     def _publish_mining_job(self, mining_job: MiningJob | None) -> bool:
+        """Publish ``mining_job``. A pinned job is cleared only while the manager stops."""
         with self._submission_condition:
             if mining_job == self._mining_job:
                 return False
+            if self._job_pinned() and not (mining_job is None and self._stop_in_progress):
+                return False
             self._mining_job = mining_job
             self._submission_condition.notify_all()
+        if mining_job is not None and self._conf.pin_mining_job:
+            _LOGGER.warning(
+                "MINER_PIN_MINING_JOB: mining this job for the life of the process; later "
+                "gateway jobs are ignored (benchmark mode, not protocol-valid)."
+            )
         for callback in self._mining_job_changed_callbacks:
             try:
                 callback()
@@ -311,6 +325,9 @@ class AsyncLoopManager:
                     "Mining-job-changed callback raised; continuing."
                 )
         return True
+
+    def _job_pinned(self) -> bool:
+        return self._conf.pin_mining_job and self._mining_job is not None
 
     def register_mining_job_changed_callback(self, callback: Callable[[], None]) -> None:
         self._mining_job_changed_callbacks.append(callback)
@@ -683,6 +700,10 @@ class AsyncLoopManager:
     def _poll_loop(self, stop_event: threading.Event) -> None:
         try:
             while not stop_event.is_set():
+                if self._job_pinned():
+                    # A pinned job ignores every later poll result: idle until stopped.
+                    stop_event.wait()
+                    return
                 if not self._poll_once(stop_event):
                     return
                 stop_event.wait(_POLL_INTERVAL_SECONDS)

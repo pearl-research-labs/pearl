@@ -72,6 +72,41 @@ def test_prepare_rows_rejects_bad_shapes():
         prepare(4, 256, beta=array("H", [ONE_BF16] * 3))
 
 
+def row_norms(codes, scales, k, threads=2):
+    n = len(codes) // k
+    l2, linf = array("H", bytes(2 * n)), array("H", bytes(2 * n))
+    pearl_mining.cpu_b_row_norms(codes, scales, k, l2, linf, threads)
+    return l2, linf
+
+
+def test_row_norms_fill_both_outputs_independent_of_threads():
+    codes = array("b", [(i * 37) % 255 - 127 for i in range(30 * 64)])
+    scales = array("H", [0x3C00 + i % 50 for i in range(30 * 8)])
+    l2, linf = row_norms(codes, scales, 64)
+    assert all(l2) and all(linf)
+    assert (l2, linf) == row_norms(codes, scales, 64, threads=7)
+    assert row_norms(array("b", [1] * 8), array("H", [ONE_BF16]), 8) == (
+        array("H", [ONE_BF16]),
+        array("H", [ONE_BF16]),
+    )
+
+
+def test_row_norms_reject_bad_buffers():
+    with pytest.raises(ValueError, match="multiple of"):
+        row_norms(array("b", bytes(12)), array("H", [0, 0]), 6)
+    with pytest.raises(ValueError, match="one value per row"):
+        pearl_mining.cpu_b_row_norms(
+            array("b", bytes(16)), array("H", [0, 0]), 8, array("H", [0, 0]), array("H", [0]), 1
+        )
+    with pytest.raises(ValueError, match="writable"):
+        readonly = memoryview(bytes(2)).cast("H")
+        pearl_mining.cpu_b_row_norms(
+            array("b", bytes(8)), array("H", [0]), 8, readonly, array("H", [0]), 1
+        )
+    with pytest.raises(ValueError, match="not finite"):
+        row_norms(array("b", [1] * 8), array("H", [0x7F80]), 8)
+
+
 def subtree_roots(data, first_leaf, chunk_len=256, subtree_leaves=4, threads=2):
     out = array("B", bytes(-(-len(data) // (chunk_len * subtree_leaves)) * 32))
     pearl_mining.cpu_b_subtree_roots(KEY, data, first_leaf, chunk_len, subtree_leaves, out, threads)

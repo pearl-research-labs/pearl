@@ -96,10 +96,12 @@ Gates (a layer outside them keeps the engine's own unmined MoE path):
 - `PearlMoEMethod` forces vLLM's Triton MoE backend for the layer (the
   FlashInfer backends re-lay the expert weights out); ignored but otherwise
   mineable expert layers also take it, unmined.
-- Mining is eager only: the routing is data dependent, so CUDA-graph captures
-  and declined forwards (small batches, no job, oversize buckets) serve the
-  inherited Triton path. A mined forward is credited with the whole lottery
-  tiles of every expert.
+- BF16 experts mine only on the eager path (`--enforce-eager`): CUDA-graph
+  captures and declined forwards (small batches, no job, oversize buckets)
+  serve the inherited Triton path. A mined forward is credited with the whole
+  lottery tiles of every expert. Block-FP8 routed experts mine inside
+  captured graphs instead, under expert parallelism too; see
+  [Mining in CUDA graphs](#mining-in-cuda-graphs).
 
 This upcast is **lossy in the sense that it cannot recover what the checkpoint
 already discarded**: mining and serving then run over already-quantized
@@ -145,8 +147,21 @@ time that layer launches under the new job. CUDA ownership failures remain
 fail-closed and require worker restart.
 
 Shared miner knobs (`MINER_`-prefixed, `miner_base.settings`): `MINER_NO_MINING`,
-`MINER_NO_GATEWAY`, `MINER_SKIP_BLOCK_SUBMISSION`, and
-`MINER_SUBMISSION_INFLIGHT_LIMIT` (bounded CPU proof/RPC handoffs, default `8`).
+`MINER_NO_GATEWAY`, `MINER_SKIP_BLOCK_SUBMISSION`,
+`MINER_SUBMISSION_INFLIGHT_LIMIT` (bounded CPU proof/RPC handoffs, default `8`),
+and `MINER_PIN_MINING_JOB` (default `false`; see
+[Pinned mining job](#pinned-mining-job)).
+
+### Prefill cadence
+
+The plugin makes `vllm_miner.scheduler.StrictCadenceAsyncScheduler` vLLM's
+default scheduler (the log names the active one; a `--scheduler-cls` you pass
+is kept, and then the rules below are off). With data parallelism and
+`--prefill-schedule-interval N`, every prefill runs on a step that is a
+multiple of `N`, on all ranks together: a backlog left by the last cadence step
+waits for the next one, and a rank with only prefill work runs a dummy step
+until then instead of prefilling alone. Without `--prefill-schedule-interval`
+(default `1`) scheduling is stock.
 
 ## Running the Docker image
 
@@ -180,11 +195,15 @@ GEMM.
 
 Notes / constraints:
 
-- CUDA graphs work with vLLM's default `cudagraph_mode`; captured graphs
-  always replay the FP8 fallback, so mining runs on eager prefills.
+- With CUDA graphs (vLLM's default `cudagraph_mode`), mining runs only inside
+  captured graphs, at the sizes listed under
+  [Mining in CUDA graphs](#mining-in-cuda-graphs); every other captured size replays
+  the unmined B' fallback. Under `--enforce-eager` the eager request-time path
+  below (`PEARL_MIN_MINING_TOKENS`, `PEARL_M_BUCKETS`) applies unchanged.
 - TP/DP/EP workers own independent runtime, accounting, winner, and drain
   state. Dense `LinearBase` shards route through Pearl, as do BF16 routed
-  experts without expert parallelism; other fused expert GEMMs remain native.
+  experts without expert parallelism and block-FP8 routed experts; other fused
+  expert GEMMs remain native.
 
 ## Runtime configuration
 
@@ -220,6 +239,55 @@ with every proof slot occupied, its handoff waits up to 30 seconds.
 KV cache. The default of `8` keeps enough concurrency to overlap mining with
 serving while leaving KV headroom; raise it only after confirming spare device
 memory in the startup log's `Reserved ... for bounded Pearl mining work` line.
+
+### Mining in CUDA graphs
+
+When the worker captures CUDA graphs, mining runs only inside captured graphs
+and its shapes are constants, not environment variables. Token counts are per
+rank; MoE row counts are the rows gathered across the expert-parallel group.
+`PEARL_MIN_MINING_TOKENS`, `PEARL_M_BUCKETS` and `PEARL_COMPLETION_INFLIGHT_LIMIT`
+configure only the eager path (`--enforce-eager`).
+
+| Value | Hard-wired | Constant |
+|---|---|---|
+| Decode MoE mining (w13 + w2, FULL graphs) | `64..512` gathered tokens | `GraphReplayConfig.moe_min_tokens`, `.moe_max_bucket` |
+| In-GEMM routed rows of a decode launch | `512` | `pearl_gemm.grouped_mixed_gemm.ROUTE_MAX_ROWS` |
+| MoE prefill mining (w13 on gathered rows; the down projection is served unmined) | `8192..32768` rows | `GraphReplayConfig.moe_rows_min_tokens`, `.moe_rows_max_bucket` |
+| Attention `o_proj` mining (decode serves it from B') | `2048..4096` tokens | `GraphReplayConfig.dense_min_tokens`, `.dense_max_bucket` |
+| MTP layer minimum (above the decode cap: the drafter mines in prefill only) | `1024` tokens | `GraphReplayConfig.mtp_min_tokens` |
+| Captured launch buckets | `64,128,256,384,512,768,1024,2048,3072,4096,6144,8192,16384,32768` | `GraphReplayConfig.buckets` |
+| Graph-step completions in flight | `2` | `GraphReplayConfig.completion_inflight_limit` |
+| w2 decode launch schedule | static | `vllm_miner/w2_lps.py` |
+
+`GraphReplayConfig` is in `vllm_miner/graph_config.py`.
+
+`PEARL_IGNORED_LAYERS` selects the mined layers. For example, to mine only the
+routed experts and the attention `o_proj` of every decoder layer:
+
+```bash
+PEARL_IGNORED_LAYERS='re:^(?!model\.layers\.[0-9]+\.(?:mlp\.experts|self_attn\.o_proj)$).*'
+```
+
+### Pinned mining job
+
+`MINER_PIN_MINING_JOB=true` keeps the first mining job for the life of the
+worker: B is prepared once by CPU B at load, the GPU planes are released after
+publication, and an opened block's planes are regenerated on the CPU from the
+checkpoint rows at proof time. It is a benchmark mode, and the worker logs it: a
+pinned miner keeps mining a stale parent. Without it, job changes re-prepare
+B as described under [CPU B preparation](#cpu-b-preparation).
+
+### Worker sleep, wake-up and reload
+
+Level-1 `sleep` is supported: vLLM maps the offloaded weights back at the same
+addresses, so captured graphs and published B stay valid. Mining producers are
+held from `sleep` until every sleeping tag is awake again, and wake-up checks
+that no Pearl tensor moved. Level-2 `sleep` and `reload_weights` rewrite the
+weights the mining state was encoded from and are refused while any layer is
+registered with Pearl, even with mining disabled, because those layers serve
+from the copies encoded at load; restart the worker to serve new weights. A
+failed sleep, or a Pearl tensor that moved, disables mining for the process
+while serving continues.
 
 Example (SM100 request-time mining):
 

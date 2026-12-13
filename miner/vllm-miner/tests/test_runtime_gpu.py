@@ -7,6 +7,7 @@ Intentionally no hardware skip guards: this suite runs only on the B200 job.
 import hashlib
 import json
 import threading
+from concurrent.futures import Future
 from pathlib import Path
 
 import pearl_mining
@@ -196,18 +197,45 @@ def test_fp8_fallback_matches_opened_planes(layer_state):
     # e4m3 keeps 3 mantissa bits (~2^-4 relative step); two independently
     # quantized operands leave every product term with ~4% relative error that
     # is independent across K, so the output's relative Frobenius error stays
-    # at that level rather than averaging away (measured 0.039, K-invariant).
+    # at that level rather than averaging away.
     rel = (err.norm() / expected.norm().clamp_min(1e-30)).item()
     assert rel < 5e-2
     # A norm bound can hide one corrupted element: each element's error is the
-    # same ~4%-of-output-RMS quantization noise, so cap its max at ~6 sigma
-    # (measured 0.16 across seeds).
+    # same ~4%-of-output-RMS quantization noise, so cap its max at ~6 sigma.
     assert err.abs().max().item() < 0.25 * expected.square().mean().sqrt().item()
 
 
 # --------------------------------------------------------------------------- #
 # per-job B preparation
 # --------------------------------------------------------------------------- #
+
+
+def _assert_protocol_b_side(buffers, n: int, k: int) -> None:
+    # Uploaded operands equal the protocol's B side. Both F bases are keyed by
+    # seedB, so the whole B side -- the complete peel included -- is a job
+    # constant fixed by seedB alone.
+    expected = _B_DIGESTS[f"{n}x{k}"]
+    assert _digest(buffers.f1) == expected["f1"], "F_A"
+    assert _digest(buffers.f2) == expected["f2"], "F_B"
+    assert _digest(buffers.e2) == expected["e2"], "E_B"
+    assert _digest(buffers.alpha_b) == expected["alpha_b"], "alpha_b"
+    assert _digest(buffers.beta_b) == expected["beta_b"], "beta_b"
+    assert _digest(buffers.b_prime) == expected["b_prime"], "B'"
+    assert torch.equal(buffers.f1_hl.cpu(), pack_noise_factor(buffers.f1.cpu()))
+    b_peel = buffers.b_peel.cpu()
+    # The element-wise second half (-(beta_b (.) E_B)) is bit-exact; the mid
+    # half is the peel matmul, which the fused kernel's epilogue reassociates,
+    # so it is held to tolerance against the fp64-exact product of the
+    # (pinned) operands.
+    assert _digest(b_peel[:, RANK:]) == expected["peel_beta_e"], "-(beta_b (.) E_B)"
+    f1_64, f2_64 = buffers.f1.cpu().double(), buffers.f2.cpu().double()
+    beta_64 = buffers.beta_b.cpu().double().reshape(-1, 1)
+    diff_64 = beta_64 * (buffers.e2.cpu().double() @ f2_64) - buffers.b_prime.cpu().double()
+    mid_64 = diff_64 @ f1_64.t()
+    mid_relative_error = (
+        (b_peel[:, :RANK].double() - mid_64).norm() / mid_64.norm().clamp_min(1e-30)
+    ).item()
+    assert mid_relative_error < expected["peel_tol"], mid_relative_error
 
 
 @pytest.mark.parametrize("layer_state", _MINED_SHAPE_PARAMS, ids=_MINED_SHAPE_IDS, indirect=True)
@@ -249,31 +277,7 @@ def test_prepare_layer_matches_pinned_commitment_chain(layer_state):
         job, k, n, device=device
     )
 
-    # Uploaded operands equal the protocol's B side. Both F bases are keyed by
-    # seedB, so the whole B side -- the complete peel included -- is a job
-    # constant fixed by seedB alone.
-    expected = _B_DIGESTS[f"{n}x{k}"]
-    assert _digest(buffers.f1) == expected["f1"], "F_A"
-    assert _digest(buffers.f2) == expected["f2"], "F_B"
-    assert _digest(buffers.e2) == expected["e2"], "E_B"
-    assert _digest(buffers.alpha_b) == expected["alpha_b"], "alpha_b"
-    assert _digest(buffers.beta_b) == expected["beta_b"], "beta_b"
-    assert _digest(buffers.b_prime) == expected["b_prime"], "B'"
-    assert torch.equal(buffers.f1_hl.cpu(), pack_noise_factor(buffers.f1.cpu()))
-    b_peel = buffers.b_peel.cpu()
-    # The element-wise second half (-(beta_b (.) E_B)) is bit-exact; the mid
-    # half is the peel matmul, which the fused kernel's epilogue reassociates,
-    # so it is held to tolerance against the fp64-exact product of the
-    # (pinned) operands.
-    assert _digest(b_peel[:, RANK:]) == expected["peel_beta_e"], "-(beta_b (.) E_B)"
-    f1_64, f2_64 = buffers.f1.cpu().double(), buffers.f2.cpu().double()
-    beta_64 = buffers.beta_b.cpu().double().reshape(-1, 1)
-    diff_64 = beta_64 * (buffers.e2.cpu().double() @ f2_64) - buffers.b_prime.cpu().double()
-    mid_64 = diff_64 @ f1_64.t()
-    mid_relative_error = (
-        (b_peel[:, :RANK].double() - mid_64).norm() / mid_64.norm().clamp_min(1e-30)
-    ).item()
-    assert mid_relative_error < expected["peel_tol"], mid_relative_error
+    _assert_protocol_b_side(buffers, n, k)
     prebuilt = ctx.b_proof.prebuilt_commitment()
     assert prebuilt.key == key_b
     assert prebuilt.commitment.digest == comm_b.digest
@@ -343,6 +347,19 @@ def test_prepare_republishes_on_new_job(layer_state):
         _job(target=7), _K, _N, device=layer_state.committed_device
     )
     assert layer_state.job_ctx is second
+
+
+def test_wake_tracks_the_registered_states_cuda_storage(layer_state):
+    """vLLM wake-up's moved-storage check reads every CUDA tensor of a registered
+    state and its buffers, and none of its host planes."""
+    from vllm_miner.lifecycle import _state_pointers
+
+    prepare_layer(layer_state, _job())
+    pointers = {
+        name: ptr for (lid, name), ptr in _state_pointers().items() if lid == layer_state.layer_id
+    }
+    assert pointers["buffers.b_prime"] == layer_state.buffers.b_prime.data_ptr()
+    assert "weight_cpu" not in pointers
 
 
 # --------------------------------------------------------------------------- #
@@ -445,7 +462,7 @@ def test_mine_launch_reuses_and_rearms_the_persistent_hit_signal(
     job = _job(target=_MAX_256)
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     ctx = prepare_layer(layer_state, job)
-    signal = pipeline._hit_signal_for(layer_state.weight.device)
+    signal = pipeline.hit_signal_for(layer_state.weight.device)
     observed_signals = []
     observed_hits = []
     hit_seen = [threading.Event(), threading.Event()]
@@ -480,7 +497,7 @@ def test_mine_launch_reuses_and_rearms_the_persistent_hit_signal(
         assert not signal.doorbell(), f"persistent hit {index + 1} did not re-arm"
 
     assert observed_signals == [(signal, True), (signal, True)]
-    assert pipeline._hit_signal_for(layer_state.weight.device) is signal
+    assert pipeline.hit_signal_for(layer_state.weight.device) is signal
     assert len(observed_hits) == 2
     assert all(
         hit.valid and hit.codes is not None and hit.scales is not None for hit in observed_hits
@@ -1244,7 +1261,7 @@ def test_failed_continuation_after_publication_frees_the_latch(
     m_tokens = 48
     torch.manual_seed(11)
     x = torch.randn(m_tokens, _K, dtype=torch.bfloat16, device="cuda")
-    signal = pipeline._hit_signal_for(layer_state.weight.device)
+    signal = pipeline.hit_signal_for(layer_state.weight.device)
     winner_leases_before = pipeline.WINNER_LEASES.held()
 
     _inject_post_publication_failure(pipeline, monkeypatch, point)
@@ -1365,3 +1382,295 @@ def test_moe_real_winner_yields_a_verifiable_moe_proof(moe_layer_state, async_ma
     assert accepted, message
     # Reconstructing the same host opening produces identical proof bytes.
     assert create_proof(opening, header, job.parent_header).to_base64() == proof.to_base64()
+
+
+@pytest.fixture
+def graph_mode(monkeypatch):
+    from vllm_miner import graph_replay
+
+    monkeypatch.setattr(graph_replay, "_captures_graphs", True)
+    graph_replay.reset()
+    yield
+    graph_replay.reset()
+
+
+@pytest.fixture
+def unmined_state(mined_settings, graph_mode, async_manager, monkeypatch):
+    """A dense layer that serves unmined forwards from its published B'."""
+    name, n, k = _MINED_SHAPES["low_k"]
+    torch.manual_seed(5)
+    state = create_layer_state(
+        name,
+        (torch.randn(n, k, dtype=torch.bfloat16) * 1.5).cuda(),
+        serve_from_published_weights=True,
+    )
+    register_state(state)
+    job = _job()
+    _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
+    prepare_layer(state, job)
+    yield state
+    unregister_state(state)
+    from vllm_miner import pipeline
+
+    pipeline._HIT_SIGNALS.pop(state.weight.device.index or 0, None)
+
+
+@pytest.mark.parametrize("m_tokens", [1, 8, 64, 256, 512, 1024])
+def test_unmined_gemm_matches_stock_fp8(unmined_state, m_tokens):
+    """Serving from B' lands in the stock per-token FP8 GEMM's error class."""
+    from vllm_miner.state import build_fp8_fallback, fp8_fallback_gemm
+    from vllm_miner.unmined_gemm import unmined_dense_forward
+
+    state = unmined_state
+    assert state.w_fp8 is None and state.b_prime_published
+    torch.manual_seed(m_tokens)
+    x = torch.randn(m_tokens, state.k, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(state.n, dtype=torch.bfloat16, device="cuda")
+    w_fp8, w_scale = build_fp8_fallback(state.weight, state.weight_scale)
+    stock = fp8_fallback_gemm(x, w_fp8, w_scale, bias, torch.bfloat16).float()
+    exact = x.float() @ _opened_weight(state).T + bias.float()
+    out = unmined_dense_forward(state, x, bias).float()
+
+    assert out.shape == (m_tokens, state.n)
+    stock_err = (stock - exact).norm() / exact.norm()
+    unmined_err = (out - exact).norm() / exact.norm()
+    assert unmined_err < 2 * stock_err + 2e-3, (unmined_err, stock_err)
+
+
+def _opened_weight(state) -> torch.Tensor:
+    from vllm_miner.act_quant import open_rows
+
+    return open_rows(state.weight, state.weight_scale)
+
+
+def test_unmined_gemm_replays_bit_identically_in_a_graph(unmined_state):
+    from vllm_miner import pipeline
+    from vllm_miner.unmined_gemm import unmined_dense_forward
+
+    state = unmined_state
+    x = torch.randn(48, state.k, dtype=torch.bfloat16, device="cuda")
+    eager = unmined_dense_forward(state, x, None).clone()
+    # The eager launch compiled bucket 64; mark it warm so the capture admits it.
+    pipeline._ready_fallbacks.add((64, state.n, state.k))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = unmined_dense_forward(state, x, None)
+    graph.replay()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, eager)
+
+
+def test_unmined_gemm_refuses_an_uncompiled_bucket_in_a_capture(unmined_state):
+    from vllm_miner.unmined_gemm import unmined_dense_forward
+
+    state = unmined_state
+    x = torch.randn(3000, state.k, dtype=torch.bfloat16, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with (
+        pytest.raises(RuntimeError, match="not compiled before capture"),
+        torch.cuda.graph(graph),
+    ):
+        unmined_dense_forward(state, x, None)
+
+
+def test_a_captured_mined_launch_credits_its_replays_and_its_hit_verifies(
+    layer_state, graph_mode, async_manager, monkeypatch
+):
+    """A dense launch recorded inside the capture window replays the mined
+    pipeline: each replay credits the launch under the live job, and an
+    always-win replay's hit, consumed by the step completion, opens into a
+    proof the verifier accepts (committed at the per-launch A leaf)."""
+    from miner_base.block_submission import submit_opened_block
+    from pearl_mining import (
+        CERT_VERSION_PLAIN_FP8,
+        IncompleteBlockHeader,
+        verify_plain_proof_for_cert_version,
+    )
+    from vllm_miner import graph_replay, linear_op, pipeline
+
+    state = layer_state
+    submitted = []
+    done = threading.Event()
+
+    class RecordingClient:
+        def submit_plain_proof(self, proof, _job):
+            submitted.append(proof)
+
+    def submit_block(opening, mining_job):
+        try:
+            return submit_opened_block(opening, mining_job, RecordingClient()) is not None
+        finally:
+            done.set()
+
+    monkeypatch.setattr(async_manager, "_submit_block", submit_block)
+    job = _always_win_job()
+    _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
+    prepare_layer(state, job)
+    assert pipeline.warmup_layer_variants(state)
+
+    m_tokens = 3000  # pads to the 3072 bucket
+    torch.manual_seed(13)
+    x = torch.randn(m_tokens, state.k, dtype=torch.bfloat16, device="cuda")
+    # Not in a window: the capture records the unmined path.
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        assert linear_op._try_mine(state, x, None) is None
+
+    graph = torch.cuda.CUDAGraph()
+    with graph_replay.capture_window():
+        start = graph_replay.begin_capture_manifest()
+        with torch.cuda.graph(graph):
+            out = linear_op._try_mine(state, x, None)
+        manifest = graph_replay.capture_manifest_since(start)
+    assert out is not None and out.shape == (m_tokens, state.n)
+    credit = effective_work_per_matmul(3072, state.n, state.k, device=state.committed_device)
+    assert manifest == ((state.layer_id, credit),)
+
+    graph.replay()
+    torch.cuda.synchronize()
+    exact = x.float() @ _opened_weight(state).T
+    assert ((out.float() - exact).norm() / exact.norm()) < 5e-2
+    assert pipeline.replay_manifest_credit(manifest, job) == credit
+    assert pipeline.replay_manifest_credit(manifest, _job()) == 0
+
+    graph_replay.add_replay_credit(credit, job)
+    graph_replay.note_mined_replays()
+    pipeline.graph_replay_step_completion(state.weight.device)
+    assert done.wait(timeout=60), "no winner reached submission for the always-win replay"
+    assert async_manager.wait_until_drained(timeout=30)
+
+    (proof,) = submitted
+    header = IncompleteBlockHeader.from_bytes(job.incomplete_header_bytes)
+    accepted, message = verify_plain_proof_for_cert_version(CERT_VERSION_PLAIN_FP8, header, proof)
+    assert accepted, message
+
+
+# --------------------------------------------------------------------------- #
+# MINER_PIN_MINING_JOB: load-time CPU B, evicted planes, regenerated proofs
+# --------------------------------------------------------------------------- #
+
+
+def test_cpu_b_helper_slot_carries_every_upload(layer_state):
+    """The CPU B helper process packs every upload of a prepared B into its pinned result
+    slot; the slot views equal an in-process preparation bit for bit."""
+    from vllm_miner.b_prepare_cpu import prepare_b_cpu
+    from vllm_miner.cpu_b import SLOT_TENSORS, ProcessPreparer
+
+    job = _job()
+    device = layer_state.committed_device
+    expected, _ = prepare_b_cpu(
+        layer_state.weight_cpu, layer_state.weight_scale_cpu, job, device=device
+    )
+    preparer = ProcessPreparer([layer_state], threads=4)
+    try:
+        prepared = preparer.prepare(0, job, device, 0, lambda: False)
+        assert prepared is not None
+        for name in SLOT_TENSORS:
+            got, want = getattr(prepared, name), getattr(expected, name).contiguous()
+            assert got.dtype == want.dtype and got.shape == want.shape, name
+            assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), name
+        assert prepared.seed_b == expected.seed_b
+        # The per-job path keeps host planes: no retained values are computed.
+        assert prepared.retained is None and prepared.b_proof.retained is None
+    finally:
+        preparer.close()
+
+
+def test_load_time_cpu_b_publishes_the_protocol_b_and_a_regenerated_win_verifies(
+    mined_settings, async_manager, monkeypatch
+):
+    """CPU B prepares the pinned job's B at load into the layer's buffers (the pinned
+    protocol digests) and the GPU planes are evicted; an always-win launch still mines, and
+    its proof regenerates only the opened B subtrees from the plane source and verifies."""
+    from miner_base.block_submission import submit_opened_block
+    from pearl_mining import CERT_VERSION_PLAIN_FP8, verify_plain_proof_for_cert_version
+    from vllm_miner.cpu_b import finish_load_time_preparation
+    from vllm_miner.job_prep import publish_at_load
+    from vllm_miner.pipeline import mine_launch
+
+    pinned = settings_module.miner_settings().model_copy(update={"pin_mining_job": True})
+    monkeypatch.setattr(settings_module, "_miner_settings", pinned)
+    torch.manual_seed(3)  # the ``layer_state`` weight, so the pinned B digests apply
+    weight = torch.randn(_N, _K, dtype=torch.bfloat16) * 1.5
+    reads: list[slice] = []
+
+    def checkpoint_rows(rows: slice) -> torch.Tensor:
+        reads.append(rows)
+        return weight[rows]
+
+    state = create_layer_state("test.pinned.layer", weight.cuda(), plane_source=checkpoint_rows)
+    register_state(state)
+    submitted = []
+    done = threading.Event()
+
+    class RecordingClient:
+        def submit_plain_proof(self, proof, _job):
+            submitted.append(proof)
+
+    def submit_block(opening, mining_job):
+        try:
+            submitted.append(opening)
+            return submit_opened_block(opening, mining_job, RecordingClient()) is not None
+        finally:
+            done.set()
+
+    try:
+        assert state.weight_cpu is None
+        job = _always_win_job()
+        try:
+            ctx = publish_at_load(state, job)
+        finally:
+            finish_load_time_preparation()
+        assert ctx is not None and state.job_ctx is ctx
+        assert not state.planes_resident
+        _assert_protocol_b_side(state.buffers, _N, _K)
+        assert ctx.b_proof.codes is None and ctx.b_proof.retained is not None
+
+        monkeypatch.setattr(async_manager, "_submit_block", submit_block)
+        _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
+        reads.clear()
+        launch = mine_launch(state, ctx, _M_BUCKET, 16, lambda activation: activation.zero_())
+        assert launch is not None
+        assert done.wait(timeout=60), "no winner reached submission for the always-win mine"
+        assert async_manager.wait_until_drained(timeout=30)
+    finally:
+        unregister_state(state)
+        from vllm_miner import pipeline
+
+        pipeline._HIT_SIGNALS.pop(state.weight.device.index or 0, None)
+
+    opening, proof = submitted
+    assert opening.b_codes is None and opening.b_regenerated is not None
+    assert reads and all(r.stop - r.start <= _N for r in reads)
+    header = BlockHeader.from_bytes(job.incomplete_header_bytes)
+    accepted, message = verify_plain_proof_for_cert_version(CERT_VERSION_PLAIN_FP8, header, proof)
+    assert accepted, message
+
+
+def test_a_gpu_prepared_b_without_host_planes_retains_its_subtrees_at_publication(
+    mined_settings,
+):
+    """A layer without host planes whose B the GPU prepares (load-time CPU B did not publish)
+    retains its subtree values when the B is published, off the publishing (serving) thread:
+    opening it regenerates nothing, so a win never re-encodes or hashes a whole plane on the
+    proof path."""
+    torch.manual_seed(3)
+    weight = torch.randn(_N, _K, dtype=torch.bfloat16) * 1.5
+    reads: list[slice] = []
+
+    def checkpoint_rows(rows: slice) -> torch.Tensor:
+        reads.append(rows)
+        return weight[rows]
+
+    state = create_layer_state("test.fallback.layer", weight.cuda(), plane_source=checkpoint_rows)
+    assert state.weight_cpu is None
+    reads.clear()
+    ctx = prepare_layer(state, _job())
+    assert ctx is not None and ctx.b_proof.codes is None
+    assert isinstance(ctx.b_proof.retained, Future)
+    opening = ctx.b_proof.opening()
+    assert reads == []
+    expected = commit_planes(
+        [state.weight.cpu(), state.weight_scale.cpu()], ctx.key_b, ctx.b_proof.commit_leaf
+    )
+    assert opening.regenerated.commitment.digest == expected.digest

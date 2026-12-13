@@ -1,27 +1,20 @@
-"""The mining hit signal: one persistent per-process record the ``mixed_gemm``
-and ``grouped_mixed_gemm`` kernels publish PoW hits into, consumed by a host
-thread in the same process (device producer: ``mixed_gemm/_kernel.py``; host
-consumer: this module).
-
-The public contract: FIRST hit wins -- the producer claims the persistent
-latch it never releases, so a pending record is immutable until the consumer
-re-arms it and later hits are dropped. ``doorbell()`` is one native acquire
-CPU load (no CUDA API while idle); ``read_hit()`` snapshots the record plus the
-publish-time payload planes without consuming; ``reset_hit()`` consumes and
-re-arms. Payloads are best-effort (records publish payload-less when the
-planes exceed capacity), and there is no job gating -- consumers reject hits
-whose commitment does not match the current job. Memory layout and ordering
-protocol are documented inline below.
-"""
+"""The per-process PoW hit signal: one persistent first-wins record that the
+``mixed_gemm`` and ``grouped_mixed_gemm`` kernels publish into and a host
+thread in the same process consumes. Memory layout and ordering protocol are
+documented inline below."""
 
 import ctypes
 import threading
 import types
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import torch
 
 from ..protocol_constants import BLOCK_SCALE_GROUP
+
+if TYPE_CHECKING:
+    from ._moe_freeze import FrozenMoeLaunch, MoeFreezeSlot
 
 _UINT32_MAX = 2**32 - 1
 
@@ -84,7 +77,7 @@ class HitRecordLayout:
     CODES_PAYLOAD_BYTES = 8  # 0 = payload-less record
     SCALES_PAYLOAD_BYTES = 9
     # The caller's per-launch layer tag (mixed_gemm's ``layer_id``): the
-    # useful miner runs many layers against ONE process-wide signal, and the
+    # miner runs many layers against ONE process-wide signal, and the
     # consumer callback uses this to look up the layer the hit belongs to.
     LAYER_ID = 10
     TARGET = 12  # 8 words: the launch threshold (LE word order); word 11 is unused
@@ -96,10 +89,30 @@ class HitRecordLayout:
     # tile index within it) and the payload is the group's rows. Dense
     # kernels write 0.
     GROUP_ID = 38
+    # 1 once ``moe_launch_epilogue`` froze the publishing launch's planes and
+    # routing into a ``MoeFreezeSlot`` (cleared by the consumer's reset);
+    # the three words after it are that launch's shape, valid only then.
+    # Consumers acquire-load it before reading them.
+    FROZEN = 39
+    FROZEN_ROWS = 40
+    FROZEN_CUM_M = 41
+    FROZEN_EXPERTS = 42
     RECORD_WORDS = 64
 
 
 RECORD_WORDS = HitRecordLayout.RECORD_WORDS
+
+# Device claim latch states. Producers claim with CAS(IDLE -> CLAIMED); the
+# consumer's reset re-arms from any held state. ``moe_launch_epilogue`` moves
+# a published claim to INSPECTED once it has looked at the record (frozen or
+# not), so later epilogues skip it without reading the host-mapped record.
+# The publishing launch's epilogue holds FREEZING while it writes the FROZEN
+# words: only it leaves FREEZING, so a re-armed latch cannot be mistaken for
+# the claim it froze.
+LOCK_IDLE = 0
+LOCK_CLAIMED = 1
+LOCK_INSPECTED = 2
+LOCK_FREEZING = 3
 
 # 64-bit numeric magic 0x4849545349473031, split low word first to preserve
 # the little-endian record ABI (the bytes do NOT spell "HITSIG01"
@@ -137,6 +150,11 @@ class Hit:
     # (``grouped_mixed_gemm``): the expert; ``m``, ``tile_row`` and the
     # payload planes are then that expert's rows. Dense hits carry 0.
     group_id: int = 0
+    # ``(rows, cum_m, experts)`` of the launch whose planes an epilogue froze
+    # for this record, or None; ``moe_launch`` is the host copy of that slot
+    # when the consumer passed it to ``take_owned_hit``.
+    frozen_shape: tuple[int, int, int] | None = None
+    moe_launch: "FrozenMoeLaunch | None" = None
 
     def owned_copy(self) -> "Hit":
         """Copy staging-backed payload planes before the signal is re-armed."""
@@ -240,6 +258,8 @@ class HitSignal:
         # The pinned allocation lives as long as self.record, so the raw
         # status address the doorbell polls stays valid.
         self._status_addr = self.record.data_ptr() + 4 * HitRecordLayout.STATUS
+        self._frozen_addr = self.record.data_ptr() + 4 * HitRecordLayout.FROZEN
+        self._lock_staging = torch.empty(1, dtype=torch.int32, pin_memory=True)
         # Built eagerly so a platform whose alias would copy (no UVA mapping)
         # fails at construction rather than at the first hit.
         self.record_device_view = self._alias_record_on_device()
@@ -298,6 +318,8 @@ class HitSignal:
         :meth:`_fetch_payload_locked`.
         """
         layout = HitRecordLayout
+        # Acquire, so the FROZEN_* words read below are the epilogue's.
+        frozen = _bind_atomic_load_u32()(self._frozen_addr, _ATOMIC_ACQUIRE)
         words = self.record.tolist()
         # Bounds-check everything the consumer will index with: a torn/forged
         # record must never parse as valid.
@@ -335,6 +357,14 @@ class HitSignal:
 
         record_bytes = self.record.view(torch.uint8)
 
+        frozen_shape = None
+        if frozen == 1:
+            frozen_shape = (
+                words[layout.FROZEN_ROWS],
+                words[layout.FROZEN_CUM_M],
+                words[layout.FROZEN_EXPERTS],
+            )
+
         def _field(word_offset: int) -> bytes:
             return bytes(record_bytes[4 * word_offset : 4 * (word_offset + 8)].tolist())
 
@@ -352,6 +382,7 @@ class HitSignal:
             commitment_hash_A=_field(layout.HASH_A),
             commitment_hash_B=_field(layout.HASH_B),
             group_id=words[layout.GROUP_ID],
+            frozen_shape=frozen_shape,
         )
         return header, has_payload
 
@@ -372,6 +403,13 @@ class HitSignal:
             )
         self._consumer_stream.synchronize()
         return replace(header, codes=codes, scales=scales)
+
+    def _read_lock_locked(self) -> int:
+        """The device claim latch's current state (one 4-byte D2H)."""
+        with torch.cuda.stream(self._consumer_stream):
+            self._lock_staging.copy_(self.lock, non_blocking=True)
+        self._consumer_stream.synchronize()
+        return int(self._lock_staging[0])
 
     def _reset_hit_locked(self) -> None:
         with torch.cuda.stream(self._consumer_stream):
@@ -402,7 +440,12 @@ class HitSignal:
                 "persistent hit signal reset failed; mining must stop on this device"
             ) from cause
 
-    def take_owned_hit(self, owner: bytes | None = None) -> Hit | None:
+    def take_owned_hit(
+        self,
+        owner: bytes | None = None,
+        *,
+        moe_slot: "MoeFreezeSlot | None" = None,
+    ) -> Hit | None:
         """Atomically read, own, and re-arm one published record.
 
         The consumer mutex spans doorbell acquisition, payload D2H, cloning,
@@ -421,9 +464,17 @@ class HitSignal:
         whoever sees them first. Ownership is decided from the parsed header
         alone: a foreign record costs this consumer no payload D2H, staging
         synchronize or clone.
+
+        Graph replays take key-less: their MoE records are frozen into a
+        ``MoeFreezeSlot`` by ``moe_launch_epilogue`` and no consumer holds
+        their keys. With ``moe_slot``, an owned record that an epilogue froze
+        comes back with the slot's host copy (``Hit.moe_launch``), read before
+        the reset: the slot is only rewritten for a later, unfrozen claim.
+        A payload-less, unfrozen record whose latch no epilogue has inspected
+        yet (``LOCK_CLAIMED`` / ``LOCK_FREEZING``) is left in place and
+        ``None`` is returned: its launch's epilogue may still freeze it.
         """
-        if owner is not None and len(owner) != 32:
-            raise ValueError(f"owner must be the 32-byte launch pow_key, got {len(owner)} bytes")
+        self._check_take_args(owner, moe_slot)
         with self._consumer_mu:
             self.require_usable()
             if not self.doorbell():
@@ -432,14 +483,32 @@ class HitSignal:
                 header, has_payload = self._parse_record_locked()
                 if header.valid and owner is not None and header.commitment_hash_A != owner:
                     return None
+                if (
+                    moe_slot is not None
+                    and header.valid
+                    and not has_payload
+                    and header.frozen_shape is None
+                ):
+                    if self._read_lock_locked() != LOCK_INSPECTED:
+                        return None
+                    # The epilogue sets FROZEN before INSPECTED: re-read it.
+                    header, has_payload = self._parse_record_locked()
                 owned = header
                 if header.valid and has_payload:
                     owned = self._fetch_payload_locked(header).owned_copy()
+                if header.valid and header.frozen_shape is not None and moe_slot is not None:
+                    owned = replace(owned, moe_launch=moe_slot.read(*header.frozen_shape, header.k))
             except BaseException as read_error:
                 self._reset_or_poison_locked(read_error)
                 raise
             self._reset_or_poison_locked()
             return owned
+
+    def _check_take_args(self, owner: bytes | None, moe_slot: "MoeFreezeSlot | None") -> None:
+        if owner is not None and len(owner) != 32:
+            raise ValueError(f"owner must be the 32-byte launch pow_key, got {len(owner)} bytes")
+        if moe_slot is not None and moe_slot.device != self.device:
+            raise ValueError(f"moe_slot on {moe_slot.device}, signal on {self.device}")
 
     def discard_hit(self) -> bool:
         """Consume and re-arm whatever record is published, regardless of

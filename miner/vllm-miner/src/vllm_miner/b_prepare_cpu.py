@@ -3,15 +3,33 @@
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, fields
-from fractions import Fraction
 
 import numpy as np
 import pearl_mining
 import torch
 from blake3 import blake3
-from miner_base.commitment import commit_planes
-from miner_base.prequant import DEFAULT_BLOCK_SIZE, PrequantMatrix, RowNorms, round_l2_to_grid
-from miner_base.protocol import Device, MiningConfiguration, noise_line_key, noise_seed_b
+from miner_base.commitment import (
+    RetainedPlanarCommitment,
+    RowsReader,
+    commit_planes,
+    retain_planes,
+)
+from miner_base.prequant import PrequantMatrix, RowNorms
+from miner_base.protocol import (
+    COMMITMENT_CHUNK_SIZE,
+    LABEL_E2,
+    LABEL_F1,
+    LABEL_F2,
+    NOISE_TARGET_NORM,
+    QUANT_MAX,
+    STRIP_G,
+    STRIP_G_HOPPER,
+    STRIP_G_SMALL_RMS,
+    Device,
+    MiningConfiguration,
+    noise_line_key,
+    noise_seed_b,
+)
 from pearl_gateway.comm.dataclasses import MiningJob
 
 from .mining_config import (
@@ -24,26 +42,11 @@ from .mining_config import (
 )
 from .state import BProofContext
 
-# Protocol constants duplicated here so CPU B helper imports without CuTe/CUDA.
-NOISE_TARGET_NORM = 256
-QUANT_MAX = 448.0
-LABEL_F1 = bytes((0, 1))
-LABEL_E2 = bytes((1, 0))
-LABEL_F2 = bytes((1, 1))
-STRIP_G = 0.08
-STRIP_G_SMALL_RMS = 0.1
-STRIP_G_HOPPER = 0.105
-
 _NORM_FLOOR = 2.0**-32
-_BLAKE3_CHUNK_LEN = 1024
 _DIGEST_MAX_THREADS = 16
-PREPARE_CHUNK_CELLS = 1 << 17
+PREPARE_CHUNK_CELLS = 1 << 24
 _BF16 = torch.bfloat16
 _E4M3 = torch.float8_e4m3fn
-_L2_FRAME_BITS = 27
-_BF16_FRACTION_BITS = 7
-_BF16_UNIT_EXP = 127 + _BF16_FRACTION_BITS
-_BF16_INF_BITS = 0x7F80
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,7 @@ class CpuBContext:
     inv_alpha_b: torch.Tensor
     b_prime: torch.Tensor
     b_peel: torch.Tensor
+    retained: RetainedPlanarCommitment | None
 
 
 @dataclass(frozen=True)
@@ -100,8 +104,11 @@ def prepare_b_cpu(
     experts: int = 0,
     cancelled: Callable[[], bool] | None = None,
     row_scales: RowScales | None = None,
+    retain: bool = False,
 ) -> tuple[CpuBContext, RowScales] | None:
-    """Prepare ``job``'s B side (keyed by its parent) on the host CPU."""
+    """Prepare ``job``'s B side (keyed by its parent) on the host CPU. With ``retain`` the
+    commitment is also kept as subtree chaining values, so proofs can open regenerated rows
+    once the host planes are gone."""
     arithmetic = ARITHMETIC.get(device)
     if arithmetic is None:
         raise ValueError(f"CPU B preparation has no arithmetic for {device!r}")
@@ -112,7 +119,23 @@ def prepare_b_cpu(
     config = mining_configuration(k, n, experts, device=device)
     key_a, key_b = commitment_keys_for(job)
     p_b = config.p_b(n)
-    digest = _planes_digest([codes, scales], key_b, config.chunk_size)
+    if row_scales is None:
+        row_scales = _layer_row_scales(codes, scales, arithmetic.delta, cancelled)
+    if row_scales is None or (cancelled is not None and cancelled()):
+        return None
+    # Run after row scales: both stages saturate the helper thread pool.
+    retained = (
+        retain_planes([codes, scales], key_b, config.chunk_size, threads=torch.get_num_threads())
+        if retain
+        else None
+    )
+    # Use flat whole-plane BLAKE3 when host planes stay resident; retain
+    # subtree chaining values only when evicting planes.
+    digest = (
+        retained.digest
+        if retained is not None
+        else _planes_digest([codes, scales], key_b, config.chunk_size)
+    )
     seed_b = noise_seed_b(digest, key_b, p_b)
     noise_key = noise_line_key(seed_b)
 
@@ -121,11 +144,6 @@ def prepare_b_cpu(
     f1_hl = torch.zeros(k, PACKED_NOISE_K, dtype=torch.int8)
     f1_hl[:, :RANK] = f1.view(torch.int8).t()
     e2 = _lines(noise_key, LABEL_E2, n)
-
-    if row_scales is None:
-        row_scales = _layer_row_scales(codes, scales, arithmetic.delta, cancelled)
-    if row_scales is None or (cancelled is not None and cancelled()):
-        return None
 
     b_prime, b_peel = _native_rows(codes, scales, row_scales, e2, f1, f2, arithmetic)
     alpha_b, beta_b = row_scales.alpha_b, row_scales.beta_b
@@ -138,7 +156,7 @@ def prepare_b_cpu(
         seed_b=seed_b,
         p_b=p_b,
         threshold=threshold_bytes_for(job, k, expert_n(n, experts), device=device),
-        b_proof=b_proof_for(config, job, key_b, seed_b, p_b, codes, scales),
+        b_proof=b_proof_for(config, job, key_b, seed_b, p_b, codes, scales, retained),
         f1=f1,
         f1_hl=f1_hl,
         f2=f2,
@@ -148,6 +166,7 @@ def prepare_b_cpu(
         inv_alpha_b=torch.reciprocal(alpha_b.float()),
         b_prime=b_prime,
         b_peel=b_peel,
+        retained=retained,
     )
     return prepared, row_scales
 
@@ -158,8 +177,10 @@ def b_proof_for(
     key_b: bytes,
     seed_b: bytes,
     p_b: bytes,
-    codes: torch.Tensor,
-    scales: torch.Tensor,
+    codes: torch.Tensor | None,
+    scales: torch.Tensor | None,
+    retained: RetainedPlanarCommitment | None = None,
+    regenerate: RowsReader | None = None,
 ) -> BProofContext:
     return BProofContext(
         key_b=key_b,
@@ -169,6 +190,8 @@ def b_proof_for(
         codes=codes,
         scales=scales,
         commit_leaf=config.chunk_size,
+        retained=retained,
+        regenerate=regenerate,
     )
 
 
@@ -177,8 +200,12 @@ def without_b_proof(prepared: CpuBContext) -> dict[str, object]:
 
 
 def with_b_proof(
-    detached: dict[str, object], codes: torch.Tensor, scales: torch.Tensor
+    detached: dict[str, object],
+    codes: torch.Tensor | None,
+    scales: torch.Tensor | None,
+    regenerate: RowsReader | None = None,
 ) -> CpuBContext:
+    """Re-attach the B proof context: host planes, or (none kept) ``regenerate``."""
     proof = b_proof_for(
         detached["config"],
         detached["job"],
@@ -187,12 +214,14 @@ def with_b_proof(
         detached["p_b"],
         codes,
         scales,
+        detached["retained"],
+        regenerate,
     )
     return CpuBContext(**detached, b_proof=proof)
 
 
 def _planes_digest(planes: list[torch.Tensor], key: bytes, leaf: int) -> bytes:
-    if leaf != _BLAKE3_CHUNK_LEN:
+    if leaf != COMMITMENT_CHUNK_SIZE:
         return commit_planes(planes, key, leaf).digest
     roots = []
     for plane in planes:
@@ -280,61 +309,20 @@ def _row_scales(
 
 
 def exact_row_norms(planes: PrequantMatrix) -> RowNorms:
-    """Exact integer-frame row norms matching ``zk-pow`` ``prequant::exact_norms``."""
+    """``zk-pow`` ``prequant::exact_norms`` (``pearl_mining.cpu_b_row_norms``); a non-finite
+    scale raises ``ValueError``."""
     n, k = planes.int_values.shape
-    ceil_log2_k = (k - 1).bit_length()
-    if ceil_log2_k > _L2_FRAME_BITS:
-        raise ValueError(f"k={k} exceeds the verifier's L2 frame width")
-    frame_bits = _L2_FRAME_BITS - ceil_log2_k
-    ints = planes.int_values.to(torch.int64).reshape(n, -1, DEFAULT_BLOCK_SIZE)
-    codes = planes.scales.view(torch.int16).to(torch.int64) & 0x7FFF
-    exponent = codes >> _BF16_FRACTION_BITS
-    significand = (codes & ((1 << _BF16_FRACTION_BITS) - 1)) | torch.where(
-        exponent > 0, 1 << _BF16_FRACTION_BITS, 0
-    )
-    doubled_exp = 2 * exponent.clamp(min=1)
-    block_terms = significand * significand * (ints * ints).sum(dim=-1)
-    e_max = torch.where(block_terms != 0, doubled_exp, 0).amax(dim=1, keepdim=True)
-    shift = (e_max - doubled_exp).clamp(min=0, max=63)
-    frame_sums = ((block_terms << frame_bits) >> shift).sum(dim=1)
-    l2_bits = [
-        _rne_sqrt_bf16(Fraction(s) * Fraction(2) ** (e - 2 * _BF16_UNIT_EXP - frame_bits) / k)
-        if s
-        else 0
-        for s, e in zip(frame_sums.tolist(), e_max.squeeze(1).tolist(), strict=True)
-    ]
-    l2 = round_l2_to_grid(torch.tensor(l2_bits, dtype=torch.int16).view(_BF16)).unsqueeze(1)
-    if (l2.view(torch.int16) >= _BF16_INF_BITS).any():
-        raise ValueError("a row's l2 rounds into the BF16 infinity code")
-    linf = (
-        (ints.abs().amax(dim=-1).float() * planes.scales.float().abs())
-        .amax(dim=-1, keepdim=True)
-        .to(_BF16)
+    l2 = torch.empty(n, 1, dtype=_BF16)
+    linf = torch.empty(n, 1, dtype=_BF16)
+    pearl_mining.cpu_b_row_norms(
+        planes.int_values.contiguous().numpy(),
+        _bytes(planes.scales.contiguous()),
+        k,
+        _bytes(l2),
+        _bytes(linf),
+        torch.get_num_threads(),
     )
     return RowNorms(l2=l2, linf=linf)
-
-
-def _bf16_value(bits: int) -> Fraction:
-    exponent = bits >> _BF16_FRACTION_BITS
-    significand = bits & ((1 << _BF16_FRACTION_BITS) - 1)
-    if exponent:
-        significand |= 1 << _BF16_FRACTION_BITS
-    return significand * Fraction(2) ** (max(exponent, 1) - _BF16_UNIT_EXP)
-
-
-def _rne_sqrt_bf16(square: Fraction) -> int:
-    def past_midpoint(low: int) -> bool:
-        midpoint = (_bf16_value(low) + _bf16_value(low + 1)) / 2
-        boundary = midpoint * midpoint
-        return square > boundary or (square == boundary and low % 2 == 1)
-
-    seed = torch.tensor(math.sqrt(float(square)), dtype=torch.float32).to(_BF16)
-    bits = int(seed.view(torch.int16))
-    while past_midpoint(bits):
-        bits += 1
-    while bits and not past_midpoint(bits - 1):
-        bits -= 1
-    return bits
 
 
 def _fma_bf16(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> torch.Tensor:

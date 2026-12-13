@@ -33,22 +33,22 @@ authors = [
 dependencies = [
   "miner-base",
   "cuda-python>=13.0,<13.1",
-  "flashinfer-cubin==0.6.16.post3; sys_platform == 'linux'",
+  "flashinfer-cubin==0.7.3; sys_platform == 'linux'",
   "miner-utils",
   "numpy>=1.20.0",
-  "nvidia-cutlass-dsl>=4.6.0",
+  "nvidia-cutlass-dsl[cu13]==4.8.0",
   "pearl-gateway",
   "pearl-gemm",
   "pydantic>=2.8.1",
   "pydantic-settings>=2.8.1",
-  "torch==2.13.0",
-  # vLLM 0.28.0 pins torchaudio==2.11.0 (not 2.13) alongside torch 2.13. The
+  "torch==2.14.0",
+  # vLLM 0.34.0 pins torchaudio==2.11.0 (not 2.14) alongside torch 2.14. The
   # miner re-declares it because [tool.uv.sources] only redirects requirements
   # declared by workspace members -- that is what routes it to the cu130 index.
   "torchaudio==2.11.0",
-  "torchvision==0.28.0",
+  "torchvision==0.29.0",
   "transformers>=5.5.3",
-  "vllm==0.28.0",
+  "vllm==0.34.0",
 ]
 requires-python = "==3.12.*"
 readme = "README.md"

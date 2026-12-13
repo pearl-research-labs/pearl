@@ -34,6 +34,7 @@ from pearl_gemm._utils._arch import Arch, arch_of
 from pearl_gemm.protocol_constants import R
 from tests.helpers.chain import KEY_A, SEED_B, device_bytes, f_bases
 from tests.helpers.digests import blackwell_digests, digest, fixture_input
+from tests.helpers.preprocess import _b_workspaces
 
 
 def _rel(got: torch.Tensor, ref: torch.Tensor) -> float:
@@ -114,7 +115,7 @@ def _launch_b(codes, scales, commit_stats, seed_b, f1, f2, config):
         pack_noise_factor(f2),
         f1,
         *outputs.values(),
-        torch.zeros(R, R, dtype=torch.float32, device="cuda"),
+        *_b_workspaces(n, k, config, "cuda"),
         config=config,
     )
     torch.cuda.synchronize()

@@ -21,8 +21,9 @@ from pearl_gemm import (
     validate_noisy_quant_config,
 )
 from pearl_gemm._utils._arch import Arch, arch_of
-from pearl_gemm.autotune import NOISY_QUANT_SPACE
+from pearl_gemm.autotune import noisy_quant_space
 from pearl_gemm.protocol_constants import R
+from tests.helpers.preprocess import a_workspaces as _workspaces
 
 _ARCH = arch_of()
 _DEFAULT = default_noisy_quant_config(_ARCH)
@@ -66,7 +67,7 @@ _SPACE_PARAMS = [
         if _fits(fields)
         else pytest.mark.skip(reason=f"exceeds {_ARCH.name}'s shared-memory budget"),
     )
-    for fields in NOISY_QUANT_SPACE
+    for fields in noisy_quant_space(_ARCH)
 ]
 
 
@@ -134,6 +135,7 @@ def _run(inputs, config):
         outputs["e1"],
         outputs["a_prime"],
         outputs["a_peel"],
+        *_workspaces(m, k, config),
         config=config,
     )
     torch.cuda.synchronize()
@@ -203,8 +205,7 @@ _CONSISTENCY_ITERS = 10_000
 @pytest.mark.slow
 @pytest.mark.parametrize("config_fields", _SPACE_PARAMS)
 def test_consistency_across_tuning_space(inputs, config_fields):
-    """Relaunches under every tuned config are bit-identical (q8 noise-A
-    consistency). Unlike cross-config parity, this holds for every output
+    """Relaunches under every tuned config are bit-identical. Unlike cross-config parity, this holds for every output
     including the deviable ``A' @ F2.T`` columns."""
     config = NoisyQuantConfig(**config_fields)
     first = _run(inputs, config)

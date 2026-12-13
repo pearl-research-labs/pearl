@@ -14,7 +14,7 @@ _N, _K = 256, 2048
 
 @pytest.fixture(scope="module", autouse=True)
 def vllm_default_config():
-    """vLLM 0.26 asserts an active config context both when model-parallel
+    """vLLM asserts an active config context both when model-parallel
     groups are created and when CustomOp/Linear layers are instantiated;
     hold one open for the module the way vLLM's own tests'
     ``default_vllm_config`` fixture does (tests/conftest.py upstream).
@@ -169,7 +169,7 @@ def test_layer_state_creation_failure_stays_unquantized(mined_settings, async_ma
     monkeypatch.setattr(
         pearl_config,
         "create_layer_state",
-        lambda *_args: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("injected")),
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("injected")),
     )
 
     layer.quant_method.process_weights_after_loading(layer)

@@ -12,7 +12,8 @@ from .._utils._compile import make_fake_stream, make_fake_tensor, single_flight_
 from .._utils._stream import get_stream
 from .._utils._validation import require_buffer, require_tensor
 from ..pre_quant import pre_quant_output_shapes
-from . import _blake3
+from . import _blake3, _decode_host
+from ._decode_route import _MAX_LEVELS, ROUTE_BLOBS, route_leaves, route_workspace_words
 from ._finalize_kernel import (
     A_KEYS_BYTES,
     P_A_MOE_BYTES,
@@ -33,9 +34,7 @@ _CONFIG_CACHE_SIZE = 128
 
 @dataclass(frozen=True)
 class TensorHashConfig:
-    """Compile-time Merkle pipeline configuration (the chunk_size /
-    sync_loads / chunks_per_thread / mad_rot caveats live in the docs
-    README)."""
+    """Compile-time Merkle pipeline configuration."""
 
     threads_per_block: int = 128
     num_stages: int = 2
@@ -72,9 +71,10 @@ _DEFAULT_CONFIG = TensorHashConfig()
 def tensor_hash_plus_stats_record_is_legal(kwargs: dict, arch: Arch | None = None) -> bool:
     """True when ``kwargs`` construct a config a commitment record may carry.
 
-    Any stats-legal ``chunk_size`` is allowed: miners overlay the protocol
-    1024-byte leaf on autotune knobs (cert-v4 can only open that leaf).
-    Constructibility still enforces the kernel's leaf / load / stats gates.
+    Any stats-legal ``chunk_size`` is allowed: miners overlay a protocol
+    leaf on autotune knobs (the 128/256/512-byte decode-commit leaf or the
+    cert-v4 1024-byte default). Constructibility still enforces the kernel's
+    leaf / load / stats gates.
 
     It also requires the estimated CTA shared memory to fit
     (``tensor_hash_smem_fits`` -- the same estimator that generates the tune
@@ -161,20 +161,63 @@ def _resolve_config(
     return get_tensor_hash_plus_stats_config(m, k, device=device) if config is None else config
 
 
+def tensor_hash_workspace_split(
+    m: int,
+    k: int,
+    config: TensorHashConfig | None = None,
+    device: torch.device | int | None = None,
+) -> tuple[int, int]:
+    """Return the per-blob roots workspace sizes ``(codes, scales)`` in bytes.
+
+    A sizing/capacity formula only: the runtime split point between the two
+    blobs' slices is internal to the launch (it shrinks when thread
+    coarsening takes effect) and the digests land in ``root_codes`` /
+    ``root_scales`` regardless. ``config=None`` uses the same autotune
+    record the plus-stats launch would pick for ``(m, k)`` on ``device``
+    (current CUDA device when omitted).
+
+    The result is a conservative capacity for every implementation the
+    launch may select for this ``config``: at the decode leaf of a shape the
+    single-launch decode path admits it is the per-blob maximum of the
+    generic and decode layouts, so one buffer serves calls with and without
+    a ``counter``. Launch validation only requires the layout it selects.
+    """
+    config = _resolve_config(config, m, k, device)
+    sizes = _generic_workspace_split(m, k, config)
+    if (
+        _decode_host.shape_is_eligible(m, k)
+        and config.chunk_size == _decode_host.leaf_plan(m, k).leaf_bytes
+    ):
+        sizes = tuple(
+            max(a, b) for a, b in zip(sizes, _decode_host.workspace_split(m, k), strict=True)
+        )
+    return sizes
+
+
+def _generic_workspace_split(m: int, k: int, config: TensorHashConfig) -> tuple[int, int]:
+    """Per-blob roots workspace bytes for the generic pair launch."""
+    codes_shape, scales_shape = pre_quant_output_shapes(m, k)
+    return (
+        tensor_hash_scratchpad_bytes(codes_shape[0] * codes_shape[1], config),
+        tensor_hash_scratchpad_bytes(scales_shape[0] * scales_shape[1] * 2, config),
+    )
+
+
 def tensor_hash_workspace_bytes(
     m: int,
     k: int,
     config: TensorHashConfig | None = None,
     device: torch.device | int | None = None,
 ) -> int:
-    """Return required caller-owned roots workspace bytes for both (m, k) planes."""
-    config = _resolve_config(config, m, k, device)
-    codes_shape, scales_shape = pre_quant_output_shapes(m, k)
-    codes_bytes = codes_shape[0] * codes_shape[1]
-    scales_bytes = scales_shape[0] * scales_shape[1] * 2
-    return tensor_hash_scratchpad_bytes(codes_bytes, config) + tensor_hash_scratchpad_bytes(
-        scales_bytes, config
-    )
+    """Return the required caller-owned roots workspace size.
+
+    ``(m, k)`` is the logical activation shape; the two hashed payloads are
+    the ``(m, k)`` int8 codes blob and the ``(m, k/8)`` BF16 scales blob,
+    which share one workspace as two back-to-back slices. ``config=None``
+    uses the autotune record for ``(m, k)`` on ``device`` (current CUDA
+    device when omitted).
+    """
+    return sum(tensor_hash_workspace_split(m, k, config, device))
 
 
 def tensor_hash_scratchpad_bytes(
@@ -238,12 +281,15 @@ def _validate_committed_planes(
     stats: torch.Tensor | None,
     config: TensorHashConfig,
     extra_disjoint: tuple = (),
+    decode: bool = False,
 ) -> None:
     """Shared plane/digest/workspace validation for both commitment wrappers.
 
     ``extra_disjoint`` extends the alias check with already shape-validated
     operands (the activation path's ``seed_b``/``a_keys``), so each
-    wrapper runs one complete disjoint-storage validation.
+    wrapper runs one complete disjoint-storage validation. ``decode``
+    selects which roots layout the call must fit: the single-launch decode
+    kernel's or the generic pair launch's, never the maximum of both.
     """
     m, k = codes.shape
     codes_shape, scales_shape = pre_quant_output_shapes(m, k)
@@ -274,11 +320,14 @@ def _validate_committed_planes(
             device=device,
             alignment=4,
         )
+    workspace = (
+        _decode_host.workspace_split(m, k) if decode else _generic_workspace_split(m, k, config)
+    )
     require_buffer(
         "roots",
         roots,
         dtype=torch.uint8,
-        min_elements=tensor_hash_workspace_bytes(m, k, config),
+        min_elements=sum(workspace),
         device=device,
         alignment=4,
     )
@@ -370,6 +419,37 @@ def tensor_hash_plus_stats_b(
     _launch_pair(codes, scales, key, root_codes, root_scales, roots, stats, config)
 
 
+def _validate_route(route, moe: bool, decode: bool, m: int, k: int, device) -> None:
+    """``tensor_hash_plus_stats``' ``route`` operands (see its docstring)."""
+    if not moe or not decode:
+        raise ValueError("route needs the MoE pA and the decode path (a counter at its leaf)")
+    blobs, words, workspace = route
+    if blobs.ndim != 2 or blobs.shape[0] != ROUTE_BLOBS or blobs.shape[1] < 1:
+        raise ValueError(f"route blobs must be ({ROUTE_BLOBS}, capacity) int32")
+    leaf = _decode_host.leaf_plan(m, k).leaf_bytes
+    if route_leaves(blobs.shape[1], leaf) >= 1 << _MAX_LEVELS:
+        raise ValueError(f"route blobs must have fewer than {1 << _MAX_LEVELS} leaves")
+    require_tensor(
+        "route_blobs",
+        blobs,
+        dtype=torch.int32,
+        shape=tuple(blobs.shape),
+        device=device,
+        alignment=4,
+    )
+    require_tensor(
+        "route_words", words, dtype=torch.int32, shape=(ROUTE_BLOBS,), device=device, alignment=4
+    )
+    require_tensor(
+        "route_ws",
+        workspace,
+        dtype=torch.int32,
+        shape=(route_workspace_words(blobs.shape[1], leaf),),
+        device=device,
+        alignment=16,
+    )
+
+
 def tensor_hash_plus_stats(
     codes: torch.Tensor,
     scales: torch.Tensor,
@@ -384,6 +464,8 @@ def tensor_hash_plus_stats(
     p_a: bytes,
     config: TensorHashConfig | None = None,
     routing_commitments: torch.Tensor | None = None,
+    counter: torch.Tensor | None = None,
+    route: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Commit the block-scaled activation blobs and reduce its commit stats.
 
@@ -418,6 +500,26 @@ def tensor_hash_plus_stats(
     for ``(m, k)``, or the nearest legal neighbour; pass an explicit
     ``TensorHashConfig()`` to force the library defaults. Size the
     ``roots`` workspace with the same ``config`` (or omit it there too).
+
+    ``counter`` optionally enables the single-launch decode path, dense or
+    MoE, at the shape's leaf (128, 256 or 512 bytes,
+    :func:`tensor_hash_decode_commit_leaf`). Supply a disjoint CUDA int32
+    tensor of shape (1,), initialized to zero before first use. The kernel resets it; ordered
+    calls may reuse it, but concurrent calls need separate counters and
+    workspaces. Other shapes/configurations retain the generic path.
+    :func:`tensor_hash_decode_commit_eligible` is the shape-and-device half
+    of that dispatch; production A-side miners pass a counter and pin
+    ``tensor_hash_decode_commit_leaf(m, k)`` as the leaf when it is true.
+
+    ``route`` (MoE, decode path only) = ``(blobs, words, workspace)`` makes the
+    launch hash the routing table itself: ``blobs`` ``(2, capacity)`` int32
+    (``Rflat`` and the offsets ``O``), ``words`` their device prefix lengths
+    ``(2,)`` int32, ``workspace`` :func:`tensor_hash_decode_route_workspace_words`
+    int32 words (zero before first use; the kernel leaves it zeroed).
+    ``routing_commitments`` is then an output, ``HR || HO`` exactly as
+    ``tensor_hash_prefix`` writes them at the launch's leaf, bound into seedA
+    in the same launch. Off the decode path ``route`` is an error: hash the
+    routing first and pass its digests.
     """
     if codes.ndim != 2:
         raise ValueError("codes must be 2D")
@@ -441,7 +543,14 @@ def tensor_hash_plus_stats(
             device=device,
             alignment=4,
         )
-    # One complete alias check across all operands: the finalize writes
+    if counter is not None:
+        require_tensor(
+            "counter", counter, dtype=torch.int32, shape=(1,), device=device, alignment=4
+        )
+    decode = counter is not None and _decode_host.is_eligible(codes, stats, config)
+    if route is not None:
+        _validate_route(route, moe, decode, m, k, device)
+    # One complete alias check: the finalize writes
     # a_keys, so aliasing even a read-only input (key, a plane) would corrupt
     # the caller's material for later commitments.
     _validate_committed_planes(
@@ -457,8 +566,33 @@ def tensor_hash_plus_stats(
             ("seed_b", seed_b),
             ("a_keys", a_keys),
             ("routing_commitments", routing_commitments),
+            ("counter", counter),
+            *(
+                ()
+                if route is None
+                else (("route_blobs", route[0]), ("route_words", route[1]), ("route_ws", route[2]))
+            ),
         ),
+        decode=decode,
     )
+
+    if decode:
+        _decode_host.decode_commit_launch(
+            codes,
+            scales,
+            key,
+            seed_b,
+            root_codes,
+            root_scales,
+            roots,
+            a_keys,
+            stats,
+            counter,
+            words,
+            routing_commitments=routing_commitments,
+            route=route,
+        )
+        return
 
     _launch_pair(codes, scales, key, root_codes, root_scales, roots, stats, config)
     finalize = _compile_finalize(torch.cuda.get_device_capability(device), words, len(p_a))

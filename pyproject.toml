@@ -7,10 +7,10 @@ requires-python = "==3.12.*"
 # No PEP 658 sidecar, so declare metadata statically; keep in sync with miner/vllm-miner.
 [[tool.uv.dependency-metadata]]
 name = "flashinfer-cubin"
-version = "0.6.16.post3"
+version = "0.7.3"
 requires-dist = []
 
-# PyTorch cu130 index — PyPI default torch 2.13 wheels are also CUDA 13, but
+# PyTorch cu130 index — PyPI default torch 2.14 wheels are also CUDA 13, but
 # routing through this index pins torch/torchaudio/torchvision to the explicit
 # +cu130 local-version wheels for clarity and consistency.
 [[tool.uv.index]]

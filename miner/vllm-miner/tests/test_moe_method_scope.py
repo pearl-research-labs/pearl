@@ -13,11 +13,13 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 
 
-def _parallel(*, use_ep: bool) -> FusedMoEParallelConfig:
+def _parallel(
+    *, use_ep: bool, dp_size: int = 1, all2all_backend: str = "allgather_reducescatter"
+) -> FusedMoEParallelConfig:
     return FusedMoEParallelConfig(
         tp_size=1,
         pcp_size=1,
-        dp_size=1,
+        dp_size=dp_size,
         ep_size=2 if use_ep else 1,
         tp_rank=0,
         pcp_rank=0,
@@ -25,7 +27,7 @@ def _parallel(*, use_ep: bool) -> FusedMoEParallelConfig:
         ep_rank=0,
         sp_size=1,
         use_ep=use_ep,
-        all2all_backend="naive",
+        all2all_backend=all2all_backend,
         enable_eplb=False,
     )
 
@@ -155,3 +157,111 @@ def test_admitted_deployment_gets_pearl_method_with_triton_backend(monkeypatch):
     method = _dispatch(monkeypatch, moe)
     assert isinstance(method, vpc.PearlMoEMethod)
     assert moe.moe_backend == "triton"
+
+
+def _fp8_source_method():
+    """A bare checkpoint ``Fp8MoEMethod``: dispatch only checks its type."""
+    from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
+
+    return object.__new__(Fp8MoEMethod)
+
+
+def _fp8_dispatch(
+    monkeypatch, moe_config, source_method, prefix="model.layers.0.mlp.experts", *, graphs=True
+):
+    """``PearlConfig`` over a block-FP8 checkpoint, with ``PearlFp8MoEMethod`` recorded instead
+    of constructed (its constructor needs the device)."""
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm_miner import fp8_moe, graph_replay
+    from vllm_miner import vllm_pearl_config as vpc
+
+    monkeypatch.setattr(graph_replay, "detect_graph_capture", lambda: None)
+    monkeypatch.setattr(graph_replay, "_captures_graphs", graphs)
+
+    class RecordingFp8Method:
+        def __init__(self, quant_config, layer, prefix):
+            self.prefix = prefix
+
+    monkeypatch.setattr(vpc, "RoutedExperts", _FakeRoutedExperts)
+    monkeypatch.setattr(fp8_moe, "PearlFp8MoEMethod", RecordingFp8Method)
+    source = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    layer = _FakeRoutedExperts(moe_config)
+    method = vpc.PearlConfig(source_config=source)._non_linear_method(layer, prefix, source_method)
+    return method, RecordingFp8Method
+
+
+@pytest.mark.parametrize(
+    "parallel",
+    [_parallel(use_ep=False), _parallel(use_ep=True), _parallel(use_ep=True, dp_size=2)],
+    ids=["tp", "tp-ep", "dp-ep-allgather"],
+)
+def test_admitted_block_fp8_experts_get_the_fp8_mining_method(monkeypatch, parallel):
+    """When mining in CUDA graphs, block-FP8 experts are encoded under expert parallelism too
+    (gathered, rank-local stacks)."""
+    method, mining_cls = _fp8_dispatch(
+        monkeypatch, _moe_config(moe_parallel_config=parallel), _fp8_source_method()
+    )
+    assert isinstance(method, mining_cls)
+
+
+@pytest.mark.parametrize(
+    ("parallel", "reason"),
+    [
+        (_parallel(use_ep=False, dp_size=2), "data parallelism without expert parallelism"),
+        (_parallel(use_ep=True, dp_size=2, all2all_backend="naive"), "all2all backend 'naive'"),
+    ],
+    ids=["dp-no-ep", "dp-ep-naive"],
+)
+def test_out_of_scope_fp8_parallelism_keeps_the_checkpoint_method(monkeypatch, parallel, reason):
+    from vllm_miner.fp8_moe import _parallel_unsupported_reason
+
+    assert _parallel_unsupported_reason(parallel).startswith(reason)
+    source = _fp8_source_method()
+    method, _ = _fp8_dispatch(monkeypatch, _moe_config(moe_parallel_config=parallel), source)
+    assert method is source
+
+
+def test_bf16_experts_still_decline_expert_parallelism():
+    """Lifting the EP refusal is block-FP8 only: the BF16 method keeps it."""
+    from vllm_miner.vllm_pearl_config import (
+        moe_config_unsupported_reason,
+        moe_kernel_unsupported_reason,
+    )
+
+    moe = _moe_config(moe_parallel_config=_parallel(use_ep=True))
+    assert moe_config_unsupported_reason(moe) == "expert parallelism"
+    assert moe_kernel_unsupported_reason(moe) is None
+
+
+def test_ignored_block_fp8_experts_keep_the_checkpoint_method(monkeypatch):
+    """Ignored block-FP8 experts stay on the delegate: no backend re-selection, BF16 dequant
+    or FP10 encode."""
+    from vllm_miner import vllm_pearl_config as vpc
+    from vllm_miner.settings import RuntimeSettings
+
+    settings = RuntimeSettings(ignored_layers=("model.layers.1.mlp.experts",))
+    monkeypatch.setattr(vpc, "runtime_settings", lambda: settings)
+    source = _fp8_source_method()
+    method, _ = _fp8_dispatch(monkeypatch, _moe_config(), source, "model.layers.1.mlp.experts")
+    assert method is source
+
+
+def test_zero_expert_block_fp8_models_keep_the_checkpoint_method(monkeypatch):
+    """LongCat-Flash's zero-expert picks reach the routed experts as expert 0 at weight 0,
+    so real rows repeat an expert: such layers must not mine."""
+    from vllm_miner import fp8_moe
+
+    monkeypatch.setattr(fp8_moe, "_has_zero_experts", lambda: True)
+    source = _fp8_source_method()
+    method, _ = _fp8_dispatch(monkeypatch, _moe_config(), source)
+    assert method is source
+
+
+def test_eager_serving_keeps_the_block_fp8_checkpoint_method(monkeypatch):
+    """Block-FP8 experts serve from B' only when mining in CUDA graphs: an eager worker keeps
+    the delegate."""
+    source = _fp8_source_method()
+    method, _ = _fp8_dispatch(monkeypatch, _moe_config(), source)
+    assert method is not source
+    method, _ = _fp8_dispatch(monkeypatch, _moe_config(), source, graphs=False)
+    assert method is source

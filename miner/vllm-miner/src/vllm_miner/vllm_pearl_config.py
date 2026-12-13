@@ -1,5 +1,6 @@
 """The ``pearl`` vLLM quantization method: FP10 encoding and mined GEMM dispatch."""
 
+from collections.abc import Callable
 from typing import Any, override
 
 import torch
@@ -24,12 +25,20 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from vllm.model_executor.layers.quantization.utils import replace_parameter
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 
+from . import graph_replay
 from .capture import suspend_submissions_until_capture_complete
 from .moe import MoeRouting, combine_routed_rows
-from .settings import is_layer_ignored, runtime_settings
-from .state import LayerState, can_mine_layer, create_layer_state, register_state, unregister_state
+from .settings import is_layer_ignored, pinned_regeneration, runtime_settings
+from .state import (
+    LayerState,
+    PlaneSource,
+    can_mine_layer,
+    create_layer_state,
+    register_state,
+    unregister_state,
+)
 from .upcast import UpcastBudgetError, reconstruct_bf16
 
 _LOGGER = get_logger("vllm.pearl_miner")
@@ -121,16 +130,17 @@ class PearlLinearMethod(UnquantizedLinearMethod):
 
     @staticmethod
     def _install_state_parameters(layer: torch.nn.Module, state: LayerState) -> None:
+        # Re-register instead of vLLM's replace_parameter, which copies into the
+        # original BF16 storage and breaks data_ptr lookup.
         weight_param = torch.nn.Parameter(state.weight, requires_grad=False)
         if "weight" in getattr(layer, "_parameters", {}):
-            replace_parameter(layer, "weight", weight_param)
-        else:
-            layer.register_parameter("weight", weight_param)
+            delattr(layer, "weight")
+        layer.register_parameter("weight", weight_param)
         if "weight_scale" in getattr(layer, "_parameters", {}):
             delattr(layer, "weight_scale")
-        layer.register_parameter(
-            "weight_scale", torch.nn.Parameter(state.weight_scale, requires_grad=False)
-        )
+        scale_param = torch.nn.Parameter(state.weight_scale, requires_grad=False)
+        layer.register_parameter("weight_scale", scale_param)
+        state.plane_aliases = [weight_param, scale_param]
 
     def _device(self, layer: torch.nn.Module) -> torch.device:
         weight = getattr(layer, "weight", None)
@@ -212,8 +222,16 @@ class PearlLinearMethod(UnquantizedLinearMethod):
             if self.source is not None
             else _snapshot_tensors(layer)
         )
+        graph_replay.detect_graph_capture()
         try:
-            state = create_layer_state(self.prefix, weight)
+            # In CUDA graphs, an unmined dense forward is served from the
+            # published B', so the layer keeps no FP8 weight copy.
+            state = create_layer_state(
+                self.prefix,
+                weight,
+                plane_source=self._plane_source(layer, n, k),
+                serve_from_published_weights=graph_replay.enabled(),
+            )
             try:
                 self._install_state_parameters(layer, state)
                 register_state(state)
@@ -230,9 +248,33 @@ class PearlLinearMethod(UnquantizedLinearMethod):
             self._serve_via_source_or_unquantized(layer)
             return
 
+        # The delegate stamped the layer for vLLM's DeepGEMM warm-up, which would
+        # otherwise run DeepGEMM over the Pearl parameters that replaced its weight.
+        vars(layer).pop("deep_gemm_warmup_provider", None)
+        self._activate(state)
+
+    def _activate(self, state: LayerState) -> None:
         self._state = state
+        _publish_at_load(state)
+        if state.unmined_workspace is not None:
+            from .job_prep import publish_serving_weights_at_load
+
+            publish_serving_weights_at_load(state)
         if state.mineable:
             suspend_submissions_until_capture_complete()
+
+    def _plane_source(self, layer: torch.nn.Module, n: int, k: int) -> PlaneSource | None:
+        from .checkpoint_planes import CheckpointLinearRows
+
+        # A DeepGEMM UE8M0 delegate (vLLM on Blackwell) requantized the weight the planes were
+        # encoded from in place; the checkpoint rows must be requantized the same way.
+        provider = getattr(layer, "deep_gemm_warmup_provider", None)
+        ue8m0 = bool(getattr(provider, "use_deep_gemm_e8m0", False))
+        return _checkpoint_plane_source(
+            lambda model, revision: CheckpointLinearRows(
+                self.prefix, n, k, _block_of(self.source), model, revision, ue8m0=ue8m0
+            )
+        )
 
     @override
     def apply(
@@ -247,15 +289,74 @@ class PearlLinearMethod(UnquantizedLinearMethod):
         return super().apply(layer, x, bias)
 
 
+def _checkpoint_location() -> tuple[str, str | None]:
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        raise LookupError("no current vLLM config")
+    return vllm_config.model_config.model, vllm_config.model_config.revision
+
+
+def _checkpoint_plane_source(
+    make: Callable[[str, str | None], PlaneSource],
+) -> PlaneSource | None:
+    """Under MINER_PIN_MINING_JOB, a plane source re-reading this layer's checkpoint rows
+    (``create_layer_state`` probes it against the encoded planes); None keeps host planes."""
+    if not pinned_regeneration():
+        return None
+    from safetensors import SafetensorError
+
+    try:
+        return make(*_checkpoint_location())
+    except (OSError, LookupError, ValueError, SafetensorError) as exc:
+        _LOGGER.warning(
+            f"no checkpoint plane source ({type(exc).__name__}: {exc}); keeping host planes"
+        )
+        return None
+
+
+def _block_of(source: Any) -> tuple[int, int] | None:
+    block = getattr(source, "weight_block_size", None) or getattr(
+        getattr(source, "quant_config", None), "weight_block_size", None
+    )
+    return None if block is None else (int(block[0]), int(block[1]))
+
+
+def _publish_at_load(state: LayerState) -> None:
+    """MINER_PIN_MINING_JOB: CPU B prepares and publishes the pinned job's B now, and the GPU
+    planes are evicted when a plane source regenerates them. Failures leave the layer to the
+    regular preparation paths."""
+    if not state.mineable:
+        return
+    from .cpu_b import PreparationProcessError
+    from .job_prep import load_time_job, publish_at_load
+
+    job = load_time_job()
+    if job is None:
+        return
+    try:
+        publish_at_load(state, job)
+    except (PreparationProcessError, OSError, torch.cuda.OutOfMemoryError):
+        _LOGGER.opt(exception=True).warning(f"{state.layer_name}: load-time B publication failed")
+
+
 def moe_config_unsupported_reason(moe: FusedMoEConfig) -> str | None:
+    """Why this MoE configuration cannot mine, or None."""
+    if moe.use_ep:
+        return "expert parallelism"
+    return moe_kernel_unsupported_reason(moe)
+
+
+def moe_kernel_unsupported_reason(moe: FusedMoEConfig) -> str | None:
+    """Why the mined expert GEMMs cannot serve this MoE configuration, or None. Expert
+    parallelism is the caller's decision: only the block-FP8 method mines under it."""
     if not moe.is_act_and_mul or not apply_moe_activation_supported(moe.activation):
         return f"activation {moe.activation.value}"
     if moe.swiglu_limit is not None or moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
         return "swiglu gate parameters"
     if moe.has_bias:
         return "expert biases"
-    if moe.use_ep:
-        return "expert parallelism"
     if moe.is_lora_enabled:
         return "LoRA experts"
     return None
@@ -290,9 +391,14 @@ class PearlMoEMethod(UnquantizedFusedMoEMethod):
         if reason is not None:
             _LOGGER.info(f"MoE layer {self.prefix} not mineable here ({reason}); serving unmined")
             return
+        graph_replay.detect_graph_capture()
         try:
             state = create_layer_state(
-                self.prefix, weight, experts=experts, top_k=self.moe.experts_per_token
+                self.prefix,
+                weight,
+                experts=experts,
+                top_k=self.moe.experts_per_token,
+                plane_source=self._plane_source(layer.expert_map, experts, n_e),
             )
             register_state(state)
         except torch.cuda.OutOfMemoryError:
@@ -301,8 +407,22 @@ class PearlMoEMethod(UnquantizedFusedMoEMethod):
             )
             return
         self._state = state
+        _publish_at_load(state)
         if state.mineable:
             suspend_submissions_until_capture_complete()
+
+    def _plane_source(
+        self, expert_map: torch.Tensor | None, experts: int, n_e: int
+    ) -> PlaneSource | None:
+        """The checkpoint's stacked ``gate_proj; up_proj`` rows of this layer's rank-local
+        experts."""
+        from .checkpoint_planes import CheckpointExpertRows, local_global_experts
+
+        return _checkpoint_plane_source(
+            lambda model, revision: CheckpointExpertRows(
+                self.prefix, local_global_experts(expert_map, experts), n_e, model, revision
+            )
+        )
 
     @override
     def apply(
@@ -347,7 +467,7 @@ class PearlMoEMethod(UnquantizedFusedMoEMethod):
                 self.moe, self.moe_quant_config
             ),
         )
-        # torch._grouped_mm is private API (pinned torch==2.13.0).
+        # torch._grouped_mm is private API (pinned torch==2.14.0).
         down = torch._grouped_mm(hidden, layer.w2_weight.transpose(1, 2), offs=routing.m_indptr[1:])
         return combine_routed_rows(down, topk_weights, routing)
 
@@ -434,10 +554,18 @@ class PearlConfig(QuantizationConfig):
         if self.source_config is not None:
             self.source_config.maybe_update_config(model_name, hf_config, revision)
 
-    @staticmethod
     def _non_linear_method(
-        layer: torch.nn.Module, prefix: str, source_method: QuantizeMethodBase | None
+        self, layer: torch.nn.Module, prefix: str, source_method: QuantizeMethodBase | None
     ) -> QuantizeMethodBase | None:
+        block_fp8 = isinstance(source_method, Fp8MoEMethod) and isinstance(
+            self.source_config, Fp8Config
+        )
+        if isinstance(layer, RoutedExperts) and block_fp8:
+            if is_layer_ignored(prefix, runtime_settings().ignored_layers):
+                return source_method
+            from .fp8_moe import fp8_moe_method
+
+            return fp8_moe_method(self.source_config, layer, prefix, source_method)
         if isinstance(layer, RoutedExperts) and source_method is None:
             reason = moe_config_unsupported_reason(layer.moe_config)
             if reason is None and getattr(layer, "apply_router_weight_on_input", False):

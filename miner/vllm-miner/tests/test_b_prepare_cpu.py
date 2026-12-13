@@ -68,3 +68,40 @@ def test_native_rows_shape_peel_and_determinism(device, n, k):
     assert torch.equal(_bits(peel), _bits(peel_mt))
     expected_right = -(row_scales.beta_b.unsqueeze(1) * e2.to(torch.bfloat16))
     assert torch.equal(peel[:, bp.RANK :], expected_right)
+
+
+@pytest.mark.parametrize("device", [Device.BLACKWELL, Device.HOPPER])
+@pytest.mark.parametrize(("n", "k"), [(37, 512), (256, 2048)])
+def test_retained_subtree_digest_equals_the_whole_plane_digest(monkeypatch, device, n, k):
+    """CPU B's retained subtree digest matches the whole-plane ``commit_planes``
+    digest and opens rows identically."""
+    from miner_base import commitment
+    from miner_base.commitment import commit_planes
+    from miner_base.protocol import noise_seed_b
+    from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
+    from pearl_gateway.comm.dataclasses import MiningJob
+    from vllm_miner.mining_config import commitment_keys_for, mining_configuration
+
+    monkeypatch.setattr(commitment, "SUBTREE_BYTES", 4096)  # several subtrees per plane
+    codes, scales = _layer(n, k, seed=n + k)
+    job = MiningJob(
+        incomplete_header_bytes=bytes(range(76)),
+        target=1,
+        cert_version=CertificateVersion.PLAIN_FP8,
+        ancestor_headers=[bytes(108)],
+    )
+    prepared, _ = bp.prepare_b_cpu(codes, scales, job, device=device, retain=True)
+    plain, _ = bp.prepare_b_cpu(codes, scales, job, device=device)
+    assert plain.retained is None and plain.seed_b == prepared.seed_b
+    _, key_b = commitment_keys_for(job)
+    config = mining_configuration(k, n, device=device)
+    whole = commit_planes([codes, scales], key_b, config.chunk_size)
+    assert prepared.retained.digest == whole.digest
+    assert prepared.seed_b == noise_seed_b(whole.digest, key_b, config.p_b(n))
+    assert prepared.b_proof.retained is prepared.retained
+    rows = [0, n // 2, n - 1]
+    got = prepared.retained.open(rows, lambda span: (codes[span], scales[span]))
+    for g, w in zip(got, whole.open(rows), strict=True):
+        assert bytes(g.proof.root) == bytes(w.proof.root)
+        assert [bytes(s) for s in g.proof.siblings] == [bytes(s) for s in w.proof.siblings]
+        assert [bytes(d) for d in g.proof.leaf_data] == [bytes(d) for d in w.proof.leaf_data]

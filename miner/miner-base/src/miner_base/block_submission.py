@@ -23,6 +23,8 @@ from pearl_mining import (
 from .commitment import (
     MatrixMerkleProof,
     PlanarCommitment,
+    RetainedPlanarCommitment,
+    RowsReader,
     commit_planes,
     commit_routing,
     hash_offsets,
@@ -67,6 +69,23 @@ class PrebuiltCommitment:
 
 
 @dataclass(frozen=True)
+class RegeneratedB:
+    """A B operand whose planes are not kept: its commitment is retained as subtree chaining
+    values, and ``read_rows(rows)`` regenerates the committed ``(codes, scales)`` host rows
+    ``rows`` on demand (only the subtrees an opening touches are ever materialized)."""
+
+    commitment: RetainedPlanarCommitment
+    read_rows: RowsReader
+
+    def rows(self, row_indices: Sequence[int]) -> tuple[torch.Tensor, torch.Tensor]:
+        """The committed rows ``row_indices`` (one contiguous regeneration)."""
+        first, last = min(row_indices), max(row_indices) + 1
+        codes, scales = self.read_rows(slice(first, last))
+        index = torch.as_tensor([r - first for r in row_indices], dtype=torch.int64)
+        return codes.index_select(0, index), scales.index_select(0, index)
+
+
+@dataclass(frozen=True)
 class MoEBlockInfo:
     expert_index: int
     inner_a_rows: tuple[int, ...]
@@ -94,13 +113,14 @@ class OpenedBlockInfo:
     b_column_indices: tuple[int, ...] | list[int]
     a_codes: torch.Tensor  # (m, k) int8
     a_scales: torch.Tensor  # (m, k/8) bfloat16
-    b_codes: torch.Tensor  # (n, k) int8
-    b_scales: torch.Tensor  # (n, k/8) bfloat16
+    b_codes: torch.Tensor | None  # (n, k) int8; None with ``b_regenerated``
+    b_scales: torch.Tensor | None  # (n, k/8) bfloat16; None with ``b_regenerated``
     mining_config: MiningConfiguration
     b_commitment: PrebuiltCommitment | None = None
     a_commitment: PrebuiltCommitment | None = None
     moe: MoEBlockInfo | None = None
     b_ancestor_header: bytes | None = None  # Full 108-byte header; None selects parent.
+    b_regenerated: RegeneratedB | None = None  # B opened from regenerated rows
 
     def owned_copy(self) -> OpenedBlockInfo:
         """Validate and snapshot mutable inputs for async handoff (keeping prebuilt bundles by ref)."""
@@ -111,14 +131,19 @@ class OpenedBlockInfo:
             b_column_indices=tuple(self.b_column_indices),
             a_codes=self.a_codes if self.a_commitment is not None else self.a_codes.clone(),
             a_scales=self.a_scales if self.a_commitment is not None else self.a_scales.clone(),
-            b_codes=self.b_codes if self.b_commitment is not None else self.b_codes.clone(),
-            b_scales=self.b_scales if self.b_commitment is not None else self.b_scales.clone(),
+            b_codes=self.b_codes
+            if self.b_commitment is not None or self.b_codes is None
+            else self.b_codes.clone(),
+            b_scales=self.b_scales
+            if self.b_commitment is not None or self.b_scales is None
+            else self.b_scales.clone(),
             mining_config=replace(self.mining_config),
             b_commitment=self.b_commitment,
             a_commitment=self.a_commitment,
             b_ancestor_header=None
             if self.b_ancestor_header is None
             else bytes(self.b_ancestor_header),
+            b_regenerated=self.b_regenerated,
         )
 
 
@@ -178,9 +203,35 @@ def _validate_indices(
         raise ValueError(f"{name} does not match one committed lottery tile")
 
 
+def _validate_regenerated_b(
+    regenerated: RegeneratedB, config: MiningConfiguration
+) -> tuple[int, int]:
+    parts = regenerated.commitment.parts
+    if len(parts) != 2:
+        raise ValueError(f"a regenerated B commits {len(parts)} planes, expected codes and scales")
+    n, k = parts[0].rows, parts[0].row_nbytes
+    if n <= 0 or k <= 0 or k % DEFAULT_BLOCK_SIZE:
+        raise ValueError(f"regenerated B shape ({n}, {k}) is not a block-scaled operand")
+    if (parts[1].rows, parts[1].row_nbytes) != (n, k // DEFAULT_BLOCK_SIZE * 2):
+        raise ValueError("regenerated B scales plane does not match its codes plane")
+    if any(part.hash_id is not config.b_hash_id for part in parts):
+        raise ValueError("regenerated B commits another leaf than the configuration")
+    return n, k
+
+
+def _validate_b(opened: OpenedBlockInfo) -> tuple[int, int]:
+    if opened.b_regenerated is None:
+        return _validate_planes("B", opened.b_codes, opened.b_scales)
+    if opened.b_codes is not None or opened.b_scales is not None:
+        raise ValueError("a regenerated B carries no host planes")
+    if opened.b_commitment is not None:
+        raise ValueError("a regenerated B carries its own commitment")
+    return _validate_regenerated_b(opened.b_regenerated, opened.mining_config)
+
+
 def _validate_opening(opened: OpenedBlockInfo) -> tuple[int, int, int]:
     m, k = _validate_planes("A", opened.a_codes, opened.a_scales)
-    n, b_k = _validate_planes("B", opened.b_codes, opened.b_scales)
+    n, b_k = _validate_b(opened)
     if k != b_k:
         raise ValueError(f"common dimension mismatch: A has k={k}, B has k={b_k}")
 
@@ -346,14 +397,21 @@ def create_proof(
         key_a,
         config.a_hash_id,
     )
-    comm_b = _resolve_commitment(
-        opened_block_info.b_commitment,
-        (opened_block_info.b_codes, opened_block_info.b_scales),
-        key_b,
-        config.b_hash_id,
-    )
     a_values, a_scales = comm_a.open(list(opened_block_info.a_row_indices))
-    bt_values, bt_scales = comm_b.open(list(opened_block_info.b_column_indices))
+    b_rows = list(opened_block_info.b_column_indices)
+    regenerated = opened_block_info.b_regenerated
+    if regenerated is None:
+        comm_b = _resolve_commitment(
+            opened_block_info.b_commitment,
+            (opened_block_info.b_codes, opened_block_info.b_scales),
+            key_b,
+            config.b_hash_id,
+        )
+        bt_values, bt_scales = comm_b.open(b_rows)
+    else:
+        if regenerated.commitment.key != key_b:
+            raise ValueError("regenerated B commitment belongs to another job")
+        bt_values, bt_scales = regenerated.commitment.open(b_rows, regenerated.read_rows)
     moe = moe_witness = None
     if opened_block_info.moe is not None:
         moe, moe_witness = _native_moe(opened_block_info.moe, config, key_a)
@@ -382,12 +440,17 @@ def create_proof(
 def _format_tile_digests(opened: OpenedBlockInfo) -> str:
     a_idx = torch.as_tensor(list(opened.a_row_indices), dtype=torch.int64)
     b_idx = torch.as_tensor(list(opened.b_column_indices), dtype=torch.int64)
+    if opened.b_regenerated is not None:
+        b_codes, b_scales = opened.b_regenerated.rows(list(opened.b_column_indices))
+        b_idx = torch.arange(len(b_idx))
+    else:
+        b_codes, b_scales = opened.b_codes, opened.b_scales
     parts = []
     for label, plane, idx in (
         ("A codes", opened.a_codes, a_idx),
         ("A scales", opened.a_scales, a_idx),
-        ("B codes", opened.b_codes, b_idx),
-        ("B scales", opened.b_scales, b_idx),
+        ("B codes", b_codes, b_idx),
+        ("B scales", b_scales, b_idx),
     ):
         tile = plane.index_select(0, idx)
         dtype = str(tile.dtype).removeprefix("torch.")

@@ -167,17 +167,21 @@ def _run(
     layer_id: int = 0,
     group_order: torch.Tensor | None = None,
     payload: bool = True,
+    emit_output: bool = True,
 ):
     """Launch grouped_mixed_gemm; ``payload=False`` withholds the committed
-    planes (payload-less records)."""
+    planes (payload-less records), ``emit_output=False`` selects the SM100
+    lottery-only kernel (no output, peel or unscale operands)."""
     config = _config(config)
     cum_m, _ = inputs["a_prime"].shape
     n = inputs["b_prime"].shape[1]
-    out_big = torch.full(
-        (cum_m + inputs["out_tail"], n), _SENTINEL, dtype=torch.bfloat16, device="cuda"
-    )
-    out = out_big[:cum_m]
-    inputs["out_big"] = out_big
+    out = None
+    if emit_output:
+        out_big = torch.full(
+            (cum_m + inputs["out_tail"], n), _SENTINEL, dtype=torch.bfloat16, device="cuda"
+        )
+        out = out_big[:cum_m]
+        inputs["out_big"] = out_big
     hit_signal = inputs["hit_signal"]
     thr = inputs["threshold"] if threshold is None else _threshold_tensor(threshold)
     if hit_signal.doorbell():
@@ -185,10 +189,10 @@ def _run(
     grouped_mixed_gemm(
         inputs["a_prime"],
         inputs["b_prime"],
-        inputs["a_peel"],
-        inputs["b_peel"],
-        inputs["alpha_a"],
-        inputs["inv_alpha_b"],
+        inputs["a_peel"] if emit_output else None,
+        inputs["b_peel"] if emit_output else None,
+        inputs["alpha_a"] if emit_output else None,
+        inputs["inv_alpha_b"] if emit_output else None,
         inputs["pow_key"],
         thr,
         out,
@@ -722,6 +726,21 @@ def test_auto_config_selects_the_tile_by_average_tokens_per_group():
         GroupedMixedGemmConfig(tile_n=128, ltile_cols=256)
 
 
+def test_pinned_config_takes_only_the_pins_auto_can_choose():
+    pinned = GroupedMixedGemmConfig.pinned
+    unpaired = pinned(tile_m=128, cluster_n=1, mma_sm=2, tile_n=256)
+    assert (unpaired.tile_m, unpaired.cluster_n) == (128, 1)
+    assert pinned(tile_m=64, cluster_n=2).tile_m == 64
+    with pytest.raises(ValueError, match="tile_m"):
+        pinned(tile_m=64, cluster_n=1, mma_sm=2, tile_n=256)
+    with pytest.raises(ValueError, match="tile_m"):
+        pinned(tile_m=96, cluster_n=1)
+    with pytest.raises(ValueError, match="cluster_n"):
+        pinned(tile_m=128, cluster_n=2, mma_sm=2, tile_n=256)
+    with pytest.raises(ValueError, match="cluster_n"):
+        pinned(tile_m=128, cluster_n=2, scheduler="dynamic")
+
+
 def test_default_config_is_auto_and_matches_the_explicit_tile():
     """``config=None`` resolves inside the host (``GroupedMixedGemmConfig.auto``)
     and matches the explicit launch of the tile it picks."""
@@ -756,11 +775,12 @@ def test_default_config_is_auto_and_matches_the_explicit_tile():
     _assert_output_close(outs[0], _output_reference(inputs, _reference_acc(inputs)))
 
 
-def test_missing_output_operand_raises():
-    """Output, peel and unscale operands are always required."""
+def test_partial_output_operands_raise():
+    """Output, peel and unscale operands are all present (output kernel) or
+    all ``None`` (lottery-only kernel); any other mixture raises."""
     counts, n, k = _CASES["4x128-even"]
     inputs = _make_inputs(counts, n, k, seed=43)
-    with pytest.raises(TypeError, match="b_peel must be a torch.Tensor"):
+    with pytest.raises(ValueError, match="all present"):
         grouped_mixed_gemm(
             inputs["a_prime"],
             inputs["b_prime"],
@@ -877,6 +897,14 @@ def test_rejects_tile_schedules_past_the_int32_scheduler():
     _require_scheduler_geometry(m, 1, n, tile)
     with pytest.raises(ValueError, match="no headroom"):
         _require_scheduler_geometry(m, 1, 2 * n, tile)
+    # The pinned 64-row tile doubles the M tiles: half the columns leave no headroom.
+    with pytest.raises(ValueError, match="no headroom"):
+        grouped_mixed_gemm(
+            one[0].expand(m, 64),
+            one.expand(1, n // 4, 64),
+            *([None] * 13),
+            config=GroupedMixedGemmConfig.pinned(tile_m=64, cluster_n=1, mma_sm=1, tile_n=128),
+        )
 
 
 def test_written_signal_buffers_cannot_alias_an_input():
@@ -966,3 +994,119 @@ def test_unaligned_experts_partial_tiles_never_publish():
     assert hit.m == counts[group]
     s, e = inputs["m_indptr"][group].item(), inputs["m_indptr"][group + 1].item()
     assert torch.equal(hit.codes.reshape(e - s, k), inputs["a_codes"][s:e].cpu())
+
+
+_SM100_ONLY = pytest.mark.skipif(
+    arch_of() is not Arch.SM100, reason="the lottery-only kernel, tile list and N pair are SM100"
+)
+
+
+@_SM100_ONLY
+@pytest.mark.parametrize("case", ["4x128-ragged"])
+def test_lottery_only_matches_output_variant(case):
+    """The lottery-only kernel publishes the output variant's single-winner
+    record (payload included) and publishes nothing one below it."""
+    counts, n, k = _CASES[case]
+    inputs = _make_inputs(counts, n, k, seed=17)
+    only_winner = min(_lottery_hashes(inputs, _reference_acc(inputs), default_config(k)).values())
+    out, signal = _run(inputs, threshold=only_winner)
+    full = _hit_fields(signal)
+    only_out, only_signal = _run(inputs, threshold=only_winner, emit_output=False)
+    assert out is not None and only_out is None
+    _assert_same_hit(full, _hit_fields(only_signal))
+    _, signal = _run(inputs, threshold=only_winner - 1, emit_output=False)
+    assert _winner(signal) is None
+
+
+@_SM100_ONLY
+@pytest.mark.parametrize("scheduler", _SCHEDULERS)
+def test_lottery_only_is_cuda_graph_capturable(scheduler):
+    """Captured lottery-only launches stay silent under threshold 0 and
+    publish once the captured threshold admits every tile."""
+    counts, n, k = [128] * 40, 2048, 512
+    inputs = _make_inputs(counts, n, k, seed=37)
+    config = _config(GroupedMixedGemmConfig(scheduler=scheduler))
+    threshold = torch.zeros(32, dtype=torch.uint8, device="cuda")
+    signal = inputs["hit_signal"]
+
+    def launch():
+        grouped_mixed_gemm(
+            inputs["a_prime"],
+            inputs["b_prime"],
+            None,
+            None,
+            None,
+            None,
+            inputs["pow_key"],
+            threshold,
+            None,
+            inputs["m_indptr"],
+            signal,
+            inputs["a_codes"],
+            inputs["a_scales"],
+            inputs["commitment_hash_b"],
+            inputs["m_valid"],
+            config=config,
+        )
+
+    launch()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+    assert not signal.doorbell()
+    threshold.fill_(0xFF)
+    graph.replay()
+    torch.cuda.synchronize()
+    hit = signal.read_hit()
+    assert hit is not None and hit.valid and 0 <= hit.group_id < len(counts)
+    signal.reset_hit()
+
+
+@_SM100_ONLY
+@pytest.mark.parametrize("case", ["4x128-ragged", "4x128-empty-expert"])
+def test_tile_ring_fallback_matches_the_tile_list(case, monkeypatch):
+    """A launch past the tile list's bound runs the tile-info ring: the output
+    and the single-winner record agree bitwise with the list."""
+    from pearl_gemm.grouped_mixed_gemm import _host
+
+    counts, n, k = _CASES[case]
+    inputs = _make_inputs(counts, n, k, seed=17)
+    only_winner = min(_lottery_hashes(inputs, _reference_acc(inputs), default_config(k)).values())
+    out, signal = _run(inputs, threshold=only_winner)
+    listed_out, listed_hit = out.clone(), _hit_fields(signal)
+    monkeypatch.setattr(_host, "tile_list_fits", lambda *args: False)
+    out, signal = _run(inputs, threshold=only_winner)
+    assert torch.equal(out, listed_out)
+    _assert_same_hit(listed_hit, _hit_fields(signal))
+
+
+@_SM100_ONLY
+@pytest.mark.parametrize("emit_output", [True, False], ids=["output", "lottery_only"])
+def test_mining_n_pair_reuses_its_publish_token_across_tiles(emit_output):
+    """Every pair runs several tiles, so the publish token cycles through both
+    phases many times per launch: the static N pair reproduces the unpaired
+    (dynamic) output and single-winner record, launch after launch."""
+    if _TILE_KW["mma_sm"] != 1:
+        pytest.skip("the N pair is the 1-SM tile's cluster shape")
+    from pearl_gemm.grouped_mixed_gemm._host import launch_cluster_n
+
+    counts = [96 + 8 * (g % 5) for g in range(48)]
+    n, k = 2048, 512
+    inputs = _make_inputs(counts, n, k, seed=71)
+    static = GroupedMixedGemmConfig()
+    dynamic = GroupedMixedGemmConfig(scheduler="dynamic")
+    assert launch_cluster_n(_config(static), sum(counts), len(counts)) == 2
+    assert launch_cluster_n(_config(dynamic), sum(counts), len(counts)) == 1
+    only_winner = min(_lottery_hashes(inputs, _reference_acc(inputs), default_config(k)).values())
+    out0, signal = _run(inputs, threshold=only_winner, config=dynamic, emit_output=emit_output)
+    out0 = None if out0 is None else out0.clone()
+    expected_hit = _hit_fields(signal)
+    for _ in range(4):
+        out, signal = _run(inputs, threshold=only_winner, config=static, emit_output=emit_output)
+        if emit_output:
+            assert torch.equal(out, out0)
+        _assert_same_hit(expected_hit, _hit_fields(signal))

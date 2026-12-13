@@ -506,8 +506,7 @@ def _fused_tail_counter(device):
     """Return the fused-tail arrival counter for the current stream.
 
     One slot per stream, so concurrent launches never share a ticket; the
-    closing CTA resets its slot, so the next launch on that stream observes 0
-    (rationale for owning this state at all is in the docs README).
+    closing CTA resets its slot, so the next launch on that stream observes 0.
     """
     entry = _counter_cache.get(device)
     if entry is None:

@@ -1364,9 +1364,8 @@ def _blob_roots_sync(  # noqa: C901
 
     Note the loads are inherently uncoalesced across a warp (lanes stride by
     ``chunks_per_thread * chunk_size`` bytes) and nothing overlaps load
-    latency with compute -- the trade that loses to the TMA pipeline on large
-    payloads but wins on small (decode-size) ones, where the pipeline is pure
-    overhead.
+    latency with compute: this path handles small (decode-size) payloads
+    without TMA staging.
     """
     tidx, _, _ = cute.arch.thread_idx()
 
