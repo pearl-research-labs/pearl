@@ -14,11 +14,16 @@ import (
 )
 
 // CheckLocalSpend rejects proposals that would evict an existing spend.
-// Call it in the same write transaction that records the new payment.
-func (s *Store) CheckLocalSpend(ns walletdb.ReadBucket, rec *TxRecord) error {
+// For wallet-selected inputs, also recheck each credit in the same write
+// transaction that records the payment. A parent may have disappeared
+// between selection and signing.
+func (s *Store) CheckLocalSpend(ns walletdb.ReadBucket, rec *TxRecord, requireCredits bool) error {
 	for _, in := range rec.MsgTx.TxIn {
 		op := in.PreviousOutPoint
 		key := canonicalOutPoint(&op.Hash, op.Index)
+		if requireCredits && existsRawUnspent(ns, key) == nil && existsRawUnminedCredit(ns, key) == nil {
+			return fmt.Errorf("output %v is no longer available", op)
+		}
 		for _, spender := range fetchUnminedInputSpendTxHashes(ns, key) {
 			if spender != rec.Hash {
 				return fmt.Errorf("output %v is already spent by pending transaction %v", op, spender)
@@ -38,7 +43,9 @@ func (s *Store) insertMemPoolTx(ns walletdb.ReadWriteBucket, rec *TxRecord) erro
 	//
 	// TODO: compare serialized txs to ensure this isn't a hash
 	// collision?
-	if txDetails, _ := s.TxDetails(ns, &rec.Hash); txDetails != nil {
+	if txDetails, err := s.TxDetails(ns, &rec.Hash); err != nil {
+		return err
+	} else if txDetails != nil {
 		return ErrDuplicateTx
 	}
 

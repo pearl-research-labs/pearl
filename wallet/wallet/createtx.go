@@ -7,6 +7,7 @@ package wallet
 import (
 	"cmp"
 	"iter"
+	"maps"
 	"slices"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
@@ -41,6 +42,13 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 	if _, err := w.requireChainClient(); err != nil {
 		return nil, err
 	}
+	// A rejected first submission can still lose its change. Snapshot
+	// these parents before opening the database, in pendingMu lock order.
+	// The caller serializes new sends through recording the payment.
+	w.pendingMu.Lock()
+	submitting := maps.Clone(w.submitting)
+	w.pendingMu.Unlock()
+
 	w.newAddrMtx.Lock()
 	var tx *txauthor.AuthoredTx
 	err := walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
@@ -48,6 +56,7 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 		if err != nil {
 			return err
 		}
+		eligible = slices.DeleteFunc(eligible, func(c wtxmgr.Credit) bool { return submitting[c.Hash] })
 		slices.SortFunc(eligible, func(a, b wtxmgr.Credit) int { return cmp.Compare(b.Amount, a.Amount) })
 		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
 		change := txauthor.ChangeSource{

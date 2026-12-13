@@ -2119,6 +2119,17 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 	return amount, err
 }
 
+// A supplied transaction may spend external inputs. Both kinds of wallet
+// send must still own all selected credits when they are recorded. Only a
+// first full-node send can be cancelled on a definite rejection.
+type paymentOrigin uint8
+
+const (
+	suppliedPayment paymentOrigin = iota
+	spvSend
+	fullNodeSend
+)
+
 // SendOutputs creates and sends payment transactions. Coin selection is performed by the wallet, choosing inputs
 // largest first from the BIP0086 UTXOs of the given account. It returns the transaction upon success. Under SPV,
 // success means the payment is retained as pending, even if peers reject it. Rebroadcast that transaction by txid
@@ -2158,19 +2169,21 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 
 	// Reserve the selected inputs before another send can select them.
 	var ourAddrs []btcutil.Address
-	var firstAttempt bool
+	origin := spvSend
 	created, err := w.createTx(outputs, account, minconf, satPerKb, func(tx *txauthor.AuthoredTx) error {
 		if chainClient, err = w.requireConnectedChainClient(); err != nil {
 			return err
 		}
-		firstAttempt = chainClient.BackEnd() != "neutrino"
-		ourAddrs, err = w.recordTransaction(tx.Tx, firstAttempt)
+		if chainClient.BackEnd() != "neutrino" {
+			origin = fullNodeSend
+		}
+		ourAddrs, err = w.recordTransaction(tx.Tx, origin)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := w.publishPayment(chainClient, created.Tx, ourAddrs, firstAttempt); err != nil {
+	if err := w.publishPayment(chainClient, created.Tx, ourAddrs, origin == fullNodeSend); err != nil {
 		return nil, err
 	}
 	return created.Tx, nil
@@ -2183,7 +2196,7 @@ func (w *Wallet) PublishTransaction(tx *wire.MsgTx) error {
 	if err != nil {
 		return err
 	}
-	addrs, err := w.recordTransaction(tx, false)
+	addrs, err := w.recordTransaction(tx, suppliedPayment)
 	if err != nil {
 		return err
 	}
@@ -2192,7 +2205,7 @@ func (w *Wallet) PublishTransaction(tx *wire.MsgTx) error {
 
 // recordTransaction stores a local payment. Unlike a transaction received
 // from the backend, a local proposal cannot replace another pending spend.
-func (w *Wallet) recordTransaction(tx *wire.MsgTx, firstAttempt bool) ([]btcutil.Address, error) {
+func (w *Wallet) recordTransaction(tx *wire.MsgTx, origin paymentOrigin) ([]btcutil.Address, error) {
 	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
 	if err != nil {
 		return nil, err
@@ -2210,7 +2223,7 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, firstAttempt bool) ([]btcutil
 	var addrs []btcutil.Address
 	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
 		ns := dbtx.ReadBucket(wtxmgrNamespaceKey)
-		if err := w.TxStore.CheckLocalSpend(ns, rec); err != nil {
+		if err := w.TxStore.CheckLocalSpend(ns, rec, origin != suppliedPayment); err != nil {
 			return err
 		}
 		addrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
@@ -2235,7 +2248,7 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, firstAttempt bool) ([]btcutil
 	if err != nil {
 		return nil, err
 	}
-	if firstAttempt {
+	if origin == fullNodeSend {
 		if w.submitting == nil {
 			w.submitting = make(map[chainhash.Hash]bool)
 		}

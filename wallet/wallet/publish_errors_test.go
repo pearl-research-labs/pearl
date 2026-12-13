@@ -39,6 +39,12 @@ func TestFullNodeFirstAttemptIsPrivate(t *testing.T) {
 		require.ErrorIs(t, err, errSubmitting)
 		_, err = w.RemoveTransaction(tx.TxHash())
 		require.ErrorIs(t, err, errSubmitting)
+		// Its change might still disappear. Don't select it or derive
+		// another change address for a zero-confirmation spend.
+		before := internalKeyCount(t, w)
+		_, err = w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 0, 1000)
+		require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
+		require.Equal(t, before, internalKeyCount(t, w))
 		return pearldDoubleSpend
 	}
 	_, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
@@ -55,4 +61,21 @@ func TestSendRequiresRecipient(t *testing.T) {
 	_, err := w.SendOutputs(nil, 0, 1, 1000)
 	require.ErrorIs(t, err, txauthor.ErrNoOutputs)
 	require.Equal(t, before, internalKeyCount(t, w))
+}
+
+func TestParentRemovedDuringSigning(t *testing.T) {
+	w := testWallet(t)
+	w.chainClient = &scriptedChainClient{backEnd: "pearld"}
+	funding := fundWallet(t, w, 100_000)
+	parent := sendTo(t, w, 50_000, 1)
+	_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 0, 1000, func(tx *txauthor.AuthoredTx) error {
+		_, err := w.RemoveTransaction(parent.TxHash())
+		require.NoError(t, err)
+		_, err = w.recordTransaction(tx.Tx, fullNodeSend)
+		return err
+	})
+	require.ErrorContains(t, err, "no longer available")
+	pending, spendable := walletTxState(t, w)
+	require.Empty(t, pending)
+	require.True(t, hasOutPoint(spendable, funding))
 }
