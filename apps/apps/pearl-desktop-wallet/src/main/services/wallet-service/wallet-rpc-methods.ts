@@ -4,7 +4,6 @@ import type {
   BalanceSnapshot,
   PaymentQuote,
   PaymentReview,
-  SyncProgress,
   WalletSendResult,
 } from '../../../types/app-bridge';
 
@@ -20,46 +19,12 @@ function exactInPRL(grains: number) {
 class WalletRpcMethods {
   constructor(private readonly rpc: RpcClient) {}
 
-  getInfo() {
-    return this.rpc.call<any>('getinfo', []);
-  }
-
-  getSyncProgress(): Promise<SyncProgress> {
-    return this.rpc
-      .call<{
-        header_height: number;
-        filter_header_height: number;
-        block_height: number;
-        best_peer_height: number;
-        synced: boolean;
-      }>('getsyncprogress', [])
-      .then(r => ({
-        headerHeight: r.header_height,
-        filterHeaderHeight: r.filter_header_height,
-        blockHeight: r.block_height,
-        bestPeerHeight: r.best_peer_height,
-        synced: r.synced,
-      }));
-  }
-
-  chainSynced() {
-    return this.rpc.call<boolean>('chainsynced', []);
-  }
-
-  getAddressesByAccount(account: string = PRIMARY_ACCOUNT) {
-    return this.rpc.call<string[]>('getaddressesbyaccount', [account]);
-  }
-
   getNewAddress(account: string = PRIMARY_ACCOUNT) {
     return this.rpc.call<string>('getnewaddress', [account]);
   }
 
   getBalance(account: string = PRIMARY_ACCOUNT, minconf: number = 1) {
     return this.rpc.call<number>('getbalance', [account, minconf]);
-  }
-
-  getReceivedByAddress(address: string) {
-    return this.rpc.call<number>('getreceivedbyaddress', [address]);
   }
 
   protected allTransactionRows() {

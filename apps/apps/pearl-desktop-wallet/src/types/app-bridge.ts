@@ -162,43 +162,10 @@ interface UpdateApi {
 
 type SyncPhase = 'idle' | 'headers' | 'filters' | 'blocks' | 'synced';
 
-interface SyncProgress {
-  headerHeight: number;
-  filterHeaderHeight: number;
-  blockHeight: number;
-  bestPeerHeight: number;
-  synced: boolean;
-}
-
-interface SyncApi {
-  getSyncProgress: () => Promise<SyncProgress>;
-
-  isSyncing: () => Promise<{
-    syncing: boolean;
-    walletHeight?: number;
-    networkHeight?: number;
-    error?: string;
-  }>;
-
-  waitForSync: () => Promise<
-    | {
-        success: true;
-        synced: boolean;
-        error?: undefined;
-      }
-    | {
-        success: true;
-        synced: boolean;
-        error: string;
-      }
-  >;
-}
-
 interface AppBridge {
   window: Ipc<WindowApi>;
   wallet: Ipc<WalletBridgeApi>;
   manager: Ipc<ManagerApi>;
-  sync: Ipc<SyncApi>;
   update: UpdateApi;
 }
 
@@ -209,8 +176,6 @@ export type {
   WalletBridgeApi,
   WalletSendResult,
   ManagerApi,
-  SyncApi,
-  SyncProgress,
   SyncPhase,
   UpdateApi,
   UpdateStatus,

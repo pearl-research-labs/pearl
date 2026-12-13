@@ -10,8 +10,6 @@ import { registerManagerIpc } from './ipc/register-manager-ipc';
 import { ManagerService } from './services/manager-service';
 import { createBeforeQuitHandler } from './services/before-quit';
 import { removeActiveSetupFiles } from './services/setup-file';
-import { registerSyncIpc } from './ipc/register-sync-ipc';
-import { SyncService } from './services/sync-service';
 import { UpdateService } from './services/update-service/update-service';
 import { registerUpdateIpc } from './ipc/register-update-ipc';
 import { getCurrentNetwork, setCurrentNetwork } from './config/network-config';
@@ -111,9 +109,6 @@ app.whenReady().then(() => {
   registerManagerIpc(managerService);
 
   registerWalletIpc(managerService);
-
-  const syncService = new SyncService(managerService);
-  registerSyncIpc(syncService);
 
   updateService = new UpdateService({
     owner: UPDATE_REPO_OWNER,

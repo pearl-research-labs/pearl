@@ -5,7 +5,6 @@ import {
   WindowApi,
   WalletBridgeApi,
   ManagerApi,
-  SyncApi,
   UpdateApi,
   UpdateStatus,
 } from '../types/app-bridge';
@@ -55,12 +54,6 @@ const managerIpc: Ipc<ManagerApi> = {
   resetPeerToDefault: () => ipcRenderer.invoke('reset-peer-to-default'),
 };
 
-const syncIpc: Ipc<SyncApi> = {
-  getSyncProgress: () => ipcRenderer.invoke('sync-get-progress'),
-  isSyncing: () => ipcRenderer.invoke('sync-is-syncing'),
-  waitForSync: () => ipcRenderer.invoke('sync-wait-for-sync'),
-};
-
 const updateIpc: UpdateApi = {
   getStatus: () => ipcRenderer.invoke('update-get-status'),
   checkForUpdates: () => ipcRenderer.invoke('update-check'),
@@ -78,7 +71,6 @@ const appBridge: AppBridge = {
   window: windowIpc,
   wallet: walletIpc,
   manager: managerIpc,
-  sync: syncIpc,
   update: updateIpc,
 };
 
