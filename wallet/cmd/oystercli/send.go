@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -153,7 +154,13 @@ func sendScreen(c *client) error {
 		return err
 	})
 	if err != nil {
-		printWarn("Check Transactions before submitting another payment. Oyster may already have recorded it.")
+		var rpcErr *btcjson.RPCError
+		switch {
+		case !errors.As(err, &rpcErr):
+			printWarn("Check Transactions before submitting another payment. Oyster may already have recorded it.")
+		case rpcErr.Code == btcjson.ErrRPCClientNotConnected:
+			printWarn("Nothing was signed or broadcast. Your funds are untouched.")
+		}
 		return err
 	}
 	if result.Warning != "" {

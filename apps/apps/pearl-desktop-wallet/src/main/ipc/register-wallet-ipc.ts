@@ -1,8 +1,7 @@
 import {ipcMain} from 'electron';
 import {ManagerService} from '../services/manager-service';
 import {BlockbookClient} from '../clients/blockbook-client';
-import {RpcError} from '../services/rpc-client';
-import type {PaymentReview, WalletSendResult} from '../../types/app-bridge';
+import type {PaymentReview} from '../../types/app-bridge';
 
 function registerWalletIpc(ms: ManagerService) {
   ipcMain.handle('wallet-unlock', (_event, passphrase: string, timeout: number = 60) =>
@@ -20,23 +19,8 @@ function registerWalletIpc(ms: ManagerService) {
   ipcMain.handle('wallet-payment-dependencies', (_event, txid: string) =>
     ms.ensureWalletService().paymentDependencies(txid)
   );
-  ipcMain.handle(
-    'wallet-send-from-default-account',
-    async (_event, review: PaymentReview): Promise<WalletSendResult> => {
-      try {
-        const payment = await ms.ensureWalletService().sendFromDefaultAccount(review);
-        return {ok: true, ...payment};
-      } catch (error) {
-        // Electron serializes thrown errors as message text, so send the RPC code as plain data.
-        return {
-          ok: false,
-          error: {
-            code: error instanceof RpcError ? error.code : undefined,
-            message: error instanceof Error ? error.message : 'Failed to send transaction',
-          },
-        };
-      }
-    }
+  ipcMain.handle('wallet-send-from-default-account', (_event, review: PaymentReview) =>
+    ms.ensureWalletService().sendFromDefaultAccount(review)
   );
   ipcMain.handle('wallet-remove-transaction', (_event, txid: string, expected: string[]) =>
     ms.ensureWalletService().removeTransaction(txid, expected)

@@ -52,11 +52,24 @@ const review = {
   quote: {amount: 298221, fee: 1779, ancestors: ['ab'.repeat(32)]},
 };
 
-test('a lost reply never retries the payment', async () => {
-  const {bridge, requests} = walletBridge(new Error('connection lost'));
-  const result = await bridge.wallet.sendFromDefaultAccount(review);
-  assert.equal(result.ok, false);
-  assert.equal(requests.length, 1);
+test('lost or incomplete replies leave the payment uncertain without a retry', async () => {
+  for (const reply of [new Error('connection lost'), {result: {}}, {error: {message: 'invalid reply'}}]) {
+    const {bridge, requests} = walletBridge(reply);
+    await assert.rejects(bridge.wallet.sendFromDefaultAccount(review));
+    assert.equal(requests.length, 1);
+  }
+});
+
+test('wallet rejections allow editing, including insufficient funds and offline preflight', async () => {
+  for (const code of [-32603, -6, -8, -9, -13]) {
+    const message = code === -9 ? 'no connected peers' : 'payment rejected';
+    const {bridge, requests} = walletBridge({error: {code, message}});
+    const result = await bridge.wallet.sendFromDefaultAccount(review);
+    assert.equal(result.ok, false);
+    if (code === -9) assert.match(result.error, /Nothing was signed or broadcast. Your funds are untouched/);
+    else assert.equal(result.error, message);
+    assert.equal(requests.length, 1);
+  }
 });
 
 test('review preserves exact grains and approved ancestors through IPC', async () => {

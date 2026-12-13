@@ -214,6 +214,9 @@ func (c *client) send(account, address string, rate btcutil.Amount, maximum bool
 	review := btcjson.PaymentReview{FeeLimit: q.Fee, Max: maximum, Ancestors: q.Ancestors}
 	var res btcjson.ReviewedSendResult
 	err := c.rawCall("sendmany", &res, account, amounts, rate.ToPRL(), 1, "", review)
+	if err == nil && res.TxID == "" {
+		return nil, errors.New("missing payment ID in the wallet reply")
+	}
 	return &res, err
 }
 

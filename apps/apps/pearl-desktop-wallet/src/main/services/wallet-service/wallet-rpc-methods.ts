@@ -1,6 +1,12 @@
-import {RpcClient} from '../rpc-client';
+import {RpcClient, RpcError} from '../rpc-client';
 import type {RawTransaction} from './transaction-formatter';
-import type {BalanceSnapshot, PaymentQuote, PaymentReview, SyncProgress} from '../../../types/app-bridge';
+import type {
+  BalanceSnapshot,
+  PaymentQuote,
+  PaymentReview,
+  SyncProgress,
+  WalletSendResult,
+} from '../../../types/app-bridge';
 
 class WalletRpcMethods {
   constructor(private readonly rpc: RpcClient) {}
@@ -84,19 +90,31 @@ class WalletRpcMethods {
     return quote;
   }
 
-  sendFromDefaultAccount({address, quote, rate, max}: PaymentReview) {
+  async sendFromDefaultAccount({address, quote, rate, max}: PaymentReview): Promise<WalletSendResult> {
     const outputs = {[address]: quote.amount / 1e8};
     if (!Number.isSafeInteger(quote.amount) || Math.round(outputs[address] * 1e8) !== quote.amount) {
-      throw new Error('The payment amount cannot be represented exactly.');
+      return {ok: false, error: 'The payment amount cannot be represented exactly.'};
     }
-    return this.rpc.call<{txid: string; warning?: string}>('sendmany', [
-      'default',
-      outputs,
-      rate / 1e8,
-      0,
-      '',
-      {fee_limit: quote.fee, max, ancestors: quote.ancestors},
-    ]);
+    try {
+      const payment = await this.rpc.call<{txid: string; warning?: string}>('sendmany', [
+        'default',
+        outputs,
+        rate / 1e8,
+        0,
+        '',
+        {fee_limit: quote.fee, max, ancestors: quote.ancestors},
+      ]);
+      if (typeof payment?.txid !== 'string' || !payment.txid)
+        throw new Error('Missing payment ID in the wallet reply.');
+      return {ok: true, ...payment};
+    } catch (err) {
+      // Oyster returns a txid and any relay warning after recording.
+      // Only a structured RPC rejection confirms that the send failed.
+      if (!(err instanceof RpcError)) throw err;
+      const error =
+        err.code === -9 ? err.message + '. Nothing was signed or broadcast. Your funds are untouched.' : err.message;
+      return {ok: false, error};
+    }
   }
 
   paymentDependencies(txid: string) {

@@ -93,7 +93,7 @@ func TestPaymentRequiresReviewedParents(t *testing.T) {
 }
 
 func TestRecordRechecksInputAndTip(t *testing.T) {
-	for _, change := range []string{"locked", "detached", "witness"} {
+	for _, change := range []string{"locked", "detached", "offline", "witness"} {
 		t.Run(change, func(t *testing.T) {
 			pc := newPendingChain(t)
 			w := pc.w
@@ -106,11 +106,13 @@ func TestRecordRechecksInputAndTip(t *testing.T) {
 				w.LockOutpoint(plan.inputs[0].OutPoint)
 			case "detached":
 				tip.TipHash[0] ^= 1
+			case "offline":
+				tip.Connections = 0
 			case "witness":
 				plan.proofs[pc.parent.TxHash()] = chainhash.Hash{}
 			}
 			_, err = w.recordTransaction(plan.authored.Tx, plan, tip)
-			require.Error(t, err)
+			require.ErrorIs(t, err, ErrReviewRequired)
 			pending, _ := walletTxState(t, w)
 			require.Len(t, pending, 2)
 		})

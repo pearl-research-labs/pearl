@@ -190,7 +190,9 @@ func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *ch
 		return err
 	}
 	if reason := syncStatus(progress, v.tip, w.ChainSynced()).SendUnavailable; reason != "" {
-		return fmt.Errorf("%w: %s", chain.ErrTxNotRelayed, reason)
+		// The transaction was signed but never recorded. Reserve the
+		// preflight error for failures before signing.
+		return fmt.Errorf("%w: %s", ErrReviewRequired, reason)
 	}
 	v.proofs = p.proofs
 	for _, input := range p.inputs {

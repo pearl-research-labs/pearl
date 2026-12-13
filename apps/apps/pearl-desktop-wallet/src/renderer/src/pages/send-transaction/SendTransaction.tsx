@@ -58,14 +58,10 @@ export default function SendTransaction() {
     try {
       const result = await window.appBridge.wallet.sendFromDefaultAccount(review);
       if (!result.ok) {
-        // A definite rejection before recording requires a fresh quote.
-        if (result.error.code === -8 || result.error.code === -9 || result.error.code === -13) {
-          submitting.current = false;
-          setReview(undefined);
-          setError(result.error.message);
-          return;
-        }
-        throw new Error(result.error.message);
+        submitting.current = false;
+        setReview(undefined);
+        setError(result.error);
+        return;
       }
       setPending(result);
     } catch (err) {

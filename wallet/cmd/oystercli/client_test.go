@@ -98,6 +98,12 @@ func TestPendingTxCalls(t *testing.T) {
 	assert.Equal(t, []string{parent, txid}, announced.Announced)
 }
 
+func TestSendMissingID(t *testing.T) {
+	c, _ := fakeRPCClient(t, func(rpcRequest) interface{} { return nil })
+	_, err := c.send("default", "recipient", 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 100000000})
+	require.ErrorContains(t, err, "missing payment ID")
+}
+
 func TestSendUsesSendmany(t *testing.T) {
 	txid := "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
 	c, last := fakeRPCClient(t, func(rpcRequest) interface{} { return btcjson.ReviewedSendResult{TxID: txid} })

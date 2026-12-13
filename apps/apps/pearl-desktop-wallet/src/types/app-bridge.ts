@@ -74,7 +74,7 @@ interface WalletApi {
 
   getBalanceSnapshot: () => Promise<BalanceSnapshot>;
   quotePayment: (address: string, amount: number, rate: number, max: boolean) => Promise<PaymentQuote>;
-  sendFromDefaultAccount: (review: PaymentReview) => Promise<{txid: string; warning?: string}>;
+  sendFromDefaultAccount: (review: PaymentReview) => Promise<WalletSendResult>;
   paymentDependencies: (txid: string) => Promise<{ancestors?: string[]; descendants?: string[]; confirmations: number}>;
   removeTransaction: (txid: string, descendants: string[]) => Promise<string[]>;
   rebroadcastTransaction: (txid: string, ancestors: string[]) => Promise<{announced: string[]; warning?: string}>;
@@ -90,18 +90,14 @@ interface WalletApi {
   validateAddress: (address: string) => Promise<{isValid: boolean}>;
 }
 
-interface WalletSendError {
-  code?: number;
-  message: string;
-}
+// An explicit rejection permits editing. A lost reply rejects the IPC
+// promise, since the wallet may have already recorded the transaction.
+type WalletSendResult = {ok: true; txid: string; warning?: string} | {ok: false; error: string};
 
-type WalletSendResult = {ok: true; txid: string; warning?: string} | {ok: false; error: WalletSendError};
-
-type WalletBridgeApi = Omit<WalletApi, 'sendFromDefaultAccount'> & {
+type WalletBridgeApi = WalletApi & {
   // The manager and the fee provider handle these outside Oyster.
   forceLockWallet: () => Promise<void>;
   estimateFee: (numBlocks: number) => Promise<number>;
-  sendFromDefaultAccount: (...args: Parameters<WalletApi['sendFromDefaultAccount']>) => Promise<WalletSendResult>;
 };
 
 interface ManagerApi {
@@ -211,7 +207,6 @@ export type {
   WindowApi,
   WalletApi,
   WalletBridgeApi,
-  WalletSendError,
   WalletSendResult,
   ManagerApi,
   SyncApi,
