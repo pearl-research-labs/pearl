@@ -56,6 +56,7 @@ func testWalletWithParams(t *testing.T, params *chaincfg.Params) *Wallet {
 	require.NoError(t, err)
 	setBoltNoSync(t, loader.db)
 	w.chainClient = &mockChainClient{}
+	w.SetChainSynced(true)
 	require.NoError(t, w.Unlock(privPass, 10*time.Minute))
 	return w
 }

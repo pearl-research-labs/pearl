@@ -229,14 +229,11 @@ type sendingClient struct {
 
 func (c sendingClient) NotifyReceived([]btcutil.Address) error { return nil }
 
-func (s *sendingChainService) BlockHeaderTipHeight() (int32, error)  { return 120, nil }
-func (s *sendingChainService) FilterHeaderTipHeight() (int32, error) { return 118, nil }
-func (s *sendingChainService) BestPeerHeight() int32                 { return 121 }
-func (s *sendingChainService) ConnectedCount() int32                 { return 3 }
+func (c sendingClient) SyncProgress() (*chain.SyncProgress, error) {
+	hash, err := chainhash.NewHashFromStr(v115Hash114)
+	return &chain.SyncProgress{HeaderHeight: 114, FilterHeaderHeight: 114, TipHash: *hash, BestPeerHeight: 114, Connections: 3, RelayPeers: 3, Current: true}, err
+}
 
-// TestV115PendingTransaction pins, on a copy of the v1.1.5 simnet wallet with an SPV chain client, getsyncprogress and
-// the life of a payment as the desktop app makes it: sendmany from the default account, the pending entries
-// listtransactions shows for it, rebroadcasttransaction and removetransaction, after which the balance is back.
 func TestV115PendingTransaction(t *testing.T) {
 	w := openV115Wallet(t)
 
@@ -258,8 +255,8 @@ func TestV115PendingTransaction(t *testing.T) {
 	runRequests(t, w, []rpcRequest{
 		{
 			name: "progress", method: "getsyncprogress",
-			want: `{"header_height":120,"filter_header_height":118,"block_height":114,"best_peer_height":121,` +
-				`"connections":3,"synced":false}`,
+			want: `{"header_height":114,"filter_header_height":114,"block_height":114,"best_peer_height":114,` +
+				`"connections":3,"synced":false,"relay_peers":3,"send_unavailable":"synchronizing wallet history"}`,
 		},
 		{name: "mined remove", method: "removetransaction", params: []interface{}{v115MinedTx}, wantErr: notPending},
 		{
@@ -279,6 +276,7 @@ func TestV115PendingTransaction(t *testing.T) {
 		},
 	})
 
+	w.SetChainSynced(true)
 	// The desktop app sends from the default account with minconf 0.
 	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
 	resp, rpcErr := callHandler(t, w, "sendmany", "default", map[string]float64{v115SecondAddr: 1.5}, 0.0001, 0)

@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"bytes"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
@@ -26,13 +27,14 @@ func (c *idleChainClient) Stop() {}
 func (c *idleChainClient) WaitForShutdown() {}
 
 func (c *idleChainClient) SyncProgress() (*chain.SyncProgress, error) {
-	return &chain.SyncProgress{Connections: 1}, nil
+	return &chain.SyncProgress{HeaderHeight: 7, FilterHeaderHeight: 7, TipHash: chainhash.Hash{7}, Connections: 1, RelayPeers: 1, Current: true}, nil
 }
 
 // TestSendManyTotalAboveSupply checks that sendmany answers a request whose amounts together exceed the money supply
 // as an invalid parameter, as it does a negative amount, and one whose amounts total the supply as insufficient funds.
 func TestSendManyTotalAboveSupply(t *testing.T) {
 	w := newChainTestWallet(t, &chaincfg.SimNetParams, &idleChainClient{ntfns: make(chan interface{})})
+	w.SetChainSynced(true)
 	require.NoError(t, w.Unlock([]byte("private"), 0))
 
 	amounts := func(prl float64) map[string]float64 {

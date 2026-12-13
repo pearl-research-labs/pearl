@@ -172,12 +172,20 @@ func (s *NeutrinoClient) SyncProgress() (*SyncProgress, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SyncProgress{
-		HeaderHeight:       headerHeight,
-		FilterHeaderHeight: filterHeight,
-		BestPeerHeight:     s.CS.BestPeerHeight(),
-		Connections:        s.CS.ConnectedCount(),
-	}, nil
+	peers := s.CS.PeerStatus()
+	progress := &SyncProgress{
+		HeaderHeight: headerHeight, FilterHeaderHeight: filterHeight, BestPeerHeight: peers.BestHeight,
+		Connections: peers.Connections, RelayPeers: peers.RelayPeers, Incompatible: peers.Incompatible,
+	}
+	if peers.Connections > 0 && headerHeight == filterHeight && s.CS.IsCurrent() {
+		tip, err := s.CS.BestBlock()
+		if err != nil {
+			return nil, err
+		}
+		progress.Current = tip.Height == headerHeight
+		progress.TipHash = tip.Hash
+	}
+	return progress, nil
 }
 
 // GetBlockHash returns the block hash for the given height, or an error if the

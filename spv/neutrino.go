@@ -163,7 +163,8 @@ type msgSubscription struct {
 // blockmanager.
 type ServerPeer struct {
 	// The following variables must only be used atomically
-	feeFilter int64
+	feeFilter     int64
+	relayDisabled atomic.Bool
 
 	*peer.Peer
 
@@ -246,9 +247,19 @@ func (sp *ServerPeer) OnVersion(_ *peer.Peer, msg *wire.MsgVersion) *wire.MsgRej
 	// service bits required to service us. If not, then we'll disconnect
 	// so we can find compatible peers.
 	peerServices := sp.Services()
-	if peerServices&wire.SFNodeWitness != wire.SFNodeWitness ||
-		peerServices&wire.SFNodeCF != wire.SFNodeCF {
+	sp.relayDisabled.Store(msg.DisableRelayTx)
+	if peerServices&RequiredServices != RequiredServices {
+		if sp.server.exclusive {
+			sp.server.incompatible.Store(true)
+			log.Warnf("Configured peer %v lacks full blocks, witness or compact filters", sp.Addr())
+			sp.Disconnect()
+			return nil
+		}
 
+		if !peerServices.HasFlag(wire.SFNodeNetwork) {
+			sp.Disconnect()
+			return nil
+		}
 		peerAddr := sp.Addr()
 		err := sp.server.BanPeer(peerAddr, banman.NoCompactFilters)
 		if err != nil {
@@ -261,6 +272,8 @@ func (sp *ServerPeer) OnVersion(_ *peer.Peer, msg *wire.MsgVersion) *wire.MsgRej
 
 		return nil
 	}
+
+	sp.server.incompatible.Store(false)
 
 	// Update the address manager with the advertised services for outbound
 	// connections in case they have changed. This is not done for inbound
@@ -674,6 +687,7 @@ type ChainService struct { // nolint:maligned
 
 	nameResolver   func(string) ([]net.IP, error)
 	exclusive      bool
+	incompatible   atomic.Bool
 	permanentPeers []peerEndpoint
 
 	broadcastTimeout time.Duration
@@ -1781,3 +1795,25 @@ func (o *onionAddr) Network() string {
 
 // Ensure onionAddr implements the net.Addr interface.
 var _ net.Addr = (*onionAddr)(nil)
+
+// PeerStatus describes connected peers from one peer list snapshot.
+type PeerStatus struct {
+	Connections, RelayPeers, BestHeight int32
+	Incompatible                        bool
+}
+
+func (s *ChainService) PeerStatus() PeerStatus {
+	var status PeerStatus
+	for _, peer := range s.Peers() {
+		if peer.Services()&RequiredServices != RequiredServices {
+			continue
+		}
+		status.Connections++
+		status.BestHeight = max(status.BestHeight, peer.LastBlock())
+		if !peer.relayDisabled.Load() {
+			status.RelayPeers++
+		}
+	}
+	status.Incompatible = status.Connections == 0 && s.incompatible.Load()
+	return status
+}

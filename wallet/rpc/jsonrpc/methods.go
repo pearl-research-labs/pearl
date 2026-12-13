@@ -282,21 +282,7 @@ func getSyncProgress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 			Message: "chain client not available",
 		}
 	}
-	sp, err := chainClient.SyncProgress()
-	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCWallet,
-			Message: err.Error(),
-		}
-	}
-	return &btcjson.GetSyncProgressResult{
-		HeaderHeight:       sp.HeaderHeight,
-		FilterHeaderHeight: sp.FilterHeaderHeight,
-		BlockHeight:        w.Manager.SyncedTo().Height,
-		BestPeerHeight:     sp.BestPeerHeight,
-		Connections:        sp.Connections,
-		Synced:             w.ChainSynced(),
-	}, nil
+	return w.SyncProgress()
 }
 
 func decodeTxHash(txID string) (*chainhash.Hash, error) {
@@ -1138,7 +1124,14 @@ func walletIsLocked(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // whether the wallet has been attached to a chain server and synced up to
 // the best block.
 func chainSynced(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	return w.ChainSynced(), nil
+	if w.ChainClient() == nil {
+		return false, nil
+	}
+	progress, err := w.SyncProgress()
+	if err != nil {
+		return nil, err
+	}
+	return progress.Synced, nil
 }
 
 // walletLock handles a walletlock request by locking the wallet.

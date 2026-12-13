@@ -11,6 +11,7 @@ import (
 )
 
 type mockChainClient struct {
+	progress           *chain.SyncProgress
 	getBestBlockHeight int32
 	getBlockHashFunc   func() (*chainhash.Hash, error)
 	getBlockHeader     *wire.BlockHeader
@@ -83,5 +84,12 @@ func (m *mockChainClient) Notifications() <-chan interface{} {
 }
 
 func (m *mockChainClient) SyncProgress() (*chain.SyncProgress, error) {
-	return &chain.SyncProgress{Connections: 1}, nil
+	if m.progress != nil {
+		return m.progress, nil
+	}
+	return readyAt(testBlockHeight, *testBlockHash), nil
+}
+
+func readyAt(height int32, hash chainhash.Hash) *chain.SyncProgress {
+	return &chain.SyncProgress{HeaderHeight: height, FilterHeaderHeight: height, BestPeerHeight: height, TipHash: hash, Connections: 1, RelayPeers: 1, Current: true}
 }

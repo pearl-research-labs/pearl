@@ -15,6 +15,10 @@ type SyncProgress struct {
 	FilterHeaderHeight int32
 	BestPeerHeight     int32
 	Connections        int32
+	RelayPeers         int32
+	Incompatible       bool
+	Current            bool
+	TipHash            chainhash.Hash
 }
 
 // Interface is the chain access required by a wallet.

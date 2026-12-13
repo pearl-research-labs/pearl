@@ -64,7 +64,7 @@ func (c *scriptedChainClient) SyncProgress() (*chain.SyncProgress, error) {
 	if c.progress != nil {
 		return c.progress()
 	}
-	return &chain.SyncProgress{Connections: 1}, nil
+	return readyAt(testBlockHeight, *testBlockHash), nil
 }
 
 // neutrinoSendClient routes broadcast and sync progress through a real Neutrino client. The other backend calls stay
@@ -594,7 +594,7 @@ func TestSendOutputsWithoutChainClientCommitsNoChangeAddress(t *testing.T) {
 
 		progress: func() (*chain.SyncProgress, error) {
 			dropChainClient(w)
-			return &chain.SyncProgress{Connections: 1}, nil
+			return readyAt(testBlockHeight, *testBlockHash), nil
 		},
 	}
 

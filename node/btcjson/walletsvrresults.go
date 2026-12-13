@@ -345,12 +345,14 @@ type GetBestBlockResult struct {
 
 // GetSyncProgressResult models the data from the getsyncprogress command.
 type GetSyncProgressResult struct {
-	HeaderHeight       int32 `json:"header_height"`
-	FilterHeaderHeight int32 `json:"filter_header_height"`
-	BlockHeight        int32 `json:"block_height"`
-	BestPeerHeight     int32 `json:"best_peer_height"`
-	Connections        int32 `json:"connections"`
-	Synced             bool  `json:"synced"`
+	HeaderHeight       int32  `json:"header_height"`
+	FilterHeaderHeight int32  `json:"filter_header_height"`
+	BlockHeight        int32  `json:"block_height"`
+	BestPeerHeight     int32  `json:"best_peer_height"`
+	Connections        int32  `json:"connections"`
+	Synced             bool   `json:"synced"`
+	RelayPeers         int32  `json:"relay_peers"`
+	SendUnavailable    string `json:"send_unavailable,omitempty"`
 }
 
 // RemoveTransactionResult models the data from the removetransaction command.

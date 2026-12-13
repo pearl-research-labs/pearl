@@ -182,7 +182,7 @@ func (c *chainReadClient) IsCurrent() bool {
 
 func (c *chainReadClient) SyncProgress() (*chain.SyncProgress, error) {
 	return &chain.SyncProgress{
-		HeaderHeight: c.tip, FilterHeaderHeight: c.tip, BestPeerHeight: c.tip, Connections: 1,
+		HeaderHeight: c.tip, FilterHeaderHeight: c.tip, BestPeerHeight: c.tip, Connections: 1, RelayPeers: 1, Current: true, TipHash: blockHashAt(c.tip),
 	}, nil
 }
 

@@ -266,8 +266,8 @@ func (w *Wallet) WaitForShutdown() {
 	w.wg.Wait()
 }
 
-// ChainSynced returns whether the wallet has been attached to a chain server
-// and synced up to the best block on the main chain.
+// ChainSynced reports completion of the last recovery scan. SyncProgress
+// also checks connectivity and the current tips before permitting a send.
 func (w *Wallet) ChainSynced() bool {
 	w.chainClientSyncMtx.Lock()
 	synced := w.chainClientSynced
@@ -275,13 +275,6 @@ func (w *Wallet) ChainSynced() bool {
 	return synced
 }
 
-// SetChainSynced marks whether the wallet is connected to and currently in sync
-// with the latest block notified by the chain server.
-//
-// NOTE: Due to an API limitation with rpcclient, this may return true after
-// the client disconnected (and is attempting a reconnect).  This will be unknown
-// until the reconnect notification is received, at which point the wallet can be
-// marked out of sync again until after the next rescan completes.
 func (w *Wallet) SetChainSynced(synced bool) {
 	w.chainClientSyncMtx.Lock()
 	w.chainClientSynced = synced
@@ -2033,22 +2026,12 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 		}
 	}
 
-	// Create the transaction and persist it before broadcasting. Under SPV, pending transactions are rebroadcast
-	// explicitly by txid.
 	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return nil, err
 	}
-	{
-		// Fail an offline send before signing or exposing any transaction. Peers can disconnect after this
-		// check, so a later relay failure must still leave the stored payment pending.
-		progress, err := chainClient.SyncProgress()
-		if err != nil {
-			return nil, fmt.Errorf("unable to check SPV peer connections: %w", err)
-		}
-		if progress.Connections == 0 {
-			return nil, fmt.Errorf("%w: no connected peers", chain.ErrTxNotRelayed)
-		}
+	if err := w.requireReady(chainClient); err != nil {
+		return nil, err
 	}
 
 	// Reserve the selected inputs before another send can select them.
@@ -2056,6 +2039,9 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 
 	created, err := w.createTx(outputs, account, minconf, satPerKb, func(tx *txauthor.AuthoredTx) error {
 		if chainClient, err = w.requireChainClient(); err != nil {
+			return err
+		}
+		if err := w.requireReady(chainClient); err != nil {
 			return err
 		}
 		ourAddrs, err = w.recordTransaction(tx.Tx, true)

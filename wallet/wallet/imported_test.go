@@ -165,6 +165,8 @@ func TestImportedKeyCredits(t *testing.T) {
 		return w.Manager.Rollback(tx.ReadWriteBucket(waddrmgrNamespaceKey), syncedTo)
 	}))
 
+	client.progress = readyAt(syncedTo.Height, syncedTo.Hash)
+	w.SetChainSynced(true)
 	importedAddr, err := btcutil.DecodeAddress(importedKeyAddr, w.chainParams)
 	require.NoError(t, err)
 	importedScript, err := txscript.PayToAddrScript(importedAddr)

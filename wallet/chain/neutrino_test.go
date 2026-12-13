@@ -2,6 +2,7 @@ package chain
 
 import (
 	"errors"
+	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"sync"
 	"testing"
 	"time"
@@ -151,9 +152,10 @@ func (m *syncChainService) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHead
 
 func (m *syncChainService) BlockHeaderTipHeight() (int32, error)  { return m.headerHeight, m.headerErr }
 func (m *syncChainService) FilterHeaderTipHeight() (int32, error) { return m.filterHeight, m.filterErr }
-func (m *syncChainService) BestPeerHeight() int32                 { return m.peerHeight }
-func (m *syncChainService) ConnectedCount() int32                 { return m.connections }
-func (m *syncChainService) IsCurrent() bool                       { return m.current }
+func (m *syncChainService) PeerStatus() neutrino.PeerStatus {
+	return neutrino.PeerStatus{Connections: m.connections, BestHeight: m.peerHeight}
+}
+func (m *syncChainService) IsCurrent() bool { return m.current }
 
 // TestNeutrinoClientChainQueries pins that the SPV client's tip, sync, hash, header and currency queries answer with
 // the chain service's values, and with its error where the service fails.

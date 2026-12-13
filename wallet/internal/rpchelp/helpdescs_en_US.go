@@ -327,6 +327,8 @@ var helpDescs = map[string]string{
 	"getsyncprogressresult-block_height":         "The height of the best full block the wallet has processed",
 	"getsyncprogressresult-best_peer_height":     "The best block height reported by connected peers",
 	"getsyncprogressresult-connections":          "The number of currently connected peers; a broadcast needs at least one",
+	"getsyncprogressresult-relay_peers":          "How many connected peers accept transactions",
+	"getsyncprogressresult-send_unavailable":     "Why the wallet cannot send a new payment, omitted when ready",
 	"getsyncprogressresult-synced":               "Whether the wallet considers the chain fully synced",
 	"getsyncprogress--result0":                   "",
 
