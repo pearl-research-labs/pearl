@@ -285,3 +285,35 @@ func TestHeaderStoresOpenAfterEveryRollback(t *testing.T) {
 	_, err := os.Stat(filepath.Join(dir, "block_headers.bin"))
 	require.NoError(t, err)
 }
+
+func TestPartialHeaderWrites(t *testing.T) {
+	dir := t.TempDir()
+	db := newTestIndexDB(t, dir)
+	blocks := openBlockHeaders(t, dir, db)
+	headers := createTestBlockHeaderChain(10)
+	require.NoError(t, blocks.WriteHeaders(headers...))
+	require.NoError(t, blocks.file.Truncate(fileSize(t, blocks.file)-BlockHeaderSize/2))
+	require.NoError(t, blocks.file.Close())
+	blocks = openBlockHeaders(t, dir, db)
+	require.NoError(t, blocks.WriteHeaders(headers[9]))
+	h, err := blocks.FetchHeaderByHeight(10)
+	require.NoError(t, err)
+	require.Equal(t, headers[9].BlockHash(), h.BlockHash())
+
+	// Even a partial genesis must reopen at zero with no stale index.
+	require.NoError(t, blocks.file.Truncate(1))
+	require.NoError(t, blocks.file.Close())
+	blocks = openBlockHeaders(t, dir, db)
+	require.Equal(t, int64(BlockHeaderSize), fileSize(t, blocks.file))
+	hash := h.BlockHash()
+	_, err = blocks.heightFromHash(&hash)
+	require.ErrorIs(t, err, ErrHashNotFound)
+
+	filters := openFilterHeaders(t, dir, db)
+	for _, size := range []int64{1, RegularFilterHeaderSize + 3} {
+		require.NoError(t, filters.file.Truncate(size))
+		require.NoError(t, filters.file.Close())
+		filters = openFilterHeaders(t, dir, db)
+		require.Equal(t, int64(RegularFilterHeaderSize), fileSize(t, filters.file))
+	}
+}
