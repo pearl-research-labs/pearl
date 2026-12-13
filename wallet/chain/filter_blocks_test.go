@@ -5,10 +5,8 @@ import (
 	"io"
 	"testing"
 
-	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs/builder"
-	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
@@ -64,7 +62,7 @@ func (f *fakeFetchers) fetchBlock(hash *chainhash.Hash) (*wire.MsgBlock, error) 
 }
 
 func (f *fakeFetchers) run(req *FilterBlocksRequest) (*FilterBlocksResponse, error) {
-	return filterBlocks(&chaincfg.SimNetParams, req, f.fetchFilter, f.fetchBlock)
+	return filterBlocks(req, f.fetchFilter, f.fetchBlock)
 }
 
 // hashes returns the hashes of the given test blocks.
@@ -77,14 +75,12 @@ func hashes(metas ...wtxmgr.BlockMeta) []chainhash.Hash {
 }
 
 // filterBlocksFixture is a request watching one external address, one internal address and one outpoint, with the
-// scripts and child indexes needed to build matching filters and blocks.
+// scripts needed to build matching filters and blocks.
 type filterBlocksFixture struct {
 	req *FilterBlocksRequest
 
 	extScript, intScript, opScript, otherScript []byte
-	extIndex, intIndex                          uint32
 	watchedOp                                   wire.OutPoint
-	opAddr                                      btcutil.Address
 }
 
 func newFilterBlocksFixture(t *testing.T, numBlocks int) *filterBlocksFixture {
@@ -97,15 +93,11 @@ func newFilterBlocksFixture(t *testing.T, numBlocks int) *filterBlocksFixture {
 		intScript:   testPkScript(t, intAddr),
 		opScript:    testPkScript(t, opAddr),
 		otherScript: testPkScript(t, testTaprootAddr(t, 9)),
-		extIndex:    7,
-		intIndex:    11,
 		watchedOp:   wire.OutPoint{Hash: chainhash.Hash{0xaa}, Index: 3},
-		opAddr:      opAddr,
 	}
 	fx.req = &FilterBlocksRequest{
-		ExternalAddrs:    map[uint32]btcutil.Address{fx.extIndex: extAddr},
-		InternalAddrs:    map[uint32]btcutil.Address{fx.intIndex: intAddr},
-		WatchedOutPoints: map[wire.OutPoint]btcutil.Address{fx.watchedOp: opAddr},
+		Scripts:          map[string]struct{}{string(fx.extScript): {}, string(fx.intScript): {}},
+		WatchedOutPoints: map[wire.OutPoint][]byte{fx.watchedOp: fx.opScript},
 	}
 	for i := range numBlocks {
 		fx.req.Blocks = append(fx.req.Blocks, testBlockMeta(i))
@@ -151,18 +143,7 @@ func TestFilterBlocksReturnsFirstRelevantBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 
-	want := &FilterBlocksResponse{
-		BatchIndex:         1,
-		BlockMeta:          b1,
-		FoundExternalAddrs: map[uint32]struct{}{fx.extIndex: {}},
-		FoundInternalAddrs: map[uint32]struct{}{fx.intIndex: {}},
-		FoundOutPoints: map[wire.OutPoint]btcutil.Address{
-			{Hash: extTx.TxHash(), Index: 0}: fx.req.ExternalAddrs[fx.extIndex],
-			{Hash: intTx.TxHash(), Index: 0}: fx.req.InternalAddrs[fx.intIndex],
-		},
-		RelevantTxns: []*wire.MsgTx{extTx, intTx, opTx},
-	}
-	require.Equal(t, want, resp)
+	require.Equal(t, &FilterBlocksResponse{BatchIndex: 1, Block: f.blocks[b1.Hash]}, resp)
 	require.Equal(t, hashes(b0, b1), f.filterCalls)
 	require.Equal(t, hashes(b1), f.blockCalls)
 	require.NotContains(t, f.filterCalls, b3.Hash)
@@ -245,7 +226,7 @@ func TestFilterBlocksWatchListMembers(t *testing.T) {
 			resp, err := f.run(fx.req)
 			require.NoError(t, err)
 			require.NotNil(t, resp)
-			require.Equal(t, []*wire.MsgTx{tx}, resp.RelevantTxns)
+			require.Equal(t, []*wire.MsgTx{tx}, resp.Block.Transactions)
 			require.Equal(t, hashes(b0), f.blockCalls)
 		})
 	}

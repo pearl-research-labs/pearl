@@ -244,7 +244,7 @@ func (s *NeutrinoClient) FilterBlocks(
 	// revamp within Neutrino, but it seems there's still an uncovered edge case.
 	//
 	// TODO(conner): can optimize bandwidth by only fetching stripped blocks
-	return filterBlocks(s.chainParams, req, s.pollCFilter, s.GetBlock)
+	return filterBlocks(req, s.pollCFilter, s.GetBlock)
 }
 
 // pollCFilter attempts to fetch a CFilter from the neutrino client. This is

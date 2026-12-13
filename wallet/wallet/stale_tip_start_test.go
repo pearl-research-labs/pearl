@@ -52,10 +52,8 @@ func (c *staleTipChainClient) FilterBlocks(req *chain.FilterBlocksRequest) (*cha
 		}
 
 		return &chain.FilterBlocksResponse{
-			BatchIndex:         uint32(i),
-			BlockMeta:          block,
-			FoundExternalAddrs: map[uint32]struct{}{0: {}},
-			RelevantTxns:       []*wire.MsgTx{c.payment},
+			BatchIndex: uint32(i),
+			Block:      &wire.MsgBlock{Transactions: []*wire.MsgTx{c.payment}},
 		}, nil
 	}
 

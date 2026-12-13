@@ -159,8 +159,7 @@ func TestLoaderRecoveryWindow(t *testing.T) {
 	var requests int
 	client.filter = func(_ int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
 		requests++
-		assert.Len(t, req.ExternalAddrs, int(props.ExternalKeyCount)+250)
-		assert.Len(t, req.InternalAddrs, int(props.InternalKeyCount)+250)
+		assert.Len(t, req.Scripts, int(props.ExternalKeyCount+props.InternalKeyCount)+500)
 		return nil, nil
 	}
 	birthday := &waddrmgr.BlockStamp{Height: start + 1, Hash: client.hash(start + 1)}

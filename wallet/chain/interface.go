@@ -67,31 +67,19 @@ type (
 		RelevantTxs []*wtxmgr.TxRecord
 	}
 
-	// FilterBlocksRequest specifies a range of blocks and the set of
-	// internal and external addresses of interest, indexed by the child
-	// index of the address. A global set of watched outpoints
-	// is also included to monitor for spends.
+	// Scripts contains complete output scripts, including the witness
+	// version. Derivation paths and account ownership stay in the wallet.
 	FilterBlocksRequest struct {
 		Blocks           []wtxmgr.BlockMeta
-		ExternalAddrs    map[uint32]btcutil.Address
-		InternalAddrs    map[uint32]btcutil.Address
-		WatchedOutPoints map[wire.OutPoint]btcutil.Address
+		Scripts          map[string]struct{}
+		WatchedOutPoints map[wire.OutPoint][]byte
 	}
 
-	// FilterBlocksResponse reports the set of all internal and external
-	// addresses found in response to a FilterBlockRequest, any outpoints
-	// found that correspond to those addresses, as well as the relevant
-	// transactions that can modify the wallet's balance. The index of the
-	// block within the FilterBlocksRequest is returned, such that the
-	// caller can reinitiate a request for the subsequent block after
-	// updating the addresses of interest.
+	// Return the first relevant block in full. Discovery of an address can
+	// expand the watch list within this block without another network fetch.
 	FilterBlocksResponse struct {
-		BatchIndex         uint32
-		BlockMeta          wtxmgr.BlockMeta
-		FoundExternalAddrs map[uint32]struct{}
-		FoundInternalAddrs map[uint32]struct{}
-		FoundOutPoints     map[wire.OutPoint]btcutil.Address
-		RelevantTxns       []*wire.MsgTx
+		BatchIndex uint32
+		Block      *wire.MsgBlock
 	}
 
 	// BlockDisconnected is a notifcation that the block described by the

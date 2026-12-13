@@ -208,7 +208,7 @@ func (c *RPCClient) FilterBlocks(
 		}
 		return filterFromNBytes(rawFilter.Data)
 	}
-	return filterBlocks(c.chainParams, req, fetchFilter, c.GetBlock)
+	return filterBlocks(req, fetchFilter, c.GetBlock)
 }
 
 // filterFromNBytes deserializes a regular compact filter as pearld serves it. pearld answers with no data at all for a

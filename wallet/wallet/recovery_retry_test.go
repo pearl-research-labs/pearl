@@ -74,7 +74,7 @@ func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 	var foundAddr waddrmgr.ManagedAddress
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		var err error
-		foundAddr, err = scopedMgr.DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), externalKeyPath(foundIndex))
+		foundAddr, err = scopedMgr.DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: foundIndex})
 		return err
 	})
 	require.NoError(t, err)
@@ -84,12 +84,7 @@ func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 	start := w.Manager.SyncedTo().Height
 	client := &filterScriptChainClient{prev: w.SyncedTo().Hash, tip: start + 2}
 	found := func(req *chain.FilterBlocksRequest) *chain.FilterBlocksResponse {
-		require.Equal(t, foundAddr.Address().String(), req.ExternalAddrs[foundIndex].String())
-		return &chain.FilterBlocksResponse{
-			BatchIndex:         0,
-			BlockMeta:          req.Blocks[0],
-			FoundExternalAddrs: map[uint32]struct{}{foundIndex: {}},
-		}
+		return recoveryPayment(t, req, foundAddr.Address())
 	}
 
 	client.filter = func(call int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
@@ -140,7 +135,7 @@ func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 		require.Equal(t, uint32(foundIndex+1), props.ExternalKeyCount)
 
 		for i := uint32(0); i <= foundIndex; i++ {
-			addr, err := reopened.DeriveFromKeyPath(ns, externalKeyPath(i))
+			addr, err := reopened.DeriveFromKeyPath(ns, waddrmgr.DerivationPath{Index: i})
 			if err != nil {
 				return err
 			}

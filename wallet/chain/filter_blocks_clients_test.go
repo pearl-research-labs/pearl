@@ -130,9 +130,8 @@ func TestNeutrinoClientFilterBlocks(t *testing.T) {
 
 	extAddr, otherAddr := testTaprootAddr(t, 1), testTaprootAddr(t, 9)
 	extScript, otherScript := testPkScript(t, extAddr), testPkScript(t, otherAddr)
-	extIndex := uint32(4)
 
-	req := &FilterBlocksRequest{ExternalAddrs: map[uint32]btcutil.Address{extIndex: extAddr}}
+	req := &FilterBlocksRequest{Scripts: map[string]struct{}{string(extScript): {}}}
 	for i := range 6 {
 		req.Blocks = append(req.Blocks, testBlockMeta(i))
 	}
@@ -156,14 +155,7 @@ func TestNeutrinoClientFilterBlocks(t *testing.T) {
 
 	resp, err := newFilterNeutrinoClient(cs).FilterBlocks(req)
 	require.NoError(t, err)
-	require.Equal(t, &FilterBlocksResponse{
-		BatchIndex:         4,
-		BlockMeta:          b[4],
-		FoundExternalAddrs: map[uint32]struct{}{extIndex: {}},
-		FoundInternalAddrs: map[uint32]struct{}{},
-		FoundOutPoints:     map[wire.OutPoint]btcutil.Address{{Hash: extTx.TxHash(), Index: 0}: extAddr},
-		RelevantTxns:       []*wire.MsgTx{extTx},
-	}, resp)
+	require.Equal(t, &FilterBlocksResponse{BatchIndex: 4, Block: cs.blocks[b[4].Hash]}, resp)
 	require.Equal(t, []chainhash.Hash{b[0].Hash, b[1].Hash, b[2].Hash, b[3].Hash, b[4].Hash}, cs.filterCalls)
 	require.Equal(t, []chainhash.Hash{b[3].Hash, b[4].Hash}, cs.blockCalls)
 }
@@ -175,8 +167,8 @@ func TestNeutrinoClientFilterBlocksNoMatch(t *testing.T) {
 	extAddr := testTaprootAddr(t, 1)
 	otherScript := testPkScript(t, testTaprootAddr(t, 9))
 	req := &FilterBlocksRequest{
-		Blocks:        []wtxmgr.BlockMeta{testBlockMeta(0), testBlockMeta(1)},
-		ExternalAddrs: map[uint32]btcutil.Address{1: extAddr},
+		Blocks:  []wtxmgr.BlockMeta{testBlockMeta(0), testBlockMeta(1)},
+		Scripts: map[string]struct{}{string(testPkScript(t, extAddr)): {}},
 	}
 	cs := &filterChainService{filters: map[chainhash.Hash]*gcs.Filter{
 		req.Blocks[0].Hash: testFilter(t, req.Blocks[0].Hash, otherScript),
@@ -196,8 +188,8 @@ func TestNeutrinoClientFilterBlocksBlockError(t *testing.T) {
 	extAddr := testTaprootAddr(t, 1)
 	extScript := testPkScript(t, extAddr)
 	req := &FilterBlocksRequest{
-		Blocks:        []wtxmgr.BlockMeta{testBlockMeta(0), testBlockMeta(1)},
-		ExternalAddrs: map[uint32]btcutil.Address{1: extAddr},
+		Blocks:  []wtxmgr.BlockMeta{testBlockMeta(0), testBlockMeta(1)},
+		Scripts: map[string]struct{}{string(testPkScript(t, extAddr)): {}},
 	}
 	errBlock := errors.New("block unavailable")
 	cs := &filterChainService{
@@ -215,28 +207,6 @@ func TestNeutrinoClientFilterBlocksBlockError(t *testing.T) {
 	require.Equal(t, []chainhash.Hash{req.Blocks[0].Hash}, cs.blockCalls)
 }
 
-// TestFilterBlocksWatchListError checks that both clients fail before fetching anything when a watched outpoint's
-// address cannot be turned into a script.
-func TestFilterBlocksWatchListError(t *testing.T) {
-	t.Parallel()
-
-	req := &FilterBlocksRequest{
-		Blocks:           []wtxmgr.BlockMeta{testBlockMeta(0)},
-		WatchedOutPoints: map[wire.OutPoint]btcutil.Address{{Index: 1}: (*btcutil.AddressTaproot)(nil)},
-	}
-
-	cs := &filterChainService{}
-	resp, err := newFilterNeutrinoClient(cs).FilterBlocks(req)
-	require.Nil(t, resp)
-	require.True(t, txscript.IsErrorCode(err, txscript.ErrUnsupportedAddress), "got %v", err)
-	require.Empty(t, cs.filterCalls)
-
-	// The pearld client would fail to fetch a filter, so this error can only come from the watch list.
-	resp, err = unconnectedRPCClient(t).FilterBlocks(req)
-	require.Nil(t, resp)
-	require.True(t, txscript.IsErrorCode(err, txscript.ErrUnsupportedAddress), "got %v", err)
-}
-
 // TestRPCClientFilterBlocks checks the pearld client without a server: a request without blocks fetches nothing, and
 // a failed filter fetch is returned unchanged.
 func TestRPCClientFilterBlocks(t *testing.T) {
@@ -244,7 +214,7 @@ func TestRPCClientFilterBlocks(t *testing.T) {
 
 	client := unconnectedRPCClient(t)
 	extAddr := testTaprootAddr(t, 1)
-	req := &FilterBlocksRequest{ExternalAddrs: map[uint32]btcutil.Address{1: extAddr}}
+	req := &FilterBlocksRequest{Scripts: map[string]struct{}{string(testPkScript(t, extAddr)): {}}}
 
 	resp, err := client.FilterBlocks(req)
 	require.NoError(t, err)
@@ -315,9 +285,8 @@ func TestRPCClientFilterBlocksAgainstServer(t *testing.T) {
 
 	extAddr, otherAddr := testTaprootAddr(t, 1), testTaprootAddr(t, 9)
 	extScript, otherScript := testPkScript(t, extAddr), testPkScript(t, otherAddr)
-	extIndex := uint32(4)
 
-	req := &FilterBlocksRequest{ExternalAddrs: map[uint32]btcutil.Address{extIndex: extAddr}}
+	req := &FilterBlocksRequest{Scripts: map[string]struct{}{string(extScript): {}}}
 	for i := range 7 {
 		req.Blocks = append(req.Blocks, testBlockMeta(i))
 	}
@@ -350,12 +319,8 @@ func TestRPCClientFilterBlocksAgainstServer(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Equal(t, uint32(5), resp.BatchIndex)
-	require.Equal(t, b[5], resp.BlockMeta)
-	require.Equal(t, map[uint32]struct{}{extIndex: {}}, resp.FoundExternalAddrs)
-	require.Empty(t, resp.FoundInternalAddrs)
-	require.Equal(t, map[wire.OutPoint]btcutil.Address{{Hash: extTx.TxHash(), Index: 0}: extAddr}, resp.FoundOutPoints)
-	require.Len(t, resp.RelevantTxns, 1)
-	require.Equal(t, extTx.TxHash(), resp.RelevantTxns[0].TxHash())
+	require.Len(t, resp.Block.Transactions, 2)
+	require.Equal(t, extTx.TxHash(), resp.Block.Transactions[1].TxHash())
 
 	want := []string{}
 	for i := range 6 {
@@ -379,8 +344,8 @@ func TestRPCClientFilterBlocksMalformedFilter(t *testing.T) {
 	t.Parallel()
 
 	req := &FilterBlocksRequest{
-		Blocks:        []wtxmgr.BlockMeta{testBlockMeta(0), testBlockMeta(1)},
-		ExternalAddrs: map[uint32]btcutil.Address{1: testTaprootAddr(t, 1)},
+		Blocks:  []wtxmgr.BlockMeta{testBlockMeta(0), testBlockMeta(1)},
+		Scripts: map[string]struct{}{string(testPkScript(t, testTaprootAddr(t, 1))): {}},
 	}
 	// The entry count announces eight bytes and is cut short.
 	server := &fakePearld{filters: map[chainhash.Hash][]byte{req.Blocks[0].Hash: {0xff, 0, 0, 0}}}

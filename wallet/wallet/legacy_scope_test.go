@@ -340,28 +340,17 @@ func TestRecoveryIgnoresLeftoverScope(t *testing.T) {
 			var requests int
 			client.filter = func(call int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
 				requests++
-				require.NotEmpty(t, req.ExternalAddrs)
-				require.NotEmpty(t, req.InternalAddrs)
-				for index, addr := range req.ExternalAddrs {
-					_, ok := legacyAddrs[addr.EncodeAddress()]
-					require.False(t, ok, "external address %d is in the purpose-222 scope", index)
-					want := deriveV115Addr(t, waddrmgr.KeyScopeBIP0086, 0, waddrmgr.ExternalBranch, index)
-					require.Equal(t, want.EncodeAddress(), addr.EncodeAddress())
-				}
-				for index, addr := range req.InternalAddrs {
-					_, ok := legacyAddrs[addr.EncodeAddress()]
-					require.False(t, ok, "internal address %d is in the purpose-222 scope", index)
-					want := deriveV115Addr(t, waddrmgr.KeyScopeBIP0086, 0, waddrmgr.InternalBranch, index)
-					require.Equal(t, want.EncodeAddress(), addr.EncodeAddress())
+				for addr := range legacyAddrs {
+					a, err := btcutil.DecodeAddress(addr, w.ChainParams())
+					require.NoError(t, err)
+					script, err := txscript.PayToAddrScript(a)
+					require.NoError(t, err)
+					require.NotContains(t, req.Scripts, string(script))
 				}
 				if call > 0 {
 					return nil, nil
 				}
-				require.Equal(t, foundAddr.EncodeAddress(), req.ExternalAddrs[foundIndex].EncodeAddress())
-				return &chain.FilterBlocksResponse{
-					BlockMeta:          req.Blocks[0],
-					FoundExternalAddrs: map[uint32]struct{}{foundIndex: {}},
-				}, nil
+				return recoveryPayment(t, req, foundAddr), nil
 			}
 			birthday := &waddrmgr.BlockStamp{Height: start + 1, Hash: client.hash(start + 1)}
 			require.NoError(t, w.recovery(client, birthday))
