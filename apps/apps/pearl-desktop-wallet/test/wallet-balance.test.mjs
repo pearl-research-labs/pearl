@@ -58,5 +58,6 @@ test('a post-payment refresh supersedes a slow poll and history failure keeps cu
   old.resolve([]);
   await before;
   assert.equal(store.getState().snapshot.available, 0);
+  assert.equal(store.getState().walletName, 'wallet');
   assert.equal(store.getState().activitiesPreview, undefined);
 });

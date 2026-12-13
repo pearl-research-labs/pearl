@@ -36,8 +36,11 @@ export const useWalletStore = create<WalletState>()((set, get) => ({
       if (get().refresh && !force) return;
       set(force ? {refresh, snapshot: undefined} : {refresh});
       try {
-        const snapshot = await window.appBridge.wallet.getBalanceSnapshot();
-        if (get().refresh === refresh) set({snapshot, refresh: undefined});
+        const [snapshot, stats] = await Promise.all([
+          window.appBridge.wallet.getBalanceSnapshot(),
+          window.appBridge.manager.getWalletsStats(),
+        ]);
+        if (get().refresh === refresh) set({snapshot, walletName: stats.name || get().walletName, refresh: undefined});
       } catch (err) {
         if (get().refresh !== refresh) return;
         set({snapshot: undefined, refresh: undefined});
@@ -48,12 +51,8 @@ export const useWalletStore = create<WalletState>()((set, get) => ({
       if (get().previewRefresh && !force) return;
       set({previewRefresh: refresh});
       try {
-        const [stats, activitiesPreview] = await Promise.all([
-          window.appBridge.manager.getWalletsStats(),
-          window.appBridge.wallet.listRecentTransactions(3),
-        ]);
-        if (get().previewRefresh !== refresh) return;
-        set({walletName: stats.name || get().walletName, activitiesPreview, previewRefresh: undefined});
+        const activitiesPreview = await window.appBridge.wallet.listRecentTransactions(3);
+        if (get().previewRefresh === refresh) set({activitiesPreview, previewRefresh: undefined});
       } catch (err) {
         if (get().previewRefresh !== refresh) return;
         set({activitiesPreview: undefined, previewRefresh: undefined});
