@@ -504,15 +504,13 @@ func testStartRescan(harness *neutrinoHarness, t *testing.T) {
 		// Fee rate is grains per kilobyte
 		1024000,
 		slices.Values(inputs(tx1)),
-		txauthor.ChangeSource{
-			NewScript: func() ([]byte, error) {
-				return script3, nil
-			},
-			Template: script3,
-		},
+		script3,
 	)
 	if err != nil {
 		t.Fatalf("Couldn't create unsigned transaction: %s", err)
+	}
+	if authTx1.ChangeIndex >= 0 {
+		require.NoError(t, authTx1.SetChange(script3))
 	}
 	err = authTx1.Sign()
 	if err != nil {
@@ -552,15 +550,13 @@ func testStartRescan(harness *neutrinoHarness, t *testing.T) {
 		// Fee rate is grains per kilobyte
 		1024000,
 		slices.Values(inputs(tx2)),
-		txauthor.ChangeSource{
-			NewScript: func() ([]byte, error) {
-				return script3, nil
-			},
-			Template: script3,
-		},
+		script3,
 	)
 	if err != nil {
 		t.Fatalf("Couldn't create unsigned transaction: %s", err)
+	}
+	if authTx2.ChangeIndex >= 0 {
+		require.NoError(t, authTx2.SetChange(script3))
 	}
 	err = authTx2.Sign()
 	if err != nil {

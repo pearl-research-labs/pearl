@@ -105,7 +105,7 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 		a, err = w.maxPayment(outputs[0].PkScript, rate, v, eligible)
 	} else {
 		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
-		a, err = txauthor.NewUnsignedTransaction(outputs, rate, w.inputCandidates(eligible), txauthor.ChangeSource{Template: template[:]})
+		a, err = txauthor.NewUnsignedTransaction(outputs, rate, w.inputCandidates(eligible), template[:])
 	}
 	if err != nil {
 		return nil, err

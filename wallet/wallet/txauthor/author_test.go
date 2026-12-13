@@ -65,10 +65,7 @@ func TestSumOutputValues(t *testing.T) {
 
 func TestInputSelection(t *testing.T) {
 	input := Input{Previous: *p2trOutputs(100_000)[0], Signer: TaprootSigner{}}
-	change := ChangeSource{Template: input.Previous.PkScript, NewScript: func() ([]byte, error) {
-		t.Fatal("unexpected change derivation")
-		return nil, nil
-	}}
+	change := input.Previous.PkScript
 	for _, test := range []struct {
 		name    string
 		outputs []*wire.TxOut
@@ -94,6 +91,17 @@ func TestInputSelection(t *testing.T) {
 	}
 }
 
+func TestSigningRequiresFinalChange(t *testing.T) {
+	input := Input{Previous: *p2trOutputs(100_000)[0], Signer: TaprootSigner{}}
+	tx, err := NewUnsignedTransaction(p2trOutputs(50_000), 1000, slices.Values([]Input{input}), input.Previous.PkScript)
+	require.NoError(t, err)
+	require.ErrorContains(t, tx.Sign(), "change script")
+	require.Error(t, tx.SetChange([]byte{0}))
+	require.ErrorContains(t, tx.Sign(), "change script")
+	require.NoError(t, tx.SetChange(input.Previous.PkScript))
+	require.Error(t, tx.SetChange(input.Previous.PkScript))
+}
+
 // The change output and last selected input can each widen a compact-size count.
 func TestFeeAtCompactSizeBoundary(t *testing.T) {
 	for _, n := range []int{1, 2, 253} {
@@ -107,8 +115,7 @@ func TestFeeAtCompactSizeBoundary(t *testing.T) {
 			outputs[i] = wire.NewTxOut(0, script)
 		}
 		outputs[0].Value = int64(n*100000 - 50000)
-		change := ChangeSource{Template: script, NewScript: func() ([]byte, error) { return script, nil }}
-		tx, err := NewUnsignedTransaction(outputs, 1000, slices.Values(inputs), change)
+		tx, err := NewUnsignedTransaction(outputs, 1000, slices.Values(inputs), script)
 		require.NoError(t, err)
 		require.Len(t, tx.Tx.TxIn, n)
 		require.Len(t, tx.Tx.TxOut, 253)

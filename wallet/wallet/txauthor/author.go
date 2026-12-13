@@ -66,21 +66,19 @@ type AuthoredTx struct {
 	VSize       int64
 	ChangeIndex int // -1 when no change is needed
 	inputs      []Input
-}
-
-// ChangeSource uses a representative script for sizing and dust policy. Only
-// call NewScript when a real change output will be included.
-type ChangeSource struct {
-	Template  []byte
-	NewScript func() ([]byte, error)
+	needsChange bool
 }
 
 // NewUnsignedTransaction selects inputs in the caller's order. Stop as soon
 // as a payment fits, even if its remainder cannot fund a change output.
+// The template sizes change. Call SetChange before signing if ChangeIndex >= 0.
 func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Seq[Input],
-	change ChangeSource) (*AuthoredTx, error) {
+	changeTemplate []byte) (*AuthoredTx, error) {
 
-	return selectInputs(outputs, rate, candidates, &change)
+	if len(changeTemplate) == 0 {
+		return nil, errors.New("missing change template")
+	}
+	return selectInputs(outputs, rate, candidates, changeTemplate)
 }
 
 // NewMaxTransaction pays one recipient the net value of economic inputs.
@@ -89,8 +87,8 @@ func NewMaxTransaction(script []byte, rate btcutil.Amount, candidates iter.Seq[I
 	return selectInputs([]*wire.TxOut{wire.NewTxOut(0, script)}, rate, candidates, nil)
 }
 
-// A nil change source means to maximize the single recipient output.
-func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Seq[Input], change *ChangeSource) (*AuthoredTx, error) {
+// A nil change template means to maximize the single recipient output.
+func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Seq[Input], change []byte) (*AuthoredTx, error) {
 	if len(outputs) == 0 {
 		return nil, ErrNoOutputs
 	}
@@ -146,7 +144,7 @@ func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Se
 			continue
 		}
 
-		out := wire.NewTxOut(0, change.Template)
+		out := wire.NewTxOut(0, change)
 		n := uint64(len(outputs))
 		withChange := stripped + out.SerializeSize() + wire.VarIntSerializeSize(n+1) - wire.VarIntSerializeSize(n)
 		fee = txrules.FeeForSerializeSize(rate, int(blockchain.CalcVsize(withChange, witness)))
@@ -162,15 +160,7 @@ func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Se
 		a.Fee = fee
 		a.ChangeIndex = len(outputs)
 		tx.TxOut = append(outputs[:len(outputs):len(outputs)], out)
-		if change.NewScript != nil {
-			script, err := change.NewScript()
-			if err != nil {
-				return nil, err
-			}
-			if err := a.SetChange(script); err != nil {
-				return nil, err
-			}
-		}
+		a.needsChange = true
 		return a, nil
 	}
 	if change == nil && a.TotalInput > a.Fee {
@@ -186,7 +176,7 @@ func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Se
 // approved a real payment. A quote does not need a key or randomness.
 func (a *AuthoredTx) SetChange(script []byte) error {
 	i := a.ChangeIndex
-	if i < 0 || i >= len(a.Tx.TxOut) {
+	if !a.needsChange || i < 0 || i >= len(a.Tx.TxOut) {
 		return errors.New("no change output to replace")
 	}
 	out := a.Tx.TxOut[i]
@@ -198,6 +188,7 @@ func (a *AuthoredTx) SetChange(script []byte) error {
 		return err
 	}
 	out.PkScript = script
+	a.needsChange = false
 	a.ChangeIndex = int(position.Int64())
 	a.Tx.TxOut[i], a.Tx.TxOut[a.ChangeIndex] = a.Tx.TxOut[a.ChangeIndex], out
 	return nil
@@ -205,6 +196,9 @@ func (a *AuthoredTx) SetChange(script []byte) error {
 
 // Sign builds and verifies all witnesses against the same previous outputs.
 func (a *AuthoredTx) Sign() error {
+	if a.needsChange {
+		return errors.New("set the change script before signing")
+	}
 	tx := a.Tx
 	if len(a.inputs) != len(tx.TxIn) {
 		return errors.New("transaction input count changed after selection")
