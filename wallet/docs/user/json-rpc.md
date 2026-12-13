@@ -67,6 +67,11 @@ current parameters and result fields. `getinfo` reports wallet fields only.
 
 ### Addresses and accounts
 
+The default account is account zero even after a rename. In address
+requests, balances, quotes and reviewed sends, an empty account string
+selects account zero. An explicit name always follows the named account.
+Legacy unreviewed sends still require a name when taking an account.
+
 - `createnewaccount`
 - `dumpprivkey`
 - `getaccount`

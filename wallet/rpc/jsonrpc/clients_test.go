@@ -458,15 +458,22 @@ func TestV115ReviewedPayment(t *testing.T) {
 	service := &sendingChainService{}
 	w.Synchronize(sendingClient{&chain.NeutrinoClient{CS: service}})
 	w.SetChainSynced(true)
+	// Account zero was renamed, and another account took its old name.
+	require.NoError(t, w.RenameAccount(0, "primary"))
+	second, err := w.AccountNumber("second")
+	require.NoError(t, err)
+	require.NoError(t, w.RenameAccount(second, "default"))
+	require.Equal(t, answer(t, w, "getbalance", "primary"), answer(t, w, "getbalance", ""))
+	require.NotEqual(t, answer(t, w, "getbalance", "default"), answer(t, w, "getbalance", ""))
 	var before, after btcjson.GetBalanceSnapshotResult
 	read := func(to *btcjson.GetBalanceSnapshotResult) {
-		require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getbalancesnapshot", "default", 0)), to))
+		require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getbalancesnapshot", "", 0)), to))
 	}
 	read(&before)
 	require.True(t, before.Status.Synced)
 	require.Positive(t, before.Available)
 	var q btcjson.GetPaymentQuoteResult
-	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getpaymentquote", "default", v115SecondAddr, 150000000, 10000, 0, false)), &q))
+	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getpaymentquote", "", v115SecondAddr, 150000000, 10000, 0, false)), &q))
 	require.Equal(t, int64(150000000), q.Amount)
 	require.Equal(t, []string{}, q.Ancestors, "independent payments encode ancestors as []")
 	require.Equal(t, q.Amount+q.Fee, q.TotalDebit)
@@ -475,7 +482,7 @@ func TestV115ReviewedPayment(t *testing.T) {
 	require.Empty(t, service.sent)
 	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
 	send := func(fee int64) (interface{}, *btcjson.RPCError) {
-		return callHandler(t, w, "sendmany", "default", map[string]float64{v115SecondAddr: 1.5}, 0.0001, 0, "", btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors})
+		return callHandler(t, w, "sendmany", "", map[string]float64{v115SecondAddr: 1.5}, 0.0001, 0, "", btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors})
 	}
 	_, rpcErr := send(q.Fee - 1)
 	require.NotNil(t, rpcErr)

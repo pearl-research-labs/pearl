@@ -27,10 +27,14 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 )
 
-const (
-	// defaultAccountName is the name of the wallet's default account.
-	defaultAccountName = "default"
-)
+// Account zero can be renamed, and another account can then take its
+// old name. The empty selector cannot collide with a stored name.
+func accountID(w *wallet.Wallet, name string) (uint32, error) {
+	if name == "" {
+		return waddrmgr.DefaultAccountNum, nil
+	}
+	return w.AccountNumber(name)
+}
 
 // requestHandler is a handler function to handle an unmarshaled and parsed
 // request into a marshalable response.  If the error is a *btcjson.RPCError
@@ -201,7 +205,7 @@ func dumpPrivKey(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 func getAddressesByAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.GetAddressesByAccountCmd)
 
-	account, err := w.AccountNumber(cmd.Account)
+	account, err := accountID(w, cmd.Account)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +241,7 @@ func getBalance(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	} else {
 		var account uint32
-		account, err = w.AccountNumber(accountName)
+		account, err = accountID(w, accountName)
 		if err != nil {
 			return nil, err
 		}
@@ -466,7 +470,7 @@ func getAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 func getAccountAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.GetAccountAddressCmd)
 
-	account, err := w.AccountNumber(cmd.Account)
+	account, err := accountID(w, cmd.Account)
 	if err != nil {
 		return nil, err
 	}
@@ -528,7 +532,7 @@ func renameAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 func getNewAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.GetNewAddressCmd)
 
-	acctName := defaultAccountName
+	var acctName string
 	if cmd.Account != nil {
 		acctName = *cmd.Account
 	}
@@ -536,7 +540,7 @@ func getNewAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	if cmd.AddressType != nil && *cmd.AddressType != "bech32" {
 		return nil, &ErrAddressTypeUnknown
 	}
-	account, err := w.AccountNumber(acctName)
+	account, err := accountID(w, acctName)
 	if err != nil {
 		return nil, err
 	}
@@ -557,7 +561,7 @@ func getNewAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 func getRawChangeAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.GetRawChangeAddressCmd)
 
-	acctName := defaultAccountName
+	var acctName string
 	if cmd.Account != nil {
 		acctName = *cmd.Account
 	}
@@ -565,7 +569,7 @@ func getRawChangeAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error
 	if cmd.AddressType != nil && *cmd.AddressType != "bech32" {
 		return nil, &ErrAddressTypeUnknown
 	}
-	account, err := w.AccountNumber(acctName)
+	account, err := accountID(w, acctName)
 	if err != nil {
 		return nil, err
 	}
@@ -849,7 +853,7 @@ func getBalanceSnapshot(icmd interface{}, w *wallet.Wallet) (interface{}, error)
 	cmd := icmd.(*btcjson.GetBalanceSnapshotCmd)
 	var account *uint32
 	if cmd.Account != "*" {
-		id, err := w.AccountNumber(cmd.Account)
+		id, err := accountID(w, cmd.Account)
 		if err != nil {
 			return nil, err
 		}
@@ -863,7 +867,7 @@ func getBalanceSnapshot(icmd interface{}, w *wallet.Wallet) (interface{}, error)
 
 func getPaymentQuote(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.GetPaymentQuoteCmd)
-	id, err := w.AccountNumber(cmd.Account)
+	id, err := accountID(w, cmd.Account)
 	if err != nil {
 		return nil, err
 	}
@@ -1008,9 +1012,14 @@ func sendMany(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	account, err := w.AccountNumber(cmd.FromAccount)
-	if err != nil {
-		return nil, err
+	// Keep requiring a name on legacy, unreviewed sends.
+	account := uint32(waddrmgr.DefaultAccountNum)
+	if cmd.FromAccount != "" || cmd.Review == nil {
+		var err error
+		account, err = w.AccountNumber(cmd.FromAccount)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Check that minconf is positive.

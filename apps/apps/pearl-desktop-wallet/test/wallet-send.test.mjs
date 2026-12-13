@@ -80,7 +80,7 @@ test('review preserves exact grains and approved ancestors through IPC', async (
   assert.deepEqual(await bridge.wallet.sendFromDefaultAccount(review), {ok: true, txid, warning: 'Pending'});
   assert.equal(requests[0].method, 'sendmany');
   assert.deepEqual(requests[0].params, [
-    'default',
+    '',
     {recipient: 0.00298221},
     0.00001,
     0,
@@ -105,7 +105,7 @@ test('Max requests a read-only wallet quote at zero depth', async () => {
   const {bridge, requests} = walletBridge({result: {...review.quote, change: 0, total_debit: 300000}, error: null});
   await bridge.wallet.quotePayment('recipient', 0, 1000, true);
   assert.equal(requests[0].method, 'getpaymentquote');
-  assert.deepEqual(requests[0].params, ['default', 'recipient', 0, 1000, 0, true]);
+  assert.deepEqual(requests[0].params, ['', 'recipient', 0, 1000, 0, true]);
 });
 
 test('desktop converts exact decimals without rounding a grain', () => {

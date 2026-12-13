@@ -8,6 +8,9 @@ import type {
   WalletSendResult,
 } from '../../../types/app-bridge';
 
+// Account zero remains stable if another account takes the name 'default'.
+const PRIMARY_ACCOUNT = '';
+
 // sendmany accepts PRL. Match btcutil.NewAmount's positive rounding,
 // including the loss of precision when adding 0.5 to a large integer.
 function exactInPRL(grains: number) {
@@ -43,15 +46,15 @@ class WalletRpcMethods {
     return this.rpc.call<boolean>('chainsynced', []);
   }
 
-  getAddressesByAccount(account: string = 'default') {
+  getAddressesByAccount(account: string = PRIMARY_ACCOUNT) {
     return this.rpc.call<string[]>('getaddressesbyaccount', [account]);
   }
 
-  getNewAddress(account: string = 'default') {
+  getNewAddress(account: string = PRIMARY_ACCOUNT) {
     return this.rpc.call<string>('getnewaddress', [account]);
   }
 
-  getBalance(account: string = 'default', minconf: number = 1) {
+  getBalance(account: string = PRIMARY_ACCOUNT, minconf: number = 1) {
     return this.rpc.call<number>('getbalance', [account, minconf]);
   }
 
@@ -85,7 +88,7 @@ class WalletRpcMethods {
   }
 
   async getBalanceSnapshot() {
-    const snapshot = await this.rpc.call<BalanceSnapshot>('getbalancesnapshot', ['default', 0]);
+    const snapshot = await this.rpc.call<BalanceSnapshot>('getbalancesnapshot', [PRIMARY_ACCOUNT, 0]);
     const {confirmed, verified_change, pending, immature, reserved, locked, available} = snapshot;
     const amounts = [confirmed, verified_change, pending, immature, reserved, locked, available];
     if (!amounts.every(Number.isSafeInteger) || !Number.isSafeInteger(confirmed + verified_change + pending)) {
@@ -96,7 +99,7 @@ class WalletRpcMethods {
 
   async quotePayment(address: string, amount: number, rate: number, max: boolean) {
     if (!exactInPRL(rate)) throw new Error('The fee rate cannot be represented exactly.');
-    const quote = await this.rpc.call<PaymentQuote>('getpaymentquote', ['default', address, amount, rate, 0, max]);
+    const quote = await this.rpc.call<PaymentQuote>('getpaymentquote', [PRIMARY_ACCOUNT, address, amount, rate, 0, max]);
     if (!exactInPRL(quote.amount) || ![quote.fee, quote.change, quote.total_debit].every(Number.isSafeInteger)) {
       throw new Error('This payment exceeds the desktop wallet’s exact amount range.');
     }
@@ -109,7 +112,7 @@ class WalletRpcMethods {
     }
     try {
       const payment = await this.rpc.call<{txid: string; warning?: string}>('sendmany', [
-        'default',
+        PRIMARY_ACCOUNT,
         {[address]: quote.amount / 1e8},
         rate / 1e8,
         0,

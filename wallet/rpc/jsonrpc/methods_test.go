@@ -162,7 +162,7 @@ func TestRemovedReceivedMethods(t *testing.T) {
 		params []interface{}
 	}{
 		{"getunconfirmedbalance", nil},
-		{"getreceivedbyaccount", []interface{}{defaultAccountName}},
+		{"getreceivedbyaccount", []interface{}{"default"}},
 		{"listreceivedbyaccount", nil},
 		{"listreceivedbyaddress", nil},
 	}
@@ -359,7 +359,7 @@ func TestSendFromWithAnyChainClient(t *testing.T) {
 		t.Run(backend.name, func(t *testing.T) {
 			w := newChainTestWallet(t, &chaincfg.SimNetParams, backend.chainClient(t))
 
-			resp, rpcErr := callHandler(t, w, "sendfrom", defaultAccountName, "addr", -1, 0)
+			resp, rpcErr := callHandler(t, w, "sendfrom", "default", "addr", -1, 0)
 			require.Nil(t, resp)
 			require.Equal(t, jsonError(ErrNeedPositiveAmount), rpcErr)
 
@@ -381,11 +381,11 @@ func TestSendFromWithAnyChainClient(t *testing.T) {
 			Message: "wallet is not connected to a chain backend",
 		}
 
-		resp, rpcErr := callHandler(t, w, "sendfrom", defaultAccountName, addr.EncodeAddress(), 1, 0.00001)
+		resp, rpcErr := callHandler(t, w, "sendfrom", "default", addr.EncodeAddress(), 1, 0.00001)
 		require.Nil(t, resp)
 		require.Equal(t, want, rpcErr)
 
-		resp, rpcErr = callHandler(t, w, "sendmany", defaultAccountName, map[string]float64{addr.EncodeAddress(): 1}, 0.00001)
+		resp, rpcErr = callHandler(t, w, "sendmany", "default", map[string]float64{addr.EncodeAddress(): 1}, 0.00001)
 		require.Nil(t, resp)
 		require.Equal(t, want, rpcErr)
 	})
