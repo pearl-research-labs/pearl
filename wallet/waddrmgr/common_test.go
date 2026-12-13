@@ -220,6 +220,28 @@ func emptyDB(t *testing.T) walletdb.DB {
 	return db
 }
 
+// updateNS runs fn in a read-write transaction on the manager's namespace.
+func updateNS(t *testing.T, db walletdb.DB, fn func(ns walletdb.ReadWriteBucket) error) {
+	t.Helper()
+
+	require.NoError(t, walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		return fn(tx.ReadWriteBucket(waddrmgrNamespaceKey))
+	}))
+}
+
+// openManager opens the manager in db.
+func openManager(t *testing.T, db walletdb.DB) (*Manager, error) {
+	t.Helper()
+
+	var mgr *Manager
+	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+		var err error
+		mgr, err = Open(tx.ReadBucket(waddrmgrNamespaceKey), pubPassphrase, &chaincfg.MainNetParams)
+		return err
+	})
+	return mgr, err
+}
+
 // setupManager creates a manager database and opens the manager, locked. Both are closed when the test ends.
 func setupManager(t *testing.T) (walletdb.DB, *Manager) {
 	t.Helper()
