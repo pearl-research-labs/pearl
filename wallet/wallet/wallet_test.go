@@ -233,9 +233,15 @@ func TestListTransactions(t *testing.T) {
 
 	t.Run("entries", func(t *testing.T) {
 		categories := make(map[string][]string)
+		feeRows := 0
 		for _, entry := range all {
 			categories[entry.TxID] = append(categories[entry.TxID], entry.Category)
+			if entry.TxID == twoOutputs.TxHash().String() && entry.Fee != nil {
+				assert.Negative(t, *entry.Fee)
+				feeRows++
+			}
 		}
+		assert.Equal(t, 1, feeRows, "charge a shared fee only once")
 		assert.Equal(t, []string{"receive"}, categories[changePayment.TxHash().String()])
 		assert.Equal(t, []string{"send", "send"}, categories[twoOutputs.TxHash().String()])
 		assert.Equal(t, []string{"send"}, categories[oneOutput.TxHash().String()])

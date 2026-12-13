@@ -240,6 +240,27 @@ func (f *unspentFixture) view(t *testing.T, minconf int32) unspentView {
 // the fixture's outputs and one more, coinbase maturity, and above the synced height.
 var unspentMinConfs = []int32{math.MinInt32, -1, 0, 1, 2, 10, 11, 100, 101, 501, 502, unspentFixtureSynced + 2}
 
+func TestBalanceSnapshot(t *testing.T) {
+	f := newUnspentFixture(t)
+	s, err := f.w.BalanceSnapshot(nil, 0)
+	require.NoError(t, err)
+	labels := func(n int64) string { return f.labels(t, btcutil.Amount(n)) }
+	assert.Equal(t, "tip conf2 conf10 cbMature locked old", labels(s.Confirmed))
+	assert.Equal(t, "tip conf2 conf10 cbMature old", labels(s.Available))
+	assert.Equal(t, "locked", labels(s.Locked))
+	assert.Equal(t, "cbImmature", labels(s.Immature))
+	assert.Equal(t, "unmined above1 above2", labels(s.Pending))
+	assert.Zero(t, s.VerifiedChange)
+	assert.Equal(t, int64(1024<<len(f.outputs)), s.Reserved)
+
+	second := uint32(1)
+	s, err = f.w.BalanceSnapshot(&second, 3)
+	require.NoError(t, err)
+	assert.Equal(t, "conf2 locked old", labels(s.Confirmed))
+	assert.Equal(t, "old", labels(s.Available))
+	assert.Zero(t, s.Reserved)
+}
+
 // TestOwnedUnspentEntryPoints pins what getbalance "*", getbalance <account>, listaccounts, listunspent and coin
 // selection return for the outputs of newUnspentFixture, for each minconf.
 func TestOwnedUnspentEntryPoints(t *testing.T) {
