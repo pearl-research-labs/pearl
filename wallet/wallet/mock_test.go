@@ -52,7 +52,7 @@ func (m *mockChainClient) GetBlockHeight(*chainhash.Hash) (int32, error) {
 }
 
 func (m *mockChainClient) IsCurrent() bool {
-	return false
+	return true
 }
 
 func (m *mockChainClient) FilterBlocks(*chain.FilterBlocksRequest) (
@@ -82,10 +82,6 @@ func (m *mockChainClient) Notifications() <-chan interface{} {
 	return nil
 }
 
-func (m *mockChainClient) BackEnd() string {
-	return "mock"
-}
-
 func (m *mockChainClient) SyncProgress() (*chain.SyncProgress, error) {
-	return nil, errors.New("not supported")
+	return &chain.SyncProgress{Connections: 1}, nil
 }

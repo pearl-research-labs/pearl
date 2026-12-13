@@ -2,11 +2,11 @@ package chain
 
 import (
 	"errors"
-	"io"
+
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs"
-	"github.com/pearl-research-labs/pearl/node/btcutil/gcs/builder"
+
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
@@ -230,71 +230,4 @@ func TestFilterBlocksWatchListMembers(t *testing.T) {
 			require.Equal(t, hashes(b0), f.blockCalls)
 		})
 	}
-}
-
-// TestFilterFromNBytes pins how a raw filter served by pearld is turned into a compact filter.
-func TestFilterFromNBytes(t *testing.T) {
-	t.Parallel()
-
-	hash := chainhash.Hash{1}
-	full := testFilter(t, hash, []byte("a"), []byte("b"), []byte("c"))
-	fullBytes, err := full.NBytes()
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, len(fullBytes), 4)
-
-	emptyBytes, err := testFilter(t, hash).NBytes()
-	require.NoError(t, err)
-
-	t.Run("too short", func(t *testing.T) {
-		t.Parallel()
-
-		for _, data := range [][]byte{emptyBytes, {3, 1, 2}} {
-			filter, err := filterFromNBytes(data)
-			require.NoError(t, err)
-			require.Nil(t, filter)
-		}
-	})
-
-	t.Run("no data", func(t *testing.T) {
-		t.Parallel()
-
-		for _, data := range [][]byte{nil, {}} {
-			filter, err := filterFromNBytes(data)
-			require.ErrorIs(t, err, errNoFilter)
-			require.Nil(t, filter)
-		}
-	})
-
-	t.Run("valid", func(t *testing.T) {
-		t.Parallel()
-
-		filter, err := filterFromNBytes(fullBytes)
-		require.NoError(t, err)
-		require.Equal(t, uint32(3), filter.N())
-		match, err := filter.Match(builder.DeriveKey(&hash), []byte("b"))
-		require.NoError(t, err)
-		require.True(t, match)
-	})
-
-	t.Run("zero entries", func(t *testing.T) {
-		t.Parallel()
-
-		// Four bytes with N = 0 decode to an empty filter, which filterBlocks then skips.
-		filter, err := filterFromNBytes([]byte{0, 0, 0, 0})
-		require.NoError(t, err)
-		require.NotNil(t, filter)
-		require.Zero(t, filter.N())
-	})
-
-	t.Run("malformed", func(t *testing.T) {
-		t.Parallel()
-
-		filter, err := filterFromNBytes([]byte{0xff, 0, 0, 0})
-		require.Nil(t, filter)
-		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-
-		filter, err = filterFromNBytes([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
-		require.Nil(t, filter)
-		require.ErrorIs(t, err, gcs.ErrNTooBig)
-	})
 }

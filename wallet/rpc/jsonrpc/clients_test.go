@@ -248,7 +248,7 @@ func TestV115PendingTransaction(t *testing.T) {
 	})
 
 	service := &sendingChainService{}
-	w.SynchronizeRPC(sendingClient{&chain.NeutrinoClient{CS: service}})
+	w.Synchronize(sendingClient{&chain.NeutrinoClient{CS: service}})
 	balance := answer(t, w, "getbalance", "default", 0)
 
 	notPending := &btcjson.RPCError{
@@ -422,7 +422,7 @@ func TestV115HTTP(t *testing.T) {
 		{
 			name: "chain method without pearld",
 			body: `{"jsonrpc":"2.0","method":"getpeerinfo","params":[],"id":6}`,
-			want: `{"jsonrpc":"1.0","result":null,"error":{"code":-1,"message":"Chain RPC is inactive"},"id":6}`,
+			want: `{"jsonrpc":"1.0","result":null,"error":{"code":-32601,"message":"Method not found"},"id":6}`,
 		},
 	}
 	for _, test := range tests {

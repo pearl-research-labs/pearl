@@ -98,7 +98,7 @@ func (w *rescanTestWallet) requireSyncedHeight(t *testing.T, height int32, stage
 // startSync attaches c and delivers ClientConnected, then waits for the rescan request it leads to.
 func (c *failingHashChainClient) startSync(t *testing.T, w *rescanTestWallet) {
 	t.Helper()
-	w.SynchronizeRPC(c)
+	w.Synchronize(c)
 	c.notify(t, chain.ClientConnected{})
 	receive(t, c.rescans, "the rescan request")
 }
@@ -127,7 +127,7 @@ func TestRescanCatchUpFailure(t *testing.T) {
 
 		// The catch-up to height 8 records heights 4 and 5, then fails at 6 and rolls back.
 		c := &failingHashChainClient{
-			rescanChainClient: newRescanChainClient(params, "pearld"), failAt: map[int64]bool{6: true},
+			rescanChainClient: newRescanChainClient(params), failAt: map[int64]bool{6: true},
 		}
 		c.startSync(t, w)
 		c.rescanResults <- nil
@@ -153,7 +153,7 @@ func TestRescanCatchUpFailure(t *testing.T) {
 		params := w.ChainParams()
 
 		c := &failingHashChainClient{
-			rescanChainClient: newRescanChainClient(params, "pearld"), failAt: map[int64]bool{6: true},
+			rescanChainClient: newRescanChainClient(params), failAt: map[int64]bool{6: true},
 		}
 		c.startSync(t, w)
 		c.rescanResults <- nil
@@ -176,7 +176,7 @@ func TestRescanCatchUpFailure(t *testing.T) {
 		c.barrier(t)
 		w.requireSyncedHeight(t, rescanTestTip, "after the second rescan finished")
 		require.True(t, w.ChainSynced(), "not synced after the second rescan finished")
-		require.Equal(t, w.unminedTx, receive(t, c.sent, "resend after catch-up"))
+		require.Empty(t, c.sent)
 		require.Contains(t, logs.String(), "Finished rescan")
 
 		w.connectTestBlock(t, c.rescanChainClient)
@@ -271,8 +271,8 @@ func TestReplacedBlockTransactionResyncs(t *testing.T) {
 		return rec
 	}
 
-	c := newRescanChainClient(params, "pearld")
-	w.SynchronizeRPC(c)
+	c := newRescanChainClient(params)
+	w.Synchronize(c)
 	c.notify(t, chain.ClientConnected{})
 	receive(t, c.rescans, "the rescan request")
 
@@ -291,17 +291,17 @@ func TestReplacedBlockTransactionResyncs(t *testing.T) {
 	// The rescan reports a transaction of the chain's block at that height.
 	found := newRecord(8)
 	block := &wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: stamp.Hash, Height: height}, Time: stamp.Timestamp}
-	c.notify(t, chain.RelevantTx{TxRecord: found, Block: block})
+	c.notify(t, chain.FilteredBlockConnected{RelevantTxs: []*wtxmgr.TxRecord{found}, Block: block})
 
 	// The wallet syncs again by itself and waits in its second rescan request, the replaced block rolled back.
 	rescan := receive(t, c.rescans, "the second rescan request")
-	require.Contains(t, logs.String(), "Unable to process chain backend relevant transaction notification")
+	require.Contains(t, logs.String(), "Unable to process chain backend filtered block connected notification")
 	require.Equal(t, rescanTestHash(params, rescanTestSyncedHeight), rescan.start)
 	require.Equal(t, int32(-1), txDetails(t, w.Wallet, replaced.Hash).Block.Height)
 	c.rescanResults <- nil
 
 	// The second rescan reports the transaction again, and it is recorded in its block.
-	c.notify(t, chain.RelevantTx{TxRecord: found, Block: block})
+	c.notify(t, chain.FilteredBlockConnected{RelevantTxs: []*wtxmgr.TxRecord{found}, Block: block})
 	c.barrier(t)
 	require.Equal(t, block.Block, txDetails(t, w.Wallet, found.Hash).Block.Block)
 }

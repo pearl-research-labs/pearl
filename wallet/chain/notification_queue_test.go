@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/require"
@@ -23,12 +22,6 @@ type queueClient struct {
 // already read, so the next notification out is the first one the test enqueues.
 func startedQueueClients() map[string]func(t *testing.T) queueClient {
 	return map[string]func(t *testing.T) queueClient{
-		"pearld": func(t *testing.T) queueClient {
-			client, err := startRPCClient(t, chaincfg.SimNetParams.Net)
-			require.NoError(t, err)
-			require.IsType(t, ClientConnected{}, nextNotification(t, client))
-			return queueClient{client, client.onBlockConnected, client.onBlockDisconnected}
-		},
 		"neutrino": func(t *testing.T) queueClient {
 			nc := newMockNeutrinoClient()
 			require.NoError(t, nc.Start(t.Context()))

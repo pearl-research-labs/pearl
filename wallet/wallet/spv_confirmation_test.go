@@ -45,7 +45,7 @@ func TestSPVRetainedPaymentLaterConfirms(t *testing.T) {
 	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	rejection := spvInvalid(t)
-	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
+	w.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
 		return rejection
 	}}
 	sent := sendTo(t, w, 50_000, 1)
@@ -86,7 +86,7 @@ func TestSPVMinedConflictRemovesRetainedDescendants(t *testing.T) {
 	require.NotEmpty(t, conflict.Tx.TxIn[0].DecodeWitness())
 
 	rejection := spvInvalid(t)
-	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
+	w.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
 		return rejection
 	}}
 	parent := sendTo(t, w, 50_000, 1)

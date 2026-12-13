@@ -83,28 +83,9 @@ var rpcHandlers = map[string]requestHandler{
 	"walletislocked":          walletIsLocked,
 }
 
-// pearldClient returns chainClient when it is a pearld RPC client with an open connection. A request made through a
-// disconnected client is queued until it reconnects, so a handler must not answer an RPC through one. The connection
-// can still drop after this check.
-func pearldClient(chainClient chain.Interface) (*chain.RPCClient, bool) {
-	client, ok := chainClient.(*chain.RPCClient)
-	if !ok || client.Disconnected() {
-		return nil, false
-	}
-	return client, true
-}
-
-// lazyHandler is a closure over a requestHandler or passthrough request with
-// the RPC server's wallet and chain server variables as part of the closure
-// context.
 type lazyHandler func() (interface{}, *btcjson.RPCError)
 
-// lazyApplyHandler looks up the request handler func for the method,
-// returning a closure that will execute it with the (required) wallet.  If no
-// handler is found, a wallet-only method is answered with
-// btcjson.ErrRPCMethodNotFound, and any other method is passed through to the
-// consensus RPC server when the chainClient is not nil.
-func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient chain.Interface) lazyHandler {
+func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet) lazyHandler {
 	handler, ok := rpcHandlers[request.Method]
 	if ok {
 		return func() (interface{}, *btcjson.RPCError) {
@@ -121,28 +102,8 @@ func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient ch
 		}
 	}
 
-	// A wallet method without a handler is not implemented by this wallet. The consensus RPC server has no wallet
-	// either, so answer here, identically with and without a chain RPC connection.
-	if !ok && isWalletOnlyMethod(request.Method) {
-		return func() (interface{}, *btcjson.RPCError) {
-			return nil, btcjson.ErrRPCMethodNotFound
-		}
-	}
-
-	// Fallback to RPC passthrough
 	return func() (interface{}, *btcjson.RPCError) {
-		client, ok := pearldClient(chainClient)
-		if !ok {
-			return nil, &btcjson.RPCError{
-				Code:    -1,
-				Message: "Chain RPC is inactive",
-			}
-		}
-		resp, err := client.RawRequest(request.Method, request.Params)
-		if err != nil {
-			return nil, jsonError(err)
-		}
-		return &resp, nil
+		return nil, btcjson.ErrRPCMethodNotFound
 	}
 }
 
@@ -168,17 +129,6 @@ func defaultNullParams(request *btcjson.Request, cmd interface{}) {
 		}
 		field.Set(reflect.ValueOf(omitted).Elem().Field(i))
 	}
-}
-
-// isWalletOnlyMethod reports whether btcjson registers the method as one that only a wallet RPC server answers.
-// estimatefee is the exception: btcjson registers it that way, but the consensus RPC server answers it, so it is
-// forwarded like any other chain method.
-func isWalletOnlyMethod(method string) bool {
-	if method == "estimatefee" {
-		return false
-	}
-	flags, err := btcjson.MethodUsageFlags(method)
-	return err == nil && flags&btcjson.UFWalletOnly != 0
 }
 
 // confirmations converts a confirmation count from a request to the int32 the wallet counts confirmations in. A count
@@ -436,27 +386,11 @@ func hashStrings(hashes []chainhash.Hash) []string {
 	return strs
 }
 
-// getInfo handles a getinfo request by returning the a structure containing
-// information about the current state of Oyster.  With a pearld chain client the node fields come from pearld's
-// getinfo; otherwise they are left at zero and only the wallet's sync height and network are filled in.
+// getInfo reports the wallet's verified height. Node fields retain their zero values.
 func getInfo(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	var info *btcjson.InfoWalletResult
-	if chainClient, ok := pearldClient(w.ChainClient()); ok {
-		// Call down to pearld for all of the information in this command known
-		// by them.
-		var err error
-		info, err = chainClient.GetInfo()
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		// pearld reports testnet only when it runs on the --testnet network.
-		info = &btcjson.InfoWalletResult{
-			Blocks:  w.Manager.SyncedTo().Height,
-			TestNet: w.ChainParams().Net == wire.TestNet,
-		}
+	info := &btcjson.InfoWalletResult{
+		Blocks: w.Manager.SyncedTo().Height, TestNet: w.ChainParams().Net == wire.TestNet,
 	}
-
 	bal, err := w.CalculateBalance(1)
 	if err != nil {
 		return nil, err

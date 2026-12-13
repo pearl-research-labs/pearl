@@ -181,7 +181,6 @@ func (c *chainReadClient) IsCurrent() bool {
 }
 
 func (c *chainReadClient) SyncProgress() (*chain.SyncProgress, error) {
-	c.chainRead("SyncProgress")
 	return &chain.SyncProgress{
 		HeaderHeight: c.tip, FilterHeaderHeight: c.tip, BestPeerHeight: c.tip, Connections: 1,
 	}, nil
@@ -465,7 +464,6 @@ func TestCreateTxMakesNoChainBackendCalls(t *testing.T) {
 			assert.Fail(t, "creating a transaction called the chain backend", method)
 		},
 	}
-	client.backEnd = "pearld"
 	w.chainClient = client
 	setSyncedTip(t, w, synced)
 	funding := addCredit(t, w, synced, false, 100_000)
@@ -506,7 +504,7 @@ func TestCreateTxCountsFromCommittedSyncHeight(t *testing.T) {
 
 func TestExactPaymentConsumesNoChangeAddress(t *testing.T) {
 	w := testWallet(t)
-	w.chainClient = &scriptedChainClient{backEnd: "pearld"}
+	w.chainClient = &scriptedChainClient{}
 	fundWallet(t, w, 100_000)
 	before := internalKeyCount(t, w)
 	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 99_889)}, 0, 1, 1000, nil)

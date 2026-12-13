@@ -4,10 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
+
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,13 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/btcsuite/websocket"
 	"github.com/pearl-research-labs/pearl/node/btcec"
-	"github.com/pearl-research-labs/pearl/node/btcjson"
+
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
-	"github.com/pearl-research-labs/pearl/node/rpcclient"
+
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
@@ -43,7 +39,6 @@ type scriptedChainClient struct {
 	send     func(*wire.MsgTx) error
 	notify   func([]btcutil.Address) error
 	progress func() (*chain.SyncProgress, error)
-	backEnd  string
 }
 
 var _ chain.Interface = (*scriptedChainClient)(nil)
@@ -56,13 +51,6 @@ func (c *scriptedChainClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Has
 	}
 	hash := tx.TxHash()
 	return &hash, nil
-}
-
-func (c *scriptedChainClient) BackEnd() string {
-	if c.backEnd != "" {
-		return c.backEnd
-	}
-	return c.mockChainClient.BackEnd()
 }
 
 func (c *scriptedChainClient) NotifyReceived(addrs []btcutil.Address) error {
@@ -93,70 +81,8 @@ func (c *neutrinoSendClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash
 	return c.neutrino.SendRawTransaction(tx)
 }
 
-func (c *neutrinoSendClient) BackEnd() string {
-	return "neutrino"
-}
-
 func (c *neutrinoSendClient) SyncProgress() (*chain.SyncProgress, error) {
 	return c.neutrino.SyncProgress()
-}
-
-// pearldReject returns the error pearld's sendrawtransaction answers for a mempool rejection with text desc, as
-// handleSendRawTransaction in node/rpcserver.go builds it.
-func pearldReject(code btcjson.RPCErrorCode, desc string) *btcjson.RPCError {
-	return &btcjson.RPCError{Code: code, Message: "TX rejected: " + desc}
-}
-
-// pearld's sendrawtransaction errors, with the texts of node/mempool and node/blockchain.
-var (
-	pearldInMempool = pearldReject(btcjson.ErrRPCTxRejected,
-		"already have transaction in mempool "+chainhash.Hash{0xaa}.String())
-	pearldConfirmed = pearldReject(btcjson.ErrRPCTxAlreadyInChain, "transaction already exists in blockchain")
-
-	// pearldDatabaseAssertion is the corrupt UTXO database assertion of dbFetchUtxoEntry, which is not a rule error.
-	pearldDatabaseAssertion = pearldReject(btcjson.ErrRPCTxError,
-		"assertion failed: database contains entry for spent tx output "+chainhash.Hash{0xbb}.String()+":1")
-	pearldDoubleSpend = pearldReject(btcjson.ErrRPCTxRejected, "output already spent in mempool: output="+
-		chainhash.Hash{0xbb}.String()+":1, tx="+chainhash.Hash{0xcc}.String())
-)
-
-// pearldSendError returns the error the pearld backend returns when pearld answers sendrawtransaction with reply. It
-// sends through a real chain.RPCClient connected to a local fake of pearld.
-func pearldSendError(t *testing.T, reply *btcjson.RPCError) error {
-	t.Helper()
-
-	client := connectFakePearld(t, reply)
-	_, err := client.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
-	require.Error(t, err)
-	return err
-}
-
-// connectFakePearld returns a real chain.RPCClient connected to a local fake of pearld that answers sendrawtransaction
-// with reply.
-func connectFakePearld(t *testing.T, reply *btcjson.RPCError) *chain.RPCClient {
-	t.Helper()
-
-	upgrader := websocket.Upgrader{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		var request btcjson.Request
-		if err := conn.ReadJSON(&request); err != nil || request.Method != "sendrawtransaction" {
-			return
-		}
-		_ = conn.WriteJSON(btcjson.Response{ID: &request.ID, Error: reply})
-	}))
-	t.Cleanup(server.Close)
-
-	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, strings.TrimPrefix(server.URL, "http://"), "user",
-		"pass", nil, true)
-	require.NoError(t, err)
-	require.NoError(t, client.Connect(1))
-	t.Cleanup(client.Stop)
-	return client
 }
 
 // verdictChainService is an SPV chain service whose broadcasts all end in err. Only SendTransaction is implemented.
@@ -322,7 +248,7 @@ func TestSPVSendPreflight(t *testing.T) {
 			w := testWallet(t)
 			funding := fundWallet(t, w, 100_000)
 			w.chainClient = &scriptedChainClient{
-				backEnd: "neutrino",
+
 				progress: func() (*chain.SyncProgress, error) {
 					return &chain.SyncProgress{}, test.err
 				},
@@ -342,36 +268,6 @@ func TestSPVSendPreflight(t *testing.T) {
 			assert.Empty(t, unmined)
 			require.Len(t, unspent, 1)
 			assert.Equal(t, funding, unspent[0].OutPoint)
-		})
-	}
-}
-
-// TestResendAfterRescanBackendGate checks that the post-rescan resend reaches a full-node backend and never an SPV one.
-func TestResendAfterRescanBackendGate(t *testing.T) {
-	tests := []struct {
-		backEnd     string
-		wantResends int
-	}{
-		{backEnd: "pearld", wantResends: 1},
-		{backEnd: "neutrino", wantResends: 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.backEnd, func(t *testing.T) {
-			w := testWallet(t)
-			fundWallet(t, w, 100_000)
-			sendTo(t, w, 50_000, 1)
-
-			var resends int
-			w.chainClient = &scriptedChainClient{
-				backEnd: tt.backEnd,
-				send: func(*wire.MsgTx) error {
-					resends++
-					return nil
-				},
-			}
-			w.resendUnminedTxsAfterRescan()
-
-			assert.Equal(t, tt.wantResends, resends)
 		})
 	}
 }
@@ -400,7 +296,7 @@ func TestSPVSendRetainsPayment(t *testing.T) {
 			funding := fundWallet(t, w, 300_000_000)
 			fundWallet(t, w, 200_000_000)
 			var published *wire.MsgTx
-			w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(tx *wire.MsgTx) error {
+			w.chainClient = &scriptedChainClient{send: func(tx *wire.MsgTx) error {
 				published = tx.Copy()
 				return verdict
 			}}
@@ -410,12 +306,16 @@ func TestSPVSendRetainsPayment(t *testing.T) {
 				"an uncertain broadcast must return its txid instead of a fresh-send failure")
 			require.NotNil(t, tx)
 			output := logOutput.String()
-			assert.Equal(t, 1, strings.Count(output, "\n"),
-				"a peer rejection must produce only one physical log line")
-			assert.Contains(t, output, "[WRN] WLLT: Retaining pending transaction "+tx.TxHash().String())
-			assert.Contains(t, output, strconv.Quote(verdict.Error()))
-			assert.NotContains(t, output, "\r")
-			assert.NotContains(t, output, "\x1b")
+			if duplicateReply(verdict) {
+				assert.Empty(t, output)
+			} else {
+				assert.Equal(t, 1, strings.Count(output, "\n"),
+					"a peer rejection must produce only one physical log line")
+				assert.Contains(t, output, "[WRN] WLLT: Retaining pending transaction "+tx.TxHash().String())
+				assert.Contains(t, output, strconv.Quote(verdict.Error()))
+				assert.NotContains(t, output, "\r")
+				assert.NotContains(t, output, "\x1b")
+			}
 			require.NotNil(t, published)
 			assert.Equal(t, published.TxHash(), tx.TxHash())
 			assert.Equal(t, funding, tx.TxIn[0].PreviousOutPoint)
@@ -427,11 +327,11 @@ func TestSPVSendRetainsPayment(t *testing.T) {
 			assert.False(t, hasOutPoint(unspent, funding))
 
 			// The next queue item cannot consume the first payment's input.
-			w.chainClient = &scriptedChainClient{backEnd: "neutrino"}
+			w.chainClient = &scriptedChainClient{}
 			next := sendTo(t, w, 77_777_700, 1)
 			assert.NotEqual(t, funding, next.TxIn[0].PreviousOutPoint)
 			var rebroadcast []*wire.MsgTx
-			w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(tx *wire.MsgTx) error {
+			w.chainClient = &scriptedChainClient{send: func(tx *wire.MsgTx) error {
 				rebroadcast = append(rebroadcast, tx.Copy())
 				return nil
 			}}
@@ -452,7 +352,6 @@ func TestSPVRepublishKeepsPendingDescendants(t *testing.T) {
 	for _, verdict := range verdicts {
 		t.Run(verdict.Error(), func(t *testing.T) {
 			pc := newPendingChain(t)
-			pc.client.backEnd = "neutrino"
 			pc.client.send = func(*wire.MsgTx) error { return verdict }
 
 			require.NoError(t, pc.w.PublishTransaction(pc.parent))
@@ -472,7 +371,7 @@ func TestSPVPublishExternalTransactionNotRelayed(t *testing.T) {
 
 	// The raw caller already has the signed bytes and may have relayed them elsewhere, even though this wallet has
 	// no transaction record yet.
-	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
+	w.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
 		return chain.ErrTxNotRelayed
 	}}
 	require.NoError(t, w.PublishTransaction(created.Tx))
@@ -482,144 +381,11 @@ func TestSPVPublishExternalTransactionNotRelayed(t *testing.T) {
 	assert.False(t, hasOutPoint(unspent, funding))
 }
 
-// TestFullNodePublishOutcomes pins what a send does with each kind of pearld answer, as the pearld backend returns
-// it: a duplicate in the mempool succeeds and stays pending, a duplicate in the chain stays reserved until the
-// confirmation is recorded, and any other rejection fails with pearld's message and leaves the unmined store.
-func TestFullNodePublishOutcomes(t *testing.T) {
-	tests := []struct {
-		name        string
-		reply       *btcjson.RPCError
-		wantErr     bool
-		wantPending bool
-	}{
-		{name: "in mempool", reply: pearldInMempool, wantPending: true},
-		{name: "already confirmed", reply: pearldConfirmed, wantPending: true},
-		{
-			// This assertion does not say the transaction is confirmed: it is an ordinary rejection.
-			name:    "database assertion",
-			reply:   pearldDatabaseAssertion,
-			wantErr: true,
-		},
-		{name: "double spend", reply: pearldDoubleSpend, wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w := testWallet(t)
-			funding := fundWallet(t, w, 100_000)
-			sendErr := pearldSendError(t, tt.reply)
-			w.chainClient = &scriptedChainClient{backEnd: "pearld", send: func(*wire.MsgTx) error {
-				return sendErr
-			}}
-
-			tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
-			if tt.wantErr {
-				require.ErrorIs(t, err, sendErr)
-				require.ErrorContains(t, err, tt.reply.Message)
-				assert.Nil(t, tx)
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, tx)
-			}
-
-			unmined, unspent := walletTxState(t, w)
-			if tt.wantPending {
-				require.Len(t, unmined, 1)
-				assert.Equal(t, tx.TxHash(), unmined[0].TxHash())
-				assert.False(t, hasOutPoint(unspent, funding))
-			} else {
-				assert.Empty(t, unmined)
-				assert.True(t, hasOutPoint(unspent, funding))
-			}
-		})
-	}
-}
-
-// pearldShutdownError returns the error the pearld backend returns for a send through a connected client that is then
-// stopped, as the wallet's shutdown does.
-func pearldShutdownError(t *testing.T) error {
-	t.Helper()
-
-	client := connectFakePearld(t, nil)
-	client.Stop()
-
-	_, err := client.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
-	require.ErrorIs(t, err, rpcclient.ErrClientShutdown)
-	return err
-}
-
-// pearldNoAnswerErrors are send failures in which pearld gave no verdict on the transaction.
-func pearldNoAnswerErrors(t *testing.T) []error {
-	t.Helper()
-
-	return []error{
-		pearldShutdownError(t),
-		context.DeadlineExceeded,
-		io.EOF,
-		fmt.Errorf("post failed: %w", io.ErrUnexpectedEOF),
-	}
-}
-
-// TestFullNodeSendWithoutAnswerKeepsPayment checks that a send whose broadcast gets no answer from pearld returns the
-// payment's txid and keeps it pending, so that its inputs cannot fund a conflicting second payment.
-func TestFullNodeSendWithoutAnswerKeepsPayment(t *testing.T) {
-	for _, sendErr := range pearldNoAnswerErrors(t) {
-		t.Run(sendErr.Error(), func(t *testing.T) {
-			logOutput := captureWarnings(t)
-			w := testWallet(t)
-			funding := fundWallet(t, w, 100_000)
-			var published *wire.MsgTx
-			w.chainClient = &scriptedChainClient{backEnd: "pearld", send: func(tx *wire.MsgTx) error {
-				published = tx.Copy()
-				return sendErr
-			}}
-
-			tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
-			require.NoError(t, err, "a broadcast without an answer must return its txid instead of a send failure")
-			require.NotNil(t, tx)
-			require.NotNil(t, published)
-			assert.Equal(t, published.TxHash(), tx.TxHash())
-			assert.Contains(t, logOutput.String(), "[WRN] WLLT: Retaining pending transaction "+tx.TxHash().String())
-			assert.Contains(t, logOutput.String(), sendErr.Error())
-
-			unmined, unspent := walletTxState(t, w)
-			require.Len(t, unmined, 1)
-			assert.Equal(t, tx.TxHash(), unmined[0].TxHash())
-			assert.False(t, hasOutPoint(unspent, funding))
-
-			// The next send cannot spend the kept payment's input.
-			w.chainClient = &scriptedChainClient{backEnd: "pearld"}
-			_, err = w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 40_000)}, 0, 1, 1000)
-			require.Error(t, err)
-		})
-	}
-}
-
-// A resend, even if rejected or reported as mined, cannot undo an earlier broadcast.
-func TestFullNodeResendKeepsPayments(t *testing.T) {
-	for _, reply := range []error{chain.ErrTxAlreadyConfirmed, pearldDoubleSpend, errors.New("disconnected")} {
-		pc := newPendingChain(t)
-		pc.client.backEnd = "pearld"
-		var resent []chainhash.Hash
-		pc.client.send = func(tx *wire.MsgTx) error {
-			resent = append(resent, tx.TxHash())
-			if tx.TxHash() == pc.parent.TxHash() {
-				return reply
-			}
-			return nil
-		}
-		pc.w.resendUnminedTxsAfterRescan()
-		require.Equal(t, []chainhash.Hash{pc.parent.TxHash(), pc.child.TxHash()}, resent)
-		unmined, unspent := walletTxState(t, pc.w)
-		require.Len(t, unmined, 2)
-		require.False(t, hasOutPoint(unspent, pc.funding))
-	}
-}
-
 func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
 	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	rejection := spvInvalid(t)
-	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
+	w.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
 		return rejection
 	}}
 	sent := sendTo(t, w, 50_000, 1)
@@ -636,7 +402,7 @@ func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
 	reopened, err := Open(db, []byte("hello"), w.chainParams)
 	require.NoError(t, err)
 	t.Cleanup(reopened.Manager.Close)
-	reopened.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
+	reopened.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
 		return chain.ErrTxNotRelayed
 	}}
 	require.NoError(t, reopened.PublishTransaction(sent))
@@ -658,7 +424,7 @@ func TestSPVRebroadcastDuringInitialSend(t *testing.T) {
 	finishInitial := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(finishInitial)
 	var broadcasts atomic.Int32
-	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(tx *wire.MsgTx) error {
+	w.chainClient = &scriptedChainClient{send: func(tx *wire.MsgTx) error {
 		if broadcasts.Add(1) == 1 {
 			initialTx <- tx.Copy()
 			<-release
@@ -683,17 +449,15 @@ func TestSPVRebroadcastDuringInitialSend(t *testing.T) {
 		_, err := w.RebroadcastTransaction(tx.TxHash())
 		rebroadcastResult <- err
 	}()
-	// A concurrent rebroadcast hands the bytes to a peer before the initial attempt reports no relay. Neither
-	// attempt can erase the payment.
 	select {
 	case err := <-rebroadcastResult:
-		require.NoError(t, err)
+		require.ErrorIs(t, err, errSubmitting)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "rebroadcast did not finish")
 	}
 	finishInitial()
 	require.NoError(t, <-sendResult)
-	assert.EqualValues(t, 2, broadcasts.Load())
+	assert.EqualValues(t, 1, broadcasts.Load())
 	unmined, unspent := walletTxState(t, w)
 	require.Len(t, unmined, 1)
 	assert.Equal(t, tx.TxHash(), unmined[0].TxHash())
@@ -706,7 +470,7 @@ func TestSPVPaymentStoredBeforeRelayResult(t *testing.T) {
 	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	var storedAtBroadcast []*wire.MsgTx
-	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
+	w.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
 		storedAtBroadcast, _ = walletTxState(t, w)
 		return chain.ErrTxNotRelayed
 	}}
@@ -725,7 +489,7 @@ func TestSPVNotificationRegistrationFailure(t *testing.T) {
 	funding := fundWallet(t, w, 100_000)
 	var notified, broadcasts int
 	w.chainClient = &scriptedChainClient{
-		backEnd: "neutrino",
+
 		notify: func([]btcutil.Address) error {
 			notified++
 			// Losing the active backend after storing the transaction must not turn a retained payment into
@@ -749,32 +513,6 @@ func TestSPVNotificationRegistrationFailure(t *testing.T) {
 	require.Len(t, unmined, 1)
 	assert.Equal(t, sent.TxHash(), unmined[0].TxHash())
 	assert.False(t, hasOutPoint(unspent, funding))
-}
-
-// TestNotificationRegistrationFailure checks that a full-node send whose watch registration fails reports the failure
-// and leaves no recorded payment behind for a later rebroadcast, since nothing was broadcast.
-func TestNotificationRegistrationFailure(t *testing.T) {
-	w := testWallet(t)
-	funding := fundWallet(t, w, 100_000)
-	notifyErr := errors.New("registration failed")
-	w.chainClient = &scriptedChainClient{
-		backEnd: "pearld",
-		notify: func([]btcutil.Address) error {
-			w.resendUnminedTxsAfterRescan()
-			return notifyErr
-		},
-		send: func(*wire.MsgTx) error {
-			assert.Fail(t, "a failed registration must not reach broadcast")
-			return nil
-		},
-	}
-	tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
-	require.ErrorIs(t, err, notifyErr)
-	assert.Nil(t, tx)
-	unmined, unspent := walletTxState(t, w)
-	assert.Empty(t, unmined)
-	require.Len(t, unspent, 1)
-	assert.Equal(t, funding, unspent[0].OutPoint)
 }
 
 // updateHookDB calls onUpdate before each read-write transaction it opens.
@@ -853,7 +591,7 @@ func TestSendOutputsWithoutChainClientCommitsNoChangeAddress(t *testing.T) {
 	before := internalKeyCount(t, w)
 	// The SPV peer check is the send's last call before the creation, and the creation makes none.
 	w.chainClient = &scriptedChainClient{
-		backEnd: "neutrino",
+
 		progress: func() (*chain.SyncProgress, error) {
 			dropChainClient(w)
 			return &chain.SyncProgress{Connections: 1}, nil

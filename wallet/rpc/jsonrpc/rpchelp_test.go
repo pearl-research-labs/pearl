@@ -15,20 +15,16 @@
 package jsonrpc
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
-	"net/http/httptest"
+
 	"strings"
 	"sync"
-	"sync/atomic"
+
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/node/rpcclient"
+
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/internal/rpchelp"
 	"github.com/stretchr/testify/assert"
@@ -90,44 +86,6 @@ func TestHelpTable(t *testing.T) {
 	})
 }
 
-// chainObserver counts what reaches a fake pearld: TCP connections accepted and HTTP requests of any kind.
-type chainObserver struct {
-	conns    atomic.Int64
-	requests atomic.Int64
-}
-
-// observedRPCClient returns a pearld chain client, the observer of its server and the server's host. The server is a
-// local fake that answers any JSON-RPC request with a result, so a request that reaches it would succeed. The client
-// never connects its websocket, yet pearldClient takes it as connected, so the server sees only what a handler sends.
-func observedRPCClient(t *testing.T) (*chain.RPCClient, *chainObserver, string) {
-	t.Helper()
-
-	obs := &chainObserver{}
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		obs.requests.Add(1)
-		var req struct {
-			ID json.RawMessage `json:"id"`
-		}
-		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &req)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"result":"pearld help","error":null,"id":%s}`, req.ID)
-	}))
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateNew {
-			obs.conns.Add(1)
-		}
-	}
-	server.Start()
-	t.Cleanup(server.Close)
-
-	host := strings.TrimPrefix(server.URL, "http://")
-	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true)
-	require.NoError(t, err)
-	t.Cleanup(client.Stop)
-	return client, obs, host
-}
-
 // TestHelpOnEveryBackend pins that help answers from the wallet's own help, with the same text and the same errors,
 // whatever the chain backend.
 func TestHelpOnEveryBackend(t *testing.T) {
@@ -139,11 +97,6 @@ func TestHelpOnEveryBackend(t *testing.T) {
 	}{
 		{"no chain client", func(*testing.T) chain.Interface { return nil }},
 		{"spv", func(*testing.T) chain.Interface { return &chain.NeutrinoClient{} }},
-		{"chain rpc unreachable", func(t *testing.T) chain.Interface { return unconnectedRPCClient(t) }},
-		{"chain rpc answering", func(t *testing.T) chain.Interface {
-			client, _, _ := observedRPCClient(t)
-			return client
-		}},
 	}
 
 	tests := []struct {
@@ -178,40 +131,6 @@ func TestHelpOnEveryBackend(t *testing.T) {
 	}
 }
 
-// TestHelpSendsNothingToChain pins that help never reaches pearld: each request used to build a new HTTP POST client
-// whose goroutines lived until a Shutdown that never came, one leak per help request.
-func TestHelpSendsNothingToChain(t *testing.T) {
-	client, obs, _ := observedRPCClient(t)
-	w := newChainTestWallet(t, &chaincfg.SimNetParams, client)
-
-	for _, params := range [][]interface{}{nil, {""}, {"getinfo"}, {"getblock"}, {"nosuchmethod"}} {
-		t.Run(fmt.Sprint(params), func(t *testing.T) {
-			requests, conns := obs.requests.Load(), obs.conns.Load()
-			_, _ = callHandler(t, w, "help", params...)
-			require.Equal(t, requests, obs.requests.Load(), "requests to pearld")
-			require.Equal(t, conns, obs.conns.Load(), "connections to pearld")
-		})
-	}
-
-	// A control: the fake does see and answer an HTTP POST client like the one help used to build.
-	t.Run("fake sees a POST client", func(t *testing.T) {
-		_, obs, host := observedRPCClient(t)
-		post, err := rpcclient.New(&rpcclient.ConnConfig{
-			Host: host, User: "user", Pass: "pass", HTTPPostMode: true, DisableTLS: true,
-		}, nil)
-		require.NoError(t, err)
-		t.Cleanup(post.Shutdown)
-
-		resp, err := post.RawRequest("help", nil)
-		require.NoError(t, err)
-		require.JSONEq(t, `"pearld help"`, string(resp))
-		require.Equal(t, int64(1), obs.requests.Load())
-		require.Equal(t, int64(1), obs.conns.Load())
-	})
-}
-
-// TestHelpConcurrent runs help requests in parallel, the way the server does, for the race detector to check that the
-// help is built once and shared safely.
 func TestHelpConcurrent(t *testing.T) {
 	texts, usages := wantHelp(t)
 	w := newChainTestWallet(t, &chaincfg.SimNetParams, nil)
@@ -233,7 +152,7 @@ func TestHelpConcurrent(t *testing.T) {
 			if !assert.NoError(t, err) {
 				return
 			}
-			resp, rpcErr := lazyApplyHandler(request, w, nil)()
+			resp, rpcErr := lazyApplyHandler(request, w)()
 			assert.Nil(t, rpcErr, params)
 			assert.Equal(t, want, resp, params)
 		}()

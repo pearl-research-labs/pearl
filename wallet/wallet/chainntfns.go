@@ -142,12 +142,6 @@ func (w *Wallet) handleChainNotifications() {
 					return w.disconnectBlock(tx, wtxmgr.BlockMeta(n))
 				})
 				notificationName = "block disconnected"
-			case chain.RelevantTx:
-				err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-					_, err := w.addRelevantTx(tx, n.TxRecord, n.Block)
-					return err
-				})
-				notificationName = "relevant transaction"
 			case chain.FilteredBlockConnected:
 				// Atomically update for the whole block.
 				if len(n.RelevantTxs) > 0 {
@@ -173,7 +167,7 @@ func (w *Wallet) handleChainNotifications() {
 				// The wallet is synced only if the hashes up to the rescanned height were recorded.
 				if err == nil {
 					w.SetChainSynced(true)
-					w.wg.Go(w.resendUnminedTxsAfterRescan)
+
 					log.Infof("Finished rescan (synced to block %s, height %d)", n.Hash, n.Height)
 				}
 			}

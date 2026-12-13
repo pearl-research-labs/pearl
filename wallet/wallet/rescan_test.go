@@ -155,8 +155,8 @@ type rescanCall struct {
 type rescanChainClient struct {
 	mockChainClient
 
-	params  *chaincfg.Params
-	backEnd string
+	params *chaincfg.Params
+
 	heights map[chainhash.Hash]int32
 
 	// ntfns is unbuffered: a send completes only once handleChainNotifications has finished with the previous
@@ -166,7 +166,6 @@ type rescanChainClient struct {
 	rescans       chan rescanCall
 	rescanResults chan error
 	sent          chan chainhash.Hash
-	backEndCalls  chan struct{}
 
 	mu     sync.Mutex
 	events []string
@@ -177,17 +176,17 @@ type rescanChainClient struct {
 
 var _ chain.Interface = (*rescanChainClient)(nil)
 
-func newRescanChainClient(params *chaincfg.Params, backEnd string) *rescanChainClient {
+func newRescanChainClient(params *chaincfg.Params) *rescanChainClient {
 	c := &rescanChainClient{
-		params:        params,
-		backEnd:       backEnd,
+		params: params,
+
 		heights:       make(map[chainhash.Hash]int32),
 		ntfns:         make(chan interface{}),
 		rescans:       make(chan rescanCall, 16),
 		rescanResults: make(chan error, 16),
 		sent:          make(chan chainhash.Hash, 16),
-		backEndCalls:  make(chan struct{}, 64),
-		stopped:       make(chan struct{}),
+
+		stopped: make(chan struct{}),
 	}
 	for h := int32(0); h <= rescanTestTip; h++ {
 		c.heights[rescanTestHash(params, h)] = h
@@ -257,11 +256,6 @@ func (c *rescanChainClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash,
 	hash := tx.TxHash()
 	c.sent <- hash
 	return &hash, nil
-}
-
-func (c *rescanChainClient) BackEnd() string {
-	c.backEndCalls <- struct{}{}
-	return c.backEnd
 }
 
 // notify hands n to handleChainNotifications. Since ntfns is unbuffered, the notification sent before n has been
@@ -406,7 +400,7 @@ func (w *rescanTestWallet) syncedTo() waddrmgr.BlockStamp {
 // startSync attaches c and delivers ClientConnected, then waits for the rescan request it leads to.
 func (w *rescanTestWallet) startSync(t *testing.T, c *rescanChainClient) rescanCall {
 	t.Helper()
-	w.SynchronizeRPC(c)
+	w.Synchronize(c)
 	c.notify(t, chain.ClientConnected{})
 	return receive(t, c.rescans, "the rescan request")
 }
@@ -455,7 +449,7 @@ func encodeAddrs(addrs []btcutil.Address) []string {
 // watches the active addresses and the unspent outputs, each mapped to the address it pays.
 func TestSyncWithChainRescanRequest(t *testing.T) {
 	w := newRescanTestWallet(t)
-	c := newRescanChainClient(w.ChainParams(), "pearld")
+	c := newRescanChainClient(w.ChainParams())
 	w.chainClientLock.Lock()
 	w.chainClient = c
 	w.chainClientLock.Unlock()
@@ -484,7 +478,7 @@ func TestSyncWithChainRescanRequest(t *testing.T) {
 // the same request.
 func TestSyncRetriesAfterRescanError(t *testing.T) {
 	w := newRescanTestWallet(t)
-	c := newRescanChainClient(w.ChainParams(), "pearld")
+	c := newRescanChainClient(w.ChainParams())
 
 	first := w.startSync(t, c)
 	c.rescanResults <- errRescanTest
@@ -506,7 +500,7 @@ func TestSyncRetriesAfterRescanError(t *testing.T) {
 func TestQuitDuringRescan(t *testing.T) {
 	logs := captureLog(t)
 	w := newRescanTestWallet(t)
-	c := newRescanChainClient(w.ChainParams(), "pearld")
+	c := newRescanChainClient(w.ChainParams())
 	w.startSync(t, c)
 
 	w.quitMu.Lock()
@@ -532,7 +526,7 @@ func TestQuitDuringRescan(t *testing.T) {
 func TestStopDuringRescan(t *testing.T) {
 	logs := captureLog(t)
 	w := newRescanTestWallet(t)
-	c := newRescanChainClient(w.ChainParams(), "pearld")
+	c := newRescanChainClient(w.ChainParams())
 	w.startSync(t, c)
 
 	w.Stop()
@@ -547,7 +541,7 @@ func TestStopDuringRescan(t *testing.T) {
 // wallet marked as not synced.
 func TestRescanProgressNotification(t *testing.T) {
 	w := newRescanTestWallet(t)
-	c := newRescanChainClient(w.ChainParams(), "pearld")
+	c := newRescanChainClient(w.ChainParams())
 	w.startSync(t, c)
 	c.rescanResults <- nil
 
@@ -558,54 +552,14 @@ func TestRescanProgressNotification(t *testing.T) {
 	assert.False(t, w.ChainSynced())
 }
 
-// TestRescanFinishedNotification checks that RescanFinished records the block hashes up to its height, marks the
-// wallet synced, and resends unmined transactions to a full node but not to an SPV backend.
-func TestRescanFinishedNotification(t *testing.T) {
-	for _, backEnd := range []string{"pearld", "neutrino"} {
-		t.Run(backEnd, func(t *testing.T) {
-			w := newRescanTestWallet(t)
-			c := newRescanChainClient(w.ChainParams(), backEnd)
-			w.startSync(t, c)
-			// syncWithChain asks for the backend once, to decide on a Neutrino recovery.
-			receive(t, c.backEndCalls, "syncWithChain's backend check")
-			c.rescanResults <- nil
-			assert.False(t, w.ChainSynced())
-
-			c.notify(t, &chain.RescanFinished{
-				Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip,
-			})
-			c.barrier(t)
-
-			assert.Equal(t, rescanTestStamp(w.ChainParams(), rescanTestTip), w.syncedTo())
-			assert.True(t, w.ChainSynced())
-
-			if backEnd == "neutrino" {
-				// The resend checks the backend and stops there.
-				receive(t, c.backEndCalls, "the resend's backend check")
-				assert.Empty(t, c.sent, "unmined transactions were resent to an SPV backend")
-				return
-			}
-			assert.Equal(t, w.unminedTx, receive(t, c.sent, "the resent unmined transaction"))
-		})
-	}
-}
-
-// TestRescanFinishedWithoutRescan sends a second RescanFinished after the sync's rescan has finished, as pearld would
-// for a rescan requested through the RPC passthrough. It is handled like the first: block hashes are recorded, the
-// wallet stays synced, and unmined transactions are resent again.
-func TestRescanFinishedWithoutRescan(t *testing.T) {
+func TestRescanNeverPublishes(t *testing.T) {
 	w := newRescanTestWallet(t)
-	c := newRescanChainClient(w.ChainParams(), "pearld")
+	c := newRescanChainClient(w.ChainParams())
 	w.syncFully(t, c)
-	assert.Equal(t, w.unminedTx, receive(t, c.sent, "the first resend"))
-
-	c.notify(t, &chain.RescanFinished{
-		Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip,
-	})
+	c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip})
 	c.barrier(t)
-
 	assert.True(t, w.ChainSynced())
-	assert.Equal(t, w.unminedTx, receive(t, c.sent, "the second resend"))
+	assert.Empty(t, c.sent)
 	assert.Empty(t, c.rescans)
 }
 
@@ -616,7 +570,7 @@ func TestRescanNotificationsWaitForRescan(t *testing.T) {
 	logs := captureLog(t)
 	w := newRescanTestWallet(t)
 	params := w.ChainParams()
-	c := newRescanChainClient(params, "neutrino")
+	c := newRescanChainClient(params)
 	w.startSync(t, c)
 
 	ntfns := []interface{}{
@@ -677,7 +631,7 @@ func TestRescanNotificationsWaitForRescan(t *testing.T) {
 // a new client. Its ClientConnected starts a new sync whose rescan request goes to the new client.
 func TestStopStartResync(t *testing.T) {
 	w := newRescanTestWallet(t)
-	first := newRescanChainClient(w.ChainParams(), "pearld")
+	first := newRescanChainClient(w.ChainParams())
 	w.syncFully(t, first)
 
 	w.SetChainSynced(false)
@@ -685,7 +639,7 @@ func TestStopStartResync(t *testing.T) {
 	waitForShutdown(t, w.Wallet)
 	w.Start()
 
-	second := newRescanChainClient(w.ChainParams(), "pearld")
+	second := newRescanChainClient(w.ChainParams())
 	call := w.startSync(t, second)
 	assert.Equal(t, rescanTestHash(w.ChainParams(), rescanTestTip), call.start)
 	second.rescanResults <- nil
@@ -700,7 +654,7 @@ func TestStopStartResync(t *testing.T) {
 
 func TestReconnectClearsSynced(t *testing.T) {
 	w := newRescanTestWallet(t)
-	c := newRescanChainClient(w.ChainParams(), "pearld")
+	c := newRescanChainClient(w.ChainParams())
 	w.startSync(t, c)
 	c.rescanResults <- nil
 	c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip})
@@ -732,8 +686,8 @@ func (c *stalledRecoveryClient) GetBlockHash(h int64) (*chainhash.Hash, error) {
 func TestStopInterruptsRecoveryRPC(t *testing.T) {
 	w := newRescanTestWallet(t)
 	w.recoveryWindow = 1
-	c := &stalledRecoveryClient{newRescanChainClient(w.ChainParams(), "pearld"), make(chan struct{}), make(chan struct{})}
-	w.SynchronizeRPC(c)
+	c := &stalledRecoveryClient{newRescanChainClient(w.ChainParams()), make(chan struct{}), make(chan struct{})}
+	w.Synchronize(c)
 	c.notify(t, chain.ClientConnected{})
 	receive(t, c.entered, "backend request")
 	// A timed unlock must be able to expire while a backend request is

@@ -2,21 +2,18 @@ package chain
 
 import (
 	"bytes"
-	"encoding/hex"
-	"encoding/json"
+
 	"errors"
-	"io"
-	"sync"
+
 	"testing"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs"
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs/builder"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
-	"github.com/pearl-research-labs/pearl/node/rpcclient"
+
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
@@ -205,153 +202,4 @@ func TestNeutrinoClientFilterBlocksBlockError(t *testing.T) {
 	require.Same(t, errBlock, err)
 	require.Equal(t, []chainhash.Hash{req.Blocks[0].Hash}, cs.filterCalls)
 	require.Equal(t, []chainhash.Hash{req.Blocks[0].Hash}, cs.blockCalls)
-}
-
-// TestRPCClientFilterBlocks checks the pearld client without a server: a request without blocks fetches nothing, and
-// a failed filter fetch is returned unchanged.
-func TestRPCClientFilterBlocks(t *testing.T) {
-	t.Parallel()
-
-	client := unconnectedRPCClient(t)
-	extAddr := testTaprootAddr(t, 1)
-	req := &FilterBlocksRequest{Scripts: map[string]struct{}{string(testPkScript(t, extAddr)): {}}}
-
-	resp, err := client.FilterBlocks(req)
-	require.NoError(t, err)
-	require.Nil(t, resp)
-
-	req.Blocks = []wtxmgr.BlockMeta{testBlockMeta(0)}
-	resp, err = client.FilterBlocks(req)
-	require.Nil(t, resp)
-	require.ErrorIs(t, err, rpcclient.ErrClientNotConnected)
-}
-
-// fakePearld is a pearld that answers getcfilter and getblock from maps keyed by block hash and records the requests
-// in order. A hash without a filter gets empty filter data.
-type fakePearld struct {
-	filters map[chainhash.Hash][]byte
-	blocks  map[chainhash.Hash]*wire.MsgBlock
-
-	mu    sync.Mutex
-	calls []string
-}
-
-func (f *fakePearld) requests() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string(nil), f.calls...)
-}
-
-// answer answers a request with the hex data pearld would send for its block hash.
-func (f *fakePearld) answer(_ int, request btcjson.Request) *btcjson.Response {
-	var hashStr string
-	hash := new(chainhash.Hash)
-	if len(request.Params) == 0 || json.Unmarshal(request.Params[0], &hashStr) != nil ||
-		chainhash.Decode(hash, hashStr) != nil {
-
-		return rpcError(-1, "missing block hash")
-	}
-
-	f.mu.Lock()
-	f.calls = append(f.calls, request.Method+" "+hash.String())
-	f.mu.Unlock()
-
-	var data []byte
-	switch request.Method {
-	case "getcfilter":
-		data = f.filters[*hash]
-	case "getblock":
-		block, ok := f.blocks[*hash]
-		if !ok {
-			return rpcError(-1, "unexpected block fetch")
-		}
-		var buf bytes.Buffer
-		if err := block.Serialize(&buf); err != nil {
-			return rpcError(-1, err.Error())
-		}
-		data = buf.Bytes()
-	default:
-		return rpcError(-1, "unexpected method "+request.Method)
-	}
-	return result(`"` + hex.EncodeToString(data) + `"`)
-}
-
-// TestRPCClientFilterBlocksAgainstServer drives the pearld client's FilterBlocks over a real connection: filter data
-// too short to decode, a filter without entries and a filter without a match skip their blocks, a matching block with
-// nothing relevant is fetched and passed over, and the first relevant block is returned.  A block pearld has no
-// filter for fails the request.
-func TestRPCClientFilterBlocksAgainstServer(t *testing.T) {
-	t.Parallel()
-
-	extAddr, otherAddr := testTaprootAddr(t, 1), testTaprootAddr(t, 9)
-	extScript, otherScript := testPkScript(t, extAddr), testPkScript(t, otherAddr)
-
-	req := &FilterBlocksRequest{Scripts: map[string]struct{}{string(extScript): {}}}
-	for i := range 7 {
-		req.Blocks = append(req.Blocks, testBlockMeta(i))
-	}
-	b := req.Blocks
-
-	nBytes := func(hash chainhash.Hash, scripts ...[]byte) []byte {
-		data, err := testFilter(t, hash, scripts...).NBytes()
-		require.NoError(t, err)
-		return data
-	}
-	extTx := payTx(extScript, 42)
-	server := &fakePearld{
-		filters: map[chainhash.Hash][]byte{
-			b[0].Hash: {0},
-			b[1].Hash: {0, 0, 0},
-			b[2].Hash: {0, 0, 0, 0},
-			b[3].Hash: nBytes(b[3].Hash, otherScript),
-			b[4].Hash: nBytes(b[4].Hash, extScript),
-			b[5].Hash: nBytes(b[5].Hash, extScript, otherScript),
-			b[6].Hash: nBytes(b[6].Hash, extScript),
-		},
-		blocks: map[chainhash.Hash]*wire.MsgBlock{
-			b[4].Hash: {Transactions: []*wire.MsgTx{payTx(otherScript, 1)}},
-			b[5].Hash: {Transactions: []*wire.MsgTx{payTx(otherScript, 2), extTx}},
-			b[6].Hash: {Transactions: []*wire.MsgTx{payTx(extScript, 3)}},
-		},
-	}
-
-	resp, err := connectedRPCClient(t, server.answer).FilterBlocks(req)
-	require.NoError(t, err)
-	require.NotNil(t, resp)
-	require.Equal(t, uint32(5), resp.BatchIndex)
-	require.Len(t, resp.Block.Transactions, 2)
-	require.Equal(t, extTx.TxHash(), resp.Block.Transactions[1].TxHash())
-
-	want := []string{}
-	for i := range 6 {
-		want = append(want, "getcfilter "+b[i].Hash.String())
-		if i >= 4 {
-			want = append(want, "getblock "+b[i].Hash.String())
-		}
-	}
-	require.Equal(t, want, server.requests())
-
-	// Without an entry the fake answers with empty data, as pearld does for a block its filter index lacks.
-	delete(server.filters, b[0].Hash)
-	resp, err = connectedRPCClient(t, server.answer).FilterBlocks(req)
-	require.ErrorIs(t, err, errNoFilter)
-	require.Nil(t, resp)
-}
-
-// TestRPCClientFilterBlocksMalformedFilter checks that the pearld client fails on filter data it cannot decode,
-// without fetching the block.
-func TestRPCClientFilterBlocksMalformedFilter(t *testing.T) {
-	t.Parallel()
-
-	req := &FilterBlocksRequest{
-		Blocks:  []wtxmgr.BlockMeta{testBlockMeta(0), testBlockMeta(1)},
-		Scripts: map[string]struct{}{string(testPkScript(t, testTaprootAddr(t, 1))): {}},
-	}
-	// The entry count announces eight bytes and is cut short.
-	server := &fakePearld{filters: map[chainhash.Hash][]byte{req.Blocks[0].Hash: {0xff, 0, 0, 0}}}
-
-	resp, err := connectedRPCClient(t, server.answer).FilterBlocks(req)
-	require.Nil(t, resp)
-	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.Equal(t, []string{"getcfilter " + req.Blocks[0].Hash.String()}, server.requests())
 }

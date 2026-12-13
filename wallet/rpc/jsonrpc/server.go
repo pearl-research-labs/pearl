@@ -17,20 +17,17 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
-	"github.com/pearl-research-labs/pearl/wallet/chain"
+
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 )
 
 // Server holds the items the RPC server may need to access (auth,
 // config, shutdown, etc.)
 type Server struct {
-	httpServer  http.Server
-	wallet      *wallet.Wallet
-	chainClient chain.Interface
-	handlerMu   sync.Mutex // Guards chainClient.
-
-	listeners []net.Listener
-	creds     credentials
+	httpServer http.Server
+	wallet     *wallet.Wallet
+	listeners  []net.Listener
+	creds      credentials
 
 	maxPostClients int64 // Max concurrent HTTP POST clients.
 
@@ -120,14 +117,7 @@ func (s *Server) Stop() {
 	default:
 	}
 
-	// Stop the wallet and the connected chain server, if any.
-	s.handlerMu.Lock()
-	chainClient := s.chainClient
-	s.handlerMu.Unlock()
 	s.wallet.Stop()
-	if chainClient != nil {
-		chainClient.Stop()
-	}
 
 	// Stop all the listeners.
 	for _, listener := range s.listeners {
@@ -142,43 +132,14 @@ func (s *Server) Stop() {
 	close(s.quit)
 	s.quitMtx.Unlock()
 
-	// First wait for the wallet and the chain server, if any, to stop.
 	s.wallet.WaitForShutdown()
-	if chainClient != nil {
-		chainClient.WaitForShutdown()
-	}
 
 	// Wait for all remaining goroutines to exit.
 	s.wg.Wait()
 }
 
-// SetChainServer sets the chain server client component needed to run a fully
-// functional wallet RPC server.  Until it is called, the wallet's chain client
-// is used.
-func (s *Server) SetChainServer(chainClient chain.Interface) {
-	s.handlerMu.Lock()
-	s.chainClient = chainClient
-	s.handlerMu.Unlock()
-}
-
-// handlerClosure creates a closure function for handling requests of the given
-// method.  This may be a request that is handled directly by Oyster, or
-// a chain server request that is handled by passing the request down to pearld.
-//
-// NOTE: These handlers do not handle special cases, such as the authenticate
-// method.  Each of these must be checked beforehand (the method is already
-// known) and handled accordingly.
 func (s *Server) handlerClosure(request *btcjson.Request) lazyHandler {
-	s.handlerMu.Lock()
-	// With the lock held, make a copy of the chain client for the closure.
-	chainClient := s.chainClient
-	if chainClient == nil {
-		chainClient = s.wallet.ChainClient()
-		s.chainClient = chainClient
-	}
-	s.handlerMu.Unlock()
-
-	return lazyApplyHandler(request, s.wallet, chainClient)
+	return lazyApplyHandler(request, s.wallet)
 }
 
 // authenticate reports whether r carries valid HTTP Basic credentials.

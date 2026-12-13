@@ -60,7 +60,7 @@ type NeutrinoClient struct {
 	clientMtx sync.Mutex
 }
 
-// A compile-time check to ensure that RPCClient satisfies the chain.Interface
+// A compile-time check to ensure that NeutrinoClient satisfies the chain.Interface
 // interface.
 var _ Interface = (*NeutrinoClient)(nil)
 
@@ -85,11 +85,6 @@ func NewNeutrinoClient(chainParams *chaincfg.Params,
 		chainParams: chainParams,
 		newRescan:   newRescan,
 	}
-}
-
-// BackEnd returns the name of the driver.
-func (s *NeutrinoClient) BackEnd() string {
-	return "neutrino"
 }
 
 // Start replicates the RPC client's Start method.

@@ -254,9 +254,6 @@ func (l *recordingListener) Close() error {
 	return l.Listener.Close()
 }
 
-// TestShutdownOrder pins the order in which shutdown stops the process components: the wallet stops (and with it its
-// chain client), the server stops the chain client again, the RPC listener closes, the chain client is waited for,
-// and only then is the wallet unloaded and its database closed.
 func TestShutdownOrder(t *testing.T) {
 	useTestConfig(t)
 	cfg.DisableServerTLS = true
@@ -270,18 +267,15 @@ func TestShutdownOrder(t *testing.T) {
 	require.NoError(t, err)
 	rpcServer := serveRPC(w, []net.Listener{&recordingListener{Listener: lis, rec: rec, loader: loader}})
 
-	// Associate a chain client the way rpcClientConnectLoop does.
 	chainClient := &recordingChainClient{rec: rec, w: w, ntfns: make(chan interface{})}
-	w.SynchronizeRPC(chainClient)
-	rpcServer.SetChainServer(chainClient)
+	w.Synchronize(chainClient)
 
 	shutdown(rpcServer, loader)
 
 	assert.Equal(t, []string{
 		"chain client stop, wallet stopping true",
-		"chain client stop, wallet stopping true",
-		"listener close, wallet loaded true",
 		"chain client wait",
+		"listener close, wallet loaded true",
 	}, rec.list())
 	requireDBClosed(t, loader, dir)
 	requireNotBound(t, lis.Addr().String())

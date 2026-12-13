@@ -146,13 +146,8 @@ func (w *Wallet) Start() {
 	w.quitMu.Unlock()
 }
 
-// SynchronizeRPC associates the wallet with the consensus RPC client,
-// synchronizes the wallet with the latest changes to the blockchain, and
-// continuously updates the wallet through RPC notifications.
-//
-// This method is unstable and will be removed when all syncing logic is moved
-// outside of the wallet package.
-func (w *Wallet) SynchronizeRPC(chainClient chain.Interface) {
+// Synchronize attaches the chain service and starts processing block notifications.
+func (w *Wallet) Synchronize(chainClient chain.Interface) {
 	// Hold quitMu until the notification handler is counted in wg, so Stop cannot close quit, and WaitForShutdown
 	// cannot wait on wg, between the check and the wg.Add.
 	w.quitMu.Lock()
@@ -163,8 +158,6 @@ func (w *Wallet) SynchronizeRPC(chainClient chain.Interface) {
 	default:
 	}
 
-	// TODO: a client is kept once set, so a caller that passes a replacement, as after a disconnect, has it
-	// ignored.
 	w.chainClientLock.Lock()
 	if w.chainClient != nil {
 		w.chainClientLock.Unlock()
@@ -172,17 +165,8 @@ func (w *Wallet) SynchronizeRPC(chainClient chain.Interface) {
 	}
 	w.chainClient = chainClient
 
-	// If the chain client is a NeutrinoClient instance, set a birthday so
-	// we don't download all the filters as we go.
-	if neutrinoClient, ok := chainClient.(*chain.NeutrinoClient); ok {
-		neutrinoClient.SetStartTime(w.Manager.Birthday())
-	}
-
 	w.chainClientLock.Unlock()
 
-	// TODO: It would be preferable to run this goroutine separately from the wallet (use wallet mutator functions to
-	// make changes from the RPC client) and not have to stop and restart it each time the client disconnects and
-	// reconnects.
 	w.wg.Add(1)
 	go w.handleChainNotifications()
 }
@@ -201,35 +185,9 @@ func (w *Wallet) requireChainClient() (chain.Interface, error) {
 	return chainClient, nil
 }
 
-// errChainNotConnected is returned to a caller that needs the chain backend while the wallet has none, or has a
-// pearld client whose connection is down.
 var errChainNotConnected = errors.New("wallet is not connected to a chain backend")
 
-// requireConnectedChainClient is requireChainClient for work done on behalf of a user request. A pearld client whose
-// connection is down queues requests until it reconnects, which would leave the caller waiting for as long as
-// pearld is away, so such a client is refused here. The connection can still drop after this check.
-func (w *Wallet) requireConnectedChainClient() (chain.Interface, error) {
-	chainClient, err := w.requireChainClient()
-	if err != nil {
-		return nil, err
-	}
-	if chainClientDisconnected(chainClient) {
-		return nil, errChainNotConnected
-	}
-	return chainClient, nil
-}
-
-// chainClientDisconnected reports whether chainClient is a pearld client whose connection is down.
-func chainClientDisconnected(chainClient chain.Interface) bool {
-	rpcClient, ok := chainClient.(*chain.RPCClient)
-	return ok && rpcClient.Disconnected()
-}
-
-// ChainClient returns the optional consensus RPC client associated with the
-// wallet.
-//
-// This function is unstable and will be removed once sync logic is moved out of
-// the wallet.
+// ChainClient returns the current chain connection.
 func (w *Wallet) ChainClient() chain.Interface {
 	w.chainClientLock.Lock()
 	chainClient := w.chainClient
@@ -250,7 +208,7 @@ func (w *Wallet) Stop() {
 	w.lifecycleMu.Lock()
 	defer w.lifecycleMu.Unlock()
 
-	// Close quit under quitMu, so that SynchronizeRPC either counts its handler in wg first or sees quit closed.
+	// Close quit under quitMu, so that Synchronize either counts its handler in wg first or sees quit closed.
 	w.quitMu.Lock()
 	quit := w.quit
 	stopping := false
@@ -271,6 +229,7 @@ func (w *Wallet) Stop() {
 			// Interrupt any recovery RPC. WaitForShutdown joins the
 			// notification handler that runs recovery.
 			client.Stop()
+			client.WaitForShutdown()
 		}
 	}
 
@@ -364,8 +323,7 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 	// make sure it's synced before we start scanning for addresses,
 	// otherwise we might miss some if we only scan up to its current sync
 	// point.
-	neutrinoRecovery := chainClient.BackEnd() == "neutrino" &&
-		w.recoveryWindow > 0
+	neutrinoRecovery := w.recoveryWindow > 0
 
 	// We'll wait until the backend is synced to ensure we get the latest
 	// MaxReorgDepth blocks to store. We don't do this for development
@@ -676,11 +634,11 @@ func (w *Wallet) waitUntilBackendSynced(chainClient chain.Interface) error {
 	defer t.Stop()
 
 	for {
+		if chainClient.IsCurrent() {
+			return nil
+		}
 		select {
 		case <-t.C:
-			if chainClient.IsCurrent() {
-				return nil
-			}
 		case <-w.quitChan():
 			return ErrWalletShuttingDown
 		}
@@ -1050,12 +1008,7 @@ func (w *Wallet) CurrentAddress(account uint32) (btcutil.Address, error) {
 	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 
-		// An existing address is returned without the chain backend. A new one has to be watched by it, so it is
-		// not created while a pearld client's connection is down: the request to watch it would wait for pearld.
 		create := func() error {
-			if chainClientDisconnected(chainClient) {
-				return errChainNotConnected
-			}
 			created = true
 			var err error
 			addr, err = w.newAddress(addrmgrNs, account)
@@ -1433,7 +1386,7 @@ func (w *Wallet) ListSinceBlock(after *chainhash.Hash, target int64) ([]btcjson.
 	}
 	// For pruned history, require the backend to agree with the wallet
 	// snapshot before supplying any missing hashes.
-	client, err := w.requireConnectedChainClient()
+	client, err := w.requireChainClient()
 	if err != nil {
 		return nil, cursor, err
 	}
@@ -1525,7 +1478,7 @@ func (w *Wallet) BlockHeight(hash *chainhash.Hash) (int32, error) {
 		return 0, ErrBlockNotFound
 	}
 
-	chainClient, err := w.requireConnectedChainClient()
+	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return 0, ErrBlockNotFound
 	}
@@ -1878,33 +1831,9 @@ func (w *Wallet) LockedOutpoints() []btcjson.TransactionInput {
 	return locked
 }
 
-// resendUnminedTxsAfterRescan refills a full node's mempool, which forgets pending transactions across restarts. Under
-// SPV there is no mempool to refill and every announcement is the user's explicit call (rebroadcasttransaction), so
-// nothing is resent there.
-func (w *Wallet) resendUnminedTxsAfterRescan() {
-	chainClient := w.ChainClient()
-	if chainClient == nil || chainClient.BackEnd() == "neutrino" {
-		return
-	}
-
-	txs, err := w.paymentsToRelay(nil)
-	if err != nil {
-		log.Errorf("Unable to retrieve unconfirmed transactions to resend: %v", err)
-		return
-	}
-
-	// A resend cannot undo a previous publication. Only a chain event or
-	// explicit removal can free the inputs of an exposed transaction.
-	for _, tx := range txs {
-		if err := relayTransaction(chainClient, tx); err != nil {
-			log.Warnf("Retaining pending transaction %v after resend: %v", tx.TxHash(), err)
-		}
-	}
-}
-
 // NewAddress returns the next external chained address for a wallet.
 func (w *Wallet) NewAddress(account uint32) (btcutil.Address, error) {
-	chainClient, err := w.requireConnectedChainClient()
+	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return nil, err
 	}
@@ -1954,7 +1883,7 @@ func (w *Wallet) newAddress(addrmgrNs walletdb.ReadWriteBucket, account uint32) 
 
 // NewChangeAddress returns a new change address for a wallet.
 func (w *Wallet) NewChangeAddress(account uint32) (btcutil.Address, error) {
-	chainClient, err := w.requireConnectedChainClient()
+	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return nil, err
 	}
@@ -2082,17 +2011,6 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 	return amount, err
 }
 
-// A supplied transaction may spend external inputs. Both kinds of wallet
-// send must still own all selected credits when they are recorded. Only a
-// first full-node send can be cancelled on a definite rejection.
-type paymentOrigin uint8
-
-const (
-	suppliedPayment paymentOrigin = iota
-	spvSend
-	fullNodeSend
-)
-
 // SendOutputs creates and sends payment transactions. Coin selection is performed by the wallet, choosing inputs
 // largest first from the Taproot UTXOs of the given account. It returns the transaction upon success. Under SPV,
 // success means the payment is retained as pending, even if peers reject it. Rebroadcast that transaction by txid
@@ -2114,11 +2032,11 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 
 	// Create the transaction and persist it before broadcasting. Under SPV, pending transactions are rebroadcast
 	// explicitly by txid.
-	chainClient, err := w.requireConnectedChainClient()
+	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return nil, err
 	}
-	if chainClient.BackEnd() == "neutrino" {
+	{
 		// Fail an offline send before signing or exposing any transaction. Peers can disconnect after this
 		// check, so a later relay failure must still leave the stored payment pending.
 		progress, err := chainClient.SyncProgress()
@@ -2132,21 +2050,18 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 
 	// Reserve the selected inputs before another send can select them.
 	var ourAddrs []btcutil.Address
-	origin := spvSend
+
 	created, err := w.createTx(outputs, account, minconf, satPerKb, func(tx *txauthor.AuthoredTx) error {
-		if chainClient, err = w.requireConnectedChainClient(); err != nil {
+		if chainClient, err = w.requireChainClient(); err != nil {
 			return err
 		}
-		if chainClient.BackEnd() != "neutrino" {
-			origin = fullNodeSend
-		}
-		ourAddrs, err = w.recordTransaction(tx.Tx, origin)
+		ourAddrs, err = w.recordTransaction(tx.Tx, true)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := w.publishPayment(chainClient, created.Tx, ourAddrs, origin == fullNodeSend); err != nil {
+	if err := w.publishPayment(chainClient, created.Tx, ourAddrs); err != nil {
 		return nil, err
 	}
 	return created.Tx, nil
@@ -2155,20 +2070,20 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 // PublishTransaction records and relays a signed transaction supplied by a
 // caller. Its bytes may already have been broadcast elsewhere.
 func (w *Wallet) PublishTransaction(tx *wire.MsgTx) error {
-	client, err := w.requireConnectedChainClient()
+	client, err := w.requireChainClient()
 	if err != nil {
 		return err
 	}
-	addrs, err := w.recordTransaction(tx, suppliedPayment)
+	addrs, err := w.recordTransaction(tx, false)
 	if err != nil {
 		return err
 	}
-	return w.publishPayment(client, tx, addrs, false)
+	return w.publishPayment(client, tx, addrs)
 }
 
 // recordTransaction stores a local payment. Unlike a transaction received
 // from the backend, a local proposal cannot replace another pending spend.
-func (w *Wallet) recordTransaction(tx *wire.MsgTx, origin paymentOrigin) ([]btcutil.Address, error) {
+func (w *Wallet) recordTransaction(tx *wire.MsgTx, requireOwned bool) ([]btcutil.Address, error) {
 	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
 	if err != nil {
 		return nil, err
@@ -2186,7 +2101,7 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, origin paymentOrigin) ([]btcu
 	var addrs []btcutil.Address
 	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
 		ns := dbtx.ReadBucket(wtxmgrNamespaceKey)
-		if err := w.TxStore.CheckLocalSpend(ns, rec, origin != suppliedPayment); err != nil {
+		if err := w.TxStore.CheckLocalSpend(ns, rec, requireOwned); err != nil {
 			return err
 		}
 		var err error
@@ -2196,12 +2111,10 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, origin paymentOrigin) ([]btcu
 	if err != nil {
 		return nil, err
 	}
-	if origin == fullNodeSend {
-		if w.submitting == nil {
-			w.submitting = make(map[chainhash.Hash]bool)
-		}
-		w.submitting[rec.Hash] = true
+	if w.submitting == nil {
+		w.submitting = make(map[chainhash.Hash]bool)
 	}
+	w.submitting[rec.Hash] = true
 	return addrs, nil
 }
 
@@ -2220,54 +2133,24 @@ func duplicateReply(err error) bool {
 	return errors.Is(err, chain.ErrTxAlreadyInMempool) || errors.Is(err, chain.ErrTxAlreadyConfirmed)
 }
 
-func (w *Wallet) publishPayment(client chain.Interface, tx *wire.MsgTx, addrs []btcutil.Address, firstAttempt bool) error {
+func (w *Wallet) publishPayment(client chain.Interface, tx *wire.MsgTx, addrs []btcutil.Address) error {
 	id := tx.TxHash()
-	if firstAttempt {
-		defer func() {
-			w.pendingMu.Lock()
-			delete(w.submitting, id)
-			w.pendingMu.Unlock()
-		}()
-	}
+	defer w.finishSubmission(id)
 	if err := client.NotifyReceived(addrs); err != nil {
-		if firstAttempt {
-			return w.cancelSubmission(id, err)
-		}
 		log.Warnf("Unable to watch pending transaction %v: %v", id, err)
 	}
-	_, err := client.SendRawTransaction(tx)
-	if err == nil || (client.BackEnd() != "neutrino" && duplicateReply(err)) {
-		return nil
+	if err := relayTransaction(client, tx); err != nil {
+		log.Warnf("Retaining pending transaction %v after broadcast: %q", id, err)
 	}
-	// Only a definite rejection of our first pearld attempt establishes
-	// failure. SPV relay results and lost replies leave the payment pending.
-	var nodeErr *btcjson.RPCError
-	if client.BackEnd() != "neutrino" && errors.As(err, &nodeErr) {
-		if firstAttempt {
-			return w.cancelSubmission(id, err)
-		}
-		return err
-	}
-	log.Warnf("Retaining pending transaction %v after broadcast: %q", id, err)
 	return nil
 }
 
-// Report a failed send only after its reservation is gone. A concurrent
-// confirmation or a failed database update must not invite a second payment.
-func (w *Wallet) cancelSubmission(id chainhash.Hash, cause error) error {
-	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
-		details, err := w.pendingTxDetails(ns, id)
-		if err != nil {
-			return err
-		}
-		return w.TxStore.RemoveUnminedTx(ns, &details.TxRecord)
-	})
-	if err != nil && !errors.Is(err, ErrNoTx) {
-		log.Warnf("Retaining transaction %v after %v: %v", id, cause, err)
-		return nil
+func (w *Wallet) finishSubmission(ids ...chainhash.Hash) {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	for _, id := range ids {
+		delete(w.submitting, id)
 	}
-	return cause
 }
 
 // ChainParams returns the network parameters for the blockchain the wallet

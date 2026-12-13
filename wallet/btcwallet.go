@@ -150,12 +150,8 @@ func startChain(w *wallet.Wallet, netDir string) (func(), error) {
 		stop()
 		return nil, err
 	}
-	w.SynchronizeRPC(client)
-	return func() {
-		client.Stop()
-		client.WaitForShutdown()
-		stop()
-	}, nil
+	w.Synchronize(client)
+	return stop, nil
 }
 
 // newSPVChainClient opens neutrino.db in netDir and creates the SPV chain service on it.  It returns a chain client

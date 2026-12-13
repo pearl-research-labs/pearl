@@ -97,16 +97,21 @@ func (w *Wallet) RemoveTransaction(txHash chainhash.Hash) ([]chainhash.Hash, err
 // failure does. It sends through the backend directly to report this attempt's relay result while retaining the
 // existing record. Dropping a pending spend is the user's call via RemoveTransaction.
 func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash) ([]chainhash.Hash, error) {
-	chainClient, err := w.requireConnectedChainClient()
+	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return nil, err
 	}
 
-	toAnnounce, err := w.paymentsToRelay(&txHash)
+	toAnnounce, err := w.paymentsToRelay(txHash)
 	if err != nil {
 		return nil, err
 	}
 
+	defer func() {
+		for _, tx := range toAnnounce {
+			w.finishSubmission(tx.TxHash())
+		}
+	}()
 	announced := make([]chainhash.Hash, 0, len(toAnnounce))
 	for i, tx := range toAnnounce {
 		err := relayTransaction(chainClient, tx)
@@ -122,18 +127,15 @@ func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash) ([]chainhash.Hash
 	return announced, nil
 }
 
-// paymentsToRelay selects a pending payment and its ancestors, or all
-// payments for a rescan. The snapshot excludes unfinished pearld sends.
-func (w *Wallet) paymentsToRelay(id *chainhash.Hash) ([]*wire.MsgTx, error) {
+// paymentsToRelay reserves only the reviewed payment and its pending ancestors.
+func (w *Wallet) paymentsToRelay(id chainhash.Hash) ([]*wire.MsgTx, error) {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
 	var txs []*wire.MsgTx
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(wtxmgrNamespaceKey)
-		if id != nil {
-			if _, err := w.pendingTxDetails(ns, *id); err != nil {
-				return err
-			}
+		if _, err := w.pendingTxDetails(ns, id); err != nil {
+			return err
 		}
 		var err error
 		txs, err = w.TxStore.UnminedTxs(ns)
@@ -142,15 +144,17 @@ func (w *Wallet) paymentsToRelay(id *chainhash.Hash) ([]*wire.MsgTx, error) {
 	if err != nil {
 		return nil, err
 	}
-	if id != nil {
-		txs = unminedAncestry(*id, txs)
-		for _, tx := range txs {
-			if w.submitting[tx.TxHash()] {
-				return nil, errSubmitting
-			}
+	txs = unminedAncestry(id, txs)
+	for _, tx := range txs {
+		if w.submitting[tx.TxHash()] {
+			return nil, errSubmitting
 		}
-	} else {
-		txs = slices.DeleteFunc(txs, func(tx *wire.MsgTx) bool { return w.submitting[tx.TxHash()] })
+	}
+	if w.submitting == nil {
+		w.submitting = make(map[chainhash.Hash]bool)
+	}
+	for _, tx := range txs {
+		w.submitting[tx.TxHash()] = true
 	}
 	return txs, nil
 }

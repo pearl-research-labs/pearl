@@ -10,7 +10,7 @@ import (
 
 func TestLocalProposalCannotReplacePendingChain(t *testing.T) {
 	w := testWallet(t)
-	c := &scriptedChainClient{backEnd: "pearld"}
+	c := &scriptedChainClient{}
 	w.chainClient = c
 	funding := fundWallet(t, w, 100_000)
 	proposal, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 40_000)}, 0, 1, 1000, nil)
@@ -29,10 +29,10 @@ func TestLocalProposalCannotReplacePendingChain(t *testing.T) {
 	require.False(t, hasOutPoint(spendable, funding))
 }
 
-func TestFullNodeFirstAttemptIsPrivate(t *testing.T) {
+func TestPendingSubmissionIsReserved(t *testing.T) {
 	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
-	c := &scriptedChainClient{backEnd: "pearld"}
+	c := &scriptedChainClient{}
 	w.chainClient = c
 	c.send = func(tx *wire.MsgTx) error {
 		_, err := w.RebroadcastTransaction(tx.TxHash())
@@ -45,13 +45,13 @@ func TestFullNodeFirstAttemptIsPrivate(t *testing.T) {
 		_, err = w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 0, 1000)
 		require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
 		require.Equal(t, before, internalKeyCount(t, w))
-		return pearldDoubleSpend
+		return spvInvalid(t)
 	}
 	_, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
-	require.ErrorIs(t, err, pearldDoubleSpend)
+	require.NoError(t, err)
 	pending, spendable := walletTxState(t, w)
-	require.Empty(t, pending)
-	require.True(t, hasOutPoint(spendable, funding))
+	require.Len(t, pending, 1)
+	require.False(t, hasOutPoint(spendable, funding))
 }
 
 func TestSendRequiresRecipient(t *testing.T) {
@@ -65,13 +65,13 @@ func TestSendRequiresRecipient(t *testing.T) {
 
 func TestParentRemovedDuringSigning(t *testing.T) {
 	w := testWallet(t)
-	w.chainClient = &scriptedChainClient{backEnd: "pearld"}
+	w.chainClient = &scriptedChainClient{}
 	funding := fundWallet(t, w, 100_000)
 	parent := sendTo(t, w, 50_000, 1)
 	_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 0, 1000, func(tx *txauthor.AuthoredTx) error {
 		_, err := w.RemoveTransaction(parent.TxHash())
 		require.NoError(t, err)
-		_, err = w.recordTransaction(tx.Tx, fullNodeSend)
+		_, err = w.recordTransaction(tx.Tx, true)
 		return err
 	})
 	require.ErrorContains(t, err, "no longer available")

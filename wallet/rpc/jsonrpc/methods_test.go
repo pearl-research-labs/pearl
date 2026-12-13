@@ -5,21 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/http"
-	"net/http/httptest"
+
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/btcsuite/websocket"
 	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
-	"github.com/pearl-research-labs/pearl/node/rpcclient"
+
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/spv/pushtx"
@@ -156,73 +154,13 @@ func TestMakeOutputsNetworkCheck(t *testing.T) {
 	}
 }
 
-// TestLazyApplyHandlerUnhandledMethod pins what happens to a method without a handler: a wallet method is answered
-// with Method not found whatever the chain backend, and any other method is left to the chain RPC passthrough.
-func TestLazyApplyHandlerUnhandledMethod(t *testing.T) {
-	chainInactive := &btcjson.RPCError{Code: -1, Message: "Chain RPC is inactive"}
-
-	backends := []struct {
-		name        string
-		chainClient chain.Interface
-		forwards    bool
-	}{
-		{name: "no chain client", chainClient: nil},
-		{name: "spv", chainClient: &chain.NeutrinoClient{}},
-		// A zero RPCClient panics when a request is forwarded to it.
-		{name: "chain rpc", chainClient: &chain.RPCClient{}, forwards: true},
-	}
-
-	tests := []struct {
-		name       string
-		method     string
-		walletOnly bool
-	}{
-		{name: "wallet method", method: "importprivkey", walletOnly: true},
-		{name: "wallet websocket method", method: "exportwatchingwallet", walletOnly: true},
-		{name: "backupwallet", method: "backupwallet", walletOnly: true},
-		{name: "dumpwallet", method: "dumpwallet", walletOnly: true},
-		{name: "encryptwallet", method: "encryptwallet", walletOnly: true},
-		{name: "getwalletinfo", method: "getwalletinfo", walletOnly: true},
-		{name: "importwallet", method: "importwallet", walletOnly: true},
-		{name: "keypoolrefill", method: "keypoolrefill", walletOnly: true},
-		{name: "listaddressgroupings", method: "listaddressgroupings", walletOnly: true},
-		{name: "move", method: "move", walletOnly: true},
-		{name: "setaccount", method: "setaccount", walletOnly: true},
-		{name: "settxfee", method: "settxfee", walletOnly: true},
-		{name: "signrawtransaction", method: "signrawtransaction", walletOnly: true},
-		{name: "chain method", method: "getblockhash"},
-		// btcjson registers estimatefee as a wallet method, but pearld answers it.
-		{name: "fee estimate method", method: "estimatefee"},
-		{name: "unregistered method", method: "nosuchmethod"},
-	}
-
-	for _, tt := range tests {
-		for _, backend := range backends {
-			if backend.forwards && !tt.walletOnly {
-				continue
-			}
-
-			t.Run(tt.name+"/"+backend.name, func(t *testing.T) {
-				require.NotContains(t, rpcHandlers, tt.method)
-
-				wantErr := chainInactive
-				if tt.walletOnly {
-					wantErr = btcjson.ErrRPCMethodNotFound
-				}
-
-				request := &btcjson.Request{Jsonrpc: btcjson.RpcVersion1, Method: tt.method, ID: 1}
-				resp, rpcErr := lazyApplyHandler(request, nil, backend.chainClient)()
-				require.Nil(t, resp)
-				require.Equal(t, wantErr, rpcErr)
-			})
-		}
+func TestNoNodePassthrough(t *testing.T) {
+	for _, method := range []string{"getrawmempool", "sendrawtransaction", "estimatefee", "notamethod"} {
+		_, err := lazyApplyHandler(&btcjson.Request{Method: method}, nil)()
+		require.Equal(t, btcjson.ErrRPCMethodNotFound, err)
 	}
 }
 
-// TestRemovedReceivedMethods pins that getunconfirmedbalance, getreceivedbyaccount, listreceivedbyaccount and
-// listreceivedbyaddress are answered with Method not found with every chain backend, and are not forwarded to pearld,
-// which would answer through the unconnected pearld client with a different error. help neither lists nor describes
-// them.
 func TestRemovedReceivedMethods(t *testing.T) {
 	removed := []struct {
 		method string
@@ -239,7 +177,6 @@ func TestRemovedReceivedMethods(t *testing.T) {
 	}{
 		{"no chain client", func(*testing.T) chain.Interface { return nil }},
 		{"spv", func(*testing.T) chain.Interface { return &chain.NeutrinoClient{} }},
-		{"chain rpc", func(t *testing.T) chain.Interface { return unconnectedRPCClient(t) }},
 	}
 
 	_, requestUsages := wantHelp(t)
@@ -254,7 +191,6 @@ func TestRemovedReceivedMethods(t *testing.T) {
 			w := newChainTestWallet(t, &chaincfg.SimNetParams, backend.chainClient(t))
 			for _, r := range removed {
 				require.NotContains(t, rpcHandlers, r.method)
-				require.True(t, isWalletOnlyMethod(r.method), r.method)
 				require.False(t, usages[r.method], r.method)
 
 				resp, rpcErr := callHandler(t, w, r.method, r.params...)
@@ -323,47 +259,9 @@ func newChainTestWalletDB(t *testing.T, params *chaincfg.Params, chainClient cha
 	require.NoError(t, err)
 
 	if chainClient != nil {
-		w.SynchronizeRPC(chainClient)
+		w.Synchronize(chainClient)
 	}
 	return w, db
-}
-
-// unconnectedRPCClient returns a pearld chain client that was never connected, so every request through it fails
-// with rpcclient.ErrClientNotConnected.
-func unconnectedRPCClient(t *testing.T) *chain.RPCClient {
-	t.Helper()
-	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, "127.0.0.1:1", "user", "pass", nil, true)
-	require.NoError(t, err)
-	return client
-}
-
-// disconnectedRPCClient returns a pearld chain client that connected to a websocket server which has since gone
-// away. Such a client queues requests until it reconnects, so a request made through it never returns here.
-func disconnectedRPCClient(t *testing.T) *chain.RPCClient {
-	t.Helper()
-
-	upgrader := websocket.Upgrader{}
-	conns := make(chan *websocket.Conn, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err == nil {
-			conns <- conn
-		}
-	}))
-
-	host := strings.TrimPrefix(server.URL, "http://")
-	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true)
-	require.NoError(t, err)
-	require.NoError(t, client.Connect(1))
-	t.Cleanup(client.Stop)
-
-	// Stop listening before dropping the connection, so the client cannot reconnect.
-	conn := <-conns
-	server.Close()
-	require.NoError(t, conn.Close())
-	require.Eventually(t, client.Disconnected, 10*time.Second, time.Millisecond)
-
-	return client
 }
 
 // callHandler dispatches method through lazyApplyHandler the way the server does once the wallet holds its chain
@@ -374,7 +272,7 @@ func callHandler(t *testing.T, w *wallet.Wallet, method string,
 	t.Helper()
 	request, err := btcjson.NewRequest(btcjson.RpcVersion1, 1, method, params)
 	require.NoError(t, err)
-	return lazyApplyHandler(request, w, w.ChainClient())()
+	return lazyApplyHandler(request, w)()
 }
 
 // TestGetInfoWithoutChainRPC pins that getinfo answers from the wallet when it has no pearld chain client, leaving
@@ -419,16 +317,6 @@ func TestGetInfoWithoutChainRPC(t *testing.T) {
 	}
 }
 
-// TestGetInfoChainRPCError pins that getinfo with a pearld chain client still returns the node's getinfo error.
-func TestGetInfoChainRPCError(t *testing.T) {
-	w := newChainTestWallet(t, &chaincfg.SimNetParams, unconnectedRPCClient(t))
-
-	resp, rpcErr := callHandler(t, w, "getinfo")
-	require.Nil(t, resp)
-	require.Equal(t, &btcjson.RPCError{Code: btcjson.ErrRPCWallet, Message: rpcclient.ErrClientNotConnected.Error()},
-		rpcErr)
-}
-
 // TestListSinceBlockWithAnyChainClient pins that listsinceblock answers from the wallet's stored block hashes with
 // every chain backend, and that a pearld client which cannot answer only turns a block the wallet does not store into
 // Block not found.
@@ -439,7 +327,6 @@ func TestListSinceBlockWithAnyChainClient(t *testing.T) {
 	}{
 		{"no chain client", func(*testing.T) chain.Interface { return nil }},
 		{"spv", func(*testing.T) chain.Interface { return &chain.NeutrinoClient{CS: &olderBlocksChainService{}} }},
-		{"chain rpc", func(t *testing.T) chain.Interface { return unconnectedRPCClient(t) }},
 	}
 	want := btcjson.ListSinceBlockResult{
 		Transactions: []btcjson.ListTransactionsResult{},
@@ -474,7 +361,6 @@ func TestSendFromWithAnyChainClient(t *testing.T) {
 	}{
 		{"no chain client", func(*testing.T) chain.Interface { return nil }},
 		{"spv", func(*testing.T) chain.Interface { return &chain.NeutrinoClient{} }},
-		{"chain rpc", func(t *testing.T) chain.Interface { return unconnectedRPCClient(t) }},
 	}
 
 	for _, backend := range backends {
@@ -510,95 +396,6 @@ func TestSendFromWithAnyChainClient(t *testing.T) {
 		resp, rpcErr = callHandler(t, w, "sendmany", defaultAccountName, map[string]float64{addr.EncodeAddress(): 1}, 0)
 		require.Nil(t, resp)
 		require.Equal(t, want, rpcErr)
-	})
-}
-
-// TestDisconnectedChainRPC pins that a request which needs pearld is answered at once while the pearld connection is
-// down, the way it is answered with no chain client, instead of waiting for the connection to come back.
-func TestDisconnectedChainRPC(t *testing.T) {
-	w := newChainTestWallet(t, &chaincfg.SimNetParams, disconnectedRPCClient(t))
-
-	chainInactive := &btcjson.RPCError{Code: -1, Message: "Chain RPC is inactive"}
-	notConnected := "wallet is not connected to a chain backend"
-	_, pubKey := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
-	addr, err := createTaprootAddress(pubKey, &chaincfg.SimNetParams)
-	require.NoError(t, err)
-
-	// answer runs the request and fails the test if it is still waiting after the timeout.
-	type result struct {
-		resp   interface{}
-		rpcErr *btcjson.RPCError
-	}
-	answer := func(t *testing.T, method string, params ...interface{}) (interface{}, *btcjson.RPCError) {
-		t.Helper()
-		done := make(chan result, 1)
-		go func() {
-			resp, rpcErr := callHandler(t, w, method, params...)
-			done <- result{resp, rpcErr}
-		}()
-		select {
-		case r := <-done:
-			return r.resp, r.rpcErr
-		case <-time.After(10 * time.Second):
-			require.FailNowf(t, "no answer", "%s is still waiting for pearld", method)
-			return nil, nil
-		}
-	}
-
-	t.Run("getinfo", func(t *testing.T) {
-		resp, rpcErr := answer(t, "getinfo")
-		require.Nil(t, rpcErr)
-		require.Equal(t, &btcjson.InfoWalletResult{
-			WalletVersion: 1,
-			Blocks:        7,
-			PaytxFee:      float64(txrules.DefaultRelayFeePerKb),
-		}, resp)
-	})
-
-	t.Run("help", func(t *testing.T) {
-		_, usages := wantHelp(t)
-		resp, rpcErr := answer(t, "help")
-		require.Nil(t, rpcErr)
-		require.Equal(t, usages, resp)
-	})
-
-	t.Run("listsinceblock", func(t *testing.T) {
-		resp, rpcErr := answer(t, "listsinceblock")
-		require.Nil(t, rpcErr)
-		require.Equal(t, btcjson.ListSinceBlockResult{
-			Transactions: []btcjson.ListTransactionsResult{},
-			LastBlock:    chainhash.Hash{7}.String(),
-		}, resp)
-
-		resp, rpcErr = answer(t, "listsinceblock", chainhash.Hash{6}.String())
-		require.Nil(t, resp)
-		require.Equal(t, errBlockNotFound, rpcErr)
-	})
-
-	t.Run("passthrough", func(t *testing.T) {
-		resp, rpcErr := answer(t, "getblockhash", 1)
-		require.Nil(t, resp)
-		require.Equal(t, chainInactive, rpcErr)
-	})
-
-	t.Run("getnewaddress", func(t *testing.T) {
-		resp, rpcErr := answer(t, "getnewaddress")
-		require.Nil(t, resp)
-		require.NotNil(t, rpcErr)
-		require.Contains(t, rpcErr.Message, notConnected)
-	})
-
-	t.Run("sendmany", func(t *testing.T) {
-		resp, rpcErr := answer(t, "sendmany", defaultAccountName, map[string]float64{addr.EncodeAddress(): 1}, 0)
-		require.Nil(t, resp)
-		require.Equal(t, &btcjson.RPCError{Code: btcjson.ErrRPCInternal.Code, Message: notConnected}, rpcErr)
-	})
-
-	t.Run("rebroadcasttransaction", func(t *testing.T) {
-		resp, rpcErr := answer(t, "rebroadcasttransaction", chainhash.Hash{1}.String())
-		require.Nil(t, resp)
-		require.NotNil(t, rpcErr)
-		require.Contains(t, rpcErr.Message, notConnected)
 	})
 }
 

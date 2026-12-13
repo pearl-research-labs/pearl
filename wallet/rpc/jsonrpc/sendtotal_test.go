@@ -25,7 +25,9 @@ func (c *idleChainClient) Stop() {}
 
 func (c *idleChainClient) WaitForShutdown() {}
 
-func (c *idleChainClient) BackEnd() string { return "pearld" }
+func (c *idleChainClient) SyncProgress() (*chain.SyncProgress, error) {
+	return &chain.SyncProgress{Connections: 1}, nil
+}
 
 // TestSendManyTotalAboveSupply checks that sendmany answers a request whose amounts together exceed the money supply
 // as an invalid parameter, as it does a negative amount, and one whose amounts total the supply as insufficient funds.

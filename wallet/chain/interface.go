@@ -1,7 +1,6 @@
 package chain
 
 import (
-	"context"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
@@ -9,11 +8,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
-
-// isCurrentDelta is the delta duration we'll use from the present time to
-// determine if a backend is considered "current", i.e. synced to the tip of
-// the chain.
-const isCurrentDelta = 2 * time.Hour
 
 // SyncProgress contains SPV chain backend sync state.
 type SyncProgress struct {
@@ -23,15 +17,11 @@ type SyncProgress struct {
 	Connections        int32
 }
 
-// Interface allows more than one backing blockchain source, such as a
-// pearld RPC chain server, or an SPV library, as long as we write a driver for
-// it.
+// Interface is the chain access required by a wallet.
 type Interface interface {
-	Start(ctx context.Context) error
 	Stop()
 	WaitForShutdown()
 	GetBestBlock() (*chainhash.Hash, int32, error)
-	GetBlock(*chainhash.Hash) (*wire.MsgBlock, error)
 	GetBlockHash(int64) (*chainhash.Hash, error)
 	GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader, error)
 	GetBlockHeight(*chainhash.Hash) (int32, error)
@@ -42,7 +32,6 @@ type Interface interface {
 	NotifyReceived([]btcutil.Address) error
 	NotifyBlocks() error
 	Notifications() <-chan interface{}
-	BackEnd() string
 	SyncProgress() (*SyncProgress, error)
 }
 
@@ -85,13 +74,6 @@ type (
 	// BlockDisconnected is a notifcation that the block described by the
 	// BlockStamp was reorganized out of the best chain.
 	BlockDisconnected wtxmgr.BlockMeta
-
-	// RelevantTx is a notification for a transaction which spends wallet
-	// inputs or pays to a watched address.
-	RelevantTx struct {
-		TxRecord *wtxmgr.TxRecord
-		Block    *wtxmgr.BlockMeta // nil if unmined
-	}
 
 	// RescanProgress is a notification describing the current status
 	// of an in-progress rescan.

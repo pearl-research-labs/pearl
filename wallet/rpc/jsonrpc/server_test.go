@@ -252,7 +252,7 @@ func TestPostRequests(t *testing.T) {
 			auth:   basicAuth("user", "pass"),
 			body:   `{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[0]}`,
 			status: http.StatusOK,
-			reply:  `{"jsonrpc":"1.0","result":null,"error":{"code":-1,"message":"Chain RPC is inactive"},"id":1}`,
+			reply:  `{"jsonrpc":"1.0","result":null,"error":{"code":-32601,"message":"Method not found"},"id":1}`,
 		},
 		{
 			// authenticate is dropped: the handler writes nothing.

@@ -78,7 +78,7 @@ func TestV115ListSinceBlock(t *testing.T) {
 		t.Run(backend.name, func(t *testing.T) {
 			w := openV115Wallet(t)
 			if backend.chainClient != nil {
-				w.SynchronizeRPC(backend.chainClient)
+				w.Synchronize(backend.chainClient)
 			}
 
 			all := callListSinceBlock(t, w)
@@ -322,7 +322,7 @@ func TestV115ListSinceBlockZeroHash(t *testing.T) {
 			hashes:  map[int64]chainhash.Hash{113: *hash113, 114: *hash114},
 		}
 		w := openV115WalletWithZeroHash(t)
-		w.SynchronizeRPC(&chain.NeutrinoClient{CS: service})
+		w.Synchronize(&chain.NeutrinoClient{CS: service})
 
 		all := callListSinceBlock(t, w)
 		require.Len(t, all.Transactions, 128)
@@ -387,7 +387,7 @@ func (c *notifyingChainClient) GetBlockHash(int64) (*chainhash.Hash, error) {
 func TestV115ListSinceBlockAfterReorg(t *testing.T) {
 	w := openV115Wallet(t)
 	client := &notifyingChainClient{ntfns: make(chan interface{})}
-	w.SynchronizeRPC(client)
+	w.Synchronize(client)
 	w.SetChainSynced(true)
 
 	tip, err := chainhash.NewHashFromStr(v115Hash114)

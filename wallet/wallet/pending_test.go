@@ -181,55 +181,36 @@ func TestUnminedAncestry(t *testing.T) {
 func TestRebroadcastTransactionBackendErrors(t *testing.T) {
 	tests := []struct {
 		name          string
-		backEnd       string
 		reply         func(*testing.T) error
 		wantAnnounced bool
 	}{
 		{
-			name: "pearld in mempool", backEnd: "pearld", wantAnnounced: true,
-			reply: func(t *testing.T) error { return pearldSendError(t, pearldInMempool) },
-		},
-		{
-			name: "pearld already confirmed", backEnd: "pearld", wantAnnounced: true,
-			reply: func(t *testing.T) error { return pearldSendError(t, pearldConfirmed) },
-		},
-		{
-			// This assertion does not say the transaction is confirmed, so it is not announced.
-			name: "pearld database assertion", backEnd: "pearld",
-			reply: func(t *testing.T) error { return pearldSendError(t, pearldDatabaseAssertion) },
-		},
-		{
-			name: "pearld double spend", backEnd: "pearld",
-			reply: func(t *testing.T) error { return pearldSendError(t, pearldDoubleSpend) },
-		},
-		{
-			name: "spv in mempool", backEnd: "neutrino", wantAnnounced: true,
+			name: "spv in mempool", wantAnnounced: true,
 			reply: func(t *testing.T) error {
 				return spvPeerReject(t, wire.RejectDuplicate, "already have transaction in mempool")
 			},
 		},
 		{
-			name: "spv already confirmed", backEnd: "neutrino", wantAnnounced: true,
+			name: "spv already confirmed", wantAnnounced: true,
 			reply: func(t *testing.T) error {
 				return spvPeerReject(t, wire.RejectDuplicate, "transaction already exists in blockchain")
 			},
 		},
 		{
 			// This assertion does not say the transaction is confirmed, so it is not announced.
-			name: "spv database assertion", backEnd: "neutrino",
+			name: "spv database assertion",
 			reply: func(t *testing.T) error {
 				return spvPeerReject(t, wire.RejectInvalid,
 					"rejected: assertion failed: database contains entry for spent tx output")
 			},
 		},
-		{name: "spv invalid", backEnd: "neutrino", reply: spvInvalid},
-		{name: "spv not relayed", backEnd: "neutrino", reply: spvNotRelayed},
+		{name: "spv invalid", reply: spvInvalid},
+		{name: "spv not relayed", reply: spvNotRelayed},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pc := newPendingChain(t)
 			reply := tt.reply(t)
-			pc.client.backEnd = tt.backEnd
 			pc.client.send = func(*wire.MsgTx) error { return reply }
 
 			announced, err := pc.w.RebroadcastTransaction(pc.parent.TxHash())
