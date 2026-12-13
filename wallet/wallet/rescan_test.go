@@ -502,6 +502,26 @@ func TestSyncRetriesAfterRescanError(t *testing.T) {
 	assert.Empty(t, c.rescans)
 }
 
+func TestRetryResumesFirstSync(t *testing.T) {
+	w := testWalletWithParams(t, &chaincfg.SimNetParams)
+	t.Cleanup(func() {
+		w.Stop()
+		waitForShutdown(t, w)
+	})
+	w.chainClient = nil
+	w.recoveryWindow = 0
+	c := newRescanChainClient(w.ChainParams())
+	w.Synchronize(c)
+	c.notify(t, chain.ClientConnected{})
+	first := receive(t, c.rescans, "first rescan")
+	require.Greater(t, c.heights[first.start], int32(1))
+	c.rescanResults <- errRescanTest
+	retry := receive(t, c.rescans, "retry from persisted birthday checkpoint")
+	require.Equal(t, first.start, retry.start)
+	c.rescanResults <- nil
+	c.barrier(t)
+}
+
 // TestQuitDuringRescan closes the wallet's quit channel while a rescan request is in flight, without stopping the
 // chain client. The request is not abandoned: shutdown completes once it returns, and the failed sync is not retried
 // but ends the notification loop with ErrWalletShuttingDown.

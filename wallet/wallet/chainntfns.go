@@ -32,50 +32,27 @@ func (w *Wallet) handleChainNotifications() {
 		return
 	}
 
-	waitForSync := func(birthdayBlock *waddrmgr.BlockStamp) error {
-		// We start with a retry delay of 0 to execute the first attempt
-		// immediately.
-		var retryDelay time.Duration
-		for {
-			select {
-			case <-time.After(retryDelay):
-				// Set the delay to the configured value in case
-				// we actually need to re-try.
-				retryDelay = w.syncRetryInterval
-
-				err = w.syncWithChain(birthdayBlock)
-				if err != nil {
-					if w.ShuttingDown() {
-						return ErrWalletShuttingDown
-					}
-
-					log.Errorf("Unable to synchronize wallet to chain, trying again in %s: %v",
-						w.syncRetryInterval, err)
-
-					continue
-				}
-
+	// A failed attempt may already have committed the birthday block and
+	// several recovery batches. Resume from the database on every retry.
+	resync := func() error {
+		w.SetChainSynced(false)
+		store := &walletBirthdayStore{db: w.db, manager: w.Manager}
+		for !w.ShuttingDown() {
+			birthday, err := birthdaySanityCheck(chainClient, store)
+			if err == nil || waddrmgr.IsError(err, waddrmgr.ErrBirthdayBlockNotSet) {
+				err = w.syncWithChain(birthday)
+			}
+			if err == nil {
 				return nil
-
+			}
+			log.Errorf("Unable to synchronize wallet, retrying in %s: %v", w.syncRetryInterval, err)
+			select {
+			case <-time.After(w.syncRetryInterval):
 			case <-w.quitChan():
 				return ErrWalletShuttingDown
 			}
 		}
-	}
-
-	// resync checks the birthday block, so that the sync does not miss relevant events, and then syncs with the backend.
-	resync := func() error {
-		w.SetChainSynced(false)
-		birthdayStore := &walletBirthdayStore{
-			db:      w.db,
-			manager: w.Manager,
-		}
-		birthdayBlock, err := birthdaySanityCheck(chainClient, birthdayStore)
-		if err != nil && !waddrmgr.IsError(err, waddrmgr.ErrBirthdayBlockNotSet) {
-			log.Errorf("Unable to sanity check wallet birthday block: %v", err)
-		}
-
-		return waitForSync(birthdayBlock)
+		return ErrWalletShuttingDown
 	}
 
 	for {
