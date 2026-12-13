@@ -157,9 +157,20 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 
 	err = chainClient.Rescan(&startStamp.Hash, addrs, outpoints)
 	if err != nil {
-		log.Errorf("Rescan for %d addrs, %d outpoints failed: %v", len(addrs), len(outpoints), err)
+		return fmt.Errorf("rescan for %d addresses and %d outpoints: %w", len(addrs), len(outpoints), err)
 	}
-	return err
+	// A block arriving during watch installation still belongs to
+	// discovery. Retry before consuming any live notifications.
+	if w.recoveryWindow > 0 {
+		best, _, err := chainClient.GetBestBlock()
+		if err != nil {
+			return err
+		}
+		if *best != startStamp.Hash {
+			return wtxmgr.ErrBlockReplaced
+		}
+	}
+	return nil
 }
 
 // rollbackToChain compares the blocks the wallet has previously seen against

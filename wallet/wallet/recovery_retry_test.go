@@ -60,6 +60,24 @@ func (c *filterScriptChainClient) FilterBlocks(req *chain.FilterBlocksRequest) (
 	return c.filter(call, req)
 }
 
+func TestRecoveryFollowsAdvancingTip(t *testing.T) {
+	w := testWallet(t)
+	tip := w.SyncedTo()
+	client := &filterScriptChainClient{prev: tip.Hash, tip: tip.Height + 1}
+	client.filter = func(call int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+		require.Len(t, req.Blocks, 1)
+		require.Equal(t, client.tip, req.Blocks[0].Height)
+		require.NotEmpty(t, req.Scripts)
+		if call == 0 {
+			client.tip++
+		}
+		return nil, nil
+	}
+	require.NoError(t, w.recovery(client, &tip))
+	require.Equal(t, 2, client.calls)
+	require.Equal(t, client.tip, w.SyncedTo().Height)
+}
+
 // TestRecoveryRetryAfterFailedBatch runs a recovery whose batch finds an external address and then fails, then runs
 // it again, as the sync retry does in the same process. The retry must store the found address and the addresses
 // before it.

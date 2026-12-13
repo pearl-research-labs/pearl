@@ -274,6 +274,17 @@ func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp)
 		}
 		log.Infof("Recovered blocks %d-%d", stamps[0].Height, stamp.Height)
 		stamps, blocks = stamps[:0], blocks[:0]
+		// Keep the same account lookahead through blocks mined during
+		// discovery. The live scan only watches stored addresses.
+		if prev.Height == best {
+			_, best, err = client.GetBestBlock()
+			if err != nil {
+				return err
+			}
+			if best < prev.Height {
+				return wtxmgr.ErrBlockReplaced
+			}
+		}
 	}
 	return nil
 }
