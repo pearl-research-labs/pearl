@@ -38,7 +38,7 @@ func requireSameAddr(t *testing.T, ma ManagedAddress, account, branch, index uin
 	require.Equal(t, wantAcctAddr(t, account, branch, index).String(), ma.Address().String())
 	require.Equal(t, branch == InternalBranch, ma.Internal())
 	require.Equal(t, account, ma.InternalAccount())
-	require.True(t, wantAcctPubKey(t, account, branch, index).IsEqual(ma.PubKey()))
+	require.True(t, wantAcctPubKey(t, account, branch, index).IsEqual(ma.(ManagedTaprootAddress).PubKey()))
 	_, path := ma.DerivationInfo()
 	require.Equal(t, [3]uint32{account, branch, index}, [3]uint32{path.InternalAccount, path.Branch, path.Index})
 }

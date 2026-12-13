@@ -115,11 +115,6 @@ var FastScryptOptions = ScryptOptions{
 	P: 1,
 }
 
-// addrKey is the key under which a scoped manager caches a managed address: the
-// script address of the address, which for a pay-to-taproot address is its
-// witness program.
-type addrKey string
-
 // accountInfo houses the current state of the internal and external branches
 // of an account along with the extended keys needed to derive new keys.  It
 // also handles locking by keeping an encrypted version of the serialized
@@ -329,10 +324,8 @@ func errScopeNotFound(scope KeyScope) error {
 	return managerError(ErrScopeNotFound, str, nil)
 }
 
-// Address returns a managed address given the passed address if it is known to
-// the address manager. A managed address differs from the passed address in
-// that it also potentially contains extra information needed to sign
-// transactions such as the associated private key.
+// Address returns the matching wallet address. Propagate database and
+// derivation errors so block processing cannot silently skip a payment.
 func (m *Manager) Address(ns walletdb.ReadBucket,
 	address btcutil.Address) (ManagedAddress, error) {
 
@@ -340,15 +333,13 @@ func (m *Manager) Address(ns walletdb.ReadBucket,
 	defer m.mtx.RUnlock()
 
 	addr, err := m.scopedManager.Address(ns, address)
-	if err != nil {
+	if IsError(err, ErrAddressNotFound) {
 		return nil, errAddressNotFound(address)
 	}
-
-	return addr, nil
+	return addr, err
 }
 
-// errAddressNotFound returns the error for an address the scoped manager does not know. Every lookup error of the
-// scoped manager is reported this way.
+// errAddressNotFound identifies the address the wallet does not know.
 func errAddressNotFound(address btcutil.Address) error {
 	str := fmt.Sprintf("unable to find key for addr %v", address)
 	return managerError(ErrAddressNotFound, str, nil)
@@ -358,12 +349,11 @@ func errAddressNotFound(address btcutil.Address) error {
 func (m *Manager) MarkUsed(ns walletdb.ReadWriteBucket, address btcutil.Address) error {
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
-
-	if _, err := m.scopedManager.Address(ns, address); err != nil {
+	err := m.scopedManager.MarkUsed(ns, address)
+	if IsError(err, ErrAddressNotFound) {
 		return errAddressNotFound(address)
 	}
-
-	return m.scopedManager.MarkUsed(ns, address)
+	return err
 }
 
 // AddrAccount returns the account to which the given address belongs. We also
@@ -371,11 +361,8 @@ func (m *Manager) MarkUsed(ns walletdb.ReadWriteBucket, address btcutil.Address)
 func (m *Manager) AddrAccount(ns walletdb.ReadBucket,
 	address btcutil.Address) (*ScopedKeyManager, uint32, error) {
 
-	m.mtx.RLock()
-	defer m.mtx.RUnlock()
-
-	if _, err := m.scopedManager.Address(ns, address); err != nil {
-		return nil, 0, errAddressNotFound(address)
+	if _, err := m.Address(ns, address); err != nil {
+		return nil, 0, err
 	}
 
 	accNo, err := m.scopedManager.AddrAccount(ns, address)
@@ -895,7 +882,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 
 	scopedManager := &ScopedKeyManager{
 		scope:            scope,
-		addrs:            make(map[addrKey]ManagedAddress),
+		addrs:            make(map[string]ManagedAddress),
 		acctInfo:         make(map[uint32]*accountInfo),
 		uncommittedAccts: make(map[uint32]struct{}),
 	}

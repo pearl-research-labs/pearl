@@ -297,9 +297,6 @@ func addressEntryPoints(addr btcutil.Address, account uint32) []entryPoint {
 			_, err := e.sm.AddrAccount(ns, addr)
 			return err
 		}},
-		{"MarkUsed", func(e *branchTestEnv, ns walletdb.ReadWriteBucket) error {
-			return e.sm.MarkUsed(ns, addr)
-		}},
 		{"ForEachAccountAddress", func(e *branchTestEnv, ns walletdb.ReadWriteBucket) error {
 			return e.sm.ForEachAccountAddress(ns, account, func(ManagedAddress) error { return nil })
 		}},

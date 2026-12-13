@@ -198,11 +198,12 @@ func TestOpenScopeSchema(t *testing.T) {
 
 // requireExpectedAddr checks every part of ma against the fixed values of want. The private key and its WIF are
 // checked when unlocked is set.
-func requireExpectedAddr(t *testing.T, ma ManagedAddress, want expectedAddr, unlocked bool) {
+func requireExpectedAddr(t *testing.T, address ManagedAddress, want expectedAddr, unlocked bool) {
 	t.Helper()
+	ma := address.(ManagedTaprootAddress)
 
 	require.Equal(t, want.address, ma.Address().String())
-	require.Equal(t, want.addressHash, ma.AddrHash(), want.address)
+	require.Equal(t, want.addressHash, ma.Address().ScriptAddress(), want.address)
 	require.Equal(t, want.internal, ma.Internal(), want.address)
 	require.Equal(t, want.derivationInfo.InternalAccount, ma.InternalAccount(), want.address)
 	require.Equal(t, want.pubKey, ma.PubKey().SerializeCompressed(), want.address)

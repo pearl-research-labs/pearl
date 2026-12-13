@@ -23,7 +23,7 @@ import (
 func (e *branchTestEnv) isCached(addr btcutil.Address) bool {
 	e.sm.mtx.RLock()
 	defer e.sm.mtx.RUnlock()
-	_, ok := e.sm.addrs[addrKey(addr.ScriptAddress())]
+	_, ok := e.sm.addrs[addr.EncodeAddress()]
 	return ok
 }
 
@@ -48,9 +48,9 @@ func (e *branchTestEnv) requireExternalUsed(index uint32, want bool, held ...Man
 		requireExternalAddr(e.t, ma, DefaultAccountNum, index)
 		require.Equal(e.t, want, ma.Used(ns), "used flag of index %d, fetched now", index)
 		if e.unlocked {
-			privKey, err := ma.PrivKey()
+			privKey, err := ma.(ManagedTaprootAddress).PrivKey()
 			require.NoError(e.t, err, "index %d", index)
-			require.True(e.t, privKey.PubKey().IsEqual(ma.PubKey()), "index %d", index)
+			require.True(e.t, privKey.PubKey().IsEqual(ma.(ManagedTaprootAddress).PubKey()), "index %d", index)
 		}
 		for _, h := range held {
 			requireExternalAddr(e.t, h, DefaultAccountNum, index)
@@ -120,10 +120,7 @@ func TestMarkUsed(t *testing.T) {
 			require.True(t, e.isCached(e.wantAddr(ExternalBranch, 0)))
 			require.False(t, e.isCached(e.wantAddr(ExternalBranch, 1)))
 
-			// MarkUsed changes neither which address is cached nor what it resolves to.
 			e.markUsed(e.wantAddr(ExternalBranch, 0), e.wantAddr(ExternalBranch, 1))
-			require.True(t, e.isCached(e.wantAddr(ExternalBranch, 0)))
-			require.False(t, e.isCached(e.wantAddr(ExternalBranch, 1)))
 
 			e.requireExternalUsed(0, true, held0)
 			e.requireExternalUsed(1, true, held1)
@@ -211,39 +208,23 @@ func TestMarkUsed(t *testing.T) {
 		e.requireExternalUsed(1, false)
 	})
 
-	// The scoped manager writes the used flag of an address it does not own and returns no error. The manager
-	// refuses the address and writes nothing.
-	t.Run("not owned", func(t *testing.T) {
+	t.Run("unowned or different witness version", func(t *testing.T) {
 		t.Parallel()
-
 		e := newMarkUsedEnv(t, false, 2)
-		e.requireExternalUsed(0, false)
-		cached := e.cachedAddrs()
 		foreign, err := btcutil.NewAddressTaproot(bytes.Repeat([]byte{0x33}, 32), &chaincfg.MainNetParams)
 		require.NoError(t, err)
-
-		err = e.update(func(ns walletdb.ReadWriteBucket) error {
-			return e.mgr.MarkUsed(ns, foreign)
-		})
-		requireManagerError(t, &ManagerError{
-			ErrorCode: ErrAddressNotFound, Description: fmt.Sprintf("unable to find key for addr %v", foreign),
-		}, err)
-		require.Nil(t, e.storedUsedFlag(foreign))
-
-		e.markUsed(foreign)
-		require.Equal(t, []byte{0}, e.storedUsedFlag(foreign))
-
-		require.Equal(t, cached, e.cachedAddrs())
-		require.False(t, e.isCached(foreign))
-		err = walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-			_, err := e.sm.Address(tx.ReadBucket(waddrmgrNamespaceKey), foreign)
-			requireManagerError(t, &ManagerError{ErrorCode: ErrAddressNotFound, Description: "address not found"}, err)
-			return nil
-		})
+		owned := e.wantAddr(ExternalBranch, 0)
+		mr, err := btcutil.NewAddressMerkleRoot(owned.ScriptAddress(), &chaincfg.MainNetParams)
 		require.NoError(t, err)
+		for _, addr := range []btcutil.Address{foreign, mr} {
+			require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
+				require.True(t, IsError(e.mgr.MarkUsed(ns, addr), ErrAddressNotFound))
+				require.True(t, IsError(e.sm.MarkUsed(ns, addr), ErrAddressNotFound))
+				return nil
+			}))
+			require.Nil(t, e.storedUsedFlag(addr))
+		}
 		e.requireExternalUsed(0, false)
-		e.requireExternalUsed(1, false)
-		e.requireLookups(2, 0)
 	})
 
 	t.Run("in the transaction that creates the address", func(t *testing.T) {

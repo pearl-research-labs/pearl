@@ -60,7 +60,7 @@ func legacyScopedManager(mgr *Manager) *ScopedKeyManager {
 	return &ScopedKeyManager{
 		scope:            legacyScope(),
 		rootManager:      mgr,
-		addrs:            make(map[addrKey]ManagedAddress),
+		addrs:            make(map[string]ManagedAddress),
 		acctInfo:         make(map[uint32]*accountInfo),
 		uncommittedAccts: make(map[uint32]struct{}),
 	}

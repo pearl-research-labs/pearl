@@ -36,7 +36,7 @@ func TestAddressPrivateKeys(t *testing.T) {
 
 	for name, addr := range map[string]btcutil.Address{"external": external, "change": change} {
 		t.Run(name, func(t *testing.T) {
-			ma, err := w.AddressInfo(addr)
+			ma, err := w.taprootAddress(addr)
 			require.NoError(t, err)
 			pubKey := ma.PubKey()
 

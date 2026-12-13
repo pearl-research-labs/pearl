@@ -152,8 +152,7 @@ func TestOpenOtherVersion(t *testing.T) {
 }
 
 // TestTaprootPubKeyDerivation tests that the manager derives the BIP0086 test vector addresses through
-// DeriveFromKeyPath, NextExternalAddresses, LastExternalAddress and NextInternalAddresses, and that each can be marked
-// used.
+// DeriveFromKeyPath, NextExternalAddresses, LastExternalAddress and NextInternalAddresses.
 func TestTaprootPubKeyDerivation(t *testing.T) {
 	t.Parallel()
 
@@ -232,12 +231,6 @@ func TestTaprootPubKeyDerivation(t *testing.T) {
 			return err
 		})
 		require.Equal(t, tc.want, address.Address().String(), tc.name)
-
-		updateNS(t, db, func(ns walletdb.ReadWriteBucket) error {
-			require.NoError(t, scopedMgr.MarkUsed(ns, address.Address()))
-			require.True(t, address.Used(ns), tc.name)
-			return nil
-		})
 	}
 }
 

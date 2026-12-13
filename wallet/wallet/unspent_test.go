@@ -461,6 +461,13 @@ func TestOwnedUnspentAddrAccountError(t *testing.T) {
 		assert.True(t, waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound), "%s: want ErrScopeNotFound, got %v", call, err)
 	}
 
+	// A cache miss must surface the same storage failure. Reporting it as
+	// a foreign address would let a block commit without its credits.
+	uncached, err := btcutil.NewAddressTaproot(make([]byte, 32), f.w.ChainParams())
+	require.NoError(t, err)
+	_, err = f.w.AddressInfo(uncached)
+	requireScopeNotFound(t, err, "AddressInfo")
+
 	for _, minconf := range []int32{0, 1} {
 		t.Run(fmt.Sprintf("minconf %d", minconf), func(t *testing.T) {
 			_, err := f.w.CalculateBalance(minconf)

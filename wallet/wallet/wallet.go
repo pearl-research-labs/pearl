@@ -1131,20 +1131,25 @@ func (w *Wallet) CurrentAddress(account uint32) (btcutil.Address, error) {
 	return addr, nil
 }
 
-// PrivKeyForAddress looks up the associated private key for a P2PKH or P2PK
-// address.
+func (w *Wallet) taprootAddress(addr btcutil.Address) (waddrmgr.ManagedTaprootAddress, error) {
+	ma, err := w.AddressInfo(addr)
+	if err != nil {
+		return nil, err
+	}
+	tr, ok := ma.(waddrmgr.ManagedTaprootAddress)
+	if !ok {
+		return nil, waddrmgr.ManagerError{ErrorCode: waddrmgr.ErrUnsupportedAddressType, Description: "expected a Taproot address"}
+	}
+	return tr, nil
+}
+
+// PrivKeyForAddress derives the BIP86 key for a Taproot address.
 func (w *Wallet) PrivKeyForAddress(a btcutil.Address) (*btcec.PrivateKey, error) {
-	var privKey *btcec.PrivateKey
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-		managedAddr, err := w.Manager.Address(addrmgrNs, a)
-		if err != nil {
-			return err
-		}
-		privKey, err = managedAddr.PrivKey()
-		return err
-	})
-	return privKey, err
+	addr, err := w.taprootAddress(a)
+	if err != nil {
+		return nil, err
+	}
+	return addr.PrivKey()
 }
 
 // AccountOfAddress finds the account that an address is associated with.
@@ -1837,14 +1842,7 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32) ([]*btcjson.ListUnspentResu
 // DumpWIFPrivateKey returns the WIF encoded private key for a
 // single wallet address.
 func (w *Wallet) DumpWIFPrivateKey(addr btcutil.Address) (string, error) {
-	var maddr waddrmgr.ManagedAddress
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		waddrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-		// Get private key from wallet if it exists.
-		var err error
-		maddr, err = w.Manager.Address(waddrmgrNs, addr)
-		return err
-	})
+	maddr, err := w.taprootAddress(addr)
 	if err != nil {
 		return "", err
 	}

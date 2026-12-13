@@ -56,7 +56,7 @@ func TestValidateAddressAndDumpPrivKey(t *testing.T) {
 		t.Helper()
 		ma, err := w.AddressInfo(addr)
 		require.NoError(t, err)
-		pubKey := ma.PubKey()
+		pubKey := ma.(waddrmgr.ManagedTaprootAddress).PubKey()
 		tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
 		require.Equal(t, schnorr.SerializePubKey(tapKey), addr.ScriptAddress())
 		return hex.EncodeToString(pubKey.SerializeCompressed())

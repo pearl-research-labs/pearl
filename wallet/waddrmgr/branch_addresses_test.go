@@ -973,7 +973,7 @@ func TestBranchAddressesPrivKeys(t *testing.T) {
 
 			if !unlocked {
 				for _, ma := range addrs {
-					_, err := ma.PrivKey()
+					_, err := ma.(ManagedTaprootAddress).PrivKey()
 					require.True(t, IsError(err, ErrLocked), "%v", err)
 				}
 				err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
@@ -990,7 +990,7 @@ func TestBranchAddressesPrivKeys(t *testing.T) {
 			for _, ma := range addrs {
 				want, ok := byAddr[ma.Address().String()]
 				require.True(t, ok, "unexpected address %v", ma.Address())
-				privKey, err := ma.PrivKey()
+				privKey, err := ma.(ManagedTaprootAddress).PrivKey()
 				require.NoError(t, err)
 				require.Equal(t, want.privKey, privKey.Serialize())
 			}
@@ -1230,7 +1230,7 @@ func requireExternalAddr(t *testing.T, ma ManagedAddress, account, index uint32)
 	require.Equal(t, addr.String(), ma.Address().String(), "account %d index %d", account, index)
 	require.False(t, ma.Internal())
 	require.Equal(t, account, ma.InternalAccount())
-	require.True(t, pubKey.IsEqual(ma.PubKey()), "public key of account %d index %d", account, index)
+	require.True(t, pubKey.IsEqual(ma.(ManagedTaprootAddress).PubKey()), "public key of account %d index %d", account, index)
 	scope, path := ma.DerivationInfo()
 	require.Equal(t, mainNetScope, scope)
 	require.Equal(t, DerivationPath{
@@ -1332,13 +1332,13 @@ func TestLastExternalAddress(t *testing.T) {
 					err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
 						last, err := e.sm.LastExternalAddress(tx.ReadBucket(waddrmgrNamespaceKey), DefaultAccountNum)
 						require.NoError(t, err)
-						privKey, err := last.PrivKey()
+						privKey, err := last.(ManagedTaprootAddress).PrivKey()
 						if !unlocked {
 							require.True(t, IsError(err, ErrLocked), "%v", err)
 							return nil
 						}
 						require.NoError(t, err)
-						require.True(t, privKey.PubKey().IsEqual(last.PubKey()))
+						require.True(t, privKey.PubKey().IsEqual(last.(ManagedTaprootAddress).PubKey()))
 						return nil
 					})
 					require.NoError(t, err)

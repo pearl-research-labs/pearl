@@ -96,7 +96,7 @@ type ScopedKeyManager struct {
 	rootManager KeyManagerRoot
 
 	// addrs caches managed addresses whose rows are committed, so that no entry outlives a rolled back transaction.
-	addrs map[addrKey]ManagedAddress
+	addrs map[string]ManagedAddress
 
 	// acctInfo houses information about accounts including what is needed
 	// to generate deterministic chained keys for each created account.
@@ -469,7 +469,7 @@ func (s *ScopedKeyManager) loadAndCacheAddress(ns walletdb.ReadBucket,
 		committedNext = acctInfo.nextInternalIndex
 	}
 	if row.index < committedNext {
-		s.addrs[addrKey(managedAddr.Address().ScriptAddress())] = managedAddr
+		s.addrs[managedAddr.Address().EncodeAddress()] = managedAddr
 	}
 
 	return managedAddr, nil
@@ -490,15 +490,14 @@ func (s *ScopedKeyManager) loadAddress(ns walletdb.ReadBucket, address btcutil.A
 	return s.chainAddressRowToManaged(ns, row)
 }
 
-// isTaproot reports whether address is a taproot address, as every address of the manager is. An address row is keyed
-// by the 32-byte witness program alone, so the address type is checked before a row is looked up.
-func isTaproot(address btcutil.Address) bool {
+// The BIP86 database keys omit the witness version and network. Check
+// both before using a witness program to look up an address.
+func (s *ScopedKeyManager) accepts(address btcutil.Address) bool {
 	_, ok := address.(*btcutil.AddressTaproot)
-	return ok
+	return ok && address.IsForNet(s.ChainParams())
 }
 
-// errNotTaproot is the error of a lookup of an address that is not a taproot address.
-var errNotTaproot = managerError(ErrAddressNotFound, "address not found", nil)
+var errOutsideScope = managerError(ErrAddressNotFound, "address not found", nil)
 
 // Address returns a managed address given the passed address if it is known to
 // the address manager.  A managed address differs from the passed address in
@@ -507,8 +506,8 @@ var errNotTaproot = managerError(ErrAddressNotFound, "address not found", nil)
 func (s *ScopedKeyManager) Address(ns walletdb.ReadBucket,
 	address btcutil.Address) (ManagedAddress, error) {
 
-	if !isTaproot(address) {
-		return nil, errNotTaproot
+	if !s.accepts(address) {
+		return nil, errOutsideScope
 	}
 
 	// Return the address from cache if it's available.
@@ -516,7 +515,7 @@ func (s *ScopedKeyManager) Address(ns walletdb.ReadBucket,
 	// NOTE: Not using a defer on the lock here since a write lock is
 	// needed if the lookup fails.
 	s.mtx.RLock()
-	if ma, ok := s.addrs[addrKey(address.ScriptAddress())]; ok {
+	if ma, ok := s.addrs[address.EncodeAddress()]; ok {
 		s.mtx.RUnlock()
 		return ma, nil
 	}
@@ -533,8 +532,8 @@ func (s *ScopedKeyManager) Address(ns walletdb.ReadBucket,
 func (s *ScopedKeyManager) AddrAccount(ns walletdb.ReadBucket,
 	address btcutil.Address) (uint32, error) {
 
-	if !isTaproot(address) {
-		return 0, errNotTaproot
+	if !s.accepts(address) {
+		return 0, errOutsideScope
 	}
 	account, err := fetchAddrAccount(ns, &s.scope, address.ScriptAddress())
 	if err != nil {
@@ -763,7 +762,7 @@ func (s *ScopedKeyManager) storeNextAddresses(ns walletdb.ReadWriteBucket, accou
 		defer s.mtx.Unlock()
 
 		for _, ma := range addrs {
-			s.addrs[addrKey(ma.Address().ScriptAddress())] = ma
+			s.addrs[ma.Address().EncodeAddress()] = ma
 		}
 
 		// The next index of a branch only grows. Several calls in one transaction run their callbacks in call
@@ -1105,8 +1104,10 @@ func (s *ScopedKeyManager) fetchUsed(ns walletdb.ReadBucket,
 func (s *ScopedKeyManager) MarkUsed(ns walletdb.ReadWriteBucket,
 	address btcutil.Address) error {
 
-	addressID := address.ScriptAddress()
-	err := markAddressUsed(ns, &s.scope, addressID)
+	if _, err := s.Address(ns, address); err != nil {
+		return err
+	}
+	err := markAddressUsed(ns, &s.scope, address.ScriptAddress())
 	if err != nil {
 		return maybeConvertDbError(err)
 	}
