@@ -11,6 +11,7 @@ import (
 
 // SyncProgress contains SPV chain backend sync state.
 type SyncProgress struct {
+	Exclusive          bool
 	HeaderHeight       int32
 	FilterHeaderHeight int32
 	BestPeerHeight     int32

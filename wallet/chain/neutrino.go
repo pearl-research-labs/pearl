@@ -175,7 +175,7 @@ func (s *NeutrinoClient) SyncProgress() (*SyncProgress, error) {
 	peers := s.CS.PeerStatus()
 	progress := &SyncProgress{
 		HeaderHeight: headerHeight, FilterHeaderHeight: filterHeight, BestPeerHeight: peers.BestHeight,
-		Connections: peers.Connections, RelayPeers: peers.RelayPeers, Incompatible: peers.Incompatible,
+		Connections: peers.Connections, RelayPeers: peers.RelayPeers, Incompatible: peers.Incompatible, Exclusive: peers.Exclusive,
 	}
 	if peers.Connections > 0 && headerHeight == filterHeight && s.CS.IsCurrent() {
 		tip, err := s.CS.BestBlock()

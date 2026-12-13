@@ -1273,7 +1273,9 @@ func transactionEntries(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *
 			send := entry
 			send.Category = "send"
 			send.Amount = -amount
-			send.Fee = &fee
+			if len(entries) == 0 {
+				send.Fee = &fee
+			}
 			entries = append(entries, send)
 		}
 		if received {

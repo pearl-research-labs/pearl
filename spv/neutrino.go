@@ -1798,12 +1798,13 @@ var _ net.Addr = (*onionAddr)(nil)
 
 // PeerStatus describes connected peers from one peer list snapshot.
 type PeerStatus struct {
+	Exclusive                           bool
 	Connections, RelayPeers, BestHeight int32
 	Incompatible                        bool
 }
 
 func (s *ChainService) PeerStatus() PeerStatus {
-	var status PeerStatus
+	status := PeerStatus{Exclusive: s.exclusive}
 	for _, peer := range s.Peers() {
 		if peer.Services()&RequiredServices != RequiredServices {
 			continue

@@ -612,6 +612,29 @@ func NewSendFromCmd(fromAccount, toAddress string, amount, feeRatePerKb float64,
 	}
 }
 
+// GetPaymentQuoteCmd uses grains and grains per 1,000 virtual bytes.
+type GetPaymentQuoteCmd struct {
+	Account string
+	Address string
+	Amount  int64
+	FeeRate int64
+	MinConf *int  `jsonrpcdefault:"1"`
+	Max     *bool `jsonrpcdefault:"false"`
+}
+
+// GetBalanceSnapshotCmd accepts an account name or "*" for all accounts.
+type GetBalanceSnapshotCmd struct {
+	Account string
+	MinConf *int `jsonrpcdefault:"1"`
+}
+
+// PaymentReview is an optional final sendmany argument. FeeLimit is in grains.
+type PaymentReview struct {
+	FeeLimit  int64    `json:"fee_limit"`
+	Max       bool     `json:"max"`
+	Ancestors []string `json:"ancestors"`
+}
+
 // SendManyCmd defines the sendmany JSON-RPC command.
 type SendManyCmd struct {
 	FromAccount  string
@@ -619,6 +642,7 @@ type SendManyCmd struct {
 	FeeRatePerKb float64            // Required: fee rate in PRL/KB
 	MinConf      *int               `jsonrpcdefault:"1"`
 	Comment      *string
+	Review       *PaymentReview
 }
 
 // NewSendManyCmd returns a new instance which can be used to issue a sendmany
@@ -1173,6 +1197,8 @@ func init() {
 	MustRegisterCmd("lockunspent", (*LockUnspentCmd)(nil), flags)
 	MustRegisterCmd("move", (*MoveCmd)(nil), flags)
 	MustRegisterCmd("sendfrom", (*SendFromCmd)(nil), flags)
+	MustRegisterCmd("getpaymentquote", (*GetPaymentQuoteCmd)(nil), flags)
+	MustRegisterCmd("getbalancesnapshot", (*GetBalanceSnapshotCmd)(nil), flags)
 	MustRegisterCmd("sendmany", (*SendManyCmd)(nil), flags)
 	MustRegisterCmd("sendtoaddress", (*SendToAddressCmd)(nil), flags)
 	MustRegisterCmd("setaccount", (*SetAccountCmd)(nil), flags)

@@ -45,6 +45,8 @@ var rpcHandlers = map[string]requestHandler{
 	"getaccount":             getAccount,
 	"getaccountaddress":      getAccountAddress,
 	"getaddressesbyaccount":  getAddressesByAccount,
+	"getpaymentquote":        getPaymentQuote,
+	"getbalancesnapshot":     getBalanceSnapshot,
 	"getbalance":             getBalance,
 	"getbestblockhash":       getBestBlockHash,
 	"getblockcount":          getBlockCount,
@@ -848,21 +850,68 @@ func makeOutputs(pairs map[string]btcutil.Amount, chainParams *chaincfg.Params) 
 	return outputs, nil
 }
 
-// sendPairs creates and sends payment transactions. It returns the transaction hash in string format upon success.
-// All errors are returned in btcjson.RPCError format.
+func getBalanceSnapshot(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+	cmd := icmd.(*btcjson.GetBalanceSnapshotCmd)
+	var account *uint32
+	if cmd.Account != "*" {
+		id, err := w.AccountNumber(cmd.Account)
+		if err != nil {
+			return nil, err
+		}
+		account = &id
+	}
+	if *cmd.MinConf < 0 {
+		return nil, ErrNeedPositiveMinconf
+	}
+	return w.BalanceSnapshot(account, confirmations(*cmd.MinConf))
+}
+
+func getPaymentQuote(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+	cmd := icmd.(*btcjson.GetPaymentQuoteCmd)
+	id, err := w.AccountNumber(cmd.Account)
+	if err != nil {
+		return nil, err
+	}
+	if *cmd.MinConf < 0 {
+		return nil, ErrNeedPositiveMinconf
+	}
+	if *cmd.Max && cmd.Amount != 0 {
+		return nil, InvalidParameterError{errors.New("use zero amount for Max")}
+	}
+	outputs, err := makeOutputs(map[string]btcutil.Amount{cmd.Address: btcutil.Amount(cmd.Amount)}, w.ChainParams())
+	if err != nil {
+		return nil, err
+	}
+	q, err := w.QuotePayment(outputs[0], id, confirmations(*cmd.MinConf), btcutil.Amount(cmd.FeeRate), *cmd.Max)
+	if err != nil {
+		return nil, InvalidParameterError{err}
+	}
+	return &btcjson.GetPaymentQuoteResult{Amount: int64(q.Amount), Fee: int64(q.Fee), TotalDebit: int64(q.Amount + q.Fee),
+		Change: int64(q.Change), InputCount: q.InputCount, VSize: q.VSize, BlockHeight: q.Tip.Height, BlockHash: q.Tip.Hash.String(), Ancestors: hashStrings(q.Ancestors)}, nil
+}
+
+// sendPairs keeps the historical txid reply for calls without a review.
 func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint32, minconf int32,
-	feeSatPerKb btcutil.Amount) (string, error) {
+	feeSatPerKb btcutil.Amount, approval *btcjson.PaymentReview) (interface{}, error) {
 
 	outputs, err := makeOutputs(amounts, w.ChainParams())
 	if err != nil {
 		return "", err
 	}
-	tx, err := w.SendOutputs(outputs, account, minconf, feeSatPerKb)
+	var review *wallet.PaymentReview
+	if approval != nil {
+		ids, err := decodeIDs(&approval.Ancestors)
+		if err != nil {
+			return nil, err
+		}
+		review = &wallet.PaymentReview{Max: approval.Max, FeeLimit: btcutil.Amount(approval.FeeLimit), Ancestors: ids}
+	}
+	tx, warning, err := w.SendPayment(outputs, account, minconf, feeSatPerKb, review)
 	if err != nil {
 		if err == txrules.ErrAmountNegative {
 			return "", ErrNeedPositiveAmount
 		}
-		if errors.Is(err, txauthor.ErrOutputValueOverflow) || errors.Is(err, txauthor.ErrNoOutputs) {
+		if errors.Is(err, txauthor.ErrOutputValueOverflow) || errors.Is(err, txauthor.ErrNoOutputs) || errors.Is(err, wallet.ErrReviewRequired) {
 			return "", InvalidParameterError{err}
 		}
 		if waddrmgr.IsError(err, waddrmgr.ErrLocked) {
@@ -876,7 +925,10 @@ func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint
 	}
 
 	txHashStr := tx.TxHash().String()
-	log.Infof("Successfully sent transaction %v", txHashStr)
+	log.Infof("Recorded pending transaction %v", txHashStr)
+	if review != nil {
+		return &btcjson.ReviewedSendResult{TxID: txHashStr, Warning: warning}, nil
+	}
 	return txHashStr, nil
 }
 
@@ -944,7 +996,7 @@ func sendFrom(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		cmd.ToAddress: amt,
 	}
 
-	return sendPairs(w, pairs, account, minConf, feeRate)
+	return sendPairs(w, pairs, account, minConf, feeRate, nil)
 }
 
 // sendMany handles a sendmany RPC request by creating a new transaction
@@ -990,7 +1042,7 @@ func sendMany(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		return nil, err
 	}
 
-	return sendPairs(w, pairs, account, minConf, feeRate)
+	return sendPairs(w, pairs, account, minConf, feeRate, cmd.Review)
 }
 
 // sendToAddress handles a sendtoaddress RPC request by creating a new
@@ -1031,7 +1083,7 @@ func sendToAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	}
 
 	// sendtoaddress always spends from the default account, this matches bitcoind
-	return sendPairs(w, pairs, waddrmgr.DefaultAccountNum, 1, feeRate)
+	return sendPairs(w, pairs, waddrmgr.DefaultAccountNum, 1, feeRate, nil)
 }
 
 // signMessage signs the given message with the private key for the given

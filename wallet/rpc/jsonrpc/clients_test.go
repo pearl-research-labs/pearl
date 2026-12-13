@@ -442,3 +442,39 @@ func TestV115HTTP(t *testing.T) {
 		})
 	}
 }
+
+func TestV115ReviewedPayment(t *testing.T) {
+	w := openV115Wallet(t)
+	service := &sendingChainService{}
+	w.Synchronize(sendingClient{&chain.NeutrinoClient{CS: service}})
+	w.SetChainSynced(true)
+	var before, after btcjson.GetBalanceSnapshotResult
+	read := func(to *btcjson.GetBalanceSnapshotResult) {
+		require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getbalancesnapshot", "default", 0)), to))
+	}
+	read(&before)
+	require.True(t, before.Status.Synced)
+	require.Positive(t, before.Available)
+	var q btcjson.GetPaymentQuoteResult
+	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getpaymentquote", "default", v115SecondAddr, 150000000, 10000, 0, false)), &q))
+	require.Equal(t, int64(150000000), q.Amount)
+	require.Equal(t, q.Amount+q.Fee, q.TotalDebit)
+	require.Equal(t, before.BlockHash, q.BlockHash)
+	require.True(t, w.Locked())
+	require.Empty(t, service.sent)
+	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
+	send := func(fee int64) (interface{}, *btcjson.RPCError) {
+		return callHandler(t, w, "sendmany", "default", map[string]float64{v115SecondAddr: 1.5}, 0.0001, 0, "", btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors})
+	}
+	_, rpcErr := send(q.Fee - 1)
+	require.NotNil(t, rpcErr)
+	require.Empty(t, service.sent)
+	resp, rpcErr := send(q.Fee)
+	require.Nil(t, rpcErr)
+	require.Len(t, service.sent, 1)
+	require.Equal(t, service.sent[0].String(), resp.(*btcjson.ReviewedSendResult).TxID)
+	read(&after)
+	require.Equal(t, before.Available-q.TotalDebit, after.Available)
+	require.Equal(t, q.Change, after.VerifiedChange)
+	require.Equal(t, q.Change+q.TotalDebit, after.Reserved)
+}

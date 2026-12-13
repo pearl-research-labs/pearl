@@ -35,9 +35,7 @@ With `--noservertls`, Oyster refuses to start unless every RPC listener is a
 loopback address: `localhost`, an address in 127.0.0.0/8, or `::1`. A wildcard
 (`0.0.0.0`, `::`), an empty host (`:44207`), any other IP address and any other
 host name (host names are not resolved) are not loopback. The default
-listeners are loopback. The same rule applies to `--noclienttls`, which is
-only allowed when `--rpcconnect` (the pearld address) is a loopback address;
-in SPV mode `--rpcconnect` is not used and the option is not checked.
+listeners are loopback.
 
 When TLS is on, the server requires TLS 1.3 and pins ALPN to HTTP/1.1.
 Clients that only support TLS 1.2 cannot connect.
@@ -59,32 +57,13 @@ on more than one address.
 
 Logs for this server use the `RPCS` subsystem (`--debuglevel=RPCS=trace`).
 
-## Methods that use pearld
-
-These methods behave differently when the chain backend is a pearld RPC client.
-With `--usespv`, before Oyster has opened its pearld connection, or while that
-connection is down:
-
-- `getinfo` succeeds but reports only what the wallet knows: `walletversion`,
-  `balance`, `paytxfee`, `blocks` (the wallet's sync height) and `testnet`. The
-  node fields (`version`, `protocolversion`, `connections`, `relayfee`, and the
-  rest) are zero or empty.
-
-A method that Oyster does not implement and that is not a wallet method is
-forwarded to pearld on that same connection. Without it, forwarding returns
-`Chain RPC is inactive`. `sendrawtransaction` is one of those forwarded
-methods: Oyster does not implement it, and it is not available in SPV mode.
-
-A wallet method that Oyster does not implement is never forwarded. It returns
-`Method not found` (-32601) in every mode. `importprivkey` is one of them: a
-wallet is created or restored from its seed only.
-
 ## Methods
 
-Parameter and result details come from `help` with the method name. `help`
-describes Oyster's own methods only, the same way with every chain backend. For
-a method forwarded to pearld it returns `No help for method` (-8); ask pearld's
-RPC server for that method's help.
+Oyster uses outbound P2P connections to sync and relay payments. Its wallet
+RPC server still accepts calls from clients. It no longer forwards any method
+to pearld. Unsupported calls, including `sendrawtransaction`, return
+`Method not found` (-32601). Use `help` with a wallet method name for the
+current parameters and result fields. `getinfo` reports wallet fields only.
 
 ### Addresses and accounts
 
@@ -118,8 +97,8 @@ top-level `fee` is omitted for zero or unknown fees, including transactions
 where another party contributed inputs.
 
 `details` follows the same per-output rules as `listtransactions`. The wallet
-omits change. Each send row repeats the transaction fee, so count it once per
-transaction. `listtransactions` counts transactions for `count` and `from`,
+omits change and reports the fee only on the first send row. This changes
+multi-recipient replies. `listtransactions` counts transactions for `count` and `from`,
 even if one transaction has several rows. `listaddresstransactions` matches
 the complete output script, including the witness version.
 
@@ -136,11 +115,53 @@ from a known common ancestor if the wallet reports `Block not found`.
 - `sendmany`
 - `sendtoaddress`
 
-A returned transaction ID identifies a recorded payment. Relay can still be
-uncertain if the reply from pearld was lost or SPV peers did not accept it.
-Use `rebroadcasttransaction` with that ID to retry. Creating another payment
-could pay the recipient twice. `removetransaction` releases the inputs and
-forgets pending descendants locally. A peer can still mine the original.
+#### Review and submit
+
+1. Call `getbalancesnapshot` with an account name or `"*"` and the spending
+   depth. It returns integer grains and the verified wallet tip. Confirmed
+   funds include locked coins and exclude the confirmed inputs shown under
+   `reserved`. Verified change, tentative receipts and immature coinbase
+   credits are separate. `available` counts eligible inputs before fees.
+   Balances can be stale offline. Check `status.send_unavailable`.
+2. Call `getpaymentquote` with positional arguments
+   `[account, address, amountGrains, grainsPer1000vB, minconf, max]`.
+   Set amount to zero for Max. A locked wallet can quote. Review `amount`,
+   `fee`, `total_debit`, `change`, `input_count`, `vsize` and `ancestors`.
+   No input is reserved yet.
+3. For a reviewed `sendmany`, use the existing PRL amounts and PRL per
+   1,000 vB rate, followed by the depth, an empty comment and a review
+   object. For example, `{"fee_limit":154,"max":false,"ancestors":[]}`
+   authorizes a total fee of at most 154 grains and no pending parents.
+   Pass the quoted recipient amount even for Max. Changes to Max, higher
+   fees or different parents require a new review. A reviewed call returns
+   `txid` and an optional `warning`. Independent legacy calls without the
+   review still return a transaction ID string.
+
+Spending defaults to one confirmation. At `minconf=0` only verified wallet
+change can supplement confirmed inputs. Incoming pending credits remain
+visible in read queries and appear as unspendable in `listunspent`.
+Show all pending parent IDs before signing. A peer may lack those parents,
+which can delay confirmation. Users can wait for confirmation instead.
+Oyster submits only the new transaction and never retries automatically.
+
+#### Manage a pending payment
+
+After a lost reply, check history before submitting another payment.
+`gettransaction` with `[txid, false, true]` includes pending `ancestors` and
+`descendants` when present. Show the affected IDs and get explicit approval.
+
+- `rebroadcasttransaction` takes `[txid, ancestors]`. It reuses the original
+  signed bytes, parents first. A silent peer may already have the payment.
+  Check the returned `announced` IDs and any partial relay `warning`.
+- `removetransaction` takes `[txid, descendants]`. It forgets the payment
+  and those pending descendants locally and releases their inputs. **This
+  cannot guarantee cancellation.** Peers may still confirm the original.
+  Creating another payment could pay the recipient twice.
+
+Omitting a list approves an empty list. Both calls reject a changed set.
+A confirmed competing spend removes the displaced payment and descendants.
+If that block detaches, the competing spend may remain pending. The wallet
+can recover displaced records only if it observes them again.
 
 Keys imported with earlier releases are not supported. The wallet ignores
 them: it has no `imported` account, does not watch their addresses, and does

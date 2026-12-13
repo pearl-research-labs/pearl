@@ -347,6 +347,7 @@ type GetBestBlockResult struct {
 
 // GetSyncProgressResult models the data from the getsyncprogress command.
 type GetSyncProgressResult struct {
+	Exclusive          bool   `json:"exclusive,omitempty"`
 	HeaderHeight       int32  `json:"header_height"`
 	FilterHeaderHeight int32  `json:"filter_header_height"`
 	BlockHeight        int32  `json:"block_height"`
@@ -408,4 +409,36 @@ type WalletCreateFundedPsbtResult struct {
 type WalletProcessPsbtResult struct {
 	Psbt     string `json:"psbt"`
 	Complete bool   `json:"complete"`
+}
+
+// GetPaymentQuoteResult expresses payment amounts in grains.
+type GetPaymentQuoteResult struct {
+	Amount      int64    `json:"amount"`
+	Fee         int64    `json:"fee"`
+	TotalDebit  int64    `json:"total_debit"`
+	Change      int64    `json:"change"`
+	InputCount  int      `json:"input_count"`
+	VSize       int64    `json:"vsize"`
+	BlockHeight int32    `json:"block_height"`
+	BlockHash   string   `json:"block_hash"`
+	Ancestors   []string `json:"ancestors"`
+}
+
+// ReviewedSendResult is returned only for sendmany with a review.
+type ReviewedSendResult struct {
+	TxID    string `json:"txid"`
+	Warning string `json:"warning,omitempty"`
+}
+
+// GetBalanceSnapshotResult expresses all balances in grains.
+type GetBalanceSnapshotResult struct {
+	Confirmed      int64                 `json:"confirmed"`
+	Locked         int64                 `json:"locked"`
+	Immature       int64                 `json:"immature"`
+	VerifiedChange int64                 `json:"verified_change"`
+	Pending        int64                 `json:"pending"`
+	Reserved       int64                 `json:"reserved"`
+	Available      int64                 `json:"available"`
+	BlockHash      string                `json:"block_hash"`
+	Status         GetSyncProgressResult `json:"status"`
 }
