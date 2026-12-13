@@ -243,48 +243,31 @@ func (sp *ServerPeer) OnVersion(_ *peer.Peer, msg *wire.MsgVersion) *wire.MsgRej
 	// the local clock to keep the network time in sync.
 	sp.server.timeSource.AddTimeSample(sp.Addr(), msg.Timestamp)
 
-	// Check to see if the peer supports the latest protocol version and
-	// service bits required to service us. If not, then we'll disconnect
-	// so we can find compatible peers.
-	peerServices := sp.Services()
 	sp.relayDisabled.Store(msg.DisableRelayTx)
-	if peerServices&RequiredServices != RequiredServices {
-		if sp.server.exclusive {
-			sp.server.incompatible.Store(true)
-			log.Warnf("Configured peer %v lacks full blocks, witness or compact filters", sp.Addr())
-			sp.Disconnect()
-			return nil
-		}
 
-		if !peerServices.HasFlag(wire.SFNodeNetwork) {
-			sp.Disconnect()
-			return nil
-		}
-		peerAddr := sp.Addr()
-		err := sp.server.BanPeer(peerAddr, banman.NoCompactFilters)
-		if err != nil {
-			log.Errorf("Unable to ban peer %v: %v", peerAddr, err)
-		}
-
-		// Disconnect the peer even though BanPeer attempts to do so
-		// because it has yet to be added.
-		sp.Disconnect()
-
+	// Discovery may have overstated this peer's services. Record the
+	// handshake even when we disconnect so selection skips the address.
+	if !sp.server.exclusive && !sp.Inbound() {
+		sp.server.addrManager.SetServices(sp.NA(), msg.Services)
+	}
+	missing := RequiredServices &^ msg.Services
+	if missing == 0 {
+		sp.server.incompatible.Store(false)
 		return nil
 	}
 
-	sp.server.incompatible.Store(false)
-
-	// Update the address manager with the advertised services for outbound
-	// connections in case they have changed. This is not done for inbound
-	// connections to help prevent malicious behavior and is skipped when
-	// running on the simulation test network since it is only intended to
-	// connect to specified peers and actively avoids advertising and
-	// connecting to discovered peers.
-	if !sp.Inbound() {
-		sp.server.addrManager.SetServices(sp.NA(), msg.Services)
+	if sp.server.exclusive {
+		sp.server.incompatible.Store(true)
+		log.Warnf("Configured peer %v lacks full blocks, witness or compact filters", sp.Addr())
+	} else if missing&(wire.SFNodeCF|wire.SFNodeWitness) != 0 {
+		// Keep the temporary ban for missing filters or witness, even
+		// when the peer also lacks full history. Pruning alone is fine.
+		if err := sp.server.BanPeer(sp.Addr(), banman.NoCompactFilters); err != nil {
+			log.Errorf("Unable to ban peer %v: %v", sp.Addr(), err)
+		}
 	}
-
+	// The peer has not been added yet, so BanPeer cannot disconnect it.
+	sp.Disconnect()
 	return nil
 }
 

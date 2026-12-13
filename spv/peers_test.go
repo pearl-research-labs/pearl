@@ -10,10 +10,60 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/addrmgr"
+	"github.com/pearl-research-labs/pearl/node/blockchain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/peer"
+	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/spv/banman"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
+	"github.com/stretchr/testify/require"
 )
+
+func TestPeerServiceMismatch(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		services          wire.ServiceFlag
+		exclusive, banned bool
+	}{
+		{"pruned", wire.SFNodeWitness | wire.SFNodeCF | wire.SFNodeNetworkLimited, false, false},
+		{"missing filters and history", wire.SFNodeWitness, false, true},
+		{"missing witness and history", wire.SFNodeCF, false, true},
+		{"full node without filters", wire.SFNodeNetwork | wire.SFNodeWitness, false, true},
+		{"configured node", 0, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := walletdb.Create("bdb", filepath.Join(dir, "peers.db"), true, time.Second, false)
+			require.NoError(t, err)
+			defer db.Close()
+			bans, err := banman.NewStore(db)
+			require.NoError(t, err)
+			s := &ChainService{
+				addrManager: addrmgr.New(dir, nil), banStore: bans,
+				timeSource: blockchain.NewMedianTime(), exclusive: tc.exclusive,
+				quit: make(chan struct{}),
+			}
+			close(s.quit) // No peer dispatcher in this test.
+			sp := NewServerPeer(s, tc.exclusive)
+			sp.Peer, err = peer.NewOutboundPeer(&peer.Config{}, "1.2.3.4:44108")
+			require.NoError(t, err)
+			addr := sp.NA()
+			addr.Services = RequiredServices
+			s.addrManager.AddAddress(addr, addr)
+
+			sp.OnVersion(sp.Peer, &wire.MsgVersion{Services: tc.services, Timestamp: time.Now()})
+			require.Equal(t, tc.banned, s.IsBanned(sp.Addr()))
+			require.Equal(t, tc.exclusive, s.incompatible.Load())
+			want := tc.services
+			if tc.exclusive {
+				want = RequiredServices // The public cache remains untouched.
+			}
+			require.Equal(t, want, s.addrManager.GetAddress().Services())
+		})
+	}
+}
 
 func TestExclusivePeerSelection(t *testing.T) {
 	const target = "127.0.0.1:44108"

@@ -9,8 +9,7 @@ const (
 	// ExceededBanThreshold signals that a peer exceeded its ban threshold.
 	ExceededBanThreshold Reason = 1
 
-	// NoCompactFilters signals that a peer was unable to serve us compact
-	// filters.
+	// NoCompactFilters covers peers without compact filters or witness support.
 	NoCompactFilters Reason = 2
 
 	// InvalidFilterHeader signals that a peer served us an invalid filter
@@ -32,7 +31,7 @@ func (r Reason) String() string {
 		return "peer exceeded ban threshold"
 
 	case NoCompactFilters:
-		return "peer was unable to serve compact filters"
+		return "peer lacks compact filters or witness support"
 
 	case InvalidFilterHeader:
 		return "peer served invalid filter header"
