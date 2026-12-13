@@ -156,12 +156,12 @@ test('lockWallet still stops the daemon and clears currentWallet when walletlock
     },
   };
 
-  await assert.rejects(manager.lockWallet(), /RPC timeout/);
+  await manager.lockWallet();
   assert.equal(stopCalls, 1);
   assert.equal(manager.getWalletsStats().name, undefined);
 });
 
-test('lockWallet clears currentWallet when stop rejects and preserves prior walletlock errors', async () => {
+test('lockWallet retains the active wallet until shutdown succeeds', async () => {
   const manager = createManager();
   manager.currentWallet = {name: 'primary'};
   manager.walletService = {
@@ -177,17 +177,18 @@ test('lockWallet clears currentWallet when stop rejects and preserves prior wall
     },
   };
 
-  await assert.rejects(manager.lockWallet(), /RPC timeout/);
-  assert.equal(manager.getWalletsStats().name, undefined);
+  await assert.rejects(manager.lockWallet(), /stop boom/);
+  assert.equal(manager.getWalletsStats().name, 'primary');
 
-  // When walletlock succeeds, a stop failure still clears currentWallet and propagates.
-  manager.currentWallet = {name: 'primary'};
   manager.walletService = {lockWallet: async () => {}};
   await assert.rejects(manager.lockWallet(), /stop boom/);
+  assert.equal(manager.getWalletsStats().name, 'primary');
+  manager.walletProcess.stop = async () => {};
+  await manager.lockWallet();
   assert.equal(manager.getWalletsStats().name, undefined);
 });
 
-test('forceLockWallet delegates with force=true and clears currentWallet even if stop rejects', async () => {
+test('forceLockWallet retains the wallet on a failed stop', async () => {
   const manager = createManager();
   const stopOptions = [];
 
@@ -201,7 +202,7 @@ test('forceLockWallet delegates with force=true and clears currentWallet even if
 
   await assert.rejects(manager.forceLockWallet(), /stop error/);
   assert.deepEqual(stopOptions, [{force: true}]);
-  assert.equal(manager.getWalletsStats().name, undefined);
+  assert.equal(manager.getWalletsStats().name, 'primary');
 });
 
 test('setup returns the backup before startup and a failed launch never selects a wallet', async () => {

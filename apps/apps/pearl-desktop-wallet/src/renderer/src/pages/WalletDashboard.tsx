@@ -19,6 +19,7 @@ export default function WalletDashboard() {
   const [walletAddress] = useState<string>('');
   const [isLocking, setIsLocking] = useState(false);
   const lockingRef = useRef(false);
+  const [lockFailed, setLockFailed] = useState(false);
 
   const copyToClipboard = async (text: string) => {
     try {
@@ -39,28 +40,35 @@ export default function WalletDashboard() {
     setIsLocking(true);
 
     try {
-      // During birthday recovery the Go wallet holds a bolt write txn for the duration of the current 2000-block batch,
-      // which makes the polite `walletlock` RPC hang for up to a minute. Fall back to a force-stop, which kills the
-      // process after a short grace, so the UI stays responsive. bbolt commits are atomic at txn boundaries, so a
-      // mid-batch kill just replays the batch on next open.
-      if (syncPhase === 'blocks') {
+      if (syncPhase === 'blocks' || lockFailed) {
         await window.appBridge.wallet.forceLockWallet();
       } else {
         await window.appBridge.wallet.lockWallet();
       }
-      console.log('✅ Wallet locked successfully');
-    } catch (err) {
-      console.error('❌ Exception during wallet lock:', err);
-    } finally {
-      // Clear store state after shutdown settles so SyncWallet does not treat the reset as an unsynced wallet and
-      // send extra RPC polls while the daemon is closing.
       clearWalletData();
-      // Always navigate — the Go process is either dead or actively dying.
-      // Leaving the user on a blank dashboard would be worse than showing the
-      // unlock screen while cleanup finishes in the background.
       navigate('/unlock');
+    } catch {
+      lockingRef.current = false;
+      setIsLocking(false);
+      setLockFailed(true);
     }
   };
+
+  if (lockFailed) {
+    return (
+      <div role="alert" className="mx-auto flex h-full max-w-sm flex-col justify-center gap-4 text-center">
+        <h1 className="text-xl font-semibold">Could not confirm wallet shutdown</h1>
+        <p>Oyster may still be running with your wallet unlocked. Retry before leaving this device.</p>
+        <button
+          className="rounded-lg bg-brand-green px-4 py-3 text-white"
+          disabled={isLocking}
+          onClick={handleLockWallet}
+        >
+          {isLocking ? 'Stopping Oyster…' : 'Retry lock'}
+        </button>
+      </div>
+    );
+  }
 
   const formatTimeAgo = (timestamp: number): string => {
     const now = Date.now();

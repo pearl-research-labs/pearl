@@ -113,31 +113,17 @@ class ManagerService implements ManagerApi {
     }
 
     const promise = (async () => {
-      let lockError: unknown;
-      try {
-        // Skip walletlock when the daemon is not running or is already stopping so a concurrent quit is not poked on a
-        // closing RPC port.
-        if (this.walletService && this.walletProcess?.isRunning() && !this.walletProcess.isStopping()) {
+      // An exited daemon has released the keys even if walletlock lost
+      // its reply. Keep the selected wallet until exit is confirmed.
+      if (this.walletService && this.walletProcess?.isRunning() && !this.walletProcess.isStopping()) {
+        try {
           await this.walletService.lockWallet(LOCK_RPC_TIMEOUT_MS);
+        } catch {
+          console.warn('Could not confirm wallet lock. Stopping Oyster.');
         }
-      } catch (error) {
-        lockError = error;
       }
-
-      try {
-        await this.stopWalletProcess();
-      } catch (stopError) {
-        // Preserve an earlier walletlock error rather than masking it with a teardown failure.
-        if (lockError === undefined) {
-          throw stopError;
-        }
-      } finally {
-        this.currentWallet = null;
-      }
-
-      if (lockError !== undefined) {
-        throw lockError;
-      }
+      await this.stopWalletProcess();
+      this.currentWallet = null;
     })().finally(() => {
       if (this.lockingPromise === promise) {
         this.lockingPromise = null;
@@ -151,11 +137,8 @@ class ManagerService implements ManagerApi {
   // During recovery, stop the daemon directly so a busy RPC connection
   // cannot hold up the Lock button.
   async forceLockWallet() {
-    try {
-      await this.stopWalletProcess({ force: true });
-    } finally {
-      this.currentWallet = null;
-    }
+    await this.stopWalletProcess({ force: true });
+    this.currentWallet = null;
   }
 
   ensureWalletService() {
