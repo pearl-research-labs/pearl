@@ -164,20 +164,21 @@ class WalletProcess {
       const safeDataDir = this.assertDataDirContained();
       const networkConfig = getCurrentNetworkConfig();
       const networkDir = assertPathContained(safeDataDir, path.join(safeDataDir, networkConfig.dataSubdir));
-      if (fs.existsSync(networkDir)) {
-        fs.rmSync(networkDir, { recursive: true, force: true });
+      // Retrying setup must leave existing databases and sync data intact.
+      const legacyDb = assertPathContained(safeDataDir, path.join(safeDataDir, 'wallet.db'));
+      if (fs.existsSync(path.join(networkDir, 'wallet.db')) || fs.existsSync(legacyDb)) {
+        return { success: false, error: 'A wallet already exists in this directory' };
       }
 
-      const walletDbPath = assertPathContained(safeDataDir, path.join(safeDataDir, 'wallet.db'));
-      if (fs.existsSync(walletDbPath)) {
-        fs.unlinkSync(walletDbPath);
+      const isImport = seed !== undefined;
+      if (isImport && !seed.trim()) {
+        return { success: false, error: 'A seed phrase is required to import a wallet' };
       }
-
-      const isImport = !!seed;
       const walletConfig = {
         seed,
         privatepassphrase: passphrase,
-        bday: isImport ? '1724644369' : undefined,
+        // Older bundled daemons assume today if the birthday is omitted.
+        bday: isImport ? '0' : undefined,
       };
 
       const walletConfigFile = writeSetupFile(safeDataDir, JSON.stringify(walletConfig, null, 2));
@@ -215,18 +216,8 @@ class WalletProcess {
           let output = '';
           let errorOutput = '';
           let hasResolved = false;
-          let extractedSeed = '';
-
           childProcess.stdout?.on('data', data => {
-            const text = data.toString();
-            output += text;
-
-            if (!isImport) {
-              const seedMatch = text.match(/^([a-z]+(?: [a-z]+){11})$/m);
-              if (seedMatch) {
-                extractedSeed = seedMatch[1] ? seedMatch[1].trim() : seedMatch[0].trim();
-              }
-            }
+            if (!isImport) output += data.toString();
           });
 
           childProcess.stderr?.on('data', data => {
@@ -270,7 +261,11 @@ class WalletProcess {
               if (code === 0) {
                 if (isImport) {
                   resolve({ success: true, message: 'Wallet imported successfully' });
-                } else if (extractedSeed) {
+                  return;
+                }
+                // A pipe can split a word or the whole phrase across reads.
+                const extractedSeed = output.match(/^([a-z]+(?: [a-z]+){11})$/m)?.[1];
+                if (extractedSeed) {
                   resolve({
                     success: true,
                     seed: extractedSeed,
@@ -285,7 +280,7 @@ class WalletProcess {
               } else {
                 resolve({
                   success: false,
-                  error: `Wallet ${isImport ? 'import' : 'creation'} failed with code: ${code}. Output: ${errorOutput || output}`,
+                  error: `Wallet ${isImport ? 'import' : 'creation'} failed with code: ${code}. Output: ${errorOutput}`,
                 });
               }
             }
