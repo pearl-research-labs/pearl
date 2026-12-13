@@ -186,7 +186,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                     </div>
                     <div>
                       <div className="text-lg font-medium text-gray-900">
-                        {activity.type === 'received' ? 'Received' : 'Sent'}
+                        {activity.type === 'received' ? 'Received' : activity.type === 'internal' ? 'Internal transfer' : 'Sent'}
                       </div>
                       <div className="text-sm text-gray-600">
                         {formatTimeAgo(activity.time)} • {formatFullDate(activity.time)}
@@ -213,7 +213,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                         activity.type === 'received' ? 'text-green-700' : 'text-red-500'
                       }`}
                     >
-                      {activity.type === 'received' ? '+' : '-'}
+                      {activity.type === 'received' ? '+' : activity.type === 'internal' ? '' : '-'}
                       {activity.amount} PRL
                     </div>
                     <div className="text-sm text-gray-600">{activity.confirmations} confirmations</div>
@@ -222,7 +222,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                     )}
                   </div>
                 </div>
-                {activity.confirmations === 0 && activity.type === 'sent' && (
+                {activity.confirmations === 0 && activity.type !== 'received' && (
                   <div className="mt-3 flex items-center justify-end gap-2 border-t border-gray-100 pt-3">
                     <Button
                       variant="outline"

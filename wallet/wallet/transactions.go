@@ -81,8 +81,8 @@ func IsChange(details *wtxmgr.TxDetails, cred wtxmgr.CreditRecord) bool {
 
 // transactionEntries returns the listtransactions entries for one wallet transaction, in output order. Every output
 // the wallet paid out lists a send and every output paid to the wallet lists a receive, so a payment from the wallet
-// to its own address lists both. Change lists nothing, and neither does spending a received output: the spend is
-// listed once, on the transaction that makes it.
+// to its own address lists both. Omit individual change outputs. Keep a fee-only send for a transfer entirely
+// to internal addresses, so clients can still find and manage the pending transaction.
 //
 // TODO: This should be moved to the jsonrpc package.
 func transactionEntries(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *waddrmgr.Manager, syncHeight int32,
@@ -147,6 +147,11 @@ func transactionEntries(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *
 			}
 			entries = append(entries, receive)
 		}
+	}
+	if funded && len(entries) == 0 {
+		base.Category = "send"
+		base.Fee = &fee
+		entries = append(entries, base)
 	}
 	return entries
 }
@@ -453,8 +458,6 @@ func (w *Wallet) ListTransactions(from, count int) ([]btcjson.ListTransactionsRe
 				break
 			}
 			txEntries := transactionEntries(tx, details, w.Manager, syncHeight, w.chainParams)
-			// A transfer to the wallet's own change lists nothing and must not count, or pages would drift from what
-			// callers were shown.
 			if len(txEntries) == 0 {
 				continue
 			}

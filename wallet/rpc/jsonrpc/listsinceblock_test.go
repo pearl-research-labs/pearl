@@ -24,6 +24,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Includes the fee-only row of the all-internal transfer.
+const v115HistoryRows = 129
+
 // The block hashes of the v1.1.5 simnet wallet that the listsinceblock tests use, by height.
 const (
 	v115Hash1   = "73e8603bab4d345a0267e4df1e8821d8234a0866f2ad201ba9591eb4120c1bda"
@@ -84,11 +87,19 @@ func TestV115ListSinceBlock(t *testing.T) {
 
 			all := callListSinceBlock(t, w)
 			require.Equal(t, v115Hash114, all.LastBlock)
-			require.Len(t, all.Transactions, 128)
+			require.Len(t, all.Transactions, v115HistoryRows)
+			internal := 0
 			for _, tx := range all.Transactions {
+				if tx.Category == "send" && tx.Amount == 0 && tx.Address == "" {
+					internal++
+					require.NotNil(t, tx.Fee)
+					require.Negative(t, *tx.Fee)
+				}
 				require.GreaterOrEqual(t, tx.Confirmations, int64(1))
 				require.LessOrEqual(t, tx.Confirmations, int64(114))
 			}
+
+			require.Equal(t, 1, internal)
 
 			// Blocks by hash: the transactions are those mined above the block.
 			for _, test := range []struct {
@@ -102,9 +113,9 @@ func TestV115ListSinceBlock(t *testing.T) {
 				{"two below the tip", v115Hash112, 3, 6},
 				{"middle", v115Hash50, 65, -1},
 				{"first block", v115Hash1, 114, -1},
-				{"genesis", chaincfg.SimNetParams.GenesisHash.String(), 115, 128},
-				{"all-zero hash", zeroHash, 115, 128},
-				{"empty string", "", 115, 128},
+				{"genesis", chaincfg.SimNetParams.GenesisHash.String(), 115, v115HistoryRows},
+				{"all-zero hash", zeroHash, 115, v115HistoryRows},
+				{"empty string", "", 115, v115HistoryRows},
 			} {
 				got := callListSinceBlock(t, w, test.blockHash)
 				want := withFewerConfs(all.Transactions, test.confs)
@@ -299,7 +310,7 @@ func TestV115ListSinceBlockZeroHash(t *testing.T) {
 
 		all := callListSinceBlock(t, w)
 		require.Equal(t, v115Hash114, all.LastBlock)
-		require.Len(t, all.Transactions, 128)
+		require.Len(t, all.Transactions, v115HistoryRows)
 		require.Equal(t, withFewerConfs(all.Transactions, 3), callListSinceBlock(t, w, v115Hash112).Transactions)
 		require.Equal(t, v115Hash112, callListSinceBlock(t, w, nil, 3).LastBlock)
 
@@ -326,7 +337,7 @@ func TestV115ListSinceBlockZeroHash(t *testing.T) {
 		w.Synchronize(&chain.NeutrinoClient{CS: service})
 
 		all := callListSinceBlock(t, w)
-		require.Len(t, all.Transactions, 128)
+		require.Len(t, all.Transactions, v115HistoryRows)
 
 		// Blocks the wallet stores a hash for are found without the chain service.
 		require.Equal(t, withFewerConfs(all.Transactions, 65), callListSinceBlock(t, w, v115Hash50).Transactions)

@@ -225,10 +225,10 @@ func TestListTransactions(t *testing.T) {
 	all, err := w.ListTransactions(0, 100)
 	require.NoError(t, err)
 	txids := listedTxids(all)
-	require.Len(t, txids, 6)
-	assert.ElementsMatch(t, []string{twoOutputs.TxHash().String(), oneOutput.TxHash().String()}, txids[:2],
+	require.Len(t, txids, 7)
+	assert.ElementsMatch(t, []string{twoOutputs.TxHash().String(), oneOutput.TxHash().String(), consolidation.TxHash().String()}, txids[:3],
 		"unmined first")
-	assert.Equal(t, []string{changePayment.TxHash().String(), receives[2], receives[1], receives[0]}, txids[2:],
+	assert.Equal(t, []string{changePayment.TxHash().String(), receives[2], receives[1], receives[0]}, txids[3:],
 		"then mined, newest first")
 
 	t.Run("entries", func(t *testing.T) {
@@ -245,7 +245,14 @@ func TestListTransactions(t *testing.T) {
 		assert.Equal(t, []string{"receive"}, categories[changePayment.TxHash().String()])
 		assert.Equal(t, []string{"send", "send"}, categories[twoOutputs.TxHash().String()])
 		assert.Equal(t, []string{"send"}, categories[oneOutput.TxHash().String()])
-		assert.NotContains(t, categories, consolidation.TxHash().String())
+		assert.Equal(t, []string{"send"}, categories[consolidation.TxHash().String()])
+		id := consolidation.TxHash()
+		details, err := w.TransactionDetails(&id, true)
+		require.NoError(t, err)
+		require.Len(t, details.Details, 1)
+		require.Zero(t, details.Details[0].Amount)
+		require.Negative(t, details.Fee)
+		require.Equal(t, details.Fee, *details.Details[0].Fee)
 		for _, txid := range receives {
 			assert.Equal(t, []string{"receive"}, categories[txid], "spent receive %s", txid)
 		}

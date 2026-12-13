@@ -131,7 +131,7 @@ func TestV115ClientReads(t *testing.T) {
 
 	// listalltransactions lists every entry, newest first, as listtransactions does.
 	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "listalltransactions")), &all))
-	require.Len(t, all, 128)
+	require.Len(t, all, v115HistoryRows)
 	require.NoError(t, json.Unmarshal([]byte(v115ListTransactions), &page))
 	require.Equal(t, page, all[:len(page)])
 }

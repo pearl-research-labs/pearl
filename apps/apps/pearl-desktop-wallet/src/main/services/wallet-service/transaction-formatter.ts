@@ -19,7 +19,7 @@ function formatTransaction(tx: RawTransaction): Transaction {
 
   return {
     txid: tx.txid,
-    type: isReceived ? 'received' : 'sent',
+    type: isReceived ? 'received' : tx.amount === 0 && !tx.address ? 'internal' : 'sent',
     amount: Math.abs(tx.amount),
     fee: tx.fee ? Math.abs(tx.fee) : 0,
     confirmations: tx.confirmations || 0,

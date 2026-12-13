@@ -103,8 +103,9 @@ top-level `fee` is omitted for zero or unknown fees, including transactions
 where another party contributed inputs.
 
 `details` follows the same per-output rules as `listtransactions`. The wallet
-omits change and reports the fee only on the first send row. This changes
-multi-recipient replies. `listtransactions` counts transactions for `count` and `from`,
+omits individual change outputs and reports the fee only on the first send
+row. An internal transfer with only change outputs has one zero-amount send
+row with its fee, so the pending transaction remains manageable. `listtransactions` counts transactions for `count` and `from`,
 even if one transaction has several rows. `listaddresstransactions` matches
 the complete output script, including the witness version.
 

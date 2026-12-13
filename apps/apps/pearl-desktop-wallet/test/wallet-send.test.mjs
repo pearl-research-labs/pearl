@@ -137,11 +137,12 @@ test('activity keeps zero-fee sends and excludes immature mining rewards', () =>
   const {activityRows} = loadSource()('src/main/services/wallet-service/transaction-formatter.ts');
   const rows = activityRows([
     {category: 'send', txid: 'payment', amount: -1, fee: 0, time: 1},
+    {category: 'send', txid: 'internal', amount: 0, fee: -0.000001, time: 2},
     {category: 'immature', txid: 'reward', amount: 2, time: 2},
   ]);
   assert.deepEqual(
     rows.map(row => [row.txid, row.type, row.amount]),
-    [['payment', 'sent', 1]]
+    [['payment', 'sent', 1], ['internal', 'internal', 0]]
   );
 });
 

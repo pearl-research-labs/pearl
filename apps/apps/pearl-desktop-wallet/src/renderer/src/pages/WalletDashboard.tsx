@@ -255,7 +255,7 @@ export default function WalletDashboard() {
                       </div>
                       <div>
                         <div className="text-sm font-medium text-gray-900">
-                          {activity.type === 'received' ? 'Received' : 'Sent'}
+                          {activity.type === 'received' ? 'Received' : activity.type === 'internal' ? 'Internal transfer' : 'Sent'}
                         </div>
                         <div className="text-xs text-gray-500">{formatTimeAgo(activity.time)}</div>
                       </div>
@@ -265,7 +265,7 @@ export default function WalletDashboard() {
                         activity.type === 'received' ? 'text-green-700' : 'text-red-500'
                       }`}
                     >
-                      {activity.type === 'received' ? '+' : '-'}
+                      {activity.type === 'received' ? '+' : activity.type === 'internal' ? '' : '-'}
                       {activity.amount} PRL
                     </div>
                   </div>
