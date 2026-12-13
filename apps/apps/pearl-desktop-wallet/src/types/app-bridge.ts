@@ -34,8 +34,6 @@ interface WalletApi {
 
   lockWallet: () => Promise<void>;
 
-  forceLockWallet: () => Promise<void>;
-
   changeWalletPassphrase: (currentPassword: string, newPassword: string) => Promise<void>;
 
   sendFromDefaultAccount: (toAddress: string, amount: number, feeRate: number) => Promise<string>;
@@ -55,8 +53,6 @@ interface WalletApi {
   getBalance: (account?: string, minconf?: number) => Promise<number>;
 
   validateAddress: (address: string) => Promise<{ isValid: boolean }>;
-
-  estimateFee: (numBlocks: number) => Promise<number>;
 }
 
 interface WalletSendError {
@@ -67,6 +63,9 @@ interface WalletSendError {
 type WalletSendResult = {ok: true; txid: string} | {ok: false; error: WalletSendError};
 
 type WalletBridgeApi = Omit<WalletApi, 'sendFromDefaultAccount'> & {
+  // The manager and the fee provider handle these outside Oyster.
+  forceLockWallet: () => Promise<void>;
+  estimateFee: (numBlocks: number) => Promise<number>;
   sendFromDefaultAccount: (...args: Parameters<WalletApi['sendFromDefaultAccount']>) => Promise<WalletSendResult>;
 };
 
