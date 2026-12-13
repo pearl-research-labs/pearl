@@ -336,7 +336,7 @@ func TestRecoveryIgnoresLeftoverScope(t *testing.T) {
 			foundIndex := props.ExternalKeyCount + 2
 			foundAddr := deriveV115Addr(t, waddrmgr.KeyScopeBIP0086, 0, waddrmgr.ExternalBranch, foundIndex)
 			start := w.Manager.SyncedTo().Height
-			client := &filterScriptChainClient{tip: start + 2}
+			client := &filterScriptChainClient{prev: w.SyncedTo().Hash, tip: start + 2}
 			var requests int
 			client.filter = func(call int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
 				requests++

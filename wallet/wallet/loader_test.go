@@ -155,7 +155,7 @@ func TestLoaderRecoveryWindow(t *testing.T) {
 	require.NoError(t, err)
 
 	start := w.Manager.SyncedTo().Height
-	client := &filterScriptChainClient{tip: start + 1}
+	client := &filterScriptChainClient{prev: w.SyncedTo().Hash, tip: start + 1}
 	var requests int
 	client.filter = func(_ int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
 		requests++

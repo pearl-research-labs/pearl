@@ -126,11 +126,8 @@ func (s *NeutrinoClient) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop replicates the RPC client's Stop method.
-//
-// TODO(mstreet3): The Stop method does not cancel the long-running rescan
-// goroutine.  This is a memory leak.  Stop should shutdown the rescan goroutine
-// and reset the scanning state of the NeutrinoClient to false.
+// Stop also interrupts any Update blocked on the rescan goroutine. Do
+// not take rescanMtx here: the blocked Update holds it.
 func (s *NeutrinoClient) Stop() {
 	s.clientMtx.Lock()
 	defer s.clientMtx.Unlock()
@@ -139,11 +136,24 @@ func (s *NeutrinoClient) Stop() {
 	}
 	close(s.quit)
 	s.started = false
+	if s.scanning {
+		select {
+		case <-s.rescanQuit: // Rescan is already replacing this scan.
+		default:
+			close(s.rescanQuit)
+		}
+		s.scanning = false
+	}
 }
 
-// WaitForShutdown replicates the RPC client's WaitForShutdown method.
+// WaitForShutdown joins the scan before the chain service closes its database.
 func (s *NeutrinoClient) WaitForShutdown() {
 	s.wg.Wait()
+	s.rescanMtx.Lock()
+	defer s.rescanMtx.Unlock()
+	if s.rescan != nil {
+		s.rescan.WaitForShutdown()
+	}
 }
 
 // GetBlock replicates the RPC client's GetBlock command.
@@ -290,6 +300,10 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 		s.clientMtx.Lock()
 		s.rescan = nil
 		s.rescanErr = nil
+		if !s.started {
+			s.clientMtx.Unlock()
+			return neutrino.ErrRescanExit
+		}
 	}
 	s.rescanQuit = make(chan struct{})
 	s.scanning = true
@@ -359,6 +373,10 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	}
 
 	s.clientMtx.Lock()
+	if !s.started {
+		s.clientMtx.Unlock()
+		return neutrino.ErrRescanExit
+	}
 	newRescan := s.newRescan(
 		neutrino.NotificationHandlers(rpcclient.NotificationHandlers{
 			OnBlockConnected:         s.onBlockConnected,
@@ -399,6 +417,10 @@ func (s *NeutrinoClient) NotifyReceived(addrs []btcutil.Address) error {
 	defer s.rescanMtx.Unlock()
 
 	s.clientMtx.Lock()
+	if !s.started {
+		s.clientMtx.Unlock()
+		return neutrino.ErrRescanExit
+	}
 
 	// If we have a rescan running, we just need to add the appropriate
 	// addresses to the watch list.

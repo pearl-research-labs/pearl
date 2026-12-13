@@ -253,7 +253,7 @@ func (w *Wallet) quitChan() <-chan struct{} {
 
 // Stop signals all wallet goroutines to shutdown and locks the wallet.
 func (w *Wallet) Stop() {
-	<-w.endRecovery()
+	recoveryDone := w.endRecovery()
 
 	// Close quit under quitMu, so that SynchronizeRPC either counts its handler in wg first or sees quit closed.
 	w.quitMu.Lock()
@@ -275,6 +275,10 @@ func (w *Wallet) Stop() {
 		}
 		w.chainClientLock.Unlock()
 	}
+
+	// Recovery may be waiting for an RPC that only client.Stop unblocks.
+	<-recoveryDone
+	w.SetChainSynced(false)
 
 	// Lock the wallet once a transaction creation in progress has finished, and cancel any relock timeout. Unlock
 	// refuses to unlock a wallet whose quit channel is closed, so the wallet stays locked until it is started again.
@@ -513,7 +517,11 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 
 	// Verify those blocks with no database transaction held, as this
 	// queries the backend once per recorded block.
-	staleHeight, err := lowestStaleBlockHeight(chainClient, blocks)
+	_, bestHeight, err := chainClient.GetBestBlock()
+	if err != nil {
+		return err
+	}
+	staleHeight, err := lowestStaleBlockHeight(chainClient, blocks, bestHeight)
 	if err != nil {
 		return fmt.Errorf("unable to verify the wallet's %d recorded blocks against the chain: %w", len(blocks), err)
 	}
@@ -524,7 +532,7 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadWriteBucket(wtxmgrNamespaceKey)
 
-		target, err := w.forkPoint(addrmgrNs, chainClient, syncedTo.Height)
+		target, err := w.forkPoint(addrmgrNs, chainClient, min(syncedTo.Height, bestHeight))
 		if err != nil {
 			return err
 		}
@@ -582,6 +590,24 @@ func (w *Wallet) forkPoint(ns walletdb.ReadBucket, chainClient chainConn, height
 	}
 }
 
+// nextBlock checks the link even at the first height of a new batch. A
+// branch may have changed since rollbackToChain selected the starting tip.
+func nextBlock(client chainConn, prev waddrmgr.BlockStamp) (waddrmgr.BlockStamp, error) {
+	height := prev.Height + 1
+	hash, err := client.GetBlockHash(int64(height))
+	if err != nil {
+		return waddrmgr.BlockStamp{}, err
+	}
+	header, err := client.GetBlockHeader(hash)
+	if err != nil {
+		return waddrmgr.BlockStamp{}, err
+	}
+	if header.PrevBlock != prev.Hash {
+		return waddrmgr.BlockStamp{}, fmt.Errorf("%w: block %d does not extend %v", wtxmgr.ErrBlockReplaced, height, prev.Hash)
+	}
+	return waddrmgr.BlockStamp{Height: height, Hash: *hash, Timestamp: header.Timestamp}, nil
+}
+
 // canonicalStampAt returns the block stamp the chain has at the given height.
 func canonicalStampAt(chainClient chainConn, height int32) (waddrmgr.BlockStamp, error) {
 	hash, err := chainClient.GetBlockHash(int64(height))
@@ -603,11 +629,7 @@ func canonicalStampAt(chainClient chainConn, height int32) (waddrmgr.BlockStamp,
 // lowestStaleBlockHeight returns the height of the lowest given block that the
 // chain no longer has, or zero when the chain still has all of them. The
 // blocks must be ordered by ascending height.
-func lowestStaleBlockHeight(chainClient chainConn, blocks []wtxmgr.Block) (int32, error) {
-	_, bestHeight, err := chainClient.GetBestBlock()
-	if err != nil {
-		return 0, err
-	}
+func lowestStaleBlockHeight(chainClient chainConn, blocks []wtxmgr.Block, bestHeight int32) (int32, error) {
 
 	started := time.Now()
 	for _, b := range blocks {
@@ -779,7 +801,7 @@ func (w *Wallet) recovery(chainClient chain.Interface, birthdayBlock *waddrmgr.B
 	scopedMgr := w.Manager.ScopedKeyManager()
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txMgrNS := tx.ReadBucket(wtxmgrNamespaceKey)
-		credits, err := w.TxStore.UnspentOutputs(txMgrNS)
+		credits, err := w.TxStore.OutputsToWatch(txMgrNS)
 		if err != nil {
 			return err
 		}
@@ -807,32 +829,25 @@ func (w *Wallet) recovery(chainClient chain.Interface, birthdayBlock *waddrmgr.B
 	// that a wallet rescan will be performed from the wallet's tip, which
 	// will be of bestHeight after completing the recovery process.
 	var blocks []*waddrmgr.BlockStamp
-	startHeight := w.Manager.SyncedTo().Height + 1
-	for height := startHeight; height <= bestHeight; height++ {
-		if atomic.LoadUint32(&syncer.quit) == 1 {
+	prev := w.Manager.SyncedTo()
+	for prev.Height < bestHeight {
+		if atomic.LoadUint32(&syncer.quit) == 1 || w.ShuttingDown() {
 			return errors.New("recovery: forced shutdown")
 		}
-
-		hash, err := chainClient.GetBlockHash(int64(height))
+		stamp, err := nextBlock(chainClient, prev)
 		if err != nil {
 			return err
 		}
-		header, err := chainClient.GetBlockHeader(hash)
-		if err != nil {
-			return err
-		}
-		blocks = append(blocks, &waddrmgr.BlockStamp{
-			Hash:      *hash,
-			Height:    height,
-			Timestamp: header.Timestamp,
-		})
+		prev = stamp
+		height := stamp.Height
+		blocks = append(blocks, &stamp)
 
 		// It's possible for us to run into blocks before our birthday
 		// if our birthday is after our reorg safe height, so we'll make
 		// sure to not add those to the batch.
 		if height >= birthdayBlock.Height {
 			recoveryMgr.AddToBlockBatch(
-				hash, height, header.Timestamp,
+				&stamp.Hash, height, stamp.Timestamp,
 			)
 		}
 

@@ -239,7 +239,9 @@ func lowestStaleHeight(t *testing.T, w *Wallet, conn chainConn) int32 {
 	})
 	require.NoError(t, err)
 
-	height, err := lowestStaleBlockHeight(conn, blocks)
+	_, best, err := conn.GetBestBlock()
+	require.NoError(t, err)
+	height, err := lowestStaleBlockHeight(conn, blocks, best)
 	require.NoError(t, err)
 
 	return height
@@ -477,7 +479,7 @@ func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
 }
 
 // TestDisconnectBlockAfterStop delivers a disconnected tip after Wallet.Stop has cleared the chain client, as a
-// notification handled during shutdown does. The disconnect must fail without panicking and change nothing, so the
+// notification handled during shutdown does. The disconnect is ignored because the wallet is no longer synced, so the
 // next start finds the stale tip and rolls it back.
 func TestDisconnectBlockAfterStop(t *testing.T) {
 	w := testWallet(t)
@@ -495,7 +497,8 @@ func TestDisconnectBlockAfterStop(t *testing.T) {
 			return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight+1))
 		})
 	})
-	require.ErrorIs(t, err, errChainNotConnected)
+	require.NoError(t, err)
+	require.False(t, w.ChainSynced())
 
 	assert.True(t, hasStoredCredit(t, w, orphan))
 	assert.Equal(t, forkHeight+1, w.Manager.SyncedTo().Height)

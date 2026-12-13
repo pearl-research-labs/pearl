@@ -34,53 +34,38 @@ func (w *Wallet) handleChainNotifications() {
 		return
 	}
 
-	catchUpHashes := func(w *Wallet, client chain.Interface,
-		height int32) error {
-		// TODO(aakselrod): There's a race condition here, which
-		// happens when a reorg occurs between the
-		// RescanProgress notification and the last GetBlockHash
-		// call. The solution when using pearld is to make pearld
-		// send blockconnected notifications with each block
-		// the way Neutrino does, and get rid of the loop. The
-		// other alternative is to check the final hash and,
-		// if it doesn't match the original hash returned by
-		// the notification, to roll back and restart the
-		// rescan.
-		log.Infof("Catching up block hashes to height %d, this might take a while", height)
-		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+	// Never advance past a replacement block on the strength of a height
+	// alone. Check the branch and the hash named by the rescan before
+	// committing any of the new hashes.
+	catchUpHashes := func(height int32, expected *chainhash.Hash) error {
+		tip := w.Manager.SyncedTo()
+		if height < tip.Height {
+			return nil
+		}
+		var blocks []waddrmgr.BlockStamp
+		for tip.Height < height {
+			next, err := nextBlock(chainClient, tip)
+			if err != nil {
+				return err
+			}
+			blocks = append(blocks, next)
+			tip = next
+		}
+		if expected == nil || tip.Hash != *expected {
+			return wtxmgr.ErrBlockReplaced
+		}
+		if len(blocks) == 0 {
+			return nil
+		}
+		return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-			startBlock := w.Manager.SyncedTo()
-
-			for i := startBlock.Height + 1; i <= height; i++ {
-				hash, err := client.GetBlockHash(int64(i))
-				if err != nil {
-					return err
-				}
-				header, err := chainClient.GetBlockHeader(hash)
-				if err != nil {
-					return err
-				}
-
-				bs := waddrmgr.BlockStamp{
-					Height:    i,
-					Hash:      *hash,
-					Timestamp: header.Timestamp,
-				}
-				err = w.Manager.SetSyncedTo(ns, &bs)
-				if err != nil {
+			for i := range blocks {
+				if err := w.Manager.SetSyncedTo(ns, &blocks[i]); err != nil {
 					return err
 				}
 			}
 			return nil
 		})
-		if err != nil {
-			log.Errorf("Failed to update address manager sync state for height %d: %v", height, err)
-			return err
-		}
-
-		log.Info("Done catching up block hashes")
-		return nil
 	}
 
 	waitForSync := func(birthdayBlock *waddrmgr.BlockStamp) error {
@@ -119,6 +104,7 @@ func (w *Wallet) handleChainNotifications() {
 
 	// resync checks the birthday block, so that the sync does not miss relevant events, and then syncs with the backend.
 	resync := func() error {
+		w.SetChainSynced(false)
 		birthdayStore := &walletBirthdayStore{
 			db:      w.db,
 			manager: w.Manager,
@@ -182,19 +168,18 @@ func (w *Wallet) handleChainNotifications() {
 				notificationName = "filtered block connected"
 
 			case *chain.RescanProgress:
-				err = catchUpHashes(w, chainClient, n.Height)
+				err = catchUpHashes(n.Height, &n.Hash)
 				notificationName = "rescan progress"
 				log.Infof("Rescanned through block %v (height %d)", n.Hash, n.Height)
 			case *chain.RescanFinished:
-				err = catchUpHashes(w, chainClient, n.Height)
+				err = catchUpHashes(n.Height, n.Hash)
 				notificationName = "rescan finished"
 				// The wallet is synced only if the hashes up to the rescanned height were recorded.
 				if err == nil {
 					w.SetChainSynced(true)
+					w.wg.Go(w.resendUnminedTxsAfterRescan)
 					log.Infof("Finished rescan (synced to block %s, height %d)", n.Hash, n.Height)
 				}
-
-				go w.resendUnminedTxsAfterRescan()
 			}
 			if err != nil {
 				// If we received a block connected notification
@@ -218,6 +203,7 @@ func (w *Wallet) handleChainNotifications() {
 				// one the wallet holds: the sync rolls the wallet back to the chain and scans from there.
 				_, finished := n.(*chain.RescanFinished)
 				if finished || errors.Is(err, wtxmgr.ErrBlockReplaced) {
+					w.SetChainSynced(false)
 					select {
 					case <-time.After(w.syncRetryInterval):
 					case <-w.quitChan():

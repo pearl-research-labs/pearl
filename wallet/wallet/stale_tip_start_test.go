@@ -5,6 +5,7 @@
 package wallet
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
@@ -13,6 +14,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
+	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -109,4 +111,62 @@ func TestSyncFindsPaymentInReplacedTip(t *testing.T) {
 			"window %d: the rescan starts above the replaced block and the payment in its replacement was not found",
 			window)
 	}
+}
+
+type boundedReorgChain struct{ reorgChainConn }
+
+func (c *boundedReorgChain) GetBlockHash(h int64) (*chainhash.Hash, error) {
+	if h > int64(c.tip) {
+		return nil, fmt.Errorf("block number out of range %d > %d", h, c.tip)
+	}
+	return c.reorgChainConn.GetBlockHash(h)
+}
+
+func TestRollbackFromHigherWalletTip(t *testing.T) {
+	w := testWallet(t)
+	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight)
+	setBirthdayBlock(t, w)
+	mineCoinbase(t, w, orphanedBranch, forkHeight)
+	c := &boundedReorgChain{reorgChainConn{branch: canonicalBranch, tip: forkHeight - 1}}
+	require.NoError(t, w.rollbackToChain(c))
+	require.Equal(t, forkHeight-1, w.SyncedTo().Height)
+}
+
+type changingTipClient struct {
+	staleTipChainClient
+	firstPhase bool
+}
+
+func (c *changingTipClient) GetBlockHash(h int64) (*chainhash.Hash, error) {
+	if c.firstPhase && h == int64(forkHeight) {
+		hash := branchHash(orphanedBranch, forkHeight)
+		return &hash, nil
+	}
+	return c.staleTipChainClient.GetBlockHash(h)
+}
+
+func (c *changingTipClient) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHeader, error) {
+	header, err := c.staleTipChainClient.GetBlockHeader(hash)
+	if *hash == branchHash(orphanedBranch, forkHeight) {
+		c.firstPhase = false
+	}
+	return header, err
+}
+
+func TestRecoveryBranchChange(t *testing.T) {
+	w := testWalletWithParams(t, &chaincfg.SimNetParams)
+	w.recoveryWindow = recoveryWindow
+	addr, err := w.CurrentAddress(0)
+	require.NoError(t, err)
+	pk, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	payment := &wire.MsgTx{TxIn: []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Index: 7}}}, TxOut: []*wire.TxOut{wire.NewTxOut(100000, pk)}}
+	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight)
+	setBirthdayBlock(t, w)
+	c := &changingTipClient{staleTipChainClient{tip: forkHeight + 1, payment: payment}, true}
+	w.chainClient = c
+	require.ErrorIs(t, w.syncWithChain(testBirthdayStamp()), wtxmgr.ErrBlockReplaced)
+	require.Equal(t, forkHeight, w.SyncedTo().Height)
+	require.NoError(t, w.syncWithChain(testBirthdayStamp()))
+	require.NotNil(t, txDetails(t, w, payment.TxHash()))
 }

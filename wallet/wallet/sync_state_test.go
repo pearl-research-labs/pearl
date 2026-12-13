@@ -167,8 +167,7 @@ func TestRescanCatchUpFailure(t *testing.T) {
 		require.NotContains(t, logs.String(), "Finished rescan")
 		require.NotContains(t, logs.String(), "Done catching up block hashes")
 
-		// The unmined transaction is still resent once the rescan has finished.
-		require.Equal(t, w.unminedTx, receive(t, c.sent, "the unmined transaction to be resent"))
+		require.Empty(t, c.sent, "a failed catch-up must not resend payments")
 
 		// The second sync catches up and the next block is recorded.
 		require.Equal(t, rescanTestHash(params, rescanTestSyncedHeight), rescan.start)
@@ -177,6 +176,7 @@ func TestRescanCatchUpFailure(t *testing.T) {
 		c.barrier(t)
 		w.requireSyncedHeight(t, rescanTestTip, "after the second rescan finished")
 		require.True(t, w.ChainSynced(), "not synced after the second rescan finished")
+		require.Equal(t, w.unminedTx, receive(t, c.sent, "resend after catch-up"))
 		require.Contains(t, logs.String(), "Finished rescan")
 
 		w.connectTestBlock(t, c.rescanChainClient)

@@ -106,7 +106,7 @@ func (p *reconnectPearld) serve(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
-			header := wire.BlockHeader{Timestamp: rescanTestStamp(p.params, p.heights[*hash]).Timestamp}
+			header := wire.BlockHeader{PrevBlock: rescanTestHash(p.params, p.heights[*hash]-1), Timestamp: rescanTestStamp(p.params, p.heights[*hash]).Timestamp}
 			var buf bytes.Buffer
 			if err := header.Serialize(&buf); err != nil {
 				return

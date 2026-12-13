@@ -26,7 +26,8 @@ var errFilterBlocksTest = errors.New("filter blocks test failure")
 type filterScriptChainClient struct {
 	mockChainClient
 
-	tip int32
+	tip  int32
+	prev chainhash.Hash
 
 	// filter answers the FilterBlocks calls in order: call is counted from 0 for each recovery run.
 	filter func(call int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error)
@@ -47,8 +48,10 @@ func (c *filterScriptChainClient) GetBlockHash(height int64) (*chainhash.Hash, e
 	return &hash, nil
 }
 
-func (c *filterScriptChainClient) GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader, error) {
-	return &wire.BlockHeader{Timestamp: time.Unix(1_700_000_000, 0)}, nil
+func (c *filterScriptChainClient) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHeader, error) {
+	prev := c.prev
+	c.prev = *hash
+	return &wire.BlockHeader{PrevBlock: prev, Timestamp: time.Unix(1_700_000_000, 0)}, nil
 }
 
 func (c *filterScriptChainClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
@@ -79,7 +82,7 @@ func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 	// Two blocks: the first pays to the address at foundIndex, the second is filtered after the found address
 	// has been extended to and marked used.
 	start := w.Manager.SyncedTo().Height
-	client := &filterScriptChainClient{tip: start + 2}
+	client := &filterScriptChainClient{prev: w.SyncedTo().Hash, tip: start + 2}
 	found := func(req *chain.FilterBlocksRequest) *chain.FilterBlocksResponse {
 		require.Equal(t, foundAddr.Address().String(), req.ExternalAddrs[foundIndex].String())
 		return &chain.FilterBlocksResponse{
@@ -99,6 +102,7 @@ func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 	require.ErrorIs(t, w.recovery(client, birthday), errFilterBlocksTest)
 
 	client.calls = 0
+	client.prev = w.SyncedTo().Hash
 	client.filter = func(call int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
 		if call == 0 {
 			return found(req), nil

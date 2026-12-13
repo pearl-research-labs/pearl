@@ -257,11 +257,22 @@ func TestNeutrinoClientSequentialStartStop(t *testing.T) {
 func TestNeutrinoClientNotifyReceived(t *testing.T) {
 	const calls = 50
 	nc := newMockNeutrinoClient()
+	require.NoError(t, nc.Start(t.Context()))
 
 	for range calls {
 		require.NoError(t, nc.NotifyReceived(nil))
 	}
 	require.Equal(t, calls-1, nc.rescan.(*mockRescanner).updateArgs.Len())
+	quit := nc.rescanQuit
+	nc.Stop()
+	nc.WaitForShutdown()
+	require.False(t, nc.scanning)
+	select {
+	case <-quit:
+	default:
+		t.Fatal("rescan still running after shutdown")
+	}
+	require.Error(t, nc.NotifyReceived(nil))
 }
 
 // TestNeutrinoClientNotifyReceivedRescan verifies concurrent calls to
