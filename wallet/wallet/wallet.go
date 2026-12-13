@@ -90,7 +90,8 @@ type Wallet struct {
 	chainClientSynced  bool
 	chainClientSyncMtx sync.Mutex
 
-	newAddrMtx sync.Mutex
+	newAddrMtx    sync.Mutex
+	failedWatches map[uint32]btcutil.Address // guarded by newAddrMtx
 
 	// A newly created pearld payment reserves inputs immediately but can still
 	// fail before acceptance. Protect its first attempt from competing relay,
@@ -1025,14 +1026,23 @@ func (w *Wallet) CurrentAddress(account uint32) (btcutil.Address, error) {
 		return nil, err
 	}
 
-	// If a new address had to be created to satisfy the query, have the chain backend watch it.
-	if created {
-		err = chainClient.NotifyReceived([]btcutil.Address{addr})
-		if err != nil {
-			return nil, err
-		}
+	if created || w.failedWatches[account] != nil {
+		return w.watchReceive(chainClient, account, addr)
 	}
+	return addr, nil
+}
 
+// watchReceive keeps a failed registration retryable under newAddrMtx.
+// On reopen the rescan registers all persisted addresses.
+func (w *Wallet) watchReceive(client chain.Interface, account uint32, addr btcutil.Address) (btcutil.Address, error) {
+	if err := client.NotifyReceived([]btcutil.Address{addr}); err != nil {
+		if w.failedWatches == nil {
+			w.failedWatches = make(map[uint32]btcutil.Address)
+		}
+		w.failedWatches[account] = addr
+		return nil, err
+	}
+	delete(w.failedWatches, account)
 	return addr, nil
 }
 
@@ -1836,6 +1846,9 @@ func (w *Wallet) NewAddress(account uint32) (btcutil.Address, error) {
 	w.newAddrMtx.Lock()
 	defer w.newAddrMtx.Unlock()
 
+	if addr := w.failedWatches[account]; addr != nil {
+		return w.watchReceive(chainClient, account, addr)
+	}
 	var addr btcutil.Address
 	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
@@ -1847,13 +1860,7 @@ func (w *Wallet) NewAddress(account uint32) (btcutil.Address, error) {
 		return nil, err
 	}
 
-	// Notify the rpc server about the newly created address.
-	err = chainClient.NotifyReceived([]btcutil.Address{addr})
-	if err != nil {
-		return nil, err
-	}
-
-	return addr, nil
+	return w.watchReceive(chainClient, account, addr)
 }
 
 // newAddress returns the next external chained address of the account.

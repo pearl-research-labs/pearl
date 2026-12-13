@@ -5,6 +5,7 @@
 package wallet
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -166,9 +167,8 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 
 	err = w.RenameAccount(1, "default")
 	requireManagerError(t, err, waddrmgr.ErrDuplicateAccount, "account with the same name already exists")
-	// The reserved name is the name of the stored imported account, so it is refused as a duplicate.
 	err = w.RenameAccount(1, waddrmgr.ImportedAddrAccountName)
-	requireManagerError(t, err, waddrmgr.ErrDuplicateAccount, "account with the same name already exists")
+	requireManagerError(t, err, waddrmgr.ErrInvalidAccount, "reserved account name")
 	err = w.RenameAccount(1, "")
 	requireManagerError(t, err, waddrmgr.ErrInvalidAccount, "accounts may not be named the empty string")
 	err = w.RenameAccount(waddrmgr.ImportedAddrAccount, "imports")
@@ -259,4 +259,27 @@ func TestCurrentAddressAfterUseAndReopen(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
 	require.Equal(t, second.String(), current(w, 1).String())
 	require.Empty(t, client.notified)
+}
+
+func TestRetryReceiveWatch(t *testing.T) {
+	w := testWallet(t)
+	var first btcutil.Address
+	var calls int
+	w.chainClient = &scriptedChainClient{notify: func(addrs []btcutil.Address) error {
+		calls++
+		if calls == 1 {
+			first = addrs[0]
+			return errors.New("watch unavailable")
+		}
+		require.Equal(t, first, addrs[0])
+		return nil
+	}}
+	_, err := w.CurrentAddress(0)
+	require.Error(t, err)
+	for range 2 {
+		a, err := w.CurrentAddress(0)
+		require.NoError(t, err)
+		require.Equal(t, first.String(), a.String())
+	}
+	require.Equal(t, 2, calls)
 }
