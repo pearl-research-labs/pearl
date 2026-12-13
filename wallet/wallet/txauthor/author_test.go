@@ -106,6 +106,25 @@ func TestOrdinaryPaymentSkipsUneconomicInput(t *testing.T) {
 	require.Equal(t, inputs[1].OutPoint, ordinary.Tx.TxIn[0].PreviousOutPoint)
 }
 
+func TestSelectionRoundsWitnessSizeAcrossInputs(t *testing.T) {
+	script := p2trOutputs(0)[0].PkScript
+	var inputs []Input
+	for i, value := range []btcutil.Amount{100_000, 578, 578} {
+		inputs = append(inputs, Input{Previous: *p2trOutputs(value)[0], OutPoint: wire.OutPoint{Index: uint32(i)}, Signer: TaprootSigner{}})
+	}
+	// The second input costs 580 grains on its own. The second and
+	// third together cost 1,150 grains, less than their combined value.
+	for n, want := range map[int]int64{1: 98_890, 2: 98_890, 3: 98_896} {
+		maximum, err := NewMaxTransaction(script, 10_000, slices.Values(inputs[:n]))
+		require.NoError(t, err)
+		require.Equal(t, want, maximum.Tx.TxOut[0].Value)
+	}
+	ordinary, err := NewUnsignedTransaction(p2trOutputs(98_895), 10_000, slices.Values(inputs), script)
+	require.NoError(t, err)
+	require.Len(t, ordinary.Tx.TxIn, 3)
+	require.EqualValues(t, 2261, ordinary.Fee)
+}
+
 func TestSigningRequiresFinalChange(t *testing.T) {
 	input := Input{Previous: *p2trOutputs(100_000)[0], Signer: TaprootSigner{}}
 	tx, err := NewUnsignedTransaction(p2trOutputs(50_000), 1000, slices.Values([]Input{input}), input.Previous.PkScript)
