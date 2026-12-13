@@ -9,7 +9,6 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
-	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
@@ -234,27 +233,20 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
 
 	var owned []btcutil.Address
 	for i, output := range rec.MsgTx.TxOut {
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript, w.chainParams)
+		ma, err := w.scriptOwner(addrNs, output.PkScript)
 		if err != nil {
+			return nil, err
+		}
+		if ma == nil {
 			continue
 		}
-		for _, addr := range addrs {
-			ma, err := w.Manager.Address(addrNs, addr)
-			if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			owned = append(owned, addr)
-			// An account discovered during recovery may own another
-			// output of an existing transaction. AddCredit is idempotent.
-			if err := w.TxStore.AddCredit(txNs, rec, block, uint32(i), ma.Internal()); err != nil {
-				return nil, err
-			}
-			if err := w.Manager.MarkUsed(addrNs, addr); err != nil {
-				return nil, err
-			}
+		owned = append(owned, ma.Address())
+		// Recovery may discover another credit on an existing transaction.
+		if err := w.TxStore.AddCredit(txNs, rec, block, uint32(i), ma.Internal()); err != nil {
+			return nil, err
+		}
+		if err := w.Manager.MarkUsed(addrNs, ma.Address()); err != nil {
+			return nil, err
 		}
 	}
 	return owned, nil

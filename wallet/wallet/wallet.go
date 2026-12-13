@@ -388,6 +388,10 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		}
 	}
 
+	// Serialize watch installation with receive address issuance.
+	w.newAddrMtx.Lock()
+	defer w.newAddrMtx.Unlock()
+
 	// Finally, we'll trigger a wallet rescan and request notifications for
 	// transactions sending to all wallet addresses and spending all wallet
 	// UTXOs.
@@ -876,12 +880,54 @@ func (w *Wallet) AccountAddresses(account uint32) (addrs []btcutil.Address, err 
 type ownedOutput struct {
 	wtxmgr.Credit
 
-	Account uint32
-	Address btcutil.Address
+	Account  uint32
+	Address  btcutil.Address
+	Internal bool
 
 	// Confs is the number of confirmations at the wallet's sync height: 0 for an unmined output and for an output
 	// mined in a block above the sync height.
 	Confs int32
+}
+
+// scriptOwner checks membership in this snapshot before consulting the
+// address cache. The key in the address index omits the witness version.
+func (w *Wallet) scriptOwner(ns walletdb.ReadBucket, script []byte) (waddrmgr.ManagedAddress, error) {
+	_, addrs, _, err := txscript.ExtractPkScriptAddrs(script, w.chainParams)
+	if err != nil || len(addrs) != 1 {
+		return nil, nil
+	}
+	addr := addrs[0]
+	_, account, err := w.Manager.AddrAccount(ns, addr)
+	if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ma, err := w.Manager.Address(ns, addr)
+	if err != nil {
+		return nil, err
+	}
+	expected, err := txscript.PayToAddrScript(ma.Address())
+	if err != nil {
+		return nil, err
+	}
+	if ma.InternalAccount() != account || !bytes.Equal(script, expected) {
+		return nil, fmt.Errorf("address index disagrees with wallet output for %v", addr)
+	}
+	return ma, nil
+}
+
+func (w *Wallet) ownedCredit(ns walletdb.ReadBucket, credit wtxmgr.Credit, height int32) (*ownedOutput, error) {
+	ma, err := w.scriptOwner(ns, credit.PkScript)
+	if err != nil || ma == nil {
+		return nil, err
+	}
+	return &ownedOutput{Credit: credit, Account: ma.InternalAccount(), Address: ma.Address(), Internal: ma.Internal(), Confs: calcConf(credit.Height, height)}, nil
+}
+
+func (w *Wallet) mature(output *ownedOutput) bool {
+	return !output.FromCoinBase || output.Confs >= int32(w.chainParams.CoinbaseMaturity)
 }
 
 // ownedUnspent returns the unspent outputs that pay an address the address manager knows, which balances,
@@ -904,28 +950,15 @@ func (w *Wallet) ownedUnspent(dbtx walletdb.ReadTx) ([]ownedOutput, error) {
 		return nil, err
 	}
 
-	coinbaseMaturity := int32(w.chainParams.CoinbaseMaturity)
 	owned := make([]ownedOutput, 0, len(unspent))
 	for _, credit := range unspent {
-		confs := calcConf(credit.Height, syncedTo.Height)
-		if credit.FromCoinBase && confs < coinbaseMaturity {
-			continue
-		}
-
-		// The wallet records only outputs to its own taproot addresses, whose scripts pay exactly one address.
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(credit.PkScript, w.chainParams)
-		if err != nil || len(addrs) != 1 {
-			continue
-		}
-		_, account, err := w.Manager.AddrAccount(addrmgrNs, addrs[0])
-		if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
-			continue
-		}
+		output, err := w.ownedCredit(addrmgrNs, credit, syncedTo.Height)
 		if err != nil {
 			return nil, err
 		}
-
-		owned = append(owned, ownedOutput{Credit: credit, Account: account, Address: addrs[0], Confs: confs})
+		if output != nil && w.mature(output) {
+			owned = append(owned, *output)
+		}
 	}
 	return owned, nil
 }
