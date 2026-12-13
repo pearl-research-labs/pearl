@@ -8,6 +8,12 @@ import type {
   WalletSendResult,
 } from '../../../types/app-bridge';
 
+// sendmany accepts PRL. Match btcutil.NewAmount's positive rounding,
+// including the loss of precision when adding 0.5 to a large integer.
+function exactInPRL(grains: number) {
+  return Number.isSafeInteger(grains) && grains > 0 && Math.trunc((grains / 1e8) * 1e8 + 0.5) === grains;
+}
+
 class WalletRpcMethods {
   constructor(private readonly rpc: RpcClient) {}
 
@@ -83,22 +89,22 @@ class WalletRpcMethods {
   }
 
   async quotePayment(address: string, amount: number, rate: number, max: boolean) {
+    if (!exactInPRL(rate)) throw new Error('The fee rate cannot be represented exactly.');
     const quote = await this.rpc.call<PaymentQuote>('getpaymentquote', ['default', address, amount, rate, 0, max]);
-    if (![quote.amount, quote.fee, quote.change, quote.total_debit].every(Number.isSafeInteger)) {
+    if (!exactInPRL(quote.amount) || ![quote.fee, quote.change, quote.total_debit].every(Number.isSafeInteger)) {
       throw new Error('This payment exceeds the desktop wallet’s exact amount range.');
     }
     return quote;
   }
 
   async sendFromDefaultAccount({address, quote, rate, max}: PaymentReview): Promise<WalletSendResult> {
-    const outputs = {[address]: quote.amount / 1e8};
-    if (!Number.isSafeInteger(quote.amount) || Math.round(outputs[address] * 1e8) !== quote.amount) {
-      return {ok: false, error: 'The payment amount cannot be represented exactly.'};
+    if (!exactInPRL(quote.amount) || !exactInPRL(rate)) {
+      return {ok: false, error: 'The amount or fee rate cannot be represented exactly.'};
     }
     try {
       const payment = await this.rpc.call<{txid: string; warning?: string}>('sendmany', [
         'default',
-        outputs,
+        {[address]: quote.amount / 1e8},
         rate / 1e8,
         0,
         '',

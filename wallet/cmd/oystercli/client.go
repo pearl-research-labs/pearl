@@ -205,8 +205,17 @@ func (c *client) rebroadcastTransaction(txid string, parents []string) (*btcjson
 
 func (c *client) quote(account, address string, amount, rate btcutil.Amount, maximum bool) (*btcjson.GetPaymentQuoteResult, error) {
 	var res btcjson.GetPaymentQuoteResult
-	err := c.rawCall("getpaymentquote", &res, account, address, int64(amount), int64(rate), 1, maximum)
-	return &res, err
+	if err := c.rawCall("getpaymentquote", &res, account, address, int64(amount), int64(rate), 1, maximum); err != nil {
+		return nil, err
+	}
+	// Only offer a review if sendmany's PRL arguments preserve the quote.
+	for _, value := range []btcutil.Amount{btcutil.Amount(res.Amount), rate} {
+		back, err := btcutil.NewAmount(value.ToPRL())
+		if err != nil || back != value || value <= 0 {
+			return nil, errors.New("the amount or fee rate cannot be represented exactly")
+		}
+	}
+	return &res, nil
 }
 
 func (c *client) send(account, address string, rate btcutil.Amount, maximum bool, q *btcjson.GetPaymentQuoteResult) (*btcjson.ReviewedSendResult, error) {

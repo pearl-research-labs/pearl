@@ -98,6 +98,19 @@ func TestPendingTxCalls(t *testing.T) {
 	assert.Equal(t, []string{parent, txid}, announced.Announced)
 }
 
+func TestQuoteRequiresExactSendValues(t *testing.T) {
+	const inexact = 1<<52 + 1
+	amount := int64(inexact)
+	c, _ := fakeRPCClient(t, func(rpcRequest) interface{} { return btcjson.GetPaymentQuoteResult{Amount: amount} })
+	_, err := c.quote("default", "recipient", 0, 1000, true)
+	require.ErrorContains(t, err, "represented exactly")
+	amount = 298221
+	_, err = c.quote("default", "recipient", 0, inexact, true)
+	require.ErrorContains(t, err, "represented exactly")
+	_, err = c.quote("default", "recipient", 0, 1000, true)
+	require.NoError(t, err)
+}
+
 func TestSendMissingID(t *testing.T) {
 	c, _ := fakeRPCClient(t, func(rpcRequest) interface{} { return nil })
 	_, err := c.send("default", "recipient", 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 100000000})

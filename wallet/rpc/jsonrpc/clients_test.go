@@ -468,6 +468,7 @@ func TestV115ReviewedPayment(t *testing.T) {
 	var q btcjson.GetPaymentQuoteResult
 	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getpaymentquote", "default", v115SecondAddr, 150000000, 10000, 0, false)), &q))
 	require.Equal(t, int64(150000000), q.Amount)
+	require.Equal(t, []string{}, q.Ancestors, "independent payments encode ancestors as []")
 	require.Equal(t, q.Amount+q.Fee, q.TotalDebit)
 	require.Equal(t, before.BlockHash, q.BlockHash)
 	require.True(t, w.Locked())

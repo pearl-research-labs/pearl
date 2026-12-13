@@ -87,6 +87,18 @@ test('review preserves exact grains and approved ancestors through IPC', async (
   ]);
 });
 
+test('reject inexact rates and amounts before submitting the reviewed payment', async () => {
+  const {bridge, requests} = walletBridge(null);
+  for (const value of [2 ** 52 - 1, 2 ** 52 + 1, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(bridge.wallet.quotePayment('recipient', 0, value, true), /fee rate/);
+    const badRate = await bridge.wallet.sendFromDefaultAccount({...review, rate: value});
+    const badAmount = await bridge.wallet.sendFromDefaultAccount({...review, quote: {...review.quote, amount: value}});
+    assert.equal(badRate.ok, false);
+    assert.equal(badAmount.ok, false);
+  }
+  assert.equal(requests.length, 0);
+});
+
 test('Max requests a read-only wallet quote at zero depth', async () => {
   const {bridge, requests} = walletBridge({result: {...review.quote, change: 0, total_debit: 300000}, error: null});
   await bridge.wallet.quotePayment('recipient', 0, 1000, true);
