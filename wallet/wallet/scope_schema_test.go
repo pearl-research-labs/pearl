@@ -72,7 +72,7 @@ func unknownScopeSchemaErr(hex string) waddrmgr.ManagerError {
 	return waddrmgr.ManagerError{
 		ErrorCode: waddrmgr.ErrUnsupportedAddressType,
 		Description: "the wallet database records an address schema this version does not understand for scope " +
-			waddrmgr.KeyScopeBIP0086.String() + ", stored as hex \"" + hex + "\"; it was probably written by " +
+			waddrmgr.TaprootScope(&chaincfg.TestNetParams).String() + ", stored as hex \"" + hex + "\"; it was probably written by " +
 			"different, newer software",
 	}
 }
@@ -93,7 +93,7 @@ func TestOpenStoredScopeSchema(t *testing.T) {
 	created, err := os.ReadFile(filepath.Join(dir, WalletDBName))
 	require.NoError(t, err)
 
-	bip0086Key := scopeSchemaKey(waddrmgr.KeyScopeBIP0086)
+	bip0086Key := scopeSchemaKey(waddrmgr.TaprootScope(&chaincfg.TestNetParams))
 	require.Equal(t, map[string][]byte{bip0086Key: {0, 0}}, storedScopeSchemas(t, filepath.Join(dir, WalletDBName)),
 		"scope-schema rows written on create")
 
@@ -115,7 +115,7 @@ func TestOpenStoredScopeSchema(t *testing.T) {
 			caseDir := t.TempDir()
 			dbPath := filepath.Join(caseDir, WalletDBName)
 			require.NoError(t, os.WriteFile(dbPath, created, 0o600))
-			setStoredScopeSchema(t, dbPath, waddrmgr.KeyScopeBIP0086, tc.schema)
+			setStoredScopeSchema(t, dbPath, waddrmgr.TaprootScope(&chaincfg.TestNetParams), tc.schema)
 			before, err := os.ReadFile(dbPath)
 			require.NoError(t, err)
 
@@ -145,8 +145,7 @@ func TestOpenStoredScopeSchema(t *testing.T) {
 // the BIP0086 scope and the purpose-222 scope. Opening it keeps both rows as they are. The purpose-222 row is not
 // checked, so the database opens whatever that row holds, while any change to the BIP0086 row is refused.
 func TestV115ScopeSchemas(t *testing.T) {
-	useSimnetKeyScopes(t)
-	bip0086Key := scopeSchemaKey(waddrmgr.KeyScopeBIP0086)
+	bip0086Key := scopeSchemaKey(waddrmgr.TaprootScope(&chaincfg.SimNetParams))
 	legacyKey := scopeSchemaKey(v115LegacyScope)
 
 	tests := []struct {
@@ -160,7 +159,7 @@ func TestV115ScopeSchemas(t *testing.T) {
 		{name: "purpose-222 row with one byte", scope: v115LegacyScope, schema: []byte{0}},
 		{
 			name:    "BIP0086 row with type 2",
-			scope:   waddrmgr.KeyScopeBIP0086,
+			scope:   waddrmgr.TaprootScope(&chaincfg.SimNetParams),
 			schema:  []byte{2, 2},
 			wantErr: unknownScopeSchemaErr("0202"),
 		},

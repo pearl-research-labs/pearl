@@ -75,7 +75,7 @@ func TestImportedKeysIgnored(t *testing.T) {
 
 	db, mgr := setupManager(t)
 
-	scope := KeyScopeBIP0086
+	scope := mainNetScope
 	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
 		return mgr.Unlock(tx.ReadBucket(waddrmgrNamespaceKey), privPassphrase)
 	})

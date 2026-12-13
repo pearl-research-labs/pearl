@@ -2004,7 +2004,7 @@ func createScopedManagerNS(ns walletdb.ReadWriteBucket, scope *KeyScope) error {
 // the manager data.  This includes things such as all of the buckets as well
 // as the version and creation date. In addition to creating the key space for
 // the root address manager, we'll also create the BIP0086 scope.
-func createManagerNS(ns walletdb.ReadWriteBucket) error {
+func createManagerNS(ns walletdb.ReadWriteBucket, scope KeyScope) error {
 
 	// First, we'll create all the relevant buckets that stem off of the
 	// main bucket.
@@ -2034,7 +2034,6 @@ func createManagerNS(ns walletdb.ReadWriteBucket) error {
 
 	// Next, we'll create the namespace of the BIP0086 scope, after storing its
 	// address schema row.
-	scope := KeyScopeBIP0086
 	scopeKey := scopeToBytes(&scope)
 	err = scopeSchemas.Put(scopeKey[:], bip0086ScopeSchema)
 	if err != nil {

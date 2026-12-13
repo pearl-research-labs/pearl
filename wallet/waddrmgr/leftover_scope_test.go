@@ -21,7 +21,7 @@ import (
 
 // legacyScope returns the purpose-222 key scope that releases v1.1.5 through v1.5.3 created next to the BIP0086 scope.
 func legacyScope() KeyScope {
-	return KeyScope{Purpose: 222, Coin: KeyScopeBIP0086.Coin}
+	return KeyScope{Purpose: 222, Coin: mainNetScope.Coin}
 }
 
 // legacySchema is the address schema row those releases stored for the purpose-222 scope: pay-to-taproot, type 0, for
@@ -416,7 +416,7 @@ func testLeftoverScope(t *testing.T, v legacyScopeVariant) {
 
 	// The manager loads the BIP0086 scope only.
 	sm := mgr.ScopedKeyManager()
-	require.Equal(t, KeyScopeBIP0086, sm.Scope())
+	require.Equal(t, mainNetScope, sm.Scope())
 
 	// Unlocking decrypts the BIP0086 accounts only.
 	updateNS(t, db, func(ns walletdb.ReadWriteBucket) error { return mgr.Unlock(ns, privPassphrase) })
@@ -448,7 +448,7 @@ func testLeftoverScope(t *testing.T, v legacyScopeVariant) {
 			require.Equal(t, a.Address().String(), ma.Address().String())
 			owner, acct, err := mgr.AddrAccount(ns, a.Address())
 			require.NoError(t, err)
-			require.Equal(t, KeyScopeBIP0086, owner.Scope())
+			require.Equal(t, mainNetScope, owner.Scope())
 			require.Equal(t, a.InternalAccount(), acct)
 		}
 		require.NoError(t, mgr.MarkUsed(ns, ext[0].Address()))
@@ -555,7 +555,7 @@ func TestOpenWithoutBIP0086Scope(t *testing.T) {
 
 	db := createLegacyScopeDB(t, legacyScopeVariants()[0])
 	updateNS(t, db, func(ns walletdb.ReadWriteBucket) error {
-		scopeKey := scopeToBytes(&KeyScopeBIP0086)
+		scopeKey := scopeToBytes(&mainNetScope)
 		return ns.NestedReadWriteBucket(scopeBucketName).DeleteNestedBucket(scopeKey[:])
 	})
 
@@ -571,7 +571,7 @@ func TestScopedKeyManager(t *testing.T) {
 	_, mgr := setupManager(t)
 
 	sm := mgr.ScopedKeyManager()
-	require.Equal(t, KeyScopeBIP0086, sm.Scope())
+	require.Equal(t, mainNetScope, sm.Scope())
 	require.Same(t, sm, mgr.ScopedKeyManager())
 	require.Same(t, mgr.ChainParams(), sm.ChainParams())
 }

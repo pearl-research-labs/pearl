@@ -109,7 +109,7 @@ func (e *branchTestEnv) requireAccountIn(ns walletdb.ReadBucket, account uint32,
 		AccountName:      name,
 		ExternalKeyCount: ext,
 		InternalKeyCount: in,
-		KeyScope:         KeyScopeBIP0086,
+		KeyScope:         mainNetScope,
 	}, props)
 	e.requireAccountNameIn(ns, account, name)
 	e.requireLastExternalIn(ns, account, int(ext)-1)
@@ -145,7 +145,7 @@ func (e *branchTestEnv) requireAccountCacheMatchesDB() {
 
 	e.view(func(ns walletdb.ReadBucket) {
 		for account, acctInfo := range e.sm.acctInfo {
-			row, err := fetchAccountInfo(ns, &KeyScopeBIP0086, account)
+			row, err := fetchAccountInfo(ns, &mainNetScope, account)
 			if IsError(err, ErrAccountNotFound) {
 				continue
 			}
@@ -585,7 +585,7 @@ func TestNewAccountConcurrent(t *testing.T) {
 			var row *dbDefaultAccountRow
 			e.view(func(ns walletdb.ReadBucket) {
 				var err error
-				row, err = fetchAccountInfo(ns, &KeyScopeBIP0086, account)
+				row, err = fetchAccountInfo(ns, &mainNetScope, account)
 				if IsError(err, ErrAccountNotFound) {
 					row = nil
 					return

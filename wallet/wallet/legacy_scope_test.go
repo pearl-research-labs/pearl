@@ -54,16 +54,6 @@ var v115PQAddrs = map[string]uint32{
 // v115LegacyScope is the purpose-222 key scope of the v1.1.5 wallet.
 var v115LegacyScope = waddrmgr.KeyScope{Purpose: 222, Coin: chaincfg.SimNetParams.HDCoinType}
 
-// useSimnetKeyScopes sets the package-level key scopes of the address manager to the simnet coin type, as the wallet
-// does at startup, until the test ends. Tests that call it must not run in parallel.
-func useSimnetKeyScopes(t *testing.T) {
-	t.Helper()
-
-	savedScope := waddrmgr.KeyScopeBIP0086
-	waddrmgr.InitKeyScopes(chaincfg.SimNetParams.HDCoinType)
-	t.Cleanup(func() { waddrmgr.KeyScopeBIP0086 = savedScope })
-}
-
 // captureAddrMgrWarnings points the address manager's logger at a buffer until the test ends, and returns a function
 // that returns the warning lines logged so far. Tests that call it must not run in parallel.
 func captureAddrMgrWarnings(t *testing.T) func() []string {
@@ -184,12 +174,10 @@ func deriveV115Addr(t *testing.T, scope waddrmgr.KeyScope, account, branch, inde
 // TestV115SimnetWallet opens a copy of a wallet that oyster v1.1.5 wrote, with a purpose-222 scope that holds account
 // rows and no address rows, and checks that it opens without warnings, that its accounts and addresses are known with
 // their accounts, that it unlocks with its passphrase only, that it derives new addresses in each account, and that
-// the purpose-222 scope stays as the file stored it. It does not run in parallel, since it sets the package-level key
-// scopes and the address manager's logger.
+// the purpose-222 scope stays as the file stored it. It changes the address manager's logger.
 func TestV115SimnetWallet(t *testing.T) {
-	useSimnetKeyScopes(t)
 	warnings := captureAddrMgrWarnings(t)
-	scope := waddrmgr.KeyScopeBIP0086
+	scope := waddrmgr.TaprootScope(&chaincfg.SimNetParams)
 
 	pristine := dumpWalletFileScope(t, copyV115Wallet(t), v115LegacyScope)
 
@@ -276,10 +264,8 @@ func TestV115SimnetWallet(t *testing.T) {
 
 // TestRecoveryIgnoresLeftoverScope runs recovery on copies of the v1.1.5 wallet, as it is and with address rows added
 // to its purpose-222 scope, and checks that recovery finds a BIP0086 address, never asks the chain client about an
-// address derived from the purpose-222 scope, and leaves that scope as it was. It does not run in parallel, since it
-// sets the package-level key scopes and the address manager's logger.
+// address derived from the purpose-222 scope, and leaves that scope as it was. It changes the address manager's logger.
 func TestRecoveryIgnoresLeftoverScope(t *testing.T) {
-	useSimnetKeyScopes(t)
 	warnings := captureAddrMgrWarnings(t)
 
 	const numLegacyRows = 3
@@ -334,7 +320,7 @@ func TestRecoveryIgnoresLeftoverScope(t *testing.T) {
 
 			// The first block pays to an external address past the stored ones.
 			foundIndex := props.ExternalKeyCount + 2
-			foundAddr := deriveV115Addr(t, waddrmgr.KeyScopeBIP0086, 0, waddrmgr.ExternalBranch, foundIndex)
+			foundAddr := deriveV115Addr(t, waddrmgr.TaprootScope(&chaincfg.SimNetParams), 0, waddrmgr.ExternalBranch, foundIndex)
 			start := w.Manager.SyncedTo().Height
 			client := &filterScriptChainClient{prev: w.SyncedTo().Hash, tip: start + 2}
 			var requests int
@@ -403,7 +389,7 @@ func addV115LegacyAddrRows(t *testing.T, dir string, n uint32) {
 		// The stored chained rows of the default account's external branch, by index. A row is <addrType><account>
 		// <addTime><syncStatus><rawDataLen><branch><index>...
 		rows := make(map[uint32][]byte)
-		err := addrBucket(ns, waddrmgr.KeyScopeBIP0086).ForEach(func(_, v []byte) error {
+		err := addrBucket(ns, waddrmgr.TaprootScope(&chaincfg.SimNetParams)).ForEach(func(_, v []byte) error {
 			if len(v) >= 26 && v[0] == 0 && binary.LittleEndian.Uint32(v[1:5]) == 0 &&
 				binary.LittleEndian.Uint32(v[18:22]) == waddrmgr.ExternalBranch {
 

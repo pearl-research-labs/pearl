@@ -64,8 +64,7 @@ func withFewerConfs(txs []btcjson.ListTransactionsResult, confs int64) []btcjson
 // stores the hashes of blocks 0 to 114 and has no unmined transactions, with no chain client and with an SPV client
 // whose chain service is not set, so that any use of the chain backend would panic. The expected transactions are the
 // entries of the full listing with fewer confirmations than the given block has, which is what the handler listed
-// with a pearld chain client before it answered from the wallet's database. It does not run in parallel, since it
-// sets the package-level key scopes.
+// with a pearld chain client before it answered from the wallet's database.
 func TestV115ListSinceBlock(t *testing.T) {
 	backends := []struct {
 		name        string
@@ -263,7 +262,7 @@ func TestListSinceBlockOlderBlocks(t *testing.T) {
 
 // openV115WalletWithZeroHash opens a copy of the v1.1.5 simnet wallet whose stored hash at height 113 is the all-zero
 // hash. It is written the way a rollback to height 113 stored it before block 114 was connected again, which is how
-// such a hash is found in existing wallets. Like openV115Wallet, it sets the package-level key scopes.
+// such a hash is found in existing wallets.
 func openV115WalletWithZeroHash(t *testing.T) *wallet.Wallet {
 	t.Helper()
 
@@ -290,8 +289,7 @@ func openV115WalletWithZeroHash(t *testing.T) *wallet.Wallet {
 // TestV115ListSinceBlockZeroHash pins listsinceblock on a copy of the v1.1.5 simnet wallet that stores the all-zero
 // hash at height 113. The wallet treats that height as one it stores no hash for: a chain backend places block 113
 // and gives its hash as lastblock, while a backend height that contradicts a hash the wallet stores is refused, and
-// without a chain backend block 113 is not found and lastblock at height 113 is an error. It does not run in
-// parallel, since it sets the package-level key scopes.
+// without a chain backend block 113 is not found and lastblock at height 113 is an error.
 func TestV115ListSinceBlockZeroHash(t *testing.T) {
 	notConnected := &btcjson.RPCError{Code: btcjson.ErrRPCWallet, Message: "wallet is not connected to a chain backend"}
 
@@ -385,8 +383,7 @@ func (c *notifyingChainClient) GetBlockHash(int64) (*chainhash.Hash, error) {
 // TestV115ListSinceBlockAfterReorg pins listsinceblock after a reorganization that the wallet applies through its
 // chain notifications: block 114 of the v1.1.5 simnet wallet is disconnected and two blocks of another branch are
 // connected at heights 114 and 115. The fork point, block 113, is found from the wallet's stored hashes, and lastblock
-// is a stored hash for every height from 0 to the new tip. It does not run in parallel, since it sets the
-// package-level key scopes.
+// is a stored hash for every height from 0 to the new tip.
 func TestV115ListSinceBlockAfterReorg(t *testing.T) {
 	w := openV115Wallet(t)
 	client := &notifyingChainClient{ntfns: make(chan interface{})}

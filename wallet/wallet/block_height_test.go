@@ -27,10 +27,8 @@ func (c *heightCountingChainClient) GetBlockHeight(*chainhash.Hash) (int32, erro
 
 // TestV115BlockHeight pins that the v1.1.5 simnet wallet stores the hash of every block from the genesis block to its
 // sync height, and that BlockHeight and ListSinceBlock answer from those hashes. Since the stored hashes reach the
-// genesis block, a hash the wallet does not store is not found without asking the chain backend. It does not run in
-// parallel, since it sets the package-level key scopes.
+// genesis block, a hash the wallet does not store is not found without asking the chain backend.
 func TestV115BlockHeight(t *testing.T) {
-	useSimnetKeyScopes(t)
 	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
@@ -75,9 +73,8 @@ func TestV115BlockHeight(t *testing.T) {
 // TestV115ListSinceBlockSyncBlock pins that ListSinceBlock returns the sync block of the database transaction it
 // lists the transactions with: the committed block while a transaction that advances the sync height is
 // uncommitted, and the new block once it has committed, also before its commit callbacks have moved the manager's
-// in-memory block. It does not run in parallel, since it sets the package-level key scopes.
+// in-memory block.
 func TestV115ListSinceBlockSyncBlock(t *testing.T) {
-	useSimnetKeyScopes(t)
 	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)

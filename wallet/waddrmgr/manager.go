@@ -853,7 +853,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	}
 
 	// Load the BIP0086 key scope, the only scope the manager uses.
-	scope := KeyScopeBIP0086
+	scope := TaprootScope(chainParams)
 	if _, err := fetchReadScopeBucket(ns, &scope); err != nil {
 		return nil, errScopeNotFound(scope)
 	}
@@ -1085,7 +1085,8 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	}
 
 	// Perform the initial bucket creation and database namespace setup.
-	if err := createManagerNS(ns); err != nil {
+	scope := TaprootScope(chainParams)
+	if err := createManagerNS(ns, scope); err != nil {
 		return maybeConvertDbError(err)
 	}
 
@@ -1183,7 +1184,7 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	// Next, we'll create the hardened cointype key of the BIP0086
 	// scope, as well as its first default account.
 	err = createManagerKeyScope(
-		ns, KeyScopeBIP0086, rootKey, cryptoKeyPub, cryptoKeyPriv,
+		ns, scope, rootKey, cryptoKeyPub, cryptoKeyPriv,
 	)
 	if err != nil {
 		return maybeConvertDbError(err)

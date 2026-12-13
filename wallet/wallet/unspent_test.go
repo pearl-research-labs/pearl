@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -358,8 +359,9 @@ func TestOwnedUnspentListUnspentMaxConf(t *testing.T) {
 // bip86ScopeBucket returns the bucket of key scopes in the address manager namespace of tx, and the key of BIP0086's.
 func bip86ScopeBucket(tx walletdb.ReadWriteTx) (scopes walletdb.ReadWriteBucket, key []byte) {
 	var scopeKey [8]byte
-	binary.LittleEndian.PutUint32(scopeKey[:4], waddrmgr.KeyScopeBIP0086.Purpose)
-	binary.LittleEndian.PutUint32(scopeKey[4:], waddrmgr.KeyScopeBIP0086.Coin)
+	scope := waddrmgr.TaprootScope(&chaincfg.TestNetParams)
+	binary.LittleEndian.PutUint32(scopeKey[:4], scope.Purpose)
+	binary.LittleEndian.PutUint32(scopeKey[4:], scope.Coin)
 	return tx.ReadWriteBucket(waddrmgrNamespaceKey).NestedReadWriteBucket([]byte("scope")), scopeKey[:]
 }
 

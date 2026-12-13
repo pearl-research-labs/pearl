@@ -77,14 +77,14 @@ func TestStoredLengthPastEnd(t *testing.T) {
 				return putRawAddressRow(ns, make([]byte, 32), DefaultAccountNum, row)
 			},
 			read: func(e *branchTestEnv, ns walletdb.ReadBucket) error {
-				_, err := fetchAddressByHash(ns, &KeyScopeBIP0086, make([]byte, 32))
+				_, err := fetchAddressByHash(ns, &mainNetScope, make([]byte, 32))
 				return err
 			},
 		},
 		{
 			name: "account name length",
 			store: func(ns walletdb.ReadWriteBucket) error {
-				scopedBucket, err := fetchWriteScopeBucket(ns, &KeyScopeBIP0086)
+				scopedBucket, err := fetchWriteScopeBucket(ns, &mainNetScope)
 				if err != nil {
 					return err
 				}
@@ -99,7 +99,7 @@ func TestStoredLengthPastEnd(t *testing.T) {
 		{
 			name: "account name shorter than its length field",
 			store: func(ns walletdb.ReadWriteBucket) error {
-				scopedBucket, err := fetchWriteScopeBucket(ns, &KeyScopeBIP0086)
+				scopedBucket, err := fetchWriteScopeBucket(ns, &mainNetScope)
 				if err != nil {
 					return err
 				}

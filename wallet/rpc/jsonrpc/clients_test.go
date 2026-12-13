@@ -89,8 +89,7 @@ func answer(t *testing.T, w *wallet.Wallet, method string, params ...interface{}
 }
 
 // TestV115ClientReads pins, on a copy of the v1.1.5 simnet wallet, the read requests oystercli and the desktop app
-// send that no other test reaches, with the parameters those clients send. It does not run in parallel, since it sets
-// the package-level key scopes.
+// send that no other test reaches, with the parameters those clients send.
 func TestV115ClientReads(t *testing.T) {
 	w := openV115Wallet(t)
 
@@ -138,8 +137,7 @@ func TestV115ClientReads(t *testing.T) {
 }
 
 // TestV115LockAndPassphrase pins, on a copy of the v1.1.5 simnet wallet, walletpassphrase, walletlock, walletislocked
-// and walletpassphrasechange as both clients use them, with the wrong-passphrase answer -14 of each. It does not run
-// in parallel, since it sets the package-level key scopes.
+// and walletpassphrasechange as both clients use them, with the wrong-passphrase answer -14 of each.
 func TestV115LockAndPassphrase(t *testing.T) {
 	w := openV115Wallet(t)
 
@@ -180,7 +178,7 @@ func TestV115LockAndPassphrase(t *testing.T) {
 }
 
 // TestV115LockUnspent pins lockunspent and listlockunspent, which oystercli's coin control sends, on a copy of the
-// v1.1.5 simnet wallet. It does not run in parallel, since it sets the package-level key scopes.
+// v1.1.5 simnet wallet.
 func TestV115LockUnspent(t *testing.T) {
 	w := openV115Wallet(t)
 
@@ -238,8 +236,7 @@ func (s *sendingChainService) ConnectedCount() int32                 { return 3 
 
 // TestV115PendingTransaction pins, on a copy of the v1.1.5 simnet wallet with an SPV chain client, getsyncprogress and
 // the life of a payment as the desktop app makes it: sendmany from the default account, the pending entries
-// listtransactions shows for it, rebroadcasttransaction and removetransaction, after which the balance is back. It
-// does not run in parallel, since it sets the package-level key scopes.
+// listtransactions shows for it, rebroadcasttransaction and removetransaction, after which the balance is back.
 func TestV115PendingTransaction(t *testing.T) {
 	w := openV115Wallet(t)
 
@@ -319,7 +316,7 @@ func TestV115PendingTransaction(t *testing.T) {
 
 // TestV115SignVerifyMessage pins signmessage and verifymessage, which oystercli offers, on a copy of the v1.1.5 simnet
 // wallet. Signing is deterministic, so the signature of a fixed message by a fixed address is pinned: signatures users
-// have kept must keep verifying. It does not run in parallel, since it sets the package-level key scopes.
+// have kept must keep verifying.
 func TestV115SignVerifyMessage(t *testing.T) {
 	const helloSig = "AUAavhW0kL1u425eDPWT+DaN1k1PbieQBIXzewQs97ejHKdzkxU+iTp8TTdrIubTSjKZGtnLdlQNXbXpa4NnAcR8"
 	w := openV115Wallet(t)
@@ -376,8 +373,7 @@ func TestV115SignVerifyMessage(t *testing.T) {
 }
 
 // TestV115HTTP sends requests the way the desktop app does, as JSON-RPC 2.0 POST bodies with Basic credentials, to
-// a server for a copy of the v1.1.5 simnet wallet, and pins the response bodies, errors included. It does not run in
-// parallel, since it sets the package-level key scopes.
+// a server for a copy of the v1.1.5 simnet wallet, and pins the response bodies, errors included.
 func TestV115HTTP(t *testing.T) {
 	w := openV115Wallet(t)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")

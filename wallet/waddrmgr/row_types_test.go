@@ -38,19 +38,19 @@ func rawChainedData(branch, index uint32) []byte {
 
 // putRawAddressRow stores the given serialized address row under addrHash and indexes it under the given account.
 func putRawAddressRow(ns walletdb.ReadWriteBucket, addrHash []byte, account uint32, row []byte) error {
-	scopedBucket, err := fetchWriteScopeBucket(ns, &KeyScopeBIP0086)
+	scopedBucket, err := fetchWriteScopeBucket(ns, &mainNetScope)
 	if err != nil {
 		return err
 	}
 	if err := scopedBucket.NestedReadWriteBucket(addrBucketName).Put(addrHash, row); err != nil {
 		return err
 	}
-	return putAddrAccountIndex(ns, &KeyScopeBIP0086, account, addrHash)
+	return putAddrAccountIndex(ns, &mainNetScope, account, addrHash)
 }
 
 // putRawAccountRow stores the given serialized account row for the account, or deletes the row if it is nil.
 func putRawAccountRow(ns walletdb.ReadWriteBucket, account uint32, row []byte) error {
-	scopedBucket, err := fetchWriteScopeBucket(ns, &KeyScopeBIP0086)
+	scopedBucket, err := fetchWriteScopeBucket(ns, &mainNetScope)
 	if err != nil {
 		return err
 	}
@@ -67,7 +67,7 @@ func (e *branchTestEnv) storedValue(bucket, key []byte) []byte {
 
 	var value []byte
 	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		scopedBucket, err := fetchReadScopeBucket(tx.ReadBucket(waddrmgrNamespaceKey), &KeyScopeBIP0086)
+		scopedBucket, err := fetchReadScopeBucket(tx.ReadBucket(waddrmgrNamespaceKey), &mainNetScope)
 		if err != nil {
 			return err
 		}
@@ -129,7 +129,7 @@ func TestStoredRowBytes(t *testing.T) {
 			var got *dbChainAddressRow
 			err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
 				var err error
-				got, err = fetchAddressByHash(tx.ReadBucket(waddrmgrNamespaceKey), &KeyScopeBIP0086, addrHash[:])
+				got, err = fetchAddressByHash(tx.ReadBucket(waddrmgrNamespaceKey), &mainNetScope, addrHash[:])
 				return err
 			})
 			require.NoError(t, err)
@@ -180,7 +180,7 @@ func TestStoredRowBytes(t *testing.T) {
 		var got *dbDefaultAccountRow
 		err = walletdb.View(e.db, func(tx walletdb.ReadTx) error {
 			var err error
-			got, err = fetchAccountInfo(tx.ReadBucket(waddrmgrNamespaceKey), &KeyScopeBIP0086, DefaultAccountNum)
+			got, err = fetchAccountInfo(tx.ReadBucket(waddrmgrNamespaceKey), &mainNetScope, DefaultAccountNum)
 			return err
 		})
 		require.NoError(t, err)
@@ -491,7 +491,7 @@ func TestFetchAccountRowErrors(t *testing.T) {
 			want: &ManagerError{ErrorCode: ErrDatabase, Description: "unsupported account type '1'"},
 			wantOpen: &ManagerError{
 				ErrorCode:   ErrUnsupportedAccountType,
-				Description: fmt.Sprintf("account 0 of scope %v has unsupported account type 1", KeyScopeBIP0086),
+				Description: fmt.Sprintf("account 0 of scope %v has unsupported account type 1", mainNetScope),
 			},
 		},
 		{
@@ -500,7 +500,7 @@ func TestFetchAccountRowErrors(t *testing.T) {
 			want: &ManagerError{ErrorCode: ErrDatabase, Description: "unsupported account type '255'"},
 			wantOpen: &ManagerError{
 				ErrorCode:   ErrUnsupportedAccountType,
-				Description: fmt.Sprintf("account 0 of scope %v has unsupported account type 255", KeyScopeBIP0086),
+				Description: fmt.Sprintf("account 0 of scope %v has unsupported account type 255", mainNetScope),
 			},
 		},
 		{

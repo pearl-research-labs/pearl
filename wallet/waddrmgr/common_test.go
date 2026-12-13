@@ -18,6 +18,8 @@ import (
 )
 
 var (
+	mainNetScope = TaprootScope(&chaincfg.MainNetParams)
+
 	// seed is the master seed used throughout the tests.
 	seed = []byte{
 		0x2a, 0x64, 0xdf, 0x08, 0x5e, 0xef, 0xed, 0xd8, 0xbf,

@@ -573,12 +573,12 @@ func TestLoadAccountWithoutPrivKey(t *testing.T) {
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 
-		row, err := fetchAccountInfo(ns, &KeyScopeBIP0086, DefaultAccountNum)
+		row, err := fetchAccountInfo(ns, &mainNetScope, DefaultAccountNum)
 		if err != nil {
 			return err
 		}
 		return putDefaultAccountInfo(
-			ns, &KeyScopeBIP0086, DefaultAccountNum, row.pubKeyEncrypted, nil, row.nextExternalIndex,
+			ns, &mainNetScope, DefaultAccountNum, row.pubKeyEncrypted, nil, row.nextExternalIndex,
 			row.nextInternalIndex, row.name,
 		)
 	})
@@ -653,7 +653,7 @@ func TestOpenUnsupportedAddressType(t *testing.T) {
 			err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 
-				scopedBucket, err := fetchWriteScopeBucket(ns, &KeyScopeBIP0086)
+				scopedBucket, err := fetchWriteScopeBucket(ns, &mainNetScope)
 				if err != nil {
 					return err
 				}
@@ -661,7 +661,7 @@ func TestOpenUnsupportedAddressType(t *testing.T) {
 				if err := addrBucket.Put(addrHash, test.row); err != nil {
 					return err
 				}
-				return putAddrAccountIndex(ns, &KeyScopeBIP0086, ImportedAddrAccount, addrHash)
+				return putAddrAccountIndex(ns, &mainNetScope, ImportedAddrAccount, addrHash)
 			})
 			require.NoError(t, err)
 
@@ -733,7 +733,7 @@ func TestAccountPathsAndProperties(t *testing.T) {
 					AccountName:      test.name,
 					ExternalKeyCount: test.external,
 					InternalKeyCount: test.internal,
-					KeyScope:         KeyScopeBIP0086,
+					KeyScope:         mainNetScope,
 				}, props, stage)
 
 				for i, derived := range addrs[account] {
@@ -750,7 +750,7 @@ func TestAccountPathsAndProperties(t *testing.T) {
 					require.NoError(t, err, stage)
 					for _, a := range []ManagedAddress{derived, ma} {
 						scope, path := a.DerivationInfo()
-						require.Equal(t, KeyScopeBIP0086, scope, stage)
+						require.Equal(t, mainNetScope, scope, stage)
 						require.Equal(t, want, path, "%s: account %d address %d", stage, account, i)
 					}
 				}

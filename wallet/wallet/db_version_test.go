@@ -216,7 +216,6 @@ func TestOpenStoredVersions(t *testing.T) {
 // TestV115StoredVersions pins that the database written by v1.1.5 stores version 1 for both stores, and that opening
 // it with this release keeps both as they are.
 func TestV115StoredVersions(t *testing.T) {
-	useSimnetKeyScopes(t)
 	dir := copyV115Wallet(t)
 	dbPath := filepath.Join(dir, WalletDBName)
 

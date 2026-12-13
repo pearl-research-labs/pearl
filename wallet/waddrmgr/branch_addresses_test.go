@@ -53,7 +53,7 @@ func newBranchTestEnv(t *testing.T, unlocked bool) *branchTestEnv {
 
 	key := rootKey
 	var err error
-	for _, child := range []uint32{KeyScopeBIP0086.Purpose, KeyScopeBIP0086.Coin, DefaultAccountNum} {
+	for _, child := range []uint32{mainNetScope.Purpose, mainNetScope.Coin, DefaultAccountNum} {
 		key, err = key.Derive(child + hdkeychain.HardenedKeyStart)
 		require.NoError(t, err)
 	}
@@ -202,7 +202,7 @@ func (e *branchTestEnv) freshState() branchState {
 
 // storedNextIndex returns the next index of a branch of the default account as stored in its account row.
 func storedNextIndex(ns walletdb.ReadBucket, internal bool) (uint32, error) {
-	row, err := fetchAccountInfo(ns, &KeyScopeBIP0086, DefaultAccountNum)
+	row, err := fetchAccountInfo(ns, &mainNetScope, DefaultAccountNum)
 	if err != nil {
 		return 0, err
 	}
@@ -218,7 +218,7 @@ func (e *branchTestEnv) dbNextIndexes() (uint32, uint32) {
 
 	var ext, in uint32
 	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		row, err := fetchAccountInfo(tx.ReadBucket(waddrmgrNamespaceKey), &KeyScopeBIP0086, DefaultAccountNum)
+		row, err := fetchAccountInfo(tx.ReadBucket(waddrmgrNamespaceKey), &mainNetScope, DefaultAccountNum)
 		if err != nil {
 			return err
 		}
@@ -244,7 +244,7 @@ func (e *branchTestEnv) requireRows(nextExternal, nextInternal uint32) {
 
 	got := make(map[[32]byte][2]uint32)
 	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		scoped, err := fetchReadScopeBucket(tx.ReadBucket(waddrmgrNamespaceKey), &KeyScopeBIP0086)
+		scoped, err := fetchReadScopeBucket(tx.ReadBucket(waddrmgrNamespaceKey), &mainNetScope)
 		if err != nil {
 			return err
 		}
@@ -771,14 +771,14 @@ func (e *branchTestEnv) setBranchNextIndexes(nextExternal, nextInternal uint32) 
 	e.t.Helper()
 
 	err := e.update(func(ns walletdb.ReadWriteBucket) error {
-		arow, err := fetchAccountInfo(ns, &KeyScopeBIP0086, DefaultAccountNum)
+		arow, err := fetchAccountInfo(ns, &mainNetScope, DefaultAccountNum)
 		if err != nil {
 			return err
 		}
 		arow.rawData = serializeDefaultAccountRow(
 			arow.pubKeyEncrypted, arow.privKeyEncrypted, nextExternal, nextInternal, arow.name,
 		)
-		return putAccountRow(ns, &KeyScopeBIP0086, DefaultAccountNum, &arow.dbAccountRow)
+		return putAccountRow(ns, &mainNetScope, DefaultAccountNum, &arow.dbAccountRow)
 	})
 	require.NoError(e.t, err)
 	e.reopen()
@@ -1203,7 +1203,7 @@ func wantAcctPubKey(t *testing.T, account, branch, index uint32) *btcec.PublicKe
 
 	key := rootKey
 	var err error
-	for _, child := range []uint32{KeyScopeBIP0086.Purpose, KeyScopeBIP0086.Coin, account} {
+	for _, child := range []uint32{mainNetScope.Purpose, mainNetScope.Coin, account} {
 		key, err = key.Derive(child + hdkeychain.HardenedKeyStart)
 		require.NoError(t, err)
 	}
@@ -1232,7 +1232,7 @@ func requireExternalAddr(t *testing.T, ma ManagedAddress, account, index uint32)
 	require.Equal(t, account, ma.InternalAccount())
 	require.True(t, pubKey.IsEqual(ma.PubKey()), "public key of account %d index %d", account, index)
 	scope, path := ma.DerivationInfo()
-	require.Equal(t, KeyScopeBIP0086, scope)
+	require.Equal(t, mainNetScope, scope)
 	require.Equal(t, DerivationPath{
 		InternalAccount: account,
 		Account:         hdkeychain.HardenedKeyStart + account,

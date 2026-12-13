@@ -31,17 +31,12 @@ const (
 	testPrivPass = "private passphrase"
 )
 
-// useSimnet points the package-level network and key scopes at simnet for the duration of the test.
+// useSimnet points the package-level network at simnet for the duration of the test.
 func useSimnet(t *testing.T) {
 	t.Helper()
 	savedNet := activeNet
-	savedScope := waddrmgr.KeyScopeBIP0086
-	t.Cleanup(func() {
-		waddrmgr.KeyScopeBIP0086 = savedScope
-		activeNet = savedNet
-	})
+	t.Cleanup(func() { activeNet = savedNet })
 	activeNet = &netparams.SimNetParams
-	waddrmgr.InitKeyScopes(activeNet.Params.HDCoinType)
 }
 
 // createFromJSON runs createWalletFromJSON, with fast key derivation, in a fresh data directory and returns what it

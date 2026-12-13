@@ -26,12 +26,19 @@ import (
 // The addresses of the imported account of testdata/imported_keys/wallet.db: one stored with its private key and one
 // stored with its public key only. Wallet.ImportPrivateKey and Wallet.ImportPublicKey wrote that wallet at commit
 // 045bed268, the last one that had them. The wallet is on testnet parameters with the key scope the tests use,
-// waddrmgr.KeyScopeBIP0086, whose coin type is the package default and not the testnet one. Its public passphrase is
+// the historical mainnet coin type. Its public passphrase is
 // "hello" and its private passphrase "world".
 const (
 	importedKeyAddr    = "tprl1p5e6v9v2j5wp3y6c79gaqdqltq7jdv45fswnnm7exmmp2020mqepsgyhqnq"
 	importedPubKeyAddr = "tprl1p6wsds2al4cnjx209fcangy80exryd6hsddakha72mnhwqkapg3lqdyc4xh"
 )
+
+// This fixture predates network-specific test scopes.
+func importedWalletParams() *chaincfg.Params {
+	params := chaincfg.TestNetParams
+	params.HDCoinType = chaincfg.MainNetParams.HDCoinType
+	return &params
+}
 
 // copyImportedKeyWallet copies testdata/imported_keys/wallet.db to a new directory and returns that directory.
 func copyImportedKeyWallet(t *testing.T) string {
@@ -49,7 +56,7 @@ func copyImportedKeyWallet(t *testing.T) string {
 func openImportedKeyWallet(t *testing.T, dir string, client *countingChainClient) *Wallet {
 	t.Helper()
 
-	loader := NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
+	loader := NewLoader(importedWalletParams(), dir, defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte("hello"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
@@ -99,7 +106,7 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 	t.Parallel()
 
 	dir := copyImportedKeyWallet(t)
-	loader := NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
+	loader := NewLoader(importedWalletParams(), dir, defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte("hello"))
 	require.NoError(t, err)
 	w.chainClient = &mockChainClient{}
@@ -122,7 +129,7 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 	w.Lock()
 	require.NoError(t, loader.UnloadWallet())
 
-	loader = NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
+	loader = NewLoader(importedWalletParams(), dir, defaultDBTimeout)
 	w, err = loader.OpenExistingWallet([]byte("hello"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })

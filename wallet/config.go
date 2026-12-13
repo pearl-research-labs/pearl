@@ -21,7 +21,6 @@ import (
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/wallet/internal/cfgutil"
 	"github.com/pearl-research-labs/pearl/wallet/netparams"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 )
 
@@ -383,12 +382,6 @@ func loadConfig() (*config, []string, error) {
 		parser.WriteHelp(os.Stderr)
 		return nil, nil, err
 	}
-
-	// Initialise key scopes to match the active network's coin type so that
-	// wallet creation (--createfromfile / --create) uses the correct BIP-86
-	// derivation path.  This must be done before any wallet is created or
-	// opened; walletMain also calls this for the normal (non-create) path.
-	waddrmgr.InitKeyScopes(activeNet.Params.HDCoinType)
 
 	// Append the network type to the log directory so it is "namespaced"
 	// per network.

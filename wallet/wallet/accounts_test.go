@@ -36,11 +36,9 @@ func requireManagerError(t *testing.T, err error, code waddrmgr.ErrorCode, msg s
 
 // TestV115SimnetAccountMethods runs the account and address methods of the wallet on a copy of the v1.1.5 simnet
 // wallet, which has three accounts with history, and checks their results and their errors for unknown accounts,
-// reserved and duplicate names, and a locked wallet. It does not run in parallel, since it sets the package-level key
-// scopes.
+// reserved and duplicate names, and a locked wallet.
 func TestV115SimnetAccountMethods(t *testing.T) {
-	useSimnetKeyScopes(t)
-	scope := waddrmgr.KeyScopeBIP0086
+	scope := waddrmgr.TaprootScope(&chaincfg.SimNetParams)
 
 	dir := copyV115Wallet(t)
 	loader := NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)

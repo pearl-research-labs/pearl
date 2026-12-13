@@ -24,22 +24,16 @@ import (
 
 // openV115Wallet opens a copy of the wallet package's testdata/v1.1.5_simnet/wallet.db, a locked simnet wallet with
 // the accounts "default", "second" (1) and "renamed" (2) and history up to height 114, whose private passphrase is
-// "t-pass". It sets the package-level key scopes of the address manager to the simnet coin type until the test ends,
-// so tests that call it must not run in parallel.
+// "t-pass".
 func openV115Wallet(t *testing.T) *wallet.Wallet {
 	t.Helper()
 	dir, _ := copyV115Wallet(t)
 	return openWalletIn(t, dir)
 }
 
-// copyV115Wallet copies the v1.1.5 simnet wallet into a new directory, which it returns with the path of the copy,
-// and sets the package-level key scopes as openV115Wallet does.
+// copyV115Wallet copies the v1.1.5 simnet wallet into a new directory, which it returns with the path of the copy.
 func copyV115Wallet(t *testing.T) (string, string) {
 	t.Helper()
-
-	savedScope := waddrmgr.KeyScopeBIP0086
-	waddrmgr.InitKeyScopes(chaincfg.SimNetParams.HDCoinType)
-	t.Cleanup(func() { waddrmgr.KeyScopeBIP0086 = savedScope })
 
 	db, err := os.ReadFile(filepath.Join("..", "..", "wallet", "testdata", "v1.1.5_simnet", wallet.WalletDBName))
 	require.NoError(t, err)
@@ -62,8 +56,7 @@ func openWalletIn(t *testing.T, dir string) *wallet.Wallet {
 
 // TestV115AccountRequests pins the JSON results and errors of the account requests on a copy of the v1.1.5 simnet
 // wallet: listings and balances by account, account lookups by address, unknown accounts, and account creation and
-// renaming with reserved, duplicate and empty names and a locked wallet. It does not run in parallel, since it sets
-// the package-level key scopes.
+// renaming with reserved, duplicate and empty names and a locked wallet.
 func TestV115AccountRequests(t *testing.T) {
 	const secondAddr = "rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3"
 	w := openV115Wallet(t)
@@ -196,8 +189,7 @@ func TestV115AccountRequests(t *testing.T) {
 // TestV115GetReceivedByAddress pins the totals getreceivedbyaddress returns on a copy of the v1.1.5 simnet wallet,
 // which is synced to height 114, for an address of the account "second" and for the address that received the
 // coinbase rewards. The total only counts transactions with at least minconf confirmations, so it is 0 once minconf
-// is above 115, the confirmations of the genesis block. It does not run in parallel, since it sets the package-level
-// key scopes.
+// is above 115, the confirmations of the genesis block.
 func TestV115GetReceivedByAddress(t *testing.T) {
 	const (
 		secondAddr = "rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3"
@@ -271,8 +263,7 @@ func TestConfirmations(t *testing.T) {
 
 // TestV115ConfirmationCountsOutOfRange pins, on a copy of the v1.1.5 simnet wallet, how requests read a minconf or
 // maxconf outside the int32 range: as more, or fewer, confirmations than any transaction has, and not as the value
-// the count wraps to (1<<32 wraps to 0, 1<<32+1 to 1, and -(1<<32-1) to 1). It does not run in parallel, since it
-// sets the package-level key scopes.
+// the count wraps to (1<<32 wraps to 0, 1<<32+1 to 1, and -(1<<32-1) to 1).
 func TestV115ConfirmationCountsOutOfRange(t *testing.T) {
 	if strconv.IntSize < 64 {
 		t.Skip("an int cannot hold a count outside the int32 range")

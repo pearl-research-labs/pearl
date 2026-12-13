@@ -18,7 +18,6 @@ import (
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/rpc/jsonrpc"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
@@ -55,11 +54,6 @@ func walletMain() error {
 			logRotator.Close()
 		}
 	}()
-
-	// Initialise key scopes to match the active network's coin type.
-	// This ensures the BIP-86 derivation path,
-	// m/86'/1'/0'/0/0 on testnet, m/86'/808276'/0'/0/0 on mainnet.
-	waddrmgr.InitKeyScopes(activeNet.Params.HDCoinType)
 
 	// Show version at startup.
 	log.Infof("Version %s", version())

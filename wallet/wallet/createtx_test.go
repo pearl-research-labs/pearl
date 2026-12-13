@@ -131,7 +131,7 @@ func TestCreateTxSpendsLargestFirst(t *testing.T) {
 			require.True(t, changeInfo.Internal())
 			require.Equal(t, uint32(0), changeInfo.InternalAccount())
 			scope, _ := changeInfo.DerivationInfo()
-			require.Equal(t, waddrmgr.KeyScopeBIP0086, scope)
+			require.Equal(t, waddrmgr.TaprootScope(w.ChainParams()), scope)
 		})
 	}
 }

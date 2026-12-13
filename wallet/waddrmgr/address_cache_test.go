@@ -92,7 +92,7 @@ func (e *branchTestEnv) requireCacheHasRows() {
 	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		for _, ma := range cached {
-			_, err := fetchAddress(ns, &KeyScopeBIP0086, ma.Address().ScriptAddress())
+			_, err := fetchAddress(ns, &mainNetScope, ma.Address().ScriptAddress())
 			require.NoError(e.t, err, "cached address %v has no row", ma.Address())
 		}
 		return nil

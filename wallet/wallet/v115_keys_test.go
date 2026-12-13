@@ -31,10 +31,9 @@ func deriveV115WIF(t *testing.T, scope waddrmgr.KeyScope, account, branch, index
 // stored still work: a wrong public or private passphrase gives ErrWrongPassphrase, the private passphrase unlocks it
 // and the private keys of its addresses decrypt to the keys its seed derives, the private keys are unavailable once it
 // is locked, and after the private passphrase is changed and the wallet reopened, only the new passphrase unlocks it
-// and the same private keys decrypt. It does not run in parallel, since it sets the package-level key scopes.
+// and the same private keys decrypt.
 func TestV115SimnetWalletCryptoKeys(t *testing.T) {
-	useSimnetKeyScopes(t)
-	scope := waddrmgr.KeyScopeBIP0086
+	scope := waddrmgr.TaprootScope(&chaincfg.SimNetParams)
 	const newPassphrase = "a new private passphrase"
 
 	wantWIFs := map[string]string{

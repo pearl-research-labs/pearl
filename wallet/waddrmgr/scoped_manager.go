@@ -64,30 +64,11 @@ func (k KeyScope) String() string {
 	return fmt.Sprintf("m/%v'/%v'", k.Purpose, k.Coin)
 }
 
-var (
-	// KeyScopeBIP0086 is the key scope for BIP0086 derivation. BIP0086
-	// will be used to derive all p2tr addresses.
-	// Coin is initialised by InitKeyScopes to match the active network's
-	// HDCoinType (1 for testnet, 808276 for mainnet).
-	KeyScopeBIP0086 = KeyScope{
-		Purpose: 86,
-		Coin:    chaincfg.HDCoinTypePearl,
-	}
-)
-
-// InitKeyScopes reinitialises the package-level key scope to use the given
-// coin type. Call this once at program startup, before
-// any wallet is created or opened, passing chaincfg.Params.HDCoinType.
-// This ensures the BIP-86 derivation path matches the active network:
-// coin=1 for testnet (matching "m/86'/1'/0'/0/0"),
-// coin=808276 for mainnet (matching "m/86'/808276'/0'/0/0").
-func InitKeyScopes(coinType uint32) {
-	KeyScopeBIP0086 = KeyScope{Purpose: 86, Coin: coinType}
+// TaprootScope is the BIP86 derivation scope for this wallet's network.
+func TaprootScope(params *chaincfg.Params) KeyScope {
+	return KeyScope{Purpose: 86, Coin: params.HDCoinType}
 }
 
-// ScopedKeyManager is a sub key manager under the main root key manager. The
-// root key manager will handle the root HD key (m/), while each sub scoped key
-// manager will handle the cointype key for a particular key scope
 // KeyManagerRoot is the interface through which ScopedKeyManager accesses
 // the root Manager. It exposes only what is needed: lock state queries,
 // crypto keys for encryption/decryption, and chain parameters. This prevents

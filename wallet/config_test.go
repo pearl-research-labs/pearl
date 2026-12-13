@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	flags "github.com/jessevdk/go-flags"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -57,7 +56,6 @@ func loadConfigArgs(t *testing.T, args ...string) (*config, error) {
 	t.Helper()
 	savedArgs := os.Args
 	savedNet := activeNet
-	savedScope := waddrmgr.KeyScopeBIP0086
 	savedRotator, savedPipe := logRotator, logRotatorPipe
 	t.Cleanup(func() {
 		if logRotatorPipe != savedPipe {
@@ -65,7 +63,6 @@ func loadConfigArgs(t *testing.T, args ...string) (*config, error) {
 			_ = logRotator.Close()
 		}
 		logRotator, logRotatorPipe = savedRotator, savedPipe
-		waddrmgr.KeyScopeBIP0086 = savedScope
 		activeNet = savedNet
 		os.Args = savedArgs
 	})
