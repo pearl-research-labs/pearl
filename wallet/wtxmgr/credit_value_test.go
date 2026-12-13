@@ -308,3 +308,15 @@ func TestRollbackZeroValueCredit(t *testing.T) {
 		require.Equal(t, op, outputs[0].OutPoint)
 	})
 }
+
+func TestResetRejectsDamagedPayment(t *testing.T) {
+	s := newCreditTestStore(t)
+	s.insert(t, "pending", s.sTx, nil, nil, nil)
+	s.update(t, func(ns walletdb.ReadWriteBucket) {
+		require.NoError(t, putRawUnmined(ns, s.hash("pending")[:], []byte("short")))
+	})
+	require.Error(t, s.rw(t, ResetMined))
+	s.view(t, func(ns walletdb.ReadBucket) {
+		require.NotNil(t, existsRawCredit(ns, s.fCreditKey(0)))
+	})
+}

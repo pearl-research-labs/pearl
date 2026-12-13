@@ -349,12 +349,9 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 				err)
 		}
 
-		// We'll also determine our initial sync starting height. This
-		// is needed as the wallet can now begin storing blocks from an
-		// arbitrary height, rather than all the blocks from genesis, so
-		// we persist this height to ensure we don't store any blocks
-		// before it.
-		startHeight := birthdayStamp.Height
+		// Recovery begins with the block after the checkpoint. Include
+		// the birthday block, even when it contains the first payment.
+		startHeight := max(int32(0), birthdayStamp.Height-1)
 
 		// With the starting height obtained, get the remaining block
 		// details required by the wallet.
@@ -397,14 +394,6 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		}
 	}
 
-	// Request notifications for connected and disconnected blocks.
-	//
-	// TODO(jrick): Either request this notification only once, or when
-	// rpcclient is modified to allow some notification request to not
-	// automatically resent on reconnect, include the notifyblocks request
-	// as well.  I am leaning towards allowing off all rpcclient
-	// notification re-registrations, in which case the code here should be
-	// left as is.
 	if err := chainClient.NotifyBlocks(); err != nil {
 		return err
 	}

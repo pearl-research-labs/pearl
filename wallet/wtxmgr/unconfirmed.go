@@ -233,3 +233,90 @@ func (s *Store) UnminedTxHashes(ns walletdb.ReadBucket) ([]*chainhash.Hash, erro
 	})
 	return hashes, err
 }
+
+// ResetMined clears chain-derived indexes for an offline rescan. Leave the
+// unmined buckets untouched, including witnesses, receipt times and spends.
+func ResetMined(ns walletdb.ReadWriteBucket) error {
+	if ns == nil {
+		return fmt.Errorf("missing transaction store")
+	}
+	if err := openStore(ns); err != nil {
+		return err
+	}
+	for _, key := range [][]byte{bucketUnmined, bucketUnminedInputs, bucketUnminedCredits} {
+		if ns.NestedReadBucket(key) == nil {
+			return fmt.Errorf("missing pending transaction data")
+		}
+	}
+	pending, err := new(Store).unminedTxRecords(ns)
+	if err != nil {
+		return err
+	}
+	expected := make(map[wire.OutPoint]map[chainhash.Hash]bool)
+	for id, rec := range pending {
+		if rec.MsgTx.TxHash() != id {
+			return fmt.Errorf("pending transaction hash mismatch for %v", id)
+		}
+		for _, in := range rec.MsgTx.TxIn {
+			op := in.PreviousOutPoint
+			if expected[op] == nil {
+				expected[op] = make(map[chainhash.Hash]bool)
+			}
+			expected[op][id] = true
+		}
+	}
+	err = ns.NestedReadBucket(bucketUnminedInputs).ForEach(func(k, v []byte) error {
+		var op wire.OutPoint
+		if err := readCanonicalOutPoint(k, &op); err != nil {
+			return err
+		}
+		if len(v) == 0 || len(v)%chainhash.HashSize != 0 {
+			return fmt.Errorf("invalid pending spend of %v", op)
+		}
+		for len(v) > 0 {
+			id := chainhash.Hash(v[:chainhash.HashSize])
+			if !expected[op][id] {
+				return fmt.Errorf("unexpected pending spend of %v", op)
+			}
+			delete(expected[op], id)
+			v = v[chainhash.HashSize:]
+		}
+		if len(expected[op]) == 0 {
+			delete(expected, op)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(expected) > 0 {
+		return fmt.Errorf("missing pending input reservations")
+	}
+	err = ns.NestedReadBucket(bucketUnminedCredits).ForEach(func(k, v []byte) error {
+		var op wire.OutPoint
+		if err := readCanonicalOutPoint(k, &op); err != nil {
+			return err
+		}
+		credit, err := readRawUnminedCreditRecord(k, v)
+		if err != nil {
+			return err
+		}
+		rec := pending[op.Hash]
+		if rec == nil || uint64(op.Index) >= uint64(len(rec.MsgTx.TxOut)) || rec.MsgTx.TxOut[op.Index].Value != int64(credit.Amount) {
+			return fmt.Errorf("invalid pending credit %v", op)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, key := range [][]byte{bucketBlocks, bucketTxRecords, bucketCredits, bucketDebits, bucketUnspent} {
+		if err := ns.DeleteNestedBucket(key); err != nil {
+			return err
+		}
+		if _, err := ns.CreateBucket(key); err != nil {
+			return err
+		}
+	}
+	return putMinedBalance(ns, 0)
+}

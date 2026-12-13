@@ -297,7 +297,7 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
 
 	addrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
 	txNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
-	exists, err := w.TxStore.InsertTxCheckIfExists(txNs, rec, block)
+	_, err := w.TxStore.InsertTxCheckIfExists(txNs, rec, block)
 	if err != nil {
 		return nil, err
 	}
@@ -317,11 +317,8 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
 				return nil, err
 			}
 			owned = append(owned, addr)
-			// Republishing may need to register the watch again. The
-			// original database update already credited the output.
-			if exists {
-				continue
-			}
+			// An account discovered during recovery may own another
+			// output of an existing transaction. AddCredit is idempotent.
 			if err := w.TxStore.AddCredit(txNs, rec, block, uint32(i), ma.Internal()); err != nil {
 				return nil, err
 			}

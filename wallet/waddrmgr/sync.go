@@ -168,3 +168,22 @@ func (m *Manager) SetBirthdayBlock(ns walletdb.ReadWriteBucket,
 	}
 	return putBirthdayBlockVerification(ns, verified)
 }
+
+// ResetSync clears derived chain state in an offline wallet. The next open
+// locates the birthday again using the original timestamp.
+func ResetSync(ns walletdb.ReadWriteBucket) error {
+	start, err := FetchStartBlock(ns)
+	if err != nil {
+		return err
+	}
+	if err := deleteBlockHashesFrom(ns, 0); err != nil {
+		return err
+	}
+	if err := DeleteBirthdayBlock(ns); err != nil {
+		return err
+	}
+	if err := putBirthdayBlockVerification(ns, false); err != nil {
+		return err
+	}
+	return PutSyncedTo(ns, start)
+}

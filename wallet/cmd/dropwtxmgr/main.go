@@ -26,7 +26,7 @@ var (
 
 // Flags.
 var opts = struct {
-	Force   bool          `short:"f" description:"Force removal without prompt"`
+	Force   bool          `short:"f" description:"Skip the rescan prompt"`
 	DbPath  string        `long:"db" description:"Path to wallet database"`
 	Timeout time.Duration `long:"timeout" description:"Timeout value when opening the wallet database"`
 }{
@@ -73,7 +73,7 @@ func mainInt() int {
 	}
 
 	for !opts.Force {
-		fmt.Print("Drop all Oyster transaction history? [y/N] ")
+		fmt.Print("Reset mined history for a rescan and keep pending payments? [y/N] ")
 
 		scanner := bufio.NewScanner(bufio.NewReader(os.Stdin))
 		if !scanner.Scan() {
@@ -104,11 +104,11 @@ func mainInt() int {
 	}
 	defer db.Close()
 
-	fmt.Println("Dropping Oyster transaction history")
+	fmt.Println("Resetting mined history and retaining pending payments")
 
 	err = wallet.DropTransactionHistory(db)
 	if err != nil {
-		fmt.Println("Failed to drop and re-create namespace:", err)
+		fmt.Println("Rescan reset failed, wallet unchanged:", err)
 		return 1
 	}
 
