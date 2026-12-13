@@ -57,6 +57,7 @@ test('parseOrphanDaemons matches only the app binary with the app data dir', () 
     `  107 /bin/sh -c ${BINARY} --appdata=${DATA_DIR}`,
     `  108 ${BINARY} --usespv --appdata=${DATA_DIR} --configfile=/x`,
     `  109 ${BINARY} --usespv --appdata=${DATA_DIR}/sub --configfile=/x`,
+    `  110 ${BINARY} --usespv --appdata=${DATA_DIR} backup --configfile=/x`,
     `  ${process.pid} ${BINARY} --appdata=${DATA_DIR}`,
     '',
     'garbage',
@@ -199,7 +200,6 @@ test('killExistingWalletProcesses terminates an orphan daemon that holds no port
         ].join('\n')
       );
     }
-    if (command === 'lsof') return fakeSpawnProcess('', 1);
     throw new Error(`unexpected spawn ${command}`);
   });
   const walletProcess = new WalletProcess({dataDir: DATA_DIR, rpcUser: 'u', rpcPassword: 'p'}, {});
@@ -215,7 +215,7 @@ test('killExistingWalletProcesses terminates an orphan daemon that holds no port
   assert.deepEqual(fake.signals, [[501, 'SIGTERM']]);
   assert.deepEqual(
     commands.map(command => command[0]),
-    ['ps', 'lsof']
+    ['ps']
   );
 });
 
@@ -358,7 +358,7 @@ test('killExistingWalletProcesses on win32 does not run ps', async () => {
   } finally {
     Object.defineProperty(process, 'platform', realPlatform);
   }
-  assert.deepEqual(commands, ['lsof']);
+  assert.deepEqual(commands, []);
 });
 
 test('a real orphan is found by binary and data dir and terminated', {skip: process.platform === 'win32'}, async () => {

@@ -597,61 +597,14 @@ class WalletProcess {
     return (this.leftoverShutdown ?? Promise.resolve()).catch(() => {});
   }
 
-  // The daemon opens wallet.db before it binds the RPC port, so a leftover daemon that is still opening the database
-  // holds the lock without showing up in the port check below. The tracked daemon is handled through its handle
-  // first, and is never signalled by pid.
-  private async terminateOrphanDaemons(): Promise<void> {
-    try {
-      await this.stopLeftoverDaemon();
-      const ours = [this.process?.pid, this.setupChild?.pid].filter((pid): pid is number => pid !== undefined);
-      const pids = await findOrphanDaemons(this.getBinaryPath(), this.config.dataDir, ours);
-      await terminateProcesses(pids, { timeoutMs: SIGNAL_TIMEOUT_MS });
-    } catch {}
-  }
-
-  async killExistingWalletProcesses() {
-    await this.terminateOrphanDaemons();
-    return new Promise<void>(resolve => {
-      const lsofProcess = spawn('lsof', ['-i', ':8335'], { stdio: 'pipe' });
-      let output = '';
-
-      lsofProcess.stdout?.on('data', data => {
-        output += data.toString();
-      });
-
-      lsofProcess.on('close', code => {
-        // The shipped daemon binary is named `oyster-<platform>-<arch>`, which
-        // lsof reports (truncated) as `oyster-...` in its COMMAND column. The
-        // previous match string ('pearlwall') never appears, so a wedged prior
-        // daemon holding the RPC port was never reaped. Match on 'oyster'.
-        if (code === 0 && output.includes('oyster')) {
-          const lines = output.split('\n');
-          const pids: string[] = [];
-
-          for (const line of lines) {
-            if (line.includes('oyster')) {
-              const parts = line.split(/\s+/);
-              if (parts.length > 1) {
-                pids.push(parts[1]);
-              }
-            }
-          }
-
-          if (pids.length > 0) {
-            for (const pid of pids) {
-              try {
-                spawn('kill', ['-9', pid]);
-              } catch {}
-            }
-          }
-        }
-        resolve();
-      });
-
-      lsofProcess.on('error', () => {
-        resolve();
-      });
-    });
+  // A daemon may hold the database lock before it binds an RPC port.
+  // Stop the tracked child through its handle and only signal other
+  // processes that match this binary and wallet data directory.
+  async killExistingWalletProcesses(): Promise<void> {
+    await this.stopLeftoverDaemon();
+    const ours = [this.process?.pid, this.setupChild?.pid].filter((pid): pid is number => pid !== undefined);
+    const pids = await findOrphanDaemons(this.getBinaryPath(), this.config.dataDir, ours);
+    await terminateProcesses(pids, { timeoutMs: SIGNAL_TIMEOUT_MS });
   }
 }
 

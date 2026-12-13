@@ -18,7 +18,11 @@ function parseOrphanDaemons(psOutput: string, binaryPath: string, dataDir: strin
     const pid = Number(match[1]);
     const command = match[2];
     if (!command.startsWith(`${binaryPath} `) || ours.includes(pid) || pid === process.pid) continue;
-    if (`${command.slice(binaryPath.length)} `.includes(` --appdata=${dataDir} `)) {
+    // Require the end of the command or the next known Oyster flag.
+    // A space alone could be part of a longer wallet name.
+    const args = command.slice(binaryPath.length);
+    const flag = ' --appdata=' + dataDir;
+    if (args.endsWith(flag) || args.includes(flag + ' --configfile=') || args.includes(flag + ' --createfromfile=')) {
       pids.push(pid);
     }
   }
