@@ -1,26 +1,20 @@
 import {useRef, useState, type ReactNode} from 'react';
 import {Copy, CheckCircle2, ArrowUpRight, ArrowDownLeft, Lock, Key, Loader2} from 'lucide-react';
 import {useNavigate} from 'react-router-dom';
-import {useWalletStore} from '../store/walletStore';
-import {formatPearlAmount} from '../lib/crypto';
+import {derivePhase, useWalletStore} from '../store/walletStore';
+import {formatGrains} from '../lib/send-result';
 import {Tooltip, TooltipContent, TooltipProvider, TooltipTrigger} from '../components/ui/tooltip';
 
 export default function WalletDashboard() {
   const navigate = useNavigate();
+  const {walletName, snapshot, activitiesPreview, clearWalletData} = useWalletStore();
+  const syncPhase = derivePhase(snapshot?.status);
   const {
-    walletName,
-    snapshot,
-    availableBalance,
-    balance,
-    activitiesPreview,
-    headerHeight,
-    filterHeaderHeight,
-    blockHeight,
-    bestPeerHeight,
-    syncPhase,
-    isBlockchainSynced,
-    clearWalletData,
-  } = useWalletStore();
+    header_height: headerHeight = 0,
+    filter_header_height: filterHeaderHeight = 0,
+    block_height: blockHeight = 0,
+    best_peer_height: bestPeerHeight = 0,
+  } = snapshot?.status ?? {};
   const [copiedAddress, setCopiedAddress] = useState<string | null>(null);
   const [walletAddress] = useState<string>('');
   const [isLocking, setIsLocking] = useState(false);
@@ -125,19 +119,13 @@ export default function WalletDashboard() {
           {/* Balance Section */}
           <div className="space-y-2 text-center">
             <div className="text-base text-gray-600">Total Balance</div>
-            {typeof balance === 'number' ? (
-              <div className="text-nowrap text-4xl font-bold text-gray-900 sm:text-5xl">
-                {formatPearlAmount(balance)} PRL
-              </div>
-            ) : (
-              <Loader2 className="mx-auto h-6 w-6 animate-spin text-gray-900 sm:h-8 sm:w-8" />
-            )}
-
+            <div className="text-nowrap text-4xl font-bold text-gray-900 sm:text-5xl">
+              {formatGrains(snapshot && snapshot.confirmed + snapshot.verified_change + snapshot.pending)}
+            </div>
             {snapshot ? (
               <div className="mt-2 space-y-1 text-sm text-gray-600">
                 <div>
-                  Available {formatPearlAmount(availableBalance ?? 0)} PRL · Pending receipts{' '}
-                  {formatPearlAmount(snapshot.pending / 1e8)} PRL
+                  Available {formatGrains(snapshot.available)} · Pending receipts {formatGrains(snapshot.pending)}
                 </div>
                 <div>
                   {snapshot.status.exclusive ? 'Configured peers only' : 'Automatic'} · {snapshot.status.connections}{' '}
@@ -149,9 +137,9 @@ export default function WalletDashboard() {
                 <div>Incoming payments normally appear after confirmation.</div>
               </div>
             ) : (
-              <div className="text-sm text-amber-700">Wallet status unavailable. Balances may be stale.</div>
+              <div className="text-sm text-amber-700">Wallet status unavailable. Waiting for the next update.</div>
             )}
-            {!isBlockchainSynced && bestPeerHeight > 0 && (
+            {snapshot && !snapshot.status.synced && bestPeerHeight > 0 && (
               <div className="mt-3 space-y-3">
                 <SyncStage
                   label="Downloading block headers"

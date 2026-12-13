@@ -18,7 +18,7 @@ import SendButton from './SendButton';
 
 export default function SendTransaction() {
   const navigate = useNavigate();
-  const {walletName, availableBalance, snapshot, syncWalletData} = useWalletStore();
+  const {walletName, snapshot, syncWalletData} = useWalletStore();
   const [address, setAddress] = useState('');
   const [amount, setAmount] = useState('');
   const [rate, setRate] = useState('1000');
@@ -125,9 +125,9 @@ export default function SendTransaction() {
               }}
             >
               <fieldset disabled={busy} className="space-y-5">
-                <WalletInfo walletName={walletName} balance={availableBalance} />
+                <WalletInfo walletName={walletName} available={snapshot?.available} />
                 <AddressInput address={address} onChange={setAddress} />
-                <AmountInput amount={amount} available={snapshot?.available ?? 0} onChange={setAmount} />
+                <AmountInput amount={amount} onChange={setAmount} />
                 <FeeSelector rate={rate} onChange={setRate} allowEstimate={!!snapshot && !snapshot.status.exclusive} />
                 <Button type="submit" className="h-12 w-full" disabled={busy || !address.trim() || !amount}>
                   {busy ? 'Calculating…' : 'Review payment'}

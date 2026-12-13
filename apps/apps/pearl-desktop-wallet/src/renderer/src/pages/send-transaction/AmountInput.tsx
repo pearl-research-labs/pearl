@@ -1,12 +1,9 @@
-import {formatGrains} from '@/lib/send-result';
-
 type Props = {
   amount: string;
-  available: number;
   onChange: (amount: string) => void;
 };
 
-export default function AmountInput({amount, available, onChange}: Props) {
+export default function AmountInput({amount, onChange}: Props) {
   return (
     <div className="space-y-2">
       <label htmlFor="payment-amount" className="text-sm text-gray-600">
@@ -29,9 +26,7 @@ export default function AmountInput({amount, available, onChange}: Props) {
           Max
         </button>
       </div>
-      <p className="text-xs text-gray-600">
-        {formatGrains(available)} available before fees. Max uses the wallet’s calculation after fees.
-      </p>
+      <p className="text-xs text-gray-600">Max subtracts the estimated fee from eligible funds.</p>
     </div>
   );
 }

@@ -7,7 +7,8 @@ export function parseGrains(text: string): number {
   return grains;
 }
 
-export function formatGrains(value: number) {
+export function formatGrains(value: number | undefined) {
+  if (value === undefined) return 'Unavailable';
   const digits = String(value).padStart(9, '0');
   const decimal = digits.slice(-8).replace(/0+$/, '');
   return digits.slice(0, -8) + (decimal ? '.' + decimal : '') + ' PRL';
