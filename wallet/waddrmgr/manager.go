@@ -85,7 +85,7 @@ const (
 // Reserved accounts may never be renamed, and other accounts may not be
 // renamed to a reserved name.
 func isReservedAccountName(name string) bool {
-	return name == ImportedAddrAccountName
+	return name == ImportedAddrAccountName || name == "*"
 }
 
 // isReservedAccountNum returns true if the account number is reserved.
@@ -604,14 +604,19 @@ func (m *Manager) Unlock(ns walletdb.ReadBucket, passphrase []byte) error {
 	copy(m.cryptoKeyPriv[:], decryptedKey)
 	zero.Bytes(decryptedKey)
 
-	// Use the crypto private key to decrypt all of the account private
-	// extended keys.
-	if err := m.scopedManager.Unlock(m.cryptoKeyPriv); err != nil {
+	// An account loaded after the cache has been decrypted must see the
+	// unlocked state, so it decrypts its private key on first access.
+	scope := m.scopedManager
+	scope.mtx.Lock()
+	err = scope.unlock(m.cryptoKeyPriv)
+	if err == nil {
+		m.locked.Store(false)
+	}
+	scope.mtx.Unlock()
+	if err != nil {
 		m.lock()
 		return err
 	}
-
-	m.locked.Store(false)
 	saltedPassphrase := append(m.privPassphraseSalt[:], passphrase...)
 	m.hashedPrivPassphrase = sha512.Sum512(saltedPassphrase)
 	zero.Bytes(saltedPassphrase)

@@ -174,7 +174,7 @@ func TestRenameAccount(t *testing.T) {
 			require.True(t, IsError(err, ErrInvalidAccount), "empty: %v", err)
 			// The reserved imported account has a row, so its name is taken.
 			err = e.sm.RenameAccount(ns, DefaultAccountNum, ImportedAddrAccountName)
-			require.True(t, IsError(err, ErrDuplicateAccount), "reserved name: %v", err)
+			require.True(t, IsError(err, ErrInvalidAccount), "reserved name: %v", err)
 			err = e.sm.RenameAccount(ns, ImportedAddrAccount, "renamed")
 			require.True(t, IsError(err, ErrInvalidAccount), "reserved account: %v", err)
 			e.requireAccountNameIn(ns, DefaultAccountNum, defaultAccountName, "renamed")

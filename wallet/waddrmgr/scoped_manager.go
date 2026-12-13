@@ -147,12 +147,8 @@ func (s *ScopedKeyManager) Lock() {
 	s.zeroPrivKeys()
 }
 
-// Unlock decrypts and restores all account private keys. It is the inverse of
-// Lock.
-func (s *ScopedKeyManager) Unlock(cryptoKeyPriv *snacl.CryptoKey) error {
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
+// unlock restores account private keys under the scoped write lock.
+func (s *ScopedKeyManager) unlock(cryptoKeyPriv *snacl.CryptoKey) error {
 	for account, acctInfo := range s.acctInfo {
 		decrypted, err := cryptoKeyPriv.Decrypt(
 			acctInfo.acctKeyEncrypted,
@@ -956,6 +952,8 @@ func (s *ScopedKeyManager) newAccount(ns walletdb.ReadWriteBucket,
 	if err == nil {
 		str := "account with the same name already exists"
 		return managerError(ErrDuplicateAccount, str, err)
+	} else if !IsError(err, ErrAccountNotFound) {
+		return err
 	}
 
 	// Fetch the cointype key which will be used to derive the next account
@@ -1048,15 +1046,16 @@ func (s *ScopedKeyManager) RenameAccount(ns walletdb.ReadWriteBucket,
 		return managerError(ErrInvalidAccount, str, nil)
 	}
 
+	if err := ValidateAccountName(name); err != nil {
+		return err
+	}
+
 	// Check that account with the new name does not exist
 	_, err := s.lookupAccount(ns, name)
 	if err == nil {
 		str := "account with the same name already exists"
 		return managerError(ErrDuplicateAccount, str, err)
-	}
-
-	// Validate account name
-	if err := ValidateAccountName(name); err != nil {
+	} else if !IsError(err, ErrAccountNotFound) {
 		return err
 	}
 

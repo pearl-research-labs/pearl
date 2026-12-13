@@ -38,6 +38,8 @@ func TestErrorCodeStringer(t *testing.T) {
 		{waddrmgr.ErrEmptyPassphrase, "ErrEmptyPassphrase"},
 		{waddrmgr.ErrUnsupportedAccountType, "ErrUnsupportedAccountType"},
 		{waddrmgr.ErrUnsupportedAddressType, "ErrUnsupportedAddressType"},
+		{waddrmgr.ErrBirthdayBlockNotSet, "ErrBirthdayBlockNotSet"},
+		{waddrmgr.ErrBlockNotFound, "ErrBlockNotFound"},
 		{0xffff, "Unknown ErrorCode (65535)"},
 	}
 	for _, test := range tests {

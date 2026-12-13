@@ -129,6 +129,7 @@ func TestNewAccountErrors(t *testing.T) {
 		{"duplicate name", "test", ErrDuplicateAccount},
 		{"empty name", "", ErrInvalidAccount},
 		{"reserved name", ImportedAddrAccountName, ErrInvalidAccount},
+		{"wildcard", "*", ErrInvalidAccount},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

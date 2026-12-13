@@ -139,7 +139,7 @@ func TestImportedKeysIgnored(t *testing.T) {
 		err = scopedMgr.RenameAccount(ns, ImportedAddrAccount, "other")
 		require.True(t, IsError(err, ErrInvalidAccount), "RenameAccount: %v", err)
 		err = scopedMgr.RenameAccount(ns, DefaultAccountNum, ImportedAddrAccountName)
-		require.True(t, IsError(err, ErrDuplicateAccount), "RenameAccount to imported: %v", err)
+		require.True(t, IsError(err, ErrInvalidAccount), "RenameAccount to imported: %v", err)
 
 		// The manager opens again and counts the imported key for its warning.
 		numImported, err := checkImportedAddressTypes(ns, &scope)
