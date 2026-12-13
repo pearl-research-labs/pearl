@@ -85,7 +85,6 @@ func setStoredVersions(t *testing.T, dbPath string, addrVer, txVer []byte) {
 // older or newer, is refused by the store that holds it, the address manager being checked first. Opening, refused
 // or not, leaves the database file as it was.
 func TestOpenStoredVersions(t *testing.T) {
-	t.Cleanup(useFastScrypt())
 
 	// Create the wallet once and give every case its own copy of the database file.
 	dir := t.TempDir()

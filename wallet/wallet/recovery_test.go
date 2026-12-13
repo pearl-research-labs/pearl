@@ -90,7 +90,6 @@ func recoverBlock(t *testing.T, w *Wallet, txs []*wire.MsgTx) {
 }
 
 func TestRestoreSecondAccountBeforeFirstScan(t *testing.T) {
-	t.Cleanup(useFastScrypt())
 	seed := make([]byte, 32)
 	pub, priv := []byte("public"), []byte("private")
 	newLoader := func() *Loader {

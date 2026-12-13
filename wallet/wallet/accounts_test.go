@@ -204,7 +204,6 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 // wallet is reopened.
 func TestCurrentAddressAfterUseAndReopen(t *testing.T) {
 	t.Parallel()
-	t.Cleanup(useFastScrypt())
 
 	dir := t.TempDir()
 	open := func(create bool) (*Wallet, *Loader, *notifyRecordingChainClient) {

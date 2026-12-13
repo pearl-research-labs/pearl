@@ -17,21 +17,14 @@ import (
 // database.
 var defaultDBTimeout = 10 * time.Second
 
-// useFastScrypt replaces the global secret key generator with one that uses
-// FastScryptOptions, avoiding expensive production-strength key derivation in
-// tests. Returns a cleanup function that restores the original generator.
-func useFastScrypt() func() {
-	fastKeyGen := func(passphrase *[]byte,
-		_ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
-
-		return snacl.NewSecretKey(
-			passphrase, waddrmgr.FastScryptOptions.N,
-			waddrmgr.FastScryptOptions.R,
-			waddrmgr.FastScryptOptions.P,
-		)
-	}
-	oldKeyGen := waddrmgr.SetSecretKeyGen(fastKeyGen)
-	return func() { waddrmgr.SetSecretKeyGen(oldKeyGen) }
+// Install the test key generator once. Parallel fixtures share the
+// process and cannot reliably restore each other's global settings.
+func TestMain(m *testing.M) {
+	waddrmgr.SetSecretKeyGen(func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
+		fast := waddrmgr.FastScryptOptions
+		return snacl.NewSecretKey(passphrase, fast.N, fast.R, fast.P)
+	})
+	m.Run()
 }
 
 // testWallet creates a test wallet on testnet and unlocks it.
@@ -44,7 +37,6 @@ func testWallet(t *testing.T) *Wallet {
 // only matters if the machine crashes mid-test, and is otherwise most of the time these tests take.
 func testWalletWithParams(t *testing.T, params *chaincfg.Params) *Wallet {
 	t.Helper()
-	t.Cleanup(useFastScrypt())
 
 	seed, err := hdkeychain.GenerateSeed(hdkeychain.MinSeedBytes)
 	require.NoError(t, err)
@@ -54,6 +46,7 @@ func testWalletWithParams(t *testing.T, params *chaincfg.Params) *Wallet {
 	loader.syncRetryInterval = 10 * time.Millisecond
 	w, err := loader.CreateNewWallet([]byte("hello"), privPass, seed, time.Now())
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
 	setBoltNoSync(t, loader.db)
 	w.chainClient = &mockChainClient{}
 	w.SetChainSynced(true)

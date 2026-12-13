@@ -81,7 +81,6 @@ func unknownScopeSchemaErr(hex string) waddrmgr.ManagerError {
 // wallet stores the two zero bytes every release has written, and only those are opened. Any other row is refused
 // with an error that names the stored bytes, and the database file is left as it was.
 func TestOpenStoredScopeSchema(t *testing.T) {
-	t.Cleanup(useFastScrypt())
 
 	// Create the wallet once and give every case its own copy of the database file.
 	dir := t.TempDir()

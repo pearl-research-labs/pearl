@@ -431,7 +431,6 @@ func TestLockStateOnStoppedWallet(t *testing.T) {
 // newLoaderWallet creates a started wallet through a loader, so that the test can unload it.
 func newLoaderWallet(t *testing.T) (*Wallet, *Loader) {
 	t.Helper()
-	t.Cleanup(useFastScrypt())
 
 	loader := NewLoader(&chaincfg.TestNetParams, t.TempDir(), defaultDBTimeout)
 	w, err := loader.CreateNewWallet([]byte("hello"), passphrase, make([]byte, 32), time.Now())
