@@ -603,6 +603,31 @@ func TestStopStartResync(t *testing.T) {
 	assert.Empty(t, first.rescans, "the old client received a rescan request after the restart")
 }
 
+func TestDisconnectRestoresSpentWatch(t *testing.T) {
+	w := newRescanTestWallet(t)
+	c := newRescanChainClient(w.ChainParams())
+	w.syncFully(t, c)
+	spend := &wire.MsgTx{
+		TxIn:  []*wire.TxIn{{PreviousOutPoint: w.fundingOp}},
+		TxOut: []*wire.TxOut{wire.NewTxOut(99_000, []byte{txscript.OP_TRUE})},
+	}
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(spend, time.Now())
+	require.NoError(t, err)
+	tip := w.syncedTo()
+	block := wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: tip.Height + 1, Hash: chainhash.Hash{42}}}
+	c.notify(t, chain.FilteredBlockConnected{PrevHash: tip.Hash, Block: &block, RelevantTxs: []*wtxmgr.TxRecord{rec}})
+	c.barrier(t)
+	require.Equal(t, block.Hash, w.syncedTo().Hash)
+	c.notify(t, chain.BlockDisconnected(block))
+	watch := receive(t, c.rescans, "replacement scan after disconnect")
+	require.False(t, w.ChainSynced())
+	require.Equal(t, tip.Hash, watch.start)
+	require.Contains(t, watch.outpoints, w.fundingOp)
+	c.rescanResults <- nil
+	c.barrier(t)
+	require.Empty(t, c.sent)
+}
+
 func TestReconnectClearsSynced(t *testing.T) {
 	w := newRescanTestWallet(t)
 	c := newRescanChainClient(w.ChainParams())

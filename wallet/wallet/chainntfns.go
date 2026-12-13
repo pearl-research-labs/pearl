@@ -65,16 +65,15 @@ func (w *Wallet) handleChainNotifications() {
 			var notificationName string
 			var err error
 			switch n := n.(type) {
-			case chain.ClientConnected:
+			// Rollback can restore spent outputs missing from the live
+			// watch set. Reconcile both stores and rebuild watches before
+			// accepting replacement blocks.
+			case chain.ClientConnected, chain.BlockDisconnected:
 				if err := resync(); err != nil {
 					log.Infof("Stopped waiting for wallet sync due to error: %v", err)
 
 					return
 				}
-
-			case chain.BlockDisconnected:
-				notificationName = "block disconnected"
-				err = w.disconnectBlock(wtxmgr.BlockMeta(n))
 			case chain.FilteredBlockConnected:
 				notificationName = "filtered block connected"
 				err = w.applyBlock(n)
@@ -154,46 +153,6 @@ func (w *Wallet) connectBlock(dbtx walletdb.ReadWriteTx, b wtxmgr.BlockMeta) err
 		Timestamp: b.Time,
 	}
 	return w.Manager.SetSyncedTo(addrmgrNs, &bs)
-}
-
-// Resolve the parent outside the writer and roll back both stores together.
-func (w *Wallet) disconnectBlock(b wtxmgr.BlockMeta) error {
-	if w.ShuttingDown() || b.Height > w.Manager.SyncedTo().Height {
-		return nil
-	}
-	var parent *chainhash.Hash
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		hash, err := w.Manager.BlockHash(ns, b.Height)
-		if err != nil || *hash != b.Hash {
-			return err
-		}
-		parent, err = w.Manager.BlockHash(ns, b.Height-1)
-		return err
-	})
-	if err != nil || parent == nil {
-		return err
-	}
-	client, err := w.requireChainClient()
-	if err != nil {
-		return err
-	}
-	header, err := client.GetBlockHeader(parent)
-	if err != nil {
-		return err
-	}
-	target := waddrmgr.BlockStamp{Hash: *parent, Height: b.Height - 1, Timestamp: header.Timestamp}
-	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		hash, err := w.Manager.BlockHash(ns, b.Height)
-		if err != nil || *hash != b.Hash {
-			return err
-		}
-		if err := w.Manager.Rollback(ns, &target); err != nil {
-			return err
-		}
-		return w.TxStore.Rollback(tx.ReadWriteBucket(wtxmgrNamespaceKey), b.Height)
-	})
 }
 
 // addRelevantTx records a transaction and returns the wallet destinations

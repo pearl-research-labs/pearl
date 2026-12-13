@@ -428,19 +428,13 @@ func TestRollbackToChainStaleManager(t *testing.T) {
 	assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
 }
 
-// TestDisconnectBlockKeepsForkPointHash pins that disconnecting the wallet's tip rolls the wallet back to the block
-// below it with that block's stored hash: the stored hashes at and below the new tip are unchanged, SyncedTo has the
-// hash, height and header time of the new tip, the detached hash is discarded, and the transactions of the disconnected block are rolled back.
-func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
+func TestRollbackToShorterChainKeepsForkPointHash(t *testing.T) {
 	w := testWallet(t)
 
 	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight+1)
 	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight+1)
 	setBirthdayBlock(t, w)
-	w.chainClient.(*mockChainClient).getBlockHeader = &wire.BlockHeader{Timestamp: branchTime(forkHeight)}
-	w.SetChainSynced(true)
-
-	err := w.disconnectBlock(blockMeta(orphanedBranch, forkHeight+1))
+	err := w.rollbackToChain(&reorgChainConn{branch: orphanedBranch, tip: forkHeight})
 	require.NoError(t, err)
 
 	assert.Equal(t, waddrmgr.BlockStamp{
@@ -462,28 +456,4 @@ func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, hasStoredCredit(t, w, orphan))
-}
-
-// TestDisconnectBlockAfterStop delivers a disconnected tip after Wallet.Stop has cleared the chain client, as a
-// notification handled during shutdown does. The disconnect is ignored because the wallet is no longer synced, so the
-// next start finds the stale tip and rolls it back.
-func TestDisconnectBlockAfterStop(t *testing.T) {
-	w := testWallet(t)
-
-	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight+1)
-	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight+1)
-	setBirthdayBlock(t, w)
-	w.SetChainSynced(true)
-	w.Stop()
-	require.Nil(t, w.ChainClient())
-
-	var err error
-	require.NotPanics(t, func() {
-		err = w.disconnectBlock(blockMeta(orphanedBranch, forkHeight+1))
-	})
-	require.NoError(t, err)
-	require.False(t, w.ChainSynced())
-
-	assert.True(t, hasStoredCredit(t, w, orphan))
-	assert.Equal(t, forkHeight+1, w.Manager.SyncedTo().Height)
 }

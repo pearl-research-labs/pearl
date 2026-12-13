@@ -253,18 +253,24 @@ func TestNeutrinoClientSequentialStartStop(t *testing.T) {
 	}
 }
 
-// TestNeutrinoClientNotifyReceived verifies that a call to NotifyReceived sets
-// the client into the scanning state and that subsequent calls while scanning
-// will call Update on the client's Rescanner.
+// Pre-sync registrations cannot start a partial scan. A replacement
+// must also discard any blocks queued under the previous watch set.
 func TestNeutrinoClientNotifyReceived(t *testing.T) {
-	const calls = 50
 	nc := newMockNeutrinoClient()
 	require.NoError(t, nc.Start(t.Context()))
-
-	for range calls {
-		require.NoError(t, nc.NotifyReceived(nil))
-	}
-	require.Equal(t, calls-1, nc.rescan.(*mockRescanner).updateArgs.Len())
+	t.Cleanup(nc.Stop)
+	require.IsType(t, ClientConnected{}, nextNotification(t, nc))
+	require.NoError(t, nc.NotifyReceived(nil))
+	require.Nil(t, nc.rescan)
+	start := new(wire.BlockHeader).BlockHash()
+	require.NoError(t, nc.Rescan(&start, nil, nil))
+	require.IsType(t, &RescanFinished{}, nextNotification(t, nc))
+	require.NoError(t, nc.NotifyReceived(nil))
+	require.Equal(t, 1, nc.rescan.(*mockRescanner).updateArgs.Len())
+	nc.enqueueNotification <- FilteredBlockConnected{}
+	nc.enqueueNotification <- BlockDisconnected{}
+	require.NoError(t, nc.Rescan(&start, nil, nil))
+	require.IsType(t, &RescanFinished{}, nextNotification(t, nc))
 	quit := nc.rescanQuit
 	nc.Stop()
 	nc.WaitForShutdown()
@@ -344,9 +350,11 @@ func TestNeutrinoClientRescanFailsBeforeStart(t *testing.T) {
 		require.False(t, scanning())
 	}
 
-	// With no rescan running, watching an address starts one.
 	require.NoError(t, nc.NotifyReceived(nil))
-	require.True(t, scanning())
+	require.False(t, scanning())
+	cs.bestBlockErr = nil
+	require.NoError(t, nc.Rescan(&startHash, nil, nil))
+	cs.bestBlockErr = errNotImplemented
 
 	// A failed restart of a running rescan is recovered from in the same way.
 	require.ErrorIs(t, nc.Rescan(&startHash, nil, nil), errNotImplemented)

@@ -287,6 +287,11 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 		rescan := s.rescan
 		s.clientMtx.Unlock()
 		rescan.WaitForShutdown()
+		select {
+		case s.enqueueNotification <- discardScan{}:
+		case <-s.quit:
+			return neutrino.ErrRescanExit
+		}
 		s.clientMtx.Lock()
 		s.rescan = nil
 
@@ -366,7 +371,8 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	return nil
 }
 
-// NotifyReceived adds addresses to the current scan or starts a new scan.
+// NotifyReceived extends the live watch set. Before the first full scan,
+// the wallet installs all issued addresses under its address issuance lock.
 func (s *NeutrinoClient) NotifyReceived(addrs []btcutil.Address) error {
 	// Obtain and hold the rescan mutex lock for the duration of the call.
 	s.rescanMtx.Lock()
@@ -378,34 +384,12 @@ func (s *NeutrinoClient) NotifyReceived(addrs []btcutil.Address) error {
 		return neutrino.ErrRescanExit
 	}
 
-	// If we have a rescan running, we just need to add the appropriate
-	// addresses to the watch list.
-	if s.scanning {
-		s.clientMtx.Unlock()
-		return s.rescan.Update(neutrino.AddAddrs(addrs...))
-	}
-
-	s.rescanQuit = make(chan struct{})
-	s.scanning = true
-
-	// Watch updates do not complete wallet recovery.
-	s.finished = true
-
-	// Rescan with just the specified addresses.
-	newRescan := s.newRescan(
-		neutrino.NotificationHandlers(rpcclient.NotificationHandlers{
-
-			OnFilteredBlockConnected: s.onFilteredBlockConnected,
-			OnBlockDisconnected:      s.onBlockDisconnected,
-		}),
-		neutrino.StartTime(s.startTime),
-		neutrino.QuitChan(s.rescanQuit),
-		neutrino.WatchAddrs(addrs...),
-	)
-	s.rescan = newRescan
-	s.startScan()
+	scanning := s.scanning
 	s.clientMtx.Unlock()
-	return nil
+	if !scanning {
+		return nil
+	}
+	return s.rescan.Update(neutrino.AddAddrs(addrs...))
 }
 
 // Notifications provides ordered wallet events.
