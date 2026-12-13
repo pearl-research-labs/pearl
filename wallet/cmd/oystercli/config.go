@@ -270,6 +270,7 @@ func (c *config) logFilePath() string {
 
 // oysterConfValues holds settings scraped from an oyster.conf file.
 type oysterConfValues struct {
+	obsolete    string
 	username    string
 	password    string
 	noServerTLS bool
@@ -285,18 +286,40 @@ type oysterConfValues struct {
 // yield zero values.
 func scrapeOysterConf(path string) oysterConfValues {
 	var opts struct {
-		Username    string   `long:"username"`
-		RPCUser     string   `long:"rpcuser"`
-		Password    string   `long:"password"`
-		RPCPass     string   `long:"rpcpass"`
-		NoServerTLS bool     `long:"noservertls"`
-		RPCListen   []string `long:"rpclisten"`
+		Usespv         *string  `long:"usespv"`
+		Rpcconnect     *string  `long:"rpcconnect"`
+		Pearldusername *string  `long:"pearldusername"`
+		Pearldpassword *string  `long:"pearldpassword"`
+		Cafile         *string  `long:"cafile"`
+		Noclienttls    *string  `long:"noclienttls"`
+		Username       string   `long:"username"`
+		RPCUser        string   `long:"rpcuser"`
+		Password       string   `long:"password"`
+		RPCPass        string   `long:"rpcpass"`
+		NoServerTLS    bool     `long:"noservertls"`
+		RPCListen      []string `long:"rpclisten"`
 	}
 	parser := flags.NewParser(&opts, flags.IgnoreUnknown)
 	if err := flags.NewIniParser(parser).ParseFile(path); err != nil {
 		return oysterConfValues{}
 	}
+	var obsolete string
+	switch {
+	case opts.Usespv != nil:
+		obsolete = "usespv"
+	case opts.Rpcconnect != nil:
+		obsolete = "rpcconnect"
+	case opts.Pearldusername != nil:
+		obsolete = "pearldusername"
+	case opts.Pearldpassword != nil:
+		obsolete = "pearldpassword"
+	case opts.Cafile != nil:
+		obsolete = "cafile"
+	case opts.Noclienttls != nil:
+		obsolete = "noclienttls"
+	}
 	return oysterConfValues{
+		obsolete:    obsolete,
 		username:    cmp.Or(opts.Username, opts.RPCUser),
 		password:    cmp.Or(opts.Password, opts.RPCPass),
 		noServerTLS: opts.NoServerTLS,

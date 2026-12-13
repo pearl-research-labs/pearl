@@ -372,16 +372,12 @@ EOF
 [Application Options]
 
 ; Default mainnet configuration for oyster.
-; Syncs via SPV (neutrino) by default — no local pearld required for chain data.
+; Discovers P2P peers automatically. Set connect=127.0.0.1:44108 to use only your own node.
 ; Wallet RPC is bound to localhost only. TLS remains enabled by default.
-; username/password authenticate wallet RPC (prlctl --wallet) and optional pearld RPC.
+; username/password authenticate wallet RPC (prlctl --wallet).
 
-usespv=1
 username=${RPC_USER}
 password=${RPC_PASS}
-pearldusername=${RPC_USER}
-pearldpassword=${RPC_PASS}
-rpcconnect=127.0.0.1:44107
 rpclisten=127.0.0.1:44207
 rpclisten=[::1]:44207
 EOF

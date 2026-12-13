@@ -48,16 +48,16 @@ function fakeSpawnProcess(stdout, code = 0) {
 test('parseOrphanDaemons matches only the app binary with the app data dir', () => {
   const {parseOrphanDaemons} = loadOrphanDaemon();
   const output = [
-    `  101 ${BINARY} --usespv --appdata=${DATA_DIR} --configfile=${DATA_DIR}/oyster-rpc.conf`,
-    `102 ${BINARY} --usespv --appdata=${DATA_DIR}`,
-    `  103 ${BINARY} --usespv --appdata=${DATA_DIR}2 --configfile=/x`,
-    `  104 ${BINARY} --usespv --appdata=/other/wallet --configfile=/x`,
-    `  105 /usr/local/bin/oyster --usespv --appdata=${DATA_DIR} --configfile=/x`,
+    `  101 ${BINARY} --appdata=${DATA_DIR} --configfile=${DATA_DIR}/oyster-rpc.conf`,
+    `102 ${BINARY} --appdata=${DATA_DIR}`,
+    `  103 ${BINARY} --appdata=${DATA_DIR}2 --configfile=/x`,
+    `  104 ${BINARY} --appdata=/other/wallet --configfile=/x`,
+    `  105 /usr/local/bin/oyster --appdata=${DATA_DIR} --configfile=/x`,
     `  106 ${BINARY}-old --appdata=${DATA_DIR}`,
     `  107 /bin/sh -c ${BINARY} --appdata=${DATA_DIR}`,
-    `  108 ${BINARY} --usespv --appdata=${DATA_DIR} --configfile=/x`,
-    `  109 ${BINARY} --usespv --appdata=${DATA_DIR}/sub --configfile=/x`,
-    `  110 ${BINARY} --usespv --appdata=${DATA_DIR} backup --configfile=/x`,
+    `  108 ${BINARY} --appdata=${DATA_DIR} --configfile=/x`,
+    `  109 ${BINARY} --appdata=${DATA_DIR}/sub --configfile=/x`,
+    `  110 ${BINARY} --appdata=${DATA_DIR} backup --configfile=/x`,
     `  ${process.pid} ${BINARY} --appdata=${DATA_DIR}`,
     '',
     'garbage',
@@ -194,9 +194,9 @@ test('killExistingWalletProcesses terminates an orphan daemon that holds no port
     if (command === 'ps') {
       return fakeSpawnProcess(
         [
-          `  501 ${BINARY} --usespv --appdata=${DATA_DIR} --configfile=/c`,
-          `  502 ${BINARY} --usespv --appdata=${DATA_DIR} --configfile=/c`,
-          `  503 ${BINARY} --usespv --appdata=${DATA_DIR} --createfromfile=/s`,
+          `  501 ${BINARY} --appdata=${DATA_DIR} --configfile=/c`,
+          `  502 ${BINARY} --appdata=${DATA_DIR} --configfile=/c`,
+          `  503 ${BINARY} --appdata=${DATA_DIR} --createfromfile=/s`,
         ].join('\n')
       );
     }
@@ -252,8 +252,8 @@ function trackedLeftover(child, stopDaemon) {
     if (command === 'ps') {
       return fakeSpawnProcess(
         [
-          `  502 ${BINARY} --usespv --appdata=${DATA_DIR} --configfile=/c`,
-          `  503 ${BINARY} --usespv --appdata=${DATA_DIR} --createfromfile=/s`,
+          `  502 ${BINARY} --appdata=${DATA_DIR} --configfile=/c`,
+          `  503 ${BINARY} --appdata=${DATA_DIR} --createfromfile=/s`,
         ].join('\n')
       );
     }

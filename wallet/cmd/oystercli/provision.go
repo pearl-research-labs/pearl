@@ -27,7 +27,6 @@ import (
 type provisionedConf struct {
 	username string
 	password string
-	useSPV   bool
 }
 
 // autoProvision ensures oystercli has RPC credentials to connect with or
@@ -45,16 +44,18 @@ type provisionedConf struct {
 // unreachable off-host while letting one conf serve every network (a pinned
 // port would make a --testnet daemon listen on the mainnet port).
 func autoProvision(cfg *config) error {
+	confPath := cfg.oysterConfPath()
+	existing := scrapeOysterConf(confPath)
+	if existing.obsolete != "" {
+		return fmt.Errorf("remove obsolete %s from %s before starting Oyster, use connect=host:port for an exclusive P2P peer", existing.obsolete, confPath)
+	}
 	if cfg.RPCUser != "" && cfg.RPCPass != "" {
 		return nil
 	}
 
-	confPath := cfg.oysterConfPath()
-	existing := scrapeOysterConf(confPath)
 	pc := provisionedConf{
 		username: cmp.Or(existing.username, appName+"-"+randomHex(4)),
 		password: cmp.Or(existing.password, randomHex(24)),
-		useSPV:   true,
 	}
 
 	created, err := writeProvisionedConf(confPath, existing, pc)
@@ -83,9 +84,6 @@ func writeProvisionedConf(path string, existing oysterConfValues, pc provisioned
 			"[Application Options]",
 			"username=" + pc.username,
 			"password=" + pc.password,
-		}
-		if pc.useSPV {
-			lines = append(lines, "usespv=1")
 		}
 		// TLS and rpclisten are deliberately left at oyster's defaults
 		// (TLS on, loopback-only listeners on the active network's

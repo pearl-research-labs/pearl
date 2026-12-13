@@ -103,9 +103,8 @@ func TestStopRequestEndsProcess(t *testing.T) {
 		"--logdir=" + filepath.Join(dir, "logs"),
 		"--simnet",
 		"--noservertls",
-		"--noclienttls",
 		"--rpclisten=" + addr,
-		"--rpcconnect=" + freeLoopbackAddr(t),
+		"--connect=" + freeLoopbackAddr(t),
 		"--username=" + cfg.Username,
 		"--password=" + cfg.Password,
 	})

@@ -120,7 +120,6 @@ class WalletProcess {
   getWalletArgs(configFilePath: string): string[] {
     const networkConfig = getCurrentNetworkConfig();
     const args = [
-      '--usespv',
       `--appdata=${this.config.dataDir}`,
       `--configfile=${configFilePath}`,
       `--rpclisten=127.0.0.1:${networkConfig.rpcPort}`,

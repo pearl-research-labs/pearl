@@ -82,8 +82,7 @@ connect target, wallet, oyster binary), and always under `--verbose`.
 When no daemon is reachable, oystercli provisions and manages one for you:
 
 - **Auto-provisioned config.** If `~/.oyster/oyster.conf` is missing, oystercli
-  writes a secure one — generated RPC credentials and `usespv=1` (no pearld
-  needed). TLS and listeners are left at oyster's defaults, which are TLS on
+  generates RPC credentials and uses automatic P2P discovery. TLS and listeners are left at oyster's defaults, which are TLS on
   and **loopback-only** listeners on the active network's RPC port — so the
   same conf serves mainnet and testnet. An existing config is never
   overridden: if it merely lacks credentials, only those are appended; any
