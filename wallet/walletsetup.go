@@ -91,10 +91,10 @@ func createWallet(cfg *config) error {
 // and creates a wallet accordingly. Returns the seed used: the generated mnemonic, or the given seed normalised.
 func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 	var input struct {
-		PrivatePassphrase string  `json:"PrivatePassphrase"`
-		PublicPassphrase  *string `json:"PublicPassphrase"`
-		Seed              *string `json:"Seed"`
-		Bday              *string `json:"Bday"`
+		PrivatePassphrase string          `json:"PrivatePassphrase"`
+		PublicPassphrase  *string         `json:"PublicPassphrase"`
+		Seed              json.RawMessage `json:"Seed"`
+		Bday              *string         `json:"Bday"`
 	}
 	if err := json.Unmarshal(data, &input); err != nil {
 		return "", fmt.Errorf("invalid JSON in createfromfile: %w", err)
@@ -115,16 +115,17 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 		pubPass = []byte(*input.PublicPassphrase)
 	}
 
-	// Decode optional seed (mnemonic or hex) if provided.  The normalised form is also what is returned, so a phrase
-	// is echoed back in the form that restores this wallet.
+	// Only an omitted Seed requests generation. A blank or null value
+	// from a failed import must never silently create a different wallet.
+	restored := input.Seed != nil
 	var seedStr string
-	if input.Seed != nil {
-		seedStr = prompt.NormalizeMnemonic(*input.Seed)
-	}
-	restored := seedStr != ""
 	var seed []byte
 	var err error
 	if restored {
+		if err := json.Unmarshal(input.Seed, &seedStr); err != nil {
+			return "", fmt.Errorf("invalid Seed in createfromfile: %w", err)
+		}
+		seedStr = prompt.NormalizeMnemonic(seedStr)
 		seed, err = prompt.ParseSeed(seedStr)
 	} else {
 		seedStr, seed, err = prompt.GenerateSeed()
