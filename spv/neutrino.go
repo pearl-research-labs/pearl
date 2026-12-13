@@ -338,7 +338,7 @@ func (sp *ServerPeer) OnAddr(_ *peer.Peer, msg *wire.MsgAddr) {
 	// helps prevent the network from becoming another public test network
 	// since it will not be able to learn about other peers that have not
 	// specifically been provided.
-	if isDevNetwork(sp.server.chainParams.Net) {
+	if sp.server.exclusive || isDevNetwork(sp.server.chainParams.Net) {
 		return
 	}
 
@@ -399,7 +399,7 @@ func (sp *ServerPeer) OnAddr(_ *peer.Peer, msg *wire.MsgAddr) {
 func (sp *ServerPeer) OnAddrV2(_ *peer.Peer, msg *wire.MsgAddrV2) {
 	// Ignore addresses when running on a private development network for
 	// the same reason that OnAddr does.
-	if isDevNetwork(sp.server.chainParams.Net) {
+	if sp.server.exclusive || isDevNetwork(sp.server.chainParams.Net) {
 		return
 	}
 
@@ -672,8 +672,9 @@ type ChainService struct { // nolint:maligned
 	userAgentName    string
 	userAgentVersion string
 
-	nameResolver func(string) ([]net.IP, error)
-	dialer       func(net.Addr) (net.Conn, error)
+	nameResolver   func(string) ([]net.IP, error)
+	exclusive      bool
+	permanentPeers []peerEndpoint
 
 	broadcastTimeout time.Duration
 }
@@ -682,6 +683,20 @@ type ChainService struct { // nolint:maligned
 // network type specified by chainParams.  Use start to begin syncing
 // with peers.
 func NewChainService(cfg Config) (*ChainService, error) {
+	if len(cfg.ConnectPeers) > 0 && len(cfg.AddPeers) > 0 {
+		return nil, errors.New("connect and addpeer cannot be combined")
+	}
+	peers := append([]string(nil), cfg.ConnectPeers...)
+	peers = append(peers, cfg.AddPeers...)
+	endpoints := make([]peerEndpoint, 0, len(peers))
+	for _, addr := range peers {
+		endpoint, err := NormalizePeer(addr, cfg.ChainParams.DefaultPort)
+		if err != nil {
+			return nil, err
+		}
+		endpoints = append(endpoints, peerEndpoint(endpoint))
+	}
+
 	// Use the default broadcast timeout if one isn't provided.
 	if cfg.BroadcastTimeout == 0 {
 		cfg.BroadcastTimeout = DefaultBroadcastTimeout
@@ -700,7 +715,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		dialer = cfg.Dialer
 	} else {
 		dialer = func(addr net.Addr) (net.Conn, error) {
-			return net.Dial(addr.Network(), addr.String())
+			return net.DialTimeout(addr.Network(), addr.String(), 15*time.Second)
 		}
 	}
 
@@ -732,7 +747,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		userAgentName:     UserAgentName,
 		userAgentVersion:  UserAgentVersion,
 		nameResolver:      nameResolver,
-		dialer:            dialer,
+		exclusive:         len(cfg.ConnectPeers) != 0,
 		persistToDisk:     cfg.PersistToDisk,
 		broadcastTimeout:  cfg.BroadcastTimeout,
 	}
@@ -823,7 +838,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 	// and actively avoid advertising and connecting to discovered peers in
 	// order to prevent it from becoming a public test network.
 	var newAddressFunc func() (net.Addr, error)
-	if !isDevNetwork(s.chainParams.Net) {
+	if !s.exclusive && !isDevNetwork(s.chainParams.Net) {
 		newAddressFunc = func() (net.Addr, error) {
 			// Gather our set of currently connected peers to avoid
 			// connecting to them again.
@@ -901,7 +916,16 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		RetryDuration:  ConnectionRetryInterval,
 		TargetOutbound: uint32(TargetOutbound),
 		OnConnection:   s.outboundPeerConnected,
-		Dial:           dialer,
+		Dial: func(addr net.Addr) (net.Conn, error) {
+			endpoint, configured := addr.(peerEndpoint)
+			if configured {
+				return endpoint.dial(nameResolver, dialer)
+			}
+			if s.exclusive {
+				return nil, errors.New("unconfigured peer in exclusive mode")
+			}
+			return dialer(addr)
+		},
 	}
 	if len(cfg.ConnectPeers) == 0 {
 		cmgrCfg.GetNewAddress = newAddressFunc
@@ -937,47 +961,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		return nil, fmt.Errorf("unable to initialize ban store: %v", err)
 	}
 
-	// Start up persistent peers.
-	permanentPeers := cfg.ConnectPeers
-	if len(permanentPeers) == 0 {
-		permanentPeers = cfg.AddPeers
-	}
-
-	for _, addr := range permanentPeers {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-
-			// Since netwok access might not be established yet, we
-			// loop until we are able to look up the permanent
-			// peer.
-			var tcpAddr net.Addr
-			for {
-				var err error
-				tcpAddr, err = s.addrStringToNetAddr(addr)
-				if err != nil {
-					log.Warnf("unable to lookup IP for "+
-						"%v: %v", addr, err)
-
-					select {
-					// Try again in 5 seconds.
-					case <-time.After(ConnectionRetryInterval):
-					case <-s.quit:
-						return
-					}
-					continue
-				}
-
-				break
-			}
-
-			s.connManager.Connect(&connmgr.ConnReq{
-				Addr:      tcpAddr,
-				Permanent: true,
-			})
-		}()
-	}
-
+	s.permanentPeers = endpoints
 	return &s, nil
 }
 
@@ -1183,7 +1167,7 @@ func (s *ChainService) peerHandler() {
 		outboundGroups:  make(map[string]int),
 	}
 
-	if !DisableDNSSeed {
+	if !s.exclusive && !DisableDNSSeed && !isDevNetwork(s.chainParams.Net) {
 		// Add peers discovered through DNS to the address manager.
 		connmgr.SeedFromDNS(&s.chainParams, RequiredServices,
 			s.nameResolver, func(addrs []*wire.NetAddressV2) {
@@ -1387,7 +1371,7 @@ func (s *ChainService) handleAddPeerMsg(state *peerState, sp *ServerPeer) bool {
 	// a development network since it is only intended to connect to
 	// specified peers and actively avoids advertising and connecting to
 	// discovered peers.
-	if !isDevNetwork(s.chainParams.Net) {
+	if !s.exclusive && !isDevNetwork(s.chainParams.Net) {
 		// Request known addresses if the server address manager needs more.
 		if s.addrManager.NeedMoreAddresses() {
 			sp.QueueMessage(wire.NewMsgGetAddr(), nil)
@@ -1560,6 +1544,9 @@ func (s *ChainService) outboundPeerConnected(c *connmgr.ConnReq, conn net.Conn) 
 
 	// If the peer is banned, then we'll disconnect them.
 	peerAddr := c.Addr.String()
+	if _, configured := c.Addr.(peerEndpoint); configured {
+		peerAddr = conn.RemoteAddr().String()
+	}
 	if s.IsBanned(peerAddr) {
 		disconnect()
 		return
@@ -1637,7 +1624,9 @@ func (s *ChainService) Start(ctx context.Context) error {
 
 	// Start the address manager and block manager, both of which are
 	// needed by peers.
-	s.addrManager.Start()
+	if !s.exclusive {
+		s.addrManager.Start()
+	}
 	s.blockManager.Start()
 	s.blockSubscriptionMgr.Start()
 	if err := s.workManager.Start(); err != nil {
@@ -1652,7 +1641,12 @@ func (s *ChainService) Start(ctx context.Context) error {
 		s.filterBatchWriter.Start()
 	}
 
-	go s.connManager.Start()
+	s.connManager.Start()
+	for _, addr := range s.permanentPeers {
+		s.wg.Go(func() {
+			s.connManager.Connect(&connmgr.ConnReq{Addr: addr, Permanent: true})
+		})
+	}
 
 	// Start the peer handler which in turn starts the address and block
 	// managers.
