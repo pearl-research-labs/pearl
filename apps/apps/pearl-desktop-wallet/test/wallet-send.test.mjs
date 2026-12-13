@@ -42,43 +42,50 @@ function walletBridge(reply) {
   const rpc = new RpcClient({rpcHost: 'http://127.0.0.1', rpcPort: 0, rpcUser: 'test', rpcPassword: 'test'});
   registerWalletIpc({ensureWalletService: () => new WalletRpcMethods(rpc)});
   load('src/preload/index.ts');
-  const {getSendFailure} = load('src/renderer/src/lib/send-result.ts');
-  return {bridge, requests, getSendFailure};
+  return {bridge, requests};
 }
 
-test('fresh-send retry requires numeric RPC code -9 across the RPC, IPC and preload path', async t => {
-  const safeMessage =
-    'No peers are connected. Nothing was signed or sent and your funds are untouched. ' +
-    'Check your connection and try again.';
-  const cases = [
-    {name: 'preflight with unrelated wording', error: {code: -9, message: 'offline'}, canRetry: true},
-    {name: 'peer text lookalike', error: {code: -32603, message: 'peer says not relayed'}, canRetry: false},
-    {name: 'exact warning lookalike', error: {code: -32603, message: safeMessage}, canRetry: false},
-    {name: 'message-only old daemon', error: {message: 'not relayed'}, canRetry: false},
-    {name: 'code in message', error: {code: -32603, message: '{"code":-9}: not relayed'}, canRetry: false},
-    {name: 'string code', error: {code: '-9', message: 'not relayed'}, canRetry: false},
-    {name: 'transport failure', transport: new Error('not relayed'), canRetry: false},
-    {name: 'non-RPC error code', transport: Object.assign(new Error('not relayed'), {code: -9}), canRetry: false},
-  ];
-  for (const scenario of cases) {
-    await t.test(scenario.name, async () => {
-      const {bridge, getSendFailure} = walletBridge(scenario.transport ?? {error: scenario.error});
-      const result = structuredClone(await bridge.wallet.sendFromDefaultAccount('recipient', 1, 0.00001));
-      assert.equal(result.ok, false);
-      const failure = getSendFailure(result.error);
-      assert.equal(failure.canRetry, scenario.canRetry);
-      assert.equal(failure.message, scenario.canRetry ? safeMessage : (scenario.error ?? scenario.transport).message);
-      assert.equal(result.error.code === -9, scenario.canRetry);
-    });
-  }
+const review = {
+  address: 'recipient',
+  rate: 1000,
+  max: true,
+  quote: {amount: 298221, fee: 1779, ancestors: ['ab'.repeat(32)]},
+};
+
+test('a lost reply never retries the payment', async () => {
+  const {bridge, requests} = walletBridge(new Error('connection lost'));
+  const result = await bridge.wallet.sendFromDefaultAccount(review);
+  assert.equal(result.ok, false);
+  assert.equal(requests.length, 1);
 });
 
-test('successful sends preserve the txid and send arguments through IPC and preload', async () => {
-  const txid = 'ab'.repeat(32);
-  const {bridge, requests} = walletBridge({result: txid, error: null});
-  assert.deepEqual(await bridge.wallet.sendFromDefaultAccount('recipient', 1, 0.00001), {ok: true, txid});
+test('review preserves exact grains and approved ancestors through IPC', async () => {
+  const txid = 'aa'.repeat(32);
+  const {bridge, requests} = walletBridge({result: {txid, warning: 'Pending'}, error: null});
+  assert.deepEqual(await bridge.wallet.sendFromDefaultAccount(review), {ok: true, txid, warning: 'Pending'});
   assert.equal(requests[0].method, 'sendmany');
-  assert.deepEqual(requests[0].params, ['default', {recipient: 1}, 0.00001, 0]);
+  assert.deepEqual(requests[0].params, [
+    'default',
+    {recipient: 0.00298221},
+    0.00001,
+    0,
+    '',
+    {fee_limit: 1779, max: true, ancestors: review.quote.ancestors},
+  ]);
+});
+
+test('Max requests a read-only wallet quote at zero depth', async () => {
+  const {bridge, requests} = walletBridge({result: {...review.quote, change: 0, total_debit: 300000}, error: null});
+  await bridge.wallet.quotePayment('recipient', 0, 1000, true);
+  assert.equal(requests[0].method, 'getpaymentquote');
+  assert.deepEqual(requests[0].params, ['default', 'recipient', 0, 1000, 0, true]);
+});
+
+test('desktop converts exact decimals without rounding a grain', () => {
+  const {parseGrains, formatGrains} = loadSource()('src/renderer/src/lib/send-result.ts');
+  assert.equal(parseGrains('0.00000001'), 1);
+  assert.equal(formatGrains(298221), '0.00298221 PRL');
+  for (const value of ['0', '0.000000001', '1e3', '1.2.3', '-1', '999999999']) assert.throws(() => parseGrains(value));
 });
 
 test('rebroadcast failure stays generic even when its message contains not relayed', async () => {
@@ -96,5 +103,8 @@ test('activity keeps zero-fee sends and excludes immature mining rewards', () =>
     {category: 'send', txid: 'payment', amount: -1, fee: 0, time: 1},
     {category: 'immature', txid: 'reward', amount: 2, time: 2},
   ]);
-  assert.deepEqual(rows.map(row => [row.txid, row.type, row.amount]), [['payment', 'sent', 1]]);
+  assert.deepEqual(
+    rows.map(row => [row.txid, row.type, row.amount]),
+    [['payment', 'sent', 1]]
+  );
 });

@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import {contextBridge, ipcRenderer} from 'electron';
 import {
   AppBridge,
   Ipc,
@@ -28,10 +28,12 @@ const walletIpc: Ipc<WalletBridgeApi> = {
   forceLockWallet: () => ipcRenderer.invoke('wallet-force-lock'),
   changeWalletPassphrase: (currentPassword, newPassword) =>
     ipcRenderer.invoke('wallet-change-password', currentPassword, newPassword),
-  sendFromDefaultAccount: (toAddress: string, amount: number, feeRate: number) =>
-    ipcRenderer.invoke('wallet-send-from-default-account', toAddress, amount, feeRate),
-  removeTransaction: txid => ipcRenderer.invoke('wallet-remove-transaction', txid),
-  rebroadcastTransaction: txid => ipcRenderer.invoke('wallet-rebroadcast-transaction', txid),
+  getBalanceSnapshot: () => ipcRenderer.invoke('wallet-balance-snapshot'),
+  quotePayment: (...args) => ipcRenderer.invoke('wallet-quote-payment', ...args),
+  paymentDependencies: txid => ipcRenderer.invoke('wallet-payment-dependencies', txid),
+  sendFromDefaultAccount: review => ipcRenderer.invoke('wallet-send-from-default-account', review),
+  removeTransaction: (...args) => ipcRenderer.invoke('wallet-remove-transaction', ...args),
+  rebroadcastTransaction: (...args) => ipcRenderer.invoke('wallet-rebroadcast-transaction', ...args),
   listAllTransactions: () => ipcRenderer.invoke('wallet-list-all-transactions'),
   listTransactions: (count, from) => ipcRenderer.invoke('wallet-list-transactions', count, from),
   listRecentTransactions: count => ipcRenderer.invoke('wallet-list-recent-transactions', count),

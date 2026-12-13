@@ -1,6 +1,6 @@
-import { Transaction } from '../../../types/transaction';
-import type { SyncPhase, SyncProgress } from '../../../types/app-bridge';
-import { create } from 'zustand';
+import {Transaction} from '../../../types/transaction';
+import type {BalanceSnapshot, SyncPhase, SyncProgress} from '../../../types/app-bridge';
+import {create} from 'zustand';
 
 interface WalletState {
   walletName: string;
@@ -16,9 +16,9 @@ interface WalletState {
   syncPhase: SyncPhase;
   isBlockchainSynced: boolean;
   syncWalletData: () => Promise<void>;
-  updateSyncProgress: () => Promise<void>;
+  snapshot?: BalanceSnapshot;
   clearWalletData: () => void;
-  validateAddress: (address: string) => Promise<{ isValid: boolean }>;
+  validateAddress: (address: string) => Promise<{isValid: boolean}>;
 }
 
 // Derive the current phase from a raw progress response. The ordering mirrors how the
@@ -36,6 +36,7 @@ export function derivePhase(p: SyncProgress): SyncPhase {
 
 export const useWalletStore = create<WalletState>()((set, get) => ({
   isSyncing: false,
+  snapshot: undefined,
   walletName: 'Pearl Wallet',
   balance: undefined,
   availableBalance: undefined,
@@ -49,47 +50,42 @@ export const useWalletStore = create<WalletState>()((set, get) => ({
   isBlockchainSynced: false,
 
   async syncWalletData() {
-    const { isSyncing } = get();
+    const {isSyncing} = get();
     if (isSyncing) {
       return;
     }
 
     try {
-      set({ isSyncing: true });
-      const [walletsStats, totalBalance, availableBalance, transactions] = await Promise.all([
+      set({isSyncing: true});
+      const [walletsStats, snapshot, transactions] = await Promise.all([
         window.appBridge.manager.getWalletsStats(),
-        window.appBridge.wallet.getBalance('default', 0),
-        window.appBridge.wallet.getBalance('default', 0),
+        window.appBridge.wallet.getBalanceSnapshot(),
         window.appBridge.wallet.listRecentTransactions(3),
       ]);
-      set({ activitiesPreview: transactions });
-
-      if (walletsStats.name) {
-        set({ walletName: walletsStats.name });
-      }
-
-      const unconfirmed = totalBalance - availableBalance;
-      set({ balance: totalBalance, availableBalance, unconfirmedBalance: Math.max(0, unconfirmed) });
-    } catch (err) {
-      console.error('❌ [useWalletStore] Failed to fetch wallet data:', err);
-    } finally {
-      set({ isSyncing: false });
-    }
-  },
-
-  async updateSyncProgress() {
-    try {
-      const p = await window.appBridge.sync.getSyncProgress();
+      const s = snapshot.status;
+      const progress = {
+        headerHeight: s.header_height,
+        filterHeaderHeight: s.filter_header_height,
+        blockHeight: s.block_height,
+        bestPeerHeight: s.best_peer_height,
+        synced: s.synced,
+      };
       set({
-        headerHeight: p.headerHeight,
-        filterHeaderHeight: p.filterHeaderHeight,
-        blockHeight: p.blockHeight,
-        bestPeerHeight: p.bestPeerHeight,
-        syncPhase: derivePhase(p),
-        isBlockchainSynced: p.synced,
+        walletName: walletsStats.name || get().walletName,
+        activitiesPreview: transactions,
+        snapshot,
+        balance: (snapshot.confirmed + snapshot.verified_change + snapshot.pending) / 1e8,
+        availableBalance: snapshot.available / 1e8,
+        unconfirmedBalance: (snapshot.verified_change + snapshot.pending) / 1e8,
+        ...progress,
+        syncPhase: derivePhase(progress),
+        isBlockchainSynced: s.synced,
       });
-    } catch {
-      // ignore errors during sync polling
+    } catch (err) {
+      set({isBlockchainSynced: false, syncPhase: 'idle', snapshot: undefined, availableBalance: undefined});
+      console.error('Failed to refresh wallet data', err);
+    } finally {
+      set({isSyncing: false});
     }
   },
 

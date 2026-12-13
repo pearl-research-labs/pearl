@@ -1,19 +1,14 @@
-import type {WalletSendError} from '../../../types/app-bridge';
-
-export interface SendFailure {
-  message: string;
-  canRetry: boolean;
+// Keep the payment in integer grains until the legacy sendmany boundary.
+export function parseGrains(text: string): number {
+  const match = /^(\d+)(?:\.(\d{0,8}))?$/.exec(text.trim());
+  if (!match) throw new Error('Enter a PRL amount with up to eight decimal places.');
+  const grains = Number(match[1] + (match[2] ?? '').padEnd(8, '0'));
+  if (!Number.isSafeInteger(grains) || grains <= 0) throw new Error('Enter a positive amount within the exact range.');
+  return grains;
 }
 
-export function getSendFailure(error: WalletSendError): SendFailure {
-  // Code -9 is the fresh-send preflight failure before signing; message text carries no retry authority.
-  if (error.code === -9) {
-    return {
-      message:
-        'No peers are connected. Nothing was signed or sent and your funds are untouched. ' +
-        'Check your connection and try again.',
-      canRetry: true,
-    };
-  }
-  return {message: error.message, canRetry: false};
+export function formatGrains(value: number) {
+  const digits = String(value).padStart(9, '0');
+  const decimal = digits.slice(-8).replace(/0+$/, '');
+  return digits.slice(0, -8) + (decimal ? '.' + decimal : '') + ' PRL';
 }

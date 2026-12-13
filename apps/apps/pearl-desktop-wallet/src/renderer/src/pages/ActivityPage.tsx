@@ -28,9 +28,7 @@ const formatTimeAgo = (timestamp: number): string => {
 };
 
 const REMOVE_WARNING =
-  'Its inputs become spendable again, and any pending transaction spending from it is removed too. ' +
-  'The network is not consulted: if a peer already holds this transaction it may still confirm, ' +
-  'and spending the freed inputs again is a double-spend attempt.';
+  'Local removal releases the inputs and cannot guarantee cancellation. Peers may still confirm the original. Reusing the funds can cause a duplicate payment.';
 
 const formatFullDate = (timestamp: number): string => {
   const date = new Date(timestamp);
@@ -83,30 +81,41 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
 
   const handleRebroadcast = (txid: string) =>
     runPendingAction(txid, 'rebroadcast', async () => {
-      const announced = await window.appBridge.wallet.rebroadcastTransaction(txid);
-      const ancestors = announced.length - 1;
-      return ancestors > 0
-        ? `A peer requested the transaction and ${ancestors} pending ancestor${ancestors === 1 ? '' : 's'}.`
-        : 'A peer requested the transaction.';
+      const {ancestors = [], confirmations} = await window.appBridge.wallet.paymentDependencies(txid);
+      if (confirmations > 0) throw new Error('This payment has already confirmed.');
+      if (ancestors.length) {
+        const {response} = await window.appBridge.window.showMessageBox({
+          type: 'warning',
+          title: 'Pending parents',
+          message: 'Rebroadcast this payment and its pending parents?',
+          detail: 'Oyster will announce these signed transactions first.\n' + ancestors.join('\n'),
+          buttons: ['Cancel', 'Rebroadcast payment and parents'],
+          defaultId: 0,
+          cancelId: 0,
+        });
+        if (response !== 1) return null;
+      }
+      const {announced, warning} = await window.appBridge.wallet.rebroadcastTransaction(txid, ancestors);
+      if (warning) throw new Error('Announced ' + announced.join(', ') + '. ' + warning);
+      return 'Announced ' + announced.length + ' transaction(s). Confirmation is still pending.';
     });
 
-  const handleRemove = async (txid: string) => {
-    const {response} = await window.appBridge.window.showMessageBox({
-      type: 'warning',
-      title: 'Remove pending transaction',
-      message: 'Remove this pending transaction from the wallet?',
-      detail: REMOVE_WARNING,
-      buttons: ['Cancel', 'Remove'],
-      defaultId: 0,
-      cancelId: 0,
-    });
-    if (response !== 1) return;
-
-    await runPendingAction(txid, 'remove', async () => {
-      await window.appBridge.wallet.removeTransaction(txid);
+  const handleRemove = (txid: string) =>
+    runPendingAction(txid, 'remove', async () => {
+      const {descendants = [], confirmations} = await window.appBridge.wallet.paymentDependencies(txid);
+      if (confirmations > 0) throw new Error('This payment has already confirmed.');
+      const {response} = await window.appBridge.window.showMessageBox({
+        type: 'warning',
+        title: 'Remove pending payment',
+        message: 'Remove this payment from the wallet?',
+        detail: REMOVE_WARNING + (descendants.length ? '\n\nAlso removed\n' + descendants.join('\n') : ''),
+        buttons: ['Cancel', 'Remove locally'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (response === 1) await window.appBridge.wallet.removeTransaction(txid, descendants);
       return null;
     });
-  };
 
   const handleCopyTxId = async (txid: string) => {
     try {
@@ -155,7 +164,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                   <div className="flex items-center gap-4">
                     <div className="flex h-12 w-12 items-center justify-center rounded-full bg-gray-100">
                       {activity.type === 'received' ? (
-                        <ArrowDownLeft className="text-brand-green h-6 w-6" />
+                        <ArrowDownLeft className="h-6 w-6 text-brand-green" />
                       ) : (
                         <ArrowUpRight className="h-6 w-6 text-red-500" />
                       )}
@@ -175,7 +184,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                           title="Copy transaction ID"
                         >
                           {copiedTxId === activity.txid ? (
-                            <Check className="text-brand-green h-3 w-3" />
+                            <Check className="h-3 w-3 text-brand-green" />
                           ) : (
                             <Copy className="h-3 w-3 text-gray-400" />
                           )}
@@ -253,7 +262,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                 <Button
                   onClick={loadMore}
                   disabled={loading}
-                  className="bg-brand-green hover:bg-brand-green/90 px-6 text-white"
+                  className="bg-brand-green px-6 text-white hover:bg-brand-green/90"
                 >
                   {loading ? 'Loading…' : 'Load More'}
                 </Button>

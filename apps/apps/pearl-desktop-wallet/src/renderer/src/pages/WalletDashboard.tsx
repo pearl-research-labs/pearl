@@ -1,19 +1,16 @@
-import { useRef, useState, type ReactNode } from 'react';
-import { Copy, CheckCircle2, ArrowUpRight, ArrowDownLeft, Lock, Key, Loader2 } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
-import { useWalletStore } from '../store/walletStore';
-import { formatPearlAmount } from '../lib/crypto';
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from '../components/ui/tooltip';
+import {useRef, useState, type ReactNode} from 'react';
+import {Copy, CheckCircle2, ArrowUpRight, ArrowDownLeft, Lock, Key, Loader2} from 'lucide-react';
+import {useNavigate} from 'react-router-dom';
+import {useWalletStore} from '../store/walletStore';
+import {formatPearlAmount} from '../lib/crypto';
+import {Tooltip, TooltipContent, TooltipProvider, TooltipTrigger} from '../components/ui/tooltip';
 
 export default function WalletDashboard() {
   const navigate = useNavigate();
   const {
     walletName,
+    snapshot,
+    availableBalance,
     balance,
     activitiesPreview,
     headerHeight,
@@ -117,7 +114,7 @@ export default function WalletDashboard() {
                 className="p-1.5 transition-colors hover:text-gray-900"
               >
                 {copiedAddress === walletAddress ? (
-                  <CheckCircle2 className="text-brand-green h-4 w-4" />
+                  <CheckCircle2 className="h-4 w-4 text-brand-green" />
                 ) : (
                   <Copy className="h-4 w-4" />
                 )}
@@ -129,13 +126,31 @@ export default function WalletDashboard() {
           <div className="space-y-2 text-center">
             <div className="text-base text-gray-600">Total Balance</div>
             {typeof balance === 'number' ? (
-              <div className="text-4xl font-bold text-gray-900 sm:text-5xl text-nowrap">
+              <div className="text-nowrap text-4xl font-bold text-gray-900 sm:text-5xl">
                 {formatPearlAmount(balance)} PRL
               </div>
             ) : (
               <Loader2 className="mx-auto h-6 w-6 animate-spin text-gray-900 sm:h-8 sm:w-8" />
             )}
 
+            {snapshot ? (
+              <div className="mt-2 space-y-1 text-sm text-gray-600">
+                <div>
+                  Available {formatPearlAmount(availableBalance ?? 0)} PRL · Pending receipts{' '}
+                  {formatPearlAmount(snapshot.pending / 1e8)} PRL
+                </div>
+                <div>
+                  {snapshot.status.exclusive ? 'Configured peers only' : 'Automatic'} · {snapshot.status.connections}{' '}
+                  connected · Verified block {blockHeight}
+                </div>
+                {snapshot.status.send_unavailable && (
+                  <div className="text-amber-700">Sending unavailable — {snapshot.status.send_unavailable}</div>
+                )}
+                <div>Incoming payments normally appear after confirmation.</div>
+              </div>
+            ) : (
+              <div className="text-sm text-amber-700">Wallet status unavailable. Balances may be stale.</div>
+            )}
             {!isBlockchainSynced && bestPeerHeight > 0 && (
               <div className="mt-3 space-y-3">
                 <SyncStage
@@ -178,8 +193,10 @@ export default function WalletDashboard() {
                 onClick={() => navigate('/send')}
                 icon={<ArrowUpRight className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
                 label="Send"
-                disabled={actionsDisabled}
-                disabledTooltip={actionsDisabledTooltip}
+                disabled={actionsDisabled || !snapshot || !!snapshot.status.send_unavailable}
+                disabledTooltip={
+                  snapshot?.status.send_unavailable ?? (snapshot ? actionsDisabledTooltip : 'Wallet status unavailable')
+                }
               />
 
               <ActionTile
@@ -220,7 +237,7 @@ export default function WalletDashboard() {
               <button
                 onClick={() => navigate('/activity')}
                 disabled={isLocking}
-                className="text-brand-green hover:text-brand-green/80 text-sm transition-colors disabled:pointer-events-none disabled:opacity-50"
+                className="text-sm text-brand-green transition-colors hover:text-brand-green/80 disabled:pointer-events-none disabled:opacity-50"
               >
                 View All
               </button>
@@ -241,7 +258,7 @@ export default function WalletDashboard() {
                     <div className="flex items-center gap-3">
                       <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gray-100">
                         {activity.type === 'received' ? (
-                          <ArrowDownLeft className="text-green-700 h-4 w-4" />
+                          <ArrowDownLeft className="h-4 w-4 text-green-700" />
                         ) : (
                           <ArrowUpRight className="h-4 w-4 text-red-500" />
                         )}
@@ -254,8 +271,9 @@ export default function WalletDashboard() {
                       </div>
                     </div>
                     <div
-                      className={`text-sm font-medium ${activity.type === 'received' ? 'text-green-700' : 'text-red-500'
-                        }`}
+                      className={`text-sm font-medium ${
+                        activity.type === 'received' ? 'text-green-700' : 'text-red-500'
+                      }`}
                     >
                       {activity.type === 'received' ? '+' : '-'}
                       {activity.amount} PRL
@@ -282,11 +300,10 @@ interface ActionTileProps {
   disabledTooltip?: string;
 }
 
-function ActionTile({ onClick, icon, label, disabled = false, disabledTooltip }: ActionTileProps) {
+function ActionTile({onClick, icon, label, disabled = false, disabledTooltip}: ActionTileProps) {
   const baseClasses =
     'flex w-full flex-col items-center gap-2 rounded-lg border p-4 shadow-sm transition-all sm:gap-3 sm:p-5';
-  const enabledClasses =
-    'cursor-pointer border-gray-200 bg-white hover:border-gray-300 hover:shadow-md';
+  const enabledClasses = 'cursor-pointer border-gray-200 bg-white hover:border-gray-300 hover:shadow-md';
   const disabledClasses = 'cursor-not-allowed border-gray-200 bg-gray-100 opacity-60';
   const iconBg = disabled ? 'bg-gray-400' : 'bg-black';
 
@@ -297,9 +314,7 @@ function ActionTile({ onClick, icon, label, disabled = false, disabledTooltip }:
       disabled={disabled}
       className={`${baseClasses} ${disabled ? disabledClasses : enabledClasses}`}
     >
-      <div className={`flex h-8 w-8 items-center justify-center rounded-full ${iconBg} sm:h-10 sm:w-10`}>
-        {icon}
-      </div>
+      <div className={`flex h-8 w-8 items-center justify-center rounded-full ${iconBg} sm:h-10 sm:w-10`}>{icon}</div>
       <span className="text-sm font-medium text-gray-900 sm:text-base">{label}</span>
     </button>
   );
@@ -334,7 +349,7 @@ interface SyncStageProps {
   note?: string;
 }
 
-function SyncStage({ label, current, total, active, done, note }: SyncStageProps) {
+function SyncStage({label, current, total, active, done, note}: SyncStageProps) {
   // Pending stages show an empty bar and a "— / total" counter. Reporting the raw
   // `current` value while pending is misleading: `block_height` is already non-zero during
   // the filter-header phase because the address manager tracks block-level rollforward
@@ -354,10 +369,7 @@ function SyncStage({ label, current, total, active, done, note }: SyncStageProps
         </span>
       </div>
       <div className="mx-auto h-1.5 w-full overflow-hidden rounded-full bg-gray-200">
-        <div
-          className={`h-full rounded-full ${barColor} transition-all duration-500`}
-          style={{ width: `${pct}%` }}
-        />
+        <div className={`h-full rounded-full ${barColor} transition-all duration-500`} style={{width: `${pct}%`}} />
       </div>
       {note && <p className="text-left text-[11px] text-gray-500">{note}</p>}
     </div>

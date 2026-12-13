@@ -1,9 +1,9 @@
-import { RpcClient } from '../rpc-client';
-import type { RawTransaction } from './transaction-formatter';
-import type { SyncProgress } from '../../../types/app-bridge';
+import {RpcClient} from '../rpc-client';
+import type {RawTransaction} from './transaction-formatter';
+import type {BalanceSnapshot, PaymentQuote, PaymentReview, SyncProgress} from '../../../types/app-bridge';
 
 class WalletRpcMethods {
-  constructor(private readonly rpc: RpcClient) { }
+  constructor(private readonly rpc: RpcClient) {}
 
   getInfo() {
     return this.rpc.call<any>('getinfo', []);
@@ -72,23 +72,53 @@ class WalletRpcMethods {
     return this.rpc.call<void>('walletpassphrasechange', [oldPassphrase, newPassphrase]);
   }
 
-  sendFromDefaultAccount(toAddress: string, amount: number, feeRate: number, minconf: number = 0) {
-    const outputs = { [toAddress]: amount };
-    return this.rpc.call<string>('sendmany', ['default', outputs, feeRate, minconf]);
+  getBalanceSnapshot() {
+    return this.rpc.call<BalanceSnapshot>('getbalancesnapshot', ['default', 0]);
   }
 
-  removeTransaction(txid: string) {
-    return this.rpc.call<{ removed: string[] }>('removetransaction', [txid]).then(r => r.removed);
+  async quotePayment(address: string, amount: number, rate: number, max: boolean) {
+    const quote = await this.rpc.call<PaymentQuote>('getpaymentquote', ['default', address, amount, rate, 0, max]);
+    if (![quote.amount, quote.fee, quote.change, quote.total_debit].every(Number.isSafeInteger)) {
+      throw new Error('This payment exceeds the desktop wallet’s exact amount range.');
+    }
+    return quote;
   }
 
-  rebroadcastTransaction(txid: string) {
-    return this.rpc.call<{ announced: string[] }>('rebroadcasttransaction', [txid]).then(r => r.announced);
+  sendFromDefaultAccount({address, quote, rate, max}: PaymentReview) {
+    const outputs = {[address]: quote.amount / 1e8};
+    if (!Number.isSafeInteger(quote.amount) || Math.round(outputs[address] * 1e8) !== quote.amount) {
+      throw new Error('The payment amount cannot be represented exactly.');
+    }
+    return this.rpc.call<{txid: string; warning?: string}>('sendmany', [
+      'default',
+      outputs,
+      rate / 1e8,
+      0,
+      '',
+      {fee_limit: quote.fee, max, ancestors: quote.ancestors},
+    ]);
+  }
+
+  paymentDependencies(txid: string) {
+    return this.rpc.call<{ancestors?: string[]; descendants?: string[]; confirmations: number}>('gettransaction', [
+      txid,
+      false,
+      true,
+    ]);
+  }
+
+  removeTransaction(txid: string, descendants: string[]) {
+    return this.rpc.call<{removed: string[]}>('removetransaction', [txid, descendants]).then(r => r.removed);
+  }
+
+  rebroadcastTransaction(txid: string, ancestors: string[]) {
+    return this.rpc.call<{announced: string[]; warning?: string}>('rebroadcasttransaction', [txid, ancestors]);
   }
 
   async validateAddress(address: string) {
-    const validationResult = await this.rpc.call<{ isvalid: boolean }>('validateaddress', [address]);
-    return { isValid: validationResult.isvalid };
+    const validationResult = await this.rpc.call<{isvalid: boolean}>('validateaddress', [address]);
+    return {isValid: validationResult.isvalid};
   }
 }
 
-export { WalletRpcMethods };
+export {WalletRpcMethods};
