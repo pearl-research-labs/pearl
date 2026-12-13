@@ -152,8 +152,8 @@ func TestRandomHex(t *testing.T) {
 }
 
 func TestObsoleteConfigNotModified(t *testing.T) {
-	cfg := &config{AppData: t.TempDir()}
-	original := []byte("[Application Options]\nusespv=1\npearldpassword=secret\n")
+	cfg := &config{AppData: t.TempDir(), RPCUser: "user", RPCPass: "pass"}
+	original := []byte("[Application Options]\nusername=user\npassword=pass\nusespv=1\npearldpassword=secret\n")
 	require.NoError(t, os.WriteFile(cfg.oysterConfPath(), original, 0600))
 	require.ErrorContains(t, autoProvision(cfg), "usespv")
 	got, err := os.ReadFile(cfg.oysterConfPath())
