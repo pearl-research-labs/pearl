@@ -290,3 +290,21 @@ func comparableCredits(credits []Credit) []comparableCredit {
 
 	return out
 }
+
+func TestRollbackZeroValueCredit(t *testing.T) {
+	s := newScanTestStore(t)
+	s.insert(t, "funding", spendOutput(&chainhash.Hash{9}, 0, 0), &BlockMeta{Block: Block{Height: 1, Hash: chainhash.Hash{1}}}, []uint32{0}, nil)
+	op := s.outPoint("funding", 0)
+	spender := spendOutputs([]wire.OutPoint{op, {Hash: chainhash.Hash{10}}}, 1)
+	s.insert(t, "spend", spender, &BlockMeta{Block: Block{Height: 2, Hash: chainhash.Hash{2}}}, nil, nil)
+	rollback(t, s, 2)
+	s.update(t, func(ns walletdb.ReadWriteBucket) {
+		rec, err := NewTxRecordFromMsgTx(spender, time.Now())
+		require.NoError(t, err)
+		require.NoError(t, s.store.RemoveUnminedTx(ns, rec))
+		outputs, err := s.store.UnspentOutputs(ns)
+		require.NoError(t, err)
+		require.Len(t, outputs, 1)
+		require.Equal(t, op, outputs[0].OutPoint)
+	})
+}

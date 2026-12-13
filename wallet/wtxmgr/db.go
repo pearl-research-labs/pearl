@@ -594,17 +594,17 @@ func spendCredit(ns walletdb.ReadWriteBucket, k []byte, spender *indexedIncidenc
 }
 
 // unspendRawCredit rewrites the credit for the given key as unspent.  The
-// output amount of the credit is returned.  It returns without error if no
+// amount and existence of the credit are returned. It returns without error if no
 // credit exists for the key; a short credit value is an ErrData error.
-func unspendRawCredit(ns walletdb.ReadWriteBucket, k []byte) (btcutil.Amount, error) {
+func unspendRawCredit(ns walletdb.ReadWriteBucket, k []byte) (btcutil.Amount, bool, error) {
 	b := ns.NestedReadWriteBucket(bucketCredits)
 	v := b.Get(k)
 	if v == nil {
-		return 0, nil
+		return 0, false, nil
 	}
 	cred, err := readRawCreditValue(v)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	newv := make([]byte, 9)
 	copy(newv, v)
@@ -612,9 +612,9 @@ func unspendRawCredit(ns walletdb.ReadWriteBucket, k []byte) (btcutil.Amount, er
 
 	err = b.Put(k, newv)
 	if err != nil {
-		return 0, fmt.Errorf("failed to put credit: %w", err)
+		return 0, false, fmt.Errorf("failed to put credit: %w", err)
 	}
-	return cred.Amount, nil
+	return cred.Amount, true, nil
 }
 
 func existsCredit(ns walletdb.ReadBucket, txHash *chainhash.Hash, index uint32, block *Block) (k, v []byte) {

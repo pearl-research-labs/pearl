@@ -571,15 +571,9 @@ func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
 					continue
 				}
 
-				// unspendRawCredit does not error in case the
-				// no credit exists for this key, but this
-				// behavior is correct.  Since blocks are
-				// removed in increasing order, this credit
-				// may have already been removed from a
-				// previously removed transaction record in
-				// this rollback.
-				var amt btcutil.Amount
-				amt, err = unspendRawCredit(ns, credKey)
+				// An earlier block in this rollback may already have
+				// removed the credit. Zero is a valid output value.
+				amt, found, err := unspendRawCredit(ns, credKey)
 				if err != nil {
 					return err
 				}
@@ -588,11 +582,7 @@ func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
 					return err
 				}
 
-				// If the credit was previously removed in the
-				// rollback, the credit amount is zero.  Only
-				// mark the previously spent credit as unspent
-				// if it still exists.
-				if amt == 0 {
+				if !found {
 					continue
 				}
 				unspentVal, err := fetchRawCreditUnspentValue(credKey)
