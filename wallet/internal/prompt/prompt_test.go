@@ -124,12 +124,15 @@ func runSeed(t *testing.T, input string) ([]byte, string, error) {
 		printed <- string(b)
 	}()
 
-	seed, seedErr := Seed(bufio.NewReader(strings.NewReader(input)))
+	seed, restored, seedErr := Seed(bufio.NewReader(strings.NewReader(input)))
 
 	os.Stdout = saved
 	require.NoError(t, w.Close())
 	out := <-printed
 	require.NoError(t, r.Close())
+	if seedErr == nil {
+		require.Equal(t, strings.HasPrefix(input, "yes"), restored)
+	}
 	return seed, out, seedErr
 }
 

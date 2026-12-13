@@ -14,9 +14,6 @@ import (
 	"strings"
 	"time"
 
-	bip39 "github.com/tyler-smith/go-bip39"
-
-	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/internal/prompt"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
@@ -27,6 +24,15 @@ import (
 // files.
 func networkDir(dataDir string, chainParams *chaincfg.Params) string {
 	return filepath.Join(dataDir, chainParams.Name)
+}
+
+// A seed alone carries no creation date. Recover from genesis unless the
+// caller knows when the original wallet was first used.
+func defaultBirthday(restored bool) time.Time {
+	if restored {
+		return activeNet.Params.GenesisBlock.BlockHeader().Timestamp
+	}
+	return time.Now()
 }
 
 // createWallet prompts the user for information needed to generate a new wallet
@@ -55,18 +61,20 @@ func createWallet(cfg *config) error {
 	// Ascertain the wallet generation seed.  This will either be an
 	// automatically generated value the user has already confirmed or a
 	// value the user has entered which has already been validated.
-	seed, err := prompt.Seed(reader)
+	seed, restored, err := prompt.Seed(reader)
 	if err != nil {
 		return err
 	}
 
 	fmt.Println("Creating the wallet...")
-	w, err := loader.CreateNewWallet(pubPass, privPass, seed, time.Now())
+	_, err = loader.CreateNewWallet(pubPass, privPass, seed, defaultBirthday(restored))
 	if err != nil {
 		return err
 	}
 
-	w.Manager.Close()
+	if err := loader.UnloadWallet(); err != nil {
+		return err
+	}
 	fmt.Println("The wallet has been created successfully.")
 	return nil
 }
@@ -113,29 +121,19 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 	if input.Seed != nil {
 		seedStr = prompt.NormalizeMnemonic(*input.Seed)
 	}
+	restored := seedStr != ""
 	var seed []byte
-	if seedStr == "" {
-		// Generate a new 16-byte (128-bit) entropy → 12-word BIP39 mnemonic.
-		// Use PBKDF2 (standard BIP39) to derive the 64-byte BIP32 master seed.
-		gen, err := hdkeychain.GenerateSeed(hdkeychain.RecommendedSeedLen)
-		if err != nil {
-			return "", fmt.Errorf("failed to generate seed: %w", err)
-		}
-		mnemonic, err := bip39.NewMnemonic(gen)
-		if err != nil {
-			return "", fmt.Errorf("failed to generate mnemonic: %w", err)
-		}
-		seedStr = mnemonic
-		seed = bip39.NewSeed(mnemonic, "")
+	var err error
+	if restored {
+		seed, err = prompt.ParseSeed(seedStr)
 	} else {
-		var err error
-		if seed, err = prompt.ParseSeed(seedStr); err != nil {
-			return "", err
-		}
+		seedStr, seed, err = prompt.GenerateSeed()
+	}
+	if err != nil {
+		return "", err
 	}
 
-	// Parse optional birthday (unix seconds) if provided; default now.
-	birthday := time.Now()
+	birthday := defaultBirthday(restored)
 	if input.Bday != nil && strings.TrimSpace(*input.Bday) != "" {
 		secs, err := strconv.ParseInt(strings.TrimSpace(*input.Bday), 10, 64)
 		if err != nil {
@@ -149,7 +147,7 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 		return "", fmt.Errorf("unable to create wallet: %w", err)
 	}
 
-	return seedStr, nil
+	return seedStr, loader.UnloadWallet()
 }
 
 // checkCreateDir checks that the path exists and is a directory.

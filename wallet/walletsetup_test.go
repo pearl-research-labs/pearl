@@ -6,7 +6,6 @@ package main
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -45,7 +44,10 @@ func createFromJSON(t *testing.T, seed *string, bday string) (string, string, er
 	t.Helper()
 	useFastKeyGen(t)
 	appData := t.TempDir()
-	input := map[string]any{"PrivatePassphrase": testPrivPass, "Bday": bday}
+	input := map[string]any{"PrivatePassphrase": testPrivPass}
+	if bday != "" {
+		input["Bday"] = bday
+	}
 	if seed != nil {
 		input["Seed"] = *seed
 	}
@@ -57,16 +59,10 @@ func createFromJSON(t *testing.T, seed *string, bday string) (string, string, er
 	return got, filepath.Join(networkDir(appData, activeNet.Params), wallet.WalletDBName), err
 }
 
-// firstAddress returns the first external address and the birthday of the wallet at dbPath.  createWalletFromJSON
-// leaves its database open (the daemon exits right after it), so a copy is read instead.
+// firstAddress reopens the newly created database and checks its stored birthday.
 func firstAddress(t *testing.T, dbPath string) (string, time.Time) {
 	t.Helper()
-	data, err := os.ReadFile(dbPath)
-	require.NoError(t, err)
-	copyPath := filepath.Join(t.TempDir(), wallet.WalletDBName)
-	require.NoError(t, os.WriteFile(copyPath, data, 0o600))
-
-	db, err := walletdb.Open("bdb", copyPath, true, 10*time.Second, true)
+	db, err := walletdb.Open("bdb", dbPath, true, time.Second, true)
 	require.NoError(t, err)
 	defer db.Close()
 
@@ -133,7 +129,8 @@ func TestCreateWalletFromJSONGeneratedSeed(t *testing.T) {
 
 	// No Seed field and a blank one both mean "generate".
 	for _, seed := range []*string{nil, ptr(" \n ")} {
-		got, dbPath, err := createFromJSON(t, seed, "1700000000")
+		before := time.Now().Truncate(time.Second)
+		got, dbPath, err := createFromJSON(t, seed, "")
 		require.NoError(t, err)
 
 		// oystercli and the desktop app take the phrase from this exact form of the output.
@@ -142,10 +139,12 @@ func TestCreateWalletFromJSONGeneratedSeed(t *testing.T) {
 		require.True(t, bip39.IsMnemonicValid(got))
 
 		// The phrase handed back must restore the wallet just created.
-		addr, _ := firstAddress(t, dbPath)
-		_, restoredDB, err := createFromJSON(t, &got, "1700000000")
+		addr, created := firstAddress(t, dbPath)
+		require.False(t, created.Add(48*time.Hour).Before(before))
+		_, restoredDB, err := createFromJSON(t, &got, "")
 		require.NoError(t, err)
-		restoredAddr, _ := firstAddress(t, restoredDB)
+		restoredAddr, birthday := firstAddress(t, restoredDB)
+		require.True(t, birthday.Add(48*time.Hour).Equal(activeNet.Params.GenesisBlock.BlockHeader().Timestamp))
 		require.Equal(t, addr, restoredAddr)
 	}
 }

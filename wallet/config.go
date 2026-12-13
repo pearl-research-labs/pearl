@@ -49,7 +49,7 @@ type config struct {
 	ConfigFile      *cfgutil.ExplicitString `short:"C" long:"configfile" description:"Path to configuration file"`
 	ShowVersion     bool                    `short:"V" long:"version" description:"Display version information and exit"`
 	Create          bool                    `long:"create" description:"Create the wallet if it does not exist"`
-	CreateFromFile  string                  `long:"createfromfile" description:"Create a wallet from a JSON file with PrivatePassphrase, optional PublicPassphrase, Seed (hex), and Bday (unix seconds as string). Prints the seed to the console."`
+	CreateFromFile  string                  `long:"createfromfile" description:"Create a wallet from a JSON file with PrivatePassphrase, optional PublicPassphrase, Seed (mnemonic or hex), and Bday (Unix seconds as a string). Restores scan from genesis by default. Prints the seed to the console."`
 	AppDataDir      *cfgutil.ExplicitString `short:"A" long:"appdata" description:"Application data directory for wallet config, databases and logs"`
 	TestNet         bool                    `long:"testnet" description:"Use the test network (default mainnet)"`
 	TestNet2        bool                    `long:"testnet2" description:"Use the test network v2 (default mainnet)"`
@@ -490,13 +490,13 @@ func loadConfig() (*config, []string, error) {
 			fmt.Fprintf(os.Stderr, "Unable to read wallet create file: %v\n", err)
 			return nil, nil, err
 		}
-		seedHex, err := createWalletFromJSON(&cfg, data)
+		seed, err := createWalletFromJSON(&cfg, data)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "Unable to create wallet:", err)
 			return nil, nil, err
 		}
 		// Print the seed so the operator can back it up.
-		fmt.Println(seedHex)
+		fmt.Println(seed)
 		os.Exit(0)
 	} else if !dbFileExists {
 		err := fmt.Errorf("the wallet does not exist, run with the --create option or --createfromfile to initialize and create it")

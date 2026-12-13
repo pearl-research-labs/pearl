@@ -117,27 +117,35 @@ func (l *Loader) CreateNewWallet(pubPassphrase, privPassphrase, seed []byte,
 	if err != nil {
 		return nil, err
 	}
-	l.db, err = walletdb.Create("bdb", dbPath, true, l.timeout, false)
+	db, err := walletdb.Create("bdb", dbPath, true, l.timeout, false)
 	if err != nil {
 		return nil, err
 	}
 
+	// Close the file on every failed create or open so a retry can acquire it.
+	defer func() {
+		if l.wallet == nil {
+			_ = db.Close()
+		}
+	}()
+
 	// Initialize the newly created database for the wallet before opening.
 	err = Create(
-		l.db, pubPassphrase, privPassphrase, rootKey, l.chainParams, bday,
+		db, pubPassphrase, privPassphrase, rootKey, l.chainParams, bday,
 	)
 	if err != nil {
 		return nil, err
 	}
 
 	// Open the newly-created wallet.
-	w, err := Open(l.db, pubPassphrase, l.chainParams)
+	w, err := Open(db, pubPassphrase, l.chainParams)
 	if err != nil {
 		return nil, err
 	}
 	w.syncRetryInterval = l.syncRetryInterval
 	w.Start()
 
+	l.db = db
 	l.wallet = w
 	return w, nil
 }
@@ -216,6 +224,7 @@ func (l *Loader) UnloadWallet() error {
 
 	l.wallet.Stop()
 	l.wallet.WaitForShutdown()
+	l.wallet.Manager.Close()
 	err := l.db.Close()
 	if err != nil {
 		return err
