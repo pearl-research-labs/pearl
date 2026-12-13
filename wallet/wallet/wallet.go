@@ -395,10 +395,6 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		}
 	}
 
-	if err := chainClient.NotifyBlocks(); err != nil {
-		return err
-	}
-
 	// Finally, we'll trigger a wallet rescan and request notifications for
 	// transactions sending to all wallet addresses and spending all wallet
 	// UTXOs.
@@ -471,30 +467,41 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 
 	syncedTo := w.Manager.SyncedTo()
 
+	var target waddrmgr.BlockStamp
+	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		target, err = w.forkPoint(tx.ReadBucket(waddrmgrNamespaceKey), chainClient, min(syncedTo.Height, bestHeight))
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	// A stale block at or below the fork point has to be detached
+	// as well, so rewind under it and let the rescan replay those
+	// heights from the canonical chain.
+	if staleHeight > 0 && staleHeight <= target.Height {
+		target, err = canonicalStampAt(chainClient, staleHeight-1)
+		if err != nil {
+			return fmt.Errorf("unable to fetch the parent of stale block at height %d: %w", staleHeight, err)
+		}
+	}
+
+	// Nothing diverged, so there is nothing to detach.
+	if target.Height == syncedTo.Height && staleHeight == 0 {
+		return nil
+	}
+
 	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadWriteBucket(wtxmgrNamespaceKey)
-
-		target, err := w.forkPoint(addrmgrNs, chainClient, min(syncedTo.Height, bestHeight))
+		current, err := waddrmgr.FetchSyncedTo(addrmgrNs)
 		if err != nil {
 			return err
 		}
-
-		// A stale block at or below the fork point has to be detached
-		// as well, so rewind under it and let the rescan replay those
-		// heights from the canonical chain.
-		if staleHeight > 0 && staleHeight <= target.Height {
-			target, err = canonicalStampAt(chainClient, staleHeight-1)
-			if err != nil {
-				return fmt.Errorf("unable to fetch the parent of stale block at height %d: %w", staleHeight, err)
-			}
+		if current.Hash != syncedTo.Hash {
+			return wtxmgr.ErrBlockReplaced
 		}
-
-		// Nothing diverged, so there is nothing to detach.
-		if target.Height == syncedTo.Height && staleHeight == 0 {
-			return nil
-		}
-
 		if err := w.Manager.Rollback(addrmgrNs, &target); err != nil {
 			return fmt.Errorf("unable to roll back the address manager to height %d: %w", target.Height, err)
 		}

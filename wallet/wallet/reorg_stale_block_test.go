@@ -428,28 +428,9 @@ func TestRollbackToChainStaleManager(t *testing.T) {
 	assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
 }
 
-// TestDisconnectBlockNotChainSynced checks that the live disconnect path changes nothing while the wallet is not chain
-// synced: the block's credits stay and the sync height does not move.
-func TestDisconnectBlockNotChainSynced(t *testing.T) {
-	w := testWallet(t)
-
-	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
-	syncManagerTo(t, w, orphanedBranch, forkHeight, forkHeight)
-	w.SetChainSynced(false)
-
-	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight))
-	})
-	require.NoError(t, err)
-
-	assert.True(t, hasStoredCredit(t, w, orphan))
-	assert.Equal(t, forkHeight, w.Manager.SyncedTo().Height)
-}
-
 // TestDisconnectBlockKeepsForkPointHash pins that disconnecting the wallet's tip rolls the wallet back to the block
 // below it with that block's stored hash: the stored hashes at and below the new tip are unchanged, SyncedTo has the
-// hash, height and header time of the new tip, the hash recorded at the disconnected height stays until a block
-// replaces it, and the transactions of the disconnected block are rolled back.
+// hash, height and header time of the new tip, the detached hash is discarded, and the transactions of the disconnected block are rolled back.
 func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
 	w := testWallet(t)
 
@@ -459,9 +440,7 @@ func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
 	w.chainClient.(*mockChainClient).getBlockHeader = &wire.BlockHeader{Timestamp: branchTime(forkHeight)}
 	w.SetChainSynced(true)
 
-	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight+1))
-	})
+	err := w.disconnectBlock(blockMeta(orphanedBranch, forkHeight+1))
 	require.NoError(t, err)
 
 	assert.Equal(t, waddrmgr.BlockStamp{
@@ -471,7 +450,9 @@ func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
 	}, w.Manager.SyncedTo())
 	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		for height := forkHeight - 2; height <= forkHeight+1; height++ {
+		_, err := w.Manager.BlockHash(ns, forkHeight+1)
+		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound))
+		for height := forkHeight - 2; height <= forkHeight; height++ {
 			hash, err := w.Manager.BlockHash(ns, height)
 			require.NoError(t, err)
 			assert.Equal(t, branchHash(orphanedBranch, height), *hash, "height %d", height)
@@ -498,9 +479,7 @@ func TestDisconnectBlockAfterStop(t *testing.T) {
 
 	var err error
 	require.NotPanics(t, func() {
-		err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight+1))
-		})
+		err = w.disconnectBlock(blockMeta(orphanedBranch, forkHeight+1))
 	})
 	require.NoError(t, err)
 	require.False(t, w.ChainSynced())

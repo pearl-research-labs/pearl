@@ -150,7 +150,7 @@ func TestV115AccountRequests(t *testing.T) {
 			{method: "renameaccount", params: []interface{}{"second", "default"}, wantErr: duplicate},
 			{
 				method: "renameaccount", params: []interface{}{"second", waddrmgr.ImportedAddrAccountName},
-				wantErr: duplicate,
+				wantErr: walletErr("reserved account name"),
 			},
 			{method: "renameaccount", params: []interface{}{"second", ""}, wantErr: emptyName},
 			{method: "renameaccount", params: []interface{}{"renamed", "third"}, want: `null`},

@@ -276,7 +276,7 @@ func TestNeutrinoClientNotifyReceived(t *testing.T) {
 }
 
 // TestNeutrinoClientNotifyReceivedRescan verifies concurrent calls to
-// NotifyBlocks, NotifyReceived and Rescan do not result in a data race
+// NotifyReceived and Rescan do not result in a data race
 // and that there is no panic on replacing the rescan goroutine single instance.
 func TestNeutrinoClientNotifyReceivedRescan(t *testing.T) {
 	nc := newMockNeutrinoClient()
@@ -290,7 +290,6 @@ func TestNeutrinoClientNotifyReceivedRescan(t *testing.T) {
 	startHash := new(wire.BlockHeader).BlockHash()
 	calls := map[string]func() error{
 		"rescan":          func() error { return nc.Rescan(&startHash, nil, nil) },
-		"notify blocks":   nc.NotifyBlocks,
 		"notify received": func() error { return nc.NotifyReceived(nil) },
 	}
 
@@ -300,8 +299,6 @@ func TestNeutrinoClientNotifyReceivedRescan(t *testing.T) {
 		switch {
 		case i%3 == 0:
 			name = "rescan"
-		case i%10 == 0:
-			name = "notify blocks"
 		}
 		wg.Go(func() { assert.NoError(t, calls[name](), name) })
 	}

@@ -5,8 +5,6 @@
 package wallet
 
 import (
-	"bytes"
-	"errors"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
@@ -33,40 +31,6 @@ func (w *Wallet) handleChainNotifications() {
 	if err != nil {
 		log.Errorf("handleChainNotifications called without RPC client")
 		return
-	}
-
-	// Never advance past a replacement block on the strength of a height
-	// alone. Check the branch and the hash named by the rescan before
-	// committing any of the new hashes.
-	catchUpHashes := func(height int32, expected *chainhash.Hash) error {
-		tip := w.Manager.SyncedTo()
-		if height < tip.Height {
-			return nil
-		}
-		var blocks []waddrmgr.BlockStamp
-		for tip.Height < height {
-			next, err := nextBlock(chainClient, tip)
-			if err != nil {
-				return err
-			}
-			blocks = append(blocks, next)
-			tip = next
-		}
-		if expected == nil || tip.Hash != *expected {
-			return wtxmgr.ErrBlockReplaced
-		}
-		if len(blocks) == 0 {
-			return nil
-		}
-		return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-			for i := range blocks {
-				if err := w.Manager.SetSyncedTo(ns, &blocks[i]); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
 	}
 
 	waitForSync := func(birthdayBlock *waddrmgr.BlockStamp) error {
@@ -132,84 +96,74 @@ func (w *Wallet) handleChainNotifications() {
 					return
 				}
 
-			case chain.BlockConnected:
-				err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-					return w.connectBlock(tx, wtxmgr.BlockMeta(n))
-				})
-				notificationName = "block connected"
 			case chain.BlockDisconnected:
-				err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-					return w.disconnectBlock(tx, wtxmgr.BlockMeta(n))
-				})
 				notificationName = "block disconnected"
+				err = w.disconnectBlock(wtxmgr.BlockMeta(n))
 			case chain.FilteredBlockConnected:
-				// Atomically update for the whole block.
-				if len(n.RelevantTxs) > 0 {
-					err = walletdb.Update(w.db, func(
-						tx walletdb.ReadWriteTx) error {
-						for _, rec := range n.RelevantTxs {
-							if _, err := w.addRelevantTx(tx, rec, n.Block); err != nil {
-								return err
-							}
-						}
-						return nil
-					})
-				}
 				notificationName = "filtered block connected"
-
-			case *chain.RescanProgress:
-				err = catchUpHashes(n.Height, &n.Hash)
-				notificationName = "rescan progress"
-				log.Infof("Rescanned through block %v (height %d)", n.Hash, n.Height)
+				err = w.applyBlock(n)
 			case *chain.RescanFinished:
-				err = catchUpHashes(n.Height, n.Hash)
 				notificationName = "rescan finished"
-				// The wallet is synced only if the hashes up to the rescanned height were recorded.
-				if err == nil {
+				tip := w.Manager.SyncedTo()
+				if n.Hash == nil || tip.Hash != *n.Hash || tip.Height != n.Height {
+					err = wtxmgr.ErrBlockReplaced
+				} else {
 					w.SetChainSynced(true)
-
 					log.Infof("Finished rescan (synced to block %s, height %d)", n.Hash, n.Height)
 				}
+			case error:
+				notificationName = "rescan"
+				err = n
 			}
-			if err != nil {
-				// If we received a block connected notification
-				// while rescanning, then we can ignore logging
-				// the error as we'll properly catch up once we
-				// process the RescanFinished notification.
-				if notificationName == "block connected" &&
-					waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound) &&
-					!w.ChainSynced() {
-
-					log.Debugf("Received block connected notification for height %v while rescanning",
-						n.(chain.BlockConnected).Height)
-					continue
-				}
-
-				log.Errorf("Unable to process chain backend %v notification: %v", notificationName,
-					err)
-
-				// Nothing else retries a failed catch-up, and until one succeeds every connected block is
-				// dropped, so sync again after a pause. The same goes for a transaction of a block that replaced
-				// one the wallet holds: the sync rolls the wallet back to the chain and scans from there.
-				_, finished := n.(*chain.RescanFinished)
-				if finished || errors.Is(err, wtxmgr.ErrBlockReplaced) {
-					w.SetChainSynced(false)
-					select {
-					case <-time.After(w.syncRetryInterval):
-					case <-w.quitChan():
-						return
-					}
-					if err := resync(); err != nil {
-						log.Infof("Stopped waiting for wallet sync due to error: %v", err)
-
-						return
-					}
-				}
+			if err == nil {
+				continue
+			}
+			w.SetChainSynced(false)
+			log.Errorf("Unable to process chain backend %v notification: %v", notificationName, err)
+			select {
+			case <-time.After(w.syncRetryInterval):
+			case <-w.quitChan():
+				return
+			}
+			if err := resync(); err != nil {
+				return
 			}
 		case <-w.quit:
 			return
 		}
 	}
+}
+
+// applyBlock is the sole live path for advancing the checkpoint. Progress
+// and completion cannot fill a gap left by an unsuccessful transaction.
+func (w *Wallet) applyBlock(n chain.FilteredBlockConnected) error {
+	b := n.Block
+	if b == nil {
+		return wtxmgr.ErrBlockReplaced
+	}
+	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		prev, err := waddrmgr.FetchSyncedTo(ns)
+		if err != nil {
+			return err
+		}
+		if b.Height <= prev.Height {
+			h, err := w.Manager.BlockHash(ns, b.Height)
+			if err == nil && *h == b.Hash {
+				return nil
+			}
+			return wtxmgr.ErrBlockReplaced
+		}
+		if b.Height != prev.Height+1 || n.PrevHash != prev.Hash {
+			return wtxmgr.ErrBlockReplaced
+		}
+		for _, rec := range n.RelevantTxs {
+			if _, err := w.addRelevantTx(tx, rec, b); err != nil {
+				return err
+			}
+		}
+		return w.connectBlock(tx, *b)
+	})
 }
 
 // connectBlock handles a chain server notification by marking a wallet
@@ -226,68 +180,44 @@ func (w *Wallet) connectBlock(dbtx walletdb.ReadWriteTx, b wtxmgr.BlockMeta) err
 	return w.Manager.SetSyncedTo(addrmgrNs, &bs)
 }
 
-// disconnectBlock handles a chain server reorganize by rolling back all
-// block history from the reorged block for a wallet in-sync with the chain
-// server.
-func (w *Wallet) disconnectBlock(dbtx walletdb.ReadWriteTx, b wtxmgr.BlockMeta) error {
-	addrmgrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
-	txmgrNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
-
-	if !w.ChainSynced() {
-		log.Warnf("Ignoring disconnected block %v at height %d: wallet is not chain synced", b.Hash, b.Height)
-
+// Resolve the parent outside the writer and roll back both stores together.
+func (w *Wallet) disconnectBlock(b wtxmgr.BlockMeta) error {
+	if w.ShuttingDown() || b.Height > w.Manager.SyncedTo().Height {
 		return nil
 	}
-
-	// Disconnect the removed block and all blocks after it if we know about
-	// the disconnected block. Otherwise, the block is in the future.
-	syncedTo := w.Manager.SyncedTo()
-	if b.Height <= syncedTo.Height {
-		hash, err := w.Manager.BlockHash(addrmgrNs, b.Height)
-		if err != nil {
+	var parent *chainhash.Hash
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		hash, err := w.Manager.BlockHash(ns, b.Height)
+		if err != nil || *hash != b.Hash {
 			return err
 		}
-		if bytes.Equal(hash[:], b.Hash[:]) {
-			log.Infof("Rolling the wallet back to height %d after block %v was disconnected", b.Height-1, b.Hash)
-
-			bs := waddrmgr.BlockStamp{
-				Height: b.Height - 1,
-			}
-			hash, err = w.Manager.BlockHash(addrmgrNs, bs.Height)
-			if err != nil {
-				return err
-			}
-			bs.Hash = *hash
-
-			// Stop clears the chain client while this handler can still be running.
-			client, err := w.requireChainClient()
-			if err != nil {
-				return err
-			}
-			header, err := client.GetBlockHeader(hash)
-			if err != nil {
-				return err
-			}
-
-			bs.Timestamp = header.Timestamp
-			err = w.Manager.SetSyncedTo(addrmgrNs, &bs)
-			if err != nil {
-				return err
-			}
-
-			err = w.TxStore.Rollback(txmgrNs, b.Height)
-			if err != nil {
-				return err
-			}
-		} else {
-			log.Warnf("Ignoring disconnected block %v at height %d: wallet recorded %v there", b.Hash, b.Height, hash)
-		}
-	} else {
-		log.Warnf("Ignoring disconnected block %v at height %d: wallet tip is at height %d",
-			b.Hash, b.Height, syncedTo.Height)
+		parent, err = w.Manager.BlockHash(ns, b.Height-1)
+		return err
+	})
+	if err != nil || parent == nil {
+		return err
 	}
-
-	return nil
+	client, err := w.requireChainClient()
+	if err != nil {
+		return err
+	}
+	header, err := client.GetBlockHeader(parent)
+	if err != nil {
+		return err
+	}
+	target := waddrmgr.BlockStamp{Hash: *parent, Height: b.Height - 1, Timestamp: header.Timestamp}
+	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		hash, err := w.Manager.BlockHash(ns, b.Height)
+		if err != nil || *hash != b.Hash {
+			return err
+		}
+		if err := w.Manager.Rollback(ns, &target); err != nil {
+			return err
+		}
+		return w.TxStore.Rollback(tx.ReadWriteBucket(wtxmgrNamespaceKey), b.Height)
+	})
 }
 
 // addRelevantTx records a transaction and returns the wallet destinations

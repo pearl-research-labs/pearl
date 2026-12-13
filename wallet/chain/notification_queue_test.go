@@ -28,7 +28,9 @@ func startedQueueClients() map[string]func(t *testing.T) queueClient {
 			// Not waiting for the shutdown here lets a test that finds the client stuck fail instead of hang.
 			t.Cleanup(nc.Stop)
 			require.IsType(t, ClientConnected{}, nextNotification(t, nc))
-			return queueClient{nc, nc.onBlockConnected, nc.onBlockDisconnected}
+			return queueClient{nc, func(hash *chainhash.Hash, height int32, ts time.Time) {
+				nc.enqueueNotification <- FilteredBlockConnected{Block: &wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: *hash, Height: height}, Time: ts}}
+			}, nc.onBlockDisconnected}
 		},
 	}
 }
@@ -57,7 +59,7 @@ func enqueueBlocks(c queueClient, n int) []interface{} {
 		blockTime := time.Unix(int64(height), 0)
 		if height%2 == 1 {
 			c.connect(&block.Hash, height, blockTime)
-			want = append(want, BlockConnected{Block: block, Time: blockTime})
+			want = append(want, FilteredBlockConnected{Block: &wtxmgr.BlockMeta{Block: block, Time: blockTime}})
 		} else {
 			c.disconnect(&block.Hash, height, blockTime)
 			want = append(want, BlockDisconnected{Block: block, Time: blockTime})

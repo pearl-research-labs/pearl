@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
+
 	"sync"
 	"testing"
 	"time"
@@ -406,10 +406,18 @@ func (w *rescanTestWallet) startSync(t *testing.T, c *rescanChainClient) rescanC
 }
 
 // syncFully runs a whole sync: the rescan returns nil and its RescanFinished notification is processed.
+func (c *rescanChainClient) connect(t *testing.T, height int32) {
+	stamp := rescanTestStamp(c.params, height)
+	c.notify(t, chain.FilteredBlockConnected{PrevHash: rescanTestHash(c.params, height-1), Block: &wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: height, Hash: stamp.Hash}, Time: stamp.Timestamp}})
+}
+
 func (w *rescanTestWallet) syncFully(t *testing.T, c *rescanChainClient) {
 	t.Helper()
 	w.startSync(t, c)
 	c.rescanResults <- nil
+	for h := int32(rescanTestSyncedHeight + 1); h <= rescanTestTip; h++ {
+		c.connect(t, h)
+	}
 	c.notify(t, &chain.RescanFinished{
 		Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip,
 	})
@@ -537,21 +545,6 @@ func TestStopDuringRescan(t *testing.T) {
 	assert.Contains(t, logs.String(), "Stopped waiting for wallet sync due to error: "+ErrWalletShuttingDown.Error())
 }
 
-// TestRescanProgressNotification checks that RescanProgress records the block hashes up to its height and leaves the
-// wallet marked as not synced.
-func TestRescanProgressNotification(t *testing.T) {
-	w := newRescanTestWallet(t)
-	c := newRescanChainClient(w.ChainParams())
-	w.startSync(t, c)
-	c.rescanResults <- nil
-
-	c.notify(t, &chain.RescanProgress{Hash: rescanTestHash(w.ChainParams(), 6), Height: 6})
-	c.barrier(t)
-
-	assert.Equal(t, rescanTestStamp(w.ChainParams(), 6), w.syncedTo())
-	assert.False(t, w.ChainSynced())
-}
-
 func TestRescanNeverPublishes(t *testing.T) {
 	w := newRescanTestWallet(t)
 	c := newRescanChainClient(w.ChainParams())
@@ -561,70 +554,6 @@ func TestRescanNeverPublishes(t *testing.T) {
 	assert.True(t, w.ChainSynced())
 	assert.Empty(t, c.sent)
 	assert.Empty(t, c.rescans)
-}
-
-// TestRescanNotificationsWaitForRescan queues notifications while the rescan request is in flight. They are handled
-// only after the request returns, in the order they were sent, and a BlockConnected ahead of the recorded hashes
-// before RescanFinished is skipped as a block seen while rescanning.
-func TestRescanNotificationsWaitForRescan(t *testing.T) {
-	logs := captureLog(t)
-	w := newRescanTestWallet(t)
-	params := w.ChainParams()
-	c := newRescanChainClient(params)
-	w.startSync(t, c)
-
-	ntfns := []interface{}{
-		&chain.RescanProgress{Hash: rescanTestHash(params, 5), Height: 5},
-		chain.BlockConnected{
-			Block: wtxmgr.Block{Hash: rescanTestHash(params, 8), Height: 8},
-			Time:  rescanTestStamp(params, 8).Timestamp,
-		},
-		&chain.RescanFinished{Hash: ptrTo(rescanTestHash(params, rescanTestTip)), Height: rescanTestTip},
-		rescanBarrier{},
-	}
-	sent := make(chan struct{})
-	go func() {
-		defer close(sent)
-		for _, n := range ntfns {
-			select {
-			case c.ntfns <- n:
-			case <-time.After(rescanTestTimeout):
-				return
-			}
-		}
-	}()
-
-	c.rescanResults <- nil
-	receive(t, sent, "the queued notifications to be taken")
-
-	// Every hash the catch-up fetched was fetched after the rescan request returned.
-	events := c.eventLog()
-	returned := slices.Index(events, "rescan return")
-	require.NotEqual(t, -1, returned)
-	for i, event := range events {
-		if strings.HasPrefix(event, "hash ") && i < returned {
-			height := strings.TrimPrefix(event, "hash ")
-			if height != "0" && height != fmt.Sprint(rescanTestSyncedHeight) &&
-				height != fmt.Sprint(rescanTestFundingHeight) {
-
-				assert.Fail(t, "block hash fetched before the rescan request returned", "height %s: %v", height, events)
-			}
-		}
-	}
-
-	assert.Equal(t, rescanTestStamp(params, rescanTestTip), w.syncedTo())
-	assert.True(t, w.ChainSynced())
-
-	out := logs.String()
-	progress := strings.Index(out, "Rescanned through block ")
-	skipped := strings.Index(out, "Received block connected notification for height 8 while rescanning")
-	finished := strings.Index(out, "Finished rescan (synced to block ")
-	require.NotEqual(t, -1, progress, out)
-	require.NotEqual(t, -1, skipped, out)
-	require.NotEqual(t, -1, finished, out)
-	assert.Less(t, progress, skipped)
-	assert.Less(t, skipped, finished)
-	assert.NotContains(t, out, "Unable to process chain backend block connected notification")
 }
 
 // TestStopStartResync stops and restarts the wallet as the daemon does when its chain client goes away, then attaches
@@ -657,6 +586,9 @@ func TestReconnectClearsSynced(t *testing.T) {
 	c := newRescanChainClient(w.ChainParams())
 	w.startSync(t, c)
 	c.rescanResults <- nil
+	for h := int32(rescanTestSyncedHeight + 1); h <= rescanTestTip; h++ {
+		c.connect(t, h)
+	}
 	c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip})
 	c.barrier(t)
 	require.True(t, w.ChainSynced())

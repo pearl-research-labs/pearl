@@ -397,8 +397,11 @@ func TestV115ListSinceBlockAfterReorg(t *testing.T) {
 		return wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: hash, Height: height}, Time: time.Unix(1796650400, 0)}
 	}
 	client.ntfns <- chain.BlockDisconnected(block(*tip, 114))
-	client.ntfns <- chain.BlockConnected(block(branch114, 114))
-	client.ntfns <- chain.BlockConnected(block(branch115, 115))
+	prev, err := chainhash.NewHashFromStr(v115Hash113)
+	require.NoError(t, err)
+	b114, b115 := block(branch114, 114), block(branch115, 115)
+	client.ntfns <- chain.FilteredBlockConnected{Block: &b114, PrevHash: *prev}
+	client.ntfns <- chain.FilteredBlockConnected{Block: &b115, PrevHash: branch114}
 	// The notifications are handled on another goroutine, so wait for listsinceblock itself to answer with the new
 	// tip.
 	require.Eventually(t, func() bool {

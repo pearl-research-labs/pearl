@@ -34,29 +34,18 @@ type NeutrinoClient struct {
 	newRescan newRescanFunc
 	rescanMtx sync.Mutex
 
-	enqueueNotification     chan interface{}
-	dequeueNotification     chan interface{}
-	startTime               time.Time
-	lastProgressSent        bool
-	lastFilteredBlockHeader *wire.BlockHeader
+	enqueueNotification chan interface{}
+	dequeueNotification chan interface{}
+	startTime           time.Time
 
 	quit       chan struct{}
 	rescanQuit chan struct{}
-	rescanErr  <-chan error
-	wg         sync.WaitGroup
-	started    bool
-	scanning   bool
-	finished   bool
-	isRescan   bool
 
-	// The clientMtx synchronizes access to the state variables of the client.
-	//
-	// TODO(mstreet3): Currently the clientMtx synchronizes access to the
-	// rescanQuit and rescanErr channels, which cancel the current rescan
-	// goroutine when closed and is updated each time a new rescan goroutine
-	// is created, respectively.  All state related to the rescan goroutine
-	// should ideally be synchronized by the same lock or via some other
-	// shared mechanism.
+	wg       sync.WaitGroup
+	started  bool
+	scanning bool
+	finished bool
+
 	clientMtx sync.Mutex
 }
 
@@ -255,7 +244,11 @@ func (s *NeutrinoClient) pollCFilter(hash *chainhash.Hash) (*gcs.Filter, error) 
 	const maxFilterRetries = 50
 	for count < maxFilterRetries {
 		if count > 0 {
-			time.Sleep(100 * time.Millisecond)
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-s.quit:
+				return nil, neutrino.ErrRescanExit
+			}
 		}
 
 		filter, err = s.CS.GetCFilter(
@@ -294,7 +287,7 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 		rescan.WaitForShutdown()
 		s.clientMtx.Lock()
 		s.rescan = nil
-		s.rescanErr = nil
+
 		if !s.started {
 			s.clientMtx.Unlock()
 			return neutrino.ErrRescanExit
@@ -303,9 +296,7 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	s.rescanQuit = make(chan struct{})
 	s.scanning = true
 	s.finished = false
-	s.lastProgressSent = false
-	s.lastFilteredBlockHeader = nil
-	s.isRescan = true
+
 	s.clientMtx.Unlock()
 
 	// A rescan that fails before its goroutine is started must not leave the client marked as scanning. The next
@@ -329,30 +320,7 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 			bestBlock.Hash, err)
 	}
 
-	// If the wallet is already fully caught up, or the rescan has started
-	// with state that indicates a "fresh" wallet, we'll send a
-	// notification indicating the rescan has "finished".
-	if header.BlockHash() == *startHash {
-		s.clientMtx.Lock()
-		s.finished = true
-		rescanQuit := s.rescanQuit
-		s.clientMtx.Unlock()
-
-		// Release the lock while dispatching the notification since
-		// it's possible for the notificationHandler to be waiting to
-		// acquire it before receiving the notification.
-		select {
-		case s.enqueueNotification <- &RescanFinished{
-			Hash:   startHash,
-			Height: bestBlock.Height,
-			Time:   header.Timestamp,
-		}:
-		case <-s.quit:
-			return nil
-		case <-rescanQuit:
-			return nil
-		}
-	}
+	caughtUp := header.BlockHash() == *startHash
 
 	inputsToWatch := make([]neutrino.InputWithScript, 0, len(outPoints))
 	for op, addr := range outPoints {
@@ -374,7 +342,7 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	}
 	newRescan := s.newRescan(
 		neutrino.NotificationHandlers(rpcclient.NotificationHandlers{
-			OnBlockConnected:         s.onBlockConnected,
+
 			OnFilteredBlockConnected: s.onFilteredBlockConnected,
 			OnBlockDisconnected:      s.onBlockDisconnected,
 		}),
@@ -385,23 +353,19 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 		neutrino.WatchInputs(inputsToWatch...),
 	)
 	s.rescan = newRescan
-	s.rescanErr = s.rescan.Start()
+	s.finished = caughtUp
+	cancel := s.rescanQuit
+	s.startScan()
 	started = true
 	s.clientMtx.Unlock()
-
-	return nil
-}
-
-// NotifyBlocks replicates the RPC client's NotifyBlocks command.
-func (s *NeutrinoClient) NotifyBlocks() error {
-	s.clientMtx.Lock()
-	// If we're scanning, we're already notifying on blocks. Otherwise,
-	// start a rescan without watching any addresses.
-	if !s.scanning {
-		s.clientMtx.Unlock()
-		return s.NotifyReceived([]btcutil.Address{})
+	if caughtUp {
+		select {
+		case s.enqueueNotification <- &RescanFinished{Hash: startHash, Height: bestBlock.Height, Time: header.Timestamp}:
+		case <-s.quit:
+		case <-cancel:
+		}
 	}
-	s.clientMtx.Unlock()
+
 	return nil
 }
 
@@ -427,15 +391,13 @@ func (s *NeutrinoClient) NotifyReceived(addrs []btcutil.Address) error {
 	s.rescanQuit = make(chan struct{})
 	s.scanning = true
 
-	// Don't need RescanFinished or RescanProgress notifications.
+	// Watch updates do not complete wallet recovery.
 	s.finished = true
-	s.lastProgressSent = true
-	s.lastFilteredBlockHeader = nil
 
 	// Rescan with just the specified addresses.
 	newRescan := s.newRescan(
 		neutrino.NotificationHandlers(rpcclient.NotificationHandlers{
-			OnBlockConnected:         s.onBlockConnected,
+
 			OnFilteredBlockConnected: s.onFilteredBlockConnected,
 			OnBlockDisconnected:      s.onBlockDisconnected,
 		}),
@@ -444,7 +406,7 @@ func (s *NeutrinoClient) NotifyReceived(addrs []btcutil.Address) error {
 		neutrino.WatchAddrs(addrs...),
 	)
 	s.rescan = newRescan
-	s.rescanErr = s.rescan.Start()
+	s.startScan()
 	s.clientMtx.Unlock()
 	return nil
 }
@@ -472,6 +434,7 @@ func (s *NeutrinoClient) SetStartTime(startTime time.Time) {
 func (s *NeutrinoClient) onFilteredBlockConnected(height int32,
 	header *wire.BlockHeader, relevantTxs []*btcutil.Tx) {
 	ntfn := FilteredBlockConnected{
+		PrevHash: header.PrevBlock,
 		Block: &wtxmgr.BlockMeta{
 			Block: wtxmgr.Block{
 				Hash:   header.BlockHash(),
@@ -484,10 +447,12 @@ func (s *NeutrinoClient) onFilteredBlockConnected(height int32,
 		rec, err := wtxmgr.NewTxRecordFromMsgTx(tx.MsgTx(),
 			header.Timestamp)
 		if err != nil {
-			log.Errorf("Cannot create transaction record for "+
-				"relevant tx: %s", err)
-			// TODO(aakselrod): Return?
-			continue
+			select {
+			case s.enqueueNotification <- err:
+			case <-s.quit:
+			case <-s.rescanQuit:
+			}
+			return
 		}
 		ntfn.RelevantTxs = append(ntfn.RelevantTxs, rec)
 	}
@@ -501,11 +466,23 @@ func (s *NeutrinoClient) onFilteredBlockConnected(height int32,
 	}
 
 	s.clientMtx.Lock()
-	s.lastFilteredBlockHeader = header
+	finished := s.finished
 	s.clientMtx.Unlock()
-
-	// Handle RescanFinished notification if required.
-	s.dispatchRescanFinished()
+	if finished {
+		return
+	}
+	best, err := s.CS.BestBlock()
+	if err != nil || best.Hash != ntfn.Block.Hash {
+		return
+	}
+	s.clientMtx.Lock()
+	s.finished = true
+	s.clientMtx.Unlock()
+	select {
+	case s.enqueueNotification <- &RescanFinished{Hash: &best.Hash, Height: best.Height, Time: header.Timestamp}:
+	case <-s.quit:
+	case <-s.rescanQuit:
+	}
 }
 
 // onBlockDisconnected sends appropriate notifications to the notification
@@ -525,124 +502,33 @@ func (s *NeutrinoClient) onBlockDisconnected(hash *chainhash.Hash, height int32,
 	}
 }
 
-func (s *NeutrinoClient) onBlockConnected(hash *chainhash.Hash, height int32,
-	time time.Time) {
-	// TODO: Move this closure out and parameterize it? Is it useful
-	// outside here?
-	sendRescanProgress := func() {
+// startScan starts a scan under clientMtx. Forward a failed scan to the
+// wallet for recovery from its committed checkpoint. A replacement cancels
+// the previous scan and its error listener.
+func (s *NeutrinoClient) startScan() {
+	done, cancel := s.rescan.Start(), s.rescanQuit
+	s.wg.Go(func() {
 		select {
-		case s.enqueueNotification <- &RescanProgress{
-			Hash:   *hash,
-			Height: height,
-			Time:   time,
-		}:
-		case <-s.quit:
-		case <-s.rescanQuit:
-		}
-	}
-	// Only send BlockConnected notification if we're processing blocks
-	// before the birthday. Otherwise, we can just update using
-	// RescanProgress notifications.
-	if time.Before(s.startTime) {
-		// Send a RescanProgress notification every 100 blocks.
-		if height%100 == 0 {
-			s.clientMtx.Lock()
-			shouldSend := s.isRescan && !s.finished
-			s.clientMtx.Unlock()
-			if shouldSend {
-				sendRescanProgress()
+		case err := <-done:
+			if err == nil {
+				return
 			}
-		}
-	} else {
-		// Send a RescanProgress notification if we're just going over
-		// the boundary between pre-birthday and post-birthday blocks,
-		// and note that we've sent it.
-		s.clientMtx.Lock()
-		if !s.lastProgressSent {
-			shouldSend := s.isRescan && !s.finished
-			if shouldSend {
-				s.clientMtx.Unlock()
-				sendRescanProgress()
-				s.clientMtx.Lock()
-				s.lastProgressSent = true
+			select {
+			case <-cancel:
+				return
+			default:
 			}
+			select {
+			case s.enqueueNotification <- err:
+			case <-cancel:
+			}
+		case <-cancel:
 		}
-		s.clientMtx.Unlock()
-		select {
-		case s.enqueueNotification <- BlockConnected{
-			Block: wtxmgr.Block{
-				Hash:   *hash,
-				Height: height,
-			},
-			Time: time,
-		}:
-		case <-s.quit:
-		case <-s.rescanQuit:
-		}
-	}
-
-	// Check if we're able to dispatch our final RescanFinished notification
-	// after processing this block.
-	s.dispatchRescanFinished()
-}
-
-// dispatchRescanFinished determines whether we're able to dispatch our final
-// RescanFinished notification in order to mark the wallet as synced with the
-// chain. If the notification has already been dispatched, then it won't be done
-// again.
-func (s *NeutrinoClient) dispatchRescanFinished() {
-	bs, err := s.CS.BestBlock()
-	if err != nil {
-		log.Errorf("Can't get chain service's best block: %s", err)
-		return
-	}
-
-	s.clientMtx.Lock()
-	// Only send the RescanFinished notification once.
-	if s.lastFilteredBlockHeader == nil || s.finished {
-		s.clientMtx.Unlock()
-		return
-	}
-
-	// Only send the RescanFinished notification once the underlying chain
-	// service sees itself as current.
-	if bs.Hash != s.lastFilteredBlockHeader.BlockHash() {
-		s.clientMtx.Unlock()
-		return
-	}
-
-	s.finished = s.CS.IsCurrent() && s.lastProgressSent
-	if !s.finished {
-		s.clientMtx.Unlock()
-		return
-	}
-
-	header := s.lastFilteredBlockHeader
-	s.clientMtx.Unlock()
-
-	select {
-	case s.enqueueNotification <- &RescanFinished{
-		Hash:   &bs.Hash,
-		Height: bs.Height,
-		Time:   header.Timestamp,
-	}:
-	case <-s.quit:
-		return
-	case <-s.rescanQuit:
-		return
-	}
-}
-
-// notificationHandler runs the client's notification queue, logging the errors the running rescan ends with, until
-// Stop is called, then closes the notification channel. There are no bounds on the queue, so the dequeue channel
-// should be read continually to avoid running out of memory.
-func (s *NeutrinoClient) notificationHandler() {
-	runNotificationQueue(s.enqueueNotification, s.dequeueNotification, s.quit, func() <-chan error {
-		s.clientMtx.Lock()
-		defer s.clientMtx.Unlock()
-		return s.rescanErr
 	})
+}
 
+func (s *NeutrinoClient) notificationHandler() {
+	runNotificationQueue(s.enqueueNotification, s.dequeueNotification, s.quit)
 	s.Stop()
 	close(s.dequeueNotification)
 	s.wg.Done()

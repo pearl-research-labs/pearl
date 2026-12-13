@@ -30,7 +30,6 @@ type Interface interface {
 	SendRawTransaction(*wire.MsgTx) (*chainhash.Hash, error)
 	Rescan(*chainhash.Hash, []btcutil.Address, map[wire.OutPoint]btcutil.Address) error
 	NotifyReceived([]btcutil.Address) error
-	NotifyBlocks() error
 	Notifications() <-chan interface{}
 	SyncProgress() (*SyncProgress, error)
 }
@@ -44,14 +43,9 @@ type (
 	// opened or reestablished to the chain server.
 	ClientConnected struct{}
 
-	// BlockConnected is a notification for a newly-attached block to the
-	// best chain.
-	BlockConnected wtxmgr.BlockMeta
-
-	// FilteredBlockConnected is an alternate notification that contains
-	// both block and relevant transaction information in one struct, which
-	// allows atomic updates.
+	// FilteredBlockConnected carries every block, including empty matches.
 	FilteredBlockConnected struct {
+		PrevHash    chainhash.Hash
 		Block       *wtxmgr.BlockMeta
 		RelevantTxs []*wtxmgr.TxRecord
 	}
@@ -74,14 +68,6 @@ type (
 	// BlockDisconnected is a notifcation that the block described by the
 	// BlockStamp was reorganized out of the best chain.
 	BlockDisconnected wtxmgr.BlockMeta
-
-	// RescanProgress is a notification describing the current status
-	// of an in-progress rescan.
-	RescanProgress struct {
-		Hash   chainhash.Hash
-		Height int32
-		Time   time.Time
-	}
 
 	// RescanFinished is a notification that a previous rescan request
 	// has finished.
