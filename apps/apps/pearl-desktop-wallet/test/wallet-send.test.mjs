@@ -69,7 +69,10 @@ test('wallet rejections allow editing, including insufficient funds and offline 
     const result = await bridge.wallet.sendFromDefaultAccount(review);
     assert.equal(result.ok, false);
     if (code === -9) assert.match(result.error, /Nothing was signed or broadcast. Your funds are untouched/);
-    else assert.equal(result.error, message);
+    else if (code === -13) {
+      assert.equal(result.locked, true);
+      assert.match(result.error, /review this payment again/);
+    } else assert.equal(result.error, message);
     assert.equal(requests.length, 1);
   }
 });

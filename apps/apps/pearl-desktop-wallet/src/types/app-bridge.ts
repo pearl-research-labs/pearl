@@ -92,7 +92,7 @@ interface WalletApi {
 
 // An explicit rejection permits editing. A lost reply rejects the IPC
 // promise, since the wallet may have already recorded the transaction.
-type WalletSendResult = {ok: true; txid: string; warning?: string} | {ok: false; error: string};
+type WalletSendResult = {ok: true; txid: string; warning?: string} | {ok: false; error: string; locked?: boolean};
 
 type WalletBridgeApi = WalletApi & {
   // The manager and the fee provider handle these outside Oyster.

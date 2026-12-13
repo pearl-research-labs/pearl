@@ -25,6 +25,7 @@ export default function SendTransaction() {
   const [review, setReview] = useState<PaymentReview>();
   const [pending, setPending] = useState<{txid: string; warning?: string}>();
   const [error, setError] = useState('');
+  const [locked, setLocked] = useState(false);
   const [uncertain, setUncertain] = useState(false);
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
@@ -50,6 +51,23 @@ export default function SendTransaction() {
     }
   }
 
+  async function unlock(form: HTMLFormElement) {
+    if (busy) return;
+    const password = new FormData(form).get('password');
+    form.reset();
+    if (!password || typeof password !== 'string') return;
+    setBusy(true);
+    try {
+      await window.appBridge.wallet.unlockWallet(password, 3600);
+      setLocked(false);
+      setError('');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Unable to unlock the wallet.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function submit() {
     if (!review || unavailable || submitting.current) return;
     submitting.current = true;
@@ -60,6 +78,7 @@ export default function SendTransaction() {
       if (!result.ok) {
         submitting.current = false;
         setReview(undefined);
+        setLocked(!!result.locked);
         setError(result.error);
         return;
       }
@@ -95,6 +114,28 @@ export default function SendTransaction() {
                 Open Activity
               </Button>
             </>
+          ) : locked ? (
+            <form
+              className="space-y-4"
+              onSubmit={event => {
+                event.preventDefault();
+                void unlock(event.currentTarget);
+              }}
+            >
+              <label htmlFor="unlock-password">Wallet password</label>
+              <input
+                id="unlock-password"
+                type="password"
+                name="password"
+                autoComplete="current-password"
+                className="w-full rounded-lg border border-gray-300 px-4 py-3"
+                required
+                disabled={busy}
+              />
+              <Button type="submit" className="w-full" disabled={busy}>
+                Unlock wallet
+              </Button>
+            </form>
           ) : review ? (
             <>
               <TransactionPreview review={review} />

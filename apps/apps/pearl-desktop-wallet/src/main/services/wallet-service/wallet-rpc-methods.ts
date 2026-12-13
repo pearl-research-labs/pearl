@@ -91,6 +91,9 @@ class WalletRpcMethods {
       // Oyster returns a txid and any relay warning after recording.
       // Only a structured RPC rejection confirms that the send failed.
       if (!(err instanceof RpcError)) throw err;
+      if (err.code === -13) {
+        return {ok: false, locked: true, error: 'The wallet locked before sending. Unlock it to review this payment again.'};
+      }
       const error =
         err.code === -9 ? err.message + '. Nothing was signed or broadcast. Your funds are untouched.' : err.message;
       return {ok: false, error};
