@@ -80,7 +80,9 @@ test('private and legacy settings prevent all external calls, changing policy ab
     settings.applyPeerPolicy();
     const signal = settings.externalSignal();
     assert.ok(signal);
-    settings.setCustomPeer('::1', 44108);
+    const savePeer = settings.preparePeerChange({address: '::1', port: 44108});
+    assert.equal(settings.getCustomPeer(), null);
+    savePeer();
     settings.applyPeerPolicy();
     assert.ok(signal.aborted);
     assert.deepEqual(settings.getCustomPeer(), {address: '::1', port: 44108});
@@ -92,13 +94,19 @@ test('private and legacy settings prevent all external calls, changing policy ab
     settings.applyPeerPolicy();
     assert.equal(settings.getCustomPeer(), null);
     assert.ok(settings.externalSignal());
-    for (const testnet of [{customPeerAddress:'old.node', customPeerPort:44112}, {mode:'exclusive'}, {mode:'other'}]) {
+    for (const testnet of [
+      {customPeerAddress: 'old.node', customPeerPort: 44112},
+      {mode: 'exclusive'},
+      {mode: 'other'},
+      {mode: 'exclusive', customPeerAddress: 'ff02::1', customPeerPort: 44112},
+    ]) {
       writeRaw(file, JSON.stringify({mainnet: {}, testnet}));
       settings.applyPeerPolicy();
       assert.equal(settings.externalSignal(), undefined);
       assert.throws(() => settings.getCustomPeer());
     }
-    settings.resetToDefaultPeer();
+    const reset = settings.preparePeerChange(null);
+    reset();
     settings.applyPeerPolicy();
     assert.ok(settings.externalSignal());
     writeRaw(file, '{');

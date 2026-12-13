@@ -9,7 +9,7 @@ import { fsToDisplay, isValidFilename } from '../../utils/filename-utils.ts';
 import { assertPathContained, resolveWalletDataDir } from './wallet-paths.ts';
 import { getCurrentNetworkConfig, getCurrentNetwork, setCurrentNetwork, getAllNetworks, type Network } from '../config/network-config';
 import { saveSelectedNetwork } from '../config/network-settings';
-import { applyPeerPolicy, suspendExternalRequests, getCustomPeer, getPeerSettings as getConfigPeerSettings, setCustomPeer, resetToDefaultPeer } from '../config/peer-settings';
+import { applyPeerPolicy, suspendExternalRequests, getCustomPeer, getPeerSettings as getConfigPeerSettings, preparePeerChange } from '../config/peer-settings';
 import { randomBytes } from 'crypto';
 
 
@@ -281,12 +281,12 @@ class ManagerService implements ManagerApi {
   }
 
   async setCustomPeerAddress(address: string, port: number) {
-    await this.changeProfile(() => setCustomPeer(address, port));
+    await this.changeProfile(preparePeerChange({ address, port }));
     return { success: true };
   }
 
   async resetPeerToDefault() {
-    await this.changeProfile(resetToDefaultPeer);
+    await this.changeProfile(preparePeerChange(null));
     return { success: true };
   }
 }

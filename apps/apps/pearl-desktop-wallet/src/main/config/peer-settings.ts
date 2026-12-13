@@ -1,5 +1,5 @@
 import * as fs from 'fs';
-import { isIP } from 'net';
+import { BlockList, isIP } from 'net';
 import * as path from 'path';
 import { getCurrentNetwork, type Network } from './network-config';
 import { NETWORK_SETTINGS_FILE, saveSettings } from './network-settings';
@@ -29,11 +29,21 @@ function profiles(): Record<Network, Profile> {
   return all;
 }
 
+// Match NormalizePeer in the SPV service. BlockList also handles expanded
+// IPv6 and IPv4-mapped IPv6 representations of these addresses.
+const invalidIPs = new BlockList();
+invalidIPs.addAddress('0.0.0.0');
+invalidIPs.addAddress('::', 'ipv6');
+invalidIPs.addSubnet('224.0.0.0', 4);
+invalidIPs.addSubnet('ff00::', 8, 'ipv6');
+
 function validPeer(address: string, port: number): boolean {
   if (typeof address !== 'string' || !Number.isInteger(port) || port < 1 || port > 65535) return false;
-  if (isIP(address)) return address !== '0.0.0.0' && address !== '::' && !address.includes('%');
-  return address.length <= 253 && !/^[0-9.]+$/.test(address) && !/\.onion\.?$/i.test(address) &&
-    address.replace(/\.$/, '').split('.').every(label => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
+  const family = isIP(address);
+  if (family) return !address.includes('%') && !invalidIPs.check(address, family === 6 ? 'ipv6' : 'ipv4');
+  const name = address.replace(/\.$/, '');
+  return name.length <= 253 && !/^[0-9.]+$/.test(name) && !/\.onion$/i.test(name) &&
+    name.split('.').every(label => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
 }
 
 export function getPeerSettings() {
@@ -60,19 +70,17 @@ export function getCustomPeer() {
   return { address: settings.customPeerAddress, port: settings.customPeerPort! };
 }
 
-function save(profile: Profile) {
+// Check the endpoint and read the current settings before stopping a wallet.
+// The manager commits the change only after the old daemon has stopped.
+export function preparePeerChange(peer: { address: string; port: number } | null) {
+  if (peer && !validPeer(peer.address, peer.port)) {
+    throw new Error('Enter a valid IP address or hostname and P2P port.');
+  }
   const all = profiles();
-  all[getCurrentNetwork()] = profile;
-  saveSettings(file, all);
-}
-
-export function setCustomPeer(address: string, port: number) {
-  if (!validPeer(address, port)) throw new Error('Enter a valid IP address or hostname and P2P port.');
-  save({ mode: 'exclusive', customPeerAddress: address, customPeerPort: port });
-}
-
-export function resetToDefaultPeer() {
-  save({ mode: 'automatic' });
+  all[getCurrentNetwork()] = peer
+    ? { mode: 'exclusive', customPeerAddress: peer.address, customPeerPort: peer.port }
+    : { mode: 'automatic' };
+  return () => saveSettings(file, all);
 }
 
 // Start closed. Revoke the previous signal before changing a network or

@@ -22,14 +22,48 @@ function createManager(overrides = {}) {
     '../config/peer-settings': {
       getCustomPeer: () => null,
       getPeerSettings: () => ({}),
-      setCustomPeer: () => {},
-      resetToDefaultPeer: () => {},
     },
     ...overrides,
   })('src/main/services/manager-service.ts');
 
   return new ManagerService();
 }
+
+test('invalid exclusive peers leave the running wallet and network policy untouched', async () => {
+  const events = [];
+  let profiles = {mainnet: {}, testnet: {}};
+  const settings = loadSource({
+    fs: {readFileSync: () => JSON.stringify(profiles)},
+    './network-settings': {
+      NETWORK_SETTINGS_FILE: 'network-settings.json',
+      saveSettings: (_path, next) => {
+        events.push('save');
+        profiles = next;
+      },
+    },
+  })('src/main/config/peer-settings.ts');
+  settings.applyPeerPolicy();
+  const signal = settings.externalSignal();
+  const manager = createManager({'../config/peer-settings': settings});
+  const wallet = {name: 'primary'};
+  manager.currentWallet = wallet;
+  manager.stopWalletProcess = async () => {
+    assert.ok(signal.aborted);
+    events.push('stop');
+  };
+  for (const address of ['bad host', '224.0.0.1', 'ff02::1', '::ffff:e000:1', '0:0:0:0:0:0:0:0', '::ffff:0.0.0.0']) {
+    await assert.rejects(manager.setCustomPeerAddress(address, 44108), /valid IP/);
+  }
+  await assert.rejects(manager.setCustomPeerAddress('localhost', 0), /valid IP/);
+  assert.deepEqual(events, []);
+  assert.equal(manager.currentWallet, wallet);
+  assert.equal(signal.aborted, false);
+
+  await manager.setCustomPeerAddress('my-node.example', 44108);
+  assert.deepEqual(events, ['stop', 'save']);
+  assert.deepEqual(settings.getCustomPeer(), {address: 'my-node.example', port: 44108});
+  assert.equal(settings.externalSignal(), undefined);
+});
 
 test('lockWallet coalesces concurrent callers, bounds walletlock timeout, and clears currentWallet', async () => {
   const manager = createManager();
