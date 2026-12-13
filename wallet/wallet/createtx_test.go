@@ -116,6 +116,9 @@ func TestCreateTxSpendsLargestFirst(t *testing.T) {
 				inputs = append(inputs, txIn.PreviousOutPoint)
 			}
 			require.Equal(t, test.inputs, inputs)
+			total, err := txauthor.SumOutputValues(tx.Tx.TxOut)
+			require.NoError(t, err)
+			require.Equal(t, blockchain.GetTransactionVsize(btcutil.NewTx(tx.Tx)), int64(tx.TotalInput-total))
 
 			require.GreaterOrEqual(t, tx.ChangeIndex, 0)
 			_, changeAddrs, _, err := txscript.ExtractPkScriptAddrs(
@@ -330,8 +333,7 @@ func createTxInputs(t *testing.T, w *Wallet, amount int64, minconf int32) ([]wir
 func requireInsufficientFunds(t *testing.T, err error) {
 	t.Helper()
 
-	var inputErr txauthor.InputSourceError
-	require.ErrorAs(t, err, &inputErr)
+	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
 }
 
 // TestCreateTxBackendAheadOfWallet covers a chain backend that is far ahead of the wallet, as an SPV chain service is
@@ -500,4 +502,16 @@ func TestCreateTxCountsFromCommittedSyncHeight(t *testing.T) {
 	require.Empty(t, eligibleOutPoints(t, w, minconf))
 	_, err := createTxInputs(t, w, 10_000, minconf)
 	requireInsufficientFunds(t, err)
+}
+
+func TestExactPaymentConsumesNoChangeAddress(t *testing.T) {
+	w := testWallet(t)
+	w.chainClient = &scriptedChainClient{backEnd: "pearld"}
+	fundWallet(t, w, 100_000)
+	before := internalKeyCount(t, w)
+	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 99_889)}, 0, 1, 1000, nil)
+	require.NoError(t, err)
+	require.Len(t, tx.Tx.TxOut, 1)
+	require.Equal(t, blockchain.GetTransactionVsize(btcutil.NewTx(tx.Tx)), int64(tx.TotalInput)-tx.Tx.TxOut[0].Value)
+	require.Equal(t, before, internalKeyCount(t, w))
 }

@@ -233,8 +233,7 @@ func TestImportedKeyCredits(t *testing.T) {
 	_, err = w.SendOutputs(
 		[]*wire.TxOut{wire.NewTxOut(80000, defScript)}, waddrmgr.DefaultAccountNum, 0, 1000,
 	)
-	var inputErr txauthor.InputSourceError
-	require.ErrorAs(t, err, &inputErr)
+	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
 	require.Empty(t, client.sent)
 
 	// So does a send from the number of the imported account: none of its coins is eligible, so coin selection
@@ -242,7 +241,7 @@ func TestImportedKeyCredits(t *testing.T) {
 	_, err = w.SendOutputs(
 		[]*wire.TxOut{wire.NewTxOut(10000, defScript)}, waddrmgr.ImportedAddrAccount, 0, 1000,
 	)
-	require.ErrorAs(t, err, &inputErr)
+	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
 	require.Empty(t, client.sent)
 
 	// A send that fits spends the default coin only.
