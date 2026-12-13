@@ -7,7 +7,6 @@ package main
 import (
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"charm.land/huh/v2"
@@ -15,8 +14,8 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 )
 
-// The local default follows the network relay floor in PRL per 1,000 vB.
-const minRelayFeeRate = 1e-5
+// The local default follows the relay floor in grains per 1,000 vB.
+const minRelayFeeRate btcutil.Amount = 1000
 
 // sendScreen walks through paying a single recipient: pick the source account, enter and validate the destination and
 // amount, review a summary, then sign and broadcast (unlocking on demand).
@@ -101,15 +100,11 @@ func sendScreen(c *client) error {
 			return err
 		}
 	}
-	feeRate, feeLabel, err := parseFeeRate(feeRateStr)
+	rate, feeLabel, err := parseFeeRate(feeRateStr)
 	if err != nil {
 		return err
 	}
 
-	rate, err := btcutil.NewAmount(feeRate)
-	if err != nil {
-		return err
-	}
 	quote, err := c.quote(fromAccount, address, amount, rate, maximum)
 	if err != nil {
 		return err
@@ -194,33 +189,21 @@ func validateRecipient(c *client, s string) error {
 	return nil
 }
 
-// validateFeeRate accepts an empty value (network minimum) or a rate at or
-// above the relay floor; anything lower is guaranteed to be rejected at
-// broadcast, so it is refused here instead.
 func validateFeeRate(s string) error {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil {
-		return fmt.Errorf("must be a number")
-	}
-	if v < minRelayFeeRate {
-		return fmt.Errorf("below the network minimum relay fee (%.5f PRL/kB)", minRelayFeeRate)
-	}
-	return nil
+	_, _, err := parseFeeRate(s)
+	return err
 }
 
-// parseFeeRate converts optional fee input to the RPC value, defaulting to
-// the minimum relay fee when left empty.
-func parseFeeRate(s string) (float64, string, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return minRelayFeeRate, fmtPRLFloat(minRelayFeeRate) + "/1,000 vB (local default)", nil
+func parseFeeRate(s string) (btcutil.Amount, string, error) {
+	if strings.TrimSpace(s) == "" {
+		return minRelayFeeRate, fmtPRL(minRelayFeeRate) + "/1,000 vB (local default)", nil
 	}
-	v, err := strconv.ParseFloat(s, 64)
+	rate, err := parsePRL(s)
 	if err != nil {
-		return 0, "", fmt.Errorf("invalid fee rate")
+		return 0, "", err
 	}
-	return v, fmtPRLFloat(v) + "/1,000 vB", nil
+	if rate < minRelayFeeRate {
+		return 0, "", fmt.Errorf("below the minimum relay fee (%s/1,000 vB)", fmtPRL(minRelayFeeRate))
+	}
+	return rate, fmtPRL(rate) + "/1,000 vB", nil
 }

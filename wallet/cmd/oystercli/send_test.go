@@ -18,7 +18,8 @@ func TestParseFeeRateEmptyUsesRelayFloor(t *testing.T) {
 
 	rate, _, err = parseFeeRate(" 0.0002 ")
 	require.NoError(t, err)
-	assert.Equal(t, 0.0002, rate)
+	assert.EqualValues(t, 20_000, rate)
+	assert.Error(t, validateFeeRate("0.000010005"))
 }
 
 func TestValidateRecipient(t *testing.T) {

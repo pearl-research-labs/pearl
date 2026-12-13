@@ -34,6 +34,19 @@ func TestFmtPRLFloat(t *testing.T) {
 	}
 }
 
+func TestExactGrainReview(t *testing.T) {
+	amount, err := parsePRL("100000000.00000001")
+	require.NoError(t, err)
+	require.EqualValues(t, 10_000_000_000_000_001, amount)
+	require.Equal(t, "100000000.00000001 PRL", fmtPRL(amount))
+	require.Equal(t, "100000000.00000002 PRL", fmtPRL(amount+1))
+	require.Equal(t, "-0.00000001 PRL", fmtPRL(-1))
+	for _, s := range []string{"1.000000001", "1.2.3", "1e3", "NaN", "21000000000.00000001"} {
+		_, err := parsePRL(s)
+		require.Error(t, err, s)
+	}
+}
+
 func TestParsePRL(t *testing.T) {
 	tests := []struct {
 		name    string
