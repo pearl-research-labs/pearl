@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestAddressPrivateKeys tests that PrivKeyForAddress and DumpWIFPrivateKey return the private
+// TestAddressPrivateKeys tests that TaprootKey and DumpWIFPrivateKey return the private
 // key of a wallet address, for a compressed public key, and fail for an address that is not the wallet's and while
 // the wallet is locked.
 func TestAddressPrivateKeys(t *testing.T) {
@@ -40,8 +40,9 @@ func TestAddressPrivateKeys(t *testing.T) {
 			require.NoError(t, err)
 			pubKey := ma.PubKey()
 
-			privKey, err := w.PrivKeyForAddress(addr)
+			privKey, root, err := w.TaprootKey(addr)
 			require.NoError(t, err)
+			require.Empty(t, root)
 			require.True(t, privKey.PubKey().IsEqual(pubKey))
 
 			// The private key is the one behind the address.
@@ -63,7 +64,7 @@ func TestAddressPrivateKeys(t *testing.T) {
 
 	// The lookup of an address that is not the wallet's fails before any key is read.
 	t.Run("foreign", func(t *testing.T) {
-		got, err := w.PrivKeyForAddress(foreign)
+		got, _, err := w.TaprootKey(foreign)
 		requireAddrNotFound(t, err, foreign)
 		require.Nil(t, got)
 
@@ -75,7 +76,8 @@ func TestAddressPrivateKeys(t *testing.T) {
 	t.Run("locked", func(t *testing.T) {
 		w.Lock()
 		for _, addr := range []btcutil.Address{external, change} {
-
+			_, _, err := w.TaprootKey(addr)
+			requireLocked(t, err)
 			wifStr, err := w.DumpWIFPrivateKey(addr)
 			requireLocked(t, err)
 			require.Empty(t, wifStr)

@@ -15,9 +15,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestBIP322SignVerify checks that a signature verifies for the message and address it was made for, and not for
+// TestOysterMessageSignVerify checks that a signature verifies for the message and address it was made for, and not for
 // another message or another address.
-func TestBIP322SignVerify(t *testing.T) {
+func TestOysterMessageSignVerify(t *testing.T) {
 	privKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
 	addr, err := createTaprootAddress(privKey.PubKey(), &chaincfg.SimNetParams)
@@ -41,11 +41,11 @@ func TestBIP322SignVerify(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			signature, err := BIP322SignMessageSimple(privKey, addr, tc.message)
+			signature, err := signOysterMessage(privKey, nil, addr, tc.message)
 			require.NoError(t, err)
 			require.NotEmpty(t, signature)
 
-			valid, err := BIP322VerifyMessageSimple(addr, signature, tc.message)
+			valid, err := verifyOysterMessage(addr, signature, tc.message)
 			require.NoError(t, err)
 			require.True(t, valid, "same message and address")
 
@@ -53,20 +53,20 @@ func TestBIP322SignVerify(t *testing.T) {
 			if tc.message == "" {
 				wrongMessage = "not_empty"
 			}
-			valid, err = BIP322VerifyMessageSimple(addr, signature, wrongMessage)
+			valid, err = verifyOysterMessage(addr, signature, wrongMessage)
 			require.NoError(t, err)
 			require.False(t, valid, "other message")
 
-			valid, err = BIP322VerifyMessageSimple(otherAddr, signature, tc.message)
+			valid, err = verifyOysterMessage(otherAddr, signature, tc.message)
 			require.NoError(t, err)
 			require.False(t, valid, "other address")
 		})
 	}
 }
 
-// TestBIP322MalformedSignature checks that a signature that is not a base64 witness stack is an error, not an invalid
+// TestOysterMessageMalformedSignature checks that a signature that is not a base64 witness stack is an error, not an invalid
 // signature.
-func TestBIP322MalformedSignature(t *testing.T) {
+func TestOysterMessageMalformedSignature(t *testing.T) {
 	privKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
 	addr, err := createTaprootAddress(privKey.PubKey(), &chaincfg.SimNetParams)
@@ -83,21 +83,22 @@ func TestBIP322MalformedSignature(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := BIP322VerifyMessageSimple(addr, tt.signature, "Test message")
+			_, err := verifyOysterMessage(addr, tt.signature, "Test message")
 			require.Error(t, err)
 		})
 	}
 }
 
-// TestBIP322WitnessStackParsing pins how a serialized witness stack is parsed: its item count, and the errors for
+// TestOysterMessageWitnessStackParsing pins how a serialized witness stack is parsed: its item count, and the errors for
 // missing data and for more items than an input may have.
-func TestBIP322WitnessStackParsing(t *testing.T) {
+func TestOysterMessageWitnessStackParsing(t *testing.T) {
 	tests := []struct {
 		name    string
 		data    []byte
 		wantErr bool
 		want    int
 	}{
+		{name: "trailing bytes", data: []byte{0, 1}, wantErr: true},
 		{name: "empty data", data: []byte{}, wantErr: true},
 		{name: "single item", data: []byte{0x01, 0x04, 0x01, 0x02, 0x03, 0x04}, want: 1},
 		{name: "zero items", data: []byte{0x00}, want: 0},
@@ -119,8 +120,8 @@ func TestBIP322WitnessStackParsing(t *testing.T) {
 	}
 }
 
-// BenchmarkBIP322RealSignVerify measures signing a message and verifying the signature.
-func BenchmarkBIP322RealSignVerify(b *testing.B) {
+// BenchmarkOysterMessageRealSignVerify measures signing a message and verifying the signature.
+func BenchmarkOysterMessageRealSignVerify(b *testing.B) {
 	privKey, err := btcec.NewPrivateKey()
 	require.NoError(b, err)
 	addr, err := createTaprootAddress(privKey.PubKey(), &chaincfg.SimNetParams)
@@ -130,28 +131,28 @@ func BenchmarkBIP322RealSignVerify(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		signature, err := BIP322SignMessageSimple(privKey, addr, message)
+		signature, err := signOysterMessage(privKey, nil, addr, message)
 		require.NoError(b, err)
-		valid, err := BIP322VerifyMessageSimple(addr, signature, message)
+		valid, err := verifyOysterMessage(addr, signature, message)
 		require.NoError(b, err)
 		require.True(b, valid)
 	}
 }
 
-// BenchmarkBIP322VerifyOnly measures verifying a signature.
-func BenchmarkBIP322VerifyOnly(b *testing.B) {
+// BenchmarkOysterMessageVerifyOnly measures verifying a signature.
+func BenchmarkOysterMessageVerifyOnly(b *testing.B) {
 	privKey, err := btcec.NewPrivateKey()
 	require.NoError(b, err)
 	addr, err := createTaprootAddress(privKey.PubKey(), &chaincfg.SimNetParams)
 	require.NoError(b, err)
 
 	const message = "Benchmark message"
-	signature, err := BIP322SignMessageSimple(privKey, addr, message)
+	signature, err := signOysterMessage(privKey, nil, addr, message)
 	require.NoError(b, err)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		valid, err := BIP322VerifyMessageSimple(addr, signature, message)
+		valid, err := verifyOysterMessage(addr, signature, message)
 		require.NoError(b, err)
 		require.True(b, valid)
 	}

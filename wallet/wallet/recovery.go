@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -57,6 +58,19 @@ func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 		}
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		manager := w.Manager.ScopedKeyManager()
+		// Existing addresses may commit to a stored script. Deriving their
+		// plain BIP86 keys again would watch different outputs.
+		err = manager.ForEachActiveAddress(ns, func(addr btcutil.Address) error {
+			script, err := txscript.PayToAddrScript(addr)
+			if err != nil {
+				return err
+			}
+			scan.request.Scripts[string(script)] = struct{}{}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 		return manager.ForEachAccount(ns, func(account uint32) error {
 			props, err := manager.AccountProperties(ns, account)
 			if err != nil {
@@ -64,7 +78,7 @@ func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 			}
 			for branch, count := range []uint32{props.ExternalKeyCount, props.InternalKeyCount} {
 				scan.branches = append(scan.branches, &recoveryBranch{
-					manager: manager, account: account, branch: uint32(branch), stored: count, next: count,
+					manager: manager, account: account, branch: uint32(branch), stored: count, next: count, horizon: count,
 				})
 			}
 			return nil
@@ -77,7 +91,7 @@ func (scan *recoveryScan) expand(w *Wallet) error {
 	return walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		for _, b := range scan.branches {
-			for b.horizon < b.next || uint32(len(b.lookahead)) < w.recoveryWindow {
+			for uint32(len(b.lookahead)) < w.recoveryWindow {
 				index := b.horizon
 				if index >= hdkeychain.HardenedKeyStart {
 					break
@@ -96,9 +110,7 @@ func (scan *recoveryScan) expand(w *Wallet) error {
 				if err != nil {
 					return err
 				}
-				if index >= b.next {
-					b.lookahead = append(b.lookahead, index)
-				}
+				b.lookahead = append(b.lookahead, index)
 				key := string(script)
 				scan.paths[key] = recoveryPath{b, index}
 				scan.request.Scripts[key] = struct{}{}
@@ -172,7 +184,7 @@ func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks 
 				return nil, err
 			}
 			for i, out := range tx.TxOut {
-				if _, ok := scan.paths[string(out.PkScript)]; ok {
+				if _, ok := scan.request.Scripts[string(out.PkScript)]; ok {
 					op := wire.OutPoint{Hash: rec.Hash, Index: uint32(i)}
 					scan.request.WatchedOutPoints[op] = out.PkScript
 				}

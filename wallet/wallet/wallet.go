@@ -1143,13 +1143,18 @@ func (w *Wallet) taprootAddress(addr btcutil.Address) (waddrmgr.ManagedTaprootAd
 	return tr, nil
 }
 
-// PrivKeyForAddress derives the BIP86 key for a Taproot address.
-func (w *Wallet) PrivKeyForAddress(a btcutil.Address) (*btcec.PrivateKey, error) {
+// TaprootKey returns a fresh internal private key and the script commitment
+// needed to sign for this output. Plain BIP86 outputs have no script root.
+func (w *Wallet) TaprootKey(a btcutil.Address) (*btcec.PrivateKey, []byte, error) {
 	addr, err := w.taprootAddress(a)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return addr.PrivKey()
+	key, err := addr.PrivKey()
+	if err != nil {
+		return nil, nil, err
+	}
+	return key, addr.TapscriptRoot(), nil
 }
 
 // AccountOfAddress finds the account that an address is associated with.

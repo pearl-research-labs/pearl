@@ -343,10 +343,16 @@ func TestV115SignVerifyMessage(t *testing.T) {
 	require.NoError(t, err)
 	long80 := strings.Repeat("m", 80)
 	sig80 := answer(t, w, "signmessage", v115SecondAddr, long80)
+	const legacy = "rprl1pwt5z8tv7a9upurwvs4dqfl0sr3mrk7q7jcclc42sdafcrjceea0q8es89s"
+	legacySig := answer(t, w, "signmessage", legacy, "hello")
 	runRequests(t, w, []rpcRequest{
 		{
 			name: "sign", method: "signmessage", params: []interface{}{v115SecondAddr, "hello"},
 			want: `"` + helloSig + `"`,
+		},
+		{
+			name: "legacy Taproot commitment", method: "verifymessage",
+			params: []interface{}{legacy, json.RawMessage(legacySig), "hello"}, want: "true",
 		},
 		{
 			name: "other message", method: "verifymessage", params: []interface{}{v115SecondAddr, helloSig, "hello!"},

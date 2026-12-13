@@ -72,19 +72,22 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 		require.Equal(t, balances(names, test.want), got, "minconf %d", test.minConf)
 	}
 
-	// The current address of each account is its last external address, which is unused, so asking again returns
-	// it again and nothing is handed to the chain client.
+	// Each last external address has a used legacy commitment. Advance
+	// once, watch the new address, and return it again while unused.
+	var watched []string
 	for _, current := range []struct {
 		account, index uint32
-	}{{0, 3}, {1, 1}, {2, 0}} {
+	}{{0, 4}, {1, 2}, {2, 1}} {
 		want := deriveV115Addr(t, scope, current.account, waddrmgr.ExternalBranch, current.index).String()
+		watched = append(watched, want)
 		for range 2 {
 			addr, err := w.CurrentAddress(current.account)
 			require.NoError(t, err)
 			require.Equal(t, want, addr.String(), "account %d", current.account)
 		}
 	}
-	require.Empty(t, client.notified)
+	require.Equal(t, watched, encodeAddrs(client.notified))
+	client.notified = nil
 
 	// Unknown accounts.
 	_, err = w.AccountNumber("nosuch")
@@ -134,7 +137,7 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	client.notified = nil
 	ext, err := w.NewAddress(2)
 	require.NoError(t, err)
-	require.Equal(t, deriveV115Addr(t, scope, 2, waddrmgr.ExternalBranch, 1).String(), ext.String())
+	require.Equal(t, deriveV115Addr(t, scope, 2, waddrmgr.ExternalBranch, 2).String(), ext.String())
 	change, err := w.NewChangeAddress(2)
 	require.NoError(t, err)
 	require.Equal(t, deriveV115Addr(t, scope, 2, waddrmgr.InternalBranch, 1).String(), change.String())

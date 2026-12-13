@@ -5,6 +5,7 @@
 package waddrmgr
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 
@@ -41,10 +42,11 @@ type ManagedAddress interface {
 	DerivationInfo() (KeyScope, DerivationPath)
 }
 
-// ManagedTaprootAddress exposes BIP86 key operations to Taproot signing and export.
+// ManagedTaprootAddress exposes key operations to Taproot signing and export.
 type ManagedTaprootAddress interface {
 	ManagedAddress
 	PubKey() *btcec.PublicKey
+	TapscriptRoot() []byte
 	ExportPubKey() string
 	PrivKey() (*btcec.PrivateKey, error)
 	ExportPrivKey() (*btcutil.WIF, error)
@@ -58,10 +60,15 @@ type managedAddress struct {
 	address        *btcutil.AddressTaproot
 	internal       bool
 	pubKey         *btcec.PublicKey
+	tapscriptRoot  []byte // present only for legacy Taproot commitments
 }
 
-// Enforce managedAddress satisfies the ManagedAddress interface.
-var _ ManagedAddress = (*managedAddress)(nil)
+var _ ManagedTaprootAddress = (*managedAddress)(nil)
+
+// TapscriptRoot is nil for new BIP86 addresses.
+func (a *managedAddress) TapscriptRoot() []byte {
+	return bytes.Clone(a.tapscriptRoot)
+}
 
 // InternalAccount returns the internal account number the address is associated
 // with.
@@ -206,7 +213,7 @@ func (a *managedAddress) Validate(msg [32]byte, priv *btcec.PrivateKey) error {
 	//
 	// This can potentially catch a hardware/software error when mapping
 	// the public key to an address.
-	addr, err := newManagedAddress(a.manager, a.derivationPath, a.pubKey)
+	addr, err := newManagedAddress(a.manager, a.derivationPath, a.pubKey, a.tapscriptRoot)
 	if err != nil {
 		return fmt.Errorf("unable to re-create addr: %w", err)
 	}
@@ -236,10 +243,10 @@ func (a *managedAddress) Validate(msg [32]byte, priv *btcec.PrivateKey) error {
 
 // newManagedAddress returns a new managed address for the passed public key and derivation path. The address is
 // always pay-to-taproot with a compressed public key.
-func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath, pubKey *btcec.PublicKey) (
+func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath, pubKey *btcec.PublicKey, root []byte) (
 	*managedAddress, error) {
 
-	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
+	tapKey := txscript.ComputeTaprootOutputKey(pubKey, root)
 	address, err := btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), s.rootManager.ChainParams())
 	if err != nil {
 		return nil, err
@@ -249,7 +256,8 @@ func newManagedAddress(s *ScopedKeyManager, derivationPath DerivationPath, pubKe
 		manager:        s,
 		address:        address,
 		derivationPath: derivationPath,
-		internal:       false,
+		internal:       derivationPath.Branch == InternalBranch,
+		tapscriptRoot:  root,
 		pubKey:         pubKey,
 	}, nil
 }

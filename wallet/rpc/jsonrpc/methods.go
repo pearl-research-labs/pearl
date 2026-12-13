@@ -1088,7 +1088,7 @@ func sendToAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 }
 
 // signMessage signs the given message with the private key for the given
-// address using BIP-322 signatures
+// address using the Oyster message format.
 func signMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.SignMessageCmd)
 
@@ -1106,7 +1106,7 @@ func signMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	privKey, err := w.PrivKeyForAddress(addr)
+	privKey, root, err := w.TaprootKey(addr)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInvalidAddressOrKey,
@@ -1114,7 +1114,8 @@ func signMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	signature, err := BIP322SignMessageSimple(privKey, taprootAddr, cmd.Message)
+	defer privKey.Zero()
+	signature, err := signOysterMessage(privKey, root, taprootAddr, cmd.Message)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInternal.Code,
@@ -1165,7 +1166,7 @@ func validateAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	return result, nil
 }
 
-// verifyMessage handles the verifymessage command by verifying BIP-322 signatures
+// verifyMessage handles the verifymessage command by verifying an Oyster message signature.
 func verifyMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.VerifyMessageCmd)
 
@@ -1183,7 +1184,7 @@ func verifyMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	valid, err := BIP322VerifyMessageSimple(taprootAddr, cmd.Signature, cmd.Message)
+	valid, err := verifyOysterMessage(taprootAddr, cmd.Signature, cmd.Message)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInvalidParameter,

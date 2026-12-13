@@ -21,6 +21,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/txscript"
+	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -216,6 +217,8 @@ func TestV115SimnetWallet(t *testing.T) {
 	for s, account := range v115PQAddrs {
 		wantAccounts[s] = account
 	}
+	scan, err := w.newRecoveryScan()
+	require.NoError(t, err)
 	for s, account := range wantAccounts {
 		addr, err := btcutil.DecodeAddress(s, w.chainParams)
 		require.NoError(t, err)
@@ -225,6 +228,10 @@ func TestV115SimnetWallet(t *testing.T) {
 		ma, err := w.AddressInfo(addr)
 		require.NoError(t, err, s)
 		require.Equal(t, account, ma.InternalAccount(), s)
+		require.Equal(t, s, ma.Address().EncodeAddress())
+		script, err := txscript.PayToAddrScript(addr)
+		require.NoError(t, err)
+		require.Contains(t, scan.request.Scripts, string(script))
 	}
 
 	// Balances with one confirmation, as listaccounts gives them.
@@ -240,6 +247,21 @@ func TestV115SimnetWallet(t *testing.T) {
 	// Unlock.
 	require.Error(t, w.Unlock([]byte("wrong"), time.Minute))
 	require.NoError(t, w.Unlock([]byte(v115PrivPassphrase), time.Minute))
+
+	// The fixture has three 2-PRL outputs with legacy Taproot commitments.
+	// Spend all three together and execute every signed input locally.
+	for _, credit := range eligibleOutputs(t, w, 0, 1) {
+		_, addrs, _, err := txscript.ExtractPkScriptAddrs(credit.PkScript, w.chainParams)
+		require.NoError(t, err)
+		if _, ok := v115PQAddrs[addrs[0].EncodeAddress()]; !ok {
+			w.LockOutpoint(credit.OutPoint)
+		}
+	}
+	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 500_000_000)}, 0, 1, 1000, nil)
+	require.NoError(t, err)
+	require.Len(t, tx.Tx.TxIn, 3)
+	require.Equal(t, btcutil.Amount(600_000_000), tx.TotalInput)
+	w.ResetLockedOutpoints()
 
 	// New addresses in each account.
 	for _, account := range accounts {

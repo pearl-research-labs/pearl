@@ -13,7 +13,6 @@ import (
 	"math/big"
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
-
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"

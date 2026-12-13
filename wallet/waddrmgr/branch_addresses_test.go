@@ -826,7 +826,11 @@ func TestBranchAddressLimit(t *testing.T) {
 					require.Equal(t, e.wantState(wantExt, wantIn), e.freshState())
 				}
 
-				e.setBranchNextIndexes(branchNext(limit - 3))
+				e.setBranchNextIndexes(branchNext(limit - 4))
+				require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
+					_, err := e.next(ns, internal, 1)
+					return err
+				}))
 				requireNext(limit - 3)
 
 				err := e.update(func(ns walletdb.ReadWriteBucket) error {

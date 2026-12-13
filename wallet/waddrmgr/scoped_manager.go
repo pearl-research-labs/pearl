@@ -196,24 +196,14 @@ func (s *ScopedKeyManager) Close() {
 //
 // This function MUST be called with the manager lock held for writes.
 func (s *ScopedKeyManager) keyToManaged(derivedKey *hdkeychain.ExtendedKey,
-	derivationPath DerivationPath) (ManagedAddress, error) {
+	path DerivationPath, root []byte) (ManagedAddress, error) {
 
 	defer derivedKey.Zero()
-
 	pubKey, err := derivedKey.ECPubKey()
 	if err != nil {
 		return nil, err
 	}
-	ma, err := newManagedAddress(s, derivationPath, pubKey)
-	if err != nil {
-		return nil, err
-	}
-
-	if derivationPath.Branch == InternalBranch {
-		ma.internal = true
-	}
-
-	return ma, nil
+	return newManagedAddress(s, path, pubKey, root)
 }
 
 // validateNewAddress checks a newly derived address against its private key, which is derived independently from the
@@ -413,7 +403,7 @@ func (s *ScopedKeyManager) DeriveFromKeyPath(ns walletdb.ReadBucket,
 		return nil, err
 	}
 
-	return s.keyToManaged(addrKey, kp)
+	return s.keyToManaged(addrKey, kp, nil)
 }
 
 // chainAddressRowToManaged returns a new managed address based on chained
@@ -428,6 +418,17 @@ func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
 		return nil, err
 	}
 
+	var root []byte
+	if len(row.encryptedTapscriptRoot) > 0 {
+		root, err = s.rootManager.CryptoKeyPub().Decrypt(row.encryptedTapscriptRoot)
+		if err != nil {
+			return nil, managerError(ErrCrypto, "failed to decrypt stored tapscript root", err)
+		}
+		if len(root) != 32 {
+			return nil, managerError(ErrDatabase, "invalid stored tapscript root length", nil)
+		}
+	}
+
 	addressKey, err := s.deriveKey(acctInfo.acctKeyPub, row.branch, row.index)
 	if err != nil {
 		return nil, err
@@ -439,7 +440,7 @@ func (s *ScopedKeyManager) chainAddressRowToManaged(ns walletdb.ReadBucket,
 			Account:         acctInfo.acctKeyPub.ChildIndex(),
 			Branch:          row.branch,
 			Index:           row.index,
-		},
+		}, root,
 	)
 }
 
@@ -460,6 +461,10 @@ func (s *ScopedKeyManager) loadAndCacheAddress(ns walletdb.ReadBucket,
 	managedAddr, err := s.chainAddressRowToManaged(ns, row)
 	if err != nil {
 		return nil, err
+	}
+
+	if managedAddr.Address().EncodeAddress() != address.EncodeAddress() {
+		return nil, ErrAddrMismatch
 	}
 
 	// chainAddressRowToManaged has cached the account.
@@ -707,12 +712,9 @@ func (s *ScopedKeyManager) storeNextAddresses(ns walletdb.ReadWriteBucket, accou
 		if err != nil {
 			return nil, err
 		}
-		addr, err := newManagedAddress(s, derivationPath, pubKey)
+		addr, err := newManagedAddress(s, derivationPath, pubKey, nil)
 		if err != nil {
 			return nil, err
-		}
-		if internal {
-			addr.internal = true
 		}
 		if err := s.validateNewAddress(acctInfo, addr); err != nil {
 			return nil, err
@@ -889,12 +891,45 @@ func (s *ScopedKeyManager) LastExternalAddress(ns walletdb.ReadBucket,
 		return nil, err
 	}
 
-	return s.keyToManaged(key, DerivationPath{
+	plain, err := s.keyToManaged(key, DerivationPath{
 		InternalAccount: account,
 		Account:         acctInfo.acctKeyPub.ChildIndex(),
 		Branch:          ExternalBranch,
 		Index:           index,
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	// The committed index can be newer than this reader's snapshot. New
+	// addresses are cached by the same callback that advances the index.
+	if cached, ok := s.addrs[plain.Address().EncodeAddress()]; ok {
+		return cached, nil
+	}
+	// The common BIP86 case is a single lookup. A legacy output committed
+	// to a script and was indexed under its tweaked output key instead.
+	_, err = fetchAddress(ns, &s.scope, plain.Address().ScriptAddress())
+	if err == nil {
+		return plain, nil
+	}
+	if !IsError(err, ErrAddressNotFound) {
+		return nil, err
+	}
+	var last ManagedAddress
+	err = forEachAccountAddress(ns, &s.scope, account, func(row *dbChainAddressRow) error {
+		if row.branch == ExternalBranch && row.index == index {
+			var err error
+			last, err = s.chainAddressRowToManaged(ns, row)
+			return err
+		}
+		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	if last == nil {
+		return nil, managerError(ErrDatabase, "missing last external address", nil)
+	}
+	return last, nil
 }
 
 // NewAccount creates and returns a new account stored in the manager based on

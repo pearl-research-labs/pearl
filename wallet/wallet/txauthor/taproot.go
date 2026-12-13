@@ -14,10 +14,10 @@ import (
 	"github.com/pearl-research-labs/pearl/node/wire"
 )
 
-// TaprootSigner spends BIP86 outputs. Key returns a fresh key owned by the signer.
+// TaprootSigner uses a fresh internal key and the output's optional script root.
 type TaprootSigner struct {
 	Params *chaincfg.Params
-	Key    func(btcutil.Address) (*btcec.PrivateKey, error)
+	Key    func(btcutil.Address) (*btcec.PrivateKey, []byte, error)
 }
 
 func (TaprootSigner) WitnessSize() int {
@@ -34,10 +34,14 @@ func (s TaprootSigner) SignInput(tx *wire.MsgTx, hashes *txscript.TxSigHashes, i
 	if class != txscript.WitnessV1TaprootTy || len(addrs) != 1 {
 		return nil, errors.New("expected a Taproot output")
 	}
-	key, err := s.Key(addrs[0])
+	key, root, err := s.Key(addrs[0])
 	if err != nil {
 		return nil, err
 	}
 	defer key.Zero()
-	return txscript.TaprootWitnessSignature(tx, hashes, index, prev.Value, prev.PkScript, txscript.SigHashDefault, key)
+	sig, err := txscript.RawTxInTaprootSignature(tx, hashes, index, prev.Value, prev.PkScript, root, txscript.SigHashDefault, key)
+	if err != nil {
+		return nil, err
+	}
+	return wire.TxWitness{sig}, nil
 }

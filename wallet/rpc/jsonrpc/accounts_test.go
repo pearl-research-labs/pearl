@@ -109,7 +109,7 @@ func TestV115AccountRequests(t *testing.T) {
 			{method: "getbalance", params: []interface{}{"nosuch"}, wantErr: notFound},
 			{
 				method: "getaddressesbyaccount", params: []interface{}{"renamed"},
-				want: `["rprl1p6jhxj0uh0dqsm8lp4c26v32z8f7c7cuf8a5aum5rczwyag8vegcqcwka6d",` +
+				want: `["rprl1pq37p9k96uy407hmtnaqd66zruc62z9w49pyraf2cyq6pee6chfdsg6j0zt",` +
 					`"rprl1plsdx3rnq5e4c8nswkkyn6tmfy527exst670pem8rzlhy9ey8ug9q5htgvs"]`,
 			},
 			{method: "getaddressesbyaccount", params: []interface{}{"nosuch"}, wantErr: notFound},

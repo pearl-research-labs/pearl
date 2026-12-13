@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
-	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/require"
@@ -195,10 +194,8 @@ func TestStoredRowBytes(t *testing.T) {
 	})
 }
 
-// TestChainedAddressRowWithTrailingData checks that a chained address row whose raw data carries bytes after the
-// index, as earlier releases wrote an encrypted tapscript root there, still loads through every entry point that
-// reads address rows.
-func TestChainedAddressRowWithTrailingData(t *testing.T) {
+// An unreadable commitment must never become an unrelated BIP86 address.
+func TestCorruptStoredTapscriptRoot(t *testing.T) {
 	t.Parallel()
 
 	e := newBranchTestEnv(t, false)
@@ -219,40 +216,11 @@ func TestChainedAddressRowWithTrailingData(t *testing.T) {
 	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 
-		ma, err := e.sm.Address(ns, addr)
-		require.NoError(t, err)
-		require.Equal(t, addr.String(), ma.Address().String())
-		_, path := ma.DerivationInfo()
-		require.Equal(t, DerivationPath{
-			InternalAccount: DefaultAccountNum,
-			Account:         hdkeychain.HardenedKeyStart,
-			Branch:          ExternalBranch,
-			Index:           1,
-		}, path)
-
-		want := []string{e.wantAddr(ExternalBranch, 0).String(), addr.String()}
-		var gotAccount, gotActive []string
-		require.NoError(t, e.sm.ForEachAccountAddress(ns, DefaultAccountNum, func(ma ManagedAddress) error {
-			gotAccount = append(gotAccount, ma.Address().String())
-			return nil
-		}))
-		require.ElementsMatch(t, want, gotAccount)
-		require.NoError(t, e.sm.ForEachActiveAddress(ns, func(a btcutil.Address) error {
-			gotActive = append(gotActive, a.String())
-			return nil
-		}))
-		require.ElementsMatch(t, want, gotActive)
+		_, err := e.mgr.Address(ns, addr)
+		require.True(t, IsError(err, ErrCrypto), "%v", err)
 		return nil
 	})
 	require.NoError(t, err)
-
-	// The next address continues after the rewritten one.
-	require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
-		addrs, err := e.sm.NextExternalAddresses(ns, DefaultAccountNum, 1)
-		require.NoError(t, err)
-		require.Equal(t, e.wantAddr(ExternalBranch, 2).String(), addrs[0].Address().String())
-		return nil
-	}))
 }
 
 // entryPoint is a public entry point of the manager run against the database of a test environment. It runs in a

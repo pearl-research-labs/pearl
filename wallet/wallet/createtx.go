@@ -26,7 +26,7 @@ func (w *Wallet) inputCandidates(credits []wtxmgr.Credit) iter.Seq[txauthor.Inpu
 				Previous: wire.TxOut{Value: int64(c.Amount), PkScript: c.PkScript},
 			}
 			if txscript.IsPayToTaproot(c.PkScript) {
-				input.Signer = txauthor.TaprootSigner{Params: w.chainParams, Key: w.PrivKeyForAddress}
+				input.Signer = txauthor.TaprootSigner{Params: w.chainParams, Key: w.TaprootKey}
 			}
 			if !yield(input) {
 				return

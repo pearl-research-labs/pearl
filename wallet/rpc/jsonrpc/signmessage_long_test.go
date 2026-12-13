@@ -40,15 +40,15 @@ func TestMessageSignatureLength(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			signature, err := BIP322SignMessageSimple(privKey, addr, test.message)
+			signature, err := signOysterMessage(privKey, nil, addr, test.message)
 			require.NoError(t, err)
 			if test.want != "" {
 				require.Equal(t, test.want, signature)
 			}
-			valid, err := BIP322VerifyMessageSimple(addr, signature, test.message)
+			valid, err := verifyOysterMessage(addr, signature, test.message)
 			require.NoError(t, err)
 			require.True(t, valid)
-			valid, err = BIP322VerifyMessageSimple(addr, signature, test.message+"m")
+			valid, err = verifyOysterMessage(addr, signature, test.message+"m")
 			require.NoError(t, err)
 			require.False(t, valid)
 		})

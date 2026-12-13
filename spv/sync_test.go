@@ -226,13 +226,13 @@ func (s *secSource) add(privKey *btcec.PrivateKey) (btcutil.Address, error) {
 	return addr, nil
 }
 
-func (s *secSource) key(addr btcutil.Address) (*btcec.PrivateKey, error) {
+func (s *secSource) key(addr btcutil.Address) (*btcec.PrivateKey, []byte, error) {
 	key, ok := s.keys[addr.String()]
 	if !ok {
-		return nil, fmt.Errorf("no key for address %s", addr)
+		return nil, nil, fmt.Errorf("no key for address %s", addr)
 	}
 	copy := *key
-	return &copy, nil
+	return &copy, nil, nil
 }
 
 // GetScript returns the pkScript of an address created by add.
