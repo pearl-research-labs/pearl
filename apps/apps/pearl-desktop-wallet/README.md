@@ -2,6 +2,10 @@
 
 A modern, secure desktop wallet application for the Pearl blockchain network. Built with Electron, React, and TypeScript.
 
+To install a released build, use the one-line installers in the
+[root README](../../../README.md#install-the-desktop-wallet). The rest of this document covers building
+from source.
+
 ## Prerequisites
 
 - **Go** >= 1.26.1

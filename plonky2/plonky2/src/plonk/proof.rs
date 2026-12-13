@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::field::extension::Extendable;
 use crate::field::polynomial::PolynomialCoeffs;
-use crate::field::types::Field;
 use crate::fri::oracle::PolynomialBatch;
 use crate::fri::proof::{
     CompressedFriProof, FriChallenges, FriChallengesTarget, FriProof, FriProofTarget,
@@ -32,7 +31,9 @@ use crate::plonk::get_challenges::get_challenges;
 use crate::plonk::plonk_common::PlonkOracle;
 use crate::plonk::verifier::verify_with_challenges;
 use crate::util::serialization::{Buffer, IoError, IoResult, Read, Write};
-use crate::util::{evaluate_polynomials_at_points, lde_coset_point};
+use crate::util::{
+    evaluate_polynomials_at_ext_point, evaluate_polynomials_at_points, lde_coset_point,
+};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 #[serde(bound = "")]
@@ -555,15 +556,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
         constants_sigmas_polynomials: &[PolynomialCoeffs<F>],
         common_data: &CommonCircuitData<F, D>,
     ) {
-        let cs_evals: Vec<F::Extension> = constants_sigmas_polynomials
-            .par_iter()
-            .map(|p| {
-                // Embed coefficients as they are used, without allocating an extension polynomial.
-                p.coeffs.iter().rev().fold(F::Extension::ZERO, |acc, &c| {
-                    acc * zeta + F::Extension::from(c)
-                })
-            })
-            .collect();
+        let cs_evals = evaluate_polynomials_at_ext_point(constants_sigmas_polynomials, zeta);
         openings.constants = cs_evals[common_data.constants_range()].to_vec();
         openings.plonk_sigmas = cs_evals[common_data.sigmas_range()].to_vec();
     }

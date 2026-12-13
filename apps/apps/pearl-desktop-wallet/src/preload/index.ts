@@ -19,7 +19,6 @@ const windowIpc: Ipc<WindowApi> = {
   showMessageBox: options => ipcRenderer.invoke('show-message-box', options),
   showOpenDialog: options => ipcRenderer.invoke('show-open-dialog', options),
   showSaveDialog: options => ipcRenderer.invoke('show-save-dialog', options),
-  openExternal: url => ipcRenderer.invoke('open-external', url),
 };
 
 const walletIpc: Ipc<WalletBridgeApi> = {

@@ -219,26 +219,26 @@ pub struct MatmulColumnsView<T: Copy> {
 
     // ------------------------------------------------------------------------------------------
     // Consolidated jackpot policy (M13): E_CELL = e(M)+139 and E_GRID =
-    // max(e(Z)-13,e(M)-18)+157. For nonzero x, required range checks enforce:
+    // max(e(Z)-13,e(M)-19)+158. For nonzero x, required range checks enforce:
     // E_CELL >= e(x)+139 for every product and exact unrounded C+c in the cell;
-    // E_GRID >= E_CELL and E_GRID >= e(x)+144 for every product/local c in the window.
+    // E_GRID >= E_CELL and E_GRID >= e(x)+145 for every product/local c in the window.
     // Understatement is unsatisfiable; overstatement only adds skips.
     // ------------------------------------------------------------------------------------------
     /// M13: the lane product's `floor(log2 |product|) + 139` (0 for a zero product), served by
     /// the same PRODALIGN15 lookup as the term. One BYTES2 lookup per lane on
-    /// `(E_CELL - LANE_BINADES_i, E_GRID - LANE_BINADES_i - 5*CELL_NONZERO)` proves both
+    /// `(E_CELL - LANE_BINADES_i, E_GRID - LANE_BINADES_i - 6*CELL_NONZERO)` proves both
     /// bounds; nonzero binades are >= 121, so E_CELL = 0 implies an all-zero cell.
     pub lane_binades: [T; GROUP_WIDTH],
     /// M13: `e(M)+139`, constant across the cell. M covers every product and every exact,
     /// unrounded `C+c` after a live atom.
     pub e_cell: T,
     /// M13: `E_GRID`, constant across one at-most-four-atom window. It is at least E_CELL and
-    /// at least each product/local-c binade plus five.
+    /// at least each product/local-c binade plus six.
     pub e_grid: T,
 
     // ------------------------------------------------------------------------------------------
     // Consolidated jackpot census (M14-M16). Lane `u` of a nonzero grid is skippable iff
-    // `LAMBDA_A + LAMBDA_B < 128 * E_GRID + 45952`;
+    // `LAMBDA_A + LAMBDA_B < 128 * E_GRID + 45824`;
     // claiming non-skip costs a range-check certificate, so the census can only be overstated,
     // and XorFold's budget gate rejects totals above the allowance.
     // ------------------------------------------------------------------------------------------
@@ -252,7 +252,7 @@ pub struct MatmulColumnsView<T: Copy> {
     pub lambda_b: [T; GROUP_WIDTH],
     /// M15: the lane's skip verdict (boolean; 0 on padding rows and zero cells). One-sided:
     /// claiming *non-skip* costs the filtered RC16 certificate
-    /// `LAMBDA_A + LAMBDA_B - 128*E_GRID - 45952 in [0, 2^16)`
+    /// `LAMBDA_A + LAMBDA_B - 128*E_GRID - 45824 in [0, 2^16)`
     /// (filter `CELL_NONZERO * (1 - SKIP_FLAG)`), while claiming *skip* is free — the census
     /// can only be overstated. A true skip's key wraps far outside the range check.
     pub skip_flag: [T; GROUP_WIDTH],

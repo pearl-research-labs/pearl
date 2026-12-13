@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { Copy, CheckCircle2, ArrowUpRight, ArrowDownLeft, Lock, Key, Loader2 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useWalletStore } from '../store/walletStore';
@@ -22,10 +22,12 @@ export default function WalletDashboard() {
     bestPeerHeight,
     syncPhase,
     isBlockchainSynced,
+    clearWalletData,
   } = useWalletStore();
-  const { clearWalletData } = useWalletStore();
   const [copiedAddress, setCopiedAddress] = useState<string | null>(null);
   const [walletAddress] = useState<string>('');
+  const [isLocking, setIsLocking] = useState(false);
+  const lockingRef = useRef(false);
 
   const copyToClipboard = async (text: string) => {
     try {
@@ -38,14 +40,18 @@ export default function WalletDashboard() {
   };
 
   const handleLockWallet = async () => {
-    clearWalletData();
+    // Ref guard blocks rapid double-clicks before React disables the button on re-render.
+    if (lockingRef.current) {
+      return;
+    }
+    lockingRef.current = true;
+    setIsLocking(true);
 
     try {
-      // During birthday recovery the Go wallet holds a bolt write txn for the
-      // duration of the current 2000-block batch, which makes the polite
-      // `walletlock` RPC hang for up to a minute. Fall back to a force-stop
-      // (SIGKILL) so the UI stays responsive. bbolt commits are atomic at txn
-      // boundaries, so a mid-batch kill just replays the batch on next open.
+      // During birthday recovery the Go wallet holds a bolt write txn for the duration of the current 2000-block batch,
+      // which makes the polite `walletlock` RPC hang for up to a minute. Fall back to a force-stop, which kills the
+      // process after a short grace, so the UI stays responsive. bbolt commits are atomic at txn boundaries, so a
+      // mid-batch kill just replays the batch on next open.
       if (syncPhase === 'blocks') {
         await window.appBridge.wallet.forceLockWallet();
       } else {
@@ -55,6 +61,9 @@ export default function WalletDashboard() {
     } catch (err) {
       console.error('❌ Exception during wallet lock:', err);
     } finally {
+      // Clear store state after shutdown settles so SyncWallet does not treat the reset as an unsynced wallet and
+      // send extra RPC polls while the daemon is closing.
+      clearWalletData();
       // Always navigate — the Go process is either dead or actively dying.
       // Leaving the user on a blank dashboard would be worse than showing the
       // unlock screen while cleanup finishes in the background.
@@ -78,6 +87,11 @@ export default function WalletDashboard() {
       return `${days}d ago`;
     }
   };
+
+  const actionsDisabled = syncPhase === 'blocks' || isLocking;
+  const actionsDisabledTooltip = isLocking
+    ? undefined
+    : 'The wallet is scanning blocks for your transactions and can\u2019t send, receive, or change the password right now. This should finish in less than a minute.';
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-transparent">
@@ -158,46 +172,46 @@ export default function WalletDashboard() {
             DB, so RPCs stay responsive in those phases. Disable write actions only while
             `syncPhase === 'blocks'`.
           */}
-          {(() => {
-            const actionsBlocked = syncPhase === 'blocks';
-            const blockedTooltip =
-              'The wallet is scanning blocks for your transactions and can\u2019t send, receive, or change the password right now. This should finish in less than a minute.';
-            return (
-              <TooltipProvider delayDuration={200}>
-                <div className="grid w-full grid-cols-2 gap-3 sm:gap-4">
-                  <ActionTile
-                    onClick={() => navigate('/send')}
-                    icon={<ArrowUpRight className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
-                    label="Send"
-                    disabled={actionsBlocked}
-                    disabledTooltip={blockedTooltip}
-                  />
+          <TooltipProvider delayDuration={200}>
+            <div className="grid w-full grid-cols-2 gap-3 sm:gap-4">
+              <ActionTile
+                onClick={() => navigate('/send')}
+                icon={<ArrowUpRight className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
+                label="Send"
+                disabled={actionsDisabled}
+                disabledTooltip={actionsDisabledTooltip}
+              />
 
-                  <ActionTile
-                    onClick={() => navigate('/receive')}
-                    icon={<ArrowDownLeft className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
-                    label="Receive"
-                    disabled={actionsBlocked}
-                    disabledTooltip={blockedTooltip}
-                  />
+              <ActionTile
+                onClick={() => navigate('/receive')}
+                icon={<ArrowDownLeft className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
+                label="Receive"
+                disabled={actionsDisabled}
+                disabledTooltip={actionsDisabledTooltip}
+              />
 
-                  <ActionTile
-                    onClick={() => navigate('/change-password')}
-                    icon={<Key className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
-                    label="Password"
-                    disabled={actionsBlocked}
-                    disabledTooltip={blockedTooltip}
-                  />
+              <ActionTile
+                onClick={() => navigate('/change-password')}
+                icon={<Key className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
+                label="Password"
+                disabled={actionsDisabled}
+                disabledTooltip={actionsDisabledTooltip}
+              />
 
-                  <ActionTile
-                    onClick={handleLockWallet}
-                    icon={<Lock className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
-                    label="Lock"
-                  />
-                </div>
-              </TooltipProvider>
-            );
-          })()}
+              <ActionTile
+                onClick={handleLockWallet}
+                icon={
+                  isLocking ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-white sm:h-5 sm:w-5" />
+                  ) : (
+                    <Lock className="h-4 w-4 text-white sm:h-5 sm:w-5" />
+                  )
+                }
+                label={isLocking ? 'Locking...' : 'Lock'}
+                disabled={isLocking}
+              />
+            </div>
+          </TooltipProvider>
 
           {/* Activity Section */}
           <div className="w-full">
@@ -205,7 +219,8 @@ export default function WalletDashboard() {
               <h3 className="text-lg font-medium text-gray-900">Activity</h3>
               <button
                 onClick={() => navigate('/activity')}
-                className="text-brand-green hover:text-brand-green/80 text-sm transition-colors"
+                disabled={isLocking}
+                className="text-brand-green hover:text-brand-green/80 text-sm transition-colors disabled:pointer-events-none disabled:opacity-50"
               >
                 View All
               </button>

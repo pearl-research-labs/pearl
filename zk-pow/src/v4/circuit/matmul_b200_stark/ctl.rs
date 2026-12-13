@@ -230,7 +230,7 @@ pub fn matmul_b200_lut_lookups<F: Field>() -> Vec<LutLookup<F>> {
     }
 
     // ---- MB15: the per-lane non-skip certificates — the affine key
-    // LAMBDA_A_i + LAMBDA_B_i - 128*E_GRID - 45952 under the filter
+    // LAMBDA_A_i + LAMBDA_B_i - 128*E_GRID - 45824 under the filter
     // CELL_NONZERO * (1 - SKIP_FLAG_i). A true skip's key is negative and wraps far outside
     // [0, 2^16), forcing SKIP_FLAG_i = 1; zero cells and padding pin the flag to 0 and the
     // filter is off, so they pay no certificate. ----

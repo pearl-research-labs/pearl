@@ -1,29 +1,51 @@
 import fs from 'fs';
 import path from 'path';
+import { isValidFilename } from '../../utils/filename-utils.ts';
+import { assertPathContained } from './wallet-paths.ts';
 
 export const SETUP_FILE_NAME = 'wallet-setup.json';
+export const RPC_CONFIG_FILE_NAME = 'oyster-rpc.conf';
 
 const DATA_DIR_MODE = 0o700;
-const SETUP_FILE_MODE = 0o600;
+const SECRET_FILE_MODE = 0o600;
 
-const activeSetupFiles = new Set<string>();
-// Bumped on every rewrite of a path. A setup child's close handler captures
-// the generation it wrote and must not wipe a later rewrite of the same path.
-const setupFileGenerations = new Map<string, number>();
-// Paths a live setup child may still have open. Unlink can fail for these
-// (Windows); zeroing them publishes zeros to that reader.
-const openSetupFiles = new Set<string>();
+const activeSecretFiles = new Set<string>();
+// Bumped on every rewrite of a path so a prior child's close/exit handler cannot
+// wipe a newer file written by a retry or restart.
+const secretFileGenerations = new Map<string, number>();
+// Paths a live child may still have open. Unlink can fail on Windows; zeroing
+// them would publish zeros to that reader.
+const openSecretFiles = new Set<string>();
 
-export function setupFileGeneration(file: string): number {
-  return setupFileGenerations.get(file) ?? 0;
+function trackedFileGeneration(file: string): number {
+  return secretFileGenerations.get(file) ?? 0;
 }
 
-function advanceSetupFileGeneration(file: string): void {
-  setupFileGenerations.set(file, setupFileGeneration(file) + 1);
+function advanceTrackedFileGeneration(file: string): void {
+  secretFileGenerations.set(file, trackedFileGeneration(file) + 1);
+}
+
+export function setupFileGeneration(file: string): number {
+  return trackedFileGeneration(file);
+}
+
+export function rpcConfigFileGeneration(file: string): number {
+  return trackedFileGeneration(file);
 }
 
 export function setupFilePath(dataDir: string): string {
-  return path.join(dataDir, SETUP_FILE_NAME);
+  return assertPathContained(dataDir, path.join(dataDir, SETUP_FILE_NAME));
+}
+
+export function rpcConfigFilePath(dataDir: string): string {
+  return assertPathContained(dataDir, path.join(dataDir, RPC_CONFIG_FILE_NAME));
+}
+
+export function formatRpcConfig(rpcUser: string, rpcPassword: string): string {
+  if (/[\r\n\0]/.test(rpcUser) || /[\r\n\0]/.test(rpcPassword)) {
+    throw new Error('RPC credentials contain invalid control characters');
+  }
+  return `username=${rpcUser}\npassword=${rpcPassword}\n`;
 }
 
 export function ensureDataDir(dir: string): void {
@@ -56,36 +78,32 @@ function isMissing(file: string): boolean {
   }
 }
 
-export function writeSetupFile(dataDir: string, contents: string): string {
-  const file = setupFilePath(dataDir);
-  // Publish the new generation before replacing bytes. stopSetupChild can
-  // return while the previous child's close handler is still armed; once this
-  // generation is current that handler must not zero the file we write here.
-  advanceSetupFileGeneration(file);
-  activeSetupFiles.add(file);
-  const stillOpen = openSetupFiles.delete(file);
+function writeTrackedSecretFile(file: string, contents: string): string {
+  // Publish the new generation before replacing bytes so a prior child's armed
+  // close handler cannot zero the newly written file.
+  advanceTrackedFileGeneration(file);
+  activeSecretFiles.add(file);
+  const stillOpen = openSecretFiles.delete(file);
   if (stillOpen) {
-    // Child is still alive. Do not zero. Unlink detaches the name on POSIX
-    // without altering the inode the child is reading. If unlink fails, the
-    // exclusive-create fallback below overwrites a regular file in place.
+    // Child is still alive. Unlink detaches the name on POSIX without altering
+    // the inode the child is reading.
     try {
       fs.unlinkSync(file);
     } catch {
       // ignore
     }
   } else {
-    removeSetupFile(file);
+    removeTrackedSecretFile(file);
   }
   try {
     try {
-      fs.writeFileSync(file, contents, { mode: SETUP_FILE_MODE, flag: 'wx' });
+      fs.writeFileSync(file, contents, { mode: SECRET_FILE_MODE, flag: 'wx' });
     } catch (error) {
       if (!isErrno(error, 'EEXIST')) {
         throw error;
       }
       // Unlink can fail while another handle still has the file open (Windows).
-      // Replace a regular file in place. Never write through a symlink: wx
-      // already refused, and O_NOFOLLOW keeps the fallback from following one.
+      // Replace a regular file in place without ever following a symlink.
       const stat = fs.lstatSync(file);
       if (stat.isSymbolicLink() || !stat.isFile()) {
         throw error;
@@ -94,7 +112,7 @@ export function writeSetupFile(dataDir: string, contents: string): string {
       try {
         fs.writeFileSync(fd, contents);
         try {
-          fs.fchmodSync(fd, SETUP_FILE_MODE);
+          fs.fchmodSync(fd, SECRET_FILE_MODE);
         } catch {
           // ignore
         }
@@ -105,31 +123,29 @@ export function writeSetupFile(dataDir: string, contents: string): string {
     }
   } catch (error) {
     if (isMissing(file)) {
-      activeSetupFiles.delete(file);
+      activeSecretFiles.delete(file);
     } else {
-      activeSetupFiles.add(file);
+      activeSecretFiles.add(file);
       if (stillOpen) {
-        openSetupFiles.add(file);
+        openSecretFiles.add(file);
       }
     }
     throw error;
   }
-  activeSetupFiles.add(file);
+  activeSecretFiles.add(file);
   return file;
 }
 
-export function untrackSetupFile(file: string): void {
-  activeSetupFiles.delete(file);
-  // Give-up left the setup child alive. The next rewrite must not zero a
-  // file that child may still be reading.
-  openSetupFiles.add(file);
+function untrackTrackedSecretFile(file: string): void {
+  activeSecretFiles.delete(file);
+  openSecretFiles.add(file);
 }
 
-export function removeSetupFile(file: string, generation?: number): void {
-  if (generation !== undefined && setupFileGenerations.get(file) !== generation) {
+function removeTrackedSecretFile(file: string, generation?: number): void {
+  if (generation !== undefined && secretFileGenerations.get(file) !== generation) {
     return;
   }
-  openSetupFiles.delete(file);
+  openSecretFiles.delete(file);
 
   let stat: fs.Stats;
   try {
@@ -137,7 +153,7 @@ export function removeSetupFile(file: string, generation?: number): void {
   } catch (error) {
     // Quit retries tracked paths. ENOENT has nothing left to retry.
     if (isErrno(error, 'ENOENT')) {
-      activeSetupFiles.delete(file);
+      activeSecretFiles.delete(file);
     }
     return;
   }
@@ -159,15 +175,39 @@ export function removeSetupFile(file: string, generation?: number): void {
 
   try {
     fs.unlinkSync(file);
-    activeSetupFiles.delete(file);
+    activeSecretFiles.delete(file);
   } catch {
     // Leave the path tracked so quit cleanup can retry a locked leftover.
   }
 }
 
+export function writeSetupFile(dataDir: string, contents: string): string {
+  return writeTrackedSecretFile(setupFilePath(dataDir), contents);
+}
+
+export function untrackSetupFile(file: string): void {
+  untrackTrackedSecretFile(file);
+}
+
+export function removeSetupFile(file: string, generation?: number): void {
+  removeTrackedSecretFile(file, generation);
+}
+
+export function writeRpcConfigFile(dataDir: string, rpcUser: string, rpcPassword: string): string {
+  return writeTrackedSecretFile(rpcConfigFilePath(dataDir), formatRpcConfig(rpcUser, rpcPassword));
+}
+
+export function untrackRpcConfigFile(file: string): void {
+  untrackTrackedSecretFile(file);
+}
+
+export function removeRpcConfigFile(file: string, generation?: number): void {
+  removeTrackedSecretFile(file, generation);
+}
+
 export function removeActiveSetupFiles(): void {
-  for (const file of Array.from(activeSetupFiles)) {
-    removeSetupFile(file);
+  for (const file of Array.from(activeSecretFiles)) {
+    removeTrackedSecretFile(file);
   }
 }
 
@@ -179,8 +219,16 @@ export function removeStaleSetupFiles(baseWalletDir: string): void {
     return;
   }
   for (const entry of entries) {
-    if (entry.isDirectory()) {
-      removeSetupFile(setupFilePath(path.join(baseWalletDir, entry.name)));
+    if (!entry.isDirectory() || !isValidFilename(entry.name)) {
+      continue;
     }
+    let entryDir: string;
+    try {
+      entryDir = assertPathContained(baseWalletDir, path.join(baseWalletDir, entry.name));
+    } catch {
+      continue;
+    }
+    removeSetupFile(setupFilePath(entryDir));
+    removeRpcConfigFile(rpcConfigFilePath(entryDir));
   }
 }
