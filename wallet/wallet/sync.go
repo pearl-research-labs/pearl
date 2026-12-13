@@ -11,7 +11,6 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
@@ -145,17 +144,9 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		return err
 	}
 
-	outpoints := make(map[wire.OutPoint]btcutil.Address, len(unspent))
+	outpoints := make(map[wire.OutPoint][]byte, len(unspent))
 	for _, output := range unspent {
-		_, outputAddrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript, w.chainParams)
-		if err != nil {
-			return err
-		}
-
-		if len(outputAddrs) != 1 {
-			return fmt.Errorf("expected one address for watched output %v", output.OutPoint)
-		}
-		outpoints[output.OutPoint] = outputAddrs[0]
+		outpoints[output.OutPoint] = output.PkScript
 	}
 
 	// The rescan starts at the manager's sync tip. The RescanProgress and RescanFinished notifications it produces

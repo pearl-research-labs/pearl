@@ -61,7 +61,7 @@ func (c *staleTipChainClient) FilterBlocks(req *chain.FilterBlocksRequest) (*cha
 }
 
 func (c *staleTipChainClient) Rescan(start *chainhash.Hash, _ []btcutil.Address,
-	_ map[wire.OutPoint]btcutil.Address) error {
+	_ map[wire.OutPoint][]byte) error {
 
 	c.rescanStart = *start
 	return nil

@@ -11,7 +11,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
-	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
@@ -270,7 +269,7 @@ func (s *NeutrinoClient) pollCFilter(hash *chainhash.Hash) (*gcs.Filter, error) 
 
 // Rescan starts a scan for the given addresses and outpoints.
 func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Address,
-	outPoints map[wire.OutPoint]btcutil.Address) error {
+	outPoints map[wire.OutPoint][]byte) error {
 
 	// Obtain and hold the rescan mutex lock for the duration of the call.
 	s.rescanMtx.Lock()
@@ -326,15 +325,10 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	caughtUp := header.BlockHash() == *startHash
 
 	inputsToWatch := make([]neutrino.InputWithScript, 0, len(outPoints))
-	for op, addr := range outPoints {
-		addrScript, err := txscript.PayToAddrScript(addr)
-		if err != nil {
-			return err
-		}
-
+	for op, script := range outPoints {
 		inputsToWatch = append(inputsToWatch, neutrino.InputWithScript{
 			OutPoint: op,
-			PkScript: addrScript,
+			PkScript: script,
 		})
 	}
 

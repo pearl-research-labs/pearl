@@ -33,7 +33,7 @@ type Interface interface {
 	IsCurrent() bool
 	FilterBlocks(*FilterBlocksRequest) (*FilterBlocksResponse, error)
 	SendRawTransaction(*wire.MsgTx) (*chainhash.Hash, error)
-	Rescan(*chainhash.Hash, []btcutil.Address, map[wire.OutPoint]btcutil.Address) error
+	Rescan(*chainhash.Hash, []btcutil.Address, map[wire.OutPoint][]byte) error
 	NotifyReceived([]btcutil.Address) error
 	Notifications() <-chan interface{}
 	SyncProgress() (*SyncProgress, error)

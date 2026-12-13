@@ -67,7 +67,7 @@ func (m *mockChainClient) SendRawTransaction(*wire.MsgTx) (
 }
 
 func (m *mockChainClient) Rescan(*chainhash.Hash, []btcutil.Address,
-	map[wire.OutPoint]btcutil.Address) error {
+	map[wire.OutPoint][]byte) error {
 	return nil
 }
 

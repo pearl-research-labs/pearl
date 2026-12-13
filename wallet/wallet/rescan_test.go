@@ -146,7 +146,7 @@ func rescanTestStamp(params *chaincfg.Params, height int32) waddrmgr.BlockStamp 
 type rescanCall struct {
 	start     chainhash.Hash
 	addrs     []btcutil.Address
-	outpoints map[wire.OutPoint]btcutil.Address
+	outpoints map[wire.OutPoint][]byte
 }
 
 // rescanChainClient is the plain mock backend extended with a fixed chain, a notification channel the test drives,
@@ -233,7 +233,7 @@ func (c *rescanChainClient) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHea
 }
 
 func (c *rescanChainClient) Rescan(start *chainhash.Hash, addrs []btcutil.Address,
-	outpoints map[wire.OutPoint]btcutil.Address) error {
+	outpoints map[wire.OutPoint][]byte) error {
 
 	c.record("rescan start")
 	c.rescans <- rescanCall{start: *start, addrs: addrs, outpoints: outpoints}
@@ -476,7 +476,9 @@ func TestSyncWithChainRescanRequest(t *testing.T) {
 
 	require.Len(t, call.outpoints, 1)
 	require.Contains(t, call.outpoints, w.fundingOp)
-	assert.Equal(t, w.fundingAddr.EncodeAddress(), call.outpoints[w.fundingOp].EncodeAddress())
+	script, err := txscript.PayToAddrScript(w.fundingAddr)
+	require.NoError(t, err)
+	assert.Equal(t, script, call.outpoints[w.fundingOp])
 
 	// The request returned before syncWithChain did.
 	assert.Equal(t, "rescan return", c.eventLog()[len(c.eventLog())-1])
