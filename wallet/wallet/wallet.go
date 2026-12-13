@@ -14,7 +14,6 @@ import (
 	"slices"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
@@ -102,8 +101,6 @@ type Wallet struct {
 	lockedOutpoints    map[wire.OutPoint]struct{}
 	lockedOutpointsMtx sync.Mutex
 
-	recovering atomic.Value
-
 	// recoveryWindow is the recovery look-ahead, the constant of the same name.  Tests set it to 0 to sync without
 	// recovery.
 	recoveryWindow uint32
@@ -125,31 +122,27 @@ type Wallet struct {
 	chainParams *chaincfg.Params
 	wg          sync.WaitGroup
 
-	started bool
-	quit    chan struct{}
-	quitMu  sync.Mutex
+	// Serialize restarts without holding quitMu while waiting for the
+	// previous notification handler to observe shutdown.
+	lifecycleMu sync.Mutex
+	quit        chan struct{}
+	quitMu      sync.Mutex
 
 	// syncRetryInterval is the amount of time to wait between re-tries on
 	// errors during initial sync.
 	syncRetryInterval time.Duration
 }
 
-// Start starts the goroutines necessary to manage a wallet.
+// Start makes a stopped wallet available for a new chain connection.
 func (w *Wallet) Start() {
-	w.quitMu.Lock()
-	select {
-	case <-w.quit:
-		// Restart the wallet goroutines after shutdown finishes.
-		w.WaitForShutdown()
-		w.quit = make(chan struct{})
-	default:
-		// Ignore when the wallet is still running.
-		if w.started {
-			w.quitMu.Unlock()
-			return
-		}
-		w.started = true
+	w.lifecycleMu.Lock()
+	defer w.lifecycleMu.Unlock()
+	if !w.ShuttingDown() {
+		return
 	}
+	w.WaitForShutdown()
+	w.quitMu.Lock()
+	w.quit = make(chan struct{})
 	w.quitMu.Unlock()
 }
 
@@ -254,7 +247,8 @@ func (w *Wallet) quitChan() <-chan struct{} {
 
 // Stop signals all wallet goroutines to shutdown and locks the wallet.
 func (w *Wallet) Stop() {
-	recoveryDone := w.endRecovery()
+	w.lifecycleMu.Lock()
+	defer w.lifecycleMu.Unlock()
 
 	// Close quit under quitMu, so that SynchronizeRPC either counts its handler in wg first or sees quit closed.
 	w.quitMu.Lock()
@@ -270,15 +264,16 @@ func (w *Wallet) Stop() {
 
 	if stopping {
 		w.chainClientLock.Lock()
-		if w.chainClient != nil {
-			w.chainClient.Stop()
-			w.chainClient = nil
-		}
+		client := w.chainClient
+		w.chainClient = nil
 		w.chainClientLock.Unlock()
+		if client != nil {
+			// Interrupt any recovery RPC. WaitForShutdown joins the
+			// notification handler that runs recovery.
+			client.Stop()
+		}
 	}
 
-	// Recovery may be waiting for an RPC that only client.Stop unblocks.
-	<-recoveryDone
 	w.SetChainSynced(false)
 
 	// Lock the wallet once a transaction creation in progress has finished, and cancel any relock timeout. Unlock
@@ -305,11 +300,9 @@ func (w *Wallet) ShuttingDown() bool {
 
 // WaitForShutdown blocks until all wallet goroutines have finished executing.
 func (w *Wallet) WaitForShutdown() {
-	w.chainClientLock.Lock()
-	if w.chainClient != nil {
-		w.chainClient.WaitForShutdown()
+	if client := w.ChainClient(); client != nil {
+		client.WaitForShutdown()
 	}
-	w.chainClientLock.Unlock()
 	w.wg.Wait()
 }
 
@@ -335,12 +328,10 @@ func (w *Wallet) SetChainSynced(synced bool) {
 	w.chainClientSyncMtx.Unlock()
 }
 
-// activeData returns the currently-active receiving addresses and all unspent
-// outputs.  This is primarely intended to provide the parameters for a
-// rescan request.
-func (w *Wallet) activeData(dbtx walletdb.ReadWriteTx) ([]btcutil.Address, []wtxmgr.Credit, error) {
+// activeData returns the addresses and outputs to watch during a rescan.
+func (w *Wallet) activeData(dbtx walletdb.ReadTx) ([]btcutil.Address, []wtxmgr.Credit, error) {
 	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
-	txmgrNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
+	txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
 
 	var addrs []btcutil.Address
 	err := w.Manager.ForEachActiveAddress(
@@ -467,7 +458,7 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		addrs   []btcutil.Address
 		unspent []wtxmgr.Credit
 	)
-	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
+	err = walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
 		addrs, unspent, err = w.activeData(dbtx)
 		return err
 	})
@@ -482,6 +473,9 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 			return err
 		}
 
+		if len(outputAddrs) != 1 {
+			return fmt.Errorf("expected one address for watched output %v", output.OutPoint)
+		}
 		outpoints[output.OutPoint] = outputAddrs[0]
 	}
 
@@ -768,15 +762,6 @@ func locateBirthdayBlock(chainClient chainConn, birthday time.Time) (*waddrmgr.B
 	return birthdayBlock, nil
 }
 
-// recoverySyncer is used to synchronize wallet and address manager locking
-// with the end of recovery. (*Wallet).recovery will store a recoverySyncer
-// when invoked, and will close the done chan upon exit. Setting the quit flag
-// will cause recovery to end after the current batch of blocks.
-type recoverySyncer struct {
-	done chan struct{}
-	quit uint32 // atomic
-}
-
 // createTx creates a new signed transaction spending unspent BIP0086 outputs of the given account with at least
 // minconf confirmations to the given outputs. Inputs are selected largest first, and change to a new BIP0086 internal
 // address of the account and a fee at satPerKb are included as needed. All transaction creation through this function
@@ -814,23 +799,6 @@ func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32, 
 		}
 	}
 	return tx, nil
-}
-
-// endRecovery tells (*Wallet).recovery to stop, if running, and returns a
-// channel that will be closed when the recovery routine exits.
-func (w *Wallet) endRecovery() <-chan struct{} {
-	if recoverySyncI := w.recovering.Load(); recoverySyncI != nil {
-		recoverySync := recoverySyncI.(*recoverySyncer)
-
-		// If recovery is still running, it will end early with an error
-		// once we set the quit flag.
-		atomic.StoreUint32(&recoverySync.quit, 1)
-
-		return recoverySync.done
-	}
-	c := make(chan struct{})
-	close(c)
-	return c
 }
 
 // Unlock unlocks the wallet's address manager and relocks it after timeout has expired. A timeout of 0 keeps the
@@ -904,10 +872,8 @@ func (w *Wallet) cancelRelock() {
 func (w *Wallet) lockManager() {
 	w.cancelRelock()
 
-	// We can't lock the manager if recovery is active because we use
-	// cryptoKeyPriv in recovery.
-	<-w.endRecovery()
-
+	// Recovery derives addresses from account public keys and continues
+	// while locked. Never wait for the network to clear private keys.
 	err := w.Manager.Lock()
 	if err != nil && !waddrmgr.IsError(err, waddrmgr.ErrLocked) {
 		log.Errorf("Could not lock wallet: %v", err)

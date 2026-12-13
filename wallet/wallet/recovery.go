@@ -3,7 +3,6 @@ package wallet
 import (
 	"errors"
 	"fmt"
-	"sync/atomic"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
@@ -156,11 +155,10 @@ type recoveredTx struct {
 
 // filterBatch performs all network reads outside the wallet's write
 // transaction. The scan is discarded on any failure and rebuilt on retry.
-func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks []wtxmgr.BlockMeta,
-	syncer *recoverySyncer) ([]recoveredTx, error) {
+func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
 	var found []recoveredTx
 	for len(blocks) > 0 {
-		if atomic.LoadUint32(&syncer.quit) != 0 {
+		if w.ShuttingDown() {
 			return nil, ErrWalletShuttingDown
 		}
 		scan.request.Blocks = blocks
@@ -229,10 +227,6 @@ func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrm
 // recovery discovers payments through the backend's current tip. The live
 // rescan then starts at the last atomically committed batch.
 func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp) error {
-	syncer := &recoverySyncer{done: make(chan struct{})}
-	w.recovering.Store(syncer)
-	defer close(syncer.done)
-
 	_, best, err := client.GetBestBlock()
 	if err != nil {
 		return err
@@ -251,7 +245,7 @@ func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp)
 	stamps := make([]waddrmgr.BlockStamp, 0, recoveryBatchSize)
 	blocks := make([]wtxmgr.BlockMeta, 0, recoveryBatchSize)
 	for prev.Height < best {
-		if atomic.LoadUint32(&syncer.quit) != 0 || w.ShuttingDown() {
+		if w.ShuttingDown() {
 			return ErrWalletShuttingDown
 		}
 		stamp, err := nextBlock(client, prev)
@@ -268,7 +262,7 @@ func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp)
 		if len(stamps) < recoveryBatchSize && stamp.Height < best {
 			continue
 		}
-		found, err := scan.filterBatch(w, client, blocks, syncer)
+		found, err := scan.filterBatch(w, client, blocks)
 		if err != nil {
 			return err
 		}

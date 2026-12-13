@@ -736,6 +736,16 @@ func TestStopInterruptsRecoveryRPC(t *testing.T) {
 	w.SynchronizeRPC(c)
 	c.notify(t, chain.ClientConnected{})
 	receive(t, c.entered, "backend request")
+	// A timed unlock must be able to expire while a backend request is
+	// stalled. Only stopping the wallet needs to interrupt recovery.
+	locked := make(chan struct{})
+	go func() { w.Lock(); close(locked) }()
+	select {
+	case <-locked:
+		require.True(t, w.Locked())
+	case <-time.After(time.Second):
+		t.Error("wallet lock waited for a recovery RPC")
+	}
 	stopped := make(chan struct{})
 	go func() { w.Stop(); close(stopped) }()
 	select {

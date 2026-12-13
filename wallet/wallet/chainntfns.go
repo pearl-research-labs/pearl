@@ -79,9 +79,6 @@ func (w *Wallet) handleChainNotifications() {
 				// we actually need to re-try.
 				retryDelay = w.syncRetryInterval
 
-				// Sync may be interrupted by actions such as
-				// locking the wallet. Try again after waiting a
-				// bit.
 				err = w.syncWithChain(birthdayBlock)
 				if err != nil {
 					if w.ShuttingDown() {

@@ -78,6 +78,8 @@ func recoverBlock(t *testing.T, w *Wallet, txs []*wire.MsgTx) {
 		if call > 0 {
 			return nil, nil
 		}
+		// Locking during the scan must not abort public address discovery.
+		w.Lock()
 		require.True(t, req.Matches(txs[0]))
 		return &chain.FilterBlocksResponse{Block: &wire.MsgBlock{Transactions: txs}}, nil
 	}
