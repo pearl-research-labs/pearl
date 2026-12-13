@@ -79,11 +79,11 @@ Stop Oyster before copying the wallet directory. Back up the database and
 seed separately and keep the passphrases safe. Before retiring an older
 wallet, compare a known receive address and the balance after syncing.
 
-- An existing `wallet.db` preserves named accounts, pending payments and
-  the script commitments on older Taproot addresses. Oyster reads those
-  commitments when scanning and spending. Restoring a seed alone cannot
-  reproduce the commitments. See the [instructions for imported
-  keys](docs/user/json-rpc.md#coins-and-sending) if you used `importprivkey`.
+- Seed recovery derives standard BIP86 addresses. It skips the experimental
+  `pq=true` addresses offered by earlier releases. An existing `wallet.db`
+  retains recorded addresses, named accounts and pending payments.
+- See the [instructions for imported keys](docs/user/json-rpc.md#coins-and-sending)
+  if you used `importprivkey`.
 - With `--createfromfile`, omit `Seed` to generate a new wallet. An empty
   or null seed now fails so an incomplete restore cannot generate new keys.
 - A seed restore starts with the default account. Oyster scans from genesis

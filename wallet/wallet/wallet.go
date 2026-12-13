@@ -1024,9 +1024,8 @@ func (w *Wallet) CalculateAccountBalance(account uint32, confirms int32) (btcuti
 	return balance, err
 }
 
-// CurrentAddress gets the most recently requested payment address of an account. If the address has already been
-// used (there is at least one transaction spending to it in the blockchain or pearld mempool), the next chained
-// address is returned.
+// CurrentAddress reuses the last external address if it is an unused
+// BIP86 address. Otherwise it issues and watches a new address.
 func (w *Wallet) CurrentAddress(account uint32) (btcutil.Address, error) {
 	chainClient, err := w.requireChainClient()
 	if err != nil {
@@ -1065,8 +1064,6 @@ func (w *Wallet) CurrentAddress(account uint32) (btcutil.Address, error) {
 
 		maddr, err := manager.LastExternalAddress(addrmgrNs, account)
 		if err != nil {
-			// If no address exists yet, create the first external
-			// address.
 			if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
 				return create()
 			}

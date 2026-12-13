@@ -854,14 +854,8 @@ func (s *ScopedKeyManager) ExtendInternalAddresses(ns walletdb.ReadWriteBucket,
 	return s.extendAddresses(ns, account, lastIndex, true)
 }
 
-// LastExternalAddress returns the external address of the account at the index before the branch's cached next index:
-// the last one NextExternalAddresses or ExtendExternalAddresses created in a transaction that has committed. The
-// address is derived from the account public key on each call. ErrAddressNotFound is returned if the account has no
-// external address yet.
-//
-// This function will return an error if the provided account number is greater
-// than the MaxAccountNum constant or there is no account information for the
-// passed account.  Any other errors returned are generally unexpected.
+// LastExternalAddress returns the BIP86 address at the last committed
+// external index, or ErrAddressNotFound if no such address was issued.
 func (s *ScopedKeyManager) LastExternalAddress(ns walletdb.ReadBucket,
 	account uint32) (ManagedAddress, error) {
 
@@ -905,31 +899,12 @@ func (s *ScopedKeyManager) LastExternalAddress(ns walletdb.ReadBucket,
 	if cached, ok := s.addrs[plain.Address().EncodeAddress()]; ok {
 		return cached, nil
 	}
-	// The common BIP86 case is a single lookup. A legacy output committed
-	// to a script and was indexed under its tweaked output key instead.
-	_, err = fetchAddress(ns, &s.scope, plain.Address().ScriptAddress())
-	if err == nil {
-		return plain, nil
-	}
-	if !IsError(err, ErrAddressNotFound) {
+	// Verify that this BIP86 address was issued. An older wallet may
+	// have recorded a different output at this index.
+	if _, err := fetchAddress(ns, &s.scope, plain.Address().ScriptAddress()); err != nil {
 		return nil, err
 	}
-	var last ManagedAddress
-	err = forEachAccountAddress(ns, &s.scope, account, func(row *dbChainAddressRow) error {
-		if row.branch == ExternalBranch && row.index == index {
-			var err error
-			last, err = s.chainAddressRowToManaged(ns, row)
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if last == nil {
-		return nil, managerError(ErrDatabase, "missing last external address", nil)
-	}
-	return last, nil
+	return plain, nil
 }
 
 // NewAccount creates and returns a new account stored in the manager based on

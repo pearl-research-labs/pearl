@@ -56,8 +56,8 @@ func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 		}
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		manager := w.Manager.ScopedKeyManager()
-		// Existing addresses may commit to a stored script. Deriving their
-		// plain BIP86 keys again would watch different outputs.
+		// Watch recorded outputs as they are. Only derive the lookahead
+		// beyond each branch's stored addresses.
 		for _, addr := range addresses {
 			script, err := txscript.PayToAddrScript(addr)
 			if err != nil {
