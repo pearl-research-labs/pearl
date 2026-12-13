@@ -67,8 +67,8 @@ func TestSPVChainServiceStoppedAtShutdown(t *testing.T) {
 	cs := w.ChainClient().(*chain.NeutrinoClient).CS.(*neutrino.ChainService)
 	require.True(t, chainServiceRunning(t, cs))
 	unloadWallet(loader)
+	assert.False(t, chainServiceRunning(t, cs), "SPV must stop before wallet workers are joined")
 	stop()
-	assert.False(t, chainServiceRunning(t, cs))
 	requireSPVDBClosed(t, netDir)
 }
 

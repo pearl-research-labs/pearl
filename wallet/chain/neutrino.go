@@ -113,8 +113,8 @@ func (s *NeutrinoClient) Start(ctx context.Context) error {
 // not take rescanMtx here: the blocked Update holds it.
 func (s *NeutrinoClient) Stop() {
 	s.clientMtx.Lock()
-	defer s.clientMtx.Unlock()
 	if !s.started {
+		s.clientMtx.Unlock()
 		return
 	}
 	close(s.quit)
@@ -126,6 +126,14 @@ func (s *NeutrinoClient) Stop() {
 			close(s.rescanQuit)
 		}
 		s.scanning = false
+	}
+	s.clientMtx.Unlock()
+
+	// Recovery and rescan can both be blocked on an offline filter or
+	// block request. Stop the service before joining either caller. Its
+	// database stays open until the wallet has finished shutting down.
+	if err := s.CS.Stop(); err != nil {
+		log.Errorf("Unable to stop SPV service: %v", err)
 	}
 }
 

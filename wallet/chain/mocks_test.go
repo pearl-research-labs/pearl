@@ -65,6 +65,8 @@ func (m *mockChainService) Start(_ context.Context) error {
 	return nil
 }
 
+func (m *mockChainService) Stop() error { return nil }
+
 func (m *mockChainService) BestBlock() (*headerfs.BlockStamp, error) {
 	return testBestBlock, nil
 }

@@ -155,9 +155,8 @@ func startChain(w *wallet.Wallet, netDir string) (func(), error) {
 }
 
 // newSPVChainClient opens neutrino.db in netDir and creates the SPV chain service on it.  It returns a chain client
-// for the service and the function that stops the service and then closes the database, to be called once the
-// started client has shut down and the wallet no longer uses it.  On an error it has logged the error and closed
-// the database again.
+// and a cleanup function. The client stops the service to unblock outstanding requests. Cleanup also stops it
+// if startup failed, then closes the database after the wallet workers are done.
 func newSPVChainClient(netDir string) (*chain.NeutrinoClient, func(), error) {
 	spvdb, err := walletdb.Create("bdb", filepath.Join(netDir, "neutrino.db"), true, cfg.DBTimeout, false)
 	if err != nil {
