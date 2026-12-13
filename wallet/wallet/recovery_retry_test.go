@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
@@ -62,20 +63,30 @@ func (c *filterScriptChainClient) FilterBlocks(req *chain.FilterBlocksRequest) (
 
 func TestRecoveryFollowsAdvancingTip(t *testing.T) {
 	w := testWallet(t)
+	w.recoveryWindow = 3
 	tip := w.SyncedTo()
+	var issued btcutil.Address
 	client := &filterScriptChainClient{prev: tip.Hash, tip: tip.Height + 1}
 	client.filter = func(call int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
 		require.Len(t, req.Blocks, 1)
 		require.Equal(t, client.tip, req.Blocks[0].Height)
 		require.NotEmpty(t, req.Scripts)
 		if call == 0 {
+			account, err := w.NextAccount("during recovery")
+			require.NoError(t, err)
+			issued, err = w.CurrentAddress(account)
+			require.NoError(t, err)
 			client.tip++
+			return nil, nil
 		}
-		return nil, nil
+		return recoveryPayment(t, req, issued), nil
 	}
 	require.NoError(t, w.recovery(client, &tip))
 	require.Equal(t, 2, client.calls)
 	require.Equal(t, client.tip, w.SyncedTo().Height)
+	balance, err := w.CalculateAccountBalance(1, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 100_000, balance)
 }
 
 // TestRecoveryRetryAfterFailedBatch runs a recovery whose batch finds an external address and then fails, then runs

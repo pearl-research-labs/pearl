@@ -222,14 +222,27 @@ func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrm
 // recovery discovers payments through the backend's current tip. The live
 // rescan then starts at the last atomically committed batch.
 func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp) error {
-	_, best, err := client.GetBestBlock()
-	if err != nil {
-		return err
+	for {
+		_, best, err := client.GetBestBlock()
+		if err != nil {
+			return err
+		}
+		prev := w.Manager.SyncedTo()
+		switch {
+		case prev.Height == best:
+			return nil
+		case prev.Height > best:
+			return wtxmgr.ErrBlockReplaced
+		}
+		if err := w.recoverThrough(client, birthday.Height, prev, best); err != nil {
+			return err
+		}
 	}
-	prev := w.Manager.SyncedTo()
-	if prev.Height >= best {
-		return nil
-	}
+}
+
+// Fix the target before reading the account and address set. If the tip
+// advances during recovery, the next pass includes newly issued addresses.
+func (w *Wallet) recoverThrough(client chain.Interface, birthday int32, prev waddrmgr.BlockStamp, best int32) error {
 	scan, err := w.newRecoveryScan()
 	if err != nil {
 		return err
@@ -249,7 +262,7 @@ func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp)
 		}
 		prev = stamp
 		stamps = append(stamps, stamp)
-		if stamp.Height >= birthday.Height {
+		if stamp.Height >= birthday {
 			blocks = append(blocks, wtxmgr.BlockMeta{
 				Block: wtxmgr.Block{Hash: stamp.Hash, Height: stamp.Height}, Time: stamp.Timestamp,
 			})
@@ -274,17 +287,6 @@ func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp)
 		}
 		log.Infof("Recovered blocks %d-%d", stamps[0].Height, stamp.Height)
 		stamps, blocks = stamps[:0], blocks[:0]
-		// Keep the same account lookahead through blocks mined during
-		// discovery. The live scan only watches stored addresses.
-		if prev.Height == best {
-			_, best, err = client.GetBestBlock()
-			if err != nil {
-				return err
-			}
-			if best < prev.Height {
-				return wtxmgr.ErrBlockReplaced
-			}
-		}
 	}
 	return nil
 }
