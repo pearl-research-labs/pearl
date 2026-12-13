@@ -47,14 +47,14 @@ func syncStatus(p *chain.SyncProgress, tip waddrmgr.BlockStamp, recovered bool) 
 		status.SendUnavailable = "peer must serve full blocks, witness data and compact filters"
 	case p.Connections == 0:
 		status.SendUnavailable = "no connected peers"
-	case !p.Current || p.HeaderHeight != p.FilterHeaderHeight || p.BestPeerHeight > p.HeaderHeight:
+	case !p.Current || p.HeaderHeight != p.FilterHeaderHeight || p.BestPeerHeight != p.HeaderHeight:
 		status.SendUnavailable = "synchronizing block and filter headers"
 	case !recovered || tip.Height != p.HeaderHeight || tip.Hash != p.TipHash:
 		status.SendUnavailable = "synchronizing wallet history"
 	default:
 		status.Synced = true
 		if p.RelayPeers == 0 {
-			status.SendUnavailable = "no connected peer accepts transaction relay"
+			status.SendUnavailable = "no peer at the current tip accepts transaction relay"
 		}
 	}
 	return status

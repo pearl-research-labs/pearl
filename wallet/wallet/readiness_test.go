@@ -22,7 +22,9 @@ func TestSendReadiness(t *testing.T) {
 	p = readyAt(tip.Height, tip.Hash)
 	p.BestPeerHeight++
 	require.False(t, syncStatus(p, tip, true).Synced)
-	p.BestPeerHeight--
+	p.BestPeerHeight -= 2
+	require.False(t, syncStatus(p, tip, true).Synced)
+	p.BestPeerHeight++
 	p.FilterHeaderHeight--
 	require.False(t, syncStatus(p, tip, true).Synced)
 	p.FilterHeaderHeight++
