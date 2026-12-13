@@ -96,7 +96,16 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
         if (response !== 1) return null;
       }
       const {announced, warning} = await window.appBridge.wallet.rebroadcastTransaction(txid, ancestors);
-      if (warning) throw new Error('Announced ' + announced.join(', ') + '. ' + warning);
+      if (warning) {
+        await window.appBridge.window.showMessageBox({
+          type: 'warning',
+          title: 'Payment still pending',
+          message: warning,
+          detail: announced.length ? 'Requested by peers\n' + announced.join('\n') : undefined,
+          buttons: ['OK'],
+        });
+        return null;
+      }
       return 'Announced ' + announced.length + ' transaction(s). Confirmation is still pending.';
     });
 

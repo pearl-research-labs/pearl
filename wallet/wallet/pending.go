@@ -144,7 +144,7 @@ func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash, expected ...chain
 			return announced, err
 		}
 		if progress.Connections == 0 || progress.RelayPeers == 0 {
-			return announced, fmt.Errorf("%w: no connected relay peer", chain.ErrTxNotRelayed)
+			return announced, errors.New("no connected relay peer")
 		}
 		err = relayTransaction(chainClient, tx)
 		switch {

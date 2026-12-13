@@ -2,17 +2,17 @@ package jsonrpc
 
 import (
 	"bytes"
-	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/stretchr/testify/require"
 )
 
-// idleChainClient is a connected pearld chain backend that delivers no notifications. Its other methods are not
+// idleChainClient is a connected SPV client that delivers no notifications. Its other methods are not
 // implemented, so a send that reaches the backend fails the test.
 type idleChainClient struct {
 	chain.Interface

@@ -208,17 +208,17 @@ func TestV115LockUnspent(t *testing.T) {
 	})
 }
 
-// sendingChainService is an SPV chain service that accepts every transaction it is given and reports a fixed sync
-// progress. Its other methods are not implemented and panic.
+// sendingChainService records each relay attempt and returns the configured peer response.
 type sendingChainService struct {
 	chain.NeutrinoChainService
 
-	sent []chainhash.Hash
+	sent  []chainhash.Hash
+	reply error
 }
 
 func (s *sendingChainService) SendTransaction(tx *wire.MsgTx) error {
 	s.sent = append(s.sent, tx.TxHash())
-	return nil
+	return s.reply
 }
 
 // sendingClient is an SPV chain client on a sendingChainService that does not watch addresses for new transactions:
@@ -297,6 +297,16 @@ func TestV115PendingTransaction(t *testing.T) {
 	}
 	require.NotEqual(t, balance, answer(t, w, "getbalance", "default", 0))
 
+	// A peer that already received the bytes can ignore a repeat announcement.
+	service.reply = chain.ErrTxNotRelayed
+	result, rpcErr := callHandler(t, w, "rebroadcasttransaction", txid)
+	require.Nil(t, rpcErr)
+	silent := result.(*btcjson.RebroadcastTransactionResult)
+	require.Empty(t, silent.Announced)
+	require.Contains(t, silent.Warning, "No peer requested")
+	require.NotEqual(t, balance, answer(t, w, "getbalance", "default", 0))
+	service.reply = nil
+
 	runRequests(t, w, []rpcRequest{
 		{
 			name: "rebroadcast", method: "rebroadcasttransaction", params: []interface{}{txid},
@@ -309,7 +319,7 @@ func TestV115PendingTransaction(t *testing.T) {
 		{name: "removed", method: "removetransaction", params: []interface{}{txid}, wantErr: &ErrNoTransactionInfo},
 		{name: "balance back", method: "getbalance", params: []interface{}{"default", 0}, want: balance},
 	})
-	require.Len(t, service.sent, 2)
+	require.Len(t, service.sent, 3)
 }
 
 // TestV115SignVerifyMessage pins signmessage and verifymessage, which oystercli offers, on a copy of the v1.1.5 simnet

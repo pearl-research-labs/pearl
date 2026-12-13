@@ -381,18 +381,18 @@ func rebroadcastTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, er
 		return nil, err
 	}
 	announced, err := w.RebroadcastTransaction(*txHash, expected...)
-	if err != nil && len(announced) > 0 {
-		return &btcjson.RebroadcastTransactionResult{Announced: hashStrings(announced), Warning: err.Error()}, nil
-	}
-	if err != nil {
+	result := &btcjson.RebroadcastTransactionResult{Announced: hashStrings(announced)}
+	switch {
+	case errors.Is(err, chain.ErrTxNotRelayed):
+		// A peer that already holds the payment need not request it again.
+		result.Warning = "No peer requested this transaction. It remains pending and peers may already have it."
+	case err != nil && len(announced) == 0:
 		return nil, pendingTxError(err)
+	case err != nil:
+		result.Warning = err.Error()
 	}
-
-	log.Infof("Rebroadcast pending transaction %v (%d announced)", txHash, len(announced))
-
-	return &btcjson.RebroadcastTransactionResult{
-		Announced: hashStrings(announced),
-	}, nil
+	log.Infof("Rebroadcast pending transaction %v (%d requested by peers)", txHash, len(announced))
+	return result, nil
 }
 
 func hashStrings(hashes []chainhash.Hash) []string {

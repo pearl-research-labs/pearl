@@ -386,7 +386,7 @@ var helpDescs = map[string]string{
 	// RebroadcastTransactionCmd help.
 	"rebroadcasttransaction--synopsis":       "Announce the original signed payment once, including approved pending parents first. No request from peers may mean they already hold it. The payment remains pending.",
 	"rebroadcasttransaction-ancestors":       "Exact pending parent IDs shown by gettransaction. Omitting this list approves no parents.",
-	"rebroadcasttransactionresult-warning":   "Reason a partially completed relay stopped",
+	"rebroadcasttransactionresult-warning":   "Reason peers did not request the payment or relay stopped after a partial result",
 	"rebroadcasttransaction-txid":            "Hash of the unconfirmed transaction to announce",
 	"rebroadcasttransactionresult-announced": "Hashes a peer requested, unconfirmed ancestors first and the requested transaction last",
 	"rebroadcasttransaction--result0":        "",
