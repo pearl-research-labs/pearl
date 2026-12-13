@@ -91,6 +91,21 @@ func TestInputSelection(t *testing.T) {
 	}
 }
 
+func TestOrdinaryPaymentSkipsUneconomicInput(t *testing.T) {
+	script := p2trOutputs(0)[0].PkScript
+	inputs := []Input{
+		{Previous: *p2trOutputs(400)[0], Signer: TaprootSigner{}},
+		{Previous: *p2trOutputs(100_000)[0], OutPoint: wire.OutPoint{Index: 1}, Signer: TaprootSigner{}},
+	}
+	maximum, err := NewMaxTransaction(script, 10_000, slices.Values(inputs))
+	require.NoError(t, err)
+	require.EqualValues(t, 98_890, maximum.Tx.TxOut[0].Value)
+	ordinary, err := NewUnsignedTransaction(p2trOutputs(98_800), 10_000, slices.Values(inputs), script)
+	require.NoError(t, err)
+	require.Len(t, ordinary.Tx.TxIn, 1)
+	require.Equal(t, inputs[1].OutPoint, ordinary.Tx.TxIn[0].PreviousOutPoint)
+}
+
 func TestSigningRequiresFinalChange(t *testing.T) {
 	input := Input{Previous: *p2trOutputs(100_000)[0], Signer: TaprootSigner{}}
 	tx, err := NewUnsignedTransaction(p2trOutputs(50_000), 1000, slices.Values([]Input{input}), input.Previous.PkScript)

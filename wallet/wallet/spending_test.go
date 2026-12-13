@@ -3,11 +3,15 @@ package wallet
 import (
 	"testing"
 
+	"github.com/pearl-research-labs/pearl/node/blockchain"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/mempool"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
+	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -72,4 +76,45 @@ func TestSpendConfirmedBeforePendingChange(t *testing.T) {
 	confirmed := fundWallet(t, pc.w, 12000)
 	tx := sendTo(t, pc.w, 10000, 0)
 	require.Equal(t, confirmed, tx.TxIn[0].PreviousOutPoint)
+}
+
+func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
+	w := testWallet(t)
+	v := &spendView{verified: make(map[chainhash.Hash][]chainhash.Hash), pending: make(map[chainhash.Hash]*wire.MsgTx)}
+	script := make([]byte, 34)
+	script[0], script[1] = txscript.OP_1, txscript.OP_DATA_32
+	var credits []wtxmgr.Credit
+	for i, count := range []int{13, 12, 1} {
+		var ids []chainhash.Hash
+		for range count {
+			id := chainhash.Hash{byte(len(v.pending) + 1)}
+			v.pending[id] = wire.NewMsgTx(wire.TxVersion)
+			ids = append(ids, id)
+		}
+		id := ids[len(ids)-1]
+		v.verified[id] = ids
+		c := wtxmgr.Credit{OutPoint: wire.OutPoint{Hash: id}, PkScript: script, Amount: btcutil.Amount(100_000 - 10_000*i)}
+		c.Height = -1
+		credits = append(credits, c)
+	}
+
+	atLimit := append(v.verified[credits[0].Hash], v.verified[credits[1].Hash]...)
+	require.False(t, v.fits(atLimit, 100))
+	atLimit = atLimit[:len(atLimit)-1]
+	remaining := int64(mempool.DefaultAncestorSizeLimit)
+	for _, id := range atLimit {
+		remaining -= blockchain.GetTransactionVsize(btcutil.NewTx(v.pending[id]))
+	}
+	require.True(t, v.fits(atLimit, remaining))
+	require.False(t, v.fits(atLimit, remaining+1))
+
+	inputs := w.inputCandidates(v, credits)
+	ordinary, err := txauthor.NewUnsignedTransaction([]*wire.TxOut{wire.NewTxOut(150_000, script)}, 1000, inputs, script)
+	require.NoError(t, err)
+	maximum, err := txauthor.NewMaxTransaction(script, 1000, inputs)
+	require.NoError(t, err)
+	for _, a := range []*txauthor.AuthoredTx{ordinary, maximum} {
+		require.EqualValues(t, 180_000, a.TotalInput)
+		require.Len(t, v.ancestors(a.Tx.TxIn), 14)
+	}
 }

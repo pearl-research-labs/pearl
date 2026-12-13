@@ -259,9 +259,13 @@ func (w *Wallet) candidates(v *spendView, account uint32, minconf int32) ([]wtxm
 	return eligible, nil
 }
 
-func (v *spendView) ancestors(tx *wire.MsgTx) []chainhash.Hash {
+func (v *spendView) fitsInputs(inputs []*wire.TxIn, childSize int64) bool {
+	return v.fits(v.ancestors(inputs), childSize)
+}
+
+func (v *spendView) ancestors(inputs []*wire.TxIn) []chainhash.Hash {
 	var ids []chainhash.Hash
-	for _, in := range tx.TxIn {
+	for _, in := range inputs {
 		ids = mergeParents(ids, v.verified[in.PreviousOutPoint.Hash])
 	}
 	return ids

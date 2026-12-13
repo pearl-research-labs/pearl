@@ -24,7 +24,7 @@ import (
 )
 
 // inputCandidates binds each credit to the signer that knows its witness format.
-func (w *Wallet) inputCandidates(credits []wtxmgr.Credit) iter.Seq[txauthor.Input] {
+func (w *Wallet) inputCandidates(v *spendView, credits []wtxmgr.Credit) iter.Seq[txauthor.Input] {
 	return func(yield func(txauthor.Input) bool) {
 		for _, c := range credits {
 			input := txauthor.Input{
@@ -33,6 +33,9 @@ func (w *Wallet) inputCandidates(credits []wtxmgr.Credit) iter.Seq[txauthor.Inpu
 			}
 			if txscript.IsPayToTaproot(c.PkScript) {
 				input.Signer = txauthor.TaprootSigner{Params: w.chainParams, Key: w.TaprootKey}
+			}
+			if c.Height < 0 {
+				input.Fits = v.fitsInputs
 			}
 			if !yield(input) {
 				return
@@ -100,17 +103,18 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 	if err != nil {
 		return nil, err
 	}
+	inputs := w.inputCandidates(v, eligible)
 	var a *txauthor.AuthoredTx
 	if maximum {
-		a, err = w.maxPayment(outputs[0].PkScript, rate, v, eligible)
+		a, err = txauthor.NewMaxTransaction(outputs[0].PkScript, rate, inputs)
 	} else {
 		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
-		a, err = txauthor.NewUnsignedTransaction(outputs, rate, w.inputCandidates(eligible), template[:])
+		a, err = txauthor.NewUnsignedTransaction(outputs, rate, inputs, template[:])
 	}
 	if err != nil {
 		return nil, err
 	}
-	ancestors := v.ancestors(a.Tx)
+	ancestors := v.ancestors(a.Tx.TxIn)
 	if !v.fits(ancestors, a.VSize) {
 		return nil, errors.New("payment exceeds pending transaction limits")
 	}
@@ -128,36 +132,6 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 		plan.proofs[id] = v.pending[id].WitnessHash()
 	}
 	return plan, nil
-}
-
-// Max normally fits in one transaction. At the package limit find the
-// largest prefix (confirmed coins first) that leaves room for the child.
-func (w *Wallet) maxPayment(script []byte, rate btcutil.Amount, v *spendView, credits []wtxmgr.Credit) (*txauthor.AuthoredTx, error) {
-	selectMax := func(n int) (*txauthor.AuthoredTx, error) {
-		return txauthor.NewMaxTransaction(script, rate, w.inputCandidates(credits[:n]))
-	}
-	a, err := selectMax(len(credits))
-	if err != nil || v.fits(v.ancestors(a.Tx), a.VSize) {
-		return a, err
-	}
-	lo, hi := 0, len(credits)
-	for lo+1 < hi {
-		mid := (lo + hi) / 2
-		a, err = selectMax(mid)
-		if errors.Is(err, txauthor.ErrInsufficientFunds) {
-			lo = mid
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if v.fits(v.ancestors(a.Tx), a.VSize) {
-			lo = mid
-		} else {
-			hi = mid
-		}
-	}
-	return selectMax(lo)
 }
 
 // PaymentReview is the user's approval for this submission only.
@@ -201,7 +175,7 @@ func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *ch
 			return fmt.Errorf("%w: input %v is no longer available", ErrReviewRequired, input.OutPoint)
 		}
 	}
-	if !slices.Equal(v.ancestors(p.authored.Tx), p.Ancestors) || !v.fits(p.Ancestors, p.VSize) {
+	if !slices.Equal(v.ancestors(p.authored.Tx.TxIn), p.Ancestors) || !v.fits(p.Ancestors, p.VSize) {
 		return ErrReviewRequired
 	}
 	return nil

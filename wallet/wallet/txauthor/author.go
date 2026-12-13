@@ -50,6 +50,9 @@ type Input struct {
 	OutPoint wire.OutPoint
 	Previous wire.TxOut
 	Signer   InputSigner
+	// Fits optionally checks package limits for the proposed inputs,
+	// including this candidate, at the estimated signed size.
+	Fits func(inputs []*wire.TxIn, vsize int64) bool
 }
 
 // InputSigner describes a native witness spend. Sizing must not consume signing
@@ -121,46 +124,50 @@ func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Se
 			return nil, errors.New("payment exceeds maximum standard transaction size")
 		}
 		fee := txrules.FeeForSerializeSize(rate, int(vsize))
-		if change == nil {
-			// Include the fixed cost only once. Several inputs together may
-			// be economic even when none can pay for the output on its own.
-			prevSize := blockchain.CalcVsize(base+wire.VarIntSerializeSize(uint64(len(tx.TxIn))), witness)
-			marginal := fee - txrules.FeeForSerializeSize(rate, int(prevSize))
-			if btcutil.Amount(input.Previous.Value) <= marginal {
-				continue
-			}
-		}
-		a.inputs = append(a.inputs, input)
-		a.TotalInput += btcutil.Amount(input.Previous.Value)
-		tx.AddTxIn(in)
-		base, witness = nextBase, nextWitness
-		a.VSize = vsize
-		if change == nil {
-			a.Fee = fee
-			continue
-		}
-		remaining := a.TotalInput - amount
-		if remaining < fee {
+		// An input that cannot pay its marginal cost cannot help either
+		// an ordinary payment or Max. Count the fixed fee only once.
+		prevSize := blockchain.CalcVsize(base+wire.VarIntSerializeSize(uint64(len(tx.TxIn))), witness)
+		if btcutil.Amount(input.Previous.Value) <= fee-txrules.FeeForSerializeSize(rate, int(prevSize)) {
 			continue
 		}
 
-		out := wire.NewTxOut(0, change)
-		n := uint64(len(outputs))
-		withChange := stripped + out.SerializeSize() + wire.VarIntSerializeSize(n+1) - wire.VarIntSerializeSize(n)
-		fee = txrules.FeeForSerializeSize(rate, int(blockchain.CalcVsize(withChange, witness)))
-		out.Value = int64(remaining - fee)
-		if out.Value <= 0 || txrules.IsDustOutput(out, txrules.DefaultRelayFeePerKb) {
-			a.Fee = remaining
-			return a, nil
+		total := a.TotalInput + btcutil.Amount(input.Previous.Value)
+		remaining := total - amount
+		funded := change != nil && remaining >= fee
+		var changeOut *wire.TxOut
+		if funded {
+			out := wire.NewTxOut(0, change)
+			n := uint64(len(outputs))
+			withChange := stripped + out.SerializeSize() + wire.VarIntSerializeSize(n+1) - wire.VarIntSerializeSize(n)
+			changeSize := blockchain.CalcVsize(withChange, nextWitness)
+			changeFee := txrules.FeeForSerializeSize(rate, int(changeSize))
+			out.Value = int64(remaining - changeFee)
+			if out.Value <= 0 || txrules.IsDustOutput(out, txrules.DefaultRelayFeePerKb) {
+				fee = remaining
+			} else {
+				changeOut, fee, vsize = out, changeFee, changeSize
+			}
 		}
-		a.VSize = blockchain.CalcVsize(withChange, witness)
-		if a.VSize > mempool.MaxStandardTxVsize {
+
+		inputs := append(tx.TxIn, in)
+		if input.Fits != nil && !input.Fits(inputs, vsize) {
+			continue
+		}
+		if vsize > mempool.MaxStandardTxVsize {
 			return nil, errors.New("change exceeds maximum standard transaction size")
 		}
-		a.Fee = fee
-		a.ChangeIndex = len(outputs)
-		tx.TxOut = append(outputs[:len(outputs):len(outputs)], out)
-		a.needsChange = true
+		tx.TxIn = inputs
+		base, witness = nextBase, nextWitness
+		a.inputs = append(a.inputs, input)
+		a.TotalInput, a.VSize, a.Fee = total, vsize, fee
+		if !funded {
+			continue
+		}
+		if changeOut != nil {
+			a.ChangeIndex = len(outputs)
+			tx.TxOut = append(outputs[:len(outputs):len(outputs)], changeOut)
+			a.needsChange = true
+		}
 		return a, nil
 	}
 	if change == nil && a.TotalInput > a.Fee {
