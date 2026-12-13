@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -48,7 +47,7 @@ func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		// Include outputs reserved by pending payments. A payment that
 		// confirms offline may have no change output for us to recognize.
-		credits, err := w.TxStore.OutputsToWatch(tx.ReadBucket(wtxmgrNamespaceKey))
+		addresses, credits, err := w.activeData(tx)
 		if err != nil {
 			return err
 		}
@@ -59,16 +58,12 @@ func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 		manager := w.Manager.ScopedKeyManager()
 		// Existing addresses may commit to a stored script. Deriving their
 		// plain BIP86 keys again would watch different outputs.
-		err = manager.ForEachActiveAddress(ns, func(addr btcutil.Address) error {
+		for _, addr := range addresses {
 			script, err := txscript.PayToAddrScript(addr)
 			if err != nil {
 				return err
 			}
 			scan.request.Scripts[string(script)] = struct{}{}
-			return nil
-		})
-		if err != nil {
-			return err
 		}
 		return manager.ForEachAccount(ns, func(account uint32) error {
 			props, err := manager.AccountProperties(ns, account)
@@ -211,7 +206,7 @@ func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrm
 			b.stored = b.next
 		}
 		for _, match := range found {
-			if err := w.addRelevantTx(tx, match.rec, &match.block); err != nil {
+			if _, err := w.addRelevantTx(tx, match.rec, &match.block); err != nil {
 				return err
 			}
 		}

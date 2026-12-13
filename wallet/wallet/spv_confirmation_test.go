@@ -24,7 +24,8 @@ func applySPVMinedTransaction(t *testing.T, w *Wallet, tx *wire.MsgTx) wtxmgr.Bl
 	record, err := wtxmgr.NewTxRecordFromMsgTx(tx, block.Time)
 	require.NoError(t, err)
 	require.NoError(t, walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
-		return w.addRelevantTx(dbtx, record, &block)
+		_, err := w.addRelevantTx(dbtx, record, &block)
+		return err
 	}))
 	return block
 }

@@ -762,7 +762,7 @@ func locateBirthdayBlock(chainClient chainConn, birthday time.Time) (*waddrmgr.B
 	return birthdayBlock, nil
 }
 
-// createTx creates a new signed transaction spending unspent BIP0086 outputs of the given account with at least
+// createTx creates a new signed transaction spending unspent Taproot outputs of the given account with at least
 // minconf confirmations to the given outputs. Inputs are selected largest first, and change to a new BIP0086 internal
 // address of the account and a fee at satPerKb are included as needed. All transaction creation through this function
 // is serialized, and the wallet cannot be locked until the transaction is signed. If commit is not nil, it is called
@@ -2097,7 +2097,7 @@ const (
 )
 
 // SendOutputs creates and sends payment transactions. Coin selection is performed by the wallet, choosing inputs
-// largest first from the BIP0086 UTXOs of the given account. It returns the transaction upon success. Under SPV,
+// largest first from the Taproot UTXOs of the given account. It returns the transaction upon success. Under SPV,
 // success means the payment is retained as pending, even if peers reject it. Rebroadcast that transaction by txid
 // instead of creating a retry.
 func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
@@ -2192,24 +2192,9 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, origin paymentOrigin) ([]btcu
 		if err := w.TxStore.CheckLocalSpend(ns, rec, origin != suppliedPayment); err != nil {
 			return err
 		}
-		addrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
-		for _, out := range tx.TxOut {
-			_, destinations, _, err := txscript.ExtractPkScriptAddrs(out.PkScript, w.chainParams)
-			if err != nil {
-				continue
-			}
-			for _, addr := range destinations {
-				_, err := w.Manager.Address(addrNs, addr)
-				if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				addrs = append(addrs, addr)
-			}
-		}
-		return w.addRelevantTx(dbtx, rec, nil)
+		var err error
+		addrs, err = w.addRelevantTx(dbtx, rec, nil)
+		return err
 	})
 	if err != nil {
 		return nil, err
