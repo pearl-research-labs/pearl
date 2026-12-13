@@ -91,13 +91,6 @@ class WalletProcess {
     return this.stoppingPromise !== null || this.leftoverShutdown !== null;
   }
 
-  getStatus() {
-    return {
-      isRunning: this.isProcessRunning,
-      pid: this.process?.pid,
-    };
-  }
-
   getBinaryPath(): string {
     const { platform, arch } = process;
     const binaryName = binaryNameMap[platform]?.[arch];

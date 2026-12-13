@@ -81,7 +81,7 @@ interface ManagerApi {
     name: string;
     seed: string;
     password?: string;
-  }) => Promise<{ name: string; seed: string }>;
+  }) => Promise<{ name: string }>;
 
   getExistingWallets: () => Promise<{
     walletNames: string[];
