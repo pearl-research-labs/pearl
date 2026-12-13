@@ -2,11 +2,12 @@ package wallet
 
 import (
 	"bytes"
+	"testing"
+
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestResetPreservesPendingPackage(t *testing.T) {

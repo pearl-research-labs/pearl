@@ -2,13 +2,13 @@ package chain
 
 import (
 	"errors"
-	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/spv/pushtx"
 	"github.com/stretchr/testify/assert"
