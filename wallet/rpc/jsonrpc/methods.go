@@ -736,11 +736,9 @@ func listLockUnspent(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // passes as its block hash to list what was mined after it, and is the all-zero hash when no block has that many
 // confirmations. The all-zero block hash lists every transaction.
 //
-// The block is placed with Wallet.BlockHeight, and lastblock is read with Wallet.BlockHashAt. Both read the block
-// hashes the wallet stores for its most recent blocks and ask the chain backend only for older blocks, so the request
-// works on every chain backend. A hash that is not in the wallet's best chain, such as one from a reorganized branch
-// or one above the wallet's sync height, is answered with Block not found, as is an older block when the chain
-// backend cannot be asked.
+// Wallet.ListSinceBlock checks the starting hash and derives lastblock
+// from the same chain view as the results. Older, pruned hashes require a
+// backend that agrees with the wallet's tip.
 func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.ListSinceBlockCmd)
 

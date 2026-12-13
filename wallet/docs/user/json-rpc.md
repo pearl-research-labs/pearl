@@ -109,6 +109,24 @@ RPC server for that method's help.
 - `listsinceblock`
 - `listtransactions`
 
+**Compatibility change for `gettransaction`**
+
+`amount` is the net payment in PRL, excluding the known fee. A transfer to
+another receive address in the same wallet has an amount of zero. The wallet
+reports a known fee as a negative value when it paid every input. The
+top-level `fee` is omitted for zero or unknown fees, including transactions
+where another party contributed inputs.
+
+`details` follows the same per-output rules as `listtransactions`. The wallet
+omits change. Each send row repeats the transaction fee, so count it once per
+transaction. `listtransactions` counts transactions for `count` and `from`,
+even if one transaction has several rows. `listaddresstransactions` matches
+the complete output script, including the witness version.
+
+Use `lastblock` from `listsinceblock` as the next request's block hash. It
+comes from the same chain view as the results. After a reorganization, retry
+from a known common ancestor if the wallet reports `Block not found`.
+
 ### Coins and sending
 
 - `listlockunspent`
@@ -117,6 +135,12 @@ RPC server for that method's help.
 - `sendfrom`
 - `sendmany`
 - `sendtoaddress`
+
+A returned transaction ID identifies a recorded payment. Relay can still be
+uncertain if the reply from pearld was lost or SPV peers did not accept it.
+Use `rebroadcasttransaction` with that ID to retry. Creating another payment
+could pay the recipient twice. `removetransaction` releases the inputs and
+forgets pending descendants locally. A peer can still mine the original.
 
 Keys imported with earlier releases are not supported. The wallet ignores
 them: it has no `imported` account, does not watch their addresses, and does
@@ -141,6 +165,10 @@ oyster v1.6.0 on a copy of the wallet directory, unlock the wallet with
 - `walletlock`
 - `walletpassphrase`
 - `walletpassphrasechange`
+
+`signmessage` and `verifymessage` use Oyster’s original Taproot message
+format. It encodes the message in an `OP_RETURN` output of a virtual
+version-2 transaction. BIP-322 verifiers use a different transaction format.
 
 ### Oyster extensions
 

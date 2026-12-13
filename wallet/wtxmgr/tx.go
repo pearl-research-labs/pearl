@@ -292,16 +292,9 @@ func (s *Store) InsertTxCheckIfExists(ns walletdb.ReadWriteBucket,
 	return false, err
 }
 
-// RemoveUnminedTx attempts to remove an unmined transaction from the
-// transaction store. This is to be used in the scenario that a transaction
-// that we attempt to rebroadcast, turns out to double spend one of our
-// existing inputs. This function we remove the conflicting transaction
-// identified by the tx record, and also recursively remove all transactions
-// that depend on it.
+// RemoveUnminedTx forgets an unmined transaction and its pending
+// descendants. A failed rebroadcast alone does not justify removal.
 func (s *Store) RemoveUnminedTx(ns walletdb.ReadWriteBucket, rec *TxRecord) error {
-	// As we already have a tx record, we can directly call the
-	// removeConflict method. This will do the job of recursively removing
-	// this unmined transaction, and any transactions that depend on it.
 	return s.removeConflict(ns, rec)
 }
 
