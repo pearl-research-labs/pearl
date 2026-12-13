@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -353,13 +354,24 @@ func TestV115ListSinceBlockZeroHash(t *testing.T) {
 	})
 }
 
-// notifyingChainClient is a chain backend that delivers the notifications sent on ntfns and serves block headers. It
-// knows no block heights or hashes, so listsinceblock can only answer from the wallet's stored hashes. Its other
-// methods are not implemented and panic.
+// Reconcile to the common parent, then make the replacement branch
+// available only through the new scan's notifications.
 type notifyingChainClient struct {
 	chain.Interface
+	ntfns     chan interface{}
+	hashes    [114]chainhash.Hash
+	rescanned chan chainhash.Hash
+}
 
-	ntfns chan interface{}
+func (c *notifyingChainClient) IsCurrent() bool { return true }
+
+func (c *notifyingChainClient) GetBestBlock() (*chainhash.Hash, int32, error) {
+	return &c.hashes[113], 113, nil
+}
+
+func (c *notifyingChainClient) Rescan(start *chainhash.Hash, _ []btcutil.Address, _ map[wire.OutPoint][]byte) error {
+	c.rescanned <- *start
+	return nil
 }
 
 func (c *notifyingChainClient) Notifications() <-chan interface{} { return c.ntfns }
@@ -376,8 +388,11 @@ func (c *notifyingChainClient) GetBlockHeight(*chainhash.Hash) (int32, error) {
 	return 0, errors.New("no block heights")
 }
 
-func (c *notifyingChainClient) GetBlockHash(int64) (*chainhash.Hash, error) {
-	return nil, errors.New("no block hashes")
+func (c *notifyingChainClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	if height < 0 || height >= int64(len(c.hashes)) {
+		return nil, errors.New("no block hash")
+	}
+	return &c.hashes[height], nil
 }
 
 // TestV115ListSinceBlockAfterReorg pins listsinceblock after a reorganization that the wallet applies through its
@@ -386,12 +401,16 @@ func (c *notifyingChainClient) GetBlockHash(int64) (*chainhash.Hash, error) {
 // is a stored hash for every height from 0 to the new tip.
 func TestV115ListSinceBlockAfterReorg(t *testing.T) {
 	w := openV115Wallet(t)
-	client := &notifyingChainClient{ntfns: make(chan interface{})}
+	tip, err := chainhash.NewHashFromStr(v115Hash114)
+	require.NoError(t, err)
+	client := &notifyingChainClient{ntfns: make(chan interface{}), rescanned: make(chan chainhash.Hash, 1)}
+	for h := range client.hashes {
+		_, client.hashes[h], err = w.ListSinceBlock(tip, int64(115-h))
+		require.NoError(t, err)
+	}
 	w.Synchronize(client)
 	w.SetChainSynced(true)
 
-	tip, err := chainhash.NewHashFromStr(v115Hash114)
-	require.NoError(t, err)
 	branch114, branch115 := chainhash.Hash{0xbb, 114}, chainhash.Hash{0xbb, 115}
 	block := func(hash chainhash.Hash, height int32) wtxmgr.BlockMeta {
 		return wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: hash, Height: height}, Time: time.Unix(1796650400, 0)}
@@ -399,6 +418,12 @@ func TestV115ListSinceBlockAfterReorg(t *testing.T) {
 	client.ntfns <- chain.BlockDisconnected(block(*tip, 114))
 	prev, err := chainhash.NewHashFromStr(v115Hash113)
 	require.NoError(t, err)
+	select {
+	case start := <-client.rescanned:
+		require.Equal(t, *prev, start)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no new scan after disconnect")
+	}
 	b114, b115 := block(branch114, 114), block(branch115, 115)
 	client.ntfns <- chain.FilteredBlockConnected{Block: &b114, PrevHash: *prev}
 	client.ntfns <- chain.FilteredBlockConnected{Block: &b115, PrevHash: branch114}
