@@ -220,7 +220,7 @@ func TestReadersUseCommittedSyncHeight(t *testing.T) {
 		require.NoError(t, err)
 		a.page, err = w.ListTransactions(0, 100)
 		require.NoError(t, err)
-		a.byAddr, err = w.ListAddressTransactions(map[string]struct{}{string(addrs[0].ScriptAddress()): {}})
+		a.byAddr, err = w.ListAddressTransactions(map[string]struct{}{string(tip.script): {}})
 		require.NoError(t, err)
 		// The output mined at the old sync height has two confirmations once the new block is recorded.
 		a.received, err = w.TotalReceivedForAddr(addrs[0], 2)

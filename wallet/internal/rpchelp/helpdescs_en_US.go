@@ -97,8 +97,8 @@ var helpDescs = map[string]string{
 	"help--result1":    "Help for specified command",
 
 	// GetTransactionResult help.
-	"gettransactionresult-amount":          "The total amount this transaction credits to the wallet, valued in PRL",
-	"gettransactionresult-fee":             "The total input value minus the total output value, or 0 if 'txid' is not a sent transaction",
+	"gettransactionresult-amount":          "Net amount received in PRL, excluding known fees. Payments sent are negative",
+	"gettransactionresult-fee":             "The fee as a negative amount in PRL, or zero if unknown",
 	"gettransactionresult-confirmations":   "The number of block confirmations of the transaction",
 	"gettransactionresult-blockhash":       "The hash of the block this transaction is mined in, or the empty string if unmined",
 	"gettransactionresult-blockindex":      "Unset",
@@ -107,15 +107,15 @@ var helpDescs = map[string]string{
 	"gettransactionresult-walletconflicts": "Unset",
 	"gettransactionresult-time":            "The earliest Unix time this transaction was known to exist",
 	"gettransactionresult-timereceived":    "The earliest Unix time this transaction was known to exist",
-	"gettransactionresult-details":         "Additional details for each recorded wallet credit and debit",
+	"gettransactionresult-details":         "Sent and received outputs, excluding change",
 	"gettransactionresult-hex":             "The transaction encoded as a hexadecimal string",
 
 	// GetTransactionDetailsResult help.
-	"gettransactiondetailsresult-account":           "DEPRECATED -- Unset",
-	"gettransactiondetailsresult-address":           "The address an output was paid to, or the empty string if the output is nonstandard or this detail is regarding a transaction input",
-	"gettransactiondetailsresult-category":          `The kind of detail: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "recv" for all other received outputs`,
-	"gettransactiondetailsresult-amount":            "The amount of a received output",
-	"gettransactiondetailsresult-fee":               "The included fee for a sent transaction",
+	"gettransactiondetailsresult-account":           "The receiving account, if known",
+	"gettransactiondetailsresult-address":           "The output address, if known",
+	"gettransactiondetailsresult-category":          `The kind of detail: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "receive" for all other received outputs`,
+	"gettransactiondetailsresult-amount":            "The output amount in PRL, negative for sends",
+	"gettransactiondetailsresult-fee":               "The transaction fee as a negative amount for a send",
 	"gettransactiondetailsresult-vout":              "The transaction output index",
 	"gettransactiondetailsresult-involveswatchonly": "Unset",
 
@@ -150,7 +150,7 @@ var helpDescs = map[string]string{
 	// ListTransactionsResult help.
 	"listtransactionsresult-account":            "DEPRECATED -- Unset",
 	"listtransactionsresult-address":            "Payment address for a transaction output",
-	"listtransactionsresult-category":           `The kind of transaction: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "recv" for all other received outputs.  Note: A single output may be included multiple times under different categories`,
+	"listtransactionsresult-category":           `The kind of transaction: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "receive" for all other received outputs.  Note: A single output may be included multiple times under different categories`,
 	"listtransactionsresult-amount":             "The value of the transaction output valued in PRL",
 	"listtransactionsresult-fee":                "The total input value minus the total output value for sent transactions",
 	"listtransactionsresult-confirmations":      "The number of block confirmations of the transaction",

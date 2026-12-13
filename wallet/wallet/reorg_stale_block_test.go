@@ -250,7 +250,12 @@ func lowestStaleHeight(t *testing.T, w *Wallet, conn chainConn) int32 {
 func txDetails(t *testing.T, w *Wallet, hash chainhash.Hash) *wtxmgr.TxDetails {
 	t.Helper()
 
-	details, err := w.TxDetails(&hash)
+	var details *wtxmgr.TxDetails
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		details, err = w.TxStore.TxDetails(tx.ReadBucket(wtxmgrNamespaceKey), &hash)
+		return err
+	})
 	require.NoError(t, err)
 
 	return details

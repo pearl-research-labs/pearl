@@ -6,6 +6,7 @@
 package wallet
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -1293,7 +1294,7 @@ func transactionEntries(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *
 
 	addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 	funded := len(details.Debits) > 0
-	fee := listingFee(details)
+	fee := listingFee(details).ToPRL()
 	receiveCategory := RecvCategory(details, syncHeight, net).String()
 
 	base := btcjson.ListTransactionsResult{
@@ -1354,7 +1355,7 @@ func transactionEntries(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *
 
 // listingFee returns the fee as listtransactions reports it, negated. It is 0 unless every input is the wallet's,
 // since the wallet knows only the values of its own inputs.
-func listingFee(details *wtxmgr.TxDetails) float64 {
+func listingFee(details *wtxmgr.TxDetails) btcutil.Amount {
 	if len(details.Debits) != len(details.MsgTx.TxIn) {
 		return 0
 	}
@@ -1365,7 +1366,7 @@ func listingFee(details *wtxmgr.TxDetails) float64 {
 	for _, output := range details.MsgTx.TxOut {
 		out += btcutil.Amount(output.Value)
 	}
-	return (out - in).ToPRL()
+	return out - in
 }
 
 // addressAccount names the account that owns addr. A listing shows an empty account rather than failing when the
@@ -1566,16 +1567,58 @@ func (w *Wallet) BlockHeight(hash *chainhash.Hash) (int32, error) {
 	return height, nil
 }
 
-// TxDetails returns the stored details of the transaction with the given hash, read under a single database view
-// transaction. It returns nil details and no error when the wallet has no such transaction.
-func (w *Wallet) TxDetails(txHash *chainhash.Hash) (*wtxmgr.TxDetails, error) {
-	var details *wtxmgr.TxDetails
-	err := walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
-		var err error
-		details, err = w.TxStore.TxDetails(dbtx.ReadBucket(wtxmgrNamespaceKey), txHash)
-		return err
+// GetTransaction reports the wallet's net payment excluding known fees.
+// Read the confirmation height, credits and per-output details together.
+func (w *Wallet) GetTransaction(hash *chainhash.Hash) (*btcjson.GetTransactionResult, error) {
+	var result *btcjson.GetTransactionResult
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		d, err := w.TxStore.TxDetails(tx.ReadBucket(wtxmgrNamespaceKey), hash)
+		if err != nil || d == nil {
+			return err
+		}
+		height, err := storedSyncHeight(tx)
+		if err != nil {
+			return err
+		}
+		var raw bytes.Buffer
+		raw.Grow(d.MsgTx.SerializeSize())
+		if err := d.MsgTx.Serialize(&raw); err != nil {
+			return err
+		}
+
+		// Include change so it cancels the corresponding part of the debit.
+		// Keep amounts in grains until the final conversion to PRL.
+		fee := listingFee(d)
+		net := -fee
+		for _, c := range d.Credits {
+			net += c.Amount
+		}
+		for _, debit := range d.Debits {
+			net -= debit.Amount
+		}
+		entries := transactionEntries(tx, d, w.Manager, height, w.chainParams)
+		result = &btcjson.GetTransactionResult{
+			Amount: net.ToPRL(), Fee: fee.ToPRL(),
+			TxID: d.Hash.String(),
+			Hex:  hex.EncodeToString(raw.Bytes()),
+			Time: d.Received.Unix(), TimeReceived: d.Received.Unix(),
+			WalletConflicts: []string{},
+			Details:         make([]btcjson.GetTransactionDetailsResult, len(entries)),
+		}
+		if d.Block.Height != -1 {
+			result.BlockHash = d.Block.Hash.String()
+			result.BlockTime = d.Block.Time.Unix()
+			result.Confirmations = int64(calcConf(d.Block.Height, height))
+		}
+		for i, entry := range entries {
+			result.Details[i] = btcjson.GetTransactionDetailsResult{
+				Account: entry.Account, Address: entry.Address,
+				Amount: entry.Amount, Category: entry.Category, Fee: entry.Fee, Vout: entry.Vout,
+			}
+		}
+		return nil
 	})
-	return details, err
+	return result, err
 }
 
 // ListTransactions returns a slice of objects with details about a recorded transaction.  This is intended to be used
@@ -1618,8 +1661,8 @@ func (w *Wallet) ListTransactions(from, count int) ([]btcjson.ListTransactionsRe
 }
 
 // ListAddressTransactions returns a slice of objects with details about recorded transactions that pay any address in
-// a set of script addresses, oldest first. This is intended to be used for listaddresstransactions RPC replies.
-func (w *Wallet) ListAddressTransactions(scriptAddrs map[string]struct{}) ([]btcjson.ListTransactionsResult, error) {
+// a set of output scripts, oldest first. This is intended to be used for listaddresstransactions RPC replies.
+func (w *Wallet) ListAddressTransactions(scripts map[string]struct{}) ([]btcjson.ListTransactionsResult, error) {
 	entries := []btcjson.ListTransactionsResult{}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
@@ -1629,7 +1672,7 @@ func (w *Wallet) ListAddressTransactions(scriptAddrs map[string]struct{}) ([]btc
 		}
 		return w.TxStore.RangeTransactions(txmgrNs, 0, -1, func(details []wtxmgr.TxDetails) (bool, error) {
 			for i := range details {
-				if !w.paysAnyOf(&details[i], scriptAddrs) {
+				if !paysAnyOf(&details[i], scripts) {
 					continue
 				}
 				entries = append(entries, transactionEntries(tx, &details[i], w.Manager, syncHeight, w.chainParams)...)
@@ -1640,19 +1683,9 @@ func (w *Wallet) ListAddressTransactions(scriptAddrs map[string]struct{}) ([]btc
 	return entries, err
 }
 
-// paysAnyOf reports whether one of the transaction's credits pays a Taproot address in scriptAddrs.
-func (w *Wallet) paysAnyOf(details *wtxmgr.TxDetails, scriptAddrs map[string]struct{}) bool {
+func paysAnyOf(details *wtxmgr.TxDetails, scripts map[string]struct{}) bool {
 	return slices.ContainsFunc(details.Credits, func(cred wtxmgr.CreditRecord) bool {
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(details.MsgTx.TxOut[cred.Index].PkScript, w.chainParams)
-		if err != nil || len(addrs) != 1 {
-			return false
-		}
-		taproot, ok := addrs[0].(*btcutil.AddressTaproot)
-		if !ok {
-			log.Warnf("Skipping non-Taproot address in ListAddressTransactions: %v", addrs[0])
-			return false
-		}
-		_, ok = scriptAddrs[string(taproot.ScriptAddress())]
+		_, ok := scripts[string(details.MsgTx.TxOut[cred.Index].PkScript)]
 		return ok
 	})
 }

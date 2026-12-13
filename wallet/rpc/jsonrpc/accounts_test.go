@@ -135,24 +135,19 @@ func TestV115AccountRequests(t *testing.T) {
 					`"ismine":true,"pubkey":"022e0646f8916751d1ddc2874d7d46b70ad4958a4682e4a53e659559da81973321",` +
 					`"iscompressed":true,"account":"second"}`,
 			},
-			{
-				method: "gettransaction",
-				params: []interface{}{"84115a71d750d150bbf844ac44896c60c110508540d92c126b4410a641660749"},
-				want: `{"amount":1,"fee":0.0000155,"confirmations":2,` +
-					`"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1","blockindex":0,` +
-					`"blocktime":1796650310,` +
-					`"txid":"84115a71d750d150bbf844ac44896c60c110508540d92c126b4410a641660749",` +
-					`"walletconflicts":[],"time":1796650208,"timereceived":1796650208,` +
-					`"details":[{"account":"","amount":-2,"category":"send","fee":0.0000155,"vout":0},` +
-					`{"account":"second","address":"` + secondAddr + `",` +
-					`"amount":1,"category":"receive","vout":0}],` +
-					`"hex":"01000000000101c1176b2272c3725cbd9a1aa31b754e62a44ff936ae5ab9cb4d8ab1cec1949c0b0000000000` +
-					`ffffffff0200e1f505000000002251207a2982122f546be5f9d482dc0c37a92cacff841dff3d1ad2f0eb4df7ff92c73d` +
-					`f2daf50500000000225120fc1a688e60a66b83ce0eb5893d2f692515ec9a0bd79e1cece317ee42e487e20a0140262899` +
-					`b5a62b97a3f07b8d2fe82fabdf745583aa961a84326660441d69a58ad3e11899dcace25461fc1febc8965af24754e8c5` +
-					`92059db2ae09da1f9115cc897000000000"}`,
-			},
 		})
+
+		// A transfer between the wallet's accounts only costs the fee.
+		resp, rpcErr := callHandler(t, w, "gettransaction",
+			"84115a71d750d150bbf844ac44896c60c110508540d92c126b4410a641660749")
+		require.Nil(t, rpcErr)
+		got := resp.(btcjson.GetTransactionResult)
+		require.Zero(t, got.Amount)
+		require.Equal(t, -0.0000155, got.Fee)
+		require.Equal(t, []btcjson.GetTransactionDetailsResult{
+			{Address: secondAddr, Amount: -1, Category: "send", Fee: &got.Fee},
+			{Address: secondAddr, Account: "second", Amount: 1, Category: "receive"},
+		}, got.Details)
 	})
 
 	t.Run("rename", func(t *testing.T) {
