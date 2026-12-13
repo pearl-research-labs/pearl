@@ -1,80 +1,38 @@
 # Rebuilding transaction history
 
-It is unlikely, but possible and unfortunate, that transaction history in the
-wallet database may not represent reality.  This may be due to a programming
-mistake or the transaction database becoming corrupted.  Thankfully, all
-transactions are publicly recorded on the blockchain, and transactions
-necessary for a fully functional wallet can be recovered.  This process is
-called rescanning, and the following guide will demonstrate how to force such a
-rescan.
+Normal restarts resume synchronization from the last committed block. Use
+this procedure for missing historical payments or accounts added after an
+earlier scan. An ordinary rescan cannot recover a missing seed, an unpublished
+transaction absent from the database, or payments before the wallet birthday.
 
-Rescans are automatically performed each time the wallet syncs to the network.
-These are used to "catch up" the wallet to the newest best block in the block
-chain.  For example, the following log messages at startup indicate that an
-out-of-sync wallet started a rescan for all addresses and unspent outputs since
-some block.
+1. Make sure all required accounts are present. Stop Desktop, Oyster and any
+   launcher that might restart the daemon. Back up the whole wallet directory
+   to a separate location. Keep the seed and passphrases safe.
+2. Use `dropwtxmgr` from the **same version** as the upgraded wallet. Older
+   versions can discard pending payments. To build from the repository root,
+   run the following command.
 
-```
-13:45:03 2015-04-13 [INF] WLLT: Started rescan from block 00000000001703b1a9dfd4865d587cd3f3cbb2f8e6ce9b44668e78ad8d4a7377 (height 205921) for 1 address
-...
-13:45:49 2015-04-13 [INF] WLLT: Finished rescan for 1 address (synced to block 0000000005cecab1013ecb1275a3e0c9623c4a497a57b6b6bf0fc1525aca1fbf, height 335146)
-```
+   ```sh
+   go build -o bin/dropwtxmgr ./wallet/cmd/dropwtxmgr
+   ```
 
-During the rescan, relevant transactions from previously unseen blocks are added
-to the wallet database and spend tracking is updated accordingly.  After the
-rescan at startup finishes, a wallet is marked in sync with the chain.
+3. Select the correct network's `wallet.db` explicitly. Replace the example
+   path, check the prompt and confirm.
 
-When wallet is started without any transaction history, a rescan is performed
-for all blocks since the creation date of the wallet's first address.  There are
-two situations when this holds true:
+   ```sh
+   ./bin/dropwtxmgr --db=/absolute/path/to/wallet.db
+   ```
 
-1. The wallet is newly created or was recreated from the seed
-2. The transaction history is explicitly deleted
+   The tool resets mined history and the scan checkpoint in one database
+   update. Signed pending transactions, receipt times, pending credits and
+   input reservations survive. An unreadable pending record aborts the reset.
+   The `-f` option skips the prompt only.
+4. Restart Oyster with the usual peer settings. It scans from the first
+   relevant block, including the birthday block. Wait for `getsyncprogress`
+   to report `synced` before comparing addresses, history and balances.
+   If interrupted, restart normally to resume from the committed checkpoint.
 
-The second case is how a forced rescan is performed.
-
-Oyster will not drop transaction history by itself, as this is something that
-should not be necessary under normal wallet operation.  However, a tool,
-`dropwtxmgr`, is provided in the `cmd/dropwtxmgr` directory which may be used to
-drop the wallet transaction manager (wtxmgr) history from a wallet database.
-`task build:blockchain` does not build the tool. Build it from the repository
-root and put it in your PATH:
-
-```bash
-go build -o bin/dropwtxmgr ./wallet/cmd/dropwtxmgr
-```
-
-Dropping transaction history given the default database location can be
-performed by stopping wallet (to release the database) and running the tool,
-answering yes to the prompt:
-
-```
-$ dropwtxmgr
-Database path: /home/username/.oyster/mainnet/wallet.db
-Drop all Oyster transaction history? [y/N] y
-Dropping wtxmgr namespace
-```
-
-If the wallet database is in another location or transaction history for a
-different network (e.g. testnet or simnet) must be dropped, the full database
-path may be specified:
-
-```
-$ dropwtxmgr --db ~/.oyster/testnet/wallet.db
-Database path: /home/username/.oyster/testnet/wallet.db
-Drop all Oyster transaction history? [y/N] y
-Dropping wtxmgr namespace
-```
-
-After dropping transaction history, Oyster may be restarted and a full rescan
-will be triggered to sync the wallet:
-
-```
-$ Oyster
-14:05:31 2015-04-13 [INF] OYSTR: No recorded transaction history -- needs full rescan
-...
-14:05:31 2015-04-13 [INF] WLLT: Started rescan from block 000000000000e37b0f99af2e434834123b5459e31e17937169ce81ed0cc4d61c (height 193191) for 1 address
-...
-14:07:06 2015-04-13 [INF] WLLT: Finished rescan for 1 address (synced to block 00000000049041b5bd7f8ac86c8f1d32065053aefbe8c31e25ed03ef015a725a, height 335482)
-
-```
+Oyster does not announce any payment during the scan. As blocks arrive, a
+pending payment may confirm or a confirmed competing spend may remove it
+and its descendants. See the [upgrade guide](p2p-upgrade.md#payments-and-balances)
+before taking any manual action.

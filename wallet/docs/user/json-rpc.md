@@ -80,6 +80,7 @@ current parameters and result fields. `getinfo` reports wallet fields only.
 ### Balances and history
 
 - `getbalance`
+- `getbalancesnapshot`
 - `getreceivedbyaddress`
 - `gettransaction`
 - `listaccounts`
@@ -108,6 +109,7 @@ from a known common ancestor if the wallet reports `Block not found`.
 
 ### Coins and sending
 
+- `getpaymentquote`
 - `listlockunspent`
 - `listunspent`
 - `lockunspent`
@@ -137,6 +139,10 @@ from a known common ancestor if the wallet reports `Block not found`.
    `txid` and an optional `warning`. Independent legacy calls without the
    review still return a transaction ID string.
 
+The minimum new payment rate is 1,000 grains per 1,000 virtual bytes
+(0.00001 PRL). The reviewed `fee_limit` is an absolute amount in grains,
+including dust absorbed into the fee.
+
 Spending defaults to one confirmation. At `minconf=0` only verified wallet
 change can supplement confirmed inputs. Incoming pending credits remain
 visible in read queries and appear as unspendable in `listunspent`.
@@ -152,7 +158,9 @@ After a lost reply, check history before submitting another payment.
 
 - `rebroadcasttransaction` takes `[txid, ancestors]`. It reuses the original
   signed bytes, parents first. A silent peer may already have the payment.
-  Check the returned `announced` IDs and any partial relay `warning`.
+  Check `announced` for the IDs requested by peers. A `warning` can
+  accompany an empty list when no peer requested the payment, or a partial
+  list if the relay stopped early.
 - `removetransaction` takes `[txid, descendants]`. It forgets the payment
   and those pending descendants locally and releases their inputs. **This
   cannot guarantee cancellation.** Peers may still confirm the original.
@@ -198,7 +206,9 @@ policy below.
 
 - `chainsynced`
 - `createnewaccount`
+- `getbalancesnapshot`
 - `getbestblock`
+- `getpaymentquote`
 - `getsyncprogress`
 - `listaddresstransactions`
 - `listalltransactions`

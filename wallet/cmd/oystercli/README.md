@@ -25,12 +25,11 @@ for its exact location — point them at the built `oyster`, or pass
 ## What it does
 
 - **Overview** — per-account balances, pending funds, recent activity.
-- **Send** — guided flow with address/amount validation, a review step, and automatic unlock prompting; the fee rate
-  defaults to the network's minimum relay fee (0.00001 PRL/kB). Under SPV, an offline send is rejected before signing.
-  Once a payment is stored, the daemon returns its txid and keeps it pending even if peers reject it or do not request
-  it. Keys imported with earlier oyster releases are not supported: the wallet ignores them and does not count or spend
-  coins on them. The keys stay in `wallet.db`; to get one, run oyster v1.6.0 on a copy of the wallet directory, unlock
-  the wallet, and use `dumpprivkey`.
+- **Send** — enter an amount or Max. Review the recipient, exact fee and
+  total debit before unlocking. The client uses confirmed inputs and defaults
+  to 0.00001 PRL per 1,000 virtual bytes. See the
+  [compatibility notes](../../docs/user/json-rpc.md#coins-and-sending) for
+  unsupported imported keys.
 - **Receive** — fresh or current addresses, rendered with a scannable QR code.
 - **Transactions** — paged history browser, newest first, with page filtering
   and a full detail view. Pages are sized to the terminal, so the **Older** and
@@ -44,14 +43,12 @@ for its exact location — point them at the built `oyster`, or pass
   lists what matches, since the list redraws every row on each key press.
 - **Security** — lock/unlock, passphrase change, private key reveal in WIF
   (guarded), message signing and verification.
-- **Node & sync** — oyster and pearld state at a glance, including the SPV
-  peer count (a send needs at least one peer).
+- **Node & sync** — check P2P peers, synchronization and send readiness.
 - **Troubleshoot**
-  - *RPC console*: run any wallet RPC (or node RPC via oyster's passthrough)
-    with method autocompletion and pretty-printed results.
-  - *Doctor*: pass/warn/fail checks for config, certificates, wallet.db, TCP
-    reachability, TLS, auth, sync, and pearld connectivity, with an
-    exportable, credential-free report.
+  - *RPC console* runs wallet methods with autocompletion. Use pearld directly
+    for node commands.
+  - *Doctor* checks configuration, certificates, wallet.db, connectivity,
+    authentication and synchronization. It can export a credential-free report.
   - *Logs*: tail or follow the local oyster log with level colorization.
 
 ## Connecting
@@ -92,7 +89,9 @@ When no daemon is reachable, oystercli provisions and manages one for you:
 - **Create a wallet** (when none exists) — drives `oyster --createfromfile`
   (the desktop wallet's mechanism), with a seed backup ceremony for new
   wallets. Restores recover funds by rescanning from the wallet birthday you
-  enter, or from the chain's genesis when you leave it empty.
+  enter, or from the chain's genesis when you leave it empty. Include the
+  default account in the restore count. The seed recovers accounts by index,
+  so additional accounts get new names.
 - **Start oyster now** — spawns the daemon detached (it keeps running after
   oystercli exits; the PID and log path are printed), waits for its RPC, and
   connects.
@@ -152,41 +151,24 @@ are not offered; that machine's operator owns its configuration.
 
 ## Pending transactions
 
-Under SPV, a new send requires at least one connected peer. If none are connected, the daemon rejects the send before
-signing or storing a payment. Once the signed transaction is stored, the daemon retains it as pending and returns its
-txid even if peers reject it, disconnect, or never request it. The payment's inputs remain reserved while it is pending.
+A fresh send requires a synchronized wallet and a peer able to relay
+transactions. Oyster records the signed payment and reserves its inputs
+before announcing it once. A txid identifies that record. Only a block
+confirms the payment. After a lost reply, check history before sending again.
 
-Fresh sends rejected by that check return JSON-RPC code `-9` (`btcjson.ErrRPCClientNotConnected`). Oystercli uses only
-this code to show that funds were untouched and offer **Retry** for a fresh send. It never infers this from the error
-message. Other failures, including text containing "not relayed" and older daemons' message-only errors, use the generic
-failure flow.
+Open a pending send in **Transactions** to review its dependencies.
 
-A returned txid identifies a pending payment; it does not prove peer acceptance or confirmation. SPV makes one initial
-broadcast attempt and does not rebroadcast automatically. Retry using the original txid and signed transaction; creating
-another send can pay the recipient twice. A retained payment stays pending until confirmed, conflicted by a verified
-block, or explicitly removed.
+- **Rebroadcast** uses the original signatures, even while locked. Review all
+  pending parents first. They will be sent in order before the selected
+  transaction. A peer that already has the transaction may stay silent.
+- **Remove** forgets the selected payment and the pending descendants shown
+  for review. This releases their inputs locally. **It cannot cancel a
+  payment already held by a peer.** Sending again can pay the recipient twice.
 
-The offline check applies when the wallet is asked to create a new payment: it can stop before a signed transaction
-exists. `PublishTransaction` instead receives a transaction that has already been signed. For example, a caller could
-send that transaction through another node before asking this wallet to publish it. Having no SPV peers connected now
-does not rule out that earlier broadcast. The wallet therefore stores relevant signed transactions as pending and
-attempts to relay them, even with zero connected SPV peers.
-
-The two actions below apply to sends this wallet made. An incoming payment that is still unconfirmed gets neither: the
-daemon never announced it, so there is no send to rebroadcast or remove.
-
-From a pending send's detail view:
-
-- **Rebroadcast** — announces it again, pending ancestors first, via `rebroadcasttransaction`, and reports that
-  attempt's relay result. Success does not prove acceptance or confirmation. "No peer requested it" can also mean peers
-  already hold the signed transaction, so this result keeps generic JSON-RPC code `-32603` and never offers a fresh-send
-  Retry. A rejection is shown and the transaction stays pending; Remove drops it.
-- **Remove** — forgets it, and every pending transaction spending from it, via `removetransaction`, so their inputs
-  become spendable again. The network is not consulted: a peer that already holds the transaction may still mine it, and
-  spending the freed inputs again is then a double-spend attempt. The CLI always asks for confirmation first.
-
-Both are available in the RPC console as well, and neither is ever run automatically. Both also work with a
-pearld-backed daemon, which in addition resends pending transactions after each rescan.
+Oyster never rebroadcasts automatically. See the
+[upgrade guide](../../docs/user/p2p-upgrade.md) for the P2P settings and
+the limits of wallet recovery. `oystercli --connect` selects a wallet RPC
+server. Configure exclusive P2P peers on the Oyster daemon.
 
 ## Testnet
 
