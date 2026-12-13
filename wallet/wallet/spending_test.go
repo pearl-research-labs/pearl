@@ -52,7 +52,7 @@ func TestPendingChangeRequiresVerifiedAncestry(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-				v, err := w.spendView(tx, nil)
+				v, err := w.spendView(tx, w.spendingLocks())
 				if err != nil {
 					return err
 				}

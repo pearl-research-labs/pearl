@@ -215,7 +215,7 @@ func TestExpiredTimeoutWaitsForTxCreation(t *testing.T) {
 		w.lockStateMu.Lock()
 		result := make(chan error, 1)
 		go func() {
-			_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
+			_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
 			result <- err
 		}()
 		<-time.After(shortTimeout)
@@ -234,7 +234,7 @@ func TestCreateTxLockedWallet(t *testing.T) {
 	fundWallet(t, w, 100_000)
 	w.Lock()
 
-	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
+	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
 	require.Nil(t, tx)
 	require.Equal(t, waddrmgr.ManagerError{ErrorCode: waddrmgr.ErrLocked, Description: "address manager is locked"}, err)
 }
@@ -266,7 +266,7 @@ func TestLockStateWaitsForTxCreation(t *testing.T) {
 		}()
 	}
 	run("createTx", func() {
-		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
+		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
 		assert.NoError(t, err)
 	})
 	run("Unlock", func() { assert.NoError(t, w.Unlock(passphrase, 0)) })
@@ -316,7 +316,7 @@ func TestLockStateConcurrency(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 10 {
-				_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 1, 1000, nil)
+				_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 1, 1000)
 				if !waddrmgr.IsError(err, waddrmgr.ErrLocked) {
 					assert.NoError(t, err, "createTx")
 				}
@@ -423,7 +423,7 @@ func TestLockStateOnStoppedWallet(t *testing.T) {
 		assert.NoError(t, w.ChangePrivatePassphrase(passphrase, []byte("new")))
 		assert.True(t, w.Locked())
 		w.Lock()
-		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
+		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
 		assert.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "createTx: %v", err)
 	}))
 }
@@ -457,7 +457,7 @@ func TestLockStateAfterClose(t *testing.T) {
 		require.ErrorIs(t, w.ChangePrivatePassphrase(passphrase, []byte("new")), walletdb.ErrDbNotOpen)
 		w.Lock()
 		require.True(t, w.Locked())
-		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
+		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
 		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "createTx: %v", err)
 	})
 
@@ -540,7 +540,7 @@ func TestCreateTxCountsFromTipAfterWaiting(t *testing.T) {
 	var tx *txauthor.AuthoredTx
 	go func() {
 		var err error
-		tx, err = w.createTx([]*wire.TxOut{output}, 0, 2, 1000, nil)
+		tx, err = w.createTx([]*wire.TxOut{output}, 0, 2, 1000)
 		created <- err
 	}()
 	setSyncedTip(t, w, synced+1)

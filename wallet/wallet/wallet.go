@@ -28,7 +28,6 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
-	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
@@ -93,14 +92,11 @@ type Wallet struct {
 	newAddrMtx    sync.Mutex
 	failedWatches map[uint32]btcutil.Address // guarded by newAddrMtx
 
-	// A newly created pearld payment reserves inputs immediately but can still
-	// fail before acceptance. Protect its first attempt from competing relay,
-	// removal and child spends. Never hold pendingMu across backend calls.
-	pendingMu  sync.Mutex
-	submitting map[chainhash.Hash]bool
-
-	lockedOutpoints    map[wire.OutPoint]struct{}
-	lockedOutpointsMtx sync.Mutex
+	// Serialize changes to input locks and in-flight payments with local
+	// recording and removal. Never hold this lock across network calls.
+	pendingMu       sync.Mutex
+	submitting      map[chainhash.Hash]bool
+	lockedOutpoints map[wire.OutPoint]struct{}
 
 	// recoveryWindow is the recovery look-ahead, the constant of the same name.  Tests set it to 0 to sync without
 	// recovery.
@@ -714,16 +710,9 @@ func locateBirthdayBlock(chainClient chainConn, birthday time.Time) (*waddrmgr.B
 	return birthdayBlock, nil
 }
 
-// createTx creates a new signed transaction spending unspent Taproot outputs of the given account with at least
-// minconf confirmations to the given outputs. Inputs are selected largest first, and change to a new BIP0086 internal
-// address of the account and a fee at satPerKb are included as needed. All transaction creation through this function
-// is serialized, and the wallet cannot be locked until the transaction is signed. If commit is not nil, it is called
-// with the new transaction before the next creation can start; a caller that spends the transaction records it there,
-// so that the next creation does not select the same outputs. An error from commit is returned with a nil
-// transaction.
-func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32, satPerKb btcutil.Amount,
-	commit func(*txauthor.AuthoredTx) error) (*txauthor.AuthoredTx, error) {
-
+// withUnlocked serializes preparation, signing and recording. Network
+// publication happens after releasing the signing lock.
+func (w *Wallet) withUnlocked(f func() error) error {
 	w.lockStateMu.Lock()
 	defer w.lockStateMu.Unlock()
 
@@ -733,24 +722,13 @@ func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32, 
 		w.lockManager()
 	}
 	if w.Manager.IsLocked() {
-		// TODO(davec): This should be defined and exported from
-		// waddrmgr.
-		return nil, waddrmgr.ManagerError{
+		return waddrmgr.ManagerError{
 			ErrorCode:   waddrmgr.ErrLocked,
 			Description: "address manager is locked",
 		}
 	}
 
-	tx, err := w.txToOutputs(outputs, account, minconf, satPerKb)
-	if err != nil {
-		return nil, err
-	}
-	if commit != nil {
-		if err := commit(tx); err != nil {
-			return nil, err
-		}
-	}
-	return tx, nil
+	return f()
 }
 
 // Unlock unlocks the wallet's address manager and relocks it after timeout has expired. A timeout of 0 keeps the
@@ -1756,13 +1734,13 @@ func creditOlder(a, b *wtxmgr.Credit) bool {
 // ListUnspent returns the wallet's unlocked unspent outputs with at least minconf and at most maxconf confirmations,
 // newest first: unmined outputs, then by block height.
 func (w *Wallet) ListUnspent(minconf, maxconf int32) ([]*btcjson.ListUnspentResult, error) {
-	submitting := w.submissions()
+	locks := w.spendingLocks()
 	var results []*btcjson.ListUnspentResult
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		manager := w.Manager.ScopedKeyManager()
 
-		view, err := w.spendView(tx, submitting)
+		view, err := w.spendView(tx, locks)
 		if err != nil {
 			return err
 		}
@@ -1818,8 +1796,8 @@ func (w *Wallet) DumpWIFPrivateKey(addr btcutil.Address) (string, error) {
 // LockedOutpoint returns whether an outpoint has been marked as locked and
 // should not be used as an input for created transactions.
 func (w *Wallet) LockedOutpoint(op wire.OutPoint) bool {
-	w.lockedOutpointsMtx.Lock()
-	defer w.lockedOutpointsMtx.Unlock()
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
 
 	_, locked := w.lockedOutpoints[op]
 	return locked
@@ -1828,8 +1806,8 @@ func (w *Wallet) LockedOutpoint(op wire.OutPoint) bool {
 // LockOutpoint marks an outpoint as locked, that is, it should not be used as
 // an input for newly created transactions.
 func (w *Wallet) LockOutpoint(op wire.OutPoint) {
-	w.lockedOutpointsMtx.Lock()
-	defer w.lockedOutpointsMtx.Unlock()
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
 
 	w.lockedOutpoints[op] = struct{}{}
 }
@@ -1837,8 +1815,8 @@ func (w *Wallet) LockOutpoint(op wire.OutPoint) {
 // UnlockOutpoint marks an outpoint as unlocked, that is, it may be used as an
 // input for newly created transactions.
 func (w *Wallet) UnlockOutpoint(op wire.OutPoint) {
-	w.lockedOutpointsMtx.Lock()
-	defer w.lockedOutpointsMtx.Unlock()
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
 
 	delete(w.lockedOutpoints, op)
 }
@@ -1846,8 +1824,8 @@ func (w *Wallet) UnlockOutpoint(op wire.OutPoint) {
 // ResetLockedOutpoints resets the set of locked outpoints so all may be used
 // as inputs for new transactions.
 func (w *Wallet) ResetLockedOutpoints() {
-	w.lockedOutpointsMtx.Lock()
-	defer w.lockedOutpointsMtx.Unlock()
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
 
 	w.lockedOutpoints = map[wire.OutPoint]struct{}{}
 }
@@ -1856,8 +1834,8 @@ func (w *Wallet) ResetLockedOutpoints() {
 // intended to be used by marshaling the result as a JSON array for
 // listlockunspent RPC results.
 func (w *Wallet) LockedOutpoints() []btcjson.TransactionInput {
-	w.lockedOutpointsMtx.Lock()
-	defer w.lockedOutpointsMtx.Unlock()
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
 
 	locked := make([]btcjson.TransactionInput, len(w.lockedOutpoints))
 	i := 0
@@ -2048,53 +2026,59 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 	return amount, err
 }
 
-// SendOutputs creates and sends payment transactions. Coin selection is performed by the wallet, choosing inputs
-// largest first from the Taproot UTXOs of the given account. It returns the transaction upon success. Under SPV,
-// success means the payment is retained as pending, even if peers reject it. Rebroadcast that transaction by txid
-// instead of creating a retry.
-func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
-	satPerKb btcutil.Amount) (*wire.MsgTx, error) {
+// SendOutputs retains the traditional result for independent payments.
+func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int32, rate btcutil.Amount) (*wire.MsgTx, error) {
+	tx, _, err := w.SendPayment(outputs, account, minconf, rate, nil)
+	return tx, err
+}
 
+// SendPayment records one reviewed payment before its only announcement.
+// Once recorded, an uncertain relay is a warning, never a send failure.
+func (w *Wallet) SendPayment(outputs []*wire.TxOut, account uint32, minconf int32, rate btcutil.Amount, review *PaymentReview) (*wire.MsgTx, string, error) {
 	if len(outputs) == 0 {
-		return nil, txauthor.ErrNoOutputs
+		return nil, "", txauthor.ErrNoOutputs
 	}
-
-	// Ensure the outputs to be created adhere to the network's consensus rules.
-	for _, output := range outputs {
-		err := txrules.CheckOutput(output, txrules.DefaultRelayFeePerKb)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	chainClient, err := w.requireChainClient()
+	client, err := w.requireChainClient()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if err := w.requireReady(chainClient); err != nil {
-		return nil, err
+	if err := w.requireReady(client); err != nil {
+		return nil, "", err
 	}
-
-	// Reserve the selected inputs before another send can select them.
-	var ourAddrs []btcutil.Address
-
-	created, err := w.createTx(outputs, account, minconf, satPerKb, func(tx *txauthor.AuthoredTx) error {
-		if chainClient, err = w.requireChainClient(); err != nil {
+	var tx *wire.MsgTx
+	var addrs []btcutil.Address
+	err = w.withUnlocked(func() error {
+		plan, err := w.planPayment(outputs, account, minconf, rate, review != nil && review.Max)
+		if err != nil {
 			return err
 		}
-		if err := w.requireReady(chainClient); err != nil {
+		if err := plan.checkReview(outputs, review); err != nil {
 			return err
 		}
-		ourAddrs, err = w.recordTransaction(tx.Tx, true)
+		if client, err = w.requireChainClient(); err != nil {
+			return err
+		}
+		if err := w.requireReady(client); err != nil {
+			return err
+		}
+		if err := w.signPayment(plan, account); err != nil {
+			return err
+		}
+		tx = plan.authored.Tx
+		if client, err = w.requireChainClient(); err != nil {
+			return err
+		}
+		progress, err := client.SyncProgress()
+		if err != nil {
+			return err
+		}
+		addrs, err = w.recordTransaction(tx, plan, progress)
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if err := w.publishPayment(chainClient, created.Tx, ourAddrs); err != nil {
-		return nil, err
-	}
-	return created.Tx, nil
+	return tx, w.publishPayment(client, tx, addrs), nil
 }
 
 // PublishTransaction records and relays a signed transaction supplied by a
@@ -2104,16 +2088,17 @@ func (w *Wallet) PublishTransaction(tx *wire.MsgTx) error {
 	if err != nil {
 		return err
 	}
-	addrs, err := w.recordTransaction(tx, false)
+	addrs, err := w.recordTransaction(tx, nil, nil)
 	if err != nil {
 		return err
 	}
-	return w.publishPayment(client, tx, addrs)
+	w.publishPayment(client, tx, addrs)
+	return nil
 }
 
 // recordTransaction stores a local payment. Unlike a transaction received
 // from the backend, a local proposal cannot replace another pending spend.
-func (w *Wallet) recordTransaction(tx *wire.MsgTx, requireOwned bool) ([]btcutil.Address, error) {
+func (w *Wallet) recordTransaction(tx *wire.MsgTx, plan *paymentPlan, progress *chain.SyncProgress) ([]btcutil.Address, error) {
 	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
 	if err != nil {
 		return nil, err
@@ -2131,8 +2116,27 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, requireOwned bool) ([]btcutil
 	var addrs []btcutil.Address
 	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
 		ns := dbtx.ReadBucket(wtxmgrNamespaceKey)
-		if err := w.TxStore.CheckLocalSpend(ns, rec, requireOwned); err != nil {
+		if plan == nil {
+			prior, err := w.TxStore.TxDetails(ns, &rec.Hash)
+			if err != nil {
+				return err
+			}
+			if prior != nil {
+				if prior.Block.Height != -1 {
+					return ErrTxConfirmed
+				}
+				if prior.MsgTx.WitnessHash() != tx.WitnessHash() {
+					return errors.New("signed bytes differ from the stored payment")
+				}
+			}
+		}
+		if err := w.TxStore.CheckLocalSpend(ns, rec, plan != nil); err != nil {
 			return err
+		}
+		if plan != nil {
+			if err := w.recheckPayment(dbtx, plan, progress); err != nil {
+				return err
+			}
 		}
 		var err error
 		addrs, err = w.addRelevantTx(dbtx, rec, nil)
@@ -2163,16 +2167,22 @@ func duplicateReply(err error) bool {
 	return errors.Is(err, chain.ErrTxAlreadyInMempool) || errors.Is(err, chain.ErrTxAlreadyConfirmed)
 }
 
-func (w *Wallet) publishPayment(client chain.Interface, tx *wire.MsgTx, addrs []btcutil.Address) error {
+func (w *Wallet) publishPayment(client chain.Interface, tx *wire.MsgTx, addrs []btcutil.Address) string {
 	id := tx.TxHash()
 	defer w.finishSubmission(id)
+	warning := ""
 	if err := client.NotifyReceived(addrs); err != nil {
+		warning = "Unable to watch payment until the next sync."
 		log.Warnf("Unable to watch pending transaction %v: %v", id, err)
 	}
 	if err := relayTransaction(client, tx); err != nil {
 		log.Warnf("Retaining pending transaction %v after broadcast: %q", id, err)
+		if errors.Is(err, chain.ErrTxNotRelayed) {
+			return "No peer requested this transaction. It remains pending."
+		}
+		return fmt.Sprintf("Payment remains pending. Relay failed (%v).", err)
 	}
-	return nil
+	return warning
 }
 
 func (w *Wallet) finishSubmission(ids ...chainhash.Hash) {

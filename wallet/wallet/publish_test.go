@@ -166,9 +166,10 @@ func externalTaprootOutput(t *testing.T, value int64) *wire.TxOut {
 func sendTo(t *testing.T, w *Wallet, value int64, minconf int32) *wire.MsgTx {
 	t.Helper()
 
-	tx, err := w.SendOutputs(
-		[]*wire.TxOut{externalTaprootOutput(t, value)}, 0, minconf, 1000,
-	)
+	out := externalTaprootOutput(t, value)
+	quote, err := w.QuotePayment(out, 0, minconf, 1000, false)
+	require.NoError(t, err)
+	tx, _, err := w.SendPayment([]*wire.TxOut{out}, 0, minconf, 1000, &PaymentReview{FeeLimit: quote.Fee, Ancestors: quote.Ancestors})
 	require.NoError(t, err)
 	return tx
 }
@@ -366,7 +367,7 @@ func TestSPVRepublishKeepsPendingDescendants(t *testing.T) {
 func TestSPVPublishExternalTransactionNotRelayed(t *testing.T) {
 	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
-	created, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
+	created, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
 	require.NoError(t, err)
 
 	// The raw caller already has the signed bytes and may have relayed them elsewhere, even though this wallet has

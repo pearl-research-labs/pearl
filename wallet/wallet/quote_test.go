@@ -7,6 +7,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,7 +45,7 @@ func TestMaxQuoteLocked(t *testing.T) {
 	require.Len(t, unspent, 31)
 	require.NoError(t, w.Unlock([]byte("world"), time.Minute))
 	dest.Value = int64(q.Amount)
-	signed, err := w.createTx([]*wire.TxOut{dest}, 0, 1, 1000, nil)
+	signed, err := w.createTx([]*wire.TxOut{dest}, 0, 1, 1000)
 	require.NoError(t, err)
 	require.Equal(t, q.Fee, signed.Fee)
 	require.Equal(t, q.VSize, signed.VSize)
@@ -62,4 +63,70 @@ func TestQuoteDustAndAncestors(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, btcutil.Amount(400), q.Fee)
 	require.Zero(t, q.Change)
+}
+
+func TestPaymentRequiresReviewedParents(t *testing.T) {
+	pc := newPendingChain(t)
+	w := pc.w
+	out := externalTaprootOutput(t, 10000)
+	outputs := []*wire.TxOut{out}
+	q, err := w.QuotePayment(out, 0, 0, 1000, false)
+	require.NoError(t, err)
+	before := internalKeyCount(t, w)
+	var sent []chainhash.Hash
+	pc.client.send = func(tx *wire.MsgTx) error {
+		sent = append(sent, tx.TxHash())
+		return chain.ErrTxNotRelayed
+	}
+	for _, review := range []*PaymentReview{nil, {FeeLimit: q.Fee, Ancestors: q.Ancestors[:1]}, {FeeLimit: q.Fee - 1, Ancestors: q.Ancestors}} {
+		_, _, err = w.SendPayment(outputs, 0, 0, 1000, review)
+		require.ErrorIs(t, err, ErrReviewRequired)
+	}
+	require.Equal(t, before, internalKeyCount(t, w))
+	require.Empty(t, sent)
+	tx, warning, err := w.SendPayment(outputs, 0, 0, 1000, &PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors})
+	require.NoError(t, err)
+	require.Contains(t, warning, "No peer requested")
+	require.Equal(t, []chainhash.Hash{tx.TxHash()}, sent)
+	pending, _ := walletTxState(t, w)
+	require.Len(t, pending, 3)
+}
+
+func TestRecordRechecksInputAndTip(t *testing.T) {
+	for _, change := range []string{"locked", "detached", "witness"} {
+		t.Run(change, func(t *testing.T) {
+			pc := newPendingChain(t)
+			w := pc.w
+			plan, err := w.planPayment([]*wire.TxOut{externalTaprootOutput(t, 10000)}, 0, 0, 1000, false)
+			require.NoError(t, err)
+			require.NoError(t, w.signPayment(plan, 0))
+			tip := readyAt(testBlockHeight, *testBlockHash)
+			switch change {
+			case "locked":
+				w.LockOutpoint(plan.inputs[0].OutPoint)
+			case "detached":
+				tip.TipHash[0] ^= 1
+			case "witness":
+				plan.proofs[pc.parent.TxHash()] = chainhash.Hash{}
+			}
+			_, err = w.recordTransaction(plan.authored.Tx, plan, tip)
+			require.Error(t, err)
+			pending, _ := walletTxState(t, w)
+			require.Len(t, pending, 2)
+		})
+	}
+}
+
+func TestMaxMustStillMatchReview(t *testing.T) {
+	w := testWallet(t)
+	fundWallet(t, w, 100000)
+	out := externalTaprootOutput(t, 0)
+	q, err := w.QuotePayment(out, 0, 1, 1000, true)
+	require.NoError(t, err)
+	out.Value = int64(q.Amount)
+	fundWallet(t, w, 50000)
+	_, _, err = w.SendPayment([]*wire.TxOut{out}, 0, 1, 1000, &PaymentReview{Max: true, FeeLimit: 1000})
+	require.ErrorIs(t, err, ErrReviewRequired)
+	pending, _ := walletTxState(t, w)
+	require.Empty(t, pending)
 }

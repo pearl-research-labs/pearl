@@ -13,7 +13,7 @@ func TestLocalProposalCannotReplacePendingChain(t *testing.T) {
 	c := &scriptedChainClient{}
 	w.chainClient = c
 	funding := fundWallet(t, w, 100_000)
-	proposal, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 40_000)}, 0, 1, 1000, nil)
+	proposal, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 40_000)}, 0, 1, 1000)
 	require.NoError(t, err)
 	parent := sendTo(t, w, 50_000, 1)
 	child := sendTo(t, w, 20_000, 0)
@@ -68,12 +68,12 @@ func TestParentRemovedDuringSigning(t *testing.T) {
 	w.chainClient = &scriptedChainClient{}
 	funding := fundWallet(t, w, 100_000)
 	parent := sendTo(t, w, 50_000, 1)
-	_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 0, 1000, func(tx *txauthor.AuthoredTx) error {
-		_, err := w.RemoveTransaction(parent.TxHash())
-		require.NoError(t, err)
-		_, err = w.recordTransaction(tx.Tx, true)
-		return err
-	})
+	plan, err := w.planPayment([]*wire.TxOut{externalTaprootOutput(t, 10000)}, 0, 0, 1000, false)
+	require.NoError(t, err)
+	require.NoError(t, w.signPayment(plan, 0))
+	_, err = w.RemoveTransaction(parent.TxHash())
+	require.NoError(t, err)
+	_, err = w.recordTransaction(plan.authored.Tx, plan, readyAt(testBlockHeight, *testBlockHash))
 	require.ErrorContains(t, err, "no longer available")
 	pending, spendable := walletTxState(t, w)
 	require.Empty(t, pending)

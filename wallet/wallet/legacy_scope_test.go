@@ -180,7 +180,7 @@ func TestV115SimnetWallet(t *testing.T) {
 		}
 		require.Contains(t, scan.request.Scripts, string(credit.PkScript))
 	}
-	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 500_000_000)}, 0, 1, 1000, nil)
+	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 500_000_000)}, 0, 1, 1000)
 	require.NoError(t, err)
 	require.Len(t, tx.Tx.TxIn, 3)
 	require.Equal(t, btcutil.Amount(600_000_000), tx.TotalInput)

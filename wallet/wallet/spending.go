@@ -27,24 +27,30 @@ import (
 // spendView is local to one read of the store. The reservation index
 // proves who spends an output, the signed transaction proves who funds it.
 type spendView struct {
-	tip        waddrmgr.BlockStamp
-	outputs    map[wire.OutPoint]*ownedOutput
-	reserved   map[wire.OutPoint][]chainhash.Hash
-	pending    map[chainhash.Hash]*wire.MsgTx
-	children   map[chainhash.Hash][]chainhash.Hash
-	submitting map[chainhash.Hash]bool
-	locked     map[wire.OutPoint]struct{}
+	tip      waddrmgr.BlockStamp
+	outputs  map[wire.OutPoint]*ownedOutput
+	reserved map[wire.OutPoint][]chainhash.Hash
+	pending  map[chainhash.Hash]*wire.MsgTx
+	children map[chainhash.Hash][]chainhash.Hash
+	spendLocks
+	// Non-nil only during final recording. Never run signatures in a writer.
+	proofs map[chainhash.Hash]chainhash.Hash
 	// A nil entry denotes an invalid parent or a cycle.
 	verified map[chainhash.Hash][]chainhash.Hash
 }
 
-func (w *Wallet) submissions() map[chainhash.Hash]bool {
-	w.pendingMu.Lock()
-	defer w.pendingMu.Unlock()
-	return maps.Clone(w.submitting)
+type spendLocks struct {
+	submitting map[chainhash.Hash]bool
+	locked     map[wire.OutPoint]struct{}
 }
 
-func (w *Wallet) spendView(tx walletdb.ReadTx, submitting map[chainhash.Hash]bool) (*spendView, error) {
+func (w *Wallet) spendingLocks() spendLocks {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	return spendLocks{maps.Clone(w.submitting), maps.Clone(w.lockedOutpoints)}
+}
+
+func (w *Wallet) spendView(tx walletdb.ReadTx, locks spendLocks) (*spendView, error) {
 	ns := tx.ReadBucket(wtxmgrNamespaceKey)
 	addrNS := tx.ReadBucket(waddrmgrNamespaceKey)
 	tip, err := waddrmgr.FetchSyncedTo(addrNS)
@@ -59,14 +65,11 @@ func (w *Wallet) spendView(tx walletdb.ReadTx, submitting map[chainhash.Hash]boo
 		tip:        *tip,
 		outputs:    make(map[wire.OutPoint]*ownedOutput, len(credits)),
 		reserved:   reserved,
-		submitting: submitting,
+		spendLocks: locks,
 		pending:    make(map[chainhash.Hash]*wire.MsgTx),
 		children:   make(map[chainhash.Hash][]chainhash.Hash),
 		verified:   make(map[chainhash.Hash][]chainhash.Hash),
 	}
-	w.lockedOutpointsMtx.Lock()
-	v.locked = maps.Clone(w.lockedOutpoints)
-	w.lockedOutpointsMtx.Unlock()
 	for _, c := range credits {
 		out, err := w.ownedCredit(addrNS, c, tip.Height)
 		if err != nil {
@@ -170,12 +173,20 @@ func (w *Wallet) verifyParent(v *spendView, id chainhash.Hash, depth int) []chai
 			return nil
 		}
 	}
-	hashes := txscript.NewTxSigHashes(parent, prevs)
-	for i, in := range parent.TxIn {
-		out := prevs.FetchPrevOutput(in.PreviousOutPoint)
-		vm, err := txscript.NewEngine(out.PkScript, parent, i, txscript.StandardVerifyFlags, nil, hashes, out.Value, prevs)
-		if err != nil || vm.Execute() != nil {
+	if v.proofs != nil {
+		// Txids in the signed inputs commit to the exact previous outputs.
+		// Only reuse a verification for byte-identical witness data.
+		if hash, ok := v.proofs[id]; !ok || hash != parent.WitnessHash() {
 			return nil
+		}
+	} else {
+		hashes := txscript.NewTxSigHashes(parent, prevs)
+		for i, in := range parent.TxIn {
+			out := prevs.FetchPrevOutput(in.PreviousOutPoint)
+			vm, err := txscript.NewEngine(out.PkScript, parent, i, txscript.StandardVerifyFlags, nil, hashes, out.Value, prevs)
+			if err != nil || vm.Execute() != nil {
+				return nil
+			}
 		}
 	}
 	ids = append(ids, id)

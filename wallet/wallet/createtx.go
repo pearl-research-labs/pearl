@@ -5,13 +5,17 @@
 package wallet
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"iter"
+	"slices"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
@@ -50,6 +54,10 @@ type PaymentQuote struct {
 type paymentPlan struct {
 	PaymentQuote
 	authored *txauthor.AuthoredTx
+	account  uint32
+	minconf  int32
+	inputs   []wtxmgr.Credit
+	proofs   map[chainhash.Hash]chainhash.Hash
 }
 
 // QuotePayment accepts one output. For Max only its script is used.
@@ -78,11 +86,11 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 			}
 		}
 	}
-	submitting := w.submissions()
+	locks := w.spendingLocks()
 	var v *spendView
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		var err error
-		v, err = w.spendView(tx, submitting)
+		v, err = w.spendView(tx, locks)
 		return err
 	})
 	if err != nil {
@@ -112,7 +120,14 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 	}
 	quote := PaymentQuote{Amount: a.TotalInput - a.Fee - change, Fee: a.Fee, Change: change,
 		InputCount: len(a.Tx.TxIn), VSize: a.VSize, Tip: v.tip, Ancestors: ancestors}
-	return &paymentPlan{PaymentQuote: quote, authored: a}, nil
+	plan := &paymentPlan{PaymentQuote: quote, authored: a, account: account, minconf: minconf, proofs: make(map[chainhash.Hash]chainhash.Hash)}
+	for _, in := range a.Tx.TxIn {
+		plan.inputs = append(plan.inputs, v.outputs[in.PreviousOutPoint].Credit)
+	}
+	for _, id := range ancestors {
+		plan.proofs[id] = v.pending[id].WitnessHash()
+	}
+	return plan, nil
 }
 
 // Max normally fits in one transaction. At the package limit find the
@@ -145,19 +160,49 @@ func (w *Wallet) maxPayment(script []byte, rate btcutil.Amount, v *spendView, cr
 	return selectMax(lo)
 }
 
-func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
-	rate btcutil.Amount) (*txauthor.AuthoredTx, error) {
-	if _, err := w.requireChainClient(); err != nil {
-		return nil, err
+// PaymentReview is the user's approval for this submission only.
+type PaymentReview struct {
+	Max       bool
+	FeeLimit  btcutil.Amount
+	Ancestors []chainhash.Hash
+}
+
+var ErrReviewRequired = errors.New("payment changed, review a new quote before sending")
+
+func (p *paymentPlan) checkReview(outputs []*wire.TxOut, review *PaymentReview) error {
+	if review == nil {
+		if len(p.Ancestors) != 0 {
+			return fmt.Errorf("%w: pending parents may be missing from peers and will not be sent automatically", ErrReviewRequired)
+		}
+		return nil
 	}
-	plan, err := w.planPayment(outputs, account, minconf, rate, false)
+	if p.Fee > review.FeeLimit || !slices.Equal(p.Ancestors, review.Ancestors) || (review.Max && p.Amount != btcutil.Amount(outputs[0].Value)) {
+		return ErrReviewRequired
+	}
+	return nil
+}
+
+// Revalidate after signing against the write transaction that reserves
+// the inputs. Never silently substitute a different input or ancestor.
+func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *chain.SyncProgress) error {
+	v, err := w.spendView(tx, spendLocks{w.submitting, w.lockedOutpoints})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := w.signPayment(plan, account); err != nil {
-		return nil, err
+	if reason := syncStatus(progress, v.tip, w.ChainSynced()).SendUnavailable; reason != "" {
+		return fmt.Errorf("%w: %s", chain.ErrTxNotRelayed, reason)
 	}
-	return plan.authored, nil
+	v.proofs = p.proofs
+	for _, input := range p.inputs {
+		current := v.outputs[input.OutPoint]
+		if !w.eligible(v, current, p.minconf) || current.Account != p.account || current.Amount != input.Amount || !bytes.Equal(current.PkScript, input.PkScript) {
+			return fmt.Errorf("%w: input %v is no longer available", ErrReviewRequired, input.OutPoint)
+		}
+	}
+	if !slices.Equal(v.ancestors(p.authored.Tx), p.Ancestors) || !v.fits(p.Ancestors, p.VSize) {
+		return ErrReviewRequired
+	}
+	return nil
 }
 
 func (w *Wallet) signPayment(plan *paymentPlan, account uint32) error {
