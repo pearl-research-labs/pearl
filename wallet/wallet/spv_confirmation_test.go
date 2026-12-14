@@ -30,17 +30,6 @@ func applySPVMinedTransaction(t *testing.T, w *Wallet, tx *wire.MsgTx) wtxmgr.Bl
 	return block
 }
 
-func storedSPVTxDetails(t *testing.T, w *Wallet, hash chainhash.Hash) *wtxmgr.TxDetails {
-	t.Helper()
-	var details *wtxmgr.TxDetails
-	require.NoError(t, walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
-		var err error
-		details, err = w.TxStore.TxDetails(dbtx.ReadBucket(wtxmgrNamespaceKey), &hash)
-		return err
-	}))
-	return details
-}
-
 func TestSPVRetainedPaymentLaterConfirms(t *testing.T) {
 	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
@@ -53,7 +42,7 @@ func TestSPVRetainedPaymentLaterConfirms(t *testing.T) {
 	require.Len(t, unmined, 1)
 	require.Equal(t, sent.TxHash(), unmined[0].TxHash())
 	require.False(t, hasOutPoint(unspent, funding))
-	pending := storedSPVTxDetails(t, w, sent.TxHash())
+	pending := txDetails(t, w, sent.TxHash())
 	require.NotNil(t, pending)
 	require.EqualValues(t, -1, pending.Block.Height)
 
@@ -64,7 +53,7 @@ func TestSPVRetainedPaymentLaterConfirms(t *testing.T) {
 	require.Len(t, unspent, 1)
 	assert.Equal(t, sent.TxHash(), unspent[0].OutPoint.Hash)
 	assert.Equal(t, block, unspent[0].BlockMeta)
-	details := storedSPVTxDetails(t, w, sent.TxHash())
+	details := txDetails(t, w, sent.TxHash())
 	require.NotNil(t, details)
 	assert.Equal(t, block, details.Block)
 	var sentBytes, confirmedBytes bytes.Buffer
@@ -101,14 +90,14 @@ func TestSPVMinedConflictRemovesRetainedDescendants(t *testing.T) {
 	block := applySPVMinedTransaction(t, w, conflict.Tx)
 	unmined, unspent = walletTxState(t, w)
 	assert.Empty(t, unmined)
-	assert.Nil(t, storedSPVTxDetails(t, w, parent.TxHash()))
-	assert.Nil(t, storedSPVTxDetails(t, w, child.TxHash()))
+	assert.Nil(t, txDetails(t, w, parent.TxHash()))
+	assert.Nil(t, txDetails(t, w, child.TxHash()))
 	assert.False(t, hasOutPoint(unspent, funding),
 		"the confirmed conflicting spend still consumes the funding input")
 	require.Len(t, unspent, 1)
 	assert.Equal(t, conflict.Tx.TxHash(), unspent[0].OutPoint.Hash)
 	assert.Equal(t, block, unspent[0].BlockMeta)
-	details := storedSPVTxDetails(t, w, conflict.Tx.TxHash())
+	details := txDetails(t, w, conflict.Tx.TxHash())
 	require.NotNil(t, details)
 	assert.Equal(t, block, details.Block)
 }

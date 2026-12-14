@@ -9,6 +9,7 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -184,6 +185,53 @@ func TestDuplicateAddressDerivation(t *testing.T) {
 
 		require.NoError(t, eg.Wait())
 	}
+}
+
+func TestGetTransaction(t *testing.T) {
+	w := testWallet(t)
+	setSyncedTip(t, w, 60)
+	mined := addCredit(t, w, 50, false, 1_000)
+	pending := addCredit(t, w, unmined, false, 2_000)
+
+	receive, err := w.GetTransaction(&mined.Hash)
+	require.NoError(t, err)
+	require.NotNil(t, receive)
+	assert.Equal(t, mined.Hash.String(), receive.TxID)
+	assert.EqualValues(t, 1_000, receive.AmountGrains)
+	assert.EqualValues(t, 11, receive.Confirmations)
+	assert.Equal(t, blockHashAt(50).String(), receive.BlockHash)
+	assert.EqualValues(t, 1387737310, receive.BlockTime)
+
+	receive, err = w.GetTransaction(&pending.Hash)
+	require.NoError(t, err)
+	require.NotNil(t, receive)
+	assert.Equal(t, pending.Hash.String(), receive.TxID)
+	assert.EqualValues(t, 2_000, receive.AmountGrains)
+	assert.Zero(t, receive.Confirmations)
+	assert.Empty(t, receive.BlockHash)
+	assert.Zero(t, receive.BlockTime)
+
+	unknown, err := w.GetTransaction(&chainhash.Hash{})
+	require.NoError(t, err)
+	require.Nil(t, unknown)
+}
+
+func TestLargePaymentHistoryInGrains(t *testing.T) {
+	const amount int64 = 7_010_000_000_000_005
+	w := testWallet(t)
+	fundWallet(t, w, amount+10_000)
+	id := sendTo(t, w, amount, 1).TxHash()
+	result, err := w.GetTransaction(&id)
+	require.NoError(t, err)
+	require.Equal(t, -amount, result.AmountGrains)
+	require.EqualValues(t, -154, result.FeeGrains)
+	require.Len(t, result.Details, 1)
+	require.Equal(t, -amount, result.Details[0].AmountGrains)
+	list, err := w.ListAllTransactions()
+	require.NoError(t, err)
+	require.NotEmpty(t, list)
+	require.Equal(t, -amount, list[0].AmountGrains)
+	require.Equal(t, result.FeeGrains, list[0].FeeGrains)
 }
 
 // TestListTransactions pins the listing rules and paging. Callers page by the transactions they were shown, so a
