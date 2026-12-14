@@ -5,14 +5,15 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,59 +65,28 @@ func endOfInput(t *testing.T, input string) (printed func() string) {
 	}
 }
 
-// runaway counts what a screen does and trips past limit, so a screen that keeps going at the end of input fails the
-// test instead of spinning in it.
-type runaway struct {
-	limit   int64
-	n       atomic.Int64
-	once    sync.Once
-	tripped chan struct{}
-}
-
-func newRunaway(limit int64) *runaway {
-	return &runaway{limit: limit, tripped: make(chan struct{})}
-}
-
-// step counts one action and reports whether the limit is passed.
-func (r *runaway) step() bool {
-	if r.n.Add(1) <= r.limit {
-		return false
+// Run the EOF cases in a process we can stop and join if a screen keeps prompting.
+// A stuck screen must not outlive the test and keep using its redirected terminal.
+func TestEndOfInput(t *testing.T) {
+	const child = "OYSTERCLI_TEST_EOF"
+	if os.Getenv(child) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestEndOfInput$", "-test.timeout=10s", "-test.v")
+		cmd.Env = append(os.Environ(), child+"=1", "TMPDIR="+t.TempDir())
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
 	}
-	r.once.Do(func() { close(r.tripped) })
-	return true
-}
 
-// park stops a looping screen for good once the limit is passed.
-func (r *runaway) park() {
-	if r.step() {
-		select {}
-	}
-}
-
-// counting wraps a fake wallet's respond so every RPC is a step; past the limit every call fails.
-func (r *runaway) counting(respond func(rpcRequest) any) func(rpcRequest) any {
-	return func(req rpcRequest) any {
-		if r.step() {
-			return errFakeRPC
-		}
-		return respond(req)
-	}
-}
-
-// finish runs a screen and returns its error, failing the test when the screen passes guard's limit or does not return.
-func finish(t *testing.T, guard *runaway, run func() error) error {
-	t.Helper()
-	result := make(chan error, 1)
-	go func() { result <- run() }()
-	select {
-	case err := <-result:
-		return err
-	case <-guard.tripped:
-		require.FailNowf(t, "runaway screen", "still going after %d steps at the end of input", guard.limit)
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "did not return at the end of input")
-	}
-	return nil
+	t.Run("Submenu", testSubmenuEOF)
+	t.Run("SubmenuItem", testSubmenuItemEOF)
+	t.Run("Confirm", testConfirmEOF)
+	t.Run("MainMenu", testMainMenuEOF)
+	t.Run("Send", testSendEOF)
+	t.Run("Coins", testCoinsEOF)
+	t.Run("Screens", testScreensEOF)
+	t.Run("AccountsScript", testAccountsScript)
 }
 
 func callsOf(calls []string, method string) int {
@@ -131,11 +101,11 @@ func callsOf(calls []string, method string) int {
 
 // Every menu returns at the end of input with an error that wraps io.EOF, after running each answer actually given
 // once, and never takes the end of input as a choice.
-func TestSubmenuAtEndOfInput(t *testing.T) {
+func testSubmenuEOF(t *testing.T) {
 	tests := []struct {
 		name      string
 		input     string
-		wantFirst int64
+		wantFirst int
 		wantEOF   bool
 	}{
 		{"no input", "", 0, true},
@@ -148,14 +118,11 @@ func TestSubmenuAtEndOfInput(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			printed := endOfInput(t, tt.input)
-			guard := newRunaway(10)
-			var first, second atomic.Int64
-			err := finish(t, guard, func() error {
-				return runSubmenu("Test menu", nil,
-					submenuItem{"First", func() error { guard.park(); first.Add(1); return nil }},
-					submenuItem{"Second", func() error { guard.park(); second.Add(1); return nil }},
-				)
-			})
+			var first, second int
+			err := runSubmenu("Test menu", nil,
+				submenuItem{"First", func() error { first++; return nil }},
+				submenuItem{"Second", func() error { second++; return nil }},
+			)
 			out := printed()
 
 			if tt.wantEOF {
@@ -163,8 +130,8 @@ func TestSubmenuAtEndOfInput(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			assert.Equal(t, tt.wantFirst, first.Load(), "first item runs")
-			assert.Zero(t, second.Load(), "second item runs")
+			assert.Equal(t, tt.wantFirst, first, "first item runs")
+			assert.Zero(t, second, "second item runs")
 			assert.NotContains(t, out, "input ended", "the end of input is reported once, by main")
 		})
 	}
@@ -172,28 +139,25 @@ func TestSubmenuAtEndOfInput(t *testing.T) {
 
 // An item that fails at the end of input ends the submenu with that error instead of printing it and showing the
 // menu again.
-func TestSubmenuItemAtEndOfInput(t *testing.T) {
+func testSubmenuItemEOF(t *testing.T) {
 	printed := endOfInput(t, "1\n")
-	guard := newRunaway(10)
-	var prepared atomic.Int64
-	err := finish(t, guard, func() error {
-		return runSubmenu("Test menu", func() (string, error) { guard.park(); prepared.Add(1); return "", nil },
-			submenuItem{"Ask", func() error {
-				_, err := confirm("Sure?", "", "Yes", "No", true)
-				return err
-			}},
-		)
-	})
+	var prepared int
+	err := runSubmenu("Test menu", func() (string, error) { prepared++; return "", nil },
+		submenuItem{"Ask", func() error {
+			_, err := confirm("Sure?", "", "Yes", "No", true)
+			return err
+		}},
+	)
 	out := printed()
 
 	require.ErrorIs(t, err, io.EOF)
-	assert.Equal(t, int64(1), prepared.Load(), "the menu is not drawn again after the end of input")
+	assert.Equal(t, 1, prepared, "the menu is not drawn again after the end of input")
 	assert.NotContains(t, out, "input ended")
 }
 
 // A confirm at the end of input is never an answer, whatever is preselected. Once input has ended every later prompt
 // fails at once, so a screen that ignores one error still cannot loop.
-func TestConfirmAtEndOfInput(t *testing.T) {
+func testConfirmEOF(t *testing.T) {
 	for _, preselected := range []bool{true, false} {
 		t.Run(fmt.Sprintf("preselected=%v", preselected), func(t *testing.T) {
 			printed := endOfInput(t, "")
@@ -211,7 +175,7 @@ func TestConfirmAtEndOfInput(t *testing.T) {
 	}
 }
 
-func TestMainMenuAtEndOfInput(t *testing.T) {
+func testMainMenuEOF(t *testing.T) {
 	tests := []struct {
 		name        string
 		input       string
@@ -243,7 +207,7 @@ func TestMainMenuAtEndOfInput(t *testing.T) {
 }
 
 // The broadcast confirm defaults to Send, so it is where the end of input would spend: it must not.
-func TestSendAtEndOfInput(t *testing.T) {
+func testSendEOF(t *testing.T) {
 	const txid = "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
 	form := "1\n" + mainAddr + "\n1\n\n"
 	tests := []struct {
@@ -260,9 +224,8 @@ func TestSendAtEndOfInput(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			guard := newRunaway(50)
 			wallet := newFakeWallet(map[string]float64{"default": 5})
-			c, _ := fakeRPCClient(t, guard.counting(func(req rpcRequest) any {
+			c, _ := fakeRPCClient(t, func(req rpcRequest) any {
 				if req.Method == "getpaymentquote" {
 					return map[string]any{"amount": 100000000, "fee": 154}
 				}
@@ -274,10 +237,10 @@ func TestSendAtEndOfInput(t *testing.T) {
 					return map[string]any{"txid": txid}
 				}
 				return wallet.respond(req)
-			}))
+			})
 			printed := endOfInput(t, tt.input)
 
-			err := finish(t, guard, func() error { return sendScreen(c) })
+			err := sendScreen(c)
 			printed()
 
 			if tt.wantEOF {
@@ -290,14 +253,13 @@ func TestSendAtEndOfInput(t *testing.T) {
 	}
 }
 
-func TestCoinsAtEndOfInput(t *testing.T) {
+func testCoinsEOF(t *testing.T) {
 	resetCoinMetaCache(t)
-	guard := newRunaway(50)
 	wallet, _, _ := newFakeCoinWallet("eof", 3, 1)
-	c, _ := fakeRPCClient(t, guard.counting(wallet.respond))
+	c, _ := fakeRPCClient(t, wallet.respond)
 	printed := endOfInput(t, "")
 
-	err := finish(t, guard, func() error { return coinsScreen(c) })
+	err := coinsScreen(c)
 	out := printed()
 
 	require.ErrorIs(t, err, io.EOF)
@@ -306,7 +268,7 @@ func TestCoinsAtEndOfInput(t *testing.T) {
 }
 
 // The other screens with a prompt loop of their own end at the end of input too.
-func TestScreensAtEndOfInput(t *testing.T) {
+func testScreensEOF(t *testing.T) {
 	tests := []struct {
 		name  string
 		input string
@@ -330,19 +292,18 @@ func TestScreensAtEndOfInput(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			guard := newRunaway(50)
 			wallet := newFakeWallet(map[string]float64{"default": 1})
 			history, _ := syntheticHistory(3)
 			txs := fakeDaemonHistory(history)
-			c, _ := fakeRPCClient(t, guard.counting(func(req rpcRequest) any {
+			c, _ := fakeRPCClient(t, func(req rpcRequest) any {
 				if req.Method == "listtransactions" {
 					return txs(req)
 				}
 				return wallet.respond(req)
-			}))
+			})
 			printed := endOfInput(t, tt.input)
 
-			err := finish(t, guard, func() error { return tt.run(t, c) })
+			err := tt.run(t, c)
 			printed()
 
 			require.ErrorIs(t, err, io.EOF)
@@ -355,7 +316,7 @@ func TestScreensAtEndOfInput(t *testing.T) {
 }
 
 // The accounts submenu with a script that creates an account and then ends: the account is created once.
-func TestAccountsScriptThenEndOfInput(t *testing.T) {
+func testAccountsScript(t *testing.T) {
 	wallet := newFakeWallet(map[string]float64{"default": 1})
 	_, err := runScreen(t, wallet, "1\nspare\n", accountsScreen)
 	require.ErrorIs(t, err, io.EOF)

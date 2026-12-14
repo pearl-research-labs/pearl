@@ -87,10 +87,9 @@ func newFakeWallet(accounts map[string]float64) *fakeWallet {
 // effects and important output independently of prompt layout and styling.
 func runScreen(t *testing.T, wallet *fakeWallet, input string, screen func(*client) error) (string, error) {
 	t.Helper()
-	guard := newRunaway(50)
-	c, _ := fakeRPCClient(t, guard.counting(wallet.respond))
+	c, _ := fakeRPCClient(t, wallet.respond)
 	printed := endOfInput(t, input)
-	err := finish(t, guard, func() error { return screen(c) })
+	err := screen(c)
 	return printed(), err
 }
 
