@@ -396,7 +396,7 @@ func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32, 
 		if err != nil {
 			return err
 		}
-		if err := w.signPayment(plan, account); err != nil {
+		if err := w.signPayment(plan); err != nil {
 			return err
 		}
 		tx = plan.authored

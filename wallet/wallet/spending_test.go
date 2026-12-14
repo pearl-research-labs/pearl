@@ -160,7 +160,7 @@ func TestPendingChangeRequiresRelayFee(t *testing.T) {
 		// Mimic a signed payment retained from an older release.
 		out.Value += short
 		p.authored.Fee -= btcutil.Amount(short)
-		require.NoError(t, w.signPayment(p, 0))
+		require.NoError(t, w.signPayment(p))
 		require.NoError(t, w.PublishTransaction(p.authored.Tx))
 		b, err := w.BalanceSnapshot(nil, 0)
 		require.NoError(t, err)

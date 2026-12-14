@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"iter"
 	"math/big"
+	"slices"
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
@@ -193,7 +194,7 @@ func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Se
 		}
 		if changeOut != nil {
 			a.ChangeIndex = len(outputs)
-			tx.TxOut = append(outputs[:len(outputs):len(outputs)], changeOut)
+			tx.TxOut = append(slices.Clip(outputs), changeOut)
 			a.needsChange = true
 		}
 		return a, nil

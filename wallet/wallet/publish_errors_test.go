@@ -72,7 +72,7 @@ func TestParentRemovedDuringSigning(t *testing.T) {
 	parent := sendTo(t, w, 50_000, 1)
 	plan, err := w.planPayment([]*wire.TxOut{externalTaprootOutput(t, 10000)}, 0, 0, 1000, false)
 	require.NoError(t, err)
-	require.NoError(t, w.signPayment(plan, 0))
+	require.NoError(t, w.signPayment(plan))
 	_, err = w.RemoveTransaction(parent.TxHash())
 	require.NoError(t, err)
 	_, err = w.recordTransaction(plan.authored.Tx, plan, readyAt(testBlockHeight, *testBlockHash))

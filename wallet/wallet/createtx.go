@@ -164,9 +164,21 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 	if a.ChangeIndex >= 0 {
 		change = btcutil.Amount(a.Tx.TxOut[a.ChangeIndex].Value)
 	}
-	quote := PaymentQuote{Amount: a.TotalInput - a.Fee - change, Fee: a.Fee, Change: change,
-		InputCount: len(a.Tx.TxIn), VSize: a.VSize, Tip: v.tip, Ancestors: ancestors}
-	plan := &paymentPlan{PaymentQuote: quote, authored: a, account: account, minconf: minconf, proofs: make(map[chainhash.Hash]chainhash.Hash)}
+	plan := &paymentPlan{
+		PaymentQuote: PaymentQuote{
+			Amount:     a.TotalInput - a.Fee - change,
+			Fee:        a.Fee,
+			Change:     change,
+			InputCount: len(a.Tx.TxIn),
+			VSize:      a.VSize,
+			Tip:        v.tip,
+			Ancestors:  ancestors,
+		},
+		authored: a,
+		account:  account,
+		minconf:  minconf,
+		proofs:   make(map[chainhash.Hash]chainhash.Hash, len(ancestors)),
+	}
 	for _, id := range ancestors {
 		plan.proofs[id] = v.pending[id].WitnessHash()
 	}
@@ -185,11 +197,14 @@ var ErrReviewRequired = errors.New("payment changed, review a new quote before s
 func (p *paymentPlan) checkReview(outputs []*wire.TxOut, review *PaymentReview) error {
 	if review == nil {
 		if len(p.Ancestors) != 0 {
-			return fmt.Errorf("%w: pending parents may be missing from peers and will not be sent automatically", ErrReviewRequired)
+			return fmt.Errorf("%w: pending parents may be missing from peers and will not be sent automatically",
+				ErrReviewRequired)
 		}
 		return nil
 	}
-	if p.Fee > review.FeeLimit || !slices.Equal(p.Ancestors, review.Ancestors) || (review.Max && p.Amount != btcutil.Amount(outputs[0].Value)) {
+	if p.Fee > review.FeeLimit ||
+		!slices.Equal(p.Ancestors, review.Ancestors) ||
+		(review.Max && p.Amount != btcutil.Amount(outputs[0].Value)) {
 		return ErrReviewRequired
 	}
 	return nil
@@ -210,7 +225,10 @@ func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *ch
 	v.proofs = p.proofs
 	for op, previous := range p.authored.PreviousOutputs {
 		current := v.outputs[op]
-		if !w.eligible(v, current, p.minconf) || current.InternalAccount() != p.account || int64(current.Amount) != previous.Value || !bytes.Equal(current.PkScript, previous.PkScript) {
+		if !w.eligible(v, current, p.minconf) ||
+			current.InternalAccount() != p.account ||
+			int64(current.Amount) != previous.Value ||
+			!bytes.Equal(current.PkScript, previous.PkScript) {
 			return fmt.Errorf("%w: input %v is no longer available", ErrReviewRequired, op)
 		}
 	}
@@ -220,12 +238,12 @@ func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *ch
 	return nil
 }
 
-func (w *Wallet) signPayment(plan *paymentPlan, account uint32) error {
+func (w *Wallet) signPayment(plan *paymentPlan) error {
 	a := plan.authored
 	if a.ChangeIndex >= 0 {
 		w.newAddrMtx.Lock()
 		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			addr, err := w.newChangeAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), account)
+			addr, err := w.newChangeAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), plan.account)
 			if err != nil {
 				return err
 			}

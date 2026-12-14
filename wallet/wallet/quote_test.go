@@ -99,7 +99,7 @@ func TestRecordRechecksInputAndTip(t *testing.T) {
 			w := pc.w
 			plan, err := w.planPayment([]*wire.TxOut{externalTaprootOutput(t, 10000)}, 0, 0, 1000, false)
 			require.NoError(t, err)
-			require.NoError(t, w.signPayment(plan, 0))
+			require.NoError(t, w.signPayment(plan))
 			tip := readyAt(testBlockHeight, *testBlockHash)
 			switch change {
 			case "locked":
