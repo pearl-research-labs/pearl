@@ -71,20 +71,17 @@ func TestExclusivePeerSelection(t *testing.T) {
 	const target = "127.0.0.1:44108"
 	d := t.TempDir()
 	cache := filepath.Join(d, "peers.json")
-	if err := os.WriteFile(cache, []byte("invalid cached peers"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	const contents = "invalid cached peers"
+	require.NoError(t, os.WriteFile(cache, []byte(contents), 0o600))
 	t.Cleanup(func() {
 		data, err := os.ReadFile(cache)
-		if err != nil || string(data) != "invalid cached peers" {
-			t.Fatal("exclusive service used the shared peer cache")
-		}
+		require.NoError(t, err)
+		require.Equal(t, contents, string(data), "exclusive service used the shared peer cache")
 	})
 	db, err := walletdb.Create("bdb", filepath.Join(d, "neutrino.db"), true, 10*time.Second, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
 	var mu sync.Mutex
 	lookups, dials := map[string]int{}, map[string]int{}
 	cfg := Config{
@@ -107,66 +104,68 @@ func TestExclusivePeerSelection(t *testing.T) {
 		},
 	}
 	s, err := NewChainService(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = s.Start(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	defer s.Stop()
-	if err := s.ConnectNode("other.example:1234", true); err == nil {
-		t.Fatal("accepted an extra peer")
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	require.NoError(t, err)
+	require.NoError(t, s.Start(t.Context()))
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+	require.Error(t, s.ConnectNode("other.example:1234", true))
+	require.Eventually(t, func() bool {
 		mu.Lock()
-		ok := dials[target] > 0
-		mu.Unlock()
-		if ok {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+		defer mu.Unlock()
+		return dials[target] > 0
+	}, 3*time.Second, 10*time.Millisecond, "no dial to the configured peer")
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(lookups) != 0 || len(dials) != 1 || dials[target] == 0 {
-		t.Fatalf("lookups %v, dials %v", lookups, dials)
-	}
+	require.Empty(t, lookups, "numeric targets must bypass DNS")
+	require.Len(t, dials, 1)
+	require.Positive(t, dials[target])
 }
 
 func TestPeerEndpoint(t *testing.T) {
-	for _, bad := range []string{"", ":44108", "node:", "node:0", "node:65536", "::gg", "node:abc", "host/path", "192.0.2.555", "0.0.0.0", "[::]", "foo bar"} {
-		if _, err := NormalizePeer(bad, "44108"); err == nil {
-			t.Errorf("accepted %q", bad)
-		}
+	for _, bad := range []string{
+		"", ":44108", "node:", "node:0", "node:65536", "::gg", "node:abc", "host/path",
+		"192.0.2.555", "0.0.0.0", "[::]", "foo bar",
+	} {
+		t.Run("reject "+bad, func(t *testing.T) {
+			_, err := NormalizePeer(bad, "44108")
+			require.Error(t, err)
+		})
 	}
-	for addr, want := range map[string]string{"::1": "[::1]:44108", "[::1]:44112": "[::1]:44112", "localhost": "127.0.0.1:44108", "node.example": "node.example:44108"} {
-		got, err := NormalizePeer(addr, "44108")
-		if err != nil || got != want {
-			t.Errorf("%s: %q %v", addr, got, err)
-		}
+	for _, tc := range []struct{ input, want string }{
+		{"::1", "[::1]:44108"},
+		{"[::1]:44112", "[::1]:44112"},
+		{"localhost", "127.0.0.1:44108"},
+		{"node.example", "node.example:44108"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			got, err := NormalizePeer(tc.input, "44108")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
 	}
+}
+
+func TestPeerEndpointResolvesOnRetry(t *testing.T) {
+	offline := errors.New("offline")
 	var calls byte
 	resolve := func(name string) ([]net.IP, error) {
-		if name != "node.example" {
-			t.Fatalf("unexpected resolution: %s", name)
-		}
+		require.Equal(t, "node.example", name)
 		calls++
 		if calls == 1 {
-			return nil, errors.New("offline")
+			return nil, offline
 		}
 		return []net.IP{net.IPv4(192, 0, 2, calls)}, nil
 	}
 	var dials []string
+	dial := func(addr net.Addr) (net.Conn, error) {
+		dials = append(dials, addr.String())
+		return nil, offline
+	}
 	for range 3 {
-		_, _ = peerEndpoint("node.example:44112").dial(context.Background(), resolve, func(addr net.Addr) (net.Conn, error) {
-			dials = append(dials, addr.String())
-			return nil, errors.New("offline")
-		})
+		_, err := peerEndpoint("node.example:44112").dial(t.Context(), resolve, dial)
+		require.ErrorIs(t, err, offline)
 	}
-	if len(dials) != 2 || dials[0] != "192.0.2.2:44112" || dials[1] != "192.0.2.3:44112" {
-		t.Fatal(dials)
-	}
+	require.Equal(t, []string{"192.0.2.2:44112", "192.0.2.3:44112"}, dials)
 }
 
 func TestPeerDialCancellation(t *testing.T) {
