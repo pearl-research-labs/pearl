@@ -66,8 +66,7 @@ func TestOysterMessageSignVerify(t *testing.T) {
 	}
 }
 
-// TestOysterMessageMalformedSignature checks that a signature that is not a base64 witness stack is an error, not an invalid
-// signature.
+// A malformed witness stack is a decoding error even before signature verification.
 func TestOysterMessageMalformedSignature(t *testing.T) {
 	privKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
@@ -91,8 +90,7 @@ func TestOysterMessageMalformedSignature(t *testing.T) {
 	}
 }
 
-// TestOysterMessageWitnessStackParsing pins how a serialized witness stack is parsed: its item count, and the errors for
-// missing data and for more items than an input may have.
+// Reject truncated witness stacks and item counts above the input limit.
 func TestOysterMessageWitnessStackParsing(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -411,7 +411,8 @@ func hashStrings(hashes []chainhash.Hash) []string {
 // getInfo reports the wallet's verified height. Node fields retain their zero values.
 func getInfo(icmd any, w *wallet.Wallet) (any, error) {
 	info := &btcjson.InfoWalletResult{
-		Blocks: w.Manager.SyncedTo().Height, TestNet: w.ChainParams().Net == wire.TestNet || w.ChainParams().Net == wire.TestNet2,
+		Blocks:  w.Manager.SyncedTo().Height,
+		TestNet: w.ChainParams().Net == wire.TestNet || w.ChainParams().Net == wire.TestNet2,
 	}
 	bal, err := w.CalculateBalance(1)
 	if err != nil {
@@ -967,8 +968,11 @@ func validateAndConvertFeeRate(rate float64) (btcutil.Amount, error) {
 	feeRate, err := btcutil.NewAmount(rate)
 	if err != nil || feeRate < txrules.DefaultRelayFeePerKb {
 		return 0, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInvalidParameter,
-			Message: fmt.Sprintf("FeeRatePerKb must be at least %.8f PRL per 1,000 virtual bytes", txrules.DefaultRelayFeePerKb.ToPRL()),
+			Code: btcjson.ErrRPCInvalidParameter,
+			Message: fmt.Sprintf(
+				"FeeRatePerKb must be at least %.8f PRL per 1,000 virtual bytes",
+				txrules.DefaultRelayFeePerKb.ToPRL(),
+			),
 		}
 	}
 	return feeRate, nil

@@ -33,14 +33,19 @@ func messageTransaction(addr *btcutil.AddressTaproot, message string) (*wire.Msg
 	return tx, prev, nil
 }
 
-func signOysterMessage(key *btcec.PrivateKey, root []byte, addr *btcutil.AddressTaproot, message string) (string, error) {
+func signOysterMessage(key *btcec.PrivateKey, root []byte, addr *btcutil.AddressTaproot,
+	message string) (string, error) {
+
 	tx, prev, err := messageTransaction(addr, message)
 	if err != nil {
 		return "", err
 	}
 	fetcher := txscript.NewCannedPrevOutputFetcher(prev.PkScript, prev.Value)
 	hashes := txscript.NewTxSigHashes(tx, fetcher)
-	sig, err := txscript.RawTxInTaprootSignature(tx, hashes, 0, prev.Value, prev.PkScript, root, txscript.SigHashDefault, key)
+	sig, err := txscript.RawTxInTaprootSignature(
+		tx, hashes, 0, prev.Value, prev.PkScript, root,
+		txscript.SigHashDefault, key,
+	)
 	if err != nil {
 		return "", err
 	}

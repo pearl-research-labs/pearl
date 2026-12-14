@@ -510,7 +510,15 @@ func (c *idleChainClient) Stop() {}
 func (c *idleChainClient) WaitForShutdown() {}
 
 func (c *idleChainClient) SyncProgress() (*chain.SyncProgress, error) {
-	return &chain.SyncProgress{HeaderHeight: 7, FilterHeaderHeight: 7, BestPeerHeight: 7, TipHash: chainhash.Hash{7}, Connections: 1, RelayPeers: 1, Current: true}, nil
+	return &chain.SyncProgress{
+		HeaderHeight:       7,
+		FilterHeaderHeight: 7,
+		BestPeerHeight:     7,
+		TipHash:            chainhash.Hash{7},
+		Connections:        1,
+		RelayPeers:         1,
+		Current:            true,
+	}, nil
 }
 
 // TestSendManyTotalAboveSupply checks that sendmany answers a request whose amounts together exceed the money supply

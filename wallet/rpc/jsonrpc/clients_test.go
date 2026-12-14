@@ -39,17 +39,21 @@ const (
 const v115ListTransactions = `[` +
 	`{"abandoned":false,"account":"default",` +
 	`"address":"rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5",` +
-	`"amount":3228.51910289,"amount_grains":322851910289,"blockhash":"` + v115TipHash + `","blocktime":1796650311,"category":"immature",` +
+	`"amount":3228.51910289,"amount_grains":322851910289,` +
+	`"blockhash":"` + v115TipHash + `","blocktime":1796650311,"category":"immature",` +
 	`"confirmations":1,"generated":true,"time":1796650208,"timereceived":1796650208,"trusted":false,` +
 	`"txid":"54ca102176c7910e3731e0d2a9d526ec8b58b2e88fafe6082404b81aabf45b25","vout":0,"walletconflicts":[]},` +
 	`{"abandoned":false,"account":"","address":"rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5",` +
-	`"amount":-3,"amount_grains":-300000000,"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1",` +
-	`"blocktime":1796650310,"category":"send","confirmations":2,"fee":-0.0000213,"fee_grains":-2130,"time":1796650208,` +
+	`"amount":-3,"amount_grains":-300000000,` +
+	`"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1",` +
+	`"blocktime":1796650310,"category":"send","confirmations":2,` +
+	`"fee":-0.0000213,"fee_grains":-2130,"time":1796650208,` +
 	`"timereceived":1796650208,"trusted":false,` +
 	`"txid":"050484df4fb103f330a40b08ed9d48c5cfd5c222dbdd61a8e3b5d76f5ec04c5f","vout":0,"walletconflicts":[]},` +
 	`{"abandoned":false,"account":"default",` +
 	`"address":"rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5",` +
-	`"amount":3,"amount_grains":300000000,"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1",` +
+	`"amount":3,"amount_grains":300000000,` +
+	`"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1",` +
 	`"blocktime":1796650310,"category":"receive","confirmations":2,"time":1796650208,"timereceived":1796650208,` +
 	`"trusted":false,"txid":"050484df4fb103f330a40b08ed9d48c5cfd5c222dbdd61a8e3b5d76f5ec04c5f","vout":0,` +
 	`"walletconflicts":[]}]`
@@ -244,7 +248,15 @@ func (c sendingClient) NotifyReceived([]btcutil.Address) error { return nil }
 
 func (c sendingClient) SyncProgress() (*chain.SyncProgress, error) {
 	hash, err := chainhash.NewHashFromStr(v115Hash114)
-	return &chain.SyncProgress{HeaderHeight: 114, FilterHeaderHeight: 114, TipHash: *hash, BestPeerHeight: 114, Connections: 3, RelayPeers: 3, Current: true}, err
+	return &chain.SyncProgress{
+		HeaderHeight:       114,
+		FilterHeaderHeight: 114,
+		TipHash:            *hash,
+		BestPeerHeight:     114,
+		Connections:        3,
+		RelayPeers:         3,
+		Current:            true,
+	}, err
 }
 
 func TestV115PendingTransaction(t *testing.T) {
@@ -492,7 +504,8 @@ func TestV115ReviewedPayment(t *testing.T) {
 	require.True(t, before.Status.Synced)
 	require.Positive(t, before.Available)
 	var q btcjson.GetPaymentQuoteResult
-	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getpaymentquote", "", v115SecondAddr, 150000000, 10000, 0, false)), &q))
+	quote := answer(t, w, "getpaymentquote", "", v115SecondAddr, 150_000_000, 10_000, 0, false)
+	require.NoError(t, json.Unmarshal([]byte(quote), &q))
 	require.Equal(t, int64(150000000), q.Amount)
 	require.Equal(t, []string{}, q.Ancestors, "independent payments encode ancestors as []")
 	require.Equal(t, q.Amount+q.Fee, q.TotalDebit)
@@ -501,7 +514,8 @@ func TestV115ReviewedPayment(t *testing.T) {
 	require.Empty(t, service.sent)
 	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
 	send := func(fee int64) (any, *btcjson.RPCError) {
-		return callHandler(t, w, "sendpayment", "", v115SecondAddr, q.Amount, 10000, 0, btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors})
+		review := btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors}
+		return callHandler(t, w, "sendpayment", "", v115SecondAddr, q.Amount, 10_000, 0, review)
 	}
 	_, rpcErr := send(q.Fee - 1)
 	require.NotNil(t, rpcErr)
