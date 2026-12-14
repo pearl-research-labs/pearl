@@ -2,14 +2,11 @@
 
 from dataclasses import replace
 
-import cutlass
-import cutlass.cute as cute
 import pearl_blake3
 import pearl_mining
 import pytest
 import torch
 from blake3 import blake3
-from cutlass._mlir.dialects import nvvm
 from miner_base.commitment import commit_planes
 from miner_base.protocol import (
     LABEL_JACKPOT,
@@ -29,11 +26,9 @@ from pearl_gemm import (
     tensor_hash_workspace_bytes,
 )
 from pearl_gemm._utils._arch import arch_of
-from pearl_gemm._utils._compile import single_flight_compile
 from pearl_gemm.protocol_constants import R
-from pearl_gemm.tensor_hash_plus_stats import _decode_host, _decode_kernel
+from pearl_gemm.tensor_hash_plus_stats import _decode_host
 from pearl_gemm.tensor_hash_plus_stats._decode_kernel import LeafPlan
-from pearl_gemm.tensor_hash_plus_stats._decode_route import route_ctas
 
 # Plain BLAKE3 over shared memory: the single-launch decode commitment runs
 # on every family the host lists.
@@ -369,202 +364,6 @@ def test_decode_graph_replay_changes_inputs_on_two_streams(decode_launches):
     torch.cuda.synchronize()
     for actual, counter, expected in captured:
         _assert_outputs(actual, expected)
-        assert counter.item() == 0
-
-
-def _finalizer_probe(finalizer, routing_ctas):
-    arrive = _decode_kernel._arrive_and_finalize
-    delay_plane = finalizer == "plane"
-
-    @cute.jit
-    def probe(
-        mKey,
-        mSeedB,
-        mRoots,
-        mRootCodes,
-        mRootScales,
-        mAKeys,
-        mCounter,
-        mRouting,
-        mRouteWs,
-        sLeaves,
-        sClose,
-        tidx,
-        codes_ctas: cutlass.Constexpr,
-        scales_ctas: cutlass.Constexpr,
-        publishers: cutlass.Constexpr,
-        p_a: cutlass.Constexpr,
-    ):
-        bidx, _, _ = cute.arch.block_idx()
-        is_plane = bidx >= routing_ctas
-        # Bound the delay; the recorded election, rather than timing, proves coverage.
-        if cutlass.const_expr(mRouteWs is not None):  # noqa: SIM102
-            if tidx == 0 and is_plane == delay_plane:
-                for _ in range(16):
-                    nvvm.nanosleep(cutlass.Int32(1_000_000).ir_value())
-        arrive(
-            mKey,
-            mSeedB,
-            mRoots,
-            mRootCodes,
-            mRootScales,
-            mAKeys,
-            mCounter,
-            mRouting,
-            mRouteWs,
-            sLeaves,
-            sClose,
-            tidx,
-            codes_ctas,
-            scales_ctas,
-            publishers,
-            p_a,
-        )
-        if cutlass.const_expr(mRouteWs is not None):  # noqa: SIM102
-            if tidx == 0 and sClose[0] != 0:
-                # Word 2 is alignment padding, untouched by the production kernel.
-                mRouteWs[2] = cutlass.Int32(2) - is_plane.to(cutlass.Int32)
-
-    return probe
-
-
-@pytest.mark.parametrize("finalizer", ["plane", "route"])
-@pytest.mark.parametrize("leaves", [1, 200])
-def test_decode_route_finalizer_orders(monkeypatch, finalizer, leaves):
-    """Observe both finalizer roles with parity and workspace reuse on each launch."""
-    m, k = 64, 2048
-    leaf = tensor_hash_decode_commit_leaf(m, k)
-    capacity = leaves * (leaf // 4) + 7
-    monkeypatch.setattr(
-        _decode_kernel,
-        "_arrive_and_finalize",
-        _finalizer_probe(finalizer, route_ctas(capacity, leaf)),
-    )
-    # Keep instrumented executors alive, but never put them in the production cache.
-    monkeypatch.setattr(
-        _decode_host,
-        "_compile_decode",
-        single_flight_compile(_decode_host._compile_decode.__wrapped__),
-    )
-    _assert_decode_route_matches_prefix_hash(m, k, leaves, finalizer=finalizer)
-
-
-@pytest.mark.parametrize("m,k", [(64, 2048), (1024, 6144)])
-@pytest.mark.parametrize("leaves", [1, 128, 200, 1025])
-def test_decode_route_matches_prefix_hash(m, k, leaves):
-    _assert_decode_route_matches_prefix_hash(m, k, leaves)
-
-
-def _assert_decode_route_matches_prefix_hash(m, k, leaves, *, finalizer=None):
-    """With ``route`` the decode launch writes ``HR || HO`` equal to
-    ``tensor_hash_prefix`` of each blob, and roots, ``a_keys`` and stats equal
-    the launch given those digests."""
-    from pearl_gemm.tensor_hash_plus_stats import (
-        tensor_hash_decode_route_workspace_words,
-        tensor_hash_prefix,
-        tensor_hash_prefix_scratchpad_bytes,
-    )
-
-    leaf = tensor_hash_decode_commit_leaf(m, k)
-    config = TensorHashConfig(chunk_size=leaf)
-    words_per_leaf = leaf // 4
-    capacity = leaves * words_per_leaf + 7
-    gen = torch.Generator(device="cuda").manual_seed(leaves * 3 + m)
-    blobs = torch.randint(
-        -(2**31), 2**31 - 1, (2, capacity), dtype=torch.int32, device="cuda", generator=gen
-    )
-    # Rflat ends mid-leaf (the zero-padded tail); O is a short prefix.
-    words = torch.tensor(
-        [leaves * words_per_leaf - 3 if leaves > 1 else 5, 257 % capacity],
-        dtype=torch.int32,
-        device="cuda",
-    )
-    codes_cpu, scales_cpu = _input(m, k, seed=m + k + 11)
-    codes, scales = codes_cpu.cuda(), scales_cpu.cuda()
-
-    reference = _moe(_buffers(m, k, seed=7, config=config), seed=7)
-    scratch = torch.empty(
-        tensor_hash_prefix_scratchpad_bytes(capacity, leaf), dtype=torch.uint8, device="cuda"
-    )
-    digests = reference["routing_commitments"].view(2, 32)
-    for blob in range(2):
-        tensor_hash_prefix(
-            blobs[blob],
-            words[blob : blob + 1],
-            reference["key"],
-            digests[blob],
-            scratch,
-            chunk_size=leaf,
-        )
-    tensor_hash_plus_stats(
-        codes, scales, **reference, counter=torch.zeros(1, dtype=torch.int32, device="cuda")
-    )
-
-    fused = _moe(_buffers(m, k, seed=7, config=config), seed=7)
-    fused["routing_commitments"].zero_()
-    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
-    workspace = torch.zeros(
-        tensor_hash_decode_route_workspace_words(capacity, leaf), dtype=torch.int32, device="cuda"
-    )
-    for _ in range(2):  # the second launch reuses the workspace the first left zeroed
-        if finalizer is not None:
-            workspace[2] = 0
-        tensor_hash_plus_stats(
-            codes, scales, **fused, counter=counter, route=(blobs, words, workspace)
-        )
-        torch.cuda.synchronize()
-        if finalizer is not None:
-            assert workspace[2].item() == {"plane": 1, "route": 2}[finalizer]
-            workspace[2] = 0
-        assert torch.count_nonzero(workspace[:4]).item() == 0, (
-            "counters reset and padding unchanged"
-        )
-        assert counter.item() == 0
-        assert torch.equal(fused["routing_commitments"], reference["routing_commitments"])
-        for name in ("root_codes", "root_scales", "a_keys", "stats"):
-            assert torch.equal(fused[name], reference[name]), name
-
-
-def test_decode_route_needs_the_decode_path():
-    m, k = 64, 2048
-    leaf = tensor_hash_decode_commit_leaf(m, k)
-    buffers = _moe(_buffers(m, k, seed=3, config=TensorHashConfig(chunk_size=leaf)), seed=3)
-    codes, scales = (t.cuda() for t in _input(m, k, seed=3))
-    route = (
-        torch.zeros(2, 64, dtype=torch.int32, device="cuda"),
-        torch.zeros(2, dtype=torch.int32, device="cuda"),
-        torch.zeros(1, dtype=torch.int32, device="cuda"),
-    )
-    with pytest.raises(ValueError, match="route needs"):
-        tensor_hash_plus_stats(codes, scales, **buffers, route=route)  # no counter
-
-
-@pytest.mark.parametrize("leaves", [(1 << 16) - 1, 1 << 16])
-def test_route_leaf_capacity_bound(leaves):
-    """Reject routing capacities that overflow the decode tree's level slots."""
-    from pearl_gemm.tensor_hash_plus_stats import tensor_hash_decode_route_workspace_words
-
-    m, k = 64, 2048
-    leaf = tensor_hash_decode_commit_leaf(m, k)
-    capacity = leaves * leaf // 4
-    buffers = _moe(_buffers(m, k, seed=3, config=TensorHashConfig(chunk_size=leaf)), seed=3)
-    codes, scales = (t.cuda() for t in _input(m, k, seed=3))
-    route = (
-        torch.zeros(2, capacity, dtype=torch.int32, device="cuda"),
-        torch.zeros(2, dtype=torch.int32, device="cuda"),
-        torch.zeros(
-            tensor_hash_decode_route_workspace_words(capacity, leaf),
-            dtype=torch.int32,
-            device="cuda",
-        ),
-    )
-    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
-    if leaves >= 1 << 16:
-        with pytest.raises(ValueError, match="fewer than 65536 leaves"):
-            tensor_hash_plus_stats(codes, scales, **buffers, counter=counter, route=route)
-    else:
-        tensor_hash_plus_stats(codes, scales, **buffers, counter=counter, route=route)
-        torch.cuda.synchronize()
         assert counter.item() == 0
 
 

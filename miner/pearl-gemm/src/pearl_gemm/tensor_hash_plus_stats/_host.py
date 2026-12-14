@@ -13,7 +13,6 @@ from .._utils._stream import get_stream
 from .._utils._validation import require_buffer, require_tensor
 from ..pre_quant import pre_quant_output_shapes
 from . import _blake3, _decode_host
-from ._decode_route import _MAX_LEVELS, ROUTE_BLOBS, route_leaves, route_workspace_words
 from ._finalize_kernel import (
     A_KEYS_BYTES,
     P_A_MOE_BYTES,
@@ -419,37 +418,6 @@ def tensor_hash_plus_stats_b(
     _launch_pair(codes, scales, key, root_codes, root_scales, roots, stats, config)
 
 
-def _validate_route(route, moe: bool, decode: bool, m: int, k: int, device) -> None:
-    """``tensor_hash_plus_stats``' ``route`` operands (see its docstring)."""
-    if not moe or not decode:
-        raise ValueError("route needs the MoE pA and the decode path (a counter at its leaf)")
-    blobs, words, workspace = route
-    if blobs.ndim != 2 or blobs.shape[0] != ROUTE_BLOBS or blobs.shape[1] < 1:
-        raise ValueError(f"route blobs must be ({ROUTE_BLOBS}, capacity) int32")
-    leaf = _decode_host.leaf_plan(m, k).leaf_bytes
-    if route_leaves(blobs.shape[1], leaf) >= 1 << _MAX_LEVELS:
-        raise ValueError(f"route blobs must have fewer than {1 << _MAX_LEVELS} leaves")
-    require_tensor(
-        "route_blobs",
-        blobs,
-        dtype=torch.int32,
-        shape=tuple(blobs.shape),
-        device=device,
-        alignment=4,
-    )
-    require_tensor(
-        "route_words", words, dtype=torch.int32, shape=(ROUTE_BLOBS,), device=device, alignment=4
-    )
-    require_tensor(
-        "route_ws",
-        workspace,
-        dtype=torch.int32,
-        shape=(route_workspace_words(blobs.shape[1], leaf),),
-        device=device,
-        alignment=16,
-    )
-
-
 def tensor_hash_plus_stats(
     codes: torch.Tensor,
     scales: torch.Tensor,
@@ -465,7 +433,6 @@ def tensor_hash_plus_stats(
     config: TensorHashConfig | None = None,
     routing_commitments: torch.Tensor | None = None,
     counter: torch.Tensor | None = None,
-    route: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Commit the block-scaled activation blobs and reduce its commit stats.
 
@@ -510,16 +477,6 @@ def tensor_hash_plus_stats(
     :func:`tensor_hash_decode_commit_eligible` is the shape-and-device half
     of that dispatch; production A-side miners pass a counter and pin
     ``tensor_hash_decode_commit_leaf(m, k)`` as the leaf when it is true.
-
-    ``route`` (MoE, decode path only) = ``(blobs, words, workspace)`` makes the
-    launch hash the routing table itself: ``blobs`` ``(2, capacity)`` int32
-    (``Rflat`` and the offsets ``O``), ``words`` their device prefix lengths
-    ``(2,)`` int32, ``workspace`` :func:`tensor_hash_decode_route_workspace_words`
-    int32 words (zero before first use; the kernel leaves it zeroed).
-    ``routing_commitments`` is then an output, ``HR || HO`` exactly as
-    ``tensor_hash_prefix`` writes them at the launch's leaf, bound into seedA
-    in the same launch. Off the decode path ``route`` is an error: hash the
-    routing first and pass its digests.
     """
     if codes.ndim != 2:
         raise ValueError("codes must be 2D")
@@ -548,8 +505,6 @@ def tensor_hash_plus_stats(
             "counter", counter, dtype=torch.int32, shape=(1,), device=device, alignment=4
         )
     decode = counter is not None and _decode_host.is_eligible(codes, stats, config)
-    if route is not None:
-        _validate_route(route, moe, decode, m, k, device)
     # One complete alias check: the finalize writes
     # a_keys, so aliasing even a read-only input (key, a plane) would corrupt
     # the caller's material for later commitments.
@@ -567,11 +522,6 @@ def tensor_hash_plus_stats(
             ("a_keys", a_keys),
             ("routing_commitments", routing_commitments),
             ("counter", counter),
-            *(
-                ()
-                if route is None
-                else (("route_blobs", route[0]), ("route_words", route[1]), ("route_ws", route[2]))
-            ),
         ),
         decode=decode,
     )
@@ -590,7 +540,6 @@ def tensor_hash_plus_stats(
             counter,
             words,
             routing_commitments=routing_commitments,
-            route=route,
         )
         return
 

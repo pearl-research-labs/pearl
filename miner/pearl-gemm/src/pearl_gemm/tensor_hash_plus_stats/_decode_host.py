@@ -20,7 +20,6 @@ from ._decode_kernel import (
     leaves_per_cta,
     plane_ctas,
 )
-from ._decode_route import ROUTE_BLOBS, route_ctas, route_workspace_words
 from ._finalize_kernel import A_KEYS_BYTES, ROUTING_COMMITMENTS_BYTES
 from ._merkle_host import tensor_hash_smem_capacity
 
@@ -159,15 +158,11 @@ def _decode_launch(
     stats: cute.Tensor,
     counter: cute.Tensor,
     routing: cute.Tensor | None,
-    route_blobs: cute.Tensor | None,
-    route_words: cute.Tensor | None,
-    route_ws: cute.Tensor | None,
     stream: cuda_drv.CUstream,
     codes_leaves: cutlass.Constexpr,
     scales_leaves: cutlass.Constexpr,
     p_a: cutlass.Constexpr,
     plan: cutlass.Constexpr,
-    route_capacity: cutlass.Constexpr,
 ):
     decode_commit_kernel(
         codes,
@@ -181,34 +176,22 @@ def _decode_launch(
         stats,
         counter,
         routing,
-        route_blobs,
-        route_words,
-        route_ws,
         codes_leaves,
         scales_leaves,
         p_a,
         plan,
-        route_capacity,
     ).launch(
-        grid=[
-            route_ctas(route_capacity, plan.leaf_bytes)
-            + grid_ctas(plan, codes_leaves, scales_leaves),
-            1,
-            1,
-        ],
+        grid=[grid_ctas(plan, codes_leaves, scales_leaves), 1, 1],
         block=[THREADS_PER_CTA, 1, 1],
         stream=stream,
     )
 
 
 @single_flight_compile
-def _compile_decode(
-    capability: tuple, m: int, k: int, p_a: tuple[int, ...], moe: bool, route_capacity: int = 0
-):
+def _compile_decode(capability: tuple, m: int, k: int, p_a: tuple[int, ...], moe: bool):
     """``capability`` keys the cache per device family (as ``_compile_finalize``
     does): a module built for one family must not serve a device of the other
-    on a mixed-GPU host. ``moe`` adds the ``HR || HO`` input and seedA block;
-    ``route_capacity`` the routing role that writes it."""
+    on a mixed-GPU host. ``moe`` adds the ``HR || HO`` input and seedA block."""
 
     def fake(dtype, size, alignment=1):
         return make_fake_tensor(dtype, (size,), leading_dim=0, divisibility=alignment)
@@ -228,17 +211,11 @@ def _compile_decode(
         fake(cutlass.Float32, cute.sym_int64(), 2),
         fake(cutlass.Int32, 1),
         fake(cutlass.Uint32, ROUTING_COMMITMENTS_BYTES // 4) if moe else None,
-        fake(cutlass.Int32, ROUTE_BLOBS * route_capacity) if route_capacity else None,
-        fake(cutlass.Int32, ROUTE_BLOBS) if route_capacity else None,
-        fake(cutlass.Int32, route_workspace_words(route_capacity, plan.leaf_bytes), 4)
-        if route_capacity
-        else None,
         make_fake_stream(),
         codes_leaves=codes_leaves,
         scales_leaves=scales_leaves,
         p_a=p_a,
         plan=plan,
-        route_capacity=route_capacity,
         options="--enable-tvm-ffi",
     )
 
@@ -256,15 +233,8 @@ def decode_commit_launch(
     counter: torch.Tensor,
     p_a: tuple[int, ...],
     routing_commitments: torch.Tensor | None = None,
-    route: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
-    """One decode commitment launch. With ``route`` = ``(blobs, words,
-    workspace)`` the same grid also hashes the routing blobs (``(2,
-    capacity)`` int32, device prefix lengths ``words`` ``(2,)`` int32) into
-    ``routing_commitments`` (``HR || HO``, as ``tensor_hash_prefix`` hashes
-    them at the launch's leaf) before the finalize binds it; ``workspace`` is
-    ``route_workspace_words`` int32 words, zero before its first use."""
-    route_capacity = 0 if route is None else route[0].shape[1]
+    """One decode commitment launch."""
     # The finalize reads four pA words; shorter encodings are zero-padded.
     p_a = tuple(p_a) + (0,) * (4 - len(p_a))
     _compile_decode(
@@ -272,7 +242,6 @@ def decode_commit_launch(
         *codes.shape,
         p_a,
         routing_commitments is not None,
-        route_capacity,
     )(
         codes.view(torch.uint8).reshape(-1),
         scales.view(torch.uint8).reshape(-1),
@@ -285,6 +254,5 @@ def decode_commit_launch(
         stats,
         counter,
         None if routing_commitments is None else routing_commitments.view(torch.uint32),
-        *((None, None, None) if route is None else (route[0].reshape(-1), route[1], route[2])),
         get_stream(codes.device.index or 0),
     )

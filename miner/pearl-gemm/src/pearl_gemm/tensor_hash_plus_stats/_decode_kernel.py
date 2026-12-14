@@ -31,7 +31,6 @@ from ._blake3_lanes import (
 )
 from ._blake3_ops import SINGLE_BLOCK_KEYED_FLAGS, compress_rolled
 from ._block_stats import _STATS_CODE_BYTES, _UNIT_CODE_WORDS, _msg_block_stats, _pairwise_sum
-from ._decode_route import ROUTE_BLOBS, acquire_roots, route_cta, route_ctas
 from ._finalize_kernel import (
     _JACKPOT_LABEL,
     _NOISE_LINE_LABEL,
@@ -1233,7 +1232,6 @@ def _arrive_and_finalize(  # noqa: C901
     mAKeys,
     mCounter,
     mRouting,
-    mRouteWs,
     sLeaves,
     sClose,
     tidx,
@@ -1242,7 +1240,7 @@ def _arrive_and_finalize(  # noqa: C901
     publishers: cutlass.Constexpr[int],
     p_a: cutlass.Constexpr,
 ):
-    """The last plane or routing-root publisher finalizes; no CTA waits."""
+    """The last plane publisher finalizes; no CTA waits."""
     hash_ctas: cutlass.Constexpr = codes_ctas + scales_ctas
     # The same thread publishes the root and releases it through this atomic.
     if tidx == 0:
@@ -1264,8 +1262,6 @@ def _arrive_and_finalize(  # noqa: C901
         for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
             rSeedB[i] = mSeedB[i]
         rRouting = None
-        if cutlass.const_expr(mRouteWs is not None):
-            acquire_roots()
         if cutlass.const_expr(mRouting is not None):
             rRouting = cute.make_rmem_tensor(2 * CHAINING_VALUE_SIZE_U32, Uint32)
             for i in cutlass.range_constexpr(2 * CHAINING_VALUE_SIZE_U32):
@@ -1335,23 +1331,15 @@ def decode_commit_kernel(
     mStats: cute.Tensor,
     mCounter: cute.Tensor,
     mRouting: cute.Tensor | None,
-    mRouteBlobs: cute.Tensor | None,
-    mRouteWords: cute.Tensor | None,
-    mRouteWs: cute.Tensor | None,
     codes_leaves: cutlass.Constexpr[int],
     scales_leaves: cutlass.Constexpr[int],
     p_a: cutlass.Constexpr,
     plan: cutlass.Constexpr,
-    route_capacity: cutlass.Constexpr[int],
 ):
     """Dispatch hash and statistics roles in one grid on the caller's stream.
 
     ``mRouting`` is MoE's ``HR || HO`` (16 words), ``None`` for dense.
     ``plan`` (:class:`LeafPlan`) sets the leaf size and lanes per leaf.
-    ``route_capacity`` > 0 (MoE) adds the routing role at the front of the
-    grid (:mod:`._decode_route`): it hashes ``mRouteBlobs``' two
-    ``route_capacity``-word rows (lengths ``mRouteWords``) into ``mRouting``,
-    with ``mRouteWs`` its workspace, and the closer finalizes after it.
     """
     slice_size: cutlass.Constexpr = leaves_per_cta(plan, codes_leaves, scales_leaves)
     codes_ctas: cutlass.Constexpr = plane_ctas(codes_leaves, slice_size)
@@ -1372,27 +1360,8 @@ def decode_commit_kernel(
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     hash_ctas: cutlass.Constexpr = codes_ctas + scales_ctas
-    route_n: cutlass.Constexpr = route_ctas(route_capacity, plan.leaf_bytes)
     publishes = Int32(0)
-    if cutlass.const_expr(route_n > 0):
-        if bidx < route_n:
-            route_cta(
-                mRouteBlobs,
-                mRouteWords,
-                mKey,
-                mRouteWs,
-                mRouting,
-                sClose,
-                sStage,
-                tidx,
-                bidx,
-                route_capacity,
-                plan.leaf_bytes,
-                stage_words(plan, slice_size),
-            )
-            publishes = sClose[0]
-            cute.arch.barrier()  # Read the role flag before finalize reuses sClose.
-        bidx = bidx - route_n
+    # Unreachable (bidx >= 0); kept so the traced control flow is unchanged.
     if bidx < 0:
         pass
     elif bidx >= hash_ctas:
@@ -1422,12 +1391,11 @@ def decode_commit_kernel(
             mAKeys,
             mCounter,
             mRouting,
-            mRouteWs if route_n > 0 else None,
             sLeaves,
             sClose,
             tidx,
             codes_ctas,
             scales_ctas,
-            hash_ctas + (ROUTE_BLOBS if route_n > 0 else 0),
+            hash_ctas,
             p_a,
         )

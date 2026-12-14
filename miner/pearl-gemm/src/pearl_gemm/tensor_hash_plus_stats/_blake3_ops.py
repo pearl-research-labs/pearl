@@ -15,10 +15,6 @@ from ._blake3 import (
     IV1,
     IV2,
     IV3,
-    IV4,
-    IV5,
-    IV6,
-    IV7,
     KEYED_HASH,
     ROOT,
     _blake3_permute,
@@ -31,23 +27,18 @@ SINGLE_BLOCK_FLAGS = CHUNK_START | CHUNK_END | ROOT
 SINGLE_BLOCK_KEYED_FLAGS = SINGLE_BLOCK_FLAGS | KEYED_HASH
 
 
-_IV = (IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7)
-
-
-def compress(cv, m, block_len, flags, counter=0):
+def compress(cv, m, block_len, flags):
     """One BLAKE3 compression; ``cv`` (8) / ``m`` (16) are lists of Uint32 DSL values.
 
-    ``block_len``/``flags`` are trace-time ints; ``counter`` is the low word of
-    the 64-bit chunk counter (0 for parent nodes and single-chunk messages; a
-    leaf's chunk index when one thread hashes a whole leaf). Returns the 8-word
-    output chaining value.
+    ``block_len``/``flags`` are trace-time ints; the chunk counter is 0 (parent
+    nodes and single-chunk messages). Returns the 8-word output chaining value.
     """
     st = list(cv) + [
         cutlass.Uint32(IV0),
         cutlass.Uint32(IV1),
         cutlass.Uint32(IV2),
         cutlass.Uint32(IV3),
-        cutlass.Uint32(counter),
+        cutlass.Uint32(0),
         cutlass.Uint32(0),
         cutlass.Uint32(block_len),
         cutlass.Uint32(flags),
@@ -58,11 +49,6 @@ def compress(cv, m, block_len, flags, counter=0):
         msg = _blake3_permute(msg)
     _blake3_round(st, msg)
     return [st[i] ^ st[i + 8] for i in range(8)]
-
-
-def iv_cv():
-    """Fresh IV chaining value (unkeyed hash start)."""
-    return [cutlass.Uint32(w) for w in _IV]
 
 
 @cute.jit

@@ -1,7 +1,6 @@
 """Raw tensor hashing and the block-scaled commitment-plus-stats operation."""
 
 from ._decode_host import tensor_hash_decode_commit_eligible, tensor_hash_decode_commit_leaf
-from ._decode_route import route_workspace_words as tensor_hash_decode_route_workspace_words
 from ._host import (
     TensorHashConfig,
     get_tensor_hash_plus_stats_config,
@@ -21,7 +20,6 @@ __all__ = [
     "tensor_hash",
     "tensor_hash_decode_commit_eligible",
     "tensor_hash_decode_commit_leaf",
-    "tensor_hash_decode_route_workspace_words",
     "tensor_hash_plus_stats",
     "tensor_hash_plus_stats_b",
     "tensor_hash_plus_stats_record_is_legal",
