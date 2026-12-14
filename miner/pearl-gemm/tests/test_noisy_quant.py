@@ -142,6 +142,7 @@ def test_noisy_quant_matches_pinned(m, k, seed):
             "noise_bk": 256,
             "noise_stages": 2,
             "noise_out_stages": 3,
+            "noise_load_mode": NoiseLoadMode.MERGED,
         }
         if arch_of() is Arch.SM100
         else {
@@ -156,6 +157,8 @@ def test_noisy_quant_matches_pinned(m, k, seed):
             "noise_bk": 128,
             "noise_stages": 2,
             "noise_out_stages": 3,
+            # SM100's rows=64 (direct) orientation runs the merged load mode only.
+            **({"noise_load_mode": NoiseLoadMode.MERGED} if arch_of() is Arch.SM100 else {}),
         },
     ],
 )
@@ -440,16 +443,10 @@ def test_pad_scatter_matches_scatter_then_pad_only():
 
 
 @_SM100_ONLY
-@pytest.mark.parametrize(
-    "config_fields",
-    [{}, {"noise_stages": 2, "noise_load_mode": "ring"}],
-    ids=["default", "ring-shorter-than-tile"],
-)
-def test_pad_only_rejects_the_direct_orientation(config_fields):
-    """pad_only supports only the transposed (rows < 64) consumer, rejecting
-    64-row half-tile rings shallower than their tile."""
+def test_pad_only_rejects_the_direct_orientation():
+    """pad_only supports only the transposed (rows < 64) consumer."""
     m, k = 128, 2048
-    config = NoisyQuantConfig(noise_rows=64, **config_fields)
+    config = NoisyQuantConfig(noise_rows=64, noise_load_mode=NoiseLoadMode.MERGED)
     words = torch.zeros(PAD_RECORD_WORDS, dtype=torch.uint32, device="cuda")
     with pytest.raises(ValueError, match="noise_rows 16 or 32"):
         noisy_quant(
@@ -488,6 +485,14 @@ def test_pad_scatter_rejects_destinations_aliasing_its_sources(alias):
         noisy_quant(
             *inputs, *_launch_outputs(m, k), *_workspaces(m, k), pad_only=True, scatter=scatter
         )
+
+
+@pytest.mark.parametrize("mode", [NoiseLoadMode.RESIDENT, NoiseLoadMode.RING])
+def test_sm100_direct_orientation_needs_the_merged_load_mode(mode):
+    """SM100's rows=64 (direct) orientation runs the merged A pipe only."""
+    config = replace(default_noisy_quant_config(Arch.SM100), noise_rows=64, noise_load_mode=mode)
+    with pytest.raises(ValueError, match="noise_load_mode merged"):
+        resolve_noisy_quant_config(256, 2048, config, arch=Arch.SM100)
 
 
 def test_non_resident_request_without_fit_raises():

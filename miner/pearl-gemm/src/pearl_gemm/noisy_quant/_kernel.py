@@ -239,17 +239,10 @@ class _NoisyQuantSm100(_NoisyQuant):
         self.consumer_warps = tile_groups * self.tile_group_warps
         self.consumer_threads = 32 * self.consumer_warps
         self.warp_cols = self.bk_mma // self.col_split
-        # Direct orientation on the native half-tile RING: a warp consumes
-        # only its own row quad's half-tiles, so the ring depth is rounded up
-        # to whole tiles and each warp's stage is fixed. A depth that is not
-        # a multiple of row_halves puts a warp's consecutive visits to one
-        # stage more than one phase apart, and the stage's full barrier can
-        # lag the parity wait's target phase (the half-tiles in between are
-        # other warps' and need not have been issued): the wait would pass
-        # on a stale phase. ``_host._smem_bytes`` mirrors this rounding.
-        if self.direct and self.load_mode == NoiseLoadMode.RING and not self.a_tile_pipe:
-            row_halves = self.rows // HALF_TILE_ROWS
-            self.ring_a_stages = row_halves * -(-self.ring_a_stages // row_halves)
+        # The direct orientation runs the merged (tile-granular) A pipe only
+        # (``resolve_noisy_quant_config`` rejects the others) and never the pad
+        # plane's nonce tail (``pad_only`` is transposed only).
+        assert not self.direct or (self.a_tile_pipe and not nonce_tail_only)
         if self.tile_groups > 1 and self.load_mode == NoiseLoadMode.RING:
             # Keep each tile group's stages fixed across the A ring's wraps.
             row_halves = self.rows // HALF_TILE_ROWS
@@ -1288,7 +1281,6 @@ class _NoisyQuantSm100(_NoisyQuant):
         output_pipe,
         peel_done,
         coords: _ConsumerCoords,
-        has_a: cutlass.Boolean,
         partials,
     ):
         """rows=64 consumers, noise read straight from TMEM.
@@ -1353,8 +1345,6 @@ class _NoisyQuantSm100(_NoisyQuant):
         # strips counted within the panel.
         a_words = cute.make_rmem_tensor(self.warp_cols // 4, cutlass.Uint32)
         noise_words = cute.make_rmem_tensor(self.warp_cols // 2, Float32)
-        if cutlass.const_expr(self.nonce_tail_only):
-            a_words.fill(cutlass.Uint32(0))
 
         # The warp's panel of the code stages (all 16 rows of the half-tile
         # stage: the stage is already one half-tile) and of the A' stages
@@ -1478,8 +1468,6 @@ class _NoisyQuantSm100(_NoisyQuant):
             # This warp's panel of its half-tile's codes -- issued before
             # the TMEM wait so the ldmatrix latency hides under it.
             load_a = cutlass.Boolean(True)
-            if cutlass.const_expr(self.nonce_tail_only):
-                load_a = has_a
             stage = cutlass.Int32(0)
             if load_a:
                 if cutlass.const_expr(self.a_tile_pipe):
@@ -1534,10 +1522,7 @@ class _NoisyQuantSm100(_NoisyQuant):
                 strip_pairs,
             )
             if load_a:
-                if cutlass.const_expr(self.a_tile_pipe):
-                    a_pipe.consumer_release(a_read)
-                else:
-                    self._release_a_half_tile(a_pipe, tile_index, row_quad)
+                a_pipe.consumer_release(a_read)
             if cutlass.const_expr(self.a_tile_pipe):
                 a_read = _advanced(a_read, 1)
             # The A' stage is needed only by the stmatrix below, so its
@@ -2015,16 +2000,8 @@ class _NoisyQuantSm100(_NoisyQuant):
             WG_THREADS * self.col_split if self.direct else self.tile_group_threads,
         )
         # A-stage releases (TMA-async releases arrive once per calling
-        # warp): one per consumer warp per tile on the tile pipe (every
-        # warp reads every tile); on the half-tile ring the direct
-        # orientation's half-tile stage is read by its row quad's warps,
-        # one per consumer group.
-        a_consumer = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            self.nblk * self.col_split
-            if (self.direct and not self.a_tile_pipe)
-            else self.tile_group_warps,
-        )
+        # warp): one per consumer warp of the tile group.
+        a_consumer = pipeline.CooperativeGroup(pipeline.Agent.Thread, self.tile_group_warps)
         output_consumer = pipeline.CooperativeGroup(pipeline.Agent.Thread, 32)
         mma_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
 
@@ -2386,7 +2363,6 @@ class _NoisyQuantSm100(_NoisyQuant):
                         tile_count,
                         total_k_tiles,
                     ),
-                    has_a,
                     (sPart, part_mbar),
                 )
             else:

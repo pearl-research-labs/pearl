@@ -223,10 +223,6 @@ def _smem_bytes(k: int, config: NoisyQuantConfig, arch: Arch) -> int:
         a_stage_count = row_halves * k // (bk * config.noise_ksplit)
     elif config.noise_load_mode == NoiseLoadMode.RING:
         a_stage_count = stages
-        if arch is Arch.SM100 and rows == 64:
-            # The direct orientation's half-tile ring is tile-aligned (see
-            # ``_kernel.py``): depth rounded up to whole tiles.
-            a_stage_count = row_halves * -(-stages // row_halves)
     else:
         a_stage_count = row_halves * stages
     # A is staged as its two blobs: one code byte per element plus one BF16
@@ -393,6 +389,13 @@ def resolve_noisy_quant_config(
     capacity = arch.smem_capacity_bytes
     if arch is not Arch.SM100 and config.noise_factor_stages not in (0, config.noise_stages):
         raise ValueError("noise_factor_stages must be 0 (or equal noise_stages) outside SM100")
+    # SM100's rows == 64 direct orientation runs the tile-granular merged A pipe only.
+    if (
+        arch is Arch.SM100
+        and config.noise_rows == 64
+        and config.noise_load_mode != NoiseLoadMode.MERGED
+    ):
+        raise ValueError("SM100 noise_rows 64 needs noise_load_mode merged")
 
     def fit(requested: NoisyQuantConfig) -> NoisyQuantConfig | None:
         """``requested`` at a ksplit that divides ``k`` and fits, or None."""

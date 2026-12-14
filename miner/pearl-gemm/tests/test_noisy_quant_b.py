@@ -169,6 +169,7 @@ def test_noisy_quant_b_matches_pinned(n, k, seed):
             "noise_bk": 256,
             "noise_stages": 2,
             "noise_out_stages": 3,
+            "noise_load_mode": NoiseLoadMode.MERGED,
         }
         if arch_of() is Arch.SM100
         else {
@@ -183,6 +184,8 @@ def test_noisy_quant_b_matches_pinned(n, k, seed):
             "noise_bk": 128,
             "noise_stages": 2,
             "noise_out_stages": 3,
+            # SM100's rows=64 (direct) orientation runs the merged load mode only.
+            **({"noise_load_mode": NoiseLoadMode.MERGED} if arch_of() is Arch.SM100 else {}),
         },
     ],
 )
