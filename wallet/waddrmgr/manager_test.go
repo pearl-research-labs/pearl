@@ -74,7 +74,7 @@ func TestLocking(t *testing.T) {
 	err := mgr.Lock()
 	require.True(t, IsError(err, ErrLocked), "Lock while locked: %v", err)
 
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		require.NoError(t, unlock(privPassphrase))
 		require.False(t, mgr.IsLocked())
 	}

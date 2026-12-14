@@ -49,7 +49,6 @@ func TestStoredLengthPastEnd(t *testing.T) {
 		},
 	}
 	for _, lens := range [][3]uint32{{1000, 0, 0}, {0, 1000, 0}, {0, 0, 1000}, {0xffffffff, 0xffffffff, 2}} {
-		lens := lens
 		tests = append(tests, struct {
 			name  string
 			store func(ns walletdb.ReadWriteBucket) error

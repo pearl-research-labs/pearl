@@ -127,7 +127,7 @@ func newBroadcastTestPeer(t *testing.T, service *ChainService, behavior broadcas
 func broadcastWithTestPeers(t *testing.T, behaviors []broadcastPeerBehavior) (error, []*broadcastTestPeer) {
 	t.Helper()
 	service := &ChainService{
-		query:            make(chan interface{}),
+		query:            make(chan any),
 		quit:             make(chan struct{}),
 		broadcastTimeout: time.Second,
 	}
@@ -309,7 +309,7 @@ func TestSendTransactionOmitsBlocksOnlyPeers(t *testing.T) {
 
 func TestInFlightQueryStopsBeforePeerShutdown(t *testing.T) {
 	done := make(chan struct{})
-	service := &ChainService{query: make(chan interface{}), quit: make(chan struct{}), networkDone: done}
+	service := &ChainService{query: make(chan any), quit: make(chan struct{}), networkDone: done}
 	defer close(service.quit)
 	p := newBroadcastTestPeer(t, service, broadcastPeerBehavior{})
 	finished := make(chan struct{})

@@ -1515,7 +1515,7 @@ func TestHeaderFailoverAtCachedTip(t *testing.T) {
 	lagging, err := peer.NewOutboundPeer(&peer.Config{}, "lagging:123")
 	require.NoError(t, err)
 	bm.syncPeer = &ServerPeer{Peer: lagging}
-	s := &ChainService{query: make(chan interface{})}
+	s := &ChainService{query: make(chan any)}
 	source := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 2}).server
 	source.relayDisabled.Store(true)
 	chain := simnetChain(2)

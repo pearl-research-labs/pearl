@@ -161,7 +161,7 @@ type rescanChainClient struct {
 
 	// ntfns is unbuffered: a send completes only once handleChainNotifications has finished with the previous
 	// notification and received this one.
-	ntfns chan interface{}
+	ntfns chan any
 
 	rescans       chan rescanCall
 	rescanResults chan error
@@ -181,7 +181,7 @@ func newRescanChainClient(params *chaincfg.Params) *rescanChainClient {
 		params: params,
 
 		heights:       make(map[chainhash.Hash]int32),
-		ntfns:         make(chan interface{}),
+		ntfns:         make(chan any),
 		rescans:       make(chan rescanCall, 16),
 		rescanResults: make(chan error, 16),
 		sent:          make(chan chainhash.Hash, 16),
@@ -248,7 +248,7 @@ func (c *rescanChainClient) Rescan(start *chainhash.Hash, addrs []btcutil.Addres
 	return err
 }
 
-func (c *rescanChainClient) Notifications() <-chan interface{} {
+func (c *rescanChainClient) Notifications() <-chan any {
 	return c.ntfns
 }
 
@@ -260,7 +260,7 @@ func (c *rescanChainClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash,
 
 // notify hands n to handleChainNotifications. Since ntfns is unbuffered, the notification sent before n has been
 // fully processed when notify returns.
-func (c *rescanChainClient) notify(t *testing.T, n interface{}) {
+func (c *rescanChainClient) notify(t *testing.T, n any) {
 	t.Helper()
 	select {
 	case c.ntfns <- n:
@@ -419,13 +419,9 @@ func (w *rescanTestWallet) syncFully(t *testing.T, c *rescanChainClient) {
 		c.connect(t, h)
 	}
 	c.notify(t, &chain.RescanFinished{
-		Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip,
+		Hash: new(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip,
 	})
 	c.barrier(t)
-}
-
-func ptrTo[T any](v T) *T {
-	return &v
 }
 
 // relevantActiveAddresses lists what the wallet should ask a rescan to watch.
@@ -571,7 +567,7 @@ func TestRescanNeverPublishes(t *testing.T) {
 	w := newRescanTestWallet(t)
 	c := newRescanChainClient(w.ChainParams())
 	w.syncFully(t, c)
-	c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip})
+	c.notify(t, &chain.RescanFinished{Hash: new(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip})
 	c.barrier(t)
 	assert.True(t, w.ChainSynced())
 	assert.Empty(t, c.sent)
@@ -595,7 +591,7 @@ func TestStopStartResync(t *testing.T) {
 	assert.Equal(t, rescanTestHash(w.ChainParams(), rescanTestTip), call.start)
 	second.rescanResults <- nil
 	second.notify(t, &chain.RescanFinished{
-		Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip,
+		Hash: new(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip,
 	})
 	second.barrier(t)
 
@@ -636,7 +632,7 @@ func TestReconnectClearsSynced(t *testing.T) {
 	for h := int32(rescanTestSyncedHeight + 1); h <= rescanTestTip; h++ {
 		c.connect(t, h)
 	}
-	c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip})
+	c.notify(t, &chain.RescanFinished{Hash: new(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip})
 	c.barrier(t)
 	require.True(t, w.ChainSynced())
 	c.notify(t, chain.ClientConnected{})

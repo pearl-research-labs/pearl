@@ -88,7 +88,7 @@ func TestManagedAddressKeys(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			for i := uint32(0); i < 2; i++ {
+			for i := range uint32(2) {
 				created[[3]uint32{account, ExternalBranch, i}] = ext[i]
 				created[[3]uint32{account, InternalBranch, i}] = in[i]
 			}

@@ -126,12 +126,10 @@ func TestMarkUsedConcurrent(t *testing.T) {
 	marked := make(map[uint32]bool)
 
 	var wg sync.WaitGroup
-	for m := 0; m < markers; m++ {
-		wg.Add(1)
-		go func(seed int64) {
-			defer wg.Done()
-			rng := rand.New(rand.NewSource(seed))
-			for i := 0; i < txsPerMarker; i++ {
+	for m := range markers {
+		wg.Go(func() {
+			rng := rand.New(rand.NewSource(int64(200 + m)))
+			for range txsPerMarker {
 				index := uint32(rng.Intn(initial))
 				rollback := rng.Intn(3) == 0
 				err := e.update(func(ns walletdb.ReadWriteBucket) error {
@@ -153,26 +151,22 @@ func TestMarkUsedConcurrent(t *testing.T) {
 					markedMu.Unlock()
 				}
 			}
-		}(int64(200 + m))
+		})
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 10; i++ {
+	wg.Go(func() {
+		for range 10 {
 			assert.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
 				_, err := e.sm.NextExternalAddresses(ns, DefaultAccountNum, 1)
 				return err
 			}))
 		}
-	}()
+	})
 
 	done := make(chan struct{})
 	var readerWG sync.WaitGroup
-	for r := 0; r < readers; r++ {
-		readerWG.Add(1)
-		go func() {
-			defer readerWG.Done()
+	for range readers {
+		readerWG.Go(func() {
 			for i := uint32(0); ; i++ {
 				select {
 				case <-done:
@@ -193,7 +187,7 @@ func TestMarkUsedConcurrent(t *testing.T) {
 				})
 				assert.NoError(t, err)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()
@@ -201,7 +195,7 @@ func TestMarkUsedConcurrent(t *testing.T) {
 	readerWG.Wait()
 
 	require.NotEmpty(t, marked)
-	for i := uint32(0); i < initial; i++ {
+	for i := range uint32(initial) {
 		e.requireExternalUsed(i, marked[i])
 	}
 	e.requireLookups(initial+10, 0)

@@ -37,7 +37,7 @@ func TestBalanceMatchesUnspentOutputs(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 
 			var scripts [][]byte
-			for i := 0; i < 4; i++ {
+			for range 4 {
 				addr, err := w.NewAddress(waddrmgr.DefaultAccountNum)
 				require.NoError(t, err)
 				script, err := txscript.PayToAddrScript(addr)
@@ -140,7 +140,7 @@ func TestBalanceMatchesUnspentOutputs(t *testing.T) {
 			}
 
 			// Unmined transactions: some pay the wallet from outside, some spend mined or unmined credits.
-			for i := 0; i < 10; i++ {
+			for range 10 {
 				if rng.Intn(2) == 0 {
 					insert(newTx(false, nil), -1)
 				} else {

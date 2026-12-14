@@ -87,7 +87,7 @@ func TestFailedBlockCannotBeSkipped(t *testing.T) {
 	retry := receive(t, c.rescans, "retry after commit failure")
 	require.Equal(t, rescanTestHash(c.params, h-1), retry.start)
 	c.rescanResults <- nil
-	c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(c.params, h)), Height: h})
+	c.notify(t, &chain.RescanFinished{Hash: new(rescanTestHash(c.params, h)), Height: h})
 	retry = receive(t, c.rescans, "retry after stale completion")
 	require.Equal(t, rescanTestHash(c.params, h-1), retry.start)
 	require.False(t, w.ChainSynced())

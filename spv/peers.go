@@ -38,7 +38,7 @@ func NormalizePeer(addr, defaultPort string) (string, error) {
 		if len(name) > 253 || strings.HasSuffix(name, ".onion") || strings.Trim(name, "0123456789.") == "" {
 			return "", fmt.Errorf("invalid peer host %q", host)
 		}
-		for _, label := range strings.Split(name, ".") {
+		for label := range strings.SplitSeq(name, ".") {
 			if !peerLabel.MatchString(label) {
 				return "", fmt.Errorf("invalid peer host %q", host)
 			}

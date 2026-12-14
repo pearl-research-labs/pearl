@@ -300,7 +300,7 @@ func TestRetryAddressBatch(t *testing.T) {
 			return nil
 		}))
 		for _, branch := range []uint32{ExternalBranch, InternalBranch} {
-			for i := uint32(0); i < 7; i++ {
+			for i := range uint32(7) {
 				want = append(want, e.wantAddr(branch, i).String())
 			}
 			addr, err := e.sm.Address(ns, e.wantAddr(branch, 4))
@@ -326,7 +326,7 @@ func TestBranchAddressesRandom(t *testing.T) {
 
 			// next holds the next index of each branch as committed.
 			var next [2]uint32
-			for txNum := 0; txNum < 40; txNum++ {
+			for txNum := range 40 {
 				rollback := rng.Intn(4) == 0
 				pending := next
 				var ops []string
@@ -575,12 +575,10 @@ func TestBranchAddressesConcurrent(t *testing.T) {
 	const writers, readers, txsPerWriter = 4, 2, 15
 	var wg sync.WaitGroup
 	done := make(chan struct{})
-	for w := 0; w < writers; w++ {
-		wg.Add(1)
-		go func(seed int64) {
-			defer wg.Done()
-			rng := rand.New(rand.NewSource(seed))
-			for i := 0; i < txsPerWriter; i++ {
+	for w := range writers {
+		wg.Go(func() {
+			rng := rand.New(rand.NewSource(int64(100 + w)))
+			for range txsPerWriter {
 				rollback := rng.Intn(4) == 0
 				err := e.update(func(ns walletdb.ReadWriteBucket) error {
 					for j := 1 + rng.Intn(3); j > 0; j-- {
@@ -610,14 +608,12 @@ func TestBranchAddressesConcurrent(t *testing.T) {
 					assert.NoError(t, err)
 				}
 			}
-		}(int64(100 + w))
+		})
 	}
 
 	var readerWG sync.WaitGroup
-	for r := 0; r < readers; r++ {
-		readerWG.Add(1)
-		go func() {
-			defer readerWG.Done()
+	for range readers {
+		readerWG.Go(func() {
 			for i := uint32(0); ; i++ {
 				select {
 				case <-done:
@@ -647,7 +643,7 @@ func TestBranchAddressesConcurrent(t *testing.T) {
 				})
 				assert.NoError(t, err)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()

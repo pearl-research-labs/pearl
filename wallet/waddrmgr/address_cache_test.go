@@ -105,7 +105,7 @@ func (e *branchTestEnv) lookupTimes(ns walletdb.ReadBucket, account, branch, ind
 	e.t.Helper()
 
 	addr := wantAcctAddr(e.t, account, branch, index)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		ma, err := e.sm.Address(ns, addr)
 		require.NoError(e.t, err, "lookup %d of branch %d index %d", i, branch, index)
 		requireSameAddr(e.t, ma, account, branch, index)
@@ -358,7 +358,7 @@ func TestAddressCacheSecondAccount(t *testing.T) {
 
 	// A committed address of the account that is not cached is cached by its first lookup.
 	e.reopen()
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		e.requireKnown(second, ExternalBranch, i)
 		require.True(t, e.isCached(wantAcctAddr(t, second, ExternalBranch, i)))
 	}
@@ -381,7 +381,7 @@ func TestAddressCacheNewAccountRolledBack(t *testing.T) {
 		for i, ma := range addrs {
 			requireSameAddr(t, ma, account, ExternalBranch, uint32(i))
 		}
-		for i := uint32(0); i < 2; i++ {
+		for i := range uint32(2) {
 			e.lookupTimes(ns, account, ExternalBranch, i)
 		}
 	}
@@ -392,7 +392,7 @@ func TestAddressCacheNewAccountRolledBack(t *testing.T) {
 	})
 	require.ErrorIs(t, err, errTestRollback)
 	require.Zero(t, e.cachedAddrs())
-	for i := uint32(0); i < 2; i++ {
+	for i := range uint32(2) {
 		e.requireUnknown(wantAcctAddr(t, 1, ExternalBranch, i))
 	}
 
@@ -400,7 +400,7 @@ func TestAddressCacheNewAccountRolledBack(t *testing.T) {
 		create(ns)
 		return nil
 	}))
-	for i := uint32(0); i < 2; i++ {
+	for i := range uint32(2) {
 		require.True(t, e.isCached(wantAcctAddr(t, 1, ExternalBranch, i)))
 		e.requireKnown(1, ExternalBranch, i)
 	}
@@ -418,12 +418,10 @@ func TestAddressCacheConcurrent(t *testing.T) {
 	e := newCacheTestEnv(t, true)
 
 	var wg sync.WaitGroup
-	for w := 0; w < writers; w++ {
-		wg.Add(1)
-		go func(seed int64) {
-			defer wg.Done()
-			rng := rand.New(rand.NewSource(seed))
-			for i := 0; i < txsPerWriter; i++ {
+	for w := range writers {
+		wg.Go(func() {
+			rng := rand.New(rand.NewSource(int64(300 + w)))
+			for i := range txsPerWriter {
 				rollback := i == txsPerWriter-1 || rng.Intn(3) == 0
 				internal := rng.Intn(2) == 0
 				err := e.update(func(ns walletdb.ReadWriteBucket) error {
@@ -447,16 +445,14 @@ func TestAddressCacheConcurrent(t *testing.T) {
 					assert.NoError(t, err)
 				}
 			}
-		}(int64(300 + w))
+		})
 	}
 
 	done := make(chan struct{})
 	var readerWG sync.WaitGroup
-	for r := 0; r < readers; r++ {
-		readerWG.Add(1)
-		go func(r uint32) {
-			defer readerWG.Done()
-			for i := r; ; i++ {
+	for r := range readers {
+		readerWG.Go(func() {
+			for i := uint32(r); ; i++ {
 				select {
 				case <-done:
 					return
@@ -474,7 +470,7 @@ func TestAddressCacheConcurrent(t *testing.T) {
 				})
 				assert.NoError(t, err)
 			}
-		}(uint32(r))
+		})
 	}
 
 	wg.Wait()

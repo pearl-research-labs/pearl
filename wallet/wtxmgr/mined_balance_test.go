@@ -311,10 +311,7 @@ func runStoredBalanceOps(t *testing.T, rng *rand.Rand, ops int) {
 		switch k := rng.Intn(10); {
 		case k <= 2:
 			// A new mined transaction, in the tip block or a new one.
-			height := tip + int32(rng.Intn(2))
-			if height < firstHeight {
-				height = firstHeight
-			}
+			height := max(tip+int32(rng.Intn(2)), firstHeight)
 			tip = height
 			switch rng.Intn(3) {
 			case 0:

@@ -239,7 +239,7 @@ func TestRecoveryRewindRestoresConfirmedSpenderWatch(t *testing.T) {
 	}
 	// The second sync starts with a fully spent credit. Discovering index
 	// two exposes index three and rewinds across the no-change spend.
-	for pass := 0; pass < 2; pass++ {
+	for range 2 {
 		require.NoError(t, w.recovery(c, &waddrmgr.BlockStamp{Height: first}))
 		require.Equal(t, first+2, txDetails(t, w, txs[2].TxHash()).Block.Height)
 		c.tip++

@@ -147,7 +147,7 @@ func (e *branchTestEnv) createAccount(ns walletdb.ReadWriteBucket, name string, 
 		for i, ma := range addrs {
 			requireSameAddr(e.t, ma, account, branch, uint32(i))
 		}
-		for i := uint32(0); i < n; i++ {
+		for i := range n {
 			e.lookupTimes(ns, account, branch, i)
 		}
 	}
@@ -167,7 +167,7 @@ func (e *branchTestEnv) requireAccountAddrs(account, ext, in uint32) {
 	e.t.Helper()
 
 	for branch, n := range map[uint32]uint32{ExternalBranch: ext, InternalBranch: in} {
-		for i := uint32(0); i < n; i++ {
+		for i := range n {
 			e.requireKnown(account, branch, i)
 		}
 		for i := n; i < n+3; i++ {
@@ -343,12 +343,10 @@ func TestNewAccountConcurrent(t *testing.T) {
 	e := newBranchTestEnv(t, true)
 
 	var wg sync.WaitGroup
-	for w := 0; w < writers; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
+	for w := range writers {
+		wg.Go(func() {
 			rng := rand.New(rand.NewSource(int64(500 + w)))
-			for i := 0; i < txsPerWriter; i++ {
+			for i := range txsPerWriter {
 				rollback := i == txsPerWriter-1 || rng.Intn(2) == 0
 				err := e.update(func(ns walletdb.ReadWriteBucket) error {
 					account, err := e.sm.NewAccount(ns, fmt.Sprintf("writer %d account %d", w, i))
@@ -381,17 +379,15 @@ func TestNewAccountConcurrent(t *testing.T) {
 					assert.NoError(t, err)
 				}
 			}
-		}(w)
+		})
 	}
 
 	const span = writers*txsPerWriter + 2
 	done := make(chan struct{})
 	var readerWG sync.WaitGroup
-	for r := 0; r < readers; r++ {
-		readerWG.Add(1)
-		go func(r uint32) {
-			defer readerWG.Done()
-			for i := r; ; i++ {
+	for r := range readers {
+		readerWG.Go(func() {
+			for i := uint32(r); ; i++ {
 				select {
 				case <-done:
 					return
@@ -423,7 +419,7 @@ func TestNewAccountConcurrent(t *testing.T) {
 				})
 				assert.NoError(t, err)
 			}
-		}(uint32(r))
+		})
 	}
 
 	wg.Wait()
@@ -438,7 +434,7 @@ func TestNewAccountConcurrent(t *testing.T) {
 			last, err = e.sm.LastAccount(ns)
 			require.NoError(t, err)
 		})
-		for account := uint32(0); account < span; account++ {
+		for account := range uint32(span) {
 			var row *dbDefaultAccountRow
 			e.view(func(ns walletdb.ReadBucket) {
 				var err error

@@ -997,7 +997,7 @@ func createManagerKeyScope(ns walletdb.ReadWriteBucket, scope KeyScope, root *hd
 		return err
 	}
 
-	for account := uint32(0); account < count; account++ {
+	for account := range count {
 		name := defaultAccountName
 		if account != 0 {
 			name = fmt.Sprintf("account-%d", account)
