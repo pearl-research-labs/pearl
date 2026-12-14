@@ -1,4 +1,5 @@
 import {useState} from 'react';
+import {parseGrains} from '@/lib/send-result';
 
 type Props = {
   rate: string;
@@ -13,8 +14,7 @@ export default function FeeSelector({rate, onChange, allowEstimate}: Props) {
     setLoading(true);
     setFailed(false);
     try {
-      const grains = Math.ceil(Number(await window.appBridge.wallet.estimateFee(10)) * 1e8);
-      if (!Number.isSafeInteger(grains) || grains <= 0) throw new Error();
+      const grains = parseGrains(String(await window.appBridge.wallet.estimateFee(10)));
       onChange(String(Math.max(1000, grains)));
     } catch {
       setFailed(true);

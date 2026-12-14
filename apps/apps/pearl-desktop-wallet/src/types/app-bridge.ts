@@ -97,7 +97,7 @@ type WalletSendResult = {ok: true; txid: string; warning?: string} | {ok: false;
 type WalletBridgeApi = WalletApi & {
   // The manager and the fee provider handle these outside Oyster.
   forceLockWallet: () => Promise<void>;
-  estimateFee: (numBlocks: number) => Promise<number>;
+  estimateFee: (numBlocks: number) => Promise<string | number>;
 };
 
 interface ManagerApi {

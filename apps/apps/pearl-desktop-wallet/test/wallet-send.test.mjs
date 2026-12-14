@@ -122,6 +122,7 @@ test('Max requests a read-only wallet quote at zero depth', async () => {
 test('desktop converts exact decimals without rounding a grain', () => {
   const {parseGrains, formatGrains} = loadSource()('src/renderer/src/lib/send-result.ts');
   assert.equal(parseGrains('0.00000001'), 1);
+  assert.equal(parseGrains('0.00001'), 1000);
   assert.equal(formatGrains(298221), '0.00298221 PRL');
   for (const value of ['0', '0.000000001', '1e3', '1.2.3', '-1', '999999999']) assert.throws(() => parseGrains(value));
 });
