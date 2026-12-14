@@ -113,7 +113,7 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 	}
 	credits := []*ownedOutput{coin(13, 100_000), coin(12, 90_000), coin(1, 80_000)}
 
-	atLimit := append(v.verified[credits[0].Hash], v.verified[credits[1].Hash]...)
+	atLimit := slices.Concat(v.verified[credits[0].Hash], v.verified[credits[1].Hash])
 	require.False(t, v.fits(atLimit, 100))
 	atLimit = atLimit[:len(atLimit)-1]
 	remaining := int64(mempool.DefaultAncestorSizeLimit)

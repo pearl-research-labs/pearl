@@ -368,7 +368,7 @@ func TestSPVRepublishKeepsPendingDescendants(t *testing.T) {
 func TestSPVPublishExternalTransactionNotRelayed(t *testing.T) {
 	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
-	created, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
+	created, err := w.createTx(externalTaprootOutput(t, 50_000), 1)
 	require.NoError(t, err)
 
 	// The raw caller already has the signed bytes and may have relayed them elsewhere, even though this wallet has

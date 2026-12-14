@@ -288,12 +288,11 @@ type rescanTestWallet struct {
 func newRescanTestWallet(t *testing.T) *rescanTestWallet {
 	t.Helper()
 
-	// Simnet skips waiting for the backend to consider itself current.
 	w := testWalletWithParams(t, &chaincfg.SimNetParams)
 	params := w.ChainParams()
 
 	// Derive the funding address while testWallet's placeholder chain client is attached, then detach it so the
-	// test can hand its own client to SynchronizeRPC.
+	// test can hand its own client to Synchronize.
 	addr, err := w.CurrentAddress(0)
 	require.NoError(t, err)
 	w.chainClientLock.Lock()
@@ -648,7 +647,7 @@ func (c *stalledRecoveryClient) GetBlockHash(h int64) (*chainhash.Hash, error) {
 	return c.rescanChainClient.GetBlockHash(h)
 }
 
-func TestStopInterruptsRecoveryRPC(t *testing.T) {
+func TestStopInterruptsRecoveryRequest(t *testing.T) {
 	w := newRescanTestWallet(t)
 	w.recoveryWindow = 1
 	c := &stalledRecoveryClient{newRescanChainClient(w.ChainParams()), make(chan struct{}), make(chan struct{})}
@@ -663,14 +662,14 @@ func TestStopInterruptsRecoveryRPC(t *testing.T) {
 	case <-locked:
 		require.True(t, w.Locked())
 	case <-time.After(time.Second):
-		t.Error("wallet lock waited for a recovery RPC")
+		assert.Fail(t, "wallet lock waited for a recovery request")
 	}
 	stopped := make(chan struct{})
 	go func() { w.Stop(); close(stopped) }()
 	select {
 	case <-stopped:
 	case <-time.After(500 * time.Millisecond):
-		t.Errorf("Stop did not reach client.Stop while recovery was waiting on its response")
+		assert.Fail(t, "Stop did not interrupt the pending recovery request")
 		close(c.release)
 		receive(t, stopped, "Stop")
 	}

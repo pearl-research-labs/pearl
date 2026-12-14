@@ -45,7 +45,7 @@ func TestMaxQuoteLocked(t *testing.T) {
 	require.Len(t, unspent, 31)
 	require.NoError(t, w.Unlock([]byte("world"), time.Minute))
 	dest.Value = int64(q.Amount)
-	signed, err := w.createTx([]*wire.TxOut{dest}, 0, 1, 1000)
+	signed, err := w.createTx(dest, 1)
 	require.NoError(t, err)
 	require.Equal(t, q.Fee, signed.Fee)
 	require.Equal(t, q.VSize, signed.VSize)

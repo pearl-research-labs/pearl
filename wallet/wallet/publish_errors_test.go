@@ -15,7 +15,7 @@ func TestLocalProposalCannotReplacePendingChain(t *testing.T) {
 	c := &scriptedChainClient{}
 	w.chainClient = c
 	funding := fundWallet(t, w, 100_000)
-	proposal, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 40_000)}, 0, 1, 1000)
+	proposal, err := w.createTx(externalTaprootOutput(t, 40_000), 1)
 	require.NoError(t, err)
 	parent := sendTo(t, w, 50_000, 1)
 	child := sendTo(t, w, 20_000, 0)

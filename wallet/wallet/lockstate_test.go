@@ -223,7 +223,7 @@ func TestExpiredTimeoutWaitsForTxCreation(t *testing.T) {
 		result := make(chan error, 1)
 		duringCreation(w, func() {
 			go func() {
-				_, err := w.createTx([]*wire.TxOut{output}, 0, 1, 1000)
+				_, err := w.createTx(output, 1)
 				result <- err
 			}()
 			<-time.After(shortTimeout)
@@ -242,7 +242,7 @@ func TestCreateTxLockedWallet(t *testing.T) {
 	fundWallet(t, w, 100_000)
 	w.Lock()
 
-	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
+	tx, err := w.createTx(externalTaprootOutput(t, 50_000), 1)
 	require.Nil(t, tx)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "createTx: %v", err)
 }
@@ -268,7 +268,7 @@ func TestLockStateWaitsForTxCreation(t *testing.T) {
 	}
 	duringCreation(w, func() {
 		run("createTx", func() error {
-			_, err := w.createTx([]*wire.TxOut{output}, 0, 1, 1000)
+			_, err := w.createTx(output, 1)
 			return err
 		})
 		run("Unlock", func() error { return w.Unlock(passphrase, 0) })
@@ -326,7 +326,7 @@ func TestLockStateConcurrency(t *testing.T) {
 	for _, output := range outputs {
 		wg.Go(func() {
 			for range 10 {
-				_, err := w.createTx([]*wire.TxOut{output}, 0, 1, 1000)
+				_, err := w.createTx(output, 1)
 				if !waddrmgr.IsError(err, waddrmgr.ErrLocked) {
 					assert.NoError(t, err, "createTx")
 				}
@@ -427,7 +427,7 @@ func TestLockStateOnStoppedWallet(t *testing.T) {
 		assert.NoError(t, w.ChangePrivatePassphrase(passphrase, []byte("new")))
 		assert.True(t, w.Locked())
 		w.Lock()
-		_, err := w.createTx([]*wire.TxOut{output}, 0, 1, 1000)
+		_, err := w.createTx(output, 1)
 		assert.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "createTx: %v", err)
 	}))
 }
@@ -460,7 +460,7 @@ func TestLockStateAfterClose(t *testing.T) {
 		require.ErrorIs(t, w.ChangePrivatePassphrase(passphrase, []byte("new")), walletdb.ErrDbNotOpen)
 		w.Lock()
 		require.True(t, w.Locked())
-		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
+		_, err := w.createTx(externalTaprootOutput(t, 50_000), 1)
 		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "createTx: %v", err)
 	})
 
@@ -543,7 +543,7 @@ func TestCreateTxCountsFromTipAfterWaiting(t *testing.T) {
 	duringCreation(w, func() {
 		go func() {
 			var err error
-			tx, err = w.createTx([]*wire.TxOut{output}, 0, 2, 1000)
+			tx, err = w.createTx(output, 2)
 			created <- err
 		}()
 		setSyncedTip(t, w, synced+1)

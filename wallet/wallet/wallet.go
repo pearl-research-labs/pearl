@@ -212,8 +212,8 @@ func (w *Wallet) Stop() {
 		w.chainClient = nil
 		w.chainClientLock.Unlock()
 		if client != nil {
-			// Interrupt any recovery RPC. WaitForShutdown joins the
-			// notification handler that runs recovery.
+			// Interrupt pending recovery requests before the wallet waits
+			// for the notification handler to exit.
 			client.Stop()
 			client.WaitForShutdown()
 		}
@@ -381,18 +381,16 @@ func (w *Wallet) Locked() bool {
 	return w.Manager.IsLocked()
 }
 
-// ChangePrivatePassphrase attempts to change the passphrase for a wallet from
-// old to new.  Changing the passphrase is synchronized with all other address
-// manager locking and unlocking.  The lock state will be the same as it was
-// before the password change.
-func (w *Wallet) ChangePrivatePassphrase(old, new []byte) error {
+// ChangePrivatePassphrase serializes passphrase changes with locking and
+// unlocking and preserves the wallet's lock state.
+func (w *Wallet) ChangePrivatePassphrase(oldPass, newPass []byte) error {
 	w.lockStateMu.Lock()
 	defer w.lockStateMu.Unlock()
 
 	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		return w.Manager.ChangePassphrase(
-			addrmgrNs, old, new, &waddrmgr.DefaultScryptOptions,
+			addrmgrNs, oldPass, newPass, &waddrmgr.DefaultScryptOptions,
 		)
 	})
 }
@@ -501,7 +499,7 @@ func Open(db walletdb.DB, pubPass []byte, params *chaincfg.Params) (*Wallet, err
 		return nil, err
 	}
 
-	log.Infof("Opened wallet") // TODO: log balance? last sync height?
+	log.Info("Opened wallet")
 
 	w := &Wallet{
 		publicPassphrase:  pubPass,

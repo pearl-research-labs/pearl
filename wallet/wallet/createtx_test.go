@@ -107,7 +107,7 @@ func TestCreateTxSpendsLargestFirst(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, test.amount)}, 0, 1, 1000)
+			tx, err := w.createTx(externalTaprootOutput(t, test.amount), 1)
 			require.NoError(t, err)
 
 			inputs := make([]wire.OutPoint, 0, len(tx.Tx.TxIn))
@@ -262,7 +262,7 @@ func eligibleOutputs(t *testing.T, w *Wallet, account uint32, minconf int32) []*
 func createTxInputs(t *testing.T, w *Wallet, amount int64, minconf int32) ([]wire.OutPoint, error) {
 	t.Helper()
 
-	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, amount)}, 0, minconf, 1000)
+	tx, err := w.createTx(externalTaprootOutput(t, amount), minconf)
 	if err != nil {
 		require.Nil(t, tx)
 		return nil, err
@@ -382,20 +382,18 @@ func TestExactPaymentConsumesNoChangeAddress(t *testing.T) {
 	w.chainClient = &scriptedChainClient{}
 	fundWallet(t, w, 100_000)
 	before := internalKeyCount(t, w)
-	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 99_889)}, 0, 1, 1000)
+	tx, err := w.createTx(externalTaprootOutput(t, 99_889), 1)
 	require.NoError(t, err)
 	require.Len(t, tx.Tx.TxOut, 1)
 	require.Equal(t, blockchain.GetTransactionVsize(btcutil.NewTx(tx.Tx)), int64(tx.TotalInput)-tx.Tx.TxOut[0].Value)
 	require.Equal(t, before, internalKeyCount(t, w))
 }
 
-// createTx prepares a signed proposal without submitting it to a peer.
-func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32,
-	rate btcutil.Amount) (*txauthor.AuthoredTx, error) {
-
+// createTx signs a single payment from the default account without recording or relaying it.
+func (w *Wallet) createTx(output *wire.TxOut, minconf int32) (*txauthor.AuthoredTx, error) {
 	var tx *txauthor.AuthoredTx
 	err := w.withUnlocked(func() error {
-		plan, err := w.planPayment(outputs, account, minconf, rate, false)
+		plan, err := w.planPayment([]*wire.TxOut{output}, 0, minconf, 1000, false)
 		if err != nil {
 			return err
 		}

@@ -139,21 +139,21 @@ func TestReadersUseCommittedSyncHeight(t *testing.T) {
 
 	// What each reader answers once memory and the database agree on the new block.
 	setSyncedTip(t, w, next.Height)
-	want := read(t)
-	require.Equal(t, btcutil.Amount(tipValue), want.received)
-	require.Equal(t, next.Height, want.height)
-	require.NotEmpty(t, want.byAddr)
+	committed := read(t)
+	require.Equal(t, btcutil.Amount(tipValue), committed.received)
+	require.Equal(t, next.Height, committed.height)
+	require.NotEmpty(t, committed.byAddr)
 
 	// Back to the old block, then the new block again with the commit callbacks held: the database has it and memory
 	// does not yet.
 	setSyncedTip(t, w, unspentFixtureSynced)
 	release := setSyncedToHeld(t, w, next)
 	require.Equal(t, int32(unspentFixtureSynced), w.Manager.SyncedTo().Height, "memory is behind the database")
-	require.Equal(t, want, read(t))
+	require.Equal(t, committed, read(t))
 
 	release()
 	require.Equal(t, next.Height, w.Manager.SyncedTo().Height)
-	require.Equal(t, want, read(t))
+	require.Equal(t, committed, read(t))
 }
 
 // TestReplacedBlockTransactionResyncs delivers a transaction mined in a block that replaced one the wallet holds,

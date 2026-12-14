@@ -18,7 +18,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/txscript"
-	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/require"
@@ -177,7 +176,7 @@ func TestV115SimnetWallet(t *testing.T) {
 		}
 		require.Contains(t, scan.request.Scripts, string(credit.PkScript))
 	}
-	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 500_000_000)}, 0, 1, 1000)
+	tx, err := w.createTx(externalTaprootOutput(t, 500_000_000), 1)
 	require.NoError(t, err)
 	require.Len(t, tx.Tx.TxIn, 3)
 	require.Equal(t, btcutil.Amount(600_000_000), tx.TotalInput)
