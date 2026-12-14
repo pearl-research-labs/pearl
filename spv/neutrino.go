@@ -1785,8 +1785,8 @@ func (o *onionAddr) Network() string {
 // Ensure onionAddr implements the net.Addr interface.
 var _ net.Addr = (*onionAddr)(nil)
 
-// PeerStatus describes compatible connections. RelayPeers counts peers at
-// the best reported height, so a lagging relay cannot enable payments.
+// PeerStatus describes compatible connections. Only relays that have
+// acknowledged the best reported height can enable payments.
 type PeerStatus struct {
 	Exclusive                           bool
 	Connections, RelayPeers, BestHeight int32
@@ -1804,8 +1804,8 @@ func (s *ChainService) PeerStatus() PeerStatus {
 		if height > status.BestHeight {
 			status.BestHeight, status.RelayPeers, status.HeaderReply = height, 0, false
 		}
-		if height == status.BestHeight {
-			status.HeaderReply = status.HeaderReply || peer.headerReply.Load()
+		if height == status.BestHeight && peer.headerReply.Load() {
+			status.HeaderReply = true
 			if !peer.relayDisabled.Load() {
 				status.RelayPeers++
 			}

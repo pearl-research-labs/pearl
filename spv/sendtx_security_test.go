@@ -15,6 +15,7 @@ import (
 )
 
 type broadcastPeerBehavior struct {
+	height          int32
 	blocksOnly      bool
 	requestTypes    []wire.InvType
 	repeatRequest   int
@@ -25,10 +26,11 @@ type broadcastPeerBehavior struct {
 }
 
 type broadcastTestPeer struct {
-	server     *ServerPeer
-	announced  atomic.Int32
-	txSent     atomic.Int32
-	txReceived atomic.Int32
+	server        *ServerPeer
+	headerQueries atomic.Int32
+	announced     atomic.Int32
+	txSent        atomic.Int32
+	txReceived    atomic.Int32
 }
 
 // newBroadcastTestPeer uses the real peer encoders and readers so that a rejection must arrive over the wire through
@@ -71,9 +73,12 @@ func newBroadcastTestPeer(t *testing.T, service *ChainService, behavior broadcas
 	remote := peer.NewInboundPeer(&peer.Config{
 		ChainParams:      &chaincfg.RegressionNetParams,
 		AllowSelfConns:   true,
+		Services:         RequiredServices,
+		NewestBlock:      func() (*chainhash.Hash, int32, error) { return nil, behavior.height, nil },
 		UserAgentName:    "broadcast-remote",
 		UserAgentVersion: "1",
 		Listeners: peer.MessageListeners{
+			OnGetHeaders: func(*peer.Peer, *wire.MsgGetHeaders) { result.headerQueries.Add(1) },
 			OnInv: func(remote *peer.Peer, inv *wire.MsgInv) {
 				for _, vector := range inv.InvList {
 					result.announced.Add(1)

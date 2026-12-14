@@ -374,16 +374,20 @@ func (b *blockManager) handleNewPeerMsg(peers *list.List, sp *ServerPeer) {
 	// Add the peer as a candidate to sync from.
 	peers.PushBack(sp)
 
-	// If we're current with our sync peer and the new peer is advertising
-	// a higher block than the newest one we know of, request headers from
-	// the new peer.
+	if b.SyncPeer() == nil {
+		b.startSync(peers)
+		return
+	}
+
+	// Probe equal-height peers too. If the supplier of the latest header
+	// leaves, another peer must be able to confirm the cached tip.
 	_, height, err := b.cfg.BlockHeaders.ChainTip()
 	if err != nil {
 		log.Criticalf("Couldn't retrieve block header chain tip: %s",
 			err)
 		return
 	}
-	if height < uint32(sp.StartingHeight()) && b.BlockHeadersSynced() {
+	if int32(height) <= sp.StartingHeight() && b.BlockHeadersSynced() {
 		locator, err := b.cfg.BlockHeaders.LatestBlockLocator()
 		if err != nil {
 			log.Criticalf("Couldn't retrieve latest block "+
@@ -393,9 +397,6 @@ func (b *blockManager) handleNewPeerMsg(peers *list.List, sp *ServerPeer) {
 		stopHash := &zeroHash
 		_ = sp.PushGetHeadersMsg(locator, stopHash, true)
 	}
-
-	// Start syncing by choosing the best candidate if needed.
-	b.startSync(peers)
 }
 
 // DonePeer informs the blockmanager that a peer has disconnected.
@@ -2779,6 +2780,10 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 		if update := b.cfg.updatePeerHeights; update != nil {
 			b.wg.Go(func() { update(finalHash, finalHeight, hmsg.peer) })
 		}
+	} else if tip := b.headerList.Back(); tip != nil && tip.Header.BlockHash() == *finalHash {
+		// Another peer may have supplied the same tip first.
+		hmsg.peer.UpdateLastBlockHeight(tip.Height)
+		hmsg.peer.headerReply.Store(true)
 	}
 
 	// When this header is a checkpoint, find the next checkpoint.

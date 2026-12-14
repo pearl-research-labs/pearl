@@ -1,6 +1,7 @@
 package neutrino
 
 import (
+	"container/list"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1506,4 +1507,36 @@ func TestEmptyHeadersAtCachedTip(t *testing.T) {
 	sp.UpdateLastBlockHeight(bm.headerList.Back().Height + 1)
 	bm.handleHeadersMsg(&headersMsg{headers: &wire.MsgHeaders{}, peer: sp})
 	require.True(t, peerDisconnected(sp.Peer))
+}
+
+func TestHeaderFailoverAtCachedTip(t *testing.T) {
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	lagging, err := peer.NewOutboundPeer(&peer.Config{}, "lagging:123")
+	require.NoError(t, err)
+	bm.syncPeer = &ServerPeer{Peer: lagging}
+	s := &ChainService{query: make(chan interface{})}
+	source := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 2}).server
+	source.relayDisabled.Store(true)
+	chain := simnetChain(2)
+	bm.handleHeadersMsg(&headersMsg{headers: &wire.MsgHeaders{Headers: chain}, peer: source})
+	require.True(t, source.Connected())
+
+	// A relay joining at the same height must be asked about its tip,
+	// even while the original sync peer is still connected.
+	relay := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 2})
+	bm.handleNewPeerMsg(list.New(), relay.server)
+	require.Eventually(t, func() bool { return relay.headerQueries.Load() == 1 }, time.Second, time.Millisecond)
+	status := func(peers ...*ServerPeer) PeerStatus {
+		go func() { (<-s.query).(getPeersMsg).reply <- peers }()
+		return s.PeerStatus()
+	}
+	require.Zero(t, status(source, relay.server).RelayPeers)
+	// A concurrent response can duplicate the tip. This peer must still
+	// enable recovery and relay after the original supplier leaves.
+	bm.handleHeadersMsg(&headersMsg{headers: &wire.MsgHeaders{Headers: chain[1:]}, peer: relay.server})
+	require.True(t, relay.server.Connected())
+	p := status(relay.server)
+	require.True(t, p.HeaderReply)
+	require.EqualValues(t, 1, p.RelayPeers)
 }
