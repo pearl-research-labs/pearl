@@ -18,17 +18,13 @@ from . import graph_replay, zero_pad
 from .capture import cuda_device_index
 from .pipeline import MoeCapture, hit_signal_for, lottery_tile
 from .state import LayerState
-from .zero_pad import LpsSource, PadLaunch
+from .zero_pad import PAD_ROWS, LpsSource, PadLaunch
 
 if TYPE_CHECKING:
-    from pearl_gemm import GroupedMixedGemmConfig
     from pearl_gemm.grouped_mixed_gemm import GemmRoute
 
     from .w2_lps import CapturedDown
 
-# Pad rows per local expert: more than 128, so the launch runs the 2-CTA tile.
-# Every expert block is this many rows (``const_blocks``).
-PAD_ROWS = 256
 # The decode graph sizes whose FULL captures mine: the decode MoE bounds over
 # the graph buckets (64 to 512; the largest is the in-GEMM route's
 # ``ROUTE_MAX_ROWS``). An MTP drafter's floor (1024) is past them, so its
@@ -41,8 +37,6 @@ _PAD_STREAMS: dict[int, torch.cuda.Stream] = {}
 # chain at the layer's start instead of after it (where it would contend with
 # the routing the gate/up GEMM waits for).
 _DOWN_PAD_STREAMS: dict[int, torch.cuda.Stream] = {}
-# (device, k, experts) whose LPS kernels the warm-up compiled
-_WARMED: set[tuple[int, int, int]] = set()
 # (device, gate/up layer id) of every LPS launch the open capture recorded: a
 # layer records one per graph (join_pad_stream, at the capture's end, clears
 # the device's), since every launch of a replay reads the layer's one staged
@@ -97,7 +91,7 @@ def _gemm_routed_layouts(
     pad: PadLaunch,
     real_rows: int,
     id_map: torch.Tensor,
-    down: CapturedDown | None,
+    down: CapturedDown,
     positions: torch.Tensor,
     real_indptr: torch.Tensor,
 ) -> tuple[LpsLayout, LpsLayout, GemmRoute]:
@@ -138,14 +132,13 @@ def _gemm_routed_layouts(
         segments=torch.empty_like(layout.segments),
         a_rows=torch.empty_like(layout.a_rows),
     )
-    down_pad = pad if down is None else down.pad
     route = GemmRoute(
         ids=topk_ids,
         id_map=id_map,
         pad_key=pad.jackpot_key.view(torch.int32),
-        down_key=down_pad.jackpot_key.view(torch.int32),
+        down_key=down.pad.jackpot_key.view(torch.int32),
         real_rows=real_rows,
-        down_real_rows=0 if down is None else down.ws.source.real_rows,
+        down_real_rows=down.ws.source.real_rows,
         pad_valid=layout.pad_valid,
         down_segments=d.segments,
         down_a_rows=d.a_rows,
@@ -157,17 +150,54 @@ def _gemm_routed_layouts(
     return layout, d, route
 
 
-def lps_config(ltile_rows: int, ltile_cols: int) -> GroupedMixedGemmConfig:
-    """The unpaired SM100 2-CTA tile (128-row CTAs, n 256, no N pair)."""
-    from pearl_gemm import GroupedMixedGemmConfig
+def layout_gemm(
+    state: LayerState,
+    a: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    out: torch.Tensor,
+    layout: LpsLayout,
+    *,
+    record_hits: bool,
+    **kwargs,
+) -> None:
+    """The mined segmented ``grouped_mixed_gemm`` of ``state``'s B' over ``layout`` on the
+    unpaired SM100 2-CTA tile (128-row CTAs, n 256, no N pair), from ``a = (A', A peel,
+    alpha)``. Real rows peel as ``[0 | A' F2^T]``, and the zero-nonce plane's peel head is
+    zero. ``kwargs`` pass through to the launch."""
+    from pearl_gemm import GroupedMixedGemmConfig, grouped_mixed_gemm
 
-    return GroupedMixedGemmConfig.pinned(
-        tile_m=128,
-        cluster_n=1,
-        mma_sm=2,
-        tile_n=256,
-        ltile_rows=ltile_rows,
-        ltile_cols=ltile_cols,
+    buffers = state.buffers
+    assert buffers is not None
+    experts, n_e, k = state.experts, state.lottery_n, state.k
+    tile = lottery_tile(state)
+    config = GroupedMixedGemmConfig.pinned(
+        tile_m=128, cluster_n=1, mma_sm=2, tile_n=256, ltile_rows=tile.rows, ltile_cols=tile.cols
+    )
+    grouped_mixed_gemm(
+        a[0],
+        buffers.b_prime.view(experts, n_e, k),
+        a[1],
+        buffers.b_peel.view(experts, n_e, -1),
+        a[2],
+        buffers.inv_alpha_b.view(experts, n_e),
+        buffers.key_a_dev,
+        buffers.threshold_dev,
+        out,
+        layout.m_indptr,
+        hit_signal_for(state.weight.device),
+        None,
+        None,
+        buffers.seed_b_dev,
+        layout.m_valid,
+        config=config,
+        layer_id=state.layer_id,
+        record_hits=record_hits,
+        segments=layout.segments,
+        a_rows=layout.a_rows,
+        store_rows=layout.store_rows,
+        peel_zero_head=True,
+        active_experts=True,
+        f2=buffers.f2,
+        **kwargs,
     )
 
 
@@ -182,9 +212,9 @@ class LpsLaunch:
     # Each router slot's launch row, past every launch row when dropped.
     positions: torch.Tensor
     # The layer's down launch laid out by this one (its expert blocks, real rows
-    # at this launch's rows, its own pad key), or None. The gate/up GEMM then
-    # signals its stored tiles for the down rows' early start.
-    down: LpsLayout | None
+    # at this launch's rows, its own pad key). The gate/up GEMM signals its
+    # stored tiles for the down rows' early start.
+    down: LpsLayout
 
 
 def mine_lps_launch(
@@ -192,68 +222,39 @@ def mine_lps_launch(
     topk_ids: torch.Tensor,
     id_map: torch.Tensor,
     pad: PadLaunch,
-    hit_signal,
     source: LpsSource,
     x_scale: torch.Tensor,
     launch_flags: torch.Tensor,
+    down: CapturedDown,
     *,
     record_hits: bool = True,
-    down: CapturedDown | None = None,
 ) -> LpsLaunch:
     """The segmented mined GEMM over ``source``: the gathered tokens (``x_scale`` their
     per-token scale), routed through ``id_map`` and peeled by the GEMM, then each routed
     expert's block filled with pad-plane rows. ``down`` lays out the down launch beside it."""
-    from pearl_gemm import grouped_mixed_gemm
-
     from .w2_lps import early_down_flags
 
-    buffers = state.buffers
-    assert buffers is not None
-    experts, n_e, k = state.experts, state.lottery_n, state.k
-    tile = lottery_tile(state)
     i32 = {"dtype": torch.int32, "device": topk_ids.device}
     positions = torch.empty(topk_ids.numel(), **i32)
-    real_indptr = torch.empty(experts + 1, **i32)
+    real_indptr = torch.empty(state.experts + 1, **i32)
     layout, down_layout, route = _gemm_routed_layouts(
-        topk_ids, experts, pad, source.real_rows, id_map, down, positions, real_indptr
+        topk_ids, state.experts, pad, source.real_rows, id_map, down, positions, real_indptr
     )
     out = torch.empty(
-        layout.a_rows.numel(), n_e, dtype=torch.bfloat16, device=source.a_prime.device
+        layout.a_rows.numel(), state.lottery_n, dtype=torch.bfloat16, device=source.a_prime.device
     )
-    grouped_mixed_gemm(
-        source.a_prime,
-        buffers.b_prime.view(experts, n_e, k),
-        source.a_peel,
-        buffers.b_peel.view(experts, n_e, -1),
-        source.alpha,
-        buffers.inv_alpha_b.view(experts, n_e),
-        buffers.key_a_dev,
-        buffers.threshold_dev,
+    layout_gemm(
+        state,
+        (source.a_prime, source.a_peel, source.alpha),
         out,
-        layout.m_indptr,
-        hit_signal,
-        None,
-        None,
-        buffers.seed_b_dev,
-        layout.m_valid,
-        config=lps_config(tile.rows, tile.cols),
-        layer_id=state.layer_id,
+        layout,
         record_hits=record_hits,
-        segments=layout.segments,
-        a_rows=layout.a_rows,
-        store_rows=layout.store_rows,
-        # Real rows peel as [0 | A' F2^T], and the zero-nonce plane's peel head is zero.
-        peel_zero_head=True,
-        f2=buffers.f2,
         x_scale=x_scale.reshape(-1),
         launch_flags=launch_flags,
         route=route,
-        active_experts=True,
-        down_flags=None if down is None else early_down_flags(state, down),
+        down_flags=early_down_flags(state, down),
     )
-    return LpsLaunch(
-        out, layout, pad, real_indptr, positions, None if down is None else down_layout
-    )
+    return LpsLaunch(out, layout, pad, real_indptr, positions, down_layout)
 
 
 def fits_pad_launch(capture: MoeCapture, state: LayerState) -> bool:
@@ -262,25 +263,33 @@ def fits_pad_launch(capture: MoeCapture, state: LayerState) -> bool:
 
 
 def record_launch_epilogue(
-    state: LayerState, capture: MoeCapture, pad: PadLaunch, pad_valid: torch.Tensor
+    state: LayerState,
+    capture: MoeCapture,
+    pad: PadLaunch,
+    pad_valid: torch.Tensor,
+    side: torch.cuda.Stream,
 ) -> None:
-    """A captured LPS launch's epilogue on the current stream: credit the
+    """A captured LPS launch's epilogue on the pad stream ``side``, after the current
+    stream's work (the capture's end joins it: :func:`join_pad_stream`): credit the
     ``pad_valid`` mined pad rows, freeze ``pad`` on a hit under its key."""
     from pearl_gemm import moe_launch_epilogue
 
-    moe_launch_epilogue(
-        hit_signal_for(state.weight.device),
-        pad.jackpot_key,
-        codes=pad.codes,
-        scales=pad.scales,
-        tokens=pad.routing.tokens,
-        m_indptr=pad.routing.m_indptr,
-        m_valid=pad_valid,
-        commitments=pad.routing.commitments,
-        tile_rows=lottery_tile(state).rows,
-        tile_rows_total=capture.tile_rows,
-        slot=capture.slot,
-    )
+    side.wait_stream(torch.cuda.current_stream(side.device))
+    pad_valid.record_stream(side)
+    with torch.cuda.stream(side):
+        moe_launch_epilogue(
+            hit_signal_for(state.weight.device),
+            pad.jackpot_key,
+            codes=pad.codes,
+            scales=pad.scales,
+            tokens=pad.routing.tokens,
+            m_indptr=pad.routing.m_indptr,
+            m_valid=pad_valid,
+            commitments=pad.routing.commitments,
+            tile_rows=lottery_tile(state).rows,
+            tile_rows_total=capture.tile_rows,
+            slot=capture.slot,
+        )
     # Credited from the tile counter at the step drain, not the manifest.
     graph_replay.record_captured_launch(state.layer_id, 0)
 
@@ -301,52 +310,6 @@ def supported(state: LayerState) -> bool:
     return device.type == "cuda" and arch_of(device) is Arch.SM100
 
 
-def _warm_key(state: LayerState) -> tuple[int, int, int]:
-    return (cuda_device_index(state.weight.device), state.k, state.experts)
-
-
-def warm_lps(state: LayerState, id_map: torch.Tensor, row_words: int | None = None) -> None:
-    """Compile this layer shape's LPS kernels outside any capture: one pad
-    launch and one unrecorded LPS launch per decode bucket, then the layer's
-    down launch (:func:`.w2_lps.warm_down`). ``row_words``: the source rows
-    are packed dispatch rows of that many words (:meth:`CapturedLps.stage_packed`)."""
-    from . import w2_lps
-    from .moe import round_robin_topk_ids
-
-    device = state.weight.device
-    if not supported(state) or state.job_ctx is None:
-        return
-    if not is_warm(state):
-        const_blocks(device, state.experts)
-        ws = zero_pad.workspace(state, max(DECODE_BUCKETS), PAD_ROWS, row_words)
-        pad = zero_pad.prepare_pad(ws, state, PAD_ROWS)
-        scale = torch.ones(max(DECODE_BUCKETS), dtype=torch.float32, device=device)
-        for bucket in DECODE_BUCKETS:
-            ids = round_robin_topk_ids(bucket, state.experts, state.top_k, device).int()
-            mine_lps_launch(
-                state,
-                ids,
-                id_map,
-                pad,
-                hit_signal_for(device),
-                ws.source,
-                scale[:bucket],
-                ws.launch_flags,
-                record_hits=False,
-            )
-        torch.cuda.current_stream(device).synchronize()
-        with _lock:
-            _WARMED.add(_warm_key(state))
-    # Even when another layer warmed this shape: the down launch's warm-up keys
-    # its own shape, and skipping it would leave this layer's w2 unrecorded.
-    w2_lps.warm_down(state, id_map, row_words)
-
-
-def is_warm(state: LayerState) -> bool:
-    with _lock:
-        return _warm_key(state) in _WARMED
-
-
 def set_id_map(state: LayerState, id_map: torch.Tensor, row_words: int | None = None) -> None:
     """Record the ``(global experts + 1,)`` int32 id map the serving method
     routes ``state``'s launches through and the words of the packed dispatch
@@ -358,8 +321,8 @@ def set_id_map(state: LayerState, id_map: torch.Tensor, row_words: int | None = 
 
 def warm_layer(state: LayerState) -> None:
     """The pipeline warm-up's LPS step for an MoE state, gate/up or down:
-    :func:`warm_lps` of its gate/up layer once that layer's id map is known
-    (it warms the down launch too, once both hold a job)."""
+    :func:`.w2_lps.warm_down` of its gate/up layer once that layer's id map is
+    known (it warms both launches, once both states hold a job)."""
     from . import w2_lps
 
     up = w2_lps.linked_up(state) if w2_lps.is_down_state(state) else state
@@ -368,7 +331,7 @@ def warm_layer(state: LayerState) -> None:
     with _lock:
         found = _ID_MAPS.get(up.layer_id)
     if found is not None:
-        warm_lps(up, *found)
+        w2_lps.warm_down(up, *found)
 
 
 class CapturedLps:
@@ -382,7 +345,7 @@ class CapturedLps:
         ws: zero_pad.ZeroPadWorkspace,
         pad: PadLaunch,
         side: torch.cuda.Stream,
-        down: CapturedDown | None,
+        down: CapturedDown,
         pad_ready: torch.cuda.Event,
     ) -> None:
         self.state, self.capture, self.ws, self.pad, self.side = state, capture, ws, pad, side
@@ -412,7 +375,8 @@ class CapturedLps:
         per-token scale; router ids through ``id_map``, which must outlive the
         graph), or None past the workspace's rows. The GEMM routes and peels
         the rows itself after the pad join. Rows already in the source
-        (gathered into :meth:`stage_packed`) copy nothing."""
+        (gathered into :meth:`stage_packed`) copy nothing. Its epilogue runs on
+        the pad stream beside the down launch."""
         m = a_prime.shape[0]
         if m > self.ws.rows:
             return None
@@ -424,7 +388,7 @@ class CapturedLps:
         # only; the down launch waits for its own.
         current = torch.cuda.current_stream(self.side.device)
         current.wait_event(self.pad_ready)
-        if self.down is not None and self.down.ready is not None:
+        if self.down.ready is not None:
             # Join the down pad chain before w13 so w13 -> down_rows -> w2 stays
             # on one uninterrupted PDL stream (the chain already completed
             # during the dispatch, beside this one).
@@ -435,28 +399,18 @@ class CapturedLps:
             topk_ids,
             id_map,
             self.pad,
-            hit_signal_for(self.state.weight.device),
             self.ws.source,
             x_scale,
             self.ws.launch_flags,
-            down=self.down,
+            self.down,
         )
-        if self.down is None:
-            record_launch_epilogue(self.state, self.capture, self.pad, launch.layout.pad_valid)
-            return launch
-        # The epilogue runs on the pad stream beside the down launch; the
-        # capture's end joins it (join_pad_stream).
-        self.side.wait_stream(current)
-        launch.layout.pad_valid.record_stream(self.side)
-        with torch.cuda.stream(self.side):
-            record_launch_epilogue(self.state, self.capture, self.pad, launch.layout.pad_valid)
+        record_launch_epilogue(
+            self.state, self.capture, self.pad, launch.layout.pad_valid, self.side
+        )
         return launch
 
-    def mine_down(self, launch: LpsLaunch, topk_weights: torch.Tensor) -> torch.Tensor | None:
-        """The layer's combined output through its mined down launch, or None
-        when ``launch`` laid out none (the tail serves the down projection)."""
-        if self.down is None or launch.down is None:
-            return None
+    def mine_down(self, launch: LpsLaunch, topk_weights: torch.Tensor) -> torch.Tensor:
+        """The layer's combined output through its mined down launch."""
         from .w2_lps import mine_down
 
         return mine_down(self.state, launch, self.down, topk_weights, self.side)
@@ -476,22 +430,26 @@ def fork_captured_pad(
     state: LayerState,
     capture: MoeCapture,
     real_rows: int,
+    down_capture: MoeCapture,
     *,
-    down_capture: MoeCapture | None = None,
     row_words: int | None = None,
 ) -> CapturedLps | None:
-    """Record this layer's pad chain on the pad stream for a launch of ``real_rows``
-    gathered rows, or None when the capture records no LPS launch (too many rows, unwarmed,
-    slot too small, or this layer already recorded in the capture). ``down_capture`` admits
-    the down launch; ``row_words``: the source rows are packed dispatch rows."""
-    from .w2_lps import fork_down
+    """Record this layer's gate/up and down pad chains on the pad streams for a launch of
+    ``real_rows`` gathered rows, or None when the capture records no LPS launch (too many
+    rows, unwarmed, a slot too small, or this layer already recorded in the capture).
+    ``down_capture``: the down launch's; ``row_words``: the source rows are packed dispatch
+    rows."""
+    from .w2_lps import fork_down, is_warm, linked_down
 
     device = state.weight.device
+    down_state = linked_down(state)
     if (
         real_rows > max(DECODE_BUCKETS)
+        or down_state is None
         or not supported(state)
         or not is_warm(state)
         or not fits_pad_launch(capture, state)
+        or not fits_pad_launch(down_capture, down_state)
     ):
         return None
     recorded = (cuda_device_index(device), state.layer_id)
@@ -499,27 +457,25 @@ def fork_captured_pad(
         if recorded in _RECORDED:
             return None
         _RECORDED.add(recorded)
-    ws = zero_pad.workspace(state, max(DECODE_BUCKETS), PAD_ROWS, row_words)
+    ws = zero_pad.workspace(state, max(DECODE_BUCKETS), row_words)
     current = torch.cuda.current_stream(device)
     side = _stream(_PAD_STREAMS, device)
     side.wait_stream(current)
     with torch.cuda.stream(side):
-        pad = zero_pad.prepare_pad(ws, state, PAD_ROWS)
+        pad = zero_pad.prepare_pad(ws, state)
         pad_ready = torch.cuda.Event()
         pad_ready.record(side)
-    down = None
-    if down_capture is not None:
-        # The down launch joins its chain (CapturedDown.ready) before its GEMM.
-        # Its chain rewrites the shared down workspace, whose previous plane the
-        # previous layer's deferred down epilogue on the pad stream still reads.
-        down_side = _stream(_DOWN_PAD_STREAMS, device)
-        down_side.wait_stream(current)
-        down_side.wait_stream(side)
-        with torch.cuda.stream(down_side):
-            down = fork_down(state, down_capture, real_rows)
-        # Joined through the pad stream, whose next work (the gate/up epilogue)
-        # follows the gate/up GEMM, long after this chain.
-        side.wait_stream(down_side)
+    # The down launch joins its chain (CapturedDown.ready) before its GEMM.
+    # Its chain rewrites the shared down workspace, whose previous plane the
+    # previous layer's deferred down epilogue on the pad stream still reads.
+    down_side = _stream(_DOWN_PAD_STREAMS, device)
+    down_side.wait_stream(current)
+    down_side.wait_stream(side)
+    with torch.cuda.stream(down_side):
+        down = fork_down(down_state, down_capture, real_rows)
+    # Joined through the pad stream, whose next work (the gate/up epilogue)
+    # follows the gate/up GEMM, long after this chain.
+    side.wait_stream(down_side)
     return CapturedLps(state, capture, ws, pad, side, down, pad_ready)
 
 
@@ -617,7 +573,6 @@ def reset() -> None:
     from . import w2_lps
 
     with _lock:
-        _WARMED.clear()
         _ID_MAPS.clear()
         _RECORDED.clear()
     w2_lps.reset()

@@ -14,6 +14,8 @@ from vllm.model_executor.layers.fused_moe.config import (
     MoEActivation,
 )
 
+pytestmark = pytest.mark.no_runtime
+
 
 @pytest.mark.parametrize(
     ("overrides", "reason"),
@@ -313,10 +315,10 @@ def _release_layer() -> SimpleNamespace:
 @pytest.mark.parametrize(
     ("use_ep", "states", "published", "group_ok", "votes", "released"),
     [
-        (True, True, True, True, [(True,)], True),
-        (True, True, True, False, [(True,)], False),
-        (True, True, False, True, [(False,)], False),
-        (True, False, True, True, [(False,)], False),
+        (True, True, True, True, [True], True),
+        (True, True, True, False, [True], False),
+        (True, True, False, True, [False], False),
+        (True, False, True, True, [False], False),
         (False, True, True, True, [], True),
     ],
     ids=["group-ready", "peer-failed", "publish-failed", "no-state", "no-ep"],
@@ -332,9 +334,9 @@ def test_the_group_releases_the_delegate_only_when_every_rank_published(
 
     cast, staged, prepared, publishes = [], [], [], []
 
-    def vote(flags):
-        cast.append(flags)
-        return tuple(flag and group_ok for flag in flags)
+    def vote(flag):
+        cast.append(flag)
+        return flag and group_ok
 
     w13, w2 = (
         SimpleNamespace(name=name, k=512, weight=torch.empty(0)) if states else None

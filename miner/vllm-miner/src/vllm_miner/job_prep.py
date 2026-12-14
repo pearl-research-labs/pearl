@@ -15,7 +15,6 @@ from pearl_gateway.comm.dataclasses import MiningJob
 from . import graph_replay
 from .capture import mining_attempt
 from .cpu_b import (
-    SLOT_TENSORS,
     CpuPrepared,
     any_cpu_prepared_waiting,
     configured_cpus,
@@ -24,7 +23,12 @@ from .cpu_b import (
     prepare_at_load,
     take_cpu_prepared,
 )
-from .mining_config import commitment_keys_for, mining_configuration, threshold_bytes_for
+from .mining_config import (
+    JOB_B_TENSORS,
+    commitment_keys_for,
+    mining_configuration,
+    threshold_bytes_for,
+)
 from .settings import miner_settings, pinned_regeneration
 from .state import (
     BProofContext,
@@ -158,7 +162,7 @@ def _upload(
     buffers: LayerBuffers, prepared: "CpuBContext", key_a: bytes, threshold: torch.Tensor
 ) -> None:
     """Enqueue a CPU-prepared B's uploads (from its pinned slot) on the current stream."""
-    for name in SLOT_TENSORS:
+    for name in JOB_B_TENSORS:
         getattr(buffers, name).copy_(getattr(prepared, name), non_blocking=True)
     buffers.key_a_dev.copy_(_as_bytes_tensor(key_a))
     buffers.key_b_dev.copy_(_as_bytes_tensor(prepared.key_b))
@@ -423,7 +427,7 @@ def publish_live_job() -> None:
 def _raise_if_serving_weights_corrupted() -> None:
     """Fail the step while any registered layer serves half-rewritten B'."""
     for state in all_states():
-        reason = getattr(state, "serving_weights_corrupted", None)
+        reason = state.serving_weights_corrupted
         if reason is not None:
             raise RuntimeError(reason)
 

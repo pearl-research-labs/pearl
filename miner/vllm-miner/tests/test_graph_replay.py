@@ -10,7 +10,6 @@ from typing import NamedTuple
 import pytest
 import torch
 from vllm_miner import fp8_moe, graph_hooks, graph_replay, linear_op, pipeline, w2_lps
-from vllm_miner.graph_config import GRAPH_REPLAY
 
 pytestmark = pytest.mark.no_runtime
 
@@ -380,8 +379,8 @@ def test_step_completion_credits_the_live_job_and_checks_mined_replays(step, mon
 
 
 def test_step_completion_requeues_credit_when_slots_are_busy(step, monkeypatch):
-    for _ in range(GRAPH_REPLAY.completion_inflight_limit):
-        assert pipeline._COMPLETION_LEASES.try_acquire(GRAPH_REPLAY.completion_inflight_limit)
+    for _ in range(graph_replay.COMPLETION_INFLIGHT_LIMIT):
+        assert pipeline._COMPLETION_LEASES.try_acquire(graph_replay.COMPLETION_INFLIGHT_LIMIT)
     graph_replay.add_replay_credit(42, step.job)
     graph_replay.note_mined_replays()
     pipeline.graph_replay_step_completion("cuda:0")

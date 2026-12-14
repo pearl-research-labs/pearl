@@ -812,7 +812,7 @@ def _regenerated(opening: OpenedBlockInfo, key_b: bytes, reads: list[slice] | No
     from miner_base.commitment import retain_planes
 
     codes, scales = opening.b_codes, opening.b_scales
-    retained = retain_planes([codes, scales], key_b, opening.mining_config.b_hash_id, threads=4)
+    retained = retain_planes([codes, scales], key_b, opening.mining_config.chunk_size, threads=4)
 
     def read_rows(rows: slice) -> tuple[torch.Tensor, torch.Tensor]:
         if reads is not None:

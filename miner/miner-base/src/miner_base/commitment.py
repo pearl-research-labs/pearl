@@ -329,13 +329,13 @@ class RetainedPlanarCommitment:
 def retain_planes(
     planes: Sequence[torch.Tensor],
     key: bytes,
-    hash_id: HashId | int,
+    leaf: int,
     *,
     threads: int,
 ) -> RetainedPlanarCommitment:
     """``commit_planes``' digest from retained subtree values instead of whole trees."""
     assert len(planes) >= 1
-    resolved = hash_id if isinstance(hash_id, HashId) else hash_id_for_leaf(hash_id)
+    resolved = hash_id_for_leaf(leaf)
     rows = planes[0].shape[0]
     assert all(p.shape[0] == rows for p in planes), "planes must share the row count"
     parts = tuple(retain_plane(p, key, resolved, threads=threads) for p in planes)

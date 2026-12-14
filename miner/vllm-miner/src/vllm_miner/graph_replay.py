@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from .capture import cuda_device_index
-from .graph_config import GRAPH_REPLAY
 from .settings import miner_settings
 
 if TYPE_CHECKING:
@@ -26,6 +25,22 @@ if TYPE_CHECKING:
 
 type LaunchKind = Literal["dense", "moe", "moe_rows"]
 type Manifest = tuple[tuple[int, int], ...]
+
+# The padded row counts a captured launch (mined or B' served) records at.
+BUCKETS = (64, 128, 256, 384, 512, 768, 1024, 2048, 3072, 4096, 6144, 8192, 16384, 32768)
+# The decode MoE LPS launches of FULL graphs.
+MOE_MIN_TOKENS = 64
+MOE_MAX_BUCKET = 512
+# MoE launches over their gathered real rows (prefill).
+MOE_ROWS_MIN_TOKENS = 8192
+MOE_ROWS_MAX_BUCKET = 32768
+# Dense layers (o_proj) mine only in prefill-size captures; decode graphs serve them from B'.
+DENSE_MIN_TOKENS = 2048
+DENSE_MAX_BUCKET = 4096
+# The MTP layer's floor; above MOE_MAX_BUCKET, so the drafter never mines at decode.
+MTP_MIN_TOKENS = 1024
+# Per-step graph completions in flight.
+COMPLETION_INFLIGHT_LIMIT = 2
 
 _local = threading.local()
 _lock = threading.Lock()
@@ -122,18 +137,18 @@ def capture_bounds(kind: LaunchKind, layer_name: str = "") -> tuple[int, int]:
     its own floor, above the decode ceiling: the drafter never mines at
     decode, only through its gathered prefill rows."""
     if kind == "dense":
-        return GRAPH_REPLAY.dense_min_tokens, GRAPH_REPLAY.dense_max_bucket
+        return DENSE_MIN_TOKENS, DENSE_MAX_BUCKET
     if kind == "moe_rows":
-        return GRAPH_REPLAY.moe_rows_min_tokens, GRAPH_REPLAY.moe_rows_max_bucket
+        return MOE_ROWS_MIN_TOKENS, MOE_ROWS_MAX_BUCKET
     mtp = is_mtp_layer(layer_name)
-    floor = GRAPH_REPLAY.mtp_min_tokens if mtp else GRAPH_REPLAY.moe_min_tokens
-    return floor, GRAPH_REPLAY.moe_max_bucket
+    floor = MTP_MIN_TOKENS if mtp else MOE_MIN_TOKENS
+    return floor, MOE_MAX_BUCKET
 
 
 def mined_buckets(kind: LaunchKind, layer_name: str = "") -> tuple[int, ...]:
     """The graph buckets a captured ``kind`` launch of ``layer_name`` mines at."""
     floor, ceiling = capture_bounds(kind, layer_name)
-    return tuple(bucket for bucket in GRAPH_REPLAY.buckets if floor <= bucket <= ceiling)
+    return tuple(bucket for bucket in BUCKETS if floor <= bucket <= ceiling)
 
 
 def layer_buckets(state: "LayerState") -> tuple[int, ...]:
@@ -366,8 +381,8 @@ def take_mined_replays() -> int:
 def captured_max_bucket() -> int:
     """The largest graph bucket a captured MoE launch records at: the decode
     LPS launch's or the gathered-row launch's ceiling."""
-    ceiling = max(GRAPH_REPLAY.moe_max_bucket, GRAPH_REPLAY.moe_rows_max_bucket)
-    return max(bucket for bucket in GRAPH_REPLAY.buckets if bucket <= ceiling)
+    ceiling = max(MOE_MAX_BUCKET, MOE_ROWS_MAX_BUCKET)
+    return max(bucket for bucket in BUCKETS if bucket <= ceiling)
 
 
 def moe_slot_capacity(states) -> tuple[int, int, int, int] | None:

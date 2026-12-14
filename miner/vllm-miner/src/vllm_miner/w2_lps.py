@@ -21,7 +21,7 @@ from ._moe_rows import sm_count
 from .act_quant import _FP8_MAX
 from .capture import cuda_device_index
 from .moe import MoeRouting
-from .pipeline import MoeCapture, hit_signal_for, lottery_tile
+from .pipeline import MoeCapture, lottery_tile
 from .state import LayerState
 from .unmined_gemm import unmined_grouped_config, unmined_grouped_gemm
 from .zero_pad import PadLaunch
@@ -47,8 +47,8 @@ _lock = threading.Lock()
 # gate/up layer id -> its down state, and down layer id -> its gate/up state
 _DOWNS: dict[int, LayerState] = {}
 _UPS: dict[int, LayerState] = {}
-# (device, k, experts, top_k) whose captured down launch a warm-up compiled
-_WARMED: set[tuple[int, int, int, int]] = set()
+# The shapes whose captured gate/up and down launches a warm-up compiled (_warm_key)
+_WARMED: set[tuple[int, int, int, int, int, bool]] = set()
 
 
 def is_down_state(state: LayerState) -> bool:
@@ -245,7 +245,6 @@ def serve_down(
     routing: MoeRouting,
     bucket: int,
     *,
-    global_experts: int | None = None,
     hidden_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The unmined down projection of ``hidden`` (``(slots, I)`` in ``routing``'s expert
@@ -273,7 +272,7 @@ def serve_down(
     )
     out = torch.empty(slots, n_e, dtype=torch.bfloat16, device=device)
     arch = arch_of(device)
-    config = unmined_grouped_config(state, bucket, global_experts, arch)
+    config = unmined_grouped_config(state, bucket, arch)
     unmined_grouped_gemm(state, a_prime, a_peel, alpha, routing, out, config, arch)
     return out
 
@@ -306,11 +305,6 @@ def warm_scaled_rows(state: LayerState) -> None:
         )
 
 
-def down_config(tile_rows: int, tile_cols: int):
-    """The captured down launch's GEMM: the unpaired 2-CTA tile."""
-    return lps.lps_config(tile_rows, tile_cols)
-
-
 def source_rows(state: LayerState) -> int:
     """The down launch's source rows before its pad plane: every launch row
     of the largest decode bucket's gate/up launch."""
@@ -323,18 +317,19 @@ def shares_layout(up: LayerState, down: LayerState) -> bool:
     return lottery_tile(up).rows == lottery_tile(down).rows
 
 
-def _warm_key(state: LayerState, swiglu: bool) -> tuple[int, int, int, int, bool]:
-    """A compiled down launch's shape; ``swiglu``: its gate/up rows are interleaved."""
-    return (cuda_device_index(state.weight.device), state.k, state.experts, state.top_k, swiglu)
+def _warm_key(up: LayerState, down: LayerState) -> tuple[int, int, int, int, int, bool]:
+    """The shape of a compiled gate/up launch ``up`` and its down launch ``down``."""
+    device = cuda_device_index(up.weight.device)
+    return (device, up.k, down.k, up.experts, up.top_k, up.swiglu)
 
 
 def is_warm(up: LayerState) -> bool:
-    """Whether ``up``'s captured down launch is compiled (:func:`warm_down`)."""
+    """Whether ``up``'s captured gate/up and down launches are compiled (:func:`warm_down`)."""
     state = linked_down(up)
     if state is None:
         return False
     with _lock:
-        return _warm_key(state, up.swiglu) in _WARMED
+        return _warm_key(up, state) in _WARMED
 
 
 @dataclass
@@ -352,14 +347,11 @@ class CapturedDown:
     ready: torch.cuda.Event | None = None
 
 
-def fork_down(up: LayerState, capture: MoeCapture, tokens: int) -> CapturedDown | None:
-    """Record ``up``'s down launch's pad chain on the current (pad) stream for
-    ``tokens`` gathered tokens; None when the capture records no down launch."""
-    state = linked_down(up)
-    if state is None or not is_warm(up) or not lps.fits_pad_launch(capture, state):
-        return None
-    ws = zero_pad.workspace(state, source_rows(state), lps.PAD_ROWS)
-    pad = zero_pad.prepare_pad(ws, state, lps.PAD_ROWS)
+def fork_down(state: LayerState, capture: MoeCapture, tokens: int) -> CapturedDown:
+    """Record the down state ``state``'s launch's pad chain on the current (pad) stream
+    for ``tokens`` gathered tokens (:func:`.lps.fork_captured_pad` admitted it)."""
+    ws = zero_pad.workspace(state, source_rows(state))
+    pad = zero_pad.prepare_pad(ws, state)
     combined = torch.zeros(tokens, state.lottery_n, dtype=torch.bfloat16, device=ws.codes.device)
     ready = torch.cuda.Event()
     ready.record()
@@ -394,7 +386,6 @@ def _down_launch(
     each routed slot where the gate/up launch stored it (folding its router
     weight into the row scale), and the GEMM peels them itself and reduces
     every token's routes into ``down.combined``."""
-    from pearl_gemm import grouped_mixed_gemm
     from pearl_gemm.down_rows import (
         MAX_BLOCK_EXPERTS,
         DownRowsEarly,
@@ -410,11 +401,8 @@ def _down_launch(
     )
 
     d = launch.down
-    assert d is not None and topk_weights.shape[1] == ROUTE_TOP_K
+    assert topk_weights.shape[1] == ROUTE_TOP_K
     state, source, flags = down.state, down.ws.source, down.ws.launch_flags
-    buffers = state.buffers
-    assert buffers is not None
-    tile = lottery_tile(state)
     tword, dword = tables_ready_word(state.experts), early_done_word(state.experts)
     early = DownRowsEarly(
         stored=stored_ready_words(flags, state.experts),
@@ -446,36 +434,16 @@ def _down_launch(
             down.ws.row_scale,
         ),
     )
-    experts, n_e, k = state.experts, state.lottery_n, state.k
     down.combined.record_stream(torch.cuda.current_stream(source.a_prime.device))
-    grouped_mixed_gemm(
-        source.a_prime,
-        buffers.b_prime.view(experts, n_e, k),
-        source.a_peel,
-        buffers.b_peel.view(experts, n_e, -1),
-        down.ws.row_scale,
-        buffers.inv_alpha_b.view(experts, n_e),
-        buffers.key_a_dev,
-        buffers.threshold_dev,
+    lps.layout_gemm(
+        state,
+        (source.a_prime, source.a_peel, down.ws.row_scale),
         down.combined,
-        d.m_indptr,
-        hit_signal_for(source.a_prime.device),
-        None,
-        None,
-        buffers.seed_b_dev,
-        d.m_valid,
-        config=down_config(tile.rows, tile.cols),
-        layer_id=state.layer_id,
+        d,
         record_hits=record_hits,
-        segments=d.segments,
-        a_rows=d.a_rows,
-        store_rows=d.store_rows,
-        peel_zero_head=True,
         const_blocks=True,
-        active_experts=True,
         # The routed rows' peel as the down GEMM's own F2 jobs, in ``ordered``
         # order; each tile waits only for its expert's rows.
-        f2=buffers.f2,
         peel_order=launch.layout.ordered,
         peel_indptr=launch.real_indptr,
         launch_flags=flags,
@@ -494,35 +462,31 @@ def mine_down(
     """Record ``launch``'s down launch, which reduces the routes into the
     layer's combined output; its epilogue runs on the pad stream ``side``,
     joined at the capture's end."""
-    assert down.capture is not None and launch.down is not None
+    assert down.capture is not None
     out = _down_launch(up, launch, down, topk_weights, record_hits=True)
-    pad_valid = launch.down.pad_valid
-    side.wait_stream(torch.cuda.current_stream(out.device))
-    pad_valid.record_stream(side)
-    with torch.cuda.stream(side):
-        lps.record_launch_epilogue(down.state, down.capture, down.pad, pad_valid)
+    lps.record_launch_epilogue(down.state, down.capture, down.pad, launch.down.pad_valid, side)
     return out
 
 
 def warm_down(up: LayerState, id_map: torch.Tensor, row_words: int | None = None) -> None:
-    """Compile ``up``'s captured down launch outside any capture, once both it
-    and its down state hold a job: per decode bucket, one gate/up launch laid
-    out with its down launch and one unrecorded down launch."""
+    """Compile the LPS gate/up state ``up``'s captured launches outside any capture, once
+    both it and its down state hold a job: per decode bucket, one unrecorded gate/up launch
+    laid out with its down launch and one unrecorded down launch. ``row_words``: the source
+    rows are packed dispatch rows of that many words (:meth:`.lps.CapturedLps.stage_packed`)."""
     from .moe import round_robin_topk_ids
 
     state = linked_down(up)
-    if state is None or not shares_layout(up, state):
+    if state is None or not lps.supported(up) or not shares_layout(up, state):
         return
     device = up.weight.device
     if up.job_ctx is None or state.job_ctx is None or is_warm(up):
         return
     buckets = lps.DECODE_BUCKETS
-    up_ws = zero_pad.workspace(up, max(buckets), lps.PAD_ROWS, row_words)
-    up_pad = zero_pad.prepare_pad(up_ws, up, lps.PAD_ROWS)
-    ws = zero_pad.workspace(state, source_rows(state), lps.PAD_ROWS)
-    pad = zero_pad.prepare_pad(ws, state, lps.PAD_ROWS)
+    up_ws = zero_pad.workspace(up, max(buckets), row_words)
+    up_pad = zero_pad.prepare_pad(up_ws, up)
+    ws = zero_pad.workspace(state, source_rows(state))
+    pad = zero_pad.prepare_pad(ws, state)
     scale = torch.ones(max(buckets), dtype=torch.float32, device=device)
-    signal = hit_signal_for(device)
     for bucket in buckets:
         down = CapturedDown(
             state,
@@ -537,18 +501,17 @@ def warm_down(up: LayerState, id_map: torch.Tensor, row_words: int | None = None
             ids,
             id_map,
             up_pad,
-            signal,
             up_ws.source,
             scale[:bucket],
             up_ws.launch_flags,
+            down,
             record_hits=False,
-            down=down,
         )
         weights = torch.zeros(bucket, up.top_k, dtype=torch.float32, device=device)
         _down_launch(up, launch, down, weights, record_hits=False)
     torch.cuda.current_stream(device).synchronize()
     with _lock:
-        _WARMED.add(_warm_key(state, up.swiglu))
+        _WARMED.add(_warm_key(up, state))
 
 
 def reset() -> None:

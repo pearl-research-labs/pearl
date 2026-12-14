@@ -70,8 +70,8 @@ def test_route_tokens_commits_the_sort_routing(experts):
     ids[5, 1] = experts + 9  # out of range: clamped onto the marker
     key = torch.randint(0, 256, (32,), dtype=torch.uint8, device="cuda")
     routing = route_tokens(ids, experts, key)
-    tokens, slots, m_indptr, m_valid, _ = _sorted_table(ids.clamp(0, experts), experts)
-    assert torch.equal(routing.tokens, tokens) and torch.equal(routing.slots, slots)
+    tokens, _, m_indptr, m_valid, _ = _sorted_table(ids.clamp(0, experts), experts)
+    assert torch.equal(routing.tokens, tokens)
     assert torch.equal(routing.m_indptr, m_indptr) and torch.equal(routing.m_valid, m_valid)
     routed = int(m_indptr[-1])
     assert 0 < routed < tokens.numel()
@@ -182,11 +182,12 @@ def _operands(tokens: int, weight_dtype: torch.dtype, ids_dtype: torch.dtype, se
 
 
 def _pack(x, weights, ids):
+    from pearl_gemm.quant_pack import quant_pack_rows
     from vllm_miner import dispatch_pack
 
     words = dispatch_pack.row_words(_H, _TOP_K, weights.dtype)
     out = torch.empty(x.shape[0], words, dtype=torch.int32, device=x.device)
-    return dispatch_pack.quant_pack_rows(x, weights, ids, out)
+    return quant_pack_rows(x, weights, ids, out)
 
 
 def _same(a: torch.Tensor, b: torch.Tensor) -> bool:

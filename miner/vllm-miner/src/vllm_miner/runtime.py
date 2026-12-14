@@ -236,7 +236,7 @@ def _mining_recordable() -> bool:
         return False
     admitted = lps.admitted_layers(states)
     return all(
-        lps.is_warm(state) and w2_lps.is_warm(state)
+        w2_lps.is_warm(state)
         for state in states
         if state.layer_id in admitted
         and not w2_lps.is_down_state(state)

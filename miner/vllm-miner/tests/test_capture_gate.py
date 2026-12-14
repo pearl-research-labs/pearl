@@ -33,6 +33,16 @@ def test_gate_refuses_producers_while_raised():
         assert admitted  # released
 
 
+def test_graph_setup_no_mining_context_is_reentrant():
+    assert not _gate_raised()
+    with graph_setup_no_mining():
+        assert _gate_raised()
+        with graph_setup_no_mining():
+            assert _gate_raised()
+        assert _gate_raised()
+    assert not _gate_raised()
+
+
 def test_shared_capture_scope_gates_before_wait_and_holds_through_capture(monkeypatch):
     events = []
 

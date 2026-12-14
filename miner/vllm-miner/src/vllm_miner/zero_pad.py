@@ -37,6 +37,9 @@ if TYPE_CHECKING:
     from pearl_gemm import NoisyQuantConfig
 
 ZERO_PAD_LEAF = 1024
+# Pad rows per local expert (``T``): more than 128, so the LPS launch runs the
+# 2-CTA tile. Every LPS expert block is this many rows (``lps.const_blocks``).
+PAD_ROWS = 256
 _NONCE_SIZE = 8
 # One nonce byte per 8-element prequant group: the nonce tail spans the last
 # row's trailing 64 elements.
@@ -285,13 +288,6 @@ class PadLaunch:
     codes: torch.Tensor  # (T, k) int8 committed plane
     scales: torch.Tensor  # (T, k / 8) bf16 committed plane
     a_keys: torch.Tensor  # (96,) uint8: seedA || noise keyA || jackpot key
-    a_prime: torch.Tensor  # (T, k) e4m3
-    a_peel: torch.Tensor  # (T, 2R) bf16
-    alpha: torch.Tensor  # (T,) bf16
-
-    @property
-    def rows(self) -> int:
-        return self.codes.shape[0]
 
     @property
     def jackpot_key(self) -> torch.Tensor:
@@ -339,14 +335,12 @@ class LpsSource:
 def _pad_routing(experts: int, t: int, device: torch.device) -> MoeRouting:
     """The constant pad routing: every expert routes plane rows ``[0, t)``."""
     row = torch.arange(t, dtype=torch.int32, device=device)
-    exp = torch.arange(experts, dtype=torch.int32, device=device)
     return MoeRouting(
         experts,
         experts,
         row.repeat(experts),
         torch.arange(0, (experts + 1) * t, t, dtype=torch.int32, device=device),
         torch.full((experts,), t, dtype=torch.int32, device=device),
-        (exp.unsqueeze(1) + row.unsqueeze(0) * experts).reshape(-1),
         torch.zeros(64, dtype=torch.uint8, device=device),
     )
 
@@ -401,9 +395,9 @@ class ZeroPadWorkspace:
         partials, counters = noisy_quant_workspace_shapes(t, k, _noisy_quant_config(device, t, k))
         scratch = t * (2 + R) + 96 + 4 * max(ROUTE_FLAG_WORDS, peel_flag_words(experts))
         scratch += 4 * (prod(partials) + prod(counters))
-        # The pad routing: two (t * experts,) int32 tables, its prefix, counts
-        # and commitments.
-        routing = 4 * t * experts * 2 + 4 * (experts + 1) + 4 * experts + 64
+        # The pad routing: its (t * experts,) int32 tokens, prefix, counts and
+        # commitments.
+        routing = 4 * t * experts + 4 * (experts + 1) + 4 * experts + 64
         return a + planes + scratch + routing
 
     @staticmethod
@@ -471,22 +465,20 @@ class ZeroPadWorkspace:
                 staged.view(u32), self.a_keys.view(u32), self.routing.commitments.view(u32)
             ),
         )
-        return PadLaunch(self.routing, self.codes, self.scales, self.a_keys, a_prime, a_peel, alpha)
+        return PadLaunch(self.routing, self.codes, self.scales, self.a_keys)
 
 
-def workspace(
-    state: LayerState, rows: int, t: int, row_words: int | None = None
-) -> ZeroPadWorkspace:
-    """The device's shared workspace for ``state``'s shape; with ``row_words``
-    the source rows are packed dispatch rows of that many int32 words, which
-    the dispatch gathers into."""
+def workspace(state: LayerState, rows: int, row_words: int | None = None) -> ZeroPadWorkspace:
+    """The device's shared workspace for ``state``'s shape and :data:`PAD_ROWS`-row pad
+    planes; with ``row_words`` the source rows are packed dispatch rows of that many int32
+    words, which the dispatch gathers into."""
     device = state.weight.device
-    key = (cuda_device_index(device), rows, t, state.k, state.experts, row_words)
+    key = (cuda_device_index(device), rows, state.k, state.experts, row_words)
     with _lock:
         ws = _WORKSPACES.get(key)
         if ws is None:
             with torch.inference_mode(False):
-                ws = _WORKSPACES[key] = ZeroPadWorkspace.allocate(state, rows, t, row_words)
+                ws = _WORKSPACES[key] = ZeroPadWorkspace.allocate(state, rows, PAD_ROWS, row_words)
         return ws
 
 
@@ -696,10 +688,10 @@ class ZeroPadStager:
         self._enqueue_records(records, count)
 
 
-def prepare_pad(ws: ZeroPadWorkspace, state: LayerState, t: int) -> PadLaunch:
+def prepare_pad(ws: ZeroPadWorkspace, state: LayerState) -> PadLaunch:
     """``state``'s pad launch on the current stream from its staged record."""
     assert state.buffers is not None
-    return ws.prepare(state.buffers, stager(state.weight.device, t, state.k).slot(state))
+    return ws.prepare(state.buffers, stager(state.weight.device, PAD_ROWS, state.k).slot(state))
 
 
 def stager(device: torch.device, t: int, k: int) -> ZeroPadStager:

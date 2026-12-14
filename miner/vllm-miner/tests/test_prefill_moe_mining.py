@@ -1,10 +1,9 @@
 """MoE prefill mining at the GLM-5.3 EP8 shape (32 local of 256 experts, top-8, ``H = 6144``,
-``I = 2048``) on one B200: a graph of at least ``GRAPH_REPLAY.moe_rows_min_tokens`` gathered
+``I = 2048``) on one B200: a graph of at least ``graph_replay.MOE_ROWS_MIN_TOKENS`` gathered
 rows (FULL, or the PIECEWISE breakable graphs vLLM's V2 runner replays prefill steps in)
 records the grouped gate/up launch over those real rows, from the planes each rank quantized
 (``PearlFp8MoEMethod._mine_prefill_rows``); the down projection serves from B2'."""
 
-import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -35,17 +34,14 @@ def prefill_layer():
     """A fused-SwiGLU layer's gate/up and B2' states serving from B' and mining in
     CUDA graphs capped at 8192 rows per launch (each test warms and primes it as at load); a released
     ``PearlFp8MoEMethod`` over them; and the opened checkpoint-order weights."""
-    from vllm_miner import fp8_moe, graph_replay, lps, w2_lps, zero_pad
+    from vllm_miner import graph_replay, lps, w2_lps, zero_pad
     from vllm_miner import settings as settings_module
-    from vllm_miner.graph_config import GRAPH_REPLAY
     from vllm_miner.settings import RuntimeSettings
 
     _drop_moe_slots(graph_replay)
     patch = pytest.MonkeyPatch()
     patch.setattr(settings_module, "_settings", RuntimeSettings())
-    config = dataclasses.replace(GRAPH_REPLAY, moe_rows_max_bucket=_ROWS)
-    for module in (graph_replay, fp8_moe):
-        patch.setattr(module, "GRAPH_REPLAY", config)
+    patch.setattr(graph_replay, "MOE_ROWS_MAX_BUCKET", _ROWS)
     patch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     patch.setattr(graph_replay, "_captures_graphs", True)
     up, down = make_moe_layer(

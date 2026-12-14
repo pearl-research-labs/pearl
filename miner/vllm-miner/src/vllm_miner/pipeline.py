@@ -21,7 +21,6 @@ from .capture import (
     register_mining_completion,
     report_device_oom,
 )
-from .graph_config import GRAPH_REPLAY
 from .mining_config import (
     LotteryTileSpec,
     activation_commit_leaf,
@@ -234,7 +233,7 @@ def hit_signal_for(device: torch.device) -> "HitSignal":
 
 def mining_buckets() -> tuple[int, ...]:
     """Padded launch row counts: the graph buckets (mining runs only in captured graphs)."""
-    return GRAPH_REPLAY.buckets
+    return graph_replay.BUCKETS
 
 
 def reserve_hit_signals() -> None:
@@ -632,9 +631,8 @@ def _grouped_mixed_gemm(
     ``m_indptr[-1]`` (dropped routes) are neither gathered nor stored."""
     from pearl_gemm import GroupedMixedGemmConfig, grouped_mixed_gemm
     from pearl_gemm._utils._arch import arch_of
-    from pearl_gemm.grouped_mixed_gemm import supports_a_rows
 
-    from ._moe_rows import gather_committed_rows
+    from ._moe_rows import indexed_or_gathered
 
     experts, n_e, k = routing.experts, buffers.b_prime.shape[0] // routing.experts, a_prime.shape[1]
     tile = select_tile(n_e, k, device=committed_device)
@@ -651,13 +649,9 @@ def _grouped_mixed_gemm(
     )
     out = _allocate_moe_output(routing.cum_m, n_e, device, swiglu, config.tile_n)
     output, swiglu_scales = out if isinstance(out, tuple) else (out, None)
-    index = None
-    if supports_a_rows(config, routing.cum_m, experts, arch_of(device)):
-        index = routing.tokens
-    else:
-        a_prime, a_peel, alpha_a = gather_committed_rows(
-            routing.tokens, routing.m_indptr[-1:], a_prime, a_peel, alpha_a
-        )
+    a_prime, a_peel, alpha_a, index = indexed_or_gathered(
+        config, routing, (a_prime, a_peel, alpha_a), arch_of(device)
+    )
     grouped_mixed_gemm(
         a_prime,
         buffers.b_prime.view(experts, n_e, k),
@@ -775,7 +769,7 @@ def graph_replay_step_completion(device: torch.device) -> None:
             _schedule_graph_hit_sweep(device)
         return
     _ensure_completion_worker_started()
-    if not _COMPLETION_LEASES.try_acquire(GRAPH_REPLAY.completion_inflight_limit):
+    if not _COMPLETION_LEASES.try_acquire(graph_replay.COMPLETION_INFLIGHT_LIMIT):
         # The MoE counters keep accumulating under their replays' jobs.
         graph_replay.add_replay_credit(credit, job)
         graph_replay.note_mined_replays(mined_replays)
@@ -924,7 +918,7 @@ def warm_unmined_gemm(state: LayerState) -> bool:
     from .unmined_gemm import unmined_dense_forward
 
     device = state.weight.device
-    for m_bucket in GRAPH_REPLAY.buckets:
+    for m_bucket in graph_replay.BUCKETS:
         if fallback_ready(m_bucket, state):
             continue
         if not mining_producer_admission_open():
@@ -996,9 +990,6 @@ def mine_moe_launch_captured(
     if not state.experts:
         raise ValueError(f"dense layer {state.layer_name} records no MoE launch")
     _check_captured_planes(state, m_bucket, planes)
-    m_tokens = planes.codes.shape[0]
-    if topk_ids.shape != (m_tokens, state.top_k):
-        raise ValueError(f"topk_ids {tuple(topk_ids.shape)} for {m_tokens} tokens")
     if not capture.slot.fits(m_bucket, state.k, m_bucket * state.top_k, state.experts):
         raise ValueError(f"{state.layer_name}: the MoE freeze slot cannot hold this launch")
     buffers = state.buffers

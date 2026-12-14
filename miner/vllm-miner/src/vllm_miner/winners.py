@@ -229,7 +229,7 @@ class WinnerCheckCallback:
         # captured launches (committed at activation_commit_leaf); the
         # frozen record does not say which, so its key picks the leaf.
         m, k = frozen.codes.shape
-        leaves: tuple[int | None, ...] = (activation_commit_leaf(m, k, state.weight.device),)
+        leaves: tuple[int, ...] = (activation_commit_leaf(m, k, state.weight.device),)
         if stages_layer(state):
             leaves += (ZERO_PAD_LEAF,)
         for leaf in leaves:
@@ -246,14 +246,14 @@ def _a_side_chain(
     scales_cpu: torch.Tensor,
     routing_commitments: bytes = b"",
     *,
-    leaf: int | None = None,
+    leaf: int,
     m: int | None = None,
 ):
     """``(config, comm_a, jackpot_key)`` of a launch's committed planes: its
-    mining configuration (at ``leaf``, the committed A-tree leaf, when given),
+    mining configuration at ``leaf`` (the committed A-tree leaf),
     the A commitment and the jackpot key the GPU finalize derived from it.
     ``m``: the launch's rows (default: the planes')."""
-    config = ctx.config if leaf is None else replace(ctx.config, a_chunk_size=leaf)
+    config = replace(ctx.config, a_chunk_size=leaf)
     comm_a = commit_planes([codes_cpu, scales_cpu], ctx.key_a, config.a_hash_id)
     rows = codes_cpu.shape[0] if m is None else m
     key = a_keys(

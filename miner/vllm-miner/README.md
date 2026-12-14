@@ -10,8 +10,10 @@ Select the plugin with `--quantization pearl` (BF16 checkpoints carry no
 quantization config; the plugin default-constructs). At load time every
 supported linear layer is encoded to the schema's committed FP10 planes (one
 int8 code per value + one BF16 scale per 8 values) with the reference
-`PrequantMatrix.encode`, and an FP8 fallback operand is derived from those
-planes. Mining runs only inside captured CUDA graphs (see
+`PrequantMatrix.encode`. Unmined forwards serve from the published B'; an FP8
+weight copy derived from the planes serves them instead when mining in graphs
+is off, or when a layer's B' cannot be published at load. Mining runs only
+inside captured CUDA graphs (see
 [Mining in CUDA graphs](#mining-in-cuda-graphs)): an eligible captured launch
 records the four-op mined pipeline
 (`pre_quant -> tensor_hash_plus_stats -> noisy_quant -> mixed_gemm`), and every
@@ -108,17 +110,17 @@ once at load.
 ### CPU B preparation
 
 A layer's B side is keyed by a complete ancestor header and is reused while
-that ancestor stays in the four-header state window; once the window drops
-it, the first launch prepares a fresh B on the GPU inline, so every mined
-layer pays that preparation on the serving path at once. Instead, a helper process
-prepares the fresh B side on the host CPU ahead of time: the committed planes' digest,
-the noise lines, and B' and its peel, bit-identical to the GPU chain (the
-`pearl_mining` CPU B kernels, AVX-512 where the CPU has it). The next launch of that layer uploads
-it in place on the serving stream instead of running the GPU chain; a layer
-whose result is not ready in time still prepares inline. The helper maps the
-layers' host planes once (about one byte per weight element plus scales) and
-returns B' through a few page-locked shared slots, each the size of the
-largest mined layer (Hopper and Blackwell commitments).
+that ancestor stays in the four-header state window. A helper process prepares
+each mined layer's next B on the host CPU before its ancestor leaves the window:
+the committed planes' digest, the noise lines, and B' and its peel, bit-identical
+to the GPU chain (the `pearl_mining` CPU B kernels, AVX-512 where available).
+Each result lands in a page-locked shared slot that carries every
+`JOB_B_TENSORS` upload (`mining_config.py`), sized for the largest mined layer.
+Between two steps, `job_prep.publish_live_job` copies a ready result into the
+layer's steady GPU buffers that the captured graphs read. A layer with no ready
+result prepares its B on the GPU instead. Layers without host planes
+(`MINER_PIN_MINING_JOB`) prepare their B once at load and are not served by
+the helper.
 
 ## Installation
 
@@ -243,8 +245,8 @@ What mines in a captured graph:
 - The MTP layer in prefill only (its minimum is above the decode cap).
 
 The token and row ranges, the captured launch buckets and the graph-step
-completions in flight are `GraphReplayConfig` defaults in
-`vllm_miner/graph_config.py`.
+completions in flight are constants in
+`vllm_miner/graph_replay.py`.
 
 `PEARL_IGNORED_LAYERS` selects the mined layers. For example, to mine only the
 routed experts and the attention `o_proj` of every decoder layer:

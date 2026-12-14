@@ -17,14 +17,6 @@ from miner_base.commitment import (
 from miner_base.prequant import PrequantMatrix, RowNorms
 from miner_base.protocol import (
     COMMITMENT_CHUNK_SIZE,
-    LABEL_E2,
-    LABEL_F1,
-    LABEL_F2,
-    NOISE_TARGET_NORM,
-    QUANT_MAX,
-    STRIP_G,
-    STRIP_G_HOPPER,
-    STRIP_G_SMALL_RMS,
     Device,
     MiningConfiguration,
     noise_line_key,
@@ -41,6 +33,17 @@ from .mining_config import (
     threshold_bytes_for,
 )
 from .state import BProofContext
+
+# Mirrors of pearl_gemm.protocol_constants / noise-line labels; pearl_gemm itself
+# needs CUDA, and this module runs CUDA-free.
+LABEL_F1 = bytes((0, 1))
+LABEL_E2 = bytes((1, 0))
+LABEL_F2 = bytes((1, 1))
+NOISE_TARGET_NORM = 256
+QUANT_MAX = 448.0
+STRIP_G = 0.08
+STRIP_G_SMALL_RMS = 0.1
+STRIP_G_HOPPER = 0.105
 
 _NORM_FLOOR = 2.0**-32
 _DIGEST_MAX_THREADS = 16

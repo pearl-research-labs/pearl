@@ -211,13 +211,12 @@ def _attached(shared: SharedHandle | torch.Tensor) -> torch.Tensor:
 # Everything a prepared B uploads to the GPU travels in its pinned result slot, packed in
 # ``job_b_tensors`` order at ``_SLOT_ALIGN``-aligned offsets (the B proof's few small fields
 # travel by queue).
-SLOT_TENSORS = JOB_B_TENSORS
 _SLOT_ALIGN = 256
 _SlotLayout = tuple[tuple[str, int, tuple[int, ...], torch.dtype], ...]
 
 
 def _slot_layout(n: int, k: int) -> _SlotLayout:
-    """Where each of ``SLOT_TENSORS`` of an ``n x k`` layer's prepared B lies in its slot."""
+    """Where each of ``JOB_B_TENSORS`` of an ``n x k`` layer's prepared B lies in its slot."""
     layout, offset = [], 0
     for name, (shape, dtype) in job_b_tensors(n, k).items():
         layout.append((name, offset, shape, dtype))
@@ -308,7 +307,7 @@ def _run_task(
     if layer is not None:
         row_scales[layer] = scales_of_rows
     _pack(out, prepared)
-    return None, without_b_proof(prepared) | dict.fromkeys(SLOT_TENSORS)
+    return None, without_b_proof(prepared) | dict.fromkeys(JOB_B_TENSORS)
 
 
 def _serve(

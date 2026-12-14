@@ -200,9 +200,9 @@ class UnminedGemmWorkspace(NamedTuple):
     def allocate(cls, device: torch.device) -> "UnminedGemmWorkspace":
         from pearl_gemm.activation_peel import activation_peel_counters_shape
 
-        from .graph_config import GRAPH_REPLAY
+        from .graph_replay import BUCKETS
 
-        counters_shape = activation_peel_counters_shape(max(GRAPH_REPLAY.buckets))
+        counters_shape = activation_peel_counters_shape(max(BUCKETS))
         return cls(
             counters=torch.zeros(counters_shape, dtype=torch.int32, device=device),
             zeros=torch.zeros(32, dtype=torch.uint8, device=device),

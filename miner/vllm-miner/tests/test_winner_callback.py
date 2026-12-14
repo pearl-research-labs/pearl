@@ -414,7 +414,6 @@ def _moe_winner_fixture(group_id: int):
         tokens=torch.tensor([t for rows in per_expert for t in rows], dtype=torch.int32),
         m_indptr=m_indptr,
         m_valid=m_indptr.diff(),
-        slots=torch.zeros(m * top_k, dtype=torch.int64),
         commitments=torch.zeros(64, dtype=torch.uint8),
     )
     params = config.moe_params()
@@ -759,7 +758,7 @@ def test_moe_hit_on_a_regenerated_b_opens_a_verifying_proof(monkeypatch, config_
         codes=None,
         scales=None,
         commit_leaf=ctx.config.chunk_size,
-        retained=retain_planes([codes, scales], ctx.key_b, ctx.config.b_hash_id, threads=4),
+        retained=retain_planes([codes, scales], ctx.key_b, ctx.config.chunk_size, threads=4),
         regenerate=regenerate,
     )
     state.weight_cpu = state.weight_scale_cpu = None

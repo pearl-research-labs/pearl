@@ -31,19 +31,6 @@ LABEL_SEED_B = b"pearl/v4/FP8/seed-B"
 LABEL_NOISE_LINE = b"pearl/v4/FP8/noise-line"
 LABEL_JACKPOT = b"pearl/v4/FP8/jackpot"
 
-# Noise-line address prefixes ``(side, factor)`` of B's E2/F2 lines and the shared F1 basis.
-LABEL_F1 = bytes((0, 1))
-LABEL_E2 = bytes((1, 0))
-LABEL_F2 = bytes((1, 1))
-# Approximate L2 norm every noise line is renormalized to.
-NOISE_TARGET_NORM = 256
-# Largest finite e4m3 magnitude (the quantization grid ceiling).
-QUANT_MAX = 448.0
-# Strip-rewrite thresholds ``g``: Blackwell, Blackwell rows with a small RMS, and Hopper.
-STRIP_G = 0.08
-STRIP_G_SMALL_RMS = 0.1
-STRIP_G_HOPPER = 0.105
-
 _HOPPER_CC_MAJOR = 9
 _BLACKWELL_CC_MAJOR = 10
 _SM120_CC_MAJOR = 12

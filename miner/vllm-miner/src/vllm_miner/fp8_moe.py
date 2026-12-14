@@ -27,8 +27,7 @@ from vllm.model_executor.utils import is_weights_pre_processed
 
 from . import graph_replay
 from .capture import cuda_device_index
-from .graph_config import GRAPH_REPLAY
-from .moe import MoeRouting, combine_local_rows, route_local_tokens
+from .moe import MoeRouting, route_local_tokens
 from .state import LayerState, can_mine_layer, create_layer_state, register_state, unregister_state
 
 if TYPE_CHECKING:
@@ -100,17 +99,17 @@ def _expert_slot_map(layer: torch.nn.Module) -> torch.Tensor | None:
     return manager.expert_map if manager is not None else getattr(layer, "_expert_map", None)
 
 
-def _ep_all_true(flags: tuple[bool, ...]) -> tuple[bool, ...]:
-    """Per flag, whether it holds on every rank of the EP group: one all-reduce on the
-    group's CPU process group (never on the device: a vote may run inside a capture)."""
+def _ep_all_true(flag: bool) -> bool:
+    """Whether ``flag`` holds on every rank of the EP group: one all-reduce on the group's
+    CPU process group (never on the device: a vote may run inside a capture)."""
     ep = get_ep_group()
     if ep.world_size <= 1:
-        return flags
+        return flag
     if not isinstance(ep.cpu_group, torch.distributed.ProcessGroup):
         raise RuntimeError("pearl: the EP group has no CPU process group to vote on")
-    agreed = torch.tensor(flags, dtype=torch.int32)
+    agreed = torch.tensor([flag], dtype=torch.int32)
     torch.distributed.all_reduce(agreed, op=torch.distributed.ReduceOp.MIN, group=ep.cpu_group)
-    return tuple(bool(flag) for flag in agreed.tolist())
+    return bool(agreed.item())
 
 
 def _gathered_tokens(m_local: int) -> int:
@@ -123,10 +122,10 @@ def _gathered_tokens(m_local: int) -> int:
 def _prefill_rows_forward(gathered_tokens: int) -> bool:
     """Whether a released layer's forward mines its gathered real rows: recorded into a
     graph capture inside the miner's window (any mode: vLLM's V2 runner replays prefill
-    steps in PIECEWISE graphs) of at least ``GRAPH_REPLAY.moe_rows_min_tokens`` gathered
+    steps in PIECEWISE graphs) of at least ``graph_replay.MOE_ROWS_MIN_TOKENS`` gathered
     rows. Decode-size graphs never reach the floor."""
     return (
-        gathered_tokens >= GRAPH_REPLAY.moe_rows_min_tokens
+        gathered_tokens >= graph_replay.MOE_ROWS_MIN_TOKENS
         and torch.cuda.is_current_stream_capturing()
         and graph_replay.in_capture_window()
     )
@@ -156,7 +155,7 @@ def _drop_padding_routes(
 
 def _serve_spans(m_tokens: int) -> list[slice]:
     """Split ``m_tokens`` into near-equal spans capped at the largest graph bucket."""
-    limit = max(GRAPH_REPLAY.buckets)
+    limit = max(graph_replay.BUCKETS)
     if m_tokens <= limit:
         return [slice(0, m_tokens)]
     count = -(-m_tokens // limit)
@@ -206,22 +205,49 @@ def _serve_span(
     activation: Callable[[torch.Tensor, MoeRouting], torch.Tensor],
     out: torch.Tensor,
 ) -> None:
-    from .pipeline import pick_bucket
     from .unmined_gemm import peel_unmined, unmined_moe_forward_quantized
-    from .w2_lps import serve_down
 
-    m = a_prime.shape[0]
-    if m == 0:
+    if a_prime.shape[0] == 0:
         return
-    bucket = pick_bucket(m)
-    assert bucket is not None  # a span is at most the largest bucket
     # The peel is this rank's: every rank's noise factor differs.
     a_peel, alpha_a = peel_unmined(up, a_prime, x_scale)
     routing = route_local_tokens(local_ids, up.experts)
+    bucket = _bucket(topk_weights)
     gate_up = unmined_moe_forward_quantized(up, a_prime, a_peel, alpha_a, routing, bucket)
-    hidden = gate_up if up.swiglu else activation(gate_up, routing)
-    rows = serve_down(down, hidden, routing, bucket, global_experts=down.global_experts)
-    combine_local_rows(rows, topk_weights, routing, out)
+    _down_tail(up, down, gate_up, routing, topk_weights, activation, out)
+
+
+def _bucket(topk_weights: torch.Tensor) -> int:
+    from .pipeline import pick_bucket
+
+    bucket = pick_bucket(topk_weights.shape[0])
+    assert bucket is not None  # a span or a launch is at most the largest bucket
+    return bucket
+
+
+def _down_tail(
+    up: LayerState,
+    down: LayerState,
+    gate_up: "MoeOutput",
+    routing: MoeRouting,
+    topk_weights: torch.Tensor,
+    activation: Callable[[torch.Tensor, MoeRouting], torch.Tensor],
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """The activation (of an unfused gate/up), the B2' down projection and the
+    router-weighted combine of the gate/up output ``gate_up``, into (and returning) ``out``:
+    a dropped route (an expert another rank serves) counts zero."""
+    from ._moe_rows import combine_committed_rows
+    from .w2_lps import serve_down
+
+    hidden, hidden_scale = gate_up if isinstance(gate_up, tuple) else (gate_up, None)
+    if not up.swiglu:
+        hidden = activation(hidden, routing)
+    rows = serve_down(down, hidden, routing, _bucket(topk_weights), hidden_scale=hidden_scale)
+    assert routing.positions is not None
+    return combine_committed_rows(
+        rows, routing.positions, topk_weights, routing.m_indptr[-1:], routing.top_k, out=out
+    )
 
 
 def fp8_moe_method(
@@ -539,7 +565,7 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
 
         parallel = self.moe.moe_parallel_config
         if parallel.use_ep:
-            (published,) = _ep_all_true((published,))
+            published = _ep_all_true(published)
         if not published:
             return
         assert self._state is not None
@@ -653,12 +679,7 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
             is_sp,
             into=None if captured is None else captured.stage_packed,
         )
-        a_prime = codes.view(torch.float8_e4m3fn)
-        out = None
-        if captured is not None:
-            out = self._mine_lps(captured, a_prime, x_scale, weights, ids)
-        if out is None:
-            out = self._serve(a_prime, x_scale, weights, ids)
+        out = self._mine_or_serve(captured, codes.view(torch.float8_e4m3fn), x_scale, weights, ids)
         return ep.combine(out, is_sp)
 
     def _forward_gathered(
@@ -669,29 +690,19 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
 
         captured = self._fork_lps(x.shape[0])
         a_prime, x_scale = quantize_per_token(x.contiguous())
-        x_scale = x_scale.reshape(-1)
-        out = None
-        if captured is not None:
-            out = self._mine_lps(captured, a_prime, x_scale, topk_weights, topk_ids)
-        if out is None:
-            out = self._serve(a_prime, x_scale, topk_weights, topk_ids)
-        return out
+        return self._mine_or_serve(captured, a_prime, x_scale.reshape(-1), topk_weights, topk_ids)
 
     def _fork_lps(self, gathered_tokens: int) -> "CapturedLps | None":
         """The decode LPS launch's pad chains forked onto the pad streams, or None (served
         unmined) unless both the gate/up and the down launch can record in this FULL capture."""
-        from . import lps, w2_lps
+        from . import lps
         from .linear_op import captured_moe_admission
         from .pipeline import MoeCapture
 
         up, down = self._state, self._w2_state
-        if (
-            not torch.cuda.is_current_stream_capturing()
-            or up is None
-            or down is None
-            or self._lps_id_map is None
-            or not lps.supported(up)
-        ):
+        # A released layer holds both states and its id map (_install_states).
+        assert up is not None and down is not None
+        if not torch.cuda.is_current_stream_capturing() or not lps.supported(up):
             return None
         admitted = captured_moe_admission(up, gathered_tokens)
         if admitted is None:
@@ -702,41 +713,29 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
             return None
         capture = MoeCapture.primed(up, admitted[1])
         down_capture = MoeCapture.primed(down, down_ctx)
-        # The down launch rides on the gate/up's: without it the layer would need the
-        # unmined tail over the routed launch rows, which the unmined B' serve replaces.
-        if (
-            capture is None
-            or down_capture is None
-            or not w2_lps.is_warm(up)
-            or not lps.fits_pad_launch(down_capture, down)
-        ):
+        if capture is None or down_capture is None:
             return None
         return lps.fork_captured_pad(
-            up,
-            capture,
-            gathered_tokens,
-            down_capture=down_capture,
-            row_words=self._lps_row_words,
+            up, capture, gathered_tokens, down_capture, row_words=self._lps_row_words
         )
 
-    def _mine_lps(
+    def _mine_or_serve(
         self,
-        captured: "CapturedLps",
+        captured: "CapturedLps | None",
         a_prime: torch.Tensor,
         x_scale: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-    ) -> torch.Tensor | None:
+    ) -> torch.Tensor:
         """The layer output through the captured LPS gate/up and down launches over the
-        gathered unmined rows (router ids through the id map), or None (served unmined)."""
-        assert self._lps_id_map is not None
-        ids = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
-        launch = captured.mine(a_prime, x_scale, ids, self._lps_id_map)
-        if launch is None:
-            return None
-        out = captured.mine_down(launch, topk_weights)
-        assert out is not None, "the down launch was laid out"
-        return out
+        gathered unmined rows (router ids through the id map), else served unmined."""
+        if captured is not None:
+            assert self._lps_id_map is not None
+            ids = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+            launch = captured.mine(a_prime, x_scale, ids, self._lps_id_map)
+            if launch is not None:
+                return captured.mine_down(launch, topk_weights)
+        return self._serve(a_prime, x_scale, topk_weights, topk_ids)
 
     def _serve(
         self,
@@ -773,14 +772,13 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
 
         assert self._state is not None
         parallel = self.moe.moe_parallel_config
-        launch_rows = min(gathered_tokens, GRAPH_REPLAY.moe_rows_max_bucket)
+        launch_rows = min(gathered_tokens, graph_replay.MOE_ROWS_MAX_BUCKET)
         planes = prepare_moe_planes(self._state, x, launch_rows)
         if not parallel.use_all2all_kernels:
             return (
                 None if planes is None else self._mine_prefill_rows(planes, topk_weights, topk_ids)
             )
-        (ready,) = _ep_all_true((planes is not None,))
-        if not ready:
+        if not _ep_all_true(planes is not None):
             return None
         assert planes is not None
         ep = get_ep_group()
@@ -799,17 +797,18 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
         self, planes: "PlanesInput", topk_weights: torch.Tensor, topk_ids: torch.Tensor
     ) -> torch.Tensor:
         """The gathered rows' layer output, their gate/up mined in launches of at most
-        ``GRAPH_REPLAY.moe_rows_max_bucket`` rows (bounding the graph-pool scratch); a span
+        ``graph_replay.MOE_ROWS_MAX_BUCKET`` rows (bounding the graph-pool scratch); a span
         the runtime declines serves from B'."""
         from .act_quant import open_rows, quantize_per_token
         from .linear_op import try_mine_moe
         from .pipeline import PlanesInput
 
-        assert self._state is not None
+        up, down = self._state, self._w2_state
+        assert up is not None and down is not None
         rows = planes.codes.shape[0]
         local_ids = self._to_local(topk_ids)
-        out = torch.empty(rows, self._state.k, dtype=torch.bfloat16, device=planes.codes.device)
-        span = GRAPH_REPLAY.moe_rows_max_bucket
+        out = torch.empty(rows, up.k, dtype=torch.bfloat16, device=planes.codes.device)
+        span = graph_replay.MOE_ROWS_MAX_BUCKET
         for start in range(0, rows, span):
             part = slice(start, min(start + span, rows))
             chunk = PlanesInput(planes.codes[part], planes.scales[part])
@@ -818,42 +817,13 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
             def tail(
                 gate_up: "MoeOutput", routing: MoeRouting, w=weights, o=out[part]
             ) -> torch.Tensor:
-                return self._mined_tail(gate_up, routing, w, o)
+                return _down_tail(up, down, gate_up, routing, w, self._activation, o)
 
-            if try_mine_moe(self._state, chunk, local_ids[part], tail) is None:
+            if try_mine_moe(up, chunk, local_ids[part], tail) is None:
                 opened = open_rows(chunk.codes, chunk.scales).to(torch.bfloat16)
                 a_prime, x_scale = quantize_per_token(opened)
                 self._serve(a_prime, x_scale.reshape(-1), weights, topk_ids[part], out[part])
         return out
-
-    def _mined_tail(
-        self,
-        gate_up: "MoeOutput",
-        routing: MoeRouting,
-        topk_weights: torch.Tensor,
-        out: torch.Tensor,
-    ) -> torch.Tensor:
-        """The activation, the B2' down projection and the router-weighted combine of a
-        mined gate/up, into (and returning) ``out``."""
-        from .pipeline import pick_bucket
-        from .w2_lps import serve_down
-
-        down = self._w2_state
-        assert self._state is not None and down is not None
-        hidden, hidden_scale = gate_up if isinstance(gate_up, tuple) else (gate_up, None)
-        if not self._state.swiglu:
-            hidden = self._activation(hidden, routing)
-        bucket = pick_bucket(topk_weights.shape[0])
-        assert bucket is not None  # a launch is at most the largest bucket
-        rows = serve_down(
-            down,
-            hidden,
-            routing,
-            bucket,
-            global_experts=down.global_experts,
-            hidden_scale=hidden_scale,
-        )
-        return combine_local_rows(rows, topk_weights, routing, out)
 
     def _activation(self, gate_up: torch.Tensor, routing: MoeRouting) -> torch.Tensor:
         """vLLM's configured activation over the routed rows of an unfused gate/up."""

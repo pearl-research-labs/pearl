@@ -651,7 +651,8 @@ def test_cpu_b_helper_slot_carries_every_upload(layer_state):
     """The CPU B helper process packs every upload of a prepared B into its pinned result
     slot; the slot views equal an in-process preparation bit for bit."""
     from vllm_miner.b_prepare_cpu import prepare_b_cpu
-    from vllm_miner.cpu_b import SLOT_TENSORS, ProcessPreparer
+    from vllm_miner.cpu_b import ProcessPreparer
+    from vllm_miner.mining_config import JOB_B_TENSORS
 
     job = mining_job()
     device = layer_state.committed_device
@@ -662,7 +663,7 @@ def test_cpu_b_helper_slot_carries_every_upload(layer_state):
     try:
         prepared = preparer.prepare(0, job, device, 0, lambda: False)
         assert prepared is not None
-        for name in SLOT_TENSORS:
+        for name in JOB_B_TENSORS:
             got, want = getattr(prepared, name), getattr(expected, name).contiguous()
             assert got.dtype == want.dtype and got.shape == want.shape, name
             assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), name

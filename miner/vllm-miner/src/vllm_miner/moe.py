@@ -27,10 +27,8 @@ class MoeRouting:
     is the exclusive prefix of the per-expert counts -- ``m_indptr[1:]`` is
     the cumulative end offsets ``O`` -- and ``m_valid`` (``(experts,)`` int32)
     the counts themselves, the grouped GEMM's caller-owned row-count
-    operand. ``slots`` maps every permuted row back to
-    its ``token * top_k + slot`` position, for the router weights. Dropped
-    routes (marker ids, see :func:`route_tokens`) are the rows past
-    ``m_indptr[-1]``.
+    operand. Dropped routes (marker ids, see :func:`route_tokens`) are the
+    rows past ``m_indptr[-1]``.
     ``commitments`` is ``HR || HO`` under ``keyA``.
     """
 
@@ -39,10 +37,8 @@ class MoeRouting:
     tokens: torch.Tensor
     m_indptr: torch.Tensor
     m_valid: torch.Tensor
-    slots: torch.Tensor
     commitments: torch.Tensor
-    # Each router slot's row in ``tokens`` order (the inverse of ``slots``), when the
-    # routing kernel produced it.
+    # Each router slot's row in ``tokens`` order, when the routing kernel produced it.
     positions: torch.Tensor | None = None
 
     @property
@@ -112,6 +108,32 @@ def topk_ids_shape_error(topk_ids: torch.Tensor, m_tokens: int, top_k: int) -> s
     return None
 
 
+def _route(ids: torch.Tensor, experts: int, commitments: torch.Tensor) -> MoeRouting:
+    """The routing table of ``(m_tokens, top_k)`` expert ids ``ids``: ids outside
+    ``[0, experts)`` are dropped routes, grouped last. On CUDA up to
+    :data:`COUNT_ROUTING_MAX_EXPERTS` experts by counting, else by a stable sort (whose
+    negative ids would group first: only for clamped ids)."""
+    device = ids.device
+    positions = None
+    if ids.is_cuda and experts <= COUNT_ROUTING_MAX_EXPERTS:
+        # The same table as the stable sort below, in three small kernels.
+        tokens, _, m_indptr, m_valid, positions = count_routing(ids, experts)
+    else:
+        expert_of_slot, slots = torch.sort(ids.reshape(-1), stable=True)
+        tokens = torch.div(slots, ids.shape[1], rounding_mode="floor").to(torch.int32)
+        # ``expert_of_slot`` is sorted, so each expert's end offset is where its
+        # successor would be inserted; the output size is host-known (no sync).
+        # Marker slots land past the last offset.
+        m_indptr = torch.zeros(experts + 1, dtype=torch.int32, device=device)
+        m_indptr[1:] = torch.searchsorted(
+            expert_of_slot,
+            torch.arange(experts, device=device, dtype=expert_of_slot.dtype),
+            side="right",
+        ).to(torch.int32)
+        m_valid = m_indptr.diff()
+    return MoeRouting(experts, ids.shape[1], tokens, m_indptr, m_valid, commitments, positions)
+
+
 def route_tokens(
     topk_ids: torch.Tensor,
     experts: int,
@@ -130,42 +152,19 @@ def route_tokens(
     commits only the routed prefix ``tokens[:m_indptr[-1]]``.
 
     This function never reads the device: the ids were produced on this
-    stream moments ago, and a host read would stall the forward. It checks
-    only host-known facts (rank, ``top_k``, dtype, device). The device clamps
-    ids into ``[0, experts]``, so a malformed table misroutes or drops those
-    rows but cannot fault.
+    stream moments ago, and a host read would stall the forward. The caller
+    validated ``topk_ids`` on the host (``linear_op.try_mine_moe``). The device
+    clamps ids into ``[0, experts]``, so a malformed table misroutes or drops
+    those rows but cannot fault.
     """
-    if topk_ids.dim() != 2:
-        raise ValueError(f"topk_ids must be (m_tokens, top_k), got {tuple(topk_ids.shape)}")
     validate_moe_dims(experts, topk_ids.shape[1])
-    if topk_ids.dtype not in (torch.int32, torch.int64):
-        raise ValueError(f"topk_ids must be int32/int64, got {topk_ids.dtype}")
-    if topk_ids.device != key_a_dev.device:
-        raise ValueError(f"topk_ids on {topk_ids.device} but key_a on {key_a_dev.device}")
-    device = topk_ids.device
-    _, top_k = topk_ids.shape
-    ids = topk_ids.clamp(0, experts)
-    positions = None
-    if ids.is_cuda and experts <= COUNT_ROUTING_MAX_EXPERTS:
-        # The same table as the stable sort below, in three small kernels.
-        tokens, slots, m_indptr, m_valid, positions = count_routing(ids, experts)
-    else:
-        expert_of_slot, slots = torch.sort(ids.reshape(-1), stable=True)
-        tokens = torch.div(slots, top_k, rounding_mode="floor").to(torch.int32)
-        # ``expert_of_slot`` is sorted, so each expert's end offset is where its
-        # successor would be inserted; the output size is host-known (no sync).
-        # Marker slots land past the last offset.
-        m_indptr = torch.zeros(experts + 1, dtype=torch.int32, device=device)
-        m_indptr[1:] = torch.searchsorted(
-            expert_of_slot,
-            torch.arange(experts, device=device, dtype=expert_of_slot.dtype),
-            side="right",
-        ).to(torch.int32)
-        m_valid = m_indptr.diff()
-    commitments = torch.empty(64, dtype=torch.uint8, device=device)
-    _commit_routes(tokens, m_indptr[experts:], key_a_dev, commitments[:32], chunk_size)
-    _commit_u32(m_indptr[1:], key_a_dev, commitments[32:], chunk_size)
-    return MoeRouting(experts, top_k, tokens, m_indptr, m_valid, slots, commitments, positions)
+    commitments = torch.empty(64, dtype=torch.uint8, device=topk_ids.device)
+    routing = _route(topk_ids.clamp(0, experts), experts, commitments)
+    _commit_routes(
+        routing.tokens, routing.m_indptr[experts:], key_a_dev, commitments[:32], chunk_size
+    )
+    _commit_u32(routing.m_indptr[1:], key_a_dev, commitments[32:], chunk_size)
+    return routing
 
 
 def route_local_tokens(topk_ids: torch.Tensor, experts: int) -> MoeRouting:
@@ -178,30 +177,7 @@ def route_local_tokens(topk_ids: torch.Tensor, experts: int) -> MoeRouting:
             f"dropped-route serving needs CUDA ids and at most {COUNT_ROUTING_MAX_EXPERTS} "
             f"local experts, got {experts} on {topk_ids.device}"
         )
-    tokens, slots, m_indptr, m_valid, positions = count_routing(topk_ids, experts)
-    no_commitments = torch.empty(0, dtype=torch.uint8, device=topk_ids.device)
-    return MoeRouting(
-        experts, topk_ids.shape[1], tokens, m_indptr, m_valid, slots, no_commitments, positions
-    )
-
-
-def combine_local_rows(
-    rows: torch.Tensor,
-    topk_weights: torch.Tensor,
-    routing: MoeRouting,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Router-weighted sum of each token's ``top_k`` expert outputs ``rows`` (in
-    ``routing``'s expert-permuted order, e.g. a :func:`route_local_tokens` routing): a dropped
-    route (an expert another rank serves) counts zero, and the rows past ``m_indptr[-1]`` are
-    never read.
-    ``out``: a caller-owned ``(tokens, n)`` output (a span of a longer batch's)."""
-    from ._moe_rows import combine_committed_rows
-
-    assert routing.positions is not None
-    return combine_committed_rows(
-        rows, routing.positions, topk_weights, routing.m_indptr[-1:], routing.top_k, out=out
-    )
+    return _route(topk_ids, experts, torch.empty(0, dtype=torch.uint8, device=topk_ids.device))
 
 
 def round_robin_topk_ids(

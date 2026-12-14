@@ -21,19 +21,27 @@ if TYPE_CHECKING:
 _LOGGER = get_logger(__name__)
 
 
-def _captured_admission(state: LayerState, m_tokens: int) -> tuple[int, JobContext] | None:
-    """The ``(bucket, context)`` a captured dense launch records against, or None when the
-    graph records the unmined path: only inside :func:`graph_replay.capture_window`, within
-    the dense capture bounds, and at a variant warmup compiled."""
-    if not graph_replay.in_capture_window() or not state.mineable or state.experts:
+def _captured_admission(
+    state: LayerState, m_tokens: int, kind: "graph_replay.LaunchKind" = "dense"
+) -> tuple[int, JobContext] | None:
+    """The ``(bucket, context)`` a captured ``kind`` launch of ``m_tokens`` (gathered) rows
+    records against, or None when the graph records the unmined path: only inside
+    :func:`graph_replay.capture_window` and the kind's capture bounds; the decode LPS launch
+    (``moe``) in FULL graphs only, the dense and gathered-row (``moe_rows``) launches at a
+    variant warmup compiled."""
+    if not graph_replay.in_capture_window() or not state.mineable:
+        return None
+    if bool(state.experts) == (kind == "dense"):
+        return None
+    if kind == "moe" and not graph_replay.recording_full_graph():
         return None
     from .pipeline import pick_bucket, variant_ready
 
-    floor, ceiling = graph_replay.capture_bounds("dense")
+    floor, ceiling = graph_replay.capture_bounds(kind, state.layer_name)
     bucket = pick_bucket(m_tokens)
     if m_tokens < floor or bucket is None or bucket > ceiling:
         return None
-    if not variant_ready(bucket, state):
+    if kind != "moe" and not variant_ready(bucket, state):
         _LOGGER.warning(
             f"pipeline variant m={bucket}, n={state.n}, k={state.k} not compiled at capture; "
             f"this graph serves {state.layer_name} unmined."
@@ -47,41 +55,9 @@ def _captured_admission(state: LayerState, m_tokens: int) -> tuple[int, JobConte
 def captured_moe_admission(
     state: LayerState, m_tokens: int, *, rows: bool = False
 ) -> tuple[int, JobContext] | None:
-    """The ``(bucket, context)`` a captured MoE launch of ``m_tokens`` gathered rows records
-    against, or None: inside :func:`graph_replay.capture_window` and the kind's bounds; the
-    decode LPS launch in FULL graphs only, ``rows`` (gathered-row) launches also in PIECEWISE
-    graphs at a compiled variant."""
-    if not graph_replay.in_capture_window() or not state.mineable or not state.experts:
-        return None
-    if not rows and not graph_replay.recording_full_graph():
-        return None
-    from .pipeline import pick_bucket, variant_ready
-
-    floor, ceiling = graph_replay.capture_bounds("moe_rows" if rows else "moe", state.layer_name)
-    bucket = pick_bucket(m_tokens)
-    if m_tokens < floor or bucket is None or bucket > ceiling:
-        return None
-    if rows and not variant_ready(bucket, state):
-        _LOGGER.warning(
-            f"pipeline variant m={bucket}, n={state.n}, k={state.k} not compiled at capture; "
-            f"this graph serves {state.layer_name} unmined."
-        )
-        return None
-    with state.lock:
-        ctx = state.job_ctx
-    return None if ctx is None else (bucket, ctx)
-
-
-def _try_mine_captured(
-    state: LayerState, x2d: torch.Tensor, bias: torch.Tensor | None
-) -> torch.Tensor | None:
-    admitted = _captured_admission(state, x2d.shape[0])
-    if admitted is None:
-        return None
-    from .pipeline import mine_launch_captured
-
-    bucket, ctx = admitted
-    return mine_launch_captured(state, ctx, bucket, x2d.contiguous(), bias)
+    """:func:`_captured_admission` of a decode LPS launch, or with ``rows`` a gathered-row
+    launch, of ``m_tokens`` gathered rows."""
+    return _captured_admission(state, m_tokens, "moe_rows" if rows else "moe")
 
 
 def _try_mine(
@@ -91,7 +67,13 @@ def _try_mine(
     serves unmined (None)."""
     if not torch.cuda.is_current_stream_capturing():
         return None
-    return _try_mine_captured(state, x2d, bias)
+    admitted = _captured_admission(state, x2d.shape[0])
+    if admitted is None:
+        return None
+    from .pipeline import mine_launch_captured
+
+    bucket, ctx = admitted
+    return mine_launch_captured(state, ctx, bucket, x2d.contiguous(), bias)
 
 
 def moe_launch_admissible(state: LayerState, m_tokens: int) -> bool:

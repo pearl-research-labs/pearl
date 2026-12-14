@@ -258,13 +258,15 @@ class TestQuantizeDownRows:
         not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
         reason="the CuTe down rows are SM100-only",
     )
-    def test_cute_and_triton_down_rows_share_alpha_at_every_bf16_amax(self):
-        """The captured launch's CuTe down rows and the serve's Triton rows give
-        the same codes and ``alpha`` for a row of every non-negative finite bf16
-        amax (``silu(88) * u`` is ``88 u`` in fp32: the row's amax spans the bf16
-        grid through ``u``)."""
+    def test_cute_and_triton_down_rows_share_codes_and_scale_at_every_bf16_amax(self):
+        """The captured launch's CuTe down rows (early start and folded weights, as
+        ``w2_lps`` launches them) and the serve's Triton rows give the same codes for a row
+        of every non-negative finite bf16 amax, and the CuTe row scale (scale times a unit
+        weight) is vLLM's dynamic per-token scale (``silu(88) * u`` is ``88 u`` in fp32: the
+        row's amax spans the bf16 grid through ``u``)."""
         pytest.importorskip("vllm._custom_ops")
-        from pearl_gemm.down_rows import down_rows
+        from pearl_gemm.down_rows import DownRowsEarly, DownRowsFoldWeight, down_rows
+        from vllm import _custom_ops as vllm_ops
         from vllm_miner.w2_lps import quantize_down_rows
 
         u = (
@@ -285,14 +287,33 @@ class TestQuantizeDownRows:
         want = _operands(rows)
         quantize_down_rows(hidden, end, f2, want)
         got = _operands(rows)
-        down_rows(
-            gate_up,
-            end,
-            torch.arange(rows, dtype=torch.int32, device="cuda"),
-            (got[0], got[2]),
-            interleave=0,
-            pdl=False,
+        # The gate/up launch's side of the early protocol: every 256-row group's tiles
+        # stored and the tables published.
+        i32 = {"dtype": torch.int32, "device": "cuda"}
+        group_rows = torch.full((-(-rows // 256),), 256, **i32)
+        group_rows[-1] = rows - 256 * (group_rows.numel() - 1)
+        early = DownRowsEarly(
+            stored=3 * ((group_rows + 127) // 128),
+            tables=torch.full((1,), group_rows.numel(), **i32),
+            store_rows=group_rows,
+            done=torch.zeros(1, **i32),
+            w13_n_tiles=3,
         )
+        # Row r is token r // 8's choice r % 8, at weight 1.
+        arange = torch.arange(rows, **i32)
+        fold = DownRowsFoldWeight(
+            arange // 8,
+            arange.view(-1, 8),
+            torch.ones(rows // 8, 8, dtype=torch.float32, device="cuda"),
+            torch.zeros(rows, dtype=torch.float32, device="cuda"),
+        )
+        down_rows(
+            gate_up, end, arange, (got[0], got[2]),
+            interleave=0, pdl=True, early=early, fold_weight=fold,
+        )  # fmt: skip
+        torch.cuda.synchronize()
         assert torch.equal(got[0].view(torch.uint8), want[0].view(torch.uint8))
-        differ = (got[2].view(torch.int16) != want[2].view(torch.int16)).nonzero().flatten()
+        _, scale = vllm_ops.scaled_fp8_quant(hidden, use_per_token_if_dynamic=True)
+        differ = fold.row_scale.view(torch.int32) != scale.reshape(-1).view(torch.int32)
+        differ = differ.nonzero().flatten()
         assert not differ.numel(), (differ.numel(), hidden[differ[:4], 0].tolist())

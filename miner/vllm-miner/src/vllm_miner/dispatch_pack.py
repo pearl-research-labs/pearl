@@ -74,15 +74,6 @@ def packable(x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor) -> bool:
     )
 
 
-def quant_pack_rows(
-    x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor, out: torch.Tensor
-) -> torch.Tensor:
-    """Each token's packed row of :func:`packable` operands, into ``out``."""
-    from pearl_gemm.quant_pack import quant_pack_rows as pack
-
-    return pack(x.contiguous(), weights, ids, out)
-
-
 def unpack_rows(
     packed: torch.Tensor,
     hidden: int,
@@ -164,6 +155,8 @@ def reset() -> None:
 @functools.cache
 def warm(hidden: int, top_k: int, device_index: int) -> None:
     """Compile the pack and unpack kernels for each weight and id dtype outside any capture."""
+    from pearl_gemm.quant_pack import quant_pack_rows
+
     device = torch.device("cuda", device_index)
     x = torch.zeros(1, hidden, dtype=torch.bfloat16, device=device)
     for weight_dtype in (torch.float32, torch.bfloat16):
@@ -189,7 +182,7 @@ def _gather_packed(
     """Every rank's packed rows, gathered with vLLM's pynccl communicator into
     ``into(tokens, words)`` when it names rows (then ``True``), else the device's staging;
     None without the staging, the communicator or a CuTe kernel for this shape."""
-    from pearl_gemm.quant_pack import quant_pack_supports
+    from pearl_gemm.quant_pack import quant_pack_rows, quant_pack_supports
 
     comm = getattr(getattr(group, "device_communicator", None), "pynccl_comm", None)
     words = row_words(x.shape[1], weights.shape[1], weights.dtype)

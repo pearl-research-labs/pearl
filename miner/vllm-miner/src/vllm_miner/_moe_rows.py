@@ -8,10 +8,14 @@ later rows unwritten.
 """
 
 from functools import cache
+from typing import TYPE_CHECKING
 
 import torch
 import triton
 import triton.language as tl
+
+if TYPE_CHECKING:
+    from .moe import MoeRouting
 
 _GATHER_BLOCK = 2048
 _GATHER_PROGRAMS_PER_SM = 256
@@ -36,7 +40,6 @@ def _gather_kernel(
     peel_words,
     alpha_src,
     alpha_dst,
-    HAS_PEEL: tl.constexpr,
     BLOCK: tl.constexpr,
     PEEL_BLOCK: tl.constexpr,
 ):
@@ -48,36 +51,42 @@ def _gather_kernel(
             mask = cols < a_words
             values = tl.load(a_src + src * a_words + cols, mask=mask)
             tl.store(a_dst + dst * a_words + cols, values, mask=mask)
-        if HAS_PEEL:
-            cols = tl.arange(0, PEEL_BLOCK)
-            mask = cols < peel_words
-            values = tl.load(peel_src + src * peel_words + cols, mask=mask)
-            tl.store(peel_dst + dst * peel_words + cols, values, mask=mask)
-            tl.store(alpha_dst + dst, tl.load(alpha_src + src))
+        cols = tl.arange(0, PEEL_BLOCK)
+        mask = cols < peel_words
+        values = tl.load(peel_src + src * peel_words + cols, mask=mask)
+        tl.store(peel_dst + dst * peel_words + cols, values, mask=mask)
+        tl.store(alpha_dst + dst, tl.load(alpha_src + src))
 
 
-def gather_committed_rows(
+def indexed_or_gathered(
+    config, routing: "MoeRouting", a: tuple[torch.Tensor, torch.Tensor, torch.Tensor], arch
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """``(a_prime, a_peel, alpha_a, a_rows)`` of a grouped launch over ``routing``: the rows
+    ``a`` read by ``routing.tokens`` index where the ``config`` tile takes it, else gathered
+    into expert order first (the same bytes; ``a_rows`` None)."""
+    from pearl_gemm.grouped_mixed_gemm import supports_a_rows
+
+    if supports_a_rows(config, routing.cum_m, routing.experts, arch):
+        return (*a, routing.tokens)
+    return (*_gather_committed_rows(routing.tokens, routing.m_indptr[-1:], *a), None)
+
+
+def _gather_committed_rows(
     rows: torch.Tensor,
     limit: torch.Tensor,
     a_prime: torch.Tensor,
-    a_peel: torch.Tensor | None,
-    alpha_a: torch.Tensor | None,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    a_peel: torch.Tensor,
+    alpha_a: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Row ``i`` of each output is row ``rows[i]`` of its input, for
-    ``i < limit[0]``; later rows are left unwritten. ``a_peel`` and
-    ``alpha_a`` are both given or both None."""
+    ``i < limit[0]``; later rows are left unwritten."""
     cum_m = rows.numel()
     device = a_prime.device
     a_words = a_prime.view(torch.int32)
     out_a = torch.empty(cum_m, a_words.shape[1], dtype=torch.int32, device=device)
-    has_peel = a_peel is not None
-    if has_peel:
-        assert alpha_a is not None
-        peel_words = a_peel.view(torch.int32)
-        out_peel = torch.empty(cum_m, peel_words.shape[1], dtype=torch.int32, device=device)
-        out_alpha = torch.empty(cum_m, dtype=alpha_a.dtype, device=device)
-    else:
-        peel_words = out_peel = alpha_a = out_alpha = out_a
+    peel_words = a_peel.view(torch.int32)
+    out_peel = torch.empty(cum_m, peel_words.shape[1], dtype=torch.int32, device=device)
+    out_alpha = torch.empty(cum_m, dtype=alpha_a.dtype, device=device)
     if cum_m:
         sms = sm_count(device)
         _gather_kernel[(min(cum_m, _GATHER_PROGRAMS_PER_SM * sms),)](
@@ -88,16 +97,13 @@ def gather_committed_rows(
             a_words.shape[1],
             peel_words,
             out_peel,
-            peel_words.shape[1] if has_peel else 0,
+            peel_words.shape[1],
             alpha_a,
             out_alpha,
-            HAS_PEEL=has_peel,
             BLOCK=_GATHER_BLOCK,
-            PEEL_BLOCK=triton.next_power_of_2(max(peel_words.shape[1], 1)) if has_peel else 1,
+            PEEL_BLOCK=triton.next_power_of_2(max(peel_words.shape[1], 1)),
             num_warps=4,
         )
-    if not has_peel:
-        return out_a.view(torch.float8_e4m3fn), None, None
     return out_a.view(torch.float8_e4m3fn), out_peel.view(a_peel.dtype), out_alpha
 
 
@@ -204,12 +210,11 @@ def combine_committed_rows(
     limit: torch.Tensor,
     columns: int,
     *,
-    out: torch.Tensor | None = None,
+    out: torch.Tensor,
 ) -> torch.Tensor:
     """``out[t] = sum_j bf16(rows[position[t, j]] * bf16(w[t, j]))`` over the
     router's ``top_k`` columns, a slot at or past ``limit[0]`` counting zero;
-    ``out``: a caller-owned contiguous ``(tokens, hidden)``
-    output (allocated here when None).
+    ``out``: a caller-owned contiguous ``(tokens, hidden)`` output.
 
     Bit-identical to ``(rows[position] * w.to(bf16)).sum(1)`` in torch: the
     products round to BF16 and accumulate in FP32 into four strided partial
@@ -219,9 +224,7 @@ def combine_committed_rows(
         topk_weights = topk_weights.contiguous()
     tokens, top_k = topk_weights.shape
     hidden = rows.shape[1]
-    if out is None:
-        out = torch.empty(tokens, hidden, dtype=rows.dtype, device=rows.device)
-    elif (
+    if (
         out.shape != (tokens, hidden)
         or out.dtype != rows.dtype
         or not out.is_contiguous()
