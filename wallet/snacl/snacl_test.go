@@ -87,7 +87,12 @@ func TestStoredCost(t *testing.T) {
 		ok      bool
 	}{
 		{1 << 14, 8, 1, true}, {1 << 18, 8, 1, true}, {16, 8, 1, true},
-		{-1, 1, 1, false}, {3, 8, 1, false}, {2, 0, 1, false}, {2, 1, 0, false}, {1 << 24, 8, 1, false}, {1 << 18, 8, 1 << 20, false},
+		{-1, 1, 1, false},
+		{3, 8, 1, false},
+		{2, 0, 1, false},
+		{2, 1, 0, false},
+		{1 << 24, 8, 1, false},
+		{1 << 18, 8, 1 << 20, false},
 	} {
 		sk := SecretKey{Parameters: Parameters{N: c.n, R: c.r, P: c.p}}
 		var decoded SecretKey

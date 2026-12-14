@@ -982,7 +982,10 @@ func (s *ScopedKeyManager) newAccount(ns walletdb.ReadWriteBucket,
 	}
 
 	defer coinTypeKeyPriv.Zero()
-	if err := storeAccount(ns, s.scope, coinTypeKeyPriv, account, name, s.rootManager.CryptoKeyPub(), s.rootManager.CryptoKeyPriv()); err != nil {
+	if err := storeAccount(
+		ns, s.scope, coinTypeKeyPriv, account, name,
+		s.rootManager.CryptoKeyPub(), s.rootManager.CryptoKeyPriv(),
+	); err != nil {
 		return err
 	}
 

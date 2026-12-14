@@ -242,7 +242,11 @@ func TestUnreadableAccountRows(t *testing.T) {
 		lookup  ErrorCode
 		openErr ErrorCode
 	}{
-		{"watch-only account", hexToBytes("011900000000000000000000000000000000000000040000007465737400"), ErrDatabase, ErrUnsupportedAccountType},
+		{
+			"watch-only account",
+			hexToBytes("011900000000000000000000000000000000000000040000007465737400"),
+			ErrDatabase, ErrUnsupportedAccountType,
+		},
 		{"unknown account type", hexToBytes("ff00000000"), ErrDatabase, ErrUnsupportedAccountType},
 		{"short header", []byte{0}, ErrDatabase, ErrDatabase},
 		{"short default account", hexToBytes("00080000000000000000000000"), ErrDatabase, validHeader},

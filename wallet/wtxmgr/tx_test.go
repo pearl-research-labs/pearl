@@ -23,7 +23,17 @@ import (
 
 var (
 	// TstRecvSerializedTx is a mainnet transaction whose output 0 is received by the wallet.
-	TstRecvSerializedTx, _ = hex.DecodeString("010000000114d9ff358894c486b4ae11c2a8cf7851b1df64c53d2e511278eff17c22fb7373000000008c493046022100995447baec31ee9f6d4ec0e05cb2a44f6b817a99d5f6de167d1c75354a946410022100c9ffc23b64d770b0e01e7ff4d25fbc2f1ca8091053078a247905c39fce3760b601410458b8e267add3c1e374cf40f1de02b59213a82e1d84c2b94096e22e2f09387009c96debe1d0bcb2356ffdcf65d2a83d4b34e72c62eccd8490dbf2110167783b2bffffffff0280969800000000001976a914479ed307831d0ac19ebc5f63de7d5f1a430ddb9d88ac38bfaa00000000001976a914dadf9e3484f28b385ddeaa6c575c0c0d18e9788a88ac00000000")
+	TstRecvSerializedTx, _ = hex.DecodeString(
+		"010000000114d9ff358894c486b4ae11c2a8cf7851b1df64c53d2e511278eff1" +
+			"7c22fb7373000000008c493046022100995447baec31ee9f6d4ec0e05cb2a44f" +
+			"6b817a99d5f6de167d1c75354a946410022100c9ffc23b64d770b0e01e7ff4d2" +
+			"5fbc2f1ca8091053078a247905c39fce3760b601410458b8e267add3c1e374cf" +
+			"40f1de02b59213a82e1d84c2b94096e22e2f09387009c96debe1d0bcb2356ffd" +
+			"cf65d2a83d4b34e72c62eccd8490dbf2110167783b2bffffffff028096980000" +
+			"0000001976a914479ed307831d0ac19ebc5f63de7d5f1a430ddb9d88ac38bfaa" +
+			"00000000001976a914dadf9e3484f28b385ddeaa6c575c0c0d18e9788a88ac00" +
+			"000000",
+	)
 
 	// TstSpendingSerializedTx is a mainnet transaction with three legacy inputs, the first of which spends output
 	// 0 of TstRecvSerializedTx.
@@ -328,7 +338,8 @@ func TestCompetingSpends(t *testing.T) {
 			s.insert(t, "first", spendOutput(&f.Hash, 0, 5e7), nil, []uint32{0}, nil)
 			other := s.insert(t, "other", spendOutput(&f.Hash, 1, 6e7), nil, []uint32{0}, nil)
 			replacement := s.insert(t, "replacement", spendOutput(&f.Hash, 0, 4e7), nil, []uint32{0}, nil)
-			s.checkFunds(t, []wire.OutPoint{s.outPoint("other", 0), s.outPoint("replacement", 0)}, other.Hash, replacement.Hash)
+			s.checkFunds(t, []wire.OutPoint{s.outPoint("other", 0), s.outPoint("replacement", 0)},
+				other.Hash, replacement.Hash)
 
 			if winner == "both inputs" {
 				tx := spendOutputs([]wire.OutPoint{s.outPoint("F", 0), s.outPoint("F", 1)}, 3e7)

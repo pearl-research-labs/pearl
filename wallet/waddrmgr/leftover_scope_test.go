@@ -39,7 +39,8 @@ func TestLeftoverScope(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if err := bucket.NestedReadWriteBucket(acctBucketName).Put([]byte("account"), []byte{0xff}); err != nil {
+				accounts := bucket.NestedReadWriteBucket(acctBucketName)
+				if err := accounts.Put([]byte("account"), []byte{0xff}); err != nil {
 					return err
 				}
 				if test.withAddress {

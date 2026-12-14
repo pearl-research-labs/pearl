@@ -219,10 +219,16 @@ func TestCorruptDescendantAbortsRemoval(t *testing.T) {
 	})
 	before := dumpStore(t, s)
 	for name, act := range map[string]func(walletdb.ReadWriteBucket) error{
-		"local removal":       func(ns walletdb.ReadWriteBucket) error { return s.store.RemoveUnminedTx(ns, f.payment.TxRecord) },
-		"pending replacement": func(ns walletdb.ReadWriteBucket) error { return s.store.InsertTx(ns, winner.TxRecord, nil) },
-		"mined replacement":   func(ns walletdb.ReadWriteBucket) error { return s.store.InsertTx(ns, winner.TxRecord, &mined) },
-		"coinbase rollback":   func(ns walletdb.ReadWriteBucket) error { return s.store.Rollback(ns, funding.Height) },
+		"local removal": func(ns walletdb.ReadWriteBucket) error {
+			return s.store.RemoveUnminedTx(ns, f.payment.TxRecord)
+		},
+		"pending replacement": func(ns walletdb.ReadWriteBucket) error {
+			return s.store.InsertTx(ns, winner.TxRecord, nil)
+		},
+		"mined replacement": func(ns walletdb.ReadWriteBucket) error {
+			return s.store.InsertTx(ns, winner.TxRecord, &mined)
+		},
+		"coinbase rollback": func(ns walletdb.ReadWriteBucket) error { return s.store.Rollback(ns, funding.Height) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {

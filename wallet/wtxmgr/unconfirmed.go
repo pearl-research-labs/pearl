@@ -302,7 +302,9 @@ func ResetMined(ns walletdb.ReadWriteBucket) error {
 			return err
 		}
 		rec := pending[op.Hash]
-		if rec == nil || uint64(op.Index) >= uint64(len(rec.MsgTx.TxOut)) || rec.MsgTx.TxOut[op.Index].Value != int64(credit.Amount) {
+		if rec == nil ||
+			uint64(op.Index) >= uint64(len(rec.MsgTx.TxOut)) ||
+			rec.MsgTx.TxOut[op.Index].Value != int64(credit.Amount) {
 			return fmt.Errorf("invalid pending credit %v", op)
 		}
 		return nil

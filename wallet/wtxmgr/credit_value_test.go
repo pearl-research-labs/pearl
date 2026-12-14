@@ -290,7 +290,8 @@ func comparableCredits(credits []Credit) []comparableCredit {
 
 func TestRollbackZeroValueCredit(t *testing.T) {
 	s := newScanTestStore(t)
-	s.insert(t, "funding", spendOutput(&chainhash.Hash{9}, 0, 0), &BlockMeta{Block: Block{Height: 1, Hash: chainhash.Hash{1}}}, []uint32{0}, nil)
+	block := &BlockMeta{Block: Block{Height: 1, Hash: chainhash.Hash{1}}}
+	s.insert(t, "funding", spendOutput(&chainhash.Hash{9}, 0, 0), block, []uint32{0}, nil)
 	op := s.outPoint("funding", 0)
 	spender := spendOutputs([]wire.OutPoint{op, {Hash: chainhash.Hash{10}}}, 1)
 	s.insert(t, "spend", spender, &BlockMeta{Block: Block{Height: 2, Hash: chainhash.Hash{2}}}, nil, nil)

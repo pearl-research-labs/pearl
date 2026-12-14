@@ -1046,7 +1046,8 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 
 // CreateWithAccounts initializes consecutive BIP86 accounts before any scan.
 func CreateWithAccounts(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
-	pubPassphrase, privPassphrase []byte, chainParams *chaincfg.Params, config *ScryptOptions, birthday time.Time, count uint32) error {
+	pubPassphrase, privPassphrase []byte, chainParams *chaincfg.Params, config *ScryptOptions,
+	birthday time.Time, count uint32) error {
 	if count == 0 || count > MaxAccountNum+1 {
 		return managerError(ErrAccountNumTooHigh, "invalid account count", nil)
 	}
