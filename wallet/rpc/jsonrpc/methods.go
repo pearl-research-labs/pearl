@@ -886,8 +886,17 @@ func getPaymentQuote(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	if err != nil {
 		return nil, InvalidParameterError{err}
 	}
-	return &btcjson.GetPaymentQuoteResult{Amount: int64(q.Amount), Fee: int64(q.Fee), TotalDebit: int64(q.Amount + q.Fee),
-		Change: int64(q.Change), InputCount: q.InputCount, VSize: q.VSize, BlockHeight: q.Tip.Height, BlockHash: q.Tip.Hash.String(), Ancestors: hashStrings(q.Ancestors)}, nil
+	return &btcjson.GetPaymentQuoteResult{
+		Amount:      int64(q.Amount),
+		Fee:         int64(q.Fee),
+		TotalDebit:  int64(q.Amount + q.Fee),
+		Change:      int64(q.Change),
+		InputCount:  q.InputCount,
+		VSize:       q.VSize,
+		BlockHeight: q.Tip.Height,
+		BlockHash:   q.Tip.Hash.String(),
+		Ancestors:   hashStrings(q.Ancestors),
+	}, nil
 }
 
 func sendPayment(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
@@ -905,7 +914,7 @@ func sendPayment(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 
 // sendPairs keeps the historical txid reply for calls without a review.
 func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint32, minconf int32,
-	feeSatPerKb btcutil.Amount, approval *btcjson.PaymentReview) (interface{}, error) {
+	feeRate btcutil.Amount, approval *btcjson.PaymentReview) (interface{}, error) {
 
 	outputs, err := makeOutputs(amounts, w.ChainParams())
 	if err != nil {
@@ -917,23 +926,27 @@ func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint
 		if err != nil {
 			return nil, err
 		}
-		review = &wallet.PaymentReview{Max: approval.Max, FeeLimit: btcutil.Amount(approval.FeeLimit), Ancestors: ids}
+		review = &wallet.PaymentReview{
+			Max:       approval.Max,
+			FeeLimit:  btcutil.Amount(approval.FeeLimit),
+			Ancestors: ids,
+		}
 	}
-	tx, warning, err := w.SendPayment(outputs, account, minconf, feeSatPerKb, review)
+	tx, warning, err := w.SendPayment(outputs, account, minconf, feeRate, review)
 	if err != nil {
-		if err == txrules.ErrAmountNegative {
+		switch {
+		case errors.Is(err, txrules.ErrAmountNegative):
 			return "", ErrNeedPositiveAmount
-		}
-		if errors.Is(err, txauthor.ErrOutputValueOverflow) || errors.Is(err, txauthor.ErrNoOutputs) || errors.Is(err, wallet.ErrReviewRequired) {
+		case errors.Is(err, txauthor.ErrOutputValueOverflow),
+			errors.Is(err, txauthor.ErrNoOutputs),
+			errors.Is(err, wallet.ErrReviewRequired):
 			return "", InvalidParameterError{err}
-		}
-		if waddrmgr.IsError(err, waddrmgr.ErrLocked) {
+		case waddrmgr.IsError(err, waddrmgr.ErrLocked):
 			return "", &ErrWalletUnlockNeeded
 		}
-		if _, ok := err.(btcjson.RPCError); ok {
-			return "", err
+		if rpcErr, ok := errors.AsType[btcjson.RPCError](err); ok {
+			return "", rpcErr
 		}
-
 		return "", sendTxError(err)
 	}
 
