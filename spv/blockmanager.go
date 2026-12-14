@@ -379,23 +379,32 @@ func (b *blockManager) handleNewPeerMsg(peers *list.List, sp *ServerPeer) {
 		return
 	}
 
-	// Probe equal-height peers too. If the supplier of the latest header
-	// leaves, another peer must be able to confirm the cached tip.
-	_, height, err := b.cfg.BlockHeaders.ChainTip()
-	if err != nil {
-		log.Criticalf("Couldn't retrieve block header chain tip: %s",
-			err)
+	b.probeTip(peers)
+}
+
+// Once caught up, ask other candidates about the tip, including relays
+// that joined during initial sync. The peer filters duplicate locators.
+func (b *blockManager) probeTip(peers *list.List) {
+	tip := b.headerList.Back()
+	if tip == nil || !b.BlockHeadersSynced() {
 		return
 	}
-	if int32(height) <= sp.StartingHeight() && b.BlockHeadersSynced() {
-		locator, err := b.cfg.BlockHeaders.LatestBlockLocator()
-		if err != nil {
-			log.Criticalf("Couldn't retrieve latest block "+
-				"locator: %s", err)
-			return
+	source := b.SyncPeer()
+	var locator blockchain.BlockLocator
+	for e := peers.Front(); e != nil; e = e.Next() {
+		sp := e.Value.(*ServerPeer)
+		if sp == source || sp.headerReply.Load() || sp.LastBlock() < tip.Height {
+			continue
 		}
-		stopHash := &zeroHash
-		_ = sp.PushGetHeadersMsg(locator, stopHash, true)
+		if locator == nil {
+			var err error
+			locator, err = b.cfg.BlockHeaders.LatestBlockLocator()
+			if err != nil {
+				log.Errorf("Couldn't retrieve latest block locator: %s", err)
+				return
+			}
+		}
+		_ = sp.PushGetHeadersMsg(locator, &zeroHash, true)
 	}
 }
 
@@ -2031,6 +2040,9 @@ out:
 
 			case *headersMsg:
 				b.handleHeadersMsg(msg)
+				if candidatePeers.Len() > 1 {
+					b.probeTip(candidatePeers)
+				}
 
 			case *donePeerMsg:
 				b.handleDonePeerMsg(candidatePeers, msg.peer)

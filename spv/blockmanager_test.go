@@ -1540,3 +1540,24 @@ func TestHeaderFailoverAtCachedTip(t *testing.T) {
 	require.True(t, p.HeaderReply)
 	require.EqualValues(t, 1, p.RelayPeers)
 }
+
+func TestHeaderProbeAfterInitialSync(t *testing.T) {
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	s := &ChainService{}
+	source := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 2}).server
+	source.relayDisabled.Store(true)
+	relay := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 2})
+	bm.Start()
+	t.Cleanup(func() { require.NoError(t, bm.Stop()) })
+
+	// The relay joined during initial sync. No block announcement or
+	// disconnect is needed to prompt its first header exchange.
+	bm.NewPeer(source)
+	bm.NewPeer(relay.server)
+	bm.QueueHeaders(&wire.MsgHeaders{Headers: simnetChain(2)}, source)
+	require.Eventually(t, func() bool { return source.headerReply.Load() }, 2*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return relay.headerQueries.Load() == 1 }, time.Second, time.Millisecond)
+	bm.QueueHeaders(&wire.MsgHeaders{}, relay.server)
+	require.Eventually(t, func() bool { return relay.server.headerReply.Load() }, time.Second, time.Millisecond)
+}
