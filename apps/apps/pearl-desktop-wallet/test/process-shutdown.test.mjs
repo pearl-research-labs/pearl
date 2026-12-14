@@ -408,7 +408,7 @@ test('orphan detection recognizes the actual mainnet and testnet launch argument
       const wallet = new WalletProcess({dataDir}, {});
       return [binary, ...wallet.getWalletArgs(dataDir + '/rpc.conf')].join(' ');
     };
-    const output = [`501 ${command(dir)}`, `502 ${command(dir + ' backup')}`].join('\n');
+    const output = [`501 ${command(dir)}`, `502 ${command(dir + ' backup')}`, `503 ${command(dir + ' --testnet2')}`].join('\n');
     assert.deepEqual(parseOrphanDaemons(output, binary, dir, []), [501]);
   }
 });

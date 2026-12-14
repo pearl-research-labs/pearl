@@ -194,9 +194,9 @@ test('killExistingWalletProcesses terminates an orphan daemon that holds no port
     if (command === 'ps') {
       return fakeSpawnProcess(
         [
-          `  501 ${BINARY} --appdata=${DATA_DIR} --configfile=/c`,
-          `  502 ${BINARY} --appdata=${DATA_DIR} --configfile=/c`,
-          `  503 ${BINARY} --appdata=${DATA_DIR} --createfromfile=/s`,
+          `  501 ${BINARY} --appdata=${DATA_DIR} --configfile=${DATA_DIR}/oyster-rpc.conf`,
+          `  502 ${BINARY} --appdata=${DATA_DIR} --configfile=${DATA_DIR}/oyster-rpc.conf`,
+          `  503 ${BINARY} --appdata=${DATA_DIR} --createfromfile=${DATA_DIR}/wallet-setup.json`,
         ].join('\n')
       );
     }
@@ -252,8 +252,8 @@ function trackedLeftover(child, stopDaemon) {
     if (command === 'ps') {
       return fakeSpawnProcess(
         [
-          `  502 ${BINARY} --appdata=${DATA_DIR} --configfile=/c`,
-          `  503 ${BINARY} --appdata=${DATA_DIR} --createfromfile=/s`,
+          `  502 ${BINARY} --appdata=${DATA_DIR} --configfile=${DATA_DIR}/oyster-rpc.conf`,
+          `  503 ${BINARY} --appdata=${DATA_DIR} --createfromfile=${DATA_DIR}/wallet-setup.json`,
         ].join('\n')
       );
     }

@@ -1,4 +1,5 @@
 import {spawn} from 'child_process';
+import {join} from 'path';
 
 const PS_TIMEOUT_MS = 5_000;
 
@@ -18,15 +19,16 @@ function parseOrphanDaemons(psOutput: string, binaryPath: string, dataDir: strin
     const pid = Number(match[1]);
     const command = match[2];
     if (!command.startsWith(`${binaryPath} `) || ours.includes(pid) || pid === process.pid) continue;
-    // Require the end of the command or the next known Oyster flag.
-    // A space alone could be part of a longer wallet name.
+    // The wallet name itself can end in ' --testnet2'. Require the
+    // paired config or setup path to be inside the same directory.
     const args = command.slice(binaryPath.length);
     const flag = ' --appdata=' + dataDir;
+    const directory = join(dataDir, '/');
     if (
       args.endsWith(flag) ||
-      args.includes(flag + ' --configfile=') ||
-      args.includes(flag + ' --testnet2 --configfile=') ||
-      args.includes(flag + ' --createfromfile=')
+      args.includes(flag + ' --configfile=' + directory) ||
+      args.includes(flag + ' --testnet2 --configfile=' + directory) ||
+      args.includes(flag + ' --createfromfile=' + directory)
     ) {
       pids.push(pid);
     }
