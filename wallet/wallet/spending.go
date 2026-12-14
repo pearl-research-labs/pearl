@@ -19,6 +19,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
+	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
@@ -43,10 +44,36 @@ type spendLocks struct {
 	locked     map[wire.OutPoint]struct{}
 }
 
-func (w *Wallet) spendingLocks() spendLocks {
+// withSpendView opens the database snapshot under the same lock as
+// recordTransaction. A reader cannot see new change without its in-flight
+// reservation. Release the lock before scanning outputs or checking signatures.
+func (w *Wallet) withSpendView(fn func(walletdb.ReadTx, *spendView) error) (err error) {
 	w.pendingMu.Lock()
-	defer w.pendingMu.Unlock()
-	return spendLocks{maps.Clone(w.submitting), maps.Clone(w.lockedOutpoints)}
+	tx, err := w.db.BeginReadTx()
+	locks := spendLocks{maps.Clone(w.submitting), maps.Clone(w.lockedOutpoints)}
+	w.pendingMu.Unlock()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := tx.Rollback(); err == nil {
+			err = closeErr
+		}
+	}()
+	v, err := w.spendView(tx, locks)
+	if err != nil {
+		return err
+	}
+	return fn(tx, v)
+}
+
+func (w *Wallet) spendSnapshot() (*spendView, error) {
+	var snapshot *spendView
+	err := w.withSpendView(func(_ walletdb.ReadTx, v *spendView) error {
+		snapshot = v
+		return nil
+	})
+	return snapshot, err
 }
 
 func (w *Wallet) spendView(tx walletdb.ReadTx, locks spendLocks) (*spendView, error) {
@@ -224,7 +251,7 @@ func (w *Wallet) eligible(v *spendView, out *ownedOutput, minconf int32) bool {
 	if out == nil || !w.mature(out) || len(v.reserved[out.OutPoint]) != 0 || out.Confs < minconf {
 		return false
 	}
-	if _, locked := v.locked[out.OutPoint]; locked {
+	if _, locked := v.locked[out.OutPoint]; locked || v.submitting[out.Hash] {
 		return false
 	}
 	if out.Confs > 0 {
@@ -234,7 +261,7 @@ func (w *Wallet) eligible(v *spendView, out *ownedOutput, minconf int32) bool {
 		return false
 	}
 	ids := w.verifyParent(v, out.OutPoint.Hash, 1)
-	return ids != nil && v.fits(ids, 0)
+	return ids != nil && v.fits(ids, txauthor.MinimumPaymentVSize())
 }
 
 func (w *Wallet) candidates(v *spendView, account uint32, minconf int32) ([]*ownedOutput, error) {

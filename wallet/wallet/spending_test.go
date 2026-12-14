@@ -10,7 +10,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
-	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/require"
 )
@@ -46,8 +45,20 @@ func TestPendingChangeRequiresVerifiedAncestry(t *testing.T) {
 		"unreserved":              func(v *spendView) { delete(v.reserved, pc.funding) },
 		"conflict":                func(v *spendView) { v.reserved[pc.funding] = append(v.reserved[pc.funding], child) },
 		"submitting":              func(v *spendView) { v.submitting = map[chainhash.Hash]bool{parent: true} },
-		"immature":                func(v *spendView) { v.outputs[pc.funding].FromCoinBase = true },
-		"locked":                  func(v *spendView) { v.locked = map[wire.OutPoint]struct{}{coins[0].OutPoint: {}} },
+		"confirmed while submitting": func(v *spendView) {
+			out := v.outputs[coins[0].OutPoint]
+			out.Height, out.Confs = v.tip.Height, 1
+			v.submitting = map[chainhash.Hash]bool{child: true}
+		},
+		"immature": func(v *spendView) { v.outputs[pc.funding].FromCoinBase = true },
+		"locked":   func(v *spendView) { v.locked = map[wire.OutPoint]struct{}{coins[0].OutPoint: {}} },
+		"no space for a child": func(v *spendView) {
+			v.verified[child] = []chainhash.Hash{parent, child}
+			for _, id := range v.verified[child] {
+				v.pending[id].AddTxOut(wire.NewTxOut(1, make([]byte, 50_300)))
+			}
+			require.True(t, v.fits(v.verified[child], 0))
+		},
 		"too many descendants": func(v *spendView) {
 			for i := range mempool.DefaultDescendantCountLimit {
 				v.children[parent] = append(v.children[parent], chainhash.Hash{byte(i)})
@@ -55,18 +66,13 @@ func TestPendingChangeRequiresVerifiedAncestry(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-				v, err := w.spendView(tx, w.spendingLocks())
-				if err != nil {
-					return err
-				}
-				change(v)
-				require.Equal(t, name == "valid", w.eligible(v, v.outputs[coins[0].OutPoint], 0))
-				if name == "valid" {
-					require.Equal(t, []chainhash.Hash{parent, child}, v.verified[child])
-				}
-				return nil
-			}))
+			v, err := w.spendSnapshot()
+			require.NoError(t, err)
+			change(v)
+			require.Equal(t, name == "valid", w.eligible(v, v.outputs[coins[0].OutPoint], 0))
+			if name == "valid" {
+				require.Equal(t, []chainhash.Hash{parent, child}, v.verified[child])
+			}
 		})
 	}
 }
@@ -194,12 +200,8 @@ func TestSelectionBeyondConfirmedSizeLimit(t *testing.T) {
 	w := testWallet(t)
 	fundWallet(t, w, 2_010_154)
 	sendTo(t, w, 10_000, 1)
-	var v *spendView
-	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		var err error
-		v, err = w.spendView(tx, w.spendingLocks())
-		return err
-	}))
+	v, err := w.spendSnapshot()
+	require.NoError(t, err)
 	pending, err := w.candidates(v, 0, 0)
 	require.NoError(t, err)
 	require.Len(t, pending, 1)
@@ -215,6 +217,9 @@ func TestSelectionBeyondConfirmedSizeLimit(t *testing.T) {
 		selected, err := v.authorPayment(append(coins, pending...), []*wire.TxOut{externalTaprootOutput(t, amount)}, 1000, false)
 		require.NoError(t, err)
 		require.Len(t, selected.Tx.TxIn, 1)
+		if selected.ChangeIndex < 0 {
+			require.Equal(t, txauthor.MinimumPaymentVSize(), selected.VSize)
+		}
 		require.Equal(t, pending[0].OutPoint, selected.Tx.TxIn[0].PreviousOutPoint)
 	}
 }

@@ -140,13 +140,7 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 			}
 		}
 	}
-	locks := w.spendingLocks()
-	var v *spendView
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		var err error
-		v, err = w.spendView(tx, locks)
-		return err
-	})
+	v, err := w.spendSnapshot()
 	if err != nil {
 		return nil, err
 	}

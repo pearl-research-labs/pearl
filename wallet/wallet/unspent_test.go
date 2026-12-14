@@ -510,10 +510,7 @@ func TestOwnedUnspentAddrAccountError(t *testing.T) {
 			_, err = f.w.ListUnspent(minconf, math.MaxInt32)
 			requireScopeNotFound(t, err, "ListUnspent")
 			for account := range uint32(2) {
-				err = walletdb.View(f.w.db, func(tx walletdb.ReadTx) error {
-					_, err := f.w.findEligibleOutputs(tx, account, minconf)
-					return err
-				})
+				_, err = f.w.findEligibleOutputs(account, minconf)
 				requireScopeNotFound(t, err, fmt.Sprintf("account %d coin selection", account))
 			}
 		})

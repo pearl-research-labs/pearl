@@ -207,16 +207,10 @@ func creditOlder(a, b *wtxmgr.Credit) bool {
 // ListUnspent returns the wallet's unlocked unspent outputs with at least minconf and at most maxconf confirmations,
 // newest first: unmined outputs, then by block height.
 func (w *Wallet) ListUnspent(minconf, maxconf int32) ([]*btcjson.ListUnspentResult, error) {
-	locks := w.spendingLocks()
 	var results []*btcjson.ListUnspentResult
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+	err := w.withSpendView(func(tx walletdb.ReadTx, view *spendView) error {
 		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		manager := w.Manager.ScopedKeyManager()
-
-		view, err := w.spendView(tx, locks)
-		if err != nil {
-			return err
-		}
 		owned := make([]ownedOutput, 0, len(view.outputs))
 		for op, out := range view.outputs {
 			if _, locked := view.locked[op]; !locked && len(view.reserved[op]) == 0 && w.mature(out) {
@@ -346,13 +340,7 @@ func (w *Wallet) BalanceSnapshot(account *uint32, minconf int32) (*btcjson.GetBa
 			progress = current
 		}
 	}
-	locks := w.spendingLocks()
-	var v *spendView
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		var err error
-		v, err = w.spendView(tx, locks)
-		return err
-	})
+	v, err := w.spendSnapshot()
 	if err != nil {
 		return nil, err
 	}

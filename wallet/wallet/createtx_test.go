@@ -251,8 +251,8 @@ func addCreditTo(t *testing.T, w *Wallet, pkScript []byte, height int32, coinbas
 	return wire.OutPoint{Hash: msgTx.TxHash(), Index: 0}
 }
 
-func (w *Wallet) findEligibleOutputs(tx walletdb.ReadTx, account uint32, minconf int32) ([]wtxmgr.Credit, error) {
-	view, err := w.spendView(tx, w.spendingLocks())
+func (w *Wallet) findEligibleOutputs(account uint32, minconf int32) ([]wtxmgr.Credit, error) {
+	view, err := w.spendSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -268,12 +268,7 @@ func (w *Wallet) findEligibleOutputs(tx walletdb.ReadTx, account uint32, minconf
 func eligibleOutputs(t *testing.T, w *Wallet, account uint32, minconf int32) []wtxmgr.Credit {
 	t.Helper()
 
-	var eligible []wtxmgr.Credit
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		var err error
-		eligible, err = w.findEligibleOutputs(tx, account, minconf)
-		return err
-	})
+	eligible, err := w.findEligibleOutputs(account, minconf)
 	require.NoError(t, err)
 	return eligible
 }
