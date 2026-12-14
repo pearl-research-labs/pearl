@@ -136,10 +136,12 @@ func TestV115AccountRequests(t *testing.T) {
 		require.Nil(t, rpcErr)
 		got := resp.(btcjson.GetTransactionResult)
 		require.Zero(t, got.Amount)
+		require.Zero(t, got.AmountGrains)
 		require.Equal(t, -0.0000155, got.Fee)
+		require.Equal(t, int64(-1550), got.FeeGrains)
 		require.Equal(t, []btcjson.GetTransactionDetailsResult{
-			{Address: secondAddr, Amount: -1, Category: "send", Fee: &got.Fee},
-			{Address: secondAddr, Account: "second", Amount: 1, Category: "receive"},
+			{Address: secondAddr, Amount: -1, AmountGrains: -100_000_000, Category: "send", Fee: &got.Fee, FeeGrains: -1550},
+			{Address: secondAddr, Account: "second", Amount: 1, AmountGrains: 100_000_000, Category: "receive"},
 		}, got.Details)
 	})
 
