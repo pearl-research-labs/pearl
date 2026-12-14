@@ -4,7 +4,7 @@ import type {Transaction} from '../../../types/transaction';
 // The service sorts the full history before slicing it. Reload the visible
 // rows together so a newly confirmed or removed transaction cannot shift
 // the next page or hide another payment to the same address.
-export function usePagination({pageSize = 20} = {}) {
+export function usePagination({pageSize = 20, recentIds}: {pageSize?: number; recentIds?: string} = {}) {
   const [activities, setActivities] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
@@ -36,7 +36,7 @@ export function usePagination({pageSize = 20} = {}) {
 
   useEffect(() => {
     void reload();
-  }, [reload]);
+  }, [reload, recentIds]);
 
   return {activities, loading, failed, hasMore, loadMore, reload};
 }

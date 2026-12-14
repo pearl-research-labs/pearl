@@ -5,7 +5,7 @@ import type {PaymentReview} from '../../../../types/app-bridge';
 import {useWalletStore} from '../../store/walletStore';
 import {formatTxid} from '@/lib/crypto';
 import {getErrorMessage} from '@/lib/utils';
-import {parseGrains} from '@/lib/send-result';
+import {formatGrains, parseGrains} from '@/lib/send-result';
 import SendHeader from './SendHeader';
 import WalletInfo from './WalletInfo';
 import AddressInput from './AddressInput';
@@ -26,7 +26,7 @@ export default function SendTransaction() {
   const [pending, setPending] = useState<{txid: string; warning?: string}>();
   const [error, setError] = useState('');
   const [locked, setLocked] = useState(false);
-  const [uncertain, setUncertain] = useState(false);
+  const [uncertain, setUncertain] = useState<{walletName: string; address: string; amount: number}>();
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const unavailable = snapshot ? snapshot.status.send_unavailable : 'Checking wallet status…';
@@ -84,7 +84,7 @@ export default function SendTransaction() {
       }
       setPending(result);
     } catch (err) {
-      setUncertain(true);
+      setUncertain({walletName, address: review.address, amount: review.quote.amount});
       setError(
         getErrorMessage(err, 'No reply from the wallet.') +
           ' Check Activity before sending again. A second payment could pay the recipient twice.'
@@ -110,7 +110,12 @@ export default function SendTransaction() {
             <>
               {pending && <SuccessBanner message="Payment pending" txid={pending.txid} formatTxid={formatTxid} />}
               {pending?.warning && <p className="text-sm text-amber-800">{pending.warning}</p>}
-              <Button className="w-full" onClick={() => navigate('/activity')}>
+              {uncertain && (
+                <p className="text-sm">
+                  {formatGrains(uncertain.amount)} to <span className="break-all font-mono">{uncertain.address}</span>
+                </p>
+              )}
+              <Button className="w-full" onClick={() => navigate('/activity', {state: {uncertain}})}>
                 Open Activity
               </Button>
             </>

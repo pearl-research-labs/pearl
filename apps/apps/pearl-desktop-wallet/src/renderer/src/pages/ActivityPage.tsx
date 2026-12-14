@@ -6,6 +6,7 @@ import {useWalletStore} from '../store/walletStore';
 import {Button} from '@/components/ui/button';
 import {getErrorMessage} from '@/lib/utils';
 import {useState} from 'react';
+import {useLocation} from 'react-router-dom';
 
 interface ActivityPageProps {
   onBack: () => void;
@@ -50,10 +51,13 @@ interface PendingNotice {
 }
 
 export default function ActivityPage({onBack}: ActivityPageProps) {
-  const {activities, loading, failed, hasMore, loadMore, reload} = usePagination({
-    pageSize: 10,
-  });
-  const {syncWalletData} = useWalletStore();
+  const {syncWalletData, walletName, activitiesPreview} = useWalletStore();
+  const attempted = useLocation().state?.uncertain;
+  const uncertain = attempted?.walletName === walletName ? attempted : undefined;
+  // The dashboard already polls recent transactions. Refresh the full list
+  // if it notices a delayed send, without inferring success from an amount.
+  const recentIds = uncertain ? activitiesPreview?.map(tx => tx.txid).join(',') : undefined;
+  const {activities, loading, failed, hasMore, loadMore, reload} = usePagination({pageSize: 10, recentIds});
   const [copiedTxId, setCopiedTxId] = useState<string | null>(null);
   const [busy, setBusy] = useState<{txid: string; action: PendingAction} | null>(null);
   const [notice, setNotice] = useState<PendingNotice | null>(null);
@@ -151,10 +155,20 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
           <ArrowLeft className="h-5 w-5 text-gray-700" />
         </button>
         <h1 className="text-2xl font-semibold text-gray-900">Activity</h1>
+        <Button className="ml-auto" variant="outline" onClick={reload} disabled={loading || !!busy}>
+          Refresh
+        </Button>
       </div>
 
       {/* Content - Scrollable */}
       <div className="flex-1 overflow-y-auto p-6">
+        {uncertain && (
+          <div role="alert" className="mb-4 space-y-1 rounded-lg bg-amber-50 p-4 text-sm text-amber-900">
+            <p>The wallet did not confirm submission of {formatGrains(uncertain.amount)} to</p>
+            <p className="break-all font-mono">{uncertain.address}</p>
+            <p>The payment may still appear. Check the address and amount before sending again to avoid paying twice.</p>
+          </div>
+        )}
         {failed ? (
           <div role="alert" className="space-y-4 py-12 text-center text-gray-700">
             <p>Activity is unavailable. If a payment lost its reply, check its status before sending again.</p>
@@ -223,6 +237,9 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                     )}
                   </div>
                 </div>
+                {activity.type === 'sent' && activity.address && (
+                  <p className="mt-2 break-all font-mono text-xs text-gray-700">To {activity.address}</p>
+                )}
                 {activity.confirmations === 0 && activity.type !== 'received' && (
                   <div className="mt-3 flex items-center justify-end gap-2 border-t border-gray-100 pt-3">
                     <Button
