@@ -76,7 +76,7 @@ func TestParentRemovedDuringSigning(t *testing.T) {
 	_, err = w.RemoveTransaction(parent.TxHash())
 	require.NoError(t, err)
 	_, err = w.recordTransaction(plan.authored.Tx, plan, readyAt(testBlockHeight, *testBlockHash))
-	require.ErrorContains(t, err, "no longer available")
+	require.ErrorIs(t, err, ErrReviewRequired)
 	pending, spendable := walletTxState(t, w)
 	require.Empty(t, pending)
 	require.True(t, hasOutPoint(spendable, funding))

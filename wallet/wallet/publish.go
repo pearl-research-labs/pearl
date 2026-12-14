@@ -109,7 +109,12 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, plan *paymentPlan, progress *
 	var addrs []btcutil.Address
 	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
 		ns := dbtx.ReadBucket(wtxmgrNamespaceKey)
-		if plan == nil {
+		if plan != nil {
+			// Report a stale quote before the store checks for local spend conflicts.
+			if err := w.recheckPayment(dbtx, plan, progress); err != nil {
+				return err
+			}
+		} else {
 			prior, err := w.TxStore.TxDetails(ns, &rec.Hash)
 			if err != nil {
 				return err
@@ -125,11 +130,6 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, plan *paymentPlan, progress *
 		}
 		if err := w.TxStore.CheckLocalSpend(ns, rec, plan != nil); err != nil {
 			return err
-		}
-		if plan != nil {
-			if err := w.recheckPayment(dbtx, plan, progress); err != nil {
-				return err
-			}
 		}
 		var err error
 		addrs, err = w.addRelevantTx(dbtx, rec, nil, nil)
