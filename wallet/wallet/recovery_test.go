@@ -197,3 +197,42 @@ func TestRecoveryFindsOutOfOrderReceipts(t *testing.T) {
 		require.EqualValues(t, 200_000, balance, "payments %d blocks apart", distance)
 	}
 }
+
+func TestRecoveryRewindRestoresConfirmedSpenderWatch(t *testing.T) {
+	w := testWallet(t)
+	w.recoveryWindow = 2
+	var txs [4]*wire.MsgTx
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		for i, index := range map[int]uint32{0: 0, 1: 3, 3: 2} {
+			addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: index})
+			require.NoError(t, err)
+			txs[i] = recoveryTransaction(t, addr.Address())
+			txs[i].TxIn[0].PreviousOutPoint.Index = index
+		}
+		return nil
+	}))
+	txs[2] = &wire.MsgTx{
+		TxIn:  []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Hash: txs[0].TxHash()}}},
+		TxOut: []*wire.TxOut{externalTaprootOutput(t, 99_000)},
+	}
+	start := w.SyncedTo()
+	first := start.Height + 1
+	c := &filterScriptChainClient{prev: start.Hash, tip: first + 2}
+	c.filter = func(_ int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+		for i, b := range req.Blocks {
+			tx := txs[b.Height-first]
+			if req.Matches(tx) {
+				return &chain.FilterBlocksResponse{BatchIndex: uint32(i), Block: &wire.MsgBlock{Transactions: []*wire.MsgTx{tx}}}, nil
+			}
+		}
+		return nil, nil
+	}
+	// The second sync starts with a fully spent credit. Discovering index
+	// two exposes index three and rewinds across the no-change spend.
+	for pass := 0; pass < 2; pass++ {
+		require.NoError(t, w.recovery(c, &waddrmgr.BlockStamp{Height: first}))
+		require.Equal(t, first+2, txDetails(t, w, txs[2].TxHash()).Block.Height)
+		c.tip++
+	}
+	require.NotNil(t, txDetails(t, w, txs[1].TxHash()))
+}

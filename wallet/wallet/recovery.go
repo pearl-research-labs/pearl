@@ -190,21 +190,21 @@ func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks 
 	}
 }
 
-// earlierReceipt checks only newly exposed scripts against already committed
+// replayTarget checks only newly exposed scripts against already committed
 // filters. A match requires an ordered replay from before the first receipt,
 // since its spend may have happened before this batch as well.
-func (scan *recoveryScan) earlierReceipt(w *Wallet, client chain.Interface, birthday, through int32) (int32, error) {
+func (scan *recoveryScan) replayTarget(w *Wallet, client chain.Interface, birthday, through int32) (*waddrmgr.BlockStamp, error) {
 	if len(scan.added) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	req := chain.FilterBlocksRequest{Scripts: scan.added}
 	for h := max(1, birthday); h <= through; h++ {
 		if w.ShuttingDown() {
-			return 0, ErrWalletShuttingDown
+			return nil, ErrWalletShuttingDown
 		}
 		hash, err := client.GetBlockHash(int64(h))
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		req.Blocks = append(req.Blocks, wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: h, Hash: *hash}})
 		if len(req.Blocks) < recoveryBatchSize && h < through {
@@ -212,14 +212,15 @@ func (scan *recoveryScan) earlierReceipt(w *Wallet, client chain.Interface, birt
 		}
 		match, err := client.FilterBlocks(&req)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		if match != nil {
-			return req.Blocks[match.BatchIndex].Height, nil
+			target, err := canonicalStampAt(client, req.Blocks[match.BatchIndex].Height-1)
+			return &target, err
 		}
 		req.Blocks = req.Blocks[:0]
 	}
-	return 0, nil
+	return nil, nil
 }
 
 func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrmgr.BlockStamp) error {
@@ -307,11 +308,12 @@ func (w *Wallet) recoverThrough(client chain.Interface, birthday int32, prev wad
 		if err != nil {
 			return err
 		}
-		earlier, err := scan.earlierReceipt(w, client, birthday, stamps[0].Height-1)
+		target, err := scan.replayTarget(w, client, birthday, stamps[0].Height-1)
 		if err != nil {
 			return err
 		}
-		// A reorg while fetching filters invalidates the whole batch.
+		// Validate the tip after resolving the rewind point so a reorg
+		// cannot splice an unchecked predecessor into our saved history.
 		hash, err := client.GetBlockHash(int64(stamp.Height))
 		if err != nil {
 			return err
@@ -319,21 +321,22 @@ func (w *Wallet) recoverThrough(client chain.Interface, birthday int32, prev wad
 		if *hash != stamp.Hash {
 			return fmt.Errorf("%w: recovery tip at height %d", wtxmgr.ErrBlockReplaced, stamp.Height)
 		}
-		if earlier != 0 {
-			target, err := canonicalStampAt(client, earlier-1)
-			if err != nil {
-				return err
-			}
+		if target != nil {
 			recorded, err := w.recordedBlocks()
 			if err != nil {
 				return err
 			}
-			if err = w.rewindTo(client, w.Manager.SyncedTo(), target, recorded, best); err != nil {
+			if err = w.rewindTo(client, w.Manager.SyncedTo(), *target, recorded, best); err != nil {
 				return err
 			}
-			// Keep the expanded window. No newly derived count is durable
-			// until the corresponding history has also been processed.
-			prev = target
+			// Keep the expanded scripts, but reload credits. A spend that
+			// was confirmed before this scan may now be pending again.
+			if err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+				return w.watchCredits(tx, &scan.request)
+			}); err != nil {
+				return err
+			}
+			prev = *target
 			stamps, blocks = stamps[:0], blocks[:0]
 			continue
 		}

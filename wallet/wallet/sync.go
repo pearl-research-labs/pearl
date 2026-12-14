@@ -37,11 +37,16 @@ func (w *Wallet) activeData(dbtx walletdb.ReadTx) ([]btcutil.Address, chain.Filt
 		return nil, filter, err
 	}
 
-	// Include reserved inputs so even a payment without change can be
-	// recognized when it confirms offline.
+	err = w.watchCredits(dbtx, &filter)
+	return addrs, filter, err
+}
+
+// Include reserved inputs so even a payment without change can be
+// recognized when it confirms offline.
+func (w *Wallet) watchCredits(dbtx walletdb.ReadTx, filter *chain.FilterBlocksRequest) error {
 	credits, err := w.TxStore.OutputsToWatch(dbtx.ReadBucket(wtxmgrNamespaceKey))
 	if err != nil {
-		return nil, filter, err
+		return err
 	}
 	filter.WatchedOutPoints = make(map[wire.OutPoint][]byte, len(credits))
 	for _, credit := range credits {
@@ -49,7 +54,7 @@ func (w *Wallet) activeData(dbtx walletdb.ReadTx) ([]btcutil.Address, chain.Filt
 			filter.WatchedOutPoints[credit.OutPoint] = credit.PkScript
 		}
 	}
-	return addrs, filter, nil
+	return nil
 }
 
 // syncWithChain brings the wallet up to date with the current chain server
