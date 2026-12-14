@@ -43,7 +43,10 @@ func SumOutputValues(outputs []*wire.TxOut) (btcutil.Amount, error) {
 	return totalOutput, nil
 }
 
-var ErrInsufficientFunds = errors.New("insufficient funds available to construct transaction")
+var (
+	ErrInsufficientFunds = errors.New("insufficient funds available to construct transaction")
+	ErrTxTooLarge        = errors.New("payment exceeds maximum standard transaction size")
+)
 
 // Input keeps the outpoint, previous output and its spending rules together.
 type Input struct {
@@ -142,7 +145,7 @@ func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Se
 			if change == nil {
 				break
 			}
-			return nil, errors.New("payment exceeds maximum standard transaction size")
+			return nil, ErrTxTooLarge
 		}
 		fee := txrules.FeeForSerializeSize(rate, int(vsize))
 		nextTotal := total + btcutil.Amount(input.Previous.Value)
@@ -168,7 +171,7 @@ func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Se
 			continue
 		}
 		if vsize > mempool.MaxStandardTxVsize {
-			return nil, errors.New("change exceeds maximum standard transaction size")
+			return nil, ErrTxTooLarge
 		}
 		tx.TxIn = inputs
 		base, witness, total = nextBase, nextWitness, nextTotal

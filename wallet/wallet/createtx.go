@@ -58,11 +58,21 @@ func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut, r
 		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
 		return txauthor.NewUnsignedTransaction(outputs, rate, inputs, template[:])
 	}
+	retryable := func(err error) bool {
+		return errors.Is(err, txauthor.ErrInsufficientFunds) || errors.Is(err, txauthor.ErrTxTooLarge)
+	}
 	best, err := author()
-	if len(coins) < 2 || coins[len(coins)-1].Height >= 0 || (err != nil && !errors.Is(err, txauthor.ErrInsufficientFunds)) {
+	if len(coins) < 2 || coins[len(coins)-1].Height >= 0 || (err == nil && !maximum) || (err != nil && !retryable(err)) {
 		return best, err
 	}
-	byParents := func(a, b *ownedOutput) int { return cmp.Compare(len(v.verified[a.Hash]), len(v.verified[b.Hash])) }
+	// Both count and size can exhaust the remaining package allowance.
+	sizes := make(map[chainhash.Hash]int64)
+	for id, ids := range v.verified {
+		sizes[id] = v.ancestorSize(ids)
+	}
+	byParents := func(a, b *ownedOutput) int {
+		return cmp.Or(cmp.Compare(len(v.verified[a.Hash]), len(v.verified[b.Hash])), cmp.Compare(sizes[a.Hash], sizes[b.Hash]))
+	}
 	byValue := func(a, b *ownedOutput) int { return cmp.Compare(b.Amount, a.Amount) }
 	for _, order := range []func(a, b *ownedOutput) int{byParents, byValue} {
 		if best != nil && !maximum {
@@ -74,7 +84,7 @@ func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut, r
 		slices.SortStableFunc(coins, order)
 		next, nextErr := author()
 		if nextErr != nil {
-			if errors.Is(nextErr, txauthor.ErrInsufficientFunds) {
+			if retryable(nextErr) {
 				continue
 			}
 			return nil, nextErr

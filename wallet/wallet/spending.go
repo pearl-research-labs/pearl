@@ -208,14 +208,16 @@ func mergeParents(ids, parents []chainhash.Hash) []chainhash.Hash {
 	return ids
 }
 
-func (v *spendView) fits(ids []chainhash.Hash, childSize int64) bool {
-	if len(ids)+1 > mempool.DefaultAncestorCountLimit {
-		return false
-	}
+func (v *spendView) ancestorSize(ids []chainhash.Hash) int64 {
+	var size int64
 	for _, id := range ids {
-		childSize += blockchain.GetTransactionVsize(btcutil.NewTx(v.pending[id]))
+		size += blockchain.GetTransactionVsize(btcutil.NewTx(v.pending[id]))
 	}
-	return childSize <= mempool.DefaultAncestorSizeLimit
+	return size
+}
+
+func (v *spendView) fits(ids []chainhash.Hash, childSize int64) bool {
+	return len(ids)+1 <= mempool.DefaultAncestorCountLimit && childSize+v.ancestorSize(ids) <= mempool.DefaultAncestorSizeLimit
 }
 
 func (w *Wallet) eligible(v *spendView, out *ownedOutput, minconf int32) bool {

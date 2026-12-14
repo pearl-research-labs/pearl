@@ -121,6 +121,16 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 		require.EqualValues(t, 180_000, a.TotalInput)
 		require.Len(t, v.ancestors(a.Tx.TxIn), 14)
 	}
+
+	// Three single parents, only the smaller two fit together by size.
+	for i, coin := range credits {
+		v.verified[coin.Hash] = []chainhash.Hash{coin.Hash}
+		size := []int{51_849, 50_124, 50_124}[i]
+		v.pending[coin.Hash].AddTxOut(wire.NewTxOut(1, make([]byte, size-21)))
+	}
+	selected, err := v.authorPayment(credits, []*wire.TxOut{wire.NewTxOut(0, script)}, 1000, true)
+	require.NoError(t, err)
+	require.EqualValues(t, 170_000, selected.TotalInput)
 }
 
 func TestPendingChangeRequiresRelayFee(t *testing.T) {
@@ -177,5 +187,34 @@ func TestSelectionAlternatives(t *testing.T) {
 			_, _, err = w.SendPayment([]*wire.TxOut{dest}, 0, 0, btcutil.Amount(tc.rate), &PaymentReview{Ancestors: ordinary.Ancestors, FeeLimit: ordinary.Fee})
 			require.NoError(t, err)
 		})
+	}
+}
+
+func TestSelectionBeyondConfirmedSizeLimit(t *testing.T) {
+	w := testWallet(t)
+	fundWallet(t, w, 2_010_154)
+	sendTo(t, w, 10_000, 1)
+	var v *spendView
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		v, err = w.spendView(tx, w.spendingLocks())
+		return err
+	}))
+	pending, err := w.candidates(v, 0, 0)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	// 1,738 Taproot inputs fit only without change. Another input or a
+	// change output exceeds 100,000 vB before reaching the pending coin.
+	coins := make([]*ownedOutput, 1738)
+	for i := range coins {
+		c := *pending[0]
+		c.Height, c.Hash, c.Index, c.Amount = 1, chainhash.Hash{}, uint32(i), 1000
+		coins[i] = &c
+	}
+	for _, amount := range []int64{1_999_889, 1_637_500} {
+		selected, err := v.authorPayment(append(coins, pending...), []*wire.TxOut{externalTaprootOutput(t, amount)}, 1000, false)
+		require.NoError(t, err)
+		require.Len(t, selected.Tx.TxIn, 1)
+		require.Equal(t, pending[0].OutPoint, selected.Tx.TxIn[0].PreviousOutPoint)
 	}
 }
