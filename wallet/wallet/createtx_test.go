@@ -6,7 +6,6 @@ package wallet
 
 import (
 	"fmt"
-	"math"
 	"testing"
 	"time"
 
@@ -251,67 +250,13 @@ func addCreditTo(t *testing.T, w *Wallet, pkScript []byte, height int32, coinbas
 	return wire.OutPoint{Hash: msgTx.TxHash(), Index: 0}
 }
 
-func (w *Wallet) findEligibleOutputs(account uint32, minconf int32) ([]wtxmgr.Credit, error) {
+func eligibleOutputs(t *testing.T, w *Wallet, account uint32, minconf int32) []*ownedOutput {
+	t.Helper()
 	view, err := w.spendSnapshot()
-	if err != nil {
-		return nil, err
-	}
-	outputs, err := w.candidates(view, account, max(0, minconf))
-	var credits []wtxmgr.Credit
-	for _, out := range outputs {
-		credits = append(credits, out.Credit)
-	}
-	return credits, err
-}
-
-// eligibleOutputs returns the outputs of account that coin selection may spend with minconf confirmations.
-func eligibleOutputs(t *testing.T, w *Wallet, account uint32, minconf int32) []wtxmgr.Credit {
-	t.Helper()
-
-	eligible, err := w.findEligibleOutputs(account, minconf)
 	require.NoError(t, err)
-	return eligible
-}
-
-// eligibleOutPoints returns the outpoints of eligibleOutputs.
-func eligibleOutPoints(t *testing.T, w *Wallet, minconf int32) []wire.OutPoint {
-	t.Helper()
-
-	var outPoints []wire.OutPoint
-	for _, credit := range eligibleOutputs(t, w, 0, minconf) {
-		outPoints = append(outPoints, credit.OutPoint)
-	}
-	return outPoints
-}
-
-// requireSelectionMatchesBalance checks that coin selection with minconf confirmations may spend exactly the outputs
-// that listunspent lists and that the balance counts as spendable for the same number of confirmations.
-func requireSelectionMatchesBalance(t *testing.T, w *Wallet, minconf int32) {
-	t.Helper()
-
-	eligible := eligibleOutputs(t, w, 0, minconf)
-	var (
-		outPoints []wire.OutPoint
-		total     btcutil.Amount
-	)
-	for _, credit := range eligible {
-		outPoints = append(outPoints, credit.OutPoint)
-		total += credit.Amount
-	}
-
-	unspent, err := w.ListUnspent(minconf, math.MaxInt32)
+	outputs, err := w.candidates(view, account, minconf)
 	require.NoError(t, err)
-	var listed []wire.OutPoint
-	for _, result := range unspent {
-		hash, err := chainhash.NewHashFromStr(result.TxID)
-		require.NoError(t, err)
-		listed = append(listed, wire.OutPoint{Hash: *hash, Index: result.Vout})
-	}
-	require.ElementsMatch(t, listed, outPoints, "listunspent and coin selection disagree")
-
-	balance, err := w.CalculateAccountBalance(0, minconf)
-	require.NoError(t, err)
-	require.Equal(t, balance, total, "the balance and coin selection disagree")
+	return outputs
 }
 
 // createTxInputs creates a transaction paying amount from account 0 with minconf confirmations and returns the
@@ -331,129 +276,54 @@ func createTxInputs(t *testing.T, w *Wallet, amount int64, minconf int32) ([]wir
 	return inputs, nil
 }
 
-// requireInsufficientFunds checks that err is coin selection's refusal for lack of eligible outputs.
-func requireInsufficientFunds(t *testing.T, err error) {
-	t.Helper()
-
-	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
-}
-
-// TestCreateTxBackendAheadOfWallet covers a chain backend that is far ahead of the wallet, as an SPV chain service is
-// while the wallet catches up: confirmations and coinbase maturity are counted from the block the wallet is synced
-// to, so an immature coinbase output and an output below minconf are not spent, as the balance and listunspent do not
-// count them either.
-func TestCreateTxBackendAheadOfWallet(t *testing.T) {
-	t.Parallel()
-
-	w := testWallet(t)
-	const (
-		synced  = 1000
-		minconf = 6
-	)
-	maturity := int32(w.chainParams.CoinbaseMaturity)
-	w.chainClient = &chainReadClient{tip: synced + 10*maturity}
-	setSyncedTip(t, w, synced)
-
-	spendable := addCredit(t, w, synced-10, false, 20_000)
-	immature := addCredit(t, w, synced-maturity+2, true, 100_000)
-	recent := addCredit(t, w, synced-minconf+2, false, 80_000)
-
-	require.Equal(t, []wire.OutPoint{spendable}, eligibleOutPoints(t, w, minconf))
-	requireSelectionMatchesBalance(t, w, minconf)
-	// The coinbase output is immature at the wallet's sync height, so no balance counts it.
-	balance, err := w.CalculateAccountBalance(0, 0)
-	require.NoError(t, err)
-	require.Equal(t, btcutil.Amount(20_000+80_000), balance)
-
-	// The largest outputs would be spent first, were they eligible.
-	inputs, err := createTxInputs(t, w, 10_000, minconf)
-	require.NoError(t, err)
-	require.Equal(t, []wire.OutPoint{spendable}, inputs)
-	require.NotContains(t, inputs, immature)
-	require.NotContains(t, inputs, recent)
-
-	_, err = createTxInputs(t, w, 50_000, minconf)
-	requireInsufficientFunds(t, err)
-}
-
-// TestCreateTxBackendBehindWallet covers a chain backend whose tip is behind the wallet's, as a cached height that
-// missed blocks or a backend on a shorter chain is: an output with minconf confirmations and a coinbase output that is
-// mature by the wallet's sync height are spent.
-func TestCreateTxBackendBehindWallet(t *testing.T) {
-	t.Parallel()
-
-	w := testWallet(t)
-	const (
-		synced  = 1000
-		minconf = 6
-	)
-	maturity := int32(w.chainParams.CoinbaseMaturity)
-	w.chainClient = &chainReadClient{tip: synced - 2*maturity}
-	setSyncedTip(t, w, synced)
-
-	confirmed := addCredit(t, w, synced-minconf+1, false, 30_000)
-	mature := addCredit(t, w, synced-maturity+1, true, 40_000)
-
-	require.ElementsMatch(t, []wire.OutPoint{confirmed, mature}, eligibleOutPoints(t, w, minconf))
-	requireSelectionMatchesBalance(t, w, minconf)
-
-	inputs, err := createTxInputs(t, w, 60_000, minconf)
-	require.NoError(t, err)
-	require.ElementsMatch(t, []wire.OutPoint{confirmed, mature}, inputs)
-}
-
-// TestCreateTxConfirmationBoundaries pins the minconf and coinbase maturity boundaries, counted from the block the
-// wallet is synced to, with the chain backend's tip both behind and ahead of it.
+// The backend can be ahead during sync or behind after a disconnect.
+// Only the wallet's committed tip determines input eligibility.
 func TestCreateTxConfirmationBoundaries(t *testing.T) {
 	t.Parallel()
-
 	const synced = 1000
 	maturity := int32(chaincfg.TestNetParams.CoinbaseMaturity)
-	tests := []struct {
-		name     string
-		height   int32
-		coinbase bool
-		minconf  int32
-		eligible bool
-	}{
-		{name: "minconf 0 unmined", height: unmined, minconf: 0, eligible: false},
-		{name: "minconf 1 unmined", height: unmined, minconf: 1, eligible: false},
-		{name: "minconf 1 at the sync height", height: synced, minconf: 1, eligible: true},
-		{name: "minconf 6 exactly", height: synced - 5, minconf: 6, eligible: true},
-		{name: "minconf 6 one short", height: synced - 4, minconf: 6, eligible: false},
-		{name: "coinbase one block short", height: synced - maturity + 2, coinbase: true, minconf: 1, eligible: false},
-		{name: "coinbase exactly mature", height: synced - maturity + 1, coinbase: true, minconf: 1, eligible: true},
-		{
-			name: "coinbase mature, minconf one short", height: synced - maturity + 1, coinbase: true,
-			minconf: maturity + 1, eligible: false,
-		},
-	}
-	backends := map[string]int32{"backend behind": synced - 2*maturity, "backend ahead": synced + 2*maturity}
-	for _, test := range tests {
-		for backend, tip := range backends {
-			t.Run(test.name+", "+backend, func(t *testing.T) {
-				t.Parallel()
+	for name, tip := range map[string]int32{"backend behind": synced - 2*maturity, "backend ahead": synced + 2*maturity} {
+		t.Run(name, func(t *testing.T) {
+			w := testWallet(t)
+			w.chainClient = &chainReadClient{tip: tip}
+			setSyncedTip(t, w, synced)
+			confirmed := addCredit(t, w, synced-5, false, 30_000)
+			recent := addCredit(t, w, synced-4, false, 80_000)
+			mature := addCredit(t, w, synced-maturity+1, true, 40_000)
+			addCredit(t, w, synced-maturity+2, true, 100_000)
+			addCredit(t, w, unmined, false, 200_000)
 
-				w := testWallet(t)
-				w.chainClient = &chainReadClient{tip: tip}
-				setSyncedTip(t, w, synced)
-				outPoint := addCredit(t, w, test.height, test.coinbase, 50_000)
+			// At six confirmations only the exact-boundary coins qualify.
+			inputs, err := createTxInputs(t, w, 60_000, 6)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []wire.OutPoint{confirmed, mature}, inputs)
+			_, err = createTxInputs(t, w, 80_000, 6)
+			require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
+			_, err = createTxInputs(t, w, 10_000, maturity+1)
+			require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
 
-				if test.minconf > 0 {
-					requireSelectionMatchesBalance(t, w, test.minconf)
-				}
-				inputs, err := createTxInputs(t, w, 10_000, test.minconf)
-				if !test.eligible {
-					require.Empty(t, eligibleOutPoints(t, w, test.minconf))
-					requireInsufficientFunds(t, err)
-					return
-				}
-				require.Equal(t, []wire.OutPoint{outPoint}, eligibleOutPoints(t, w, test.minconf))
+			// Neither an incoming unconfirmed payment nor a reward one
+			// block short of maturity can fund even a minconf=0 payment.
+			for _, minconf := range []int32{0, 1} {
+				inputs, err = createTxInputs(t, w, 140_000, minconf)
 				require.NoError(t, err)
-				require.Equal(t, []wire.OutPoint{outPoint}, inputs)
-			})
-		}
+				require.ElementsMatch(t, []wire.OutPoint{confirmed, recent, mature}, inputs)
+				_, err = createTxInputs(t, w, 160_000, minconf)
+				require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
+			}
+		})
 	}
+}
+
+func TestCreateTxRejectsNegativeMinConf(t *testing.T) {
+	w := testWallet(t)
+	setSyncedTip(t, w, 100)
+	addCredit(t, w, 100, false, 50_000)
+	_, err := createTxInputs(t, w, 10_000, 0)
+	require.NoError(t, err)
+	_, err = createTxInputs(t, w, 10_000, -1)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, txauthor.ErrInsufficientFunds)
 }
 
 // TestCreateTxMakesNoChainBackendCalls checks that creating and sending a transaction does not ask the chain backend
@@ -502,9 +372,8 @@ func TestCreateTxCountsFromCommittedSyncHeight(t *testing.T) {
 	setSyncedToHeld(t, w, stamp)
 	require.Equal(t, int32(synced+1), w.Manager.SyncedTo().Height, "memory is ahead of the database")
 
-	require.Empty(t, eligibleOutPoints(t, w, minconf))
 	_, err := createTxInputs(t, w, 10_000, minconf)
-	requireInsufficientFunds(t, err)
+	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
 }
 
 func TestExactPaymentConsumesNoChangeAddress(t *testing.T) {

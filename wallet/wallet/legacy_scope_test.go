@@ -169,11 +169,8 @@ func TestV115SimnetWallet(t *testing.T) {
 	// The fixture has three 2-PRL outputs with legacy Taproot commitments.
 	// Spend all three together and execute every signed input locally.
 	for _, credit := range eligibleOutputs(t, w, 0, 1) {
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(credit.PkScript, w.chainParams)
-		require.NoError(t, err)
-		require.Len(t, addrs, 1)
-		ma, err := w.taprootAddress(addrs[0])
-		require.NoError(t, err)
+		ma, ok := credit.ManagedAddress.(waddrmgr.ManagedTaprootAddress)
+		require.True(t, ok)
 		if len(ma.TapscriptRoot()) == 0 {
 			w.LockOutpoint(credit.OutPoint)
 			continue

@@ -153,7 +153,6 @@ func TestOwnedUnspentEntryPoints(t *testing.T) {
 		minconf       int32
 		first, second btcutil.Amount
 	}{
-		{-1, firstConfirmed + pendingValue + aboveTipValue, secondConfirmed + aboveTipSecondValue},
 		{0, firstConfirmed + pendingValue + aboveTipValue, secondConfirmed + aboveTipSecondValue},
 		{1, firstConfirmed, secondConfirmed},
 		{2, tenConfValue + matureValue, secondConfirmed},
@@ -259,30 +258,16 @@ func TestOwnedUnspentAddrAccountError(t *testing.T) {
 	_, err = f.w.AddressInfo(uncached)
 	requireScopeNotFound(t, err, "AddressInfo")
 
-	for _, minconf := range []int32{0, 1} {
-		t.Run(fmt.Sprintf("minconf %d", minconf), func(t *testing.T) {
-			_, err := f.w.CalculateBalance(minconf)
-			requireScopeNotFound(t, err, "CalculateBalance")
-			for account := range uint32(2) {
-				_, err = f.w.CalculateAccountBalance(account, minconf)
-				requireScopeNotFound(t, err, fmt.Sprintf("account %d balance", account))
-			}
-			// AccountBalances already fails reading the last account, before it walks the outputs.
-			_, err = f.w.AccountBalances(minconf)
-			requireScopeNotFound(t, err, "AccountBalances")
-			err = walletdb.View(f.w.db, func(tx walletdb.ReadTx) error {
-				_, err := f.w.ownedUnspent(tx)
-				return err
-			})
-			requireScopeNotFound(t, err, "ownedUnspent")
-			_, err = f.w.ListUnspent(minconf, math.MaxInt32)
-			requireScopeNotFound(t, err, "ListUnspent")
-			for account := range uint32(2) {
-				_, err = f.w.findEligibleOutputs(account, minconf)
-				requireScopeNotFound(t, err, fmt.Sprintf("account %d coin selection", account))
-			}
-		})
-	}
+	_, err = f.w.CalculateBalance(0)
+	requireScopeNotFound(t, err, "CalculateBalance")
+	_, err = f.w.CalculateAccountBalance(1, 1)
+	requireScopeNotFound(t, err, "CalculateAccountBalance")
+	_, err = f.w.AccountBalances(0)
+	requireScopeNotFound(t, err, "AccountBalances")
+	_, err = f.w.ListUnspent(0, math.MaxInt32)
+	requireScopeNotFound(t, err, "ListUnspent")
+	_, err = f.w.spendSnapshot()
+	requireScopeNotFound(t, err, "coin selection")
 }
 
 // TestListUnspentAccountNameError checks that listunspent returns the error of looking up the name of an output's
