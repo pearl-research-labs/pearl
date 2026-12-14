@@ -478,7 +478,7 @@ func TestWorkManagerWorkRankingScheduling(t *testing.T) {
 func TestWorkManagerTimeoutWithoutResponses(t *testing.T) {
 	for _, count := range []int{0, 1} {
 		wm, workers := startWorkManager(t, count)
-		defer wm.Stop()
+		t.Cleanup(func() { require.NoError(t, wm.Stop()) })
 		result := wm.Query([]*Request{{}, {}}, Timeout(100*time.Millisecond))
 		var active *queryJob
 		if count > 0 {

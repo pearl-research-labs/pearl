@@ -76,7 +76,7 @@ func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 
 			hash, err := nc.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
 			assert.Nil(t, hash)
-			assert.EqualError(t, err, tt.wantMsg)
+			require.EqualError(t, err, tt.wantMsg)
 			if tt.wantErr == nil {
 				assert.Same(t, tt.verdict, err)
 				return

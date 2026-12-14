@@ -9,7 +9,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -158,7 +157,7 @@ func TestInterruptDuringStartUpEndsProcess(t *testing.T) {
 	}
 	err := cmd.Wait()
 	var exitErr *exec.ExitError
-	require.True(t, errors.As(err, &exitErr), "the child must not exit normally: %v", err)
+	require.ErrorAs(t, err, &exitErr, "the child must exit on SIGINT")
 	status, ok := exitErr.Sys().(syscall.WaitStatus)
 	require.True(t, ok)
 	require.True(t, status.Signaled(), "the child must end by a signal, not with status %d", status.ExitStatus())

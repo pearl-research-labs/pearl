@@ -16,7 +16,6 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -145,7 +144,7 @@ func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 		require.True(t, ma.Used(ns))
 		return nil
 	})
-	assert.NoError(t, err, "the running wallet does not know the found address")
+	require.NoError(t, err, "the running wallet does not know the found address")
 
 	// A manager opened from the database knows every address up to the found one.
 	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {

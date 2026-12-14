@@ -189,7 +189,7 @@ func TestRestoreAccountCount(t *testing.T) {
 	loader := wallet.NewLoader(activeNet.Params, networkDir(cfg.AppDataDir.Value, activeNet.Params), time.Second)
 	w, err := loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase))
 	require.NoError(t, err)
-	defer loader.UnloadWallet()
+	defer func() { require.NoError(t, loader.UnloadWallet()) }()
 	id, err := w.AccountNumber("account-1")
 	require.NoError(t, err)
 	require.Equal(t, uint32(1), id)

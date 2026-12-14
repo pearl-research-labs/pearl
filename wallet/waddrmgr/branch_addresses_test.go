@@ -782,7 +782,7 @@ func TestRecoveryBranchCountsUseReaderSnapshot(t *testing.T) {
 	e := newBranchTestEnv(t, true)
 	e.growDB()
 	tx, before := e.beginRead()
-	defer tx.Rollback()
+	defer func() { require.NoError(t, tx.Rollback()) }()
 	require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
 		if _, err := e.next(ns, false, 1); err != nil {
 			return err

@@ -10,6 +10,7 @@ import (
 
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestManagerError(t *testing.T) {
@@ -19,7 +20,7 @@ func TestManagerError(t *testing.T) {
 		Description: "saving account",
 		Err:         cause,
 	}
-	assert.ErrorIs(t, err, cause)
+	require.ErrorIs(t, err, cause)
 	assert.True(t, waddrmgr.IsError(err, waddrmgr.ErrDatabase))
 	assert.False(t, waddrmgr.IsError(err, waddrmgr.ErrCrypto))
 	assert.False(t, waddrmgr.IsError(cause, waddrmgr.ErrDatabase))

@@ -84,7 +84,7 @@ func TestManualTransactions(t *testing.T) {
 	ns := []byte("wallet")
 	tx, err := db.BeginReadWriteTx()
 	require.NoError(t, err)
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }() // Release the writer if an assertion stops the test early.
 	_, err = tx.CreateTopLevelBucket(ns)
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
@@ -92,7 +92,7 @@ func TestManualTransactions(t *testing.T) {
 
 	remove, err := db.BeginReadWriteTx()
 	require.NoError(t, err)
-	defer remove.Rollback()
+	defer func() { _ = remove.Rollback() }() // Release the writer if an assertion stops the test early.
 	require.NoError(t, remove.DeleteTopLevelBucket(ns))
 	require.Nil(t, remove.ReadWriteBucket(ns))
 	require.NoError(t, remove.Rollback())
@@ -100,7 +100,7 @@ func TestManualTransactions(t *testing.T) {
 
 	read, err := db.BeginReadTx()
 	require.NoError(t, err)
-	defer read.Rollback()
+	defer func() { require.NoError(t, read.Rollback()) }()
 	require.NotNil(t, read.ReadBucket(ns))
 }
 
