@@ -338,6 +338,9 @@ func (s *ChainService) queryAllPeers(
 				select {
 				case <-queryQuit:
 					return
+				case <-s.networkDone:
+					// Stop joins the block manager before closing s.quit.
+					return
 				case <-s.quit:
 					return
 				case <-peerQuit:

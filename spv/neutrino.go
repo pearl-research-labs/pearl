@@ -668,7 +668,8 @@ type ChainService struct { // nolint:maligned
 	userAgentName    string
 	userAgentVersion string
 
-	cancelDials    context.CancelFunc
+	cancelNetwork  context.CancelFunc
+	networkDone    <-chan struct{}
 	nameResolver   func(string) ([]net.IP, error)
 	exclusive      bool
 	incompatible   atomic.Bool
@@ -702,18 +703,18 @@ func NewChainService(cfg Config) (*ChainService, error) {
 
 	// Stop must interrupt DNS and TCP connection attempts even when a
 	// configured hostname resolves to several unreachable addresses.
-	dialCtx, cancelDials := context.WithCancel(context.Background())
+	networkCtx, cancelNetwork := context.WithCancel(context.Background())
 	dialer := cfg.Dialer
 	if dialer == nil {
 		d := net.Dialer{Timeout: 15 * time.Second}
 		dialer = func(addr net.Addr) (net.Conn, error) {
-			return d.DialContext(dialCtx, addr.Network(), addr.String())
+			return d.DialContext(networkCtx, addr.Network(), addr.String())
 		}
 	}
 	nameResolver := cfg.NameResolver
 	if nameResolver == nil {
 		nameResolver = func(host string) ([]net.IP, error) {
-			return net.DefaultResolver.LookupIP(dialCtx, "ip", host)
+			return net.DefaultResolver.LookupIP(networkCtx, "ip", host)
 		}
 	}
 	amgr := addrmgr.New(cfg.DataDir, nameResolver)
@@ -732,7 +733,8 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		userAgentName:     UserAgentName,
 		userAgentVersion:  UserAgentVersion,
 		nameResolver:      nameResolver,
-		cancelDials:       cancelDials,
+		cancelNetwork:     cancelNetwork,
+		networkDone:       networkCtx.Done(),
 		exclusive:         len(cfg.ConnectPeers) != 0,
 		persistToDisk:     cfg.PersistToDisk,
 		broadcastTimeout:  cfg.BroadcastTimeout,
@@ -906,7 +908,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		Dial: func(addr net.Addr) (net.Conn, error) {
 			endpoint, configured := addr.(peerEndpoint)
 			if configured {
-				return endpoint.dial(dialCtx, nameResolver, dialer)
+				return endpoint.dial(networkCtx, nameResolver, dialer)
 			}
 			if s.exclusive {
 				return nil, errors.New("unconfigured peer in exclusive mode")
@@ -1663,7 +1665,7 @@ func (s *ChainService) Stop() error {
 	}
 
 	var returnErr error
-	s.cancelDials()
+	s.cancelNetwork()
 	s.connManager.Stop()
 	if err := s.utxoScanner.Stop(); err != nil {
 		log.Errorf("error stopping utxo scanner: %v", err)

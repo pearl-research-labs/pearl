@@ -301,3 +301,24 @@ func TestSendTransactionOmitsBlocksOnlyPeers(t *testing.T) {
 	require.Zero(t, peers[0].txSent.Load())
 	require.Equal(t, int32(1), peers[1].txSent.Load())
 }
+
+func TestInFlightQueryStopsBeforePeerShutdown(t *testing.T) {
+	done := make(chan struct{})
+	service := &ChainService{query: make(chan interface{}), quit: make(chan struct{}), networkDone: done}
+	defer close(service.quit)
+	p := newBroadcastTestPeer(t, service, broadcastPeerBehavior{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		service.queryAllPeers(newTransactionInv(wire.NewMsgTx(wire.TxVersion)), func(*ServerPeer, wire.Message, chan<- struct{}, chan<- struct{}) {}, Timeout(time.Minute))
+	}()
+	req := (<-service.query).(getPeersMsg)
+	req.reply <- []*ServerPeer{p.server}
+	require.Eventually(t, func() bool { return p.announced.Load() == 1 }, 2*time.Second, 10*time.Millisecond)
+	close(done)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("pending query delayed shutdown")
+	}
+}
