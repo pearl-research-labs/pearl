@@ -20,14 +20,18 @@ import (
 )
 
 // SendOutputs retains the traditional result for independent payments.
-func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int32, rate btcutil.Amount) (*wire.MsgTx, error) {
+func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
+	rate btcutil.Amount) (*wire.MsgTx, error) {
+
 	tx, _, err := w.SendPayment(outputs, account, minconf, rate, nil)
 	return tx, err
 }
 
 // SendPayment records one reviewed payment before its only announcement.
 // Once recorded, an uncertain relay is a warning, never a send failure.
-func (w *Wallet) SendPayment(outputs []*wire.TxOut, account uint32, minconf int32, rate btcutil.Amount, review *PaymentReview) (*wire.MsgTx, string, error) {
+func (w *Wallet) SendPayment(outputs []*wire.TxOut, account uint32, minconf int32,
+	rate btcutil.Amount, review *PaymentReview) (*wire.MsgTx, string, error) {
+
 	if len(outputs) == 0 {
 		return nil, "", txauthor.ErrNoOutputs
 	}
@@ -91,7 +95,9 @@ func (w *Wallet) PublishTransaction(tx *wire.MsgTx) error {
 
 // recordTransaction stores a local payment. Unlike a transaction received
 // from the backend, a local proposal cannot replace another pending spend.
-func (w *Wallet) recordTransaction(tx *wire.MsgTx, plan *paymentPlan, progress *chain.SyncProgress) ([]btcutil.Address, error) {
+func (w *Wallet) recordTransaction(tx *wire.MsgTx, plan *paymentPlan,
+	progress *chain.SyncProgress) ([]btcutil.Address, error) {
+
 	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
 	if err != nil {
 		return nil, err

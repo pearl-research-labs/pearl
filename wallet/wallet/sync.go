@@ -231,7 +231,9 @@ func (w *Wallet) recordedBlocks() ([]wtxmgr.Block, error) {
 	return blocks, err
 }
 
-func (w *Wallet) rewindTo(chainClient chainConn, syncedTo, target waddrmgr.BlockStamp, blocks []wtxmgr.Block, bestHeight int32) error {
+func (w *Wallet) rewindTo(chainClient chainConn, syncedTo, target waddrmgr.BlockStamp,
+	blocks []wtxmgr.Block, bestHeight int32) error {
+
 	// Repair can rewind below a reward that is still canonical. Replaying
 	// that reward must not discard its signed spenders. Resolve these hashes
 	// before opening the write transaction, only when a rewind is needed.
@@ -308,7 +310,9 @@ func nextBlock(client chainConn, prev waddrmgr.BlockStamp) (waddrmgr.BlockStamp,
 		return waddrmgr.BlockStamp{}, err
 	}
 	if header.PrevBlock != prev.Hash {
-		return waddrmgr.BlockStamp{}, fmt.Errorf("%w: block %d does not extend %v", wtxmgr.ErrBlockReplaced, height, prev.Hash)
+		return waddrmgr.BlockStamp{}, fmt.Errorf(
+			"%w: block %d does not extend %v", wtxmgr.ErrBlockReplaced, height, prev.Hash,
+		)
 	}
 	return waddrmgr.BlockStamp{Height: height, Hash: *hash, Timestamp: header.Timestamp}, nil
 }

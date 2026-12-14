@@ -417,7 +417,9 @@ func Create(db walletdb.DB, pubPass, privPass []byte,
 	return createWalletDB(db, pubPass, privPass, rootKey, params, birthday, 1)
 }
 
-func createWalletDB(db walletdb.DB, pubPass, privPass []byte, rootKey *hdkeychain.ExtendedKey, params *chaincfg.Params, birthday time.Time, count uint32) error {
+func createWalletDB(db walletdb.DB, pubPass, privPass []byte, rootKey *hdkeychain.ExtendedKey,
+	params *chaincfg.Params, birthday time.Time, count uint32) error {
+
 	// If no root key was provided, we create one now from a random seed.
 	if rootKey == nil {
 		hdSeed, err := hdkeychain.GenerateSeed(

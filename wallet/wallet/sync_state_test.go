@@ -198,7 +198,11 @@ func TestReplacedBlockTransactionResyncs(t *testing.T) {
 	// The rescan reports a transaction of the chain's block at that height.
 	found := newRecord(8)
 	block := &wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: stamp.Hash, Height: height}, Time: stamp.Timestamp}
-	c.notify(t, chain.FilteredBlockConnected{PrevHash: rescanTestHash(params, height-1), RelevantTxs: []*wtxmgr.TxRecord{found}, Block: block})
+	c.notify(t, chain.FilteredBlockConnected{
+		PrevHash:    rescanTestHash(params, height-1),
+		RelevantTxs: []*wtxmgr.TxRecord{found},
+		Block:       block,
+	})
 
 	// The wallet syncs again by itself and waits in its second rescan request, the replaced block rolled back.
 	rescan := receive(t, c.rescans, "the second rescan request")
@@ -208,7 +212,11 @@ func TestReplacedBlockTransactionResyncs(t *testing.T) {
 	c.rescanResults <- nil
 
 	// The second rescan reports the transaction again, and it is recorded in its block.
-	c.notify(t, chain.FilteredBlockConnected{PrevHash: rescanTestHash(params, height-1), RelevantTxs: []*wtxmgr.TxRecord{found}, Block: block})
+	c.notify(t, chain.FilteredBlockConnected{
+		PrevHash:    rescanTestHash(params, height-1),
+		RelevantTxs: []*wtxmgr.TxRecord{found},
+		Block:       block,
+	})
 	c.barrier(t)
 	require.Equal(t, block.Block, txDetails(t, w.Wallet, found.Hash).Block.Block)
 }

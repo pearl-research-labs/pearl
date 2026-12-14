@@ -87,5 +87,13 @@ func (m *mockChainClient) SyncProgress() (*chain.SyncProgress, error) {
 }
 
 func readyAt(height int32, hash chainhash.Hash) *chain.SyncProgress {
-	return &chain.SyncProgress{HeaderHeight: height, FilterHeaderHeight: height, BestPeerHeight: height, TipHash: hash, Connections: 1, RelayPeers: 1, Current: true}
+	return &chain.SyncProgress{
+		HeaderHeight:       height,
+		FilterHeaderHeight: height,
+		BestPeerHeight:     height,
+		TipHash:            hash,
+		Connections:        1,
+		RelayPeers:         1,
+		Current:            true,
+	}
 }

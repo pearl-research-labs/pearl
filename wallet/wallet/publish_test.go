@@ -169,7 +169,8 @@ func sendTo(t *testing.T, w *Wallet, value int64, minconf int32) *wire.MsgTx {
 	out := externalTaprootOutput(t, value)
 	quote, err := w.QuotePayment(out, 0, minconf, 1000, false)
 	require.NoError(t, err)
-	tx, _, err := w.SendPayment([]*wire.TxOut{out}, 0, minconf, 1000, &PaymentReview{FeeLimit: quote.Fee, Ancestors: quote.Ancestors})
+	review := &PaymentReview{FeeLimit: quote.Fee, Ancestors: quote.Ancestors}
+	tx, _, err := w.SendPayment([]*wire.TxOut{out}, 0, minconf, 1000, review)
 	require.NoError(t, err)
 	return tx
 }

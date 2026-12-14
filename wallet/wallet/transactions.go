@@ -187,7 +187,9 @@ func addressAccount(addrMgr *waddrmgr.Manager, ns walletdb.ReadBucket, addr btcu
 // ListSinceBlock returns transactions after the supplied block and the
 // continuation hash at the requested depth. Verify both cursor hashes in
 // the view that lists the transactions, even on a same-height reorg.
-func (w *Wallet) ListSinceBlock(after *chainhash.Hash, target int64) ([]btcjson.ListTransactionsResult, chainhash.Hash, error) {
+func (w *Wallet) ListSinceBlock(after *chainhash.Hash, target int64) (
+	[]btcjson.ListTransactionsResult, chainhash.Hash, error) {
+
 	var cursor chainhash.Hash
 	var start int32
 	if target < 1 {
@@ -249,7 +251,8 @@ func (w *Wallet) ListSinceBlock(after *chainhash.Hash, target int64) ([]btcjson.
 			}
 			lookupCursor = cursor == (chainhash.Hash{})
 		}
-		return w.TxStore.RangeTransactions(tx.ReadBucket(wtxmgrNamespaceKey), start, -1, func(details []wtxmgr.TxDetails) (bool, error) {
+		txNS := tx.ReadBucket(wtxmgrNamespaceKey)
+		return w.TxStore.RangeTransactions(txNS, start, -1, func(details []wtxmgr.TxDetails) (bool, error) {
 			for i := range details {
 				entries = append(entries, transactionEntries(tx, &details[i], w.Manager, tip.Height, w.chainParams)...)
 			}

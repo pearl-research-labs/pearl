@@ -101,7 +101,10 @@ func (w *Wallet) taprootAddress(addr btcutil.Address) (waddrmgr.ManagedTaprootAd
 	}
 	tr, ok := ma.(waddrmgr.ManagedTaprootAddress)
 	if !ok {
-		return nil, waddrmgr.ManagerError{ErrorCode: waddrmgr.ErrUnsupportedAddressType, Description: "expected a Taproot address"}
+		return nil, waddrmgr.ManagerError{
+			ErrorCode:   waddrmgr.ErrUnsupportedAddressType,
+			Description: "expected a Taproot address",
+		}
 	}
 	return tr, nil
 }

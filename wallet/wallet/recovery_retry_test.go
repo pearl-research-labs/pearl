@@ -102,7 +102,9 @@ func TestRecoveryRetryAfterFailedBatch(t *testing.T) {
 	var foundAddr waddrmgr.ManagedAddress
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		var err error
-		foundAddr, err = scopedMgr.DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: foundIndex})
+		foundAddr, err = scopedMgr.DeriveFromKeyPath(
+			tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: foundIndex},
+		)
 		return err
 	})
 	require.NoError(t, err)

@@ -39,13 +39,17 @@ func TestPendingChangeRequiresVerifiedAncestry(t *testing.T) {
 	require.Equal(t, child, coins[0].OutPoint.Hash)
 	require.Empty(t, eligibleOutputs(t, w, 0, 1))
 	for name, change := range map[string]func(*spendView){
-		"valid":                   func(*spendView) {},
-		"bad signature":           func(v *spendView) { v.pending[parent].TxIn[0].SetWitness(wire.TxWitness{make([]byte, 64)}) },
+		"valid": func(*spendView) {},
+		"bad signature": func(v *spendView) {
+			v.pending[parent].TxIn[0].SetWitness(wire.TxWitness{make([]byte, 64)})
+		},
 		"missing payment":         func(v *spendView) { delete(v.pending, parent) },
 		"missing previous output": func(v *spendView) { delete(v.outputs, pc.funding) },
 		"unreserved":              func(v *spendView) { delete(v.reserved, pc.funding) },
-		"conflict":                func(v *spendView) { v.reserved[pc.funding] = append(v.reserved[pc.funding], child) },
-		"submitting":              func(v *spendView) { v.submitting = map[chainhash.Hash]bool{parent: true} },
+		"conflict": func(v *spendView) {
+			v.reserved[pc.funding] = append(v.reserved[pc.funding], child)
+		},
+		"submitting": func(v *spendView) { v.submitting = map[chainhash.Hash]bool{parent: true} },
 		"confirmed while submitting": func(v *spendView) {
 			out := v.outputs[coins[0].OutPoint]
 			out.Height, out.Confs = v.tip.Height, 1
@@ -120,7 +124,8 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 	require.False(t, v.fits(atLimit, remaining+1))
 
 	inputs := v.inputCandidates(credits)
-	ordinary, err := txauthor.NewUnsignedTransaction([]*wire.TxOut{wire.NewTxOut(150_000, script)}, 1000, inputs, script)
+	outputs := []*wire.TxOut{wire.NewTxOut(150_000, script)}
+	ordinary, err := txauthor.NewUnsignedTransaction(outputs, 1000, inputs, script)
 	require.NoError(t, err)
 	maximum, err := txauthor.NewMaxTransaction(script, 1000, inputs)
 	require.NoError(t, err)
@@ -134,7 +139,8 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 	mixed := []*ownedOutput{coin(13, 100_000), coin(12, 90_000), coin(12, 80_000), coin(12, 10_000)}
 	v.pending[mixed[1].Hash].AddTxOut(wire.NewTxOut(1, script))
 	for _, amount := range []int64{0, 150_000} {
-		selected, err := v.authorPayment(slices.Clone(mixed), []*wire.TxOut{wire.NewTxOut(amount, script)}, 1000, amount == 0)
+		outputs := []*wire.TxOut{wire.NewTxOut(amount, script)}
+		selected, err := v.authorPayment(slices.Clone(mixed), outputs, 1000, amount == 0)
 		require.NoError(t, err)
 		require.EqualValues(t, 170_000, selected.TotalInput)
 	}
@@ -201,7 +207,8 @@ func TestSelectionAlternatives(t *testing.T) {
 			ordinary, err := w.QuotePayment(dest, 0, 0, btcutil.Amount(tc.rate), false)
 			require.NoError(t, err)
 			require.Equal(t, maximum.Ancestors, ordinary.Ancestors)
-			_, _, err = w.SendPayment([]*wire.TxOut{dest}, 0, 0, btcutil.Amount(tc.rate), &PaymentReview{Ancestors: ordinary.Ancestors, FeeLimit: ordinary.Fee})
+			review := &PaymentReview{Ancestors: ordinary.Ancestors, FeeLimit: ordinary.Fee}
+			_, _, err = w.SendPayment([]*wire.TxOut{dest}, 0, 0, btcutil.Amount(tc.rate), review)
 			require.NoError(t, err)
 		})
 	}
@@ -225,7 +232,8 @@ func TestSelectionBeyondConfirmedSizeLimit(t *testing.T) {
 		coins[i] = &c
 	}
 	for _, amount := range []int64{1_999_889, 1_637_500} {
-		selected, err := v.authorPayment(append(coins, pending...), []*wire.TxOut{externalTaprootOutput(t, amount)}, 1000, false)
+		outputs := []*wire.TxOut{externalTaprootOutput(t, amount)}
+		selected, err := v.authorPayment(append(coins, pending...), outputs, 1000, false)
 		require.NoError(t, err)
 		require.Len(t, selected.Tx.TxIn, 1)
 		if selected.ChangeIndex < 0 {

@@ -167,7 +167,10 @@ func TestRecoveryBranchChange(t *testing.T) {
 	require.NoError(t, err)
 	pk, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)
-	payment := &wire.MsgTx{TxIn: []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Index: 7}}}, TxOut: []*wire.TxOut{wire.NewTxOut(100000, pk)}}
+	payment := &wire.MsgTx{
+		TxIn:  []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Index: 7}}},
+		TxOut: []*wire.TxOut{wire.NewTxOut(100000, pk)},
+	}
 	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight)
 	setBirthdayBlock(t, w)
 	c := &changingTipClient{staleTipChainClient{tip: forkHeight + 1, payment: payment}, true}
@@ -200,7 +203,9 @@ func TestRecoveryWaitsForPeer(t *testing.T) {
 	setBirthdayBlock(t, w)
 	var payment *wire.MsgTx
 	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		a, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{})
+		a, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(
+			tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{},
+		)
 		require.NoError(t, err)
 		payment = recoveryTransaction(t, a.Address())
 		return nil

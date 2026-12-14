@@ -112,7 +112,9 @@ func NewMaxTransaction(script []byte, rate btcutil.Amount, candidates iter.Seq[I
 }
 
 // A nil change template means to maximize the single recipient output.
-func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Seq[Input], change []byte) (*AuthoredTx, error) {
+func selectInputs(outputs []*wire.TxOut,
+	rate btcutil.Amount, candidates iter.Seq[Input], change []byte) (*AuthoredTx, error) {
+
 	if len(outputs) == 0 {
 		return nil, ErrNoOutputs
 	}

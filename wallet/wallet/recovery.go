@@ -60,7 +60,12 @@ func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 			}
 			for branch, count := range []uint32{props.ExternalKeyCount, props.InternalKeyCount} {
 				scan.branches = append(scan.branches, &recoveryBranch{
-					manager: manager, account: account, branch: uint32(branch), stored: count, next: count, horizon: count,
+					manager: manager,
+					account: account,
+					branch:  uint32(branch),
+					stored:  count,
+					next:    count,
+					horizon: count,
 				})
 			}
 			return nil
@@ -141,7 +146,9 @@ type recoveredTx struct {
 
 // filterBatch performs all network reads outside the wallet's write
 // transaction. The scan is discarded on any failure and rebuilt on retry.
-func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
+func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface,
+	blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
+
 	scan.added = make(map[string]struct{})
 	if len(blocks) == 0 {
 		return nil, nil
@@ -225,7 +232,9 @@ func (scan *recoveryScan) prepareHistoryCheck(w *Wallet, first int32) error {
 
 // replayTarget finds the first receipt exposed in already committed blocks.
 // Its spend may also precede the current batch, so replay in order.
-func (scan *recoveryScan) replayTarget(w *Wallet, client chain.Interface, birthday, through int32) (*waddrmgr.BlockStamp, error) {
+func (scan *recoveryScan) replayTarget(w *Wallet, client chain.Interface,
+	birthday, through int32) (*waddrmgr.BlockStamp, error) {
+
 	first := max(1, birthday)
 	if len(scan.added) == 0 || through < first {
 		return nil, nil

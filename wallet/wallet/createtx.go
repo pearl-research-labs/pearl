@@ -49,7 +49,9 @@ func (v *spendView) inputCandidates(credits []*ownedOutput) iter.Seq[txauthor.In
 // authorPayment tries confirmed funds first. With pending change, try
 // bounded alternatives for package and fee constraints. These attempts
 // only build unsigned transactions, never retry signing or publication.
-func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut, rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
+func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut,
+	rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
+
 	author := func() (*txauthor.AuthoredTx, error) {
 		inputs := v.inputCandidates(coins)
 		if maximum {
@@ -62,7 +64,10 @@ func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut, r
 		return errors.Is(err, txauthor.ErrInsufficientFunds) || errors.Is(err, txauthor.ErrTxTooLarge)
 	}
 	best, err := author()
-	if len(coins) < 2 || coins[len(coins)-1].Height >= 0 || (err == nil && !maximum) || (err != nil && !retryable(err)) {
+	if len(coins) < 2 ||
+		coins[len(coins)-1].Height >= 0 ||
+		(err == nil && !maximum) ||
+		(err != nil && !retryable(err)) {
 		return best, err
 	}
 	// Try the most valuable coins at each depth before preferring
@@ -119,7 +124,9 @@ type paymentPlan struct {
 }
 
 // QuotePayment accepts one output. For Max only its script is used.
-func (w *Wallet) QuotePayment(output *wire.TxOut, account uint32, minconf int32, rate btcutil.Amount, maximum bool) (*PaymentQuote, error) {
+func (w *Wallet) QuotePayment(output *wire.TxOut, account uint32, minconf int32,
+	rate btcutil.Amount, maximum bool) (*PaymentQuote, error) {
+
 	plan, err := w.planPayment([]*wire.TxOut{output}, account, minconf, rate, maximum)
 	if err != nil {
 		return nil, err
@@ -127,7 +134,9 @@ func (w *Wallet) QuotePayment(output *wire.TxOut, account uint32, minconf int32,
 	return &plan.PaymentQuote, nil
 }
 
-func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int32, rate btcutil.Amount, maximum bool) (*paymentPlan, error) {
+func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int32,
+	rate btcutil.Amount, maximum bool) (*paymentPlan, error) {
+
 	if len(outputs) == 0 {
 		return nil, txauthor.ErrNoOutputs
 	}

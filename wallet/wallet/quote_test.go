@@ -78,7 +78,11 @@ func TestPaymentRequiresReviewedParents(t *testing.T) {
 		sent = append(sent, tx.TxHash())
 		return chain.ErrTxNotRelayed
 	}
-	for _, review := range []*PaymentReview{nil, {FeeLimit: q.Fee, Ancestors: q.Ancestors[:1]}, {FeeLimit: q.Fee - 1, Ancestors: q.Ancestors}} {
+	for _, review := range []*PaymentReview{
+		nil,
+		{FeeLimit: q.Fee, Ancestors: q.Ancestors[:1]},
+		{FeeLimit: q.Fee - 1, Ancestors: q.Ancestors},
+	} {
 		_, _, err = w.SendPayment(outputs, 0, 0, 1000, review)
 		require.ErrorIs(t, err, ErrReviewRequired)
 	}

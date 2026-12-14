@@ -175,9 +175,7 @@ func (c *chainReadClient) GetBlockHeight(*chainhash.Hash) (int32, error) {
 }
 
 func (c *chainReadClient) SyncProgress() (*chain.SyncProgress, error) {
-	return &chain.SyncProgress{
-		HeaderHeight: c.tip, FilterHeaderHeight: c.tip, BestPeerHeight: c.tip, Connections: 1, RelayPeers: 1, Current: true, TipHash: blockHashAt(c.tip),
-	}, nil
+	return readyAt(c.tip, blockHashAt(c.tip)), nil
 }
 
 // blockHashAt returns the hash the tests give the block at height.
@@ -282,7 +280,10 @@ func TestCreateTxConfirmationBoundaries(t *testing.T) {
 	t.Parallel()
 	const synced = 1000
 	maturity := int32(chaincfg.TestNetParams.CoinbaseMaturity)
-	for name, tip := range map[string]int32{"backend behind": synced - 2*maturity, "backend ahead": synced + 2*maturity} {
+	for name, tip := range map[string]int32{
+		"backend behind": synced - 2*maturity,
+		"backend ahead":  synced + 2*maturity,
+	} {
 		t.Run(name, func(t *testing.T) {
 			w := testWallet(t)
 			w.chainClient = &chainReadClient{tip: tip}
@@ -389,7 +390,9 @@ func TestExactPaymentConsumesNoChangeAddress(t *testing.T) {
 }
 
 // createTx prepares a signed proposal without submitting it to a peer.
-func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32, rate btcutil.Amount) (*txauthor.AuthoredTx, error) {
+func (w *Wallet) createTx(outputs []*wire.TxOut, account uint32, minconf int32,
+	rate btcutil.Amount) (*txauthor.AuthoredTx, error) {
+
 	var tx *txauthor.AuthoredTx
 	err := w.withUnlocked(func() error {
 		plan, err := w.planPayment(outputs, account, minconf, rate, false)

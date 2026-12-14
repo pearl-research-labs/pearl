@@ -344,7 +344,10 @@ func (w *Wallet) BalanceSnapshot(account *uint32, minconf int32) (*btcjson.GetBa
 	if err != nil {
 		return nil, err
 	}
-	result := &btcjson.GetBalanceSnapshotResult{BlockHash: v.tip.Hash.String(), Status: *syncStatus(progress, v.tip, w.ChainSynced())}
+	result := &btcjson.GetBalanceSnapshotResult{
+		BlockHash: v.tip.Hash.String(),
+		Status:    *syncStatus(progress, v.tip, w.ChainSynced()),
+	}
 	for op, out := range v.outputs {
 		if account != nil && out.InternalAccount() != *account {
 			continue

@@ -43,7 +43,9 @@ func TestRecoveryAcrossAccountsAndWindow(t *testing.T) {
 	txs := []*wire.MsgTx{recoveryTransaction(t, a)}
 	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		for _, i := range []uint32{5, 3, 2, 0} {
-			addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: i})
+			addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(
+				tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: i},
+			)
 			require.NoError(t, err)
 			txs = append(txs, recoveryTransaction(t, addr.Address()))
 		}
@@ -132,7 +134,9 @@ func TestRecoveryTracksSpendsBeforeLookaheadExpands(t *testing.T) {
 	var scripts [5][]byte
 	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		for i := range scripts {
-			ma, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: uint32(i)})
+			ma, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(
+				tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: uint32(i)},
+			)
 			require.NoError(t, err)
 			scripts[i], err = txscript.PayToAddrScript(ma.Address())
 			require.NoError(t, err)
@@ -144,7 +148,10 @@ func TestRecoveryTracksSpendsBeforeLookaheadExpands(t *testing.T) {
 			TxOut: []*wire.TxOut{wire.NewTxOut(100_000, scripts[i]), wire.NewTxOut(50_000, scripts[j])}}
 	}
 	first := pay(0, 3)
-	spend := &wire.MsgTx{TxIn: []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Hash: first.TxHash(), Index: 1}}}, TxOut: []*wire.TxOut{externalTaprootOutput(t, 49_000)}}
+	spend := &wire.MsgTx{
+		TxIn:  []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Hash: first.TxHash(), Index: 1}}},
+		TxOut: []*wire.TxOut{externalTaprootOutput(t, 49_000)},
+	}
 	txs := []*wire.MsgTx{first, spend, pay(2, 4)}
 	start := w.SyncedTo()
 	c := &filterScriptChainClient{prev: start.Hash, tip: start.Height + 3}
@@ -152,7 +159,10 @@ func TestRecoveryTracksSpendsBeforeLookaheadExpands(t *testing.T) {
 		for i, block := range req.Blocks {
 			tx := txs[block.Height-start.Height-1]
 			if req.Matches(tx) {
-				return &chain.FilterBlocksResponse{BatchIndex: uint32(i), Block: &wire.MsgBlock{Transactions: []*wire.MsgTx{tx}}}, nil
+				return &chain.FilterBlocksResponse{
+					BatchIndex: uint32(i),
+					Block:      &wire.MsgBlock{Transactions: []*wire.MsgTx{tx}},
+				}, nil
 			}
 		}
 		return nil, nil
@@ -181,7 +191,9 @@ func TestRecoveryFindsOutOfOrderReceipts(t *testing.T) {
 		var payments [2]*wire.MsgTx
 		require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 			for i, index := range []uint32{tc.index, 1} {
-				addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: index})
+				addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(
+					tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: index},
+				)
 				require.NoError(t, err)
 				payments[i] = recoveryTransaction(t, addr.Address())
 				payments[i].TxIn[0].PreviousOutPoint.Index = index
@@ -195,7 +207,10 @@ func TestRecoveryFindsOutOfOrderReceipts(t *testing.T) {
 			for i, b := range req.Blocks {
 				for j, h := range []int32{first, c.tip} {
 					if b.Height == h && req.Matches(payments[j]) {
-						return &chain.FilterBlocksResponse{BatchIndex: uint32(i), Block: &wire.MsgBlock{Transactions: []*wire.MsgTx{payments[j]}}}, nil
+						return &chain.FilterBlocksResponse{
+							BatchIndex: uint32(i),
+							Block:      &wire.MsgBlock{Transactions: []*wire.MsgTx{payments[j]}},
+						}, nil
 					}
 				}
 			}
@@ -214,7 +229,9 @@ func TestRecoveryRewindRestoresConfirmedSpenderWatch(t *testing.T) {
 	var txs [4]*wire.MsgTx
 	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		for i, index := range map[int]uint32{0: 0, 1: 3, 3: 2} {
-			addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: index})
+			addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(
+				tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: index},
+			)
 			require.NoError(t, err)
 			txs[i] = recoveryTransaction(t, addr.Address())
 			txs[i].TxIn[0].PreviousOutPoint.Index = index
@@ -232,7 +249,10 @@ func TestRecoveryRewindRestoresConfirmedSpenderWatch(t *testing.T) {
 		for i, b := range req.Blocks {
 			tx := txs[b.Height-first]
 			if req.Matches(tx) {
-				return &chain.FilterBlocksResponse{BatchIndex: uint32(i), Block: &wire.MsgBlock{Transactions: []*wire.MsgTx{tx}}}, nil
+				return &chain.FilterBlocksResponse{
+					BatchIndex: uint32(i),
+					Block:      &wire.MsgBlock{Transactions: []*wire.MsgTx{tx}},
+				}, nil
 			}
 		}
 		return nil, nil

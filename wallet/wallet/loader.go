@@ -78,7 +78,9 @@ func (l *Loader) CreateNewWallet(pubPassphrase, privPassphrase, seed []byte,
 
 // CreateWithAccounts initializes all requested accounts atomically. Count
 // includes the default account. Additional accounts require a supplied seed.
-func (l *Loader) CreateWithAccounts(pubPassphrase, privPassphrase, seed []byte, bday time.Time, count uint32) (*Wallet, error) {
+func (l *Loader) CreateWithAccounts(pubPassphrase, privPassphrase, seed []byte,
+	bday time.Time, count uint32) (*Wallet, error) {
+
 	if count == 0 || count > waddrmgr.MaxAccountNum+1 || (seed == nil && count > 1) {
 		return nil, fmt.Errorf("invalid account count %d", count)
 	}

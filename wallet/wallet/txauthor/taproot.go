@@ -33,7 +33,10 @@ func (s TaprootSigner) SignInput(tx *wire.MsgTx, hashes *txscript.TxSigHashes, i
 		return nil, err
 	}
 	defer key.Zero()
-	sig, err := txscript.RawTxInTaprootSignature(tx, hashes, index, prev.Value, prev.PkScript, s.Root, txscript.SigHashDefault, key)
+	sig, err := txscript.RawTxInTaprootSignature(
+		tx, hashes, index, prev.Value, prev.PkScript, s.Root,
+		txscript.SigHashDefault, key,
+	)
 	if err != nil {
 		return nil, err
 	}

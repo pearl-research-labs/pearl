@@ -212,7 +212,10 @@ func (c *rescanChainClient) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHea
 	if !ok {
 		return nil, fmt.Errorf("unknown block %v", hash)
 	}
-	return &wire.BlockHeader{PrevBlock: rescanTestHash(c.params, height-1), Timestamp: rescanTestStamp(c.params, height).Timestamp}, nil
+	return &wire.BlockHeader{
+		PrevBlock: rescanTestHash(c.params, height-1),
+		Timestamp: rescanTestStamp(c.params, height).Timestamp,
+	}, nil
 }
 
 func (c *rescanChainClient) Rescan(start *chainhash.Hash, addrs []btcutil.Address,

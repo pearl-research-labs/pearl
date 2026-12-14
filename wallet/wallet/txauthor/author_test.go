@@ -110,7 +110,11 @@ func TestSelectionRoundsWitnessSizeAcrossInputs(t *testing.T) {
 	script := p2trOutputs(0)[0].PkScript
 	var inputs []Input
 	for i, value := range []btcutil.Amount{100_000, 578, 578} {
-		inputs = append(inputs, Input{Previous: *p2trOutputs(value)[0], OutPoint: wire.OutPoint{Index: uint32(i)}, Signer: TaprootSigner{}})
+		inputs = append(inputs, Input{
+			Previous: *p2trOutputs(value)[0],
+			OutPoint: wire.OutPoint{Index: uint32(i)},
+			Signer:   TaprootSigner{},
+		})
 	}
 	// The second input costs 580 grains on its own. The second and
 	// third together cost 1,150 grains, less than their combined value.
@@ -143,7 +147,11 @@ func TestFeeAtCompactSizeBoundary(t *testing.T) {
 		outputs := make([]*wire.TxOut, 252)
 		script := p2trOutputs(0)[0].PkScript
 		for i := range inputs {
-			inputs[i] = Input{OutPoint: wire.OutPoint{Index: uint32(i)}, Previous: wire.TxOut{Value: 100000, PkScript: script}, Signer: TaprootSigner{}}
+			inputs[i] = Input{
+				OutPoint: wire.OutPoint{Index: uint32(i)},
+				Previous: wire.TxOut{Value: 100000, PkScript: script},
+				Signer:   TaprootSigner{},
+			}
 		}
 		for i := range outputs {
 			outputs[i] = wire.NewTxOut(0, script)

@@ -219,7 +219,9 @@ func (w *Wallet) verifyParent(v *spendView, id chainhash.Hash, depth int) []chai
 		hashes := txscript.NewTxSigHashes(parent, prevs)
 		for i, in := range parent.TxIn {
 			out := prevs.FetchPrevOutput(in.PreviousOutPoint)
-			vm, err := txscript.NewEngine(out.PkScript, parent, i, txscript.StandardVerifyFlags, nil, hashes, out.Value, prevs)
+			vm, err := txscript.NewEngine(
+				out.PkScript, parent, i, txscript.StandardVerifyFlags, nil, hashes, out.Value, prevs,
+			)
 			if err != nil || vm.Execute() != nil {
 				return nil
 			}
@@ -249,7 +251,8 @@ func (v *spendView) ancestorSize(ids []chainhash.Hash) int64 {
 }
 
 func (v *spendView) fits(ids []chainhash.Hash, childSize int64) bool {
-	return len(ids)+1 <= mempool.DefaultAncestorCountLimit && childSize+v.ancestorSize(ids) <= mempool.DefaultAncestorSizeLimit
+	return len(ids)+1 <= mempool.DefaultAncestorCountLimit &&
+		childSize+v.ancestorSize(ids) <= mempool.DefaultAncestorSizeLimit
 }
 
 func (w *Wallet) eligible(v *spendView, out *ownedOutput, minconf int32) bool {

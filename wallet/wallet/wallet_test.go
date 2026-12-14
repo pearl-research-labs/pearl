@@ -274,7 +274,9 @@ func TestListTransactions(t *testing.T) {
 	require.NoError(t, err)
 	txids := listedTxids(all)
 	require.Len(t, txids, 7)
-	assert.ElementsMatch(t, []string{twoOutputs.TxHash().String(), oneOutput.TxHash().String(), consolidation.TxHash().String()}, txids[:3],
+	assert.ElementsMatch(t, []string{
+		twoOutputs.TxHash().String(), oneOutput.TxHash().String(), consolidation.TxHash().String(),
+	}, txids[:3],
 		"unmined first")
 	assert.Equal(t, []string{changePayment.TxHash().String(), receives[2], receives[1], receives[0]}, txids[3:],
 		"then mined, newest first")
