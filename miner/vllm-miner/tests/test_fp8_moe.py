@@ -289,8 +289,7 @@ class TestQuantizeDownRows:
             gate_up,
             end,
             torch.arange(rows, dtype=torch.int32, device="cuda"),
-            None,
-            (got[0], None, got[2]),
+            (got[0], got[2]),
             interleave=0,
             pdl=False,
         )

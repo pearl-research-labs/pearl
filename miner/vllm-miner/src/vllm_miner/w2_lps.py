@@ -42,8 +42,6 @@ _NUM_WARPS = 8
 _MIN_PROGRAMS_PER_SM = 2
 _MAX_PROGRAMS_PER_SM = 16
 _ROWS_PER_PROGRAM = 8
-# GEMM launch knobs for captured decode down projections.
-_DOWN_KNOBS = {"scheduler": "static"}
 
 _lock = threading.Lock()
 # gate/up layer id -> its down state, and down layer id -> its gate/up state
@@ -309,9 +307,8 @@ def warm_scaled_rows(state: LayerState) -> None:
 
 
 def down_config(tile_rows: int, tile_cols: int):
-    """The captured down launch's GEMM: the unpaired 2-CTA tile at the served
-    w2 knobs (:data:`_DOWN_KNOBS`)."""
-    return lps.lps_config(tile_rows, tile_cols, **_DOWN_KNOBS)
+    """The captured down launch's GEMM: the unpaired 2-CTA tile."""
+    return lps.lps_config(tile_rows, tile_cols)
 
 
 def source_rows(state: LayerState) -> int:
@@ -434,8 +431,7 @@ def _down_launch(
         launch.out,
         launch.real_indptr[-1:],
         launch.layout.ordered,
-        None,
-        (source.a_prime, None, source.alpha),
+        (source.a_prime, source.alpha),
         # A fused-SwiGLU gate/up's B' rows are committed interleaved
         # (``interleave_gate_up``): its gate and up columns alternate in blocks.
         interleave=SWIGLU_INTERLEAVE if up.swiglu else 0,

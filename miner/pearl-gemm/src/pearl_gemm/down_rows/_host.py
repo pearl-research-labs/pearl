@@ -58,13 +58,11 @@ class DownRowsFoldWeight(NamedTuple):
 
 
 @single_flight_compile
-def _compile_variant(capability, inter, interleave, pdl, peel, early, blocked, fold_weight):
+def _compile_variant(capability, inter, interleave, pdl, early, blocked, fold_weight):
     del capability  # keys the cache per device architecture
     z = Int64(0)
     return cute.compile(
         _down_rows_launch,
-        z,
-        z,
         z,
         z,
         z,
@@ -89,7 +87,6 @@ def _compile_variant(capability, inter, interleave, pdl, peel, early, blocked, f
         inter=inter,
         interleave=interleave,
         pdl=pdl,
-        peel=peel,
         early=early,
         blocked=blocked,
         fold_weight=fold_weight,
@@ -99,7 +96,7 @@ def _compile_variant(capability, inter, interleave, pdl, peel, early, blocked, f
 
 def down_rows_supports(inter: int, rank: int) -> bool:
     """Whether the kernel covers an ``(I, R)`` shape: the serving shape
-    ``(2048, 32)``, the one its fixed peel summation tree covers."""
+    ``(2048, 32)``."""
     return rank == PEEL_RANK and inter == INTER
 
 
@@ -118,15 +115,14 @@ def _require_rows(name, tensor, dtype, rows, cols, device, alignment):
         raise ValueError(f"down rows: {name} must have {cols} columns")
 
 
-def _validate_width(x, f2, interleave: int) -> int:
+def _validate_width(x, interleave: int) -> int:
     """``I``: x is ``(rows, 2 I)`` at a supported ``(I, R)``, and ``interleave``
     blocks hold whole 16-byte gate and up loads (8 columns)."""
     if x.ndim != 2 or x.shape[1] % 2:
         raise ValueError(f"down rows: x must be (rows, 2 I), got {tuple(x.shape)}")
     inter = x.shape[1] // 2
-    rank = PEEL_RANK if f2 is None else f2.shape[0]
-    if not down_rows_supports(inter, rank):
-        raise ValueError(f"down rows: unsupported (I, R) = ({inter}, {rank})")
+    if not down_rows_supports(inter, PEEL_RANK):
+        raise ValueError(f"down rows: unsupported I = {inter}")
     if interleave < 0 or interleave % 8 or (interleave and inter % interleave):
         raise ValueError(
             f"down rows: interleave must be 0 or a multiple of 8 dividing I = {inter}, "
@@ -152,9 +148,9 @@ def _row_groups(x, blocks, device) -> int:
     return experts
 
 
-def _validate_operands(x, routed, row_index, f2, out, device):
+def _validate_operands(x, routed, row_index, out, device):
     rows, inter = x.shape[0], x.shape[1] // 2
-    a_prime, a_peel, alpha = out
+    a_prime, alpha = out
     require_tensor("x", x, dtype=torch.bfloat16, device=device, contiguous=False, alignment=16)
     if x.ndim != 2 or x.stride(1) != 1 or x.stride(0) % 8:
         raise ValueError("down rows: x must be 2D bf16 rows with a 16-byte aligned row stride")
@@ -167,27 +163,13 @@ def _validate_operands(x, routed, row_index, f2, out, device):
         raise ValueError("down rows: row_index must be 1D")
     _require_rows("a_prime", a_prime, torch.float8_e4m3fn, rows, inter, device, 16)
     _require_rows("alpha", alpha, torch.bfloat16, rows, None, device, 2)
-    if (f2 is None) != (a_peel is None):
-        raise ValueError("down rows: f2 and a_peel come together")
-    if f2 is not None:
-        require_tensor(
-            "f2",
-            f2,
-            dtype=torch.float8_e4m3fn,
-            shape=(PEEL_RANK, inter),
-            device=device,
-            alignment=16,
-        )
-        _require_rows("a_peel", a_peel, torch.bfloat16, rows, 2 * PEEL_RANK, device, 16)
 
 
-def _early_words(early: DownRowsEarly | None, peel: bool, device) -> tuple:
+def _early_words(early: DownRowsEarly | None, device) -> tuple:
     """``(tables, groups, stored, store_rows, done)``: the early flag
     addresses (0 when unused) and the flag group count."""
     if early is None:
         return 0, 0, 0, 0, 0
-    if peel:
-        raise ValueError("down rows: early mode requires peel=False")
     groups = early.stored.numel()
     stored = _word("early.stored", early.stored, device, groups)
     store_rows = _word("early.store_rows", early.store_rows, device, groups)
@@ -233,8 +215,7 @@ def down_rows(
     x: torch.Tensor,
     routed: torch.Tensor,
     row_index: torch.Tensor,
-    f2: torch.Tensor | None,
-    out: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor],
+    out: tuple[torch.Tensor, torch.Tensor],
     *,
     interleave: int = 0,
     pdl: bool = False,
@@ -242,17 +223,15 @@ def down_rows(
     blocks: torch.Tensor | None = None,
     fold_weight: DownRowsFoldWeight | None = None,
 ) -> None:
-    """``out = (a_prime, a_peel, alpha)`` of routed slots ``s < routed[0]``.
+    """``out = (a_prime, alpha)`` of routed slots ``s < routed[0]``.
 
     Row ``r = row_index[s]`` of the ``(rows, 2 I)`` bf16 gate/up ``x``
     (``interleave``: blocks of that many gate then up columns) goes through
-    vLLM's ``silu_and_mul``, as per-token FP8 codes ``a_prime[r]``,
-    ``alpha[r] = 1 / scale`` and the B2' peel ``a_peel[r] = [0 | A' F2^T]``.
-    ``pdl``: a programmatic dependent launch that waits on its predecessor
-    only after staging F2. Without ``f2`` (and ``a_peel``) only the codes and
-    ``alpha``: the down launch peels the rows itself.
+    vLLM's ``silu_and_mul``, as per-token FP8 codes ``a_prime[r]`` and
+    ``alpha[r] = 1 / scale``; the down launch peels the rows itself.
+    ``pdl``: a programmatic dependent launch.
 
-    ``early`` (without ``f2``) is ``DownRowsEarly``'s flag protocol;
+    ``early`` is ``DownRowsEarly``'s flag protocol;
     ``fold_weight`` stores ``DownRowsFoldWeight``'s row scales instead of ``alpha``.
     ``blocks``: the routed rows' ``(G + 1,)`` int32 prefix (``G <= 32``) of a
     launch whose experts sit in constant 256-row blocks, real rows first: slot
@@ -263,11 +242,10 @@ def down_rows(
     early = None if early is None else DownRowsEarly(*early)
     fold_weight = None if fold_weight is None else DownRowsFoldWeight(*fold_weight)
     device = x.device
-    inter = _validate_width(x, f2, interleave)
-    _validate_operands(x, routed, row_index, f2, out, device)
-    a_prime, a_peel, alpha = out
-    peel = f2 is not None
-    tables, groups, stored, store_rows, done = _early_words(early, peel, device)
+    inter = _validate_width(x, interleave)
+    _validate_operands(x, routed, row_index, out, device)
+    a_prime, alpha = out
+    tables, groups, stored, store_rows, done = _early_words(early, device)
     row_groups = _row_groups(x, blocks, device)
     if early is not None and groups < row_groups:
         raise ValueError(
@@ -289,7 +267,6 @@ def down_rows(
         inter,
         interleave,
         pdl,
-        peel,
         early is not None,
         blocks is not None,
         fold_weight is not None,
@@ -303,9 +280,7 @@ def down_rows(
         Int64(x.stride(0)),
         Int64(row_index.data_ptr()),
         Int64((routed if blocks is None else blocks).data_ptr()),
-        Int64(f2.data_ptr() if peel else 0),
         Int64(a_prime.data_ptr()),
-        Int64(a_peel.data_ptr() if peel else 0),
         Int64(alpha.data_ptr()),
         Int32(slots),
         Int32(grid),

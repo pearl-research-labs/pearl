@@ -972,8 +972,7 @@ def _early_down_rows(out, route: GemmRoute, store_rows, down_flags) -> tuple[tor
         out,
         route.routed_indptr[-1:],
         route.ordered,
-        None,
-        (codes, None, alpha),
+        (codes, alpha),
         early=DownRowsEarly(
             stored=stored_ready_words(down_flags, _E),
             tables=down_flags[tword : tword + 1],
@@ -1012,7 +1011,7 @@ def test_route_writes_the_reference_tables_and_signals_the_down_rows(tokens):
         early = _early_down_rows(got, route, tables[2], down_flags)
         assert not down_flags.any()
         codes, alpha = (torch.empty_like(t) for t in early)
-        down_rows(got, route.routed_indptr[-1:], route.ordered, None, (codes, None, alpha),
+        down_rows(got, route.routed_indptr[-1:], route.ordered, (codes, alpha),
                   blocks=route.routed_indptr)  # fmt: skip
         torch.cuda.synchronize()
         for e, routed in enumerate(want["store_rows"].tolist()):

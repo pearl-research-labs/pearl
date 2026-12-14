@@ -1,9 +1,8 @@
 """down_rows: the mined down projection's real-row operands (SwiGLU, per-token
-FP8 quant, B2' peel, alpha) against a Triton reference, bit for bit.
+FP8 quant, alpha) against a Triton reference, bit for bit.
 
 The reference is vLLM's ``silu_and_mul`` then dynamic per-token FP8 quant,
-one routed row per step, in Triton (``num_warps=8``, whose peel summation
-tree the CuTe kernel reproduces).
+one routed row per step, in Triton.
 """
 
 import pytest
@@ -23,7 +22,6 @@ pytestmark = pytest.mark.skipif(
 _R, _I = 32, 2048
 _FP8_MAX = 448.0
 _MIN_SCALE = 1.0 / (_FP8_MAX * 512.0)
-_PEEL_ROWS = 16
 
 
 @triton.jit(do_not_specialize=["slots"])
@@ -32,23 +30,17 @@ def _reference_kernel(
     x_stride,
     row_index,
     end_ptr,
-    f2,
     a_prime,
-    a_peel,
     alpha,
     scale_out,
     slots,
     fp8_max,
     min_scale,
     INTER: tl.constexpr,
-    R: tl.constexpr,
-    RC: tl.constexpr,
     INTERLEAVE: tl.constexpr,
-    PEEL: tl.constexpr,
 ):
     end = tl.minimum(tl.load(end_ptr), slots)
     cols = tl.arange(0, INTER)
-    rc = tl.arange(0, RC)
     if INTERLEAVE:
         gate_col = cols // INTERLEAVE * (2 * INTERLEAVE) + cols % INTERLEAVE
         up_col = gate_col + INTERLEAVE
@@ -66,27 +58,19 @@ def _reference_kernel(
         q = tl.math.div_rn(h, scale)
         q = tl.minimum(tl.maximum(q, -fp8_max), fp8_max).to(a_prime.dtype.element_ty)
         tl.store(a_prime + r64 * INTER + cols, q)
-        if PEEL:
-            qf = q.to(tl.float32)
-            for c in tl.static_range(0, R, RC):
-                f = tl.load(f2 + (c + rc)[:, None] * INTER + cols[None, :]).to(tl.float32)
-                acc = tl.sum(qf[None, :] * f, axis=1)
-                peel = a_peel + r64 * (2 * R) + c + rc
-                tl.store(peel, tl.zeros((RC,), dtype=a_peel.dtype.element_ty))
-                tl.store(peel + R, acc.to(a_peel.dtype.element_ty))
         tl.store(alpha + r64, (1.0 / scale).to(alpha.dtype.element_ty))
         tl.store(scale_out + r64, scale)
 
 
-def _reference(x, routed, index, f2, out, interleave, peel=True):
+def _reference(x, routed, index, out, interleave):
     """Fill ``out`` as down_rows does; return the per-row fp32 scales."""
-    a_prime, a_peel, alpha = out
+    a_prime, alpha = out
     slots = index.numel()
     scale = torch.zeros(x.shape[0], dtype=torch.float32, device=x.device)
     _reference_kernel[(min(slots, max(296, min(slots // 8, 2368))),)](
-        x, x.stride(0), index, routed, f2, a_prime, a_peel, alpha, scale, slots,
+        x, x.stride(0), index, routed, a_prime, alpha, scale, slots,
         _FP8_MAX, _MIN_SCALE,
-        INTER=_I, R=_R, RC=_PEEL_ROWS, INTERLEAVE=interleave, PEEL=peel, num_warps=8,
+        INTER=_I, INTERLEAVE=interleave, num_warps=8,
     )  # fmt: skip
     return scale
 
@@ -94,7 +78,6 @@ def _reference(x, routed, index, f2, out, interleave, peel=True):
 def _operands(rows):
     return (
         torch.full((rows, _I), 0x55, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn),
-        torch.full((rows, 2 * _R), 3.0, dtype=torch.bfloat16, device="cuda"),
         torch.full((rows,), 5.0, dtype=torch.bfloat16, device="cuda"),
     )
 
@@ -111,9 +94,8 @@ def _inputs(rows, slots, seed):
     x = (x * torch.exp(torch.randn(rows, 1, device="cuda", generator=g) * 3)).to(torch.bfloat16)
     x[0] = 0
     x[min(3, rows - 1)] = 1e-30
-    f2 = (torch.randn(_R, _I, device="cuda", generator=g) * 8).to(torch.float8_e4m3fn)
     index = torch.randperm(rows, device="cuda", generator=g)[:slots].to(torch.int32)
-    return x, f2, index
+    return x, index
 
 
 @pytest.mark.parametrize("interleave", [16, 0])
@@ -125,28 +107,15 @@ def test_routed_rows_match_the_reference(rows, slots, routed, interleave):
     """Random rows over ~20 binades (zero and tiny rows included), a shuffled
     row table and a routed count below it: every output byte equal, rows
     outside the routed slots untouched."""
-    x, f2, index = _inputs(rows, slots, rows + slots + routed + interleave)
+    x, index = _inputs(rows, slots, rows + slots + routed + interleave)
     end = torch.tensor([routed], dtype=torch.int32, device="cuda")
     want, got = _operands(rows), _operands(rows)
-    _reference(x, end, index, f2, want, interleave)
-    down_rows(x, end, index, f2, got, interleave=interleave, pdl=True)
+    _reference(x, end, index, want, interleave)
+    down_rows(x, end, index, got, interleave=interleave, pdl=True)
     assert _same(want, got)
     untouched = torch.ones(rows, dtype=torch.bool, device="cuda")
     untouched[index[:routed].long()] = False
     assert _same([t[untouched] for t in got], [t[untouched] for t in _operands(rows)])
-
-
-@pytest.mark.parametrize("interleave", [16, 0])
-def test_unpeeled_rows_are_the_codes_and_alpha(interleave):
-    """Without f2 the codes and alpha are the reference's and a_peel is not touched."""
-    rows, slots, routed = 2048, 768, 126
-    x, f2, index = _inputs(rows, slots, 17 + interleave)
-    end = torch.tensor([routed], dtype=torch.int32, device="cuda")
-    want, got = _operands(rows), _operands(rows)
-    _reference(x, end, index, f2, want, interleave)
-    down_rows(x, end, index, None, (got[0], None, got[2]), interleave=interleave, pdl=True)
-    assert _same((want[0], want[2]), (got[0], got[2]))
-    assert _same((got[1],), (_operands(rows)[1],))
 
 
 @pytest.mark.parametrize(("experts", "max_rows", "empty"), [(32, 12, 12), (32, 60, 4), (1, 5, 0)])
@@ -166,26 +135,26 @@ def test_rows_from_the_prefix_are_the_row_tables(experts, max_rows, empty):
     ).to(torch.int32)
     end = prefix[-1:].clone()
     want, got = _operands(rows), _operands(rows)
-    _reference(x, end, index, None, want, 16, peel=False)
-    down_rows(x, end, index, None, (got[0], None, got[2]), interleave=16, pdl=True, blocks=prefix)
-    assert _same((got[0], got[2]), (want[0], want[2]))
+    _reference(x, end, index, want, 16)
+    down_rows(x, end, index, got, interleave=16, pdl=True, blocks=prefix)
+    assert _same(got, want)
 
 
 def test_captured_launch_replays_a_new_routed_count():
     """A captured launch reads the routed count at replay: its outputs equal an
     eager launch at the new count, byte for byte."""
     rows, slots = 4096, 4096
-    x, f2, index = _inputs(rows, slots, 5)
+    x, index = _inputs(rows, slots, 5)
     end = torch.tensor([64], dtype=torch.int32, device="cuda")
     got = _operands(rows)
-    down_rows(x, end, index, f2, got, interleave=16, pdl=True)
+    down_rows(x, end, index, got, interleave=16, pdl=True)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        down_rows(x, end, index, f2, got, interleave=16, pdl=True)
+        down_rows(x, end, index, got, interleave=16, pdl=True)
     end.fill_(4096)
     graph.replay()
     want = _operands(rows)
-    down_rows(x, end, index, f2, want, interleave=16, pdl=True)
+    down_rows(x, end, index, want, interleave=16, pdl=True)
     torch.cuda.synchronize()
     assert _same(want, got)
 
@@ -202,7 +171,7 @@ _GROUP_ROWS = 256  # an early flag group: 256 launch rows
 def _grouped_inputs(groups, routed, seed):
     """``(x, index, end)`` over ``groups`` 256-row groups with ``routed`` slots."""
     rows = _GROUP_ROWS * groups
-    x, _, index = _inputs(rows, rows, seed)
+    x, index = _inputs(rows, rows, seed)
     return x, index, torch.tensor([routed], dtype=torch.int32, device="cuda")
 
 
@@ -236,10 +205,10 @@ def test_early_launch_waits_on_raised_flags_and_resets_them_under_replay():
     rows = x.shape[0]
     early = _early_flags(groups)
     want, got = _operands(rows), _operands(rows)
-    _reference(x, end, index, None, want, 16, peel=False)
+    _reference(x, end, index, want, 16)
 
     def launch():
-        down_rows(x, end, index, None, (got[0], None, got[2]), interleave=16, early=early)
+        down_rows(x, end, index, got, interleave=16, early=early)
 
     def assert_reset():
         for flag in (early.stored, early.tables, early.done):
@@ -248,7 +217,7 @@ def test_early_launch_waits_on_raised_flags_and_resets_them_under_replay():
     _raise_early_flags(early, index, routed, groups)
     launch()
     torch.cuda.synchronize()
-    assert _same((want[0], want[2]), (got[0], got[2]))
+    assert _same(want, got)
     assert_reset()
 
     graph = torch.cuda.CUDAGraph()
@@ -258,11 +227,11 @@ def test_early_launch_waits_on_raised_flags_and_resets_them_under_replay():
         fresh, _, _ = _grouped_inputs(groups, routed, seed)
         x.copy_(fresh)
         want = _operands(rows)
-        _reference(x, end, index, None, want, 16, peel=False)
+        _reference(x, end, index, want, 16)
         _raise_early_flags(early, index, routed, groups)
         graph.replay()
         torch.cuda.synchronize()
-        assert _same((want[0], want[2]), (got[0], got[2]))
+        assert _same(want, got)
         assert_reset()
 
 
@@ -293,10 +262,10 @@ def test_blocks_and_fold_weight(early, blocked, fold, weights_stride):
         [_GROUP_ROWS * e + torch.arange(c, device="cuda") for e, c in enumerate(counts)]
     )
     index = routed[torch.randperm(routed.numel(), device="cuda", generator=g)].to(torch.int32)
-    x, _, _ = _inputs(rows, rows, seed)
+    x, _ = _inputs(rows, rows, seed)
     end = torch.tensor([index.numel()], dtype=torch.int32, device="cuda")
     want, got = _operands(rows), _operands(rows)
-    scale = _reference(x, end, index, None, want, 16, peel=False)
+    scale = _reference(x, end, index, want, 16)
     modes = {"blocks": prefix} if blocked else {}
     if early:
         modes["early"] = _early_flags(experts)
@@ -309,16 +278,16 @@ def test_blocks_and_fold_weight(early, blocked, fold, weights_stride):
         row_scale = torch.zeros(rows, dtype=torch.float32, device="cuda")
         positions = index.view(tokens, top_k)
         modes["fold_weight"] = DownRowsFoldWeight(w13_arows, positions, weights, row_scale)
-    down_rows(x, end, index, None, (got[0], None, got[2]), interleave=16, pdl=True, **modes)
+    down_rows(x, end, index, got, interleave=16, pdl=True, **modes)
     torch.cuda.synchronize()
     assert _same((want[0],), (got[0],))
     if fold:
-        assert _same((got[2],), (_operands(rows)[2],))
+        assert _same((got[1],), (_operands(rows)[1],))
         want_scale = torch.zeros_like(row_scale)
         want_scale[index.long()] = scale[index.long()] * weights.reshape(-1)
         assert torch.equal(row_scale.view(torch.int32), want_scale.view(torch.int32))
     else:
-        assert _same((got[2],), (want[2],))
+        assert _same((got[1],), (want[1],))
     if early:
         for flag in (modes["early"].stored, modes["early"].tables, modes["early"].done):
             assert not flag.any()
@@ -328,10 +297,9 @@ def _invalid_launch(case):
     """``(args, kwargs, match)`` of a launch the kernel would misaddress."""
     groups = 4
     rows = _GROUP_ROWS * groups
-    x, _, index = _inputs(rows, rows, 29)
+    x, index = _inputs(rows, rows, 29)
     end = torch.tensor([rows], dtype=torch.int32, device="cuda")
-    a_prime, _, alpha = _operands(rows)
-    out = (a_prime, None, alpha)
+    out = a_prime, alpha = _operands(rows)
     fold = (
         torch.zeros(rows, dtype=torch.int32, device="cuda"),
         torch.zeros(rows, 8, dtype=torch.int32, device="cuda"),
@@ -340,35 +308,31 @@ def _invalid_launch(case):
     )
     prefix = torch.zeros(groups + 2, dtype=torch.int32, device="cuda")
     narrow = torch.zeros(8, 2 * 1024, dtype=torch.bfloat16, device="cuda")
-    narrow_out = (
-        torch.empty(8, 1024, dtype=torch.float8_e4m3fn, device="cuda"),
-        None,
-        narrow[:, 0],
-    )
+    narrow_out = (torch.empty(8, 1024, dtype=torch.float8_e4m3fn, device="cuda"), narrow[:, 0])
     if case == "width":
-        return (narrow, end, index[:8], None, narrow_out), {}, "unsupported"
+        return (narrow, end, index[:8], narrow_out), {}, "unsupported"
     if case == "a_prime":
-        return (x, end, index, None, (a_prime.view(torch.uint8), None, alpha)), {}, "a_prime"
+        return (x, end, index, (a_prime.view(torch.uint8), alpha)), {}, "a_prime"
     if case == "row_index":
-        return (x, end, index.long(), None, out), {}, "row_index"
+        return (x, end, index.long(), out), {}, "row_index"
     if case in ("weights_dtype", "weights_stride"):
         weights = fold[2].bfloat16() if case == "weights_dtype" else fold[2].t().contiguous().t()
         kwargs = {"fold_weight": DownRowsFoldWeight(fold[0], fold[1], weights, fold[3])}
-        return (x, end, index, None, out), kwargs, "weights"
+        return (x, end, index, out), kwargs, "weights"
     if case.startswith("interleave"):
-        return (x, end, index, None, out), {"interleave": int(case[10:])}, "interleave"
+        return (x, end, index, out), {"interleave": int(case[10:])}, "interleave"
     if case == "odd_width":
         odd = torch.zeros(rows, 2 * _I + 1, dtype=torch.bfloat16, device="cuda")
-        return (odd, end, index, None, out), {}, "x must be"
+        return (odd, end, index, out), {}, "x must be"
     if case == "blocks":
-        return (x, end, index, None, out), {"blocks": prefix}, "blocks of 5 experts"
+        return (x, end, index, out), {"blocks": prefix}, "blocks of 5 experts"
     if case == "early_no_slots":
-        args = (x, end, index[:0], None, out)
+        args = (x, end, index[:0], out)
         return args, {"early": _early_flags(groups)}, "at least one slot"
     kwargs = {"early": _early_flags(groups - 1)}
     if case == "early_blocks":
         kwargs["blocks"] = prefix[: groups + 1]
-    return (x, end, index, None, out), kwargs, "early flags cover 3 groups"
+    return (x, end, index, out), kwargs, "early flags cover 3 groups"
 
 
 @pytest.mark.parametrize(
@@ -414,11 +378,11 @@ def test_every_bf16_gate_and_amax_matches_the_reference(sweep):
     index = torch.arange(rows, dtype=torch.int32, device="cuda")
     end = torch.tensor([rows], dtype=torch.int32, device="cuda")
     want = _operands(rows)
-    want_scale = _reference(x, end, index, None, want, 0, peel=False)
+    want_scale = _reference(x, end, index, want, 0)
     got, row_scale = _operands(rows), torch.zeros(rows, dtype=torch.float32, device="cuda")
     ones = torch.ones(rows // 8, 8, device="cuda")
     fold = DownRowsFoldWeight(index // 8, index.view(-1, 8), ones, row_scale)
-    down_rows(x, end, index, None, (got[0], None, got[2]), fold_weight=fold)
+    down_rows(x, end, index, got, fold_weight=fold)
     assert _same((want[0],), (got[0],))
     same = (row_scale.view(torch.int32) == want_scale.view(torch.int32)) | (
         row_scale.isnan() & want_scale.isnan()

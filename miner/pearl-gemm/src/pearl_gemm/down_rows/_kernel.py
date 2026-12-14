@@ -1,5 +1,5 @@
 """The mined down projection's real-row operands: ``silu_and_mul``, per-token
-FP8 quant, ``alpha`` and the B2' peel ``[0 | A' F2^T]``, one routed row per
+FP8 quant and ``alpha`` (or the folded row scale), one routed row per
 8-warp group of a persistent one-CTA-per-SM grid. Bit-exact against the
 reference in ``tests/test_down_rows.py`` at ``I = 2048`` (``down_rows_supports``).
 """
@@ -22,13 +22,11 @@ from .._utils._ptx import (
 )
 from .._utils._stats_ops import _asm_f32, _asm_u32, abs_max_bf16x2
 
-PEEL_RANK = 32  # F2 rows
+PEEL_RANK = 32  # F2 rows of the supported shape (``down_rows_supports``)
 WARPS_PER_ROW = 8
-F2_ROWS_PER_WARP = PEEL_RANK // WARPS_PER_ROW
 QUANT_COLS = 8  # columns per lane in the quant
-# The peel's fixed fp32 summation tree at I = 2048: 4 column blocks of 32
-# slots, each slot an in-order chain over 16 contiguous columns, then a
-# butterfly over the slots of each block and one over the blocks.
+# I = 2048: 4 column blocks of 32 lanes by 16 columns; each warp quantizes
+# half a block.
 SLOT_COLS = 16
 BLOCKS = 4
 BLOCK_COLS = 32 * SLOT_COLS
@@ -36,7 +34,6 @@ INTER = BLOCKS * BLOCK_COLS
 # Rows in flight per CTA: three 8-warp groups (768 threads) fill the register
 # file, so one CTA lands per SM.
 WARPGROUPS = 3
-_F2_COPY_LANES = 8
 # ``early``: a routed row ``r`` is a gate/up launch row, its group ``r // GROUP_ROWS``.
 GROUP_ROWS = 256
 GROUP_SHIFT = GROUP_ROWS.bit_length() - 1  # rows are >= 0: r >> GROUP_SHIFT
@@ -110,11 +107,6 @@ _PREFIX_ROW = (
 
 
 @dsl_user_op
-def _st_global_v2(addr: Int64, a, b, loc=None):
-    asm_n("st.global.v2.b32 [$0], {$1, $2};", "l,r,r", 0, None, addr, a, b, loc=loc)
-
-
-@dsl_user_op
 def _st_global_f32(addr: Int64, v: Float32, loc=None):
     asm_n("st.global.f32 [$0], $1;", "l,f", 0, None, addr, v, loc=loc)
 
@@ -135,11 +127,6 @@ def _ld_shared_v4(addr: Int32, loc=None):
         side_effects=True,
         loc=loc,
     )
-
-
-@dsl_user_op
-def _st_shared_v2(addr: Int32, a, b, loc=None):
-    asm_n("st.shared.v2.b32 [$0], {$1, $2};", "r,r,r", 0, None, addr, a, b, loc=loc)
 
 
 # --- arithmetic (bit-exact against the test reference) ------------------------
@@ -198,66 +185,19 @@ _RCP = (
     "fma.rn.f32 e, n, r, 0f3F800000;\n\tfma.rn.f32 $0, e, r, r;\n\t}"
 )
 
-# 4 e4m3 codes -> 2 f16x2 words (exact).
-_E4M3X4_F16 = (
-    "{\n\t.reg .b16 lo, hi;\n\tmov.b32 {lo, hi}, $2;\n\t"
-    "cvt.rn.f16x2.e4m3x2 $0, lo;\n\tcvt.rn.f16x2.e4m3x2 $1, hi;\n\t}"
-)
-
-
-def _fhfma16():
-    """One slot's sequential chain ``acc = sum_e q_e f_e`` over 16 columns: q as
-    8 f16x2 words ($1-$8), f as 16 e4m3 bytes ($9-$12). The first term is the
-    exact product (``c = -0`` keeps a zero product's sign, as a multiply would)."""
-    body = ["{", ".reg .b16 q<16>, f<16>, e<8>;", ".reg .b32 w<8>;"]
-    body += [f"mov.b32 {{e{2 * i}, e{2 * i + 1}}}, ${9 + i};" for i in range(4)]
-    body += [f"cvt.rn.f16x2.e4m3x2 w{i}, e{i};" for i in range(8)]
-    body += [f"mov.b32 {{f{2 * i}, f{2 * i + 1}}}, w{i};" for i in range(8)]
-    body += [f"mov.b32 {{q{2 * i}, q{2 * i + 1}}}, ${1 + i};" for i in range(8)]
-    body.append("fma.rn.f32.f16 $0, q0, f0, 0f80000000;")
-    body += [f"fma.rn.f32.f16 $0, q{e}, f{e}, $0;" for e in range(1, 16)]
-    body.append("}")
-    return "\n\t".join(body)
-
-
-_FHFMA16 = _fhfma16()
-_FHFMA16_CONS = ",".join(["=f"] + ["r"] * 12)
-
-
-def _add(a: Float32, b: Float32) -> Float32:
-    return _asm_f32("add.rn.f32 $0, $1, $2;", "=f,f,f", Float32(a), Float32(b))
-
-
-def _sel(pred: Int32, a: Float32, b: Float32) -> Float32:
-    """``a`` where ``pred != 0``, else ``b``."""
-    return _asm_f32(
-        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $1, 0;\n\tselp.f32 $0, $2, $3, p;\n\t}",
-        "=f,r,f,f",
-        Int32(pred),
-        Float32(a),
-        Float32(b),
-    )
-
-
-def _bfly(v: Float32, mask: int) -> Float32:
-    return cute.arch.shuffle_sync_bfly(v, offset=mask)
-
 
 @cute.kernel
-def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, peel, flags)
+def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, flags)
     x_addr: Int64,
     x_stride: Int64,  # elements
     index_addr: Int64,
     end_addr: Int64,
-    f2_addr: Int64,
     a_prime_addr: Int64,
-    a_peel_addr: Int64,
     alpha_addr: Int64,
     slots: Int32,
     inter: cutlass.Constexpr[int],
     interleave: cutlass.Constexpr[int],
     pdl: cutlass.Constexpr[bool],
-    peel: cutlass.Constexpr[bool],
     tables_addr: Int64,  # ``early``: the routed-tables word, polled to num_groups
     num_groups: Int32,
     stored_addr: Int64,  # ``early``: w13 stored-tile counts per group
@@ -281,46 +221,14 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, peel,
     lane = cute.arch.lane_idx()
     wg = warp // WARPS_PER_ROW
     wq = warp % WARPS_PER_ROW
-    f2_bytes = PEEL_RANK * inter
 
     smem = cutlass.utils.SmemAllocator()
-    f2_base, q_base, mbar = None, None, None
-    if cutlass.const_expr(peel):
-        s_f2 = smem.allocate_array(cutlass.Uint8, f2_bytes, byte_alignment=128)
-        s_q = smem.allocate_array(cutlass.Uint8, WARPGROUPS * inter, byte_alignment=128)
-        f2_base = Int32(s_f2.toint())
-        q_base = Int32(s_q.toint()) + wg * inter
-    # Without the peel one barrier per row: the amax exchange alternates two slots.
+    # One barrier per row: the amax exchange alternates two slots.
     s_amax = smem.allocate_array(Float32, 2 * WARPGROUPS * WARPS_PER_ROW, byte_alignment=16)
-    if cutlass.const_expr(peel):
-        mbar = smem.allocate_array(cutlass.Int64, 1, byte_alignment=8)
     amax_base = Int32(s_amax.toint()) + wg * (2 * WARPS_PER_ROW * 4)
-    # Lane L's slot columns in block w: BLOCK_COLS w + 16 L + (0..15).
-    lane_col = lane * SLOT_COLS
 
     leader = Int32((wq == 0) & (lane == 0))
 
-    if cutlass.const_expr(peel):
-        if tidx == 0:
-            cute.arch.mbarrier_init(mbar, 1)
-            cute.arch.mbarrier_init_fence()
-        cute.arch.sync_threads()
-        if warp == 0:
-            if lane == 0:
-                cute.arch.mbarrier_arrive_and_expect_tx(mbar, f2_bytes)
-            cute.arch.sync_warp()
-            if lane < _F2_COPY_LANES:
-                chunk = f2_bytes // _F2_COPY_LANES
-                asm_n(
-                    "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];",
-                    "r,l,r,r",
-                    0,
-                    None,
-                    f2_base + lane * chunk,
-                    f2_addr + Int64(lane * chunk),
-                    Int32(chunk),
-                    Int32(mbar.toint()),
-                )
     if cutlass.const_expr(early):
         # Skip the grid-wide wait on w13: wait only until w13's routing warps
         # publish the routed tables, then release the dependent down GEMM.
@@ -384,7 +292,6 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, peel,
         cute.make_ptr(cutlass.Uint16, alpha_addr, cute.AddressSpace.gmem, assumed_align=2),
         cute.make_layout(Int32(0x7FFFFFFF)),
     )
-    f2_ready = Int32(0)
     parity = Int32(0)
     for s in cutlass.range(s0, end, step, unroll=1):
         rows_e = Int32(0)
@@ -395,8 +302,7 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, peel,
         else:
             r = Int64(r_next)
         amax_slot = amax_base + parity * (WARPS_PER_ROW * 4)
-        if cutlass.const_expr(not peel):
-            parity = parity ^ 1
+        parity = parity ^ 1
         if cutlass.const_expr(early):
             if cutlass.const_expr(not blocked):
                 r_next = Int32(_ld_cg_u32(index_addr + Int64(cutlass.min(s + step, slots - 1)) * 4))
@@ -472,7 +378,7 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, peel,
             *a4,
             *b4,
         )
-        # Codes: the A' row in global, and the row's code buffer for the peel.
+        # Codes: the A' row in global.
         # One reciprocal per row instead of a div.rn per code.
         scale = _asm_f32(_SCALE, "=f,f,f", amax, Float32(MIN_SCALE))
         rcp = _asm_f32(_RCP, "=f,f", scale)
@@ -492,8 +398,6 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, peel,
             cute.recast_tensor(rCodes, cutlass.Uint8),
             cute.local_tile(gAp[Int32(r), None], (QUANT_COLS,), (c0 // QUANT_COLS,)),
         )
-        if cutlass.const_expr(peel):
-            _st_shared_v2(q_base + c0, lo, hi)
         if wq == 0:
             if cutlass.const_expr(fold_weight):
                 hit_mask = Uint32(cute.arch.vote_ballot_sync(fw_pos == Int32(r)))
@@ -512,81 +416,6 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, peel,
                     scale,
                 )
                 gAlpha[Int32(r)] = alpha.to(cutlass.Uint16)
-        if cutlass.const_expr(peel):
-            cute.arch.barrier(barrier_id=1 + wg, number_of_threads=WARPS_PER_ROW * 32)
-
-            # The peel: this warp's 4 F2 rows over all columns, one sequential
-            # 16-term chain per (F2 row, block): the lane's slot.
-            qh = []
-            for b in cutlass.range_constexpr(BLOCKS):
-                cw = _ld_shared_v4(q_base + b * BLOCK_COLS + lane_col)
-                qb = []
-                for w in cutlass.range_constexpr(4):
-                    qb.extend(asm_n(_E4M3X4_F16, "=r,=r,r", 2, Uint32, cw[w]))
-                qh.append(qb)
-            if f2_ready == 0:
-                cute.arch.mbarrier_wait(mbar, 0)
-                f2_ready = Int32(1)
-            acc = []
-            for rr in cutlass.range_constexpr(F2_ROWS_PER_WARP):
-                f2_row = f2_base + (wq * F2_ROWS_PER_WARP + rr) * inter + lane_col
-                acc_r = []
-                for b in cutlass.range_constexpr(BLOCKS):
-                    fw = _ld_shared_v4(f2_row + b * BLOCK_COLS)
-                    acc_r.append(_asm_f32(_FHFMA16, _FHFMA16_CONS, *qh[b], *fw))
-                acc.append(acc_r)
-
-            # The tree: lane bits 4..0 (the slot butterfly), then block bits
-            # 1, 0, as a reduce-scatter over the 4 rows
-            # (lane bits 4, 3: a lane keeps row 2 d4 + d3), then the 4 blocks
-            # (lane bits 2, 1: block 2 d2 + d1).
-            d4 = (lane >> 4) & 1
-            v2 = [
-                [
-                    _add(
-                        _sel(d4, acc[2 + j][b], acc[j][b]),
-                        _bfly(_sel(d4, acc[j][b], acc[2 + j][b]), 16),
-                    )
-                    for b in range(BLOCKS)
-                ]
-                for j in range(2)
-            ]
-            d3 = (lane >> 3) & 1
-            v1 = [
-                _add(_sel(d3, v2[1][b], v2[0][b]), _bfly(_sel(d3, v2[0][b], v2[1][b]), 8))
-                for b in range(BLOCKS)
-            ]
-            d2 = (lane >> 2) & 1
-            u = [
-                _add(_sel(d2, v1[2 + n], v1[n]), _bfly(_sel(d2, v1[n], v1[2 + n]), 4))
-                for n in range(2)
-            ]
-            d1 = (lane >> 1) & 1
-            tot = _add(_sel(d1, u[1], u[0]), _bfly(_sel(d1, u[0], u[1]), 2))
-            tot = _add(tot, _bfly(tot, 1))
-            # Block bit 1 (lane bit 2), then block bit 0 (lane bit 1).
-            tot = _add(tot, _bfly(tot, 4))
-            tot = _add(tot, _bfly(tot, 2))
-
-            peel_row = a_peel_addr + r * (4 * PEEL_RANK)
-            if (lane & 7) == 0:
-                fr = wq * F2_ROWS_PER_WARP + (lane >> 3)
-                pv = _asm_u32(
-                    "{\n\t.reg .b16 b;\n\tcvt.rn.bf16.f32 b, $1;\n\tcvt.u32.u16 $0, b;\n\t}",
-                    "=r,f",
-                    tot,
-                )
-                asm_n(
-                    "{\n\t.reg .b16 t;\n\tcvt.u16.u32 t, $1;\n\tst.global.b16 [$0], t;\n\t}",
-                    "l,r",
-                    0,
-                    None,
-                    peel_row + Int64(2 * (PEEL_RANK + fr)),
-                    pv,
-                )
-            if lane == 1:
-                z = Uint32(0)
-                _st_global_v2(peel_row + Int64(wq * 8), z, z)
     if cutlass.const_expr(early):
         # The last CTA resets the early flags that w13 raised (every active
         # expert's stored tiles reached need before its rows completed here).
@@ -598,10 +427,6 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, peel,
                 st_global_u32(done_addr, Uint32(0))
                 for g in cutlass.range(0, num_groups, 1, unroll=1):
                     st_global_u32(stored_addr + Int64(g) * 4, Uint32(0))
-    if cutlass.const_expr(peel):  # noqa: SIM102 (trace-time guard)
-        if f2_ready == 0:
-            # Never leave the bulk copy in flight past the CTA's exit.
-            cute.arch.mbarrier_wait(mbar, 0)
 
 
 @cute.jit
@@ -610,9 +435,7 @@ def _down_rows_launch(
     x_stride: Int64,
     index_addr: Int64,
     end_addr: Int64,
-    f2_addr: Int64,
     a_prime_addr: Int64,
-    a_peel_addr: Int64,
     alpha_addr: Int64,
     slots: Int32,
     grid: Int32,
@@ -632,28 +455,22 @@ def _down_rows_launch(
     inter: cutlass.Constexpr[int],
     interleave: cutlass.Constexpr[int],
     pdl: cutlass.Constexpr[bool],
-    peel: cutlass.Constexpr[bool] = True,
     early: cutlass.Constexpr[bool] = False,
     blocked: cutlass.Constexpr[bool] = False,
     fold_weight: cutlass.Constexpr[bool] = False,
 ):
     smem_bytes = 2 * WARPGROUPS * WARPS_PER_ROW * 4 + 256
-    if cutlass.const_expr(peel):
-        smem_bytes += PEEL_RANK * inter + WARPGROUPS * inter
     _down_rows_kernel(
         x_addr,
         x_stride,
         index_addr,
         end_addr,
-        f2_addr,
         a_prime_addr,
-        a_peel_addr,
         alpha_addr,
         slots,
         inter,
         interleave,
         pdl,
-        peel,
         tables_addr,
         num_groups,
         stored_addr,

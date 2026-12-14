@@ -157,7 +157,7 @@ def _gemm_routed_layouts(
     return layout, d, route
 
 
-def lps_config(ltile_rows: int, ltile_cols: int, **knobs) -> GroupedMixedGemmConfig:
+def lps_config(ltile_rows: int, ltile_cols: int) -> GroupedMixedGemmConfig:
     """The unpaired SM100 2-CTA tile (128-row CTAs, n 256, no N pair)."""
     from pearl_gemm import GroupedMixedGemmConfig
 
@@ -168,7 +168,6 @@ def lps_config(ltile_rows: int, ltile_cols: int, **knobs) -> GroupedMixedGemmCon
         tile_n=256,
         ltile_rows=ltile_rows,
         ltile_cols=ltile_cols,
-        **knobs,
     )
 
 
