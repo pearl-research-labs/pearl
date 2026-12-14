@@ -1,3 +1,4 @@
+import {formatGrains} from '../lib/send-result';
 import {ArrowLeft, ArrowUpRight, ArrowDownLeft, Copy, Check, Loader2} from 'lucide-react';
 import {Transaction} from '../../../types/transaction';
 import {usePagination} from '../hooks/usePagination';
@@ -214,11 +215,11 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                       }`}
                     >
                       {activity.type === 'received' ? '+' : activity.type === 'internal' ? '' : '-'}
-                      {activity.amount} PRL
+                      {formatGrains(activity.amountGrains)}
                     </div>
                     <div className="text-sm text-gray-600">{activity.confirmations} confirmations</div>
-                    {activity.fee > 0 && (
-                      <div className="text-xs text-gray-500">Fee: {activity.fee.toFixed(8)} PRL</div>
+                    {activity.feeGrains > 0 && (
+                      <div className="text-xs text-gray-500">Fee: {formatGrains(activity.feeGrains)}</div>
                     )}
                   </div>
                 </div>

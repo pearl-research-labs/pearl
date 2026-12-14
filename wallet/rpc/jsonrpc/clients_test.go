@@ -39,17 +39,17 @@ const (
 const v115ListTransactions = `[` +
 	`{"abandoned":false,"account":"default",` +
 	`"address":"rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5",` +
-	`"amount":3228.51910289,"blockhash":"` + v115TipHash + `","blocktime":1796650311,"category":"immature",` +
+	`"amount":3228.51910289,"amount_grains":322851910289,"blockhash":"` + v115TipHash + `","blocktime":1796650311,"category":"immature",` +
 	`"confirmations":1,"generated":true,"time":1796650208,"timereceived":1796650208,"trusted":false,` +
 	`"txid":"54ca102176c7910e3731e0d2a9d526ec8b58b2e88fafe6082404b81aabf45b25","vout":0,"walletconflicts":[]},` +
 	`{"abandoned":false,"account":"","address":"rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5",` +
-	`"amount":-3,"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1",` +
-	`"blocktime":1796650310,"category":"send","confirmations":2,"fee":-0.0000213,"time":1796650208,` +
+	`"amount":-3,"amount_grains":-300000000,"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1",` +
+	`"blocktime":1796650310,"category":"send","confirmations":2,"fee":-0.0000213,"fee_grains":-2130,"time":1796650208,` +
 	`"timereceived":1796650208,"trusted":false,` +
 	`"txid":"050484df4fb103f330a40b08ed9d48c5cfd5c222dbdd61a8e3b5d76f5ec04c5f","vout":0,"walletconflicts":[]},` +
 	`{"abandoned":false,"account":"default",` +
 	`"address":"rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5",` +
-	`"amount":3,"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1",` +
+	`"amount":3,"amount_grains":300000000,"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1",` +
 	`"blocktime":1796650310,"category":"receive","confirmations":2,"time":1796650208,"timereceived":1796650208,` +
 	`"trusted":false,"txid":"050484df4fb103f330a40b08ed9d48c5cfd5c222dbdd61a8e3b5d76f5ec04c5f","vout":0,` +
 	`"walletconflicts":[]}]`

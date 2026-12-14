@@ -135,16 +135,20 @@ type GetTransactionDetailsResult struct {
 	Account           string   `json:"account"`
 	Address           string   `json:"address,omitempty"`
 	Amount            float64  `json:"amount"`
+	AmountGrains      int64    `json:"amount_grains,omitempty"`
 	Category          string   `json:"category"`
 	InvolvesWatchOnly bool     `json:"involveswatchonly,omitempty"`
 	Fee               *float64 `json:"fee,omitempty"`
+	FeeGrains         int64    `json:"fee_grains,omitempty"`
 	Vout              uint32   `json:"vout"`
 }
 
 // GetTransactionResult models the data from the gettransaction command.
 type GetTransactionResult struct {
 	Amount          float64                       `json:"amount"`
+	AmountGrains    int64                         `json:"amount_grains,omitempty"`
 	Fee             float64                       `json:"fee,omitempty"`
+	FeeGrains       int64                         `json:"fee_grains,omitempty"`
 	Confirmations   int64                         `json:"confirmations"`
 	BlockHash       string                        `json:"blockhash"`
 	BlockIndex      int64                         `json:"blockindex"`
@@ -238,6 +242,7 @@ type ListTransactionsResult struct {
 	Account           string   `json:"account"`
 	Address           string   `json:"address,omitempty"`
 	Amount            float64  `json:"amount"`
+	AmountGrains      int64    `json:"amount_grains,omitempty"`
 	BIP125Replaceable string   `json:"bip125-replaceable,omitempty"`
 	BlockHash         string   `json:"blockhash,omitempty"`
 	BlockHeight       *int32   `json:"blockheight,omitempty"`
@@ -246,6 +251,7 @@ type ListTransactionsResult struct {
 	Category          string   `json:"category"`
 	Confirmations     int64    `json:"confirmations"`
 	Fee               *float64 `json:"fee,omitempty"`
+	FeeGrains         int64    `json:"fee_grains,omitempty"`
 	Generated         bool     `json:"generated,omitempty"`
 	InvolvesWatchOnly bool     `json:"involveswatchonly,omitempty"`
 	Label             *string  `json:"label,omitempty"`

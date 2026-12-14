@@ -1,8 +1,8 @@
 export interface Transaction {
   txid: string;
   type: 'received' | 'sent' | 'internal';
-  amount: number;
-  fee: number;
+  amountGrains: number;
+  feeGrains: number;
   confirmations: number;
   time: number;
   address: string;

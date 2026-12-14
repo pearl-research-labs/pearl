@@ -250,7 +250,7 @@ export default function WalletDashboard() {
               ) : (
                 activitiesPreview.map(activity => (
                   <div
-                    key={`${activity.type}_${activity.txid}_${activity.amount}`}
+                    key={`${activity.type}_${activity.txid}_${activity.amountGrains}`}
                     className="flex items-center justify-between rounded-lg border border-gray-200 bg-white p-4 shadow-sm transition-shadow hover:shadow-md"
                   >
                     <div className="flex items-center gap-3">
@@ -274,7 +274,7 @@ export default function WalletDashboard() {
                       }`}
                     >
                       {activity.type === 'received' ? '+' : activity.type === 'internal' ? '' : '-'}
-                      {activity.amount} PRL
+                      {formatGrains(activity.amountGrains)}
                     </div>
                   </div>
                 ))

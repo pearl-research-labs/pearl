@@ -103,6 +103,10 @@ reports a known fee as a negative value when it paid every input. The
 top-level `fee` is omitted for zero or unknown fees, including transactions
 where another party contributed inputs.
 
+For exact values use `amount_grains` and `fee_grains` in `gettransaction`,
+its details, and transaction listings. Both use the same signs as their PRL
+counterparts. Zero values and unknown fees are omitted.
+
 `details` follows the same per-output rules as `listtransactions`. The wallet
 omits individual change outputs and reports the fee only on the first send
 row. An internal transfer with only change outputs has one zero-amount send

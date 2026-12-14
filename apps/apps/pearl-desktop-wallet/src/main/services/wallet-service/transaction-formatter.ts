@@ -3,8 +3,8 @@ import {Transaction} from '../../../types/transaction';
 export type RawTransaction = {
   txid: string;
   category: string;
-  amount: number;
-  fee?: number;
+  amount_grains?: number;
+  fee_grains?: number;
   confirmations?: number;
   time: number;
   address?: string;
@@ -15,13 +15,14 @@ export type RawTransaction = {
 };
 
 function formatTransaction(tx: RawTransaction): Transaction {
+  const amount = tx.amount_grains ?? 0;
   const isReceived = tx.category === 'receive' || tx.category === 'generate';
 
   return {
     txid: tx.txid,
-    type: isReceived ? 'received' : tx.amount === 0 && !tx.address ? 'internal' : 'sent',
-    amount: Math.abs(tx.amount),
-    fee: tx.fee ? Math.abs(tx.fee) : 0,
+    type: isReceived ? 'received' : amount === 0 && !tx.address ? 'internal' : 'sent',
+    amountGrains: Math.abs(amount),
+    feeGrains: Math.abs(tx.fee_grains ?? 0),
     confirmations: tx.confirmations || 0,
     time: tx.time * 1000,
     address: tx.address || '',

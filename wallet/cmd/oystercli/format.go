@@ -31,6 +31,14 @@ func fmtPRL(a btcutil.Amount) string {
 	return trimPRL(sign + digits[:i] + "." + digits[i:])
 }
 
+// fmtHistoryAmount uses the legacy PRL field only for older wallet replies.
+func fmtHistoryAmount(grains int64, legacy float64) string {
+	if grains == 0 && legacy != 0 {
+		return fmtPRLFloat(legacy)
+	}
+	return fmtPRL(btcutil.Amount(grains))
+}
+
 // fmtPRLFloat renders a PRL value received as a float from the RPC layer.
 func fmtPRLFloat(v float64) string {
 	return trimPRL(strconv.FormatFloat(v, 'f', 8, 64))

@@ -132,3 +132,19 @@ func TestMaxMustStillMatchReview(t *testing.T) {
 	pending, _ := walletTxState(t, w)
 	require.Empty(t, pending)
 }
+
+func TestLargePaymentHistoryInGrains(t *testing.T) {
+	const amount int64 = 7_010_000_000_000_005
+	w := testWallet(t)
+	fundWallet(t, w, amount+10_000)
+	id := sendTo(t, w, amount, 1).TxHash()
+	result, err := w.GetTransaction(&id)
+	require.NoError(t, err)
+	require.Equal(t, -amount, result.AmountGrains)
+	require.EqualValues(t, -154, result.FeeGrains)
+	require.Equal(t, -amount, result.Details[0].AmountGrains)
+	list, err := w.ListAllTransactions()
+	require.NoError(t, err)
+	require.Equal(t, -amount, list[0].AmountGrains)
+	require.Equal(t, result.FeeGrains, list[0].FeeGrains)
+}

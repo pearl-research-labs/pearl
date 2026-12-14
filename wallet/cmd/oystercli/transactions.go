@@ -231,10 +231,10 @@ func showTransactionDetail(c *client, txid string) error {
 
 	rows := [][2]string{
 		{"Txid", tx.TxID},
-		{"Amount", fmtPRLFloat(tx.Amount)},
+		{"Amount", fmtHistoryAmount(tx.AmountGrains, tx.Amount)},
 	}
 	if tx.Fee != 0 {
-		rows = append(rows, [2]string{"Fee", fmtPRLFloat(tx.Fee)})
+		rows = append(rows, [2]string{"Fee", fmtHistoryAmount(tx.FeeGrains, tx.Fee)})
 	}
 	rows = append(rows,
 		[2]string{"Confirmations", fmt.Sprintf("%d", tx.Confirmations)},
@@ -251,7 +251,7 @@ func showTransactionDetail(c *client, txid string) error {
 		if target == "" {
 			target = "(no address)"
 		}
-		line := fmtPRLFloat(det.Amount) + "  " + target
+		line := fmtHistoryAmount(det.AmountGrains, det.Amount) + "  " + target
 		// The wallet names the account of a received output only; a send detail has none.
 		if det.Account != "" {
 			line += "  (" + det.Account + ")"

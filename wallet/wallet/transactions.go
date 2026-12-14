@@ -90,7 +90,8 @@ func transactionEntries(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *
 
 	addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 	funded := len(details.Debits) > 0
-	fee := listingFee(details).ToPRL()
+	fee := listingFee(details)
+	feePRL := fee.ToPRL()
 	receiveCategory := RecvCategory(details, syncHeight, net).String()
 
 	base := btcjson.ListTransactionsResult{
@@ -133,8 +134,10 @@ func transactionEntries(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *
 			send := entry
 			send.Category = "send"
 			send.Amount = -amount
+			send.AmountGrains = -output.Value
 			if len(entries) == 0 {
-				send.Fee = &fee
+				send.Fee = &feePRL
+				send.FeeGrains = int64(fee)
 			}
 			entries = append(entries, send)
 		}
@@ -142,6 +145,7 @@ func transactionEntries(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *
 			receive := entry
 			receive.Category = receiveCategory
 			receive.Amount = amount
+			receive.AmountGrains = output.Value
 			if len(addrs) == 1 {
 				receive.Account = addressAccount(addrMgr, addrmgrNs, addrs[0])
 			}
@@ -150,7 +154,8 @@ func transactionEntries(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *
 	}
 	if funded && len(entries) == 0 {
 		base.Category = "send"
-		base.Fee = &fee
+		base.Fee = &feePRL
+		base.FeeGrains = int64(fee)
 		entries = append(entries, base)
 	}
 	return entries
@@ -408,6 +413,7 @@ func (w *Wallet) TransactionDetails(hash *chainhash.Hash, dependencies bool) (*b
 		entries := transactionEntries(tx, d, w.Manager, height, w.chainParams)
 		result = &btcjson.GetTransactionResult{
 			Amount: net.ToPRL(), Fee: fee.ToPRL(),
+			AmountGrains: int64(net), FeeGrains: int64(fee),
 			TxID: d.Hash.String(),
 			Hex:  hex.EncodeToString(raw.Bytes()),
 			Time: d.Received.Unix(), TimeReceived: d.Received.Unix(),
@@ -428,6 +434,7 @@ func (w *Wallet) TransactionDetails(hash *chainhash.Hash, dependencies bool) (*b
 		for i, entry := range entries {
 			result.Details[i] = btcjson.GetTransactionDetailsResult{
 				Account: entry.Account, Address: entry.Address,
+				AmountGrains: entry.AmountGrains, FeeGrains: entry.FeeGrains,
 				Amount: entry.Amount, Category: entry.Category, Fee: entry.Fee, Vout: entry.Vout,
 			}
 		}

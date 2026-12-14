@@ -100,6 +100,8 @@ var helpDescs = map[string]string{
 	"help--result1":    "Help for specified command",
 
 	// GetTransactionResult help.
+	"gettransactionresult-amount_grains":   "Exact signed amount in grains",
+	"gettransactionresult-fee_grains":      "Exact signed fee in grains, omitted when zero or unknown",
 	"gettransactionresult-amount":          "Net amount received in PRL, excluding known fees. Payments sent are negative",
 	"gettransactionresult-fee":             "The fee as a negative amount in PRL, omitted when zero or unknown",
 	"gettransactionresult-confirmations":   "The number of block confirmations of the transaction",
@@ -117,6 +119,8 @@ var helpDescs = map[string]string{
 	"gettransactiondetailsresult-account":           "The receiving account, if known",
 	"gettransactiondetailsresult-address":           "The output address, if known",
 	"gettransactiondetailsresult-category":          `The kind of detail: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "receive" for all other received outputs`,
+	"gettransactiondetailsresult-amount_grains":     "Exact signed amount in grains",
+	"gettransactiondetailsresult-fee_grains":        "Exact signed fee in grains, omitted when zero or unknown",
 	"gettransactiondetailsresult-amount":            "The output amount in PRL, negative for sends",
 	"gettransactiondetailsresult-fee":               "The transaction fee in PRL on the first send entry only, negative or zero if unknown",
 	"gettransactiondetailsresult-vout":              "The transaction output index",
@@ -154,6 +158,8 @@ var helpDescs = map[string]string{
 	"listtransactionsresult-account":            "The receiving account, if known",
 	"listtransactionsresult-address":            "Payment address for a transaction output",
 	"listtransactionsresult-category":           `The kind of transaction: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "receive" for all other received outputs.  Note: A single output may be included multiple times under different categories`,
+	"listtransactionsresult-amount_grains":      "Exact signed amount in grains",
+	"listtransactionsresult-fee_grains":         "Exact signed fee in grains, omitted when zero or unknown",
 	"listtransactionsresult-amount":             "The output amount in PRL, negative for sends",
 	"listtransactionsresult-fee":                "The transaction fee in PRL on the first send entry only, negative or zero if unknown",
 	"listtransactionsresult-confirmations":      "The number of block confirmations of the transaction",

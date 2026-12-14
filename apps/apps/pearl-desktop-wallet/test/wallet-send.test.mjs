@@ -147,13 +147,13 @@ test('rebroadcast failure stays generic even when its message contains not relay
 test('activity keeps zero-fee sends and excludes immature mining rewards', () => {
   const {activityRows} = loadSource()('src/main/services/wallet-service/transaction-formatter.ts');
   const rows = activityRows([
-    {category: 'send', txid: 'payment', amount: -1, fee: 0, time: 1},
-    {category: 'send', txid: 'internal', amount: 0, fee: -0.000001, time: 2},
-    {category: 'immature', txid: 'reward', amount: 2, time: 2},
+    {category: 'send', txid: 'payment', amount_grains: -100000000, fee_grains: 0, time: 1},
+    {category: 'send', txid: 'internal', amount_grains: 0, fee_grains: -100, time: 2},
+    {category: 'immature', txid: 'reward', amount_grains: 200000000, time: 2},
   ]);
   assert.deepEqual(
-    rows.map(row => [row.txid, row.type, row.amount]),
-    [['payment', 'sent', 1], ['internal', 'internal', 0]]
+    rows.map(row => [row.txid, row.type, row.amountGrains]),
+    [['payment', 'sent', 100000000], ['internal', 'internal', 0]]
   );
 });
 
@@ -163,4 +163,16 @@ test('a balance or total outside the exact range is unavailable', async () => {
     const {bridge} = walletBridge({result: {...base, ...extra}});
     await assert.rejects(bridge.wallet.getBalanceSnapshot(), /exact amount range/);
   }
+});
+
+test('history displays the exact large payment reviewed before sending', () => {
+  const load = loadSource();
+  const {activityRows} = load('src/main/services/wallet-service/transaction-formatter.ts');
+  const {formatGrains} = load('src/renderer/src/lib/send-result.ts');
+  const [payment] = activityRows([
+    {category: 'send', amount: -70100000.00000004, amount_grains: -7010000000000005, fee_grains: -111},
+  ]);
+  assert.equal(formatGrains(payment.amountGrains), '70100000.00000005 PRL');
+  assert.equal(formatGrains(payment.feeGrains), '0.00000111 PRL');
+  assert.equal(formatGrains(Number.MAX_SAFE_INTEGER + 1), 'Unavailable');
 });
