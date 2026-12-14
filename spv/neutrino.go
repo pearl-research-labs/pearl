@@ -1169,24 +1169,27 @@ func (s *ChainService) peerHandler() {
 	}
 
 	var seedRetry <-chan time.Time
+	seedDelay := time.Minute
 	if !s.exclusive && !DisableDNSSeed && !isDevNetwork(s.chainParams.Net) {
 		s.seedPeers()
-		seedRetry = time.After(time.Minute)
+		seedRetry = time.After(seedDelay)
 	}
 
 out:
 	for {
 		select {
 		case <-seedRetry:
-			// An offline first launch leaves the connection manager with no
-			// addresses to retry. Stop reseeding once it has candidates.
-			seedRetry = nil
-			if state.Count() == 0 && s.addrManager.NumAddresses() == 0 {
+			// A nonempty cache can contain only unreachable or incompatible
+			// peers. Back off while disconnected, including after a later outage.
+			if state.Count() == 0 {
 				s.seedPeers()
-				seedRetry = time.After(time.Minute)
+				seedDelay = min(2*seedDelay, 10*time.Minute)
+			} else {
+				seedDelay = time.Minute
 			}
+			seedRetry = time.After(seedDelay)
 
-		// New peers connected to the server.
+			// New peers connected to the server.
 		case p := <-s.newPeers:
 			s.handleAddPeerMsg(state, p)
 

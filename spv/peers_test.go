@@ -201,19 +201,25 @@ func TestOfflineSeedRetry(t *testing.T) {
 					return []net.IP{net.IPv4(1, 2, 3, 4)}, nil
 				},
 			}
+			// A cached peer with no compact filters is unusable.
+			stale := wire.NetAddressV2FromBytes(time.Now(), wire.SFNodeNetwork, net.IPv4(1, 2, 3, 5), 44108)
+			s.addrManager.AddAddress(stale, stale)
 			s.wg.Add(1)
 			go s.peerHandler()
 			defer func() { close(s.quit); s.wg.Wait() }()
 			synctest.Wait()
-			require.Zero(t, s.addrManager.NumAddresses())
-			time.Sleep(5 * time.Minute)
+			require.Equal(t, 1, s.addrManager.NumAddresses())
+			time.Sleep(2 * time.Minute)
 			synctest.Wait()
 			if exclusive {
 				require.Zero(t, calls.Load())
-				require.Zero(t, s.addrManager.NumAddresses())
+				require.Equal(t, 1, s.addrManager.NumAddresses())
 			} else {
 				require.Equal(t, int32(2), calls.Load())
-				require.Equal(t, 1, s.addrManager.NumAddresses())
+				require.Equal(t, 2, s.addrManager.NumAddresses())
+				time.Sleep(3 * time.Minute)
+				synctest.Wait()
+				require.Equal(t, int32(3), calls.Load(), "retries should back off")
 			}
 		})
 	}
