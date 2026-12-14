@@ -659,7 +659,9 @@ func (s *ScopedKeyManager) storeNextAddresses(ns walletdb.ReadWriteBucket, accou
 		branchNum = InternalBranch
 	}
 
-	// Derive the appropriate branch key and ensure it is zeroed when done.
+	// Released wallets used DeriveNonStandard for both branch and child
+	// keys. Keep that derivation so restoration finds the same addresses.
+	// See TestV115SimnetWallet in wallet/legacy_scope_test.go.
 	branchKey, err := acctInfo.acctKeyPub.DeriveNonStandard(branchNum) // nolint:staticcheck
 	if err != nil {
 		str := fmt.Sprintf("failed to derive extended key branch %d",
@@ -674,8 +676,6 @@ func (s *ScopedKeyManager) storeNextAddresses(ns walletdb.ReadWriteBucket, accou
 		// invalid, so use a loop to derive the next valid child.
 		var nextKey *hdkeychain.ExtendedKey
 		for {
-			// TODO Or: what is the difference between DeriveNonStandard and Derive?
-			// Derive the next child in the chain branch.
 			key, err := branchKey.DeriveNonStandard(nextIndex) // nolint:staticcheck
 			if err != nil {
 				// When this particular child is invalid, skip to the

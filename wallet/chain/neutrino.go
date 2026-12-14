@@ -228,17 +228,11 @@ func (s *NeutrinoClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, er
 func (s *NeutrinoClient) FilterBlocks(
 	req *FilterBlocksRequest) (*FilterBlocksResponse, error) {
 
-	// TODO(wilmer): Investigate why polling it still necessary here. While testing, I ran into a few instances where
-	// the filter was not retrieved, leading to a panic. This should not happen in most cases thanks to the query logic
-	// revamp within Neutrino, but it seems there's still an uncovered edge case.
-	//
-	// TODO(conner): can optimize bandwidth by only fetching stripped blocks
 	return filterBlocks(req, s.pollCFilter, s.GetBlock)
 }
 
-// pollCFilter attempts to fetch a CFilter from the neutrino client. This is
-// used to get around the fact that the filter headers may lag behind the
-// highest known block header.
+// pollCFilter retries briefly because the filter headers needed to verify
+// a compact filter may still be catching up to the block headers.
 func (s *NeutrinoClient) pollCFilter(hash *chainhash.Hash) (*gcs.Filter, error) {
 	var (
 		filter *gcs.Filter

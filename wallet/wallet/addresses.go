@@ -36,12 +36,6 @@ func (w *Wallet) CurrentAddress(account uint32) (btcutil.Address, error) {
 
 	manager := w.Manager.ScopedKeyManager()
 
-	// The address manager uses OnCommit on the walletdb tx to update the
-	// in-memory state of the account state. But because the commit happens
-	// _after_ the account manager internal lock has been released, there
-	// is a chance for the address index to be accessed concurrently, even
-	// though the closure in OnCommit re-acquires the lock. To avoid this
-	// issue, we surround the whole address creation process with a lock.
 	w.newAddrMtx.Lock()
 	defer w.newAddrMtx.Unlock()
 
@@ -188,11 +182,8 @@ func (w *Wallet) RenameAccount(account uint32, newName string) error {
 	})
 }
 
-// NextAccount creates the next account and returns its account number.  The
-// name must be unique to the account.  In order to support automatic seed
-// restoring, new accounts may not be created when all of the previous 100
-// accounts have no transaction history (this is a deviation from the BIP0044
-// spec, which allows no unused account gaps).
+// NextAccount assigns the next sequential account number to a unique name.
+// When restoring from seed, include this account in the supplied account count.
 func (w *Wallet) NextAccount(name string) (uint32, error) {
 	manager := w.Manager.ScopedKeyManager()
 
@@ -228,12 +219,6 @@ func (w *Wallet) NewAddress(account uint32) (btcutil.Address, error) {
 		return nil, err
 	}
 
-	// The address manager uses OnCommit on the walletdb tx to update the
-	// in-memory state of the account state. But because the commit happens
-	// _after_ the account manager internal lock has been released, there
-	// is a chance for the address index to be accessed concurrently, even
-	// though the closure in OnCommit re-acquires the lock. To avoid this
-	// issue, we surround the whole address creation process with a lock.
 	w.newAddrMtx.Lock()
 	defer w.newAddrMtx.Unlock()
 
@@ -275,12 +260,6 @@ func (w *Wallet) NewChangeAddress(account uint32) (btcutil.Address, error) {
 		return nil, err
 	}
 
-	// The address manager uses OnCommit on the walletdb tx to update the
-	// in-memory state of the account state. But because the commit happens
-	// _after_ the account manager internal lock has been released, there
-	// is a chance for the address index to be accessed concurrently, even
-	// though the closure in OnCommit re-acquires the lock. To avoid this
-	// issue, we surround the whole address creation process with a lock.
 	w.newAddrMtx.Lock()
 	defer w.newAddrMtx.Unlock()
 
@@ -295,7 +274,7 @@ func (w *Wallet) NewChangeAddress(account uint32) (btcutil.Address, error) {
 		return nil, err
 	}
 
-	// Notify the rpc server about the newly created address.
+	// Register the new change address with the live P2P watch set.
 	err = chainClient.NotifyReceived([]btcutil.Address{addr})
 	if err != nil {
 		return nil, err

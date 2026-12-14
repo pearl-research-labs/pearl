@@ -79,6 +79,10 @@ type Wallet struct {
 	chainClientSynced  bool
 	chainClientSyncMtx sync.Mutex
 
+	// newAddrMtx serializes address issuance through the database commit
+	// and its callbacks, which advance the cached index after the manager
+	// releases its lock. Receive watches and rescan setup share this lock
+	// so a new address cannot fall between watch sets.
 	newAddrMtx    sync.Mutex
 	failedWatches map[uint32]btcutil.Address // guarded by newAddrMtx
 

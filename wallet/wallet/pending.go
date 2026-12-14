@@ -56,11 +56,13 @@ func (w *Wallet) pendingTxDetails(ns walletdb.ReadBucket, txHash chainhash.Hash)
 	return details, nil
 }
 
-// RemoveTransaction forgets the pending transaction txHash together with every pending transaction that spends from it,
-// so the inputs they consumed become spendable again. It returns the removed hashes, txHash first.
+// RemoveTransaction removes txHash and all its pending descendants from
+// the local wallet and returns the removed IDs, txHash first. The expected IDs
+// must match the exact set of pending descendants. Omitting them approves
+// none. On ErrDependenciesChanged, preview the transaction again.
 //
-// The network is not consulted: a peer that already holds the transaction may still mine it, in which case spending the
-// freed inputs again is a double-spend attempt. Callers must have warned the user before calling.
+// Warn the user before releasing the inputs. Local removal cannot cancel
+// a transaction already held by peers, and it may still confirm.
 func (w *Wallet) RemoveTransaction(txHash chainhash.Hash, expected ...chainhash.Hash) ([]chainhash.Hash, error) {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
@@ -114,13 +116,14 @@ func (w *Wallet) RemoveTransaction(txHash chainhash.Hash, expected ...chainhash.
 	return removed, nil
 }
 
-// RebroadcastTransaction announces the pending transaction txHash to the network again, preceded by any of its
-// ancestors that are still pending, in dependency order. Nothing re-announces a parent on its own, so a child whose
-// parent no peer holds would otherwise stay an orphan.
+// RebroadcastTransaction announces the original signed transactions in
+// dependency order, ending with txHash. The expected IDs must match the exact
+// set of pending ancestors. Omitting them approves none. On ErrDependenciesChanged,
+// preview the transaction again.
 //
-// An ancestor that no peer requests does not stop it, since peers that already hold the ancestor stay silent; any other
-// failure does. It sends through the backend directly to report this attempt's relay result while retaining the
-// existing record. Dropping a pending spend is the user's call via RemoveTransaction.
+// The returned IDs include transactions requested by peers, even if a later
+// relay failed. A request does not prove acceptance. Peers may already have a
+// parent, so lack of a request for that parent alone does not stop the chain.
 func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash, expected ...chainhash.Hash) ([]chainhash.Hash, error) {
 	chainClient, err := w.requireChainClient()
 	if err != nil {

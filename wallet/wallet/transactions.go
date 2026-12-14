@@ -26,8 +26,6 @@ import (
 // CreditCategory describes the type of wallet transaction output.  The category
 // of "sent transactions" (debits) is always "send", and is not expressed by
 // this type.
-//
-// TODO: This is a requirement of the RPC server and should be moved.
 type CreditCategory byte
 
 // These constants define the possible credit categories.
@@ -56,9 +54,6 @@ func (c CreditCategory) String() string {
 // RecvCategory returns the category of received credit outputs from a
 // transaction record.  The passed block chain height is used to distinguish
 // immature from mature coinbase outputs.
-//
-// TODO: This is intended for use by the RPC server and should be moved out of
-// this package at a later time.
 func RecvCategory(details *wtxmgr.TxDetails, syncHeight int32, net *chaincfg.Params) CreditCategory {
 	if blockchain.IsCoinBaseTx(&details.MsgTx) {
 		if hasMinConfs(
@@ -83,8 +78,6 @@ func IsChange(details *wtxmgr.TxDetails, cred wtxmgr.CreditRecord) bool {
 // the wallet paid out lists a send and every output paid to the wallet lists a receive, so a payment from the wallet
 // to its own address lists both. Omit individual change outputs. Keep a fee-only send for a transfer entirely
 // to internal addresses, so clients can still find and manage the pending transaction.
-//
-// TODO: This should be moved to the jsonrpc package.
 func transactionEntries(tx walletdb.ReadTx, details *wtxmgr.TxDetails, addrMgr *waddrmgr.Manager, syncHeight int32,
 	net *chaincfg.Params) []btcjson.ListTransactionsResult {
 
