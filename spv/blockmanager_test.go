@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -273,6 +274,64 @@ func generateResponses(msgs []wire.Message,
 	}
 
 	return responses, nil
+}
+
+// advancingFilterStore moves the block tip during the first checkpoint batch.
+type advancingFilterStore struct {
+	headerfs.FilterHeaderStore
+	advance func()
+}
+
+func (s *advancingFilterStore) ChainTip() (*chainhash.Hash, uint32, error) {
+	s.advance()
+	return s.FilterHeaderStore.ChainTip()
+}
+
+func TestFilterSyncMovingTip(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		height uint32
+		query  wire.Message
+	}{
+		{"live", 2, &wire.MsgGetCFHeaders{}},
+		{"another checkpoint", wire.CFCheckptInterval, &wire.MsgGetCFCheckpt{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bm, _, filters, err := setupBlockManager(t)
+			require.NoError(t, err)
+			setTip := func(height uint32) {
+				header := &wire.BlockHeader{Timestamp: time.Now(), MerkleRoot: chainhash.Hash{byte(height)}}
+				store := headerfs.NewMockBlockHeaderStore()
+				store.On("ChainTip").Return(header, height, nil)
+				bm.cfg.BlockHeaders = store
+				bm.newHeadersMtx.Lock()
+				bm.headerTip, bm.headerTipHash = height, header.BlockHash()
+				bm.newHeadersMtx.Unlock()
+			}
+			setTip(1)
+			bm.cfg.RegFilterHeaders = &advancingFilterStore{
+				FilterHeaderStore: filters,
+				advance:           sync.OnceFunc(func() { setTip(tc.height) }),
+			}
+
+			queries := make(chan wire.Message)
+			bm.cfg.queryAllPeers = func(msg wire.Message,
+				_ func(*ServerPeer, wire.Message, chan<- struct{}, chan<- struct{}), _ ...QueryOption) {
+				select {
+				case queries <- msg:
+				case <-bm.quit:
+				}
+			}
+			bm.wg.Go(bm.cfHandler)
+			t.Cleanup(func() { require.NoError(t, bm.Stop()) })
+			select {
+			case msg := <-queries:
+				require.IsType(t, tc.query, msg)
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "filter sync did not follow the new block tip")
+			}
+		})
+	}
 }
 
 // TestBlockManagerInitialInterval tests that the block manager is able to

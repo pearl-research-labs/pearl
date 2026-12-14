@@ -461,234 +461,150 @@ func (b *blockManager) resetHeaderList() error {
 	return nil
 }
 
-// cfHandler is the cfheader download handler for the block manager. It must be
-// run as a goroutine. It requests and processes cfheaders messages in a
-// separate goroutine from the peer handlers.
+// waitForHeaders checks ready with both header tips locked and releases
+// both locks before waiting. It returns false during shutdown.
+func (b *blockManager) waitForHeaders(ready func() bool) bool {
+	b.newHeadersSignal.L.Lock()
+	defer b.newHeadersSignal.L.Unlock()
+	for {
+		select {
+		case <-b.quit:
+			return false
+		default:
+		}
+		b.newFilterHeadersMtx.RLock()
+		ok := ready()
+		b.newFilterHeadersMtx.RUnlock()
+		if ok {
+			return true
+		}
+		b.newHeadersSignal.Wait()
+	}
+}
+
+// cfHandler catches up using checkpoints, then tracks the live block tip.
 func (b *blockManager) cfHandler() {
 	defer log.Trace("Committed filter header handler done")
 
-	var (
-		// allCFCheckpoints is a map from our peers to the list of
-		// filter checkpoints they respond to us with. We'll attempt to
-		// get filter checkpoints immediately up to the latest block
-		// checkpoint we've got stored to avoid doing unnecessary
-		// fetches as the block headers are catching up.
-		allCFCheckpoints map[string][]*chainhash.Hash
-
-		// lastCp will point to the latest block checkpoint we have for
-		// the active chain, if any.
-		lastCp chaincfg.Checkpoint
-
-		// blockCheckpoints is the list of block checkpoints for the
-		// active chain.
-		blockCheckpoints = b.cfg.ChainParams.Checkpoints
-	)
-
-	// Set the variable to the latest block checkpoint if we have any for
-	// this chain. Otherwise this block checkpoint will just stay at height
-	// 0, which will prompt us to look at the block headers to fetch
-	// checkpoints below.
-	if len(blockCheckpoints) > 0 {
-		lastCp = blockCheckpoints[len(blockCheckpoints)-1]
-	}
-
-waitForHeaders:
-	// We'll wait until the main header sync is either finished or the
-	// filter headers are lagging at least a checkpoint interval behind the
-	// block headers, before we actually start to sync the set of
-	// cfheaders. We do this to speed up the sync, as the check pointed
-	// sync is faster, than fetching each header from each peer during the
-	// normal "at tip" syncing.
-	log.Infof("Waiting for more block headers, then will start "+
-		"cfheaders sync from height %v...", b.filterHeaderTip)
-
-	b.newHeadersSignal.L.Lock()
-	b.newFilterHeadersMtx.RLock()
-	for !(b.filterHeaderTip+wire.CFCheckptInterval <= b.headerTip || b.BlockHeadersSynced()) {
-		b.newFilterHeadersMtx.RUnlock()
-		b.newHeadersSignal.Wait()
-
-		// While we're awake, we'll quickly check to see if we need to
-		// quit early.
-		select {
-		case <-b.quit:
-			b.newHeadersSignal.L.Unlock()
-			return
-
-		default:
-		}
-
-		// Re-acquire the lock in order to check for the filter header
-		// tip at the next iteration of the loop.
-		b.newFilterHeadersMtx.RLock()
-	}
-	b.newFilterHeadersMtx.RUnlock()
-	b.newHeadersSignal.L.Unlock()
-
-	// Now that the block headers are finished or ahead of the filter
-	// headers, we'll grab the current chain tip so we can base our filter
-	// header sync off of that.
-	lastHeader, lastHeight, err := b.cfg.BlockHeaders.ChainTip()
-	if err != nil {
-		log.Critical(err)
-		return
-	}
-	lastHash := lastHeader.BlockHash()
-
-	b.newFilterHeadersMtx.RLock()
-	log.Infof("Starting cfheaders sync from (block_height=%v, "+
-		"block_hash=%v) to (block_height=%v, block_hash=%v)",
-		b.filterHeaderTip, b.filterHeaderTipHash, lastHeight,
-		lastHeader.BlockHash())
-	b.newFilterHeadersMtx.RUnlock()
-
 	fType := wire.GCSFilterRegular
 	store := b.cfg.RegFilterHeaders
+	var lastCp chaincfg.Checkpoint
+	if cps := b.cfg.ChainParams.Checkpoints; len(cps) != 0 {
+		lastCp = cps[len(cps)-1]
+	}
 
-	log.Infof("Starting cfheaders sync for filter_type=%v", fType)
-
-	// If we have less than a full checkpoint's worth of blocks, such as on
-	// simnet, we don't really need to request checkpoints as we'll get 0
-	// from all peers. We can go on and just request the cfheaders.
-	var goodCheckpoints []*chainhash.Hash
-	for len(goodCheckpoints) == 0 && lastHeight >= wire.CFCheckptInterval {
-		// Quit if requested.
-		select {
-		case <-b.quit:
+	// Keep peer replies across rounds. A known block checkpoint can
+	// cover several batches while block headers are still arriving.
+	var allCFCheckpoints map[string][]*chainhash.Hash
+	for {
+		// Checkpointed fetching is faster when a full interval is available.
+		if !b.waitForHeaders(func() bool {
+			return b.filterHeaderTip+wire.CFCheckptInterval <= b.headerTip || b.BlockHeadersSynced()
+		}) {
 			return
-		default:
 		}
 
-		// If the height now exceeds the height at which we fetched the
-		// checkpoints last time, we must query our peers again.
-		if minCheckpointHeight(allCFCheckpoints) < lastHeight {
-			// Start by getting the filter checkpoints up to the
-			// height of our block header chain. If we have a chain
-			// checkpoint that is past this height, we use that
-			// instead. We do this so we don't have to fetch all
-			// filter checkpoints each time our block header chain
-			// advances.
-			// TODO(halseth): fetch filter checkpoints up to the
-			// best block of the connected peers.
-			bestHeight := lastHeight
-			bestHash := lastHash
-			if bestHeight < uint32(lastCp.Height) {
-				bestHeight = uint32(lastCp.Height)
-				bestHash = *lastCp.Hash
+		lastHeader, lastHeight, err := b.cfg.BlockHeaders.ChainTip()
+		if err != nil {
+			log.Critical(err)
+			return
+		}
+		lastHash := lastHeader.BlockHash()
+		b.newFilterHeadersMtx.RLock()
+		log.Infof("Starting cfheaders sync for filter_type=%v from (block_height=%v, "+
+			"block_hash=%v) to (block_height=%v, block_hash=%v)",
+			fType, b.filterHeaderTip, b.filterHeaderTipHash, lastHeight, lastHash)
+		b.newFilterHeadersMtx.RUnlock()
+
+		// Short chains have no checkpoints. Fetch their filters in the live loop.
+		var goodCheckpoints []*chainhash.Hash
+		for len(goodCheckpoints) == 0 && lastHeight >= wire.CFCheckptInterval {
+			// Quit if requested.
+			select {
+			case <-b.quit:
+				return
+			default:
 			}
 
-			log.Debugf("Getting filter checkpoints up to "+
-				"height=%v, hash=%v", bestHeight, bestHash)
-			allCFCheckpoints = b.getCheckpts(&bestHash, bestHeight, fType)
-			if len(allCFCheckpoints) == 0 {
-				log.Warnf("Unable to fetch set of " +
-					"candidate checkpoints, trying again...")
+			// If the height now exceeds the height at which we fetched the
+			// checkpoints last time, we must query our peers again.
+			if minCheckpointHeight(allCFCheckpoints) < lastHeight {
+				bestHeight := lastHeight
+				bestHash := lastHash
+				if bestHeight < uint32(lastCp.Height) {
+					bestHeight = uint32(lastCp.Height)
+					bestHash = *lastCp.Hash
+				}
 
+				log.Debugf("Getting filter checkpoints up to "+
+					"height=%v, hash=%v", bestHeight, bestHash)
+				allCFCheckpoints = b.getCheckpts(&bestHash, bestHeight, fType)
+				if len(allCFCheckpoints) == 0 {
+					log.Warnf("Unable to fetch set of " +
+						"candidate checkpoints, trying again...")
+
+					select {
+					case <-time.After(retryTimeout):
+					case <-b.quit:
+						return
+					}
+					continue
+				}
+			}
+
+			// Cap the received checkpoints at the current height, as we
+			// can only verify checkpoints up to the height we have block
+			// headers for.
+			checkpoints := make(map[string][]*chainhash.Hash)
+			for p, cps := range allCFCheckpoints {
+				for i, cp := range cps {
+					height := uint32(i+1) * wire.CFCheckptInterval
+					if height > lastHeight {
+						break
+					}
+					checkpoints[p] = append(checkpoints[p], cp)
+				}
+			}
+
+			// See if we can detect which checkpoint list is correct. If
+			// not, we will cycle again.
+			goodCheckpoints, err = b.resolveConflict(
+				checkpoints, store, fType,
+			)
+			if err != nil {
+				log.Warnf("got error attempting to determine correct "+
+					"cfheader checkpoints: %v, trying again", err)
+			}
+			if len(goodCheckpoints) == 0 {
 				select {
 				case <-time.After(retryTimeout):
 				case <-b.quit:
 					return
 				}
-				continue
 			}
 		}
 
-		// Cap the received checkpoints at the current height, as we
-		// can only verify checkpoints up to the height we have block
-		// headers for.
-		checkpoints := make(map[string][]*chainhash.Hash)
-		for p, cps := range allCFCheckpoints {
-			for i, cp := range cps {
-				height := uint32(i+1) * wire.CFCheckptInterval
-				if height > lastHeight {
-					break
-				}
-				checkpoints[p] = append(checkpoints[p], cp)
-			}
+		b.getCheckpointedCFHeaders(goodCheckpoints, store, fType)
+
+		// The block tip may have moved while the checkpoint batch was in flight.
+		if !b.BlockHeadersSynced() {
+			continue
 		}
-
-		// See if we can detect which checkpoint list is correct. If
-		// not, we will cycle again.
-		goodCheckpoints, err = b.resolveConflict(
-			checkpoints, store, fType,
-		)
-		if err != nil {
-			log.Warnf("got error attempting to determine correct "+
-				"cfheader checkpoints: %v, trying again", err)
-		}
-		if len(goodCheckpoints) == 0 {
-			select {
-			case <-time.After(retryTimeout):
-			case <-b.quit:
-				return
-			}
-		}
-	}
-
-	// Get all the headers up to the last known good checkpoint.
-	b.getCheckpointedCFHeaders(
-		goodCheckpoints, store, fType,
-	)
-
-	// Now we check the headers again. If the block headers are not yet
-	// current, then we go back to the loop waiting for them to finish.
-	if !b.BlockHeadersSynced() {
-		goto waitForHeaders
-	}
-
-	// If block headers are current, but the filter header tip is still
-	// lagging more than a checkpoint interval behind the block header tip,
-	// we also go back to the loop to utilize the faster check pointed
-	// fetching.
-	b.newHeadersMtx.RLock()
-	b.newFilterHeadersMtx.RLock()
-	if b.filterHeaderTip+wire.CFCheckptInterval <= b.headerTip {
+		b.newHeadersMtx.RLock()
+		b.newFilterHeadersMtx.RLock()
+		behind := b.filterHeaderTip+wire.CFCheckptInterval <= b.headerTip
 		b.newFilterHeadersMtx.RUnlock()
 		b.newHeadersMtx.RUnlock()
-		goto waitForHeaders
-	}
-	b.newFilterHeadersMtx.RUnlock()
-	b.newHeadersMtx.RUnlock()
-
-	log.Infof("Fully caught up with cfheaders at height "+
-		"%v, waiting at tip for new blocks", lastHeight)
-
-	// Now that we've been fully caught up to the tip of the current header
-	// chain, we'll wait here for a signal that more blocks have been
-	// connected. If this happens then we'll do another round to fetch the
-	// new set of filter new set of filter headers
-	for {
-		// We'll wait until the filter header tip and the header tip
-		// are mismatched.
-		b.newHeadersSignal.L.Lock()
-		b.newFilterHeadersMtx.RLock()
-		for b.filterHeaderTipHash == b.headerTipHash {
-			// We'll wait here until we're woken up by the
-			// broadcast signal.
-			b.newFilterHeadersMtx.RUnlock()
-			b.newHeadersSignal.Wait()
-
-			// Before we proceed, we'll check if we need to exit at
-			// all.
-			select {
-			case <-b.quit:
-				b.newHeadersSignal.L.Unlock()
-				return
-			default:
-			}
-
-			// Re-acquire the lock in order to check for the filter
-			// header tip at the next iteration of the loop.
-			b.newFilterHeadersMtx.RLock()
+		if !behind {
+			log.Infof("Switching to live cfheaders sync at block height %v", lastHeight)
+			break
 		}
-		b.newFilterHeadersMtx.RUnlock()
-		b.newHeadersSignal.L.Unlock()
+	}
 
-		// At this point, we know that there're a set of new filter
-		// headers to fetch, so we'll grab them now.
-		if err = b.getUncheckpointedCFHeaders(
-			store, fType,
-		); err != nil {
+	for b.waitForHeaders(func() bool {
+		return b.filterHeaderTipHash != b.headerTipHash
+	}) {
+		if err := b.getUncheckpointedCFHeaders(store, fType); err != nil {
 			log.Debugf("couldn't get uncheckpointed headers for "+
 				"%v: %v", fType, err)
 
@@ -697,13 +613,6 @@ waitForHeaders:
 			case <-b.quit:
 				return
 			}
-		}
-
-		// Quit if requested.
-		select {
-		case <-b.quit:
-			return
-		default:
 		}
 	}
 }
