@@ -26,8 +26,8 @@ import (
 // Wallet.CalculateBalance returns the total of the transaction store's unspent outputs with enough confirmations,
 // leaving out immature coinbase outputs. Each case fills a transaction store with random mined, coinbase and unmined
 // credits, credits spent by mined and by unmined transactions, and blocks above the synced height, then compares both
-// for several confirmation targets and synced heights. TestStoredMinedBalanceRandom in wtxmgr checks that the balance
-// released binaries compute from the stored mined balance gives the same total.
+// for several confirmation targets and synced heights. The store separately checks
+// that the mined total used by released binaries agrees with the credit index.
 func TestBalanceMatchesUnspentOutputs(t *testing.T) {
 	const tipHeight = 1000
 

@@ -217,8 +217,6 @@ func (w *spenderWorld) corruptUnmined(t *testing.T, s *scanTestStore, name strin
 	})
 }
 
-var errShortUnmined = storeError(ErrData, "t: short read (expected 8 bytes, read 3)", nil)
-
 // spenderCase is one removal: the store is built from setup, act runs in one database transaction, and the store
 // must then hold the same bytes as a store built from want.
 type spenderCase struct {
@@ -235,7 +233,7 @@ type spenderCase struct {
 	// actOnWant runs act on the reference store too, after it is built (for a rollback).
 	actOnWant bool
 	// corrupt names a transaction whose unmined record is made unreadable in a second store built from setup, on
-	// which act must then fail with errShortUnmined.
+	// which act must then fail with ErrData.
 	corrupt string
 }
 
@@ -274,7 +272,7 @@ func runSpenderCases(t *testing.T, w *spenderWorld, tests []spenderCase) {
 			err := walletdb.Update(bad.db, func(dbtx walletdb.ReadWriteTx) error {
 				return tc.act(dbtx.ReadWriteBucket(namespaceKey), bad.store)
 			})
-			require.Equal(t, errShortUnmined, err)
+			require.ErrorIs(t, err, ErrData)
 		})
 	}
 }

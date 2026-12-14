@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/blockchain"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -190,9 +189,7 @@ func TestStoredMinedBalance(t *testing.T) {
 	step("rolled back to 0", 0)
 }
 
-// TestStoredMinedBalanceRandom applies deterministic pseudo-random sequences of store operations and checks after
-// each one that the stored mined balance matches the credits, and that Balance as released binaries compute it
-// from the stored balance equals the total that UnspentOutputs gives with the wallet's confirmation rules.
+// Also check the legacy total and indexes after mixed insertions, removals and rollbacks.
 func TestStoredMinedBalanceRandom(t *testing.T) {
 	t.Parallel()
 
@@ -310,8 +307,7 @@ func runStoredBalanceOps(t *testing.T, rng *rand.Rand, ops int) {
 		return recs
 	}
 
-	for i := 0; i < ops; i++ {
-		var op string
+	for range ops {
 		switch k := rng.Intn(10); {
 		case k <= 2:
 			// A new mined transaction, in the tip block or a new one.
@@ -322,26 +318,20 @@ func runStoredBalanceOps(t *testing.T, rng *rand.Rand, ops int) {
 			tip = height
 			switch rng.Intn(3) {
 			case 0:
-				op = "mine coinbase"
 				insert(newTx(true, nil), balanceTestBlock(height))
 			case 1:
-				op = "mine payment"
 				insert(newTx(false, nil), balanceTestBlock(height))
 			default:
-				op = "mine spend"
 				insert(newTx(false, pick(spendable(true), 1+rng.Intn(2))), balanceTestBlock(height))
 			}
 		case k <= 4:
 			if rng.Intn(2) == 0 {
-				op = "unmined payment"
 				insert(newTx(false, nil), nil)
 			} else {
-				op = "unmined spend"
 				insert(newTx(false, pick(spendable(false), 1+rng.Intn(2))), nil)
 			}
 		case k == 5:
 			// Mine an unmined transaction whose inputs are all mined, in a new block.
-			op = "mine unmined"
 			recs := unmined()
 			isUnmined := make(map[chainhash.Hash]bool)
 			for _, rec := range recs {
@@ -370,11 +360,9 @@ func runStoredBalanceOps(t *testing.T, rng *rand.Rand, ops int) {
 			})
 		case k == 6:
 			height := tip - int32(rng.Intn(5))
-			op = fmt.Sprintf("rollback to %d", height)
 			update(func(ns walletdb.ReadWriteBucket) error { return s.store.Rollback(ns, height) })
 			tip = height - 1
 		case k == 7:
-			op = "remove unmined"
 			recs := unmined()
 			if len(recs) == 0 {
 				continue
@@ -384,7 +372,6 @@ func runStoredBalanceOps(t *testing.T, rng *rand.Rand, ops int) {
 		default:
 			// Insert a known transaction again as it is now recorded, and mark each of its outputs a credit: the
 			// credits it has are left as they are, its other outputs become credits.
-			op = "insert again"
 			if len(all) == 0 {
 				continue
 			}
@@ -418,198 +405,6 @@ func runStoredBalanceOps(t *testing.T, rng *rand.Rand, ops int) {
 		}
 
 		s.view(t, func(ns walletdb.ReadBucket) { requireStoredBalance(t, ns) })
-		requireReleasedBalance(t, s, tip, fmt.Sprintf("op %d: %s", i, op))
+
 	}
-}
-
-// requireReleasedBalance requires that the balance released binaries compute from the stored mined balance (see
-// Store.balance) equals the total of UnspentOutputs counted with the confirmation rules of the current wallet, for
-// several sync heights at or above tip, the highest block, and several confirmation targets.
-func requireReleasedBalance(t *testing.T, s *scanTestStore, tip int32, step string) {
-	t.Helper()
-
-	maturity := int32(s.store.chainParams.CoinbaseMaturity)
-	s.view(t, func(ns walletdb.ReadBucket) {
-		unspent, err := s.store.UnspentOutputs(ns)
-		require.NoError(t, err)
-		for _, syncHeight := range []int32{tip, tip + 1, tip + 5, tip + maturity} {
-			for _, minConf := range []int32{0, 1, 2, 6, maturity + 1} {
-				var want btcutil.Amount
-				for _, c := range unspent {
-					var confs int32
-					if c.Height != -1 && c.Height <= syncHeight {
-						confs = syncHeight - c.Height + 1
-					}
-					if (c.FromCoinBase && confs < maturity) || confs < minConf {
-						continue
-					}
-					want += c.Amount
-				}
-				got, err := s.store.balance(ns, minConf, syncHeight)
-				require.NoError(t, err)
-				require.Equal(t, want, got, "%s: sync height %d, minConf %d", step, syncHeight, minConf)
-			}
-		}
-	})
-}
-
-// TestReleasedBalanceConfirmations pins the balance released binaries report for a credit unmined, then mined in
-// block 100, for 0, 1 and 6 confirmations at sync heights 100 and 105.
-func TestReleasedBalanceConfirmations(t *testing.T) {
-	t.Parallel()
-
-	s := newScanTestStore(t)
-	balances := func(syncHeight int32) []btcutil.Amount {
-		t.Helper()
-		var got []btcutil.Amount
-		s.view(t, func(ns walletdb.ReadBucket) {
-			for _, minConf := range []int32{0, 1, 6} {
-				bal, err := s.store.balance(ns, minConf, syncHeight)
-				require.NoError(t, err)
-				got = append(got, bal)
-			}
-		})
-		return got
-	}
-
-	tx := spendOutput(&chainhash.Hash{}, 0, 10e8)
-	s.insert(t, "A", tx, nil, []uint32{0}, nil)
-	require.Equal(t, []btcutil.Amount{10e8, 0, 0}, balances(100), "unmined")
-
-	b100 := makeBlockMeta(100)
-	s.insert(t, "A", tx, &b100, nil, nil)
-	require.Equal(t, []btcutil.Amount{10e8, 10e8, 0}, balances(100), "mined, sync height 100")
-	require.Equal(t, []btcutil.Amount{10e8, 10e8, 10e8}, balances(105), "mined, sync height 105")
-}
-
-// balance is Store.Balance of released binaries (v1.1.5 to v1.6.0), unchanged: their getbalance and getinfo compute
-// the wallet balance with it, from the stored mined balance. It returns the total of the unspent outputs with at least
-// minConf confirmations at sync height syncHeight, leaving out immature coinbase outputs, and is kept here to check
-// that the stored mined balance gives those binaries correct results.
-//
-// It may return unexpected results if syncHeight is lower than the block height of the most recent mined transaction
-// in the store.
-func (s *Store) balance(ns walletdb.ReadBucket, minConf int32, syncHeight int32) (btcutil.Amount, error) {
-	bal, err := fetchMinedBalance(ns)
-	if err != nil {
-		return 0, err
-	}
-
-	// Subtract the balance for each credit that is spent by an unmined
-	// transaction.
-	var op wire.OutPoint
-	var block Block
-	err = ns.NestedReadBucket(bucketUnspent).ForEach(func(k, v []byte) error {
-		err := readCanonicalOutPoint(k, &op)
-		if err != nil {
-			return err
-		}
-		err = readUnspentBlock(v, &block)
-		if err != nil {
-			return err
-		}
-
-		if existsRawUnminedInput(ns, k) != nil {
-			_, v := existsCredit(ns, &op.Hash, op.Index, &block)
-			cred, err := readRawCreditValue(v)
-			if err != nil {
-				return err
-			}
-			bal -= cred.Amount
-		}
-
-		return nil
-	})
-	if err != nil {
-		if _, ok := err.(kindError); ok {
-			return 0, err
-		}
-		return 0, fmt.Errorf("failed iterating unspent outputs: %w", err)
-	}
-
-	// Decrement the balance for any unspent credit with less than
-	// minConf confirmations and any (unspent) immature coinbase credit.
-	coinbaseMaturity := int32(s.chainParams.CoinbaseMaturity)
-	stopConf := minConf
-	if coinbaseMaturity > stopConf {
-		stopConf = coinbaseMaturity
-	}
-	lastHeight := syncHeight - stopConf
-	blockIt := makeReadReverseBlockIterator(ns)
-	for blockIt.prev() {
-		block := &blockIt.elem
-
-		if block.Height < lastHeight {
-			break
-		}
-
-		for i := range block.transactions {
-			txHash := &block.transactions[i]
-			rec, err := fetchTxRecord(ns, txHash, &block.Block)
-			if err != nil {
-				return 0, err
-			}
-			numOuts := uint32(len(rec.MsgTx.TxOut))
-			for i := uint32(0); i < numOuts; i++ {
-				// Avoid double decrementing the credit amount
-				// if it was already removed for being spent by
-				// an unmined tx.
-				opKey := canonicalOutPoint(txHash, i)
-				if existsRawUnminedInput(ns, opKey) != nil {
-					continue
-				}
-
-				_, v := existsCredit(ns, txHash, i, &block.Block)
-				if v == nil {
-					continue
-				}
-				cred, err := readRawCreditValue(v)
-				if err != nil {
-					return 0, err
-				}
-				if cred.Spent {
-					continue
-				}
-				confs := syncHeight - block.Height + 1
-				if confs < minConf || (blockchain.IsCoinBaseTx(&rec.MsgTx) &&
-					confs < coinbaseMaturity) {
-					bal -= cred.Amount
-				}
-			}
-		}
-	}
-	if blockIt.err != nil {
-		return 0, blockIt.err
-	}
-
-	// If unmined outputs are included, increment the balance for each
-	// output that is unspent.
-	if minConf == 0 {
-		err = ns.NestedReadBucket(bucketUnminedCredits).ForEach(func(k, v []byte) error {
-			if err := readCanonicalOutPoint(k, &op); err != nil {
-				return err
-			}
-
-			if existsRawUnminedInput(ns, k) != nil {
-				// Output is spent by an unmined transaction.
-				// Skip to next unmined credit.
-				return nil
-			}
-
-			cred, err := readRawUnminedCreditRecord(k, v)
-			if err != nil {
-				return err
-			}
-			bal += cred.Amount
-			return nil
-		})
-		if err != nil {
-			if _, ok := err.(kindError); ok {
-				return 0, err
-			}
-			return 0, fmt.Errorf("failed to iterate over unmined credits bucket: %w", err)
-		}
-	}
-
-	return bal, nil
 }

@@ -26,6 +26,17 @@ func TestStoreRejectsDamagedRecords(t *testing.T) {
 		require.ErrorIs(t, err, ErrData)
 	})
 
+	t.Run("pending credit past the last output", func(t *testing.T) {
+		s, db := testStore(t)
+		ns := openRW(t, db)
+		rec := txRecord(t, spendOutput(&chainhash.Hash{1}, 0, 1e8), timeNow())
+		require.NoError(t, s.InsertTx(ns, rec, nil))
+		require.Error(t, s.AddCredit(ns, rec, nil, 1, false))
+		require.NoError(t, putRawUnminedCredit(ns, canonicalOutPoint(&rec.Hash, 1), valueUnminedCredit(1e8, false)))
+		_, err := s.OutputsToWatch(ns)
+		require.ErrorIs(t, err, ErrData)
+	})
+
 	t.Run("truncated pending transaction", func(t *testing.T) {
 		s, db := testStore(t)
 		ns := openRW(t, db)
