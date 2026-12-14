@@ -52,15 +52,12 @@ func requireSameAddr(t *testing.T, ma ManagedAddress, account, branch, index uin
 func (e *branchTestEnv) requireUnknown(addr btcutil.Address) {
 	e.t.Helper()
 
-	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+	e.view(func(ns walletdb.ReadBucket) {
 		_, err := e.sm.Address(ns, addr)
 		require.True(e.t, IsError(err, ErrAddressNotFound), "Address(%v): %v", addr, err)
 		_, err = e.sm.AddrAccount(ns, addr)
 		require.True(e.t, IsError(err, ErrAddressNotFound), "AddrAccount(%v): %v", addr, err)
-		return nil
 	})
-	require.NoError(e.t, err)
 }
 
 // requireKnown checks, in a read transaction of its own, that Address and AddrAccount find the address of the account
@@ -68,8 +65,7 @@ func (e *branchTestEnv) requireUnknown(addr btcutil.Address) {
 func (e *branchTestEnv) requireKnown(account, branch, index uint32) {
 	e.t.Helper()
 
-	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+	e.view(func(ns walletdb.ReadBucket) {
 		addr := wantAcctAddr(e.t, account, branch, index)
 		ma, err := e.sm.Address(ns, addr)
 		require.NoError(e.t, err)
@@ -77,9 +73,7 @@ func (e *branchTestEnv) requireKnown(account, branch, index uint32) {
 		acct, err := e.sm.AddrAccount(ns, addr)
 		require.NoError(e.t, err)
 		require.Equal(e.t, account, acct)
-		return nil
 	})
-	require.NoError(e.t, err)
 }
 
 // requireCacheHasRows checks that every address in the address cache of the manager under test has a row in the

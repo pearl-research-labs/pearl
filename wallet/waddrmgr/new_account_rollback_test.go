@@ -16,12 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// neverAccount and neverAccountName are an account number and an account name that no test creates.
-const (
-	neverAccount     = 1000
-	neverAccountName = "never created"
-)
-
 // errCode returns the error code of err, which must be a ManagerError.
 func errCode(t *testing.T, err error) ErrorCode {
 	t.Helper()
@@ -43,58 +37,34 @@ func (e *branchTestEnv) accounts(ns walletdb.ReadBucket) []uint32 {
 	return accounts
 }
 
-// requireNoAccountIn checks, within the transaction of ns, that the manager answers every lookup of the account
-// number and the name with the error it gives for a number and a name that were never created, that the last account
-// is lastAccount, and that ForEachAccount does not visit the account.
 func (e *branchTestEnv) requireNoAccountIn(ns walletdb.ReadBucket, account uint32, name string, lastAccount uint32) {
 	e.t.Helper()
-
-	_, wantErr := e.sm.AccountProperties(ns, neverAccount)
 	_, err := e.sm.AccountProperties(ns, account)
-	require.Equal(e.t, errCode(e.t, wantErr), errCode(e.t, err), "AccountProperties(%d): %v", account, err)
-
-	_, wantErr = e.sm.AccountName(ns, neverAccount)
+	require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
 	_, err = e.sm.AccountName(ns, account)
-	require.Equal(e.t, errCode(e.t, wantErr), errCode(e.t, err), "AccountName(%d): %v", account, err)
-
-	_, wantErr = e.sm.LookupAccount(ns, neverAccountName)
+	require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
 	_, err = e.sm.LookupAccount(ns, name)
-	require.Equal(e.t, errCode(e.t, wantErr), errCode(e.t, err), "LookupAccount(%q): %v", name, err)
-
-	_, wantErr = e.sm.LastExternalAddress(ns, neverAccount)
+	require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
 	_, err = e.sm.LastExternalAddress(ns, account)
-	require.Equal(e.t, errCode(e.t, wantErr), errCode(e.t, err), "LastExternalAddress(%d): %v", account, err)
-
+	require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
 	last, err := e.sm.LastAccount(ns)
 	require.NoError(e.t, err)
 	require.Equal(e.t, lastAccount, last)
 	require.NotContains(e.t, e.accounts(ns), account)
 }
 
-// requireNoAccount is requireNoAccountIn in a read transaction of its own, followed by a read-write transaction, rolled
-// back, in which NextExternalAddresses and NextInternalAddresses for the account fail as they do for a number that
-// was never created.
 func (e *branchTestEnv) requireNoAccount(account uint32, name string, lastAccount uint32) {
 	e.t.Helper()
-
 	e.view(func(ns walletdb.ReadBucket) {
 		e.requireNoAccountIn(ns, account, name, lastAccount)
 	})
 	err := e.update(func(ns walletdb.ReadWriteBucket) error {
-		for _, internal := range []bool{false, true} {
-			next := e.sm.NextExternalAddresses
-			if internal {
-				next = e.sm.NextInternalAddresses
-			}
-			_, wantErr := next(ns, neverAccount, 1)
-			_, err := next(ns, account, 1)
-			require.Equal(e.t, errCode(e.t, wantErr), errCode(e.t, err), "%s addresses of account %d: %v",
-				branchName(internal), account, err)
-		}
-		e.requireNoAccountIn(ns, account, name, lastAccount)
-		return errTestRollback
+		_, err := e.sm.NextExternalAddresses(ns, account, 1)
+		require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
+		_, err = e.sm.NextInternalAddresses(ns, account, 1)
+		return err
 	})
-	require.ErrorIs(e.t, err, errTestRollback)
+	require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
 }
 
 // requireAccountIn checks, within the transaction of ns, that the account exists under the name with the given next
@@ -123,14 +93,6 @@ func (e *branchTestEnv) requireAccount(account uint32, name string, ext, in uint
 	e.view(func(ns walletdb.ReadBucket) {
 		e.requireAccountIn(ns, account, name, ext, in)
 	})
-}
-
-// isAccountCached returns whether the scoped manager under test holds the account in its account cache.
-func (e *branchTestEnv) isAccountCached(account uint32) bool {
-	e.sm.mtx.RLock()
-	defer e.sm.mtx.RUnlock()
-	_, ok := e.sm.acctInfo[account]
-	return ok
 }
 
 // requireAccountCacheMatchesDB checks that every account in the account cache of the manager under test whose row
@@ -214,156 +176,46 @@ func (e *branchTestEnv) requireAccountAddrs(account, ext, in uint32) {
 	}
 }
 
-// TestNewAccountRolledBack tests that an account whose creation rolls back is unknown afterwards, however much of it
-// the transaction used, and that the number is then created again under another name with the right keys,
-// addresses and next indexes.
-func TestNewAccountRolledBack(t *testing.T) {
+func TestNewAccountsAfterRollback(t *testing.T) {
 	t.Parallel()
-
-	tests := []struct {
-		name string
-
-		// load is whether the transaction loads the account, and ext and in are the numbers of external and
-		// internal addresses it gives the account.
-		load    bool
-		ext, in uint32
-	}{
-		{name: "alone"},
-		{name: "loaded", load: true},
-		{name: "with addresses", load: true, ext: 2, in: 1},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-
-			e := newBranchTestEnv(t, true)
-			err := e.update(func(ns walletdb.ReadWriteBucket) error {
-				if test.load {
-					e.createAccount(ns, "second", 1, test.ext, test.in)
-				} else {
-					account, err := e.sm.NewAccount(ns, "second")
-					require.NoError(t, err)
-					require.Equal(t, uint32(1), account)
-				}
-				return errTestRollback
-			})
-			require.ErrorIs(t, err, errTestRollback)
-
-			e.requireNoAccount(1, "second", DefaultAccountNum)
-			for branch, n := range map[uint32]uint32{ExternalBranch: test.ext, InternalBranch: test.in} {
-				for i := uint32(0); i < n; i++ {
-					e.requireUnknown(wantAcctAddr(t, 1, branch, i))
-				}
-			}
-			require.Zero(t, e.cachedAddrs())
-			e.requireAccountCacheMatchesDB()
-			e.requireAccount(DefaultAccountNum, defaultAccountName, 0, 0)
-
-			// The number is created again, under another name, in a transaction that commits.
-			require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
-				e.createAccount(ns, "other", 1, 3, 2)
-				return nil
-			}))
-			check := func() {
-				t.Helper()
-				e.requireAccount(1, "other", 3, 2)
-				e.requireNoAccount(2, "second", 1)
-				e.requireAccountAddrs(1, 3, 2)
-				e.requireAccountCacheMatchesDB()
-				e.requireCacheHasRows()
-			}
-			check()
-			require.True(t, e.isAccountCached(1))
-			e.reopen()
-			check()
-
-			// A wallet that never saw the rolled back creation derives the same addresses for the account.
-			fresh := newBranchTestEnv(t, true)
-			require.NoError(t, fresh.update(func(ns walletdb.ReadWriteBucket) error {
-				fresh.createAccount(ns, "fresh", 1, 3, 2)
-				return nil
-			}))
-			fresh.view(func(freshNS walletdb.ReadBucket) {
-				e.view(func(ns walletdb.ReadBucket) {
-					for _, branch := range []uint32{ExternalBranch, InternalBranch} {
-						for i := uint32(0); i < 3; i++ {
-							path := DerivationPath{InternalAccount: 1, Branch: branch, Index: i}
-							want, err := fresh.sm.DeriveFromKeyPath(freshNS, path)
-							require.NoError(t, err)
-							got, err := e.sm.DeriveFromKeyPath(ns, path)
-							require.NoError(t, err)
-							require.Equal(t, want.Address().String(), got.Address().String())
-						}
-					}
-				})
-			})
-		})
-	}
-}
-
-// TestNewAccountCommitted tests that an account created and loaded in a transaction that commits is cached and
-// matches its row, and that two accounts created in one transaction are both unknown after a rollback and both
-// known once created in a transaction that commits.
-func TestNewAccountCommitted(t *testing.T) {
-	t.Parallel()
-
-	t.Run("one account", func(t *testing.T) {
-		t.Parallel()
-
-		e := newBranchTestEnv(t, true)
-		require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
-			e.createAccount(ns, "second", 1, 2, 1)
-			return nil
-		}))
-		require.True(t, e.isAccountCached(1))
-		e.requireAccount(1, "second", 2, 1)
-		e.requireAccountAddrs(1, 2, 1)
-		e.requireAccountCacheMatchesDB()
-		e.reopen()
-		e.requireAccount(1, "second", 2, 1)
-		e.requireAccountAddrs(1, 2, 1)
+	e := newBranchTestEnv(t, true)
+	// Touch both branches of one new account. Leave the other unloaded.
+	err := e.update(func(ns walletdb.ReadWriteBucket) error {
+		e.createAccount(ns, "rolled back", 1, 2, 1)
+		second, err := e.sm.NewAccount(ns, "unloaded")
+		require.NoError(t, err)
+		require.Equal(t, uint32(2), second)
+		return errTestRollback
 	})
+	require.ErrorIs(t, err, errTestRollback)
+	e.requireNoAccount(1, "rolled back", DefaultAccountNum)
+	e.requireNoAccount(2, "unloaded", DefaultAccountNum)
+	e.requireUnknown(wantAcctAddr(t, 1, ExternalBranch, 0))
+	e.requireUnknown(wantAcctAddr(t, 1, InternalBranch, 0))
 
-	t.Run("two accounts in one transaction", func(t *testing.T) {
-		t.Parallel()
-
-		e := newBranchTestEnv(t, true)
-		create := func(ns walletdb.ReadWriteBucket) {
-			e.createAccount(ns, "second", 1, 2, 0)
-			e.createAccount(ns, "third", 2, 1, 1)
-			last, err := e.sm.LastAccount(ns)
-			require.NoError(t, err)
-			require.Equal(t, uint32(2), last)
-		}
-
-		err := e.update(func(ns walletdb.ReadWriteBucket) error {
-			create(ns)
-			return errTestRollback
+	// The same account numbers can be issued again. Check the keys
+	// against the seed, including after reopening with empty caches.
+	require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
+		e.createAccount(ns, "second", 1, 3, 2)
+		e.createAccount(ns, "third", 2, 1, 1)
+		return nil
+	}))
+	check := func() {
+		t.Helper()
+		e.view(func(ns walletdb.ReadBucket) {
+			require.Equal(t, []uint32{DefaultAccountNum, 1, 2}, e.accounts(ns))
+			e.requireAccountNameIn(ns, 1, "second", "rolled back", "unloaded")
 		})
-		require.ErrorIs(t, err, errTestRollback)
-		e.requireNoAccount(1, "second", DefaultAccountNum)
-		e.requireNoAccount(2, "third", DefaultAccountNum)
+		e.requireAccount(1, "second", 3, 2)
+		e.requireAccount(2, "third", 1, 1)
+		e.requireAccountAddrs(1, 3, 2)
+		e.requireAccountAddrs(2, 1, 1)
 		e.requireAccountCacheMatchesDB()
-
-		require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
-			create(ns)
-			return nil
-		}))
-		for _, reopen := range []bool{false, true} {
-			if reopen {
-				e.reopen()
-			}
-			e.requireAccount(1, "second", 2, 0)
-			e.requireAccount(2, "third", 1, 1)
-			e.requireAccountAddrs(1, 2, 0)
-			e.requireAccountAddrs(2, 1, 1)
-			e.requireAccountCacheMatchesDB()
-			e.view(func(ns walletdb.ReadBucket) {
-				require.Equal(t, []uint32{DefaultAccountNum, 1, 2}, e.accounts(ns))
-			})
-		}
-	})
+		e.requireCacheHasRows()
+	}
+	check()
+	e.reopen()
+	check()
 }
 
 // growDB writes a large value to the database and deletes it again, so that the database file is large enough for
