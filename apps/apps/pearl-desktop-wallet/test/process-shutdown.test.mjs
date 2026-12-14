@@ -395,3 +395,20 @@ test('WalletProcess.stop during startup polling stops the spawned daemon and doe
   assert.equal(spawnedProc.exitCode, 0);
   assert.equal(walletProcess.isRunning(), false);
 });
+
+test('orphan detection recognizes the actual mainnet and testnet launch arguments', () => {
+  const {parseOrphanDaemons} = loadSource()('src/main/services/orphan-daemon.ts');
+  const binary = '/Applications/Pearl Wallet/bin/oyster';
+  const dir = '/tmp/Pearl Wallet';
+  for (const walletFlag of ['', '--testnet2']) {
+    const WalletProcess = loadWalletProcess({
+      '../config/network-config': {getCurrentNetworkConfig: () => ({rpcPort: 8335, walletFlag})},
+    });
+    const command = dataDir => {
+      const wallet = new WalletProcess({dataDir}, {});
+      return [binary, ...wallet.getWalletArgs(dataDir + '/rpc.conf')].join(' ');
+    };
+    const output = [`501 ${command(dir)}`, `502 ${command(dir + ' backup')}`].join('\n');
+    assert.deepEqual(parseOrphanDaemons(output, binary, dir, []), [501]);
+  }
+});

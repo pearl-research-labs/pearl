@@ -22,7 +22,12 @@ function parseOrphanDaemons(psOutput: string, binaryPath: string, dataDir: strin
     // A space alone could be part of a longer wallet name.
     const args = command.slice(binaryPath.length);
     const flag = ' --appdata=' + dataDir;
-    if (args.endsWith(flag) || args.includes(flag + ' --configfile=') || args.includes(flag + ' --createfromfile=')) {
+    if (
+      args.endsWith(flag) ||
+      args.includes(flag + ' --configfile=') ||
+      args.includes(flag + ' --testnet2 --configfile=') ||
+      args.includes(flag + ' --createfromfile=')
+    ) {
       pids.push(pid);
     }
   }
