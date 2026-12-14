@@ -226,9 +226,13 @@ class TestPoolStratumClient:
             start = len(writer.writes)
             await wait_for_write_count(writer, start + 1)
             reader.feed_line({"id": latest_request(writer)["id"], "result": [[], extranonce1]})
-            await wait_for_write_count(writer, start + 2)
-            reader.feed_line({"id": latest_request(writer)["id"], "result": True})
-            await task
+            # On a reconnect the gateway first suggests the previous difficulty.
+            while not task.done():
+                start += 1
+                await wait_for_write_count(writer, start + 1)
+                reader.feed_line({"id": latest_request(writer)["id"], "result": True})
+                if latest_request(writer)["method"] == "mining.authorize":
+                    await task
 
         await handshake("00000001")
         await client._on_mining_notify(mining_notify_params(job_id="job-1"))
