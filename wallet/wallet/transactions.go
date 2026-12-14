@@ -545,8 +545,15 @@ func (w *Wallet) newestFirst(txmgrNs walletdb.ReadBucket) iter.Seq2[*wtxmgr.TxDe
 // single wallet address in transactions with at least minConf confirmations. A minConf of 0 or less also counts
 // unmined transactions.
 func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcutil.Amount, error) {
+	if !addr.IsForNet(w.chainParams) {
+		return 0, nil
+	}
+	script, err := txscript.PayToAddrScript(addr)
+	if err != nil {
+		return 0, err
+	}
 	var amount btcutil.Amount
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
 
 		synced, err := storedSyncHeight(tx)
@@ -554,11 +561,7 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 			return err
 		}
 
-		var (
-			addrStr    = addr.EncodeAddress()
-			stopHeight int32
-		)
-
+		var stopHeight int32
 		if minConf > 0 {
 			stopHeight = synced - minConf + 1
 			// No block has minConf confirmations. A negative stop height would range over every transaction.
@@ -572,19 +575,8 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 			for i := range details {
 				detail := &details[i]
 				for _, cred := range detail.Credits {
-					pkScript := detail.MsgTx.TxOut[cred.Index].PkScript
-					_, addrs, _, err := txscript.ExtractPkScriptAddrs(pkScript,
-						w.chainParams)
-					// An error creating addresses from the output script only
-					// indicates a non-standard script, so ignore this credit.
-					if err != nil {
-						continue
-					}
-					for _, a := range addrs {
-						if addrStr == a.EncodeAddress() {
-							amount += cred.Amount
-							break
-						}
+					if bytes.Equal(detail.MsgTx.TxOut[cred.Index].PkScript, script) {
+						amount += cred.Amount
 					}
 				}
 			}
