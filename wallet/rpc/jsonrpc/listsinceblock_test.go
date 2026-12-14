@@ -46,7 +46,7 @@ var (
 )
 
 // callListSinceBlock calls listsinceblock with params and returns its result, failing the test on an error.
-func callListSinceBlock(t *testing.T, w *wallet.Wallet, params ...interface{}) btcjson.ListSinceBlockResult {
+func callListSinceBlock(t *testing.T, w *wallet.Wallet, params ...any) btcjson.ListSinceBlockResult {
 	t.Helper()
 	resp, rpcErr := callHandler(t, w, "listsinceblock", params...)
 	require.Nil(t, rpcErr, "%v", params)
@@ -159,25 +159,25 @@ func TestV115ListSinceBlock(t *testing.T) {
 			// Errors.
 			for _, test := range []struct {
 				name    string
-				params  []interface{}
+				params  []any
 				wantErr *btcjson.RPCError
 			}{
-				{"unknown hash", []interface{}{strings.Repeat("ab", 32)}, errBlockNotFound},
-				{"short unknown hash", []interface{}{"1"}, errBlockNotFound},
+				{"unknown hash", []any{strings.Repeat("ab", 32)}, errBlockNotFound},
+				{"short unknown hash", []any{"1"}, errBlockNotFound},
 				{
-					"malformed hash", []interface{}{"zz"},
+					"malformed hash", []any{"zz"},
 					&btcjson.RPCError{
 						Code:    btcjson.ErrRPCDeserialization,
 						Message: "encoding/hex: invalid byte: U+007A 'z'",
 					},
 				},
 				{
-					"too long hash", []interface{}{strings.Repeat("ab", 33)},
+					"too long hash", []any{strings.Repeat("ab", 33)},
 					&btcjson.RPCError{Code: btcjson.ErrRPCDeserialization, Message: chainhash.ErrHashStrSize.Error()},
 				},
-				{"zero targetconfirmations", []interface{}{nil, 0}, errTargetConfs},
-				{"negative targetconfirmations", []interface{}{nil, -1}, errTargetConfs},
-				{"most negative targetconfirmations", []interface{}{v115Hash50, math.MinInt64}, errTargetConfs},
+				{"zero targetconfirmations", []any{nil, 0}, errTargetConfs},
+				{"negative targetconfirmations", []any{nil, -1}, errTargetConfs},
+				{"most negative targetconfirmations", []any{v115Hash50, math.MinInt64}, errTargetConfs},
 			} {
 				resp, rpcErr := callHandler(t, w, "listsinceblock", test.params...)
 				require.Nil(t, resp, test.name)
@@ -369,7 +369,7 @@ func TestV115ListSinceBlockZeroHash(t *testing.T) {
 // available only through the new scan's notifications.
 type notifyingChainClient struct {
 	chain.Interface
-	ntfns     chan interface{}
+	ntfns     chan any
 	hashes    [114]chainhash.Hash
 	rescanned chan chainhash.Hash
 }
@@ -387,7 +387,7 @@ func (c *notifyingChainClient) Rescan(start *chainhash.Hash, _ []btcutil.Address
 	return nil
 }
 
-func (c *notifyingChainClient) Notifications() <-chan interface{} { return c.ntfns }
+func (c *notifyingChainClient) Notifications() <-chan any { return c.ntfns }
 
 func (c *notifyingChainClient) Stop() {}
 
@@ -416,7 +416,7 @@ func TestV115ListSinceBlockAfterReorg(t *testing.T) {
 	w := openV115Wallet(t)
 	tip, err := chainhash.NewHashFromStr(v115Hash114)
 	require.NoError(t, err)
-	client := &notifyingChainClient{ntfns: make(chan interface{}), rescanned: make(chan chainhash.Hash, 1)}
+	client := &notifyingChainClient{ntfns: make(chan any), rescanned: make(chan chainhash.Hash, 1)}
 	for h := range client.hashes {
 		_, client.hashes[h], err = w.ListSinceBlock(tip, int64(115-h))
 		require.NoError(t, err)

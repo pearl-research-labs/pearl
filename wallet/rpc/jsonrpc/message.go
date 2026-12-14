@@ -119,7 +119,7 @@ func ParseWitnessStack(data []byte) (wire.TxWitness, error) {
 	witness := make(wire.TxWitness, witnessCount)
 
 	// Read each witness item
-	for i := uint64(0); i < witnessCount; i++ {
+	for i := range witnessCount {
 		witnessItem, err := wire.ReadVarBytes(reader, 0, txscript.MaxScriptSize, "witness item")
 		if err != nil {
 			return nil, fmt.Errorf("failed to read witness item %d: %w", i, err)

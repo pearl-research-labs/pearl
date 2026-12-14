@@ -63,7 +63,7 @@ func TestExportDoctorReportRedactsSecrets(t *testing.T) {
 }
 
 func TestDoctorChecksRelay(t *testing.T) {
-	c, _ := fakeRPCClient(t, func(req rpcRequest) interface{} {
+	c, _ := fakeRPCClient(t, func(req rpcRequest) any {
 		if req.Method == "walletislocked" {
 			return true
 		}

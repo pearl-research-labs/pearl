@@ -79,7 +79,7 @@ func TestV115AccountRequests(t *testing.T) {
 
 	type request struct {
 		method  string
-		params  []interface{}
+		params  []any
 		want    string
 		wantErr *btcjson.RPCError
 	}
@@ -102,28 +102,28 @@ func TestV115AccountRequests(t *testing.T) {
 		run(t, []request{
 			{method: "listaccounts", want: `{"default":48440.57698065,"renamed":0.9999845,"second":1.9999787}`},
 			{
-				method: "listaccounts", params: []interface{}{5},
+				method: "listaccounts", params: []any{5},
 				want: `{"default":29065.87803703,"renamed":0,"second":0}`,
 			},
-			{method: "getbalance", params: []interface{}{"second"}, want: `1.9999787`},
-			{method: "getbalance", params: []interface{}{"nosuch"}, wantErr: notFound},
+			{method: "getbalance", params: []any{"second"}, want: `1.9999787`},
+			{method: "getbalance", params: []any{"nosuch"}, wantErr: notFound},
 			{
-				method: "getaddressesbyaccount", params: []interface{}{"renamed"},
+				method: "getaddressesbyaccount", params: []any{"renamed"},
 				want: `["rprl1pq37p9k96uy407hmtnaqd66zruc62z9w49pyraf2cyq6pee6chfdsg6j0zt",` +
 					`"rprl1plsdx3rnq5e4c8nswkkyn6tmfy527exst670pem8rzlhy9ey8ug9q5htgvs"]`,
 			},
-			{method: "getaddressesbyaccount", params: []interface{}{"nosuch"}, wantErr: notFound},
-			{method: "getaccountaddress", params: []interface{}{"nosuch"}, wantErr: notFound},
-			{method: "getnewaddress", params: []interface{}{"nosuch"}, wantErr: notFound},
-			{method: "getrawchangeaddress", params: []interface{}{"nosuch"}, wantErr: notFound},
+			{method: "getaddressesbyaccount", params: []any{"nosuch"}, wantErr: notFound},
+			{method: "getaccountaddress", params: []any{"nosuch"}, wantErr: notFound},
+			{method: "getnewaddress", params: []any{"nosuch"}, wantErr: notFound},
+			{method: "getrawchangeaddress", params: []any{"nosuch"}, wantErr: notFound},
 			{
-				method: "getaccount", params: []interface{}{secondAddr},
+				method: "getaccount", params: []any{secondAddr},
 				want: `"second"`,
 			},
-			{method: "getaccount", params: []interface{}{foreign.EncodeAddress()}, wantErr: &ErrAddressNotInWallet},
+			{method: "getaccount", params: []any{foreign.EncodeAddress()}, wantErr: &ErrAddressNotInWallet},
 			{
 				method: "validateaddress",
-				params: []interface{}{secondAddr},
+				params: []any{secondAddr},
 				want: `{"isvalid":true,"address":"rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3",` +
 					`"ismine":true,"pubkey":"022e0646f8916751d1ddc2874d7d46b70ad4958a4682e4a53e659559da81973321",` +
 					`"iscompressed":true,"account":"second"}`,
@@ -147,17 +147,17 @@ func TestV115AccountRequests(t *testing.T) {
 
 	t.Run("rename", func(t *testing.T) {
 		run(t, []request{
-			{method: "renameaccount", params: []interface{}{"renamed", "*"}, wantErr: &ErrReservedAccountName},
-			{method: "renameaccount", params: []interface{}{"nosuch", "x"}, wantErr: notFound},
-			{method: "renameaccount", params: []interface{}{"second", "default"}, wantErr: duplicate},
+			{method: "renameaccount", params: []any{"renamed", "*"}, wantErr: &ErrReservedAccountName},
+			{method: "renameaccount", params: []any{"nosuch", "x"}, wantErr: notFound},
+			{method: "renameaccount", params: []any{"second", "default"}, wantErr: duplicate},
 			{
-				method: "renameaccount", params: []interface{}{"second", waddrmgr.ImportedAddrAccountName},
+				method: "renameaccount", params: []any{"second", waddrmgr.ImportedAddrAccountName},
 				wantErr: walletErr("reserved account name"),
 			},
-			{method: "renameaccount", params: []interface{}{"second", ""}, wantErr: emptyName},
-			{method: "renameaccount", params: []interface{}{"renamed", "third"}, want: `null`},
+			{method: "renameaccount", params: []any{"second", ""}, wantErr: emptyName},
+			{method: "renameaccount", params: []any{"renamed", "third"}, want: `null`},
 			{
-				method: "getbalance", params: []interface{}{"renamed"},
+				method: "getbalance", params: []any{"renamed"},
 				wantErr: walletErr("account name 'renamed' not found"),
 			},
 			{method: "listaccounts", want: `{"default":48440.57698065,"second":1.9999787,"third":0.9999845}`},
@@ -166,23 +166,23 @@ func TestV115AccountRequests(t *testing.T) {
 
 	t.Run("create", func(t *testing.T) {
 		run(t, []request{
-			{method: "createnewaccount", params: []interface{}{"fourth"}, wantErr: unlockNeeded},
-			{method: "createnewaccount", params: []interface{}{"*"}, wantErr: &ErrReservedAccountName},
+			{method: "createnewaccount", params: []any{"fourth"}, wantErr: unlockNeeded},
+			{method: "createnewaccount", params: []any{"*"}, wantErr: &ErrReservedAccountName},
 		})
 		require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
 		run(t, []request{
-			{method: "createnewaccount", params: []interface{}{"fourth"}, want: `null`},
-			{method: "createnewaccount", params: []interface{}{"fourth"}, wantErr: duplicate},
+			{method: "createnewaccount", params: []any{"fourth"}, want: `null`},
+			{method: "createnewaccount", params: []any{"fourth"}, wantErr: duplicate},
 			{
-				method: "createnewaccount", params: []interface{}{waddrmgr.ImportedAddrAccountName},
+				method: "createnewaccount", params: []any{waddrmgr.ImportedAddrAccountName},
 				wantErr: walletErr("reserved account name"),
 			},
-			{method: "createnewaccount", params: []interface{}{""}, wantErr: emptyName},
+			{method: "createnewaccount", params: []any{""}, wantErr: emptyName},
 			{
 				method: "listaccounts",
 				want:   `{"default":48440.57698065,"fourth":0,"second":1.9999787,"third":0.9999845}`,
 			},
-			{method: "getaddressesbyaccount", params: []interface{}{"fourth"}, want: `[]`},
+			{method: "getaddressesbyaccount", params: []any{"fourth"}, want: `[]`},
 		})
 		w.Lock()
 	})
@@ -276,7 +276,7 @@ func TestV115ConfirmationCountsOutOfRange(t *testing.T) {
 	)
 	w := openV115Wallet(t)
 
-	answer := func(method string, params ...interface{}) string {
+	answer := func(method string, params ...any) string {
 		resp, rpcErr := callHandler(t, w, method, params...)
 		require.Nil(t, rpcErr, "%s %v", method, params)
 		got, err := json.Marshal(resp)
@@ -284,9 +284,9 @@ func TestV115ConfirmationCountsOutOfRange(t *testing.T) {
 		return string(got)
 	}
 	sendError := func(method string, minConf int64) *btcjson.RPCError {
-		params := []interface{}{"second", map[string]float64{secondAddr: 0.5}, feeRate, minConf}
+		params := []any{"second", map[string]float64{secondAddr: 0.5}, feeRate, minConf}
 		if method == "sendfrom" {
-			params = []interface{}{"second", secondAddr, 0.5, feeRate, minConf}
+			params = []any{"second", secondAddr, 0.5, feeRate, minConf}
 		}
 		resp, rpcErr := callHandler(t, w, method, params...)
 		require.Nil(t, resp, "%s minconf %d", method, minConf)

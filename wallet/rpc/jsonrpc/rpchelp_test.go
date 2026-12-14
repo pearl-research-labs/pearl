@@ -101,20 +101,20 @@ func TestHelpOnEveryBackend(t *testing.T) {
 
 	tests := []struct {
 		name    string
-		params  []interface{}
-		want    interface{}
+		params  []any
+		want    any
 		wantErr *btcjson.RPCError
 	}{
 		{"usages", nil, usages, nil},
-		{"empty command", []interface{}{""}, usages, nil},
-		{"help", []interface{}{"help"}, texts["help"], nil},
-		{"getinfo", []interface{}{"getinfo"}, texts["getinfo"], nil},
-		{"sendfrom", []interface{}{"sendfrom"}, texts["sendfrom"], nil},
-		{"listsinceblock", []interface{}{"listsinceblock"}, texts["listsinceblock"], nil},
-		{"walletpassphrase", []interface{}{"walletpassphrase"}, texts["walletpassphrase"], nil},
-		{"pearld method", []interface{}{"getblock"}, nil, noHelpFor("getblock")},
-		{"forwarded method", []interface{}{"sendrawtransaction"}, nil, noHelpFor("sendrawtransaction")},
-		{"unknown method", []interface{}{"nosuchmethod"}, nil, noHelpFor("nosuchmethod")},
+		{"empty command", []any{""}, usages, nil},
+		{"help", []any{"help"}, texts["help"], nil},
+		{"getinfo", []any{"getinfo"}, texts["getinfo"], nil},
+		{"sendfrom", []any{"sendfrom"}, texts["sendfrom"], nil},
+		{"listsinceblock", []any{"listsinceblock"}, texts["listsinceblock"], nil},
+		{"walletpassphrase", []any{"walletpassphrase"}, texts["walletpassphrase"], nil},
+		{"pearld method", []any{"getblock"}, nil, noHelpFor("getblock")},
+		{"forwarded method", []any{"sendrawtransaction"}, nil, noHelpFor("sendrawtransaction")},
+		{"unknown method", []any{"nosuchmethod"}, nil, noHelpFor("nosuchmethod")},
 	}
 
 	for _, backend := range backends {
@@ -137,13 +137,11 @@ func TestHelpConcurrent(t *testing.T) {
 
 	const workers = 16
 	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for i := range workers {
+		wg.Go(func() {
 			method := rpchelp.Methods[i%len(rpchelp.Methods)].Method
-			params := []interface{}{method}
-			want := interface{}(texts[method])
+			params := []any{method}
+			want := any(texts[method])
 			if i%2 == 0 {
 				params, want = nil, usages
 			}
@@ -155,7 +153,7 @@ func TestHelpConcurrent(t *testing.T) {
 			resp, rpcErr := lazyApplyHandler(request, w)()
 			assert.Nil(t, rpcErr, params)
 			assert.Equal(t, want, resp, params)
-		}()
+		})
 	}
 	wg.Wait()
 }

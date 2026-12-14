@@ -157,10 +157,10 @@ func TestNoNodePassthrough(t *testing.T) {
 func TestRemovedReceivedMethods(t *testing.T) {
 	removed := []struct {
 		method string
-		params []interface{}
+		params []any
 	}{
 		{"getunconfirmedbalance", nil},
-		{"getreceivedbyaccount", []interface{}{"default"}},
+		{"getreceivedbyaccount", []any{"default"}},
 		{"listreceivedbyaccount", nil},
 		{"listreceivedbyaddress", nil},
 	}
@@ -174,7 +174,7 @@ func TestRemovedReceivedMethods(t *testing.T) {
 
 	_, requestUsages := wantHelp(t)
 	usages := make(map[string]bool)
-	for _, line := range strings.Split(requestUsages, "\n") {
+	for line := range strings.SplitSeq(requestUsages, "\n") {
 		usages[strings.Fields(line)[0]] = true
 	}
 	require.True(t, usages["getreceivedbyaddress"])
@@ -260,7 +260,7 @@ func newChainTestWalletDB(t *testing.T, params *chaincfg.Params, chainClient cha
 // callHandler dispatches method through lazyApplyHandler the way the server does once the wallet holds its chain
 // client.
 func callHandler(t *testing.T, w *wallet.Wallet, method string,
-	params ...interface{}) (interface{}, *btcjson.RPCError) {
+	params ...any) (any, *btcjson.RPCError) {
 
 	t.Helper()
 	request, err := btcjson.NewRequest(btcjson.RpcVersion1, 1, method, params)
@@ -500,10 +500,10 @@ func TestBalanceAndUnspentMethodsAgree(t *testing.T) {
 type idleChainClient struct {
 	chain.Interface
 
-	ntfns chan interface{}
+	ntfns chan any
 }
 
-func (c *idleChainClient) Notifications() <-chan interface{} { return c.ntfns }
+func (c *idleChainClient) Notifications() <-chan any { return c.ntfns }
 
 func (c *idleChainClient) Stop() {}
 
@@ -516,7 +516,7 @@ func (c *idleChainClient) SyncProgress() (*chain.SyncProgress, error) {
 // TestSendManyTotalAboveSupply checks that sendmany answers a request whose amounts together exceed the money supply
 // as an invalid parameter, as it does a negative amount, and one whose amounts total the supply as insufficient funds.
 func TestSendManyTotalAboveSupply(t *testing.T) {
-	w := newChainTestWallet(t, &chaincfg.SimNetParams, &idleChainClient{ntfns: make(chan interface{})})
+	w := newChainTestWallet(t, &chaincfg.SimNetParams, &idleChainClient{ntfns: make(chan any)})
 	w.SetChainSynced(true)
 	require.NoError(t, w.Unlock([]byte("private"), 0))
 

@@ -14,17 +14,17 @@ import (
 
 // Common return types.
 var (
-	returnsBool        = []interface{}{(*bool)(nil)}
-	returnsNumber      = []interface{}{(*float64)(nil)}
-	returnsString      = []interface{}{(*string)(nil)}
-	returnsStringArray = []interface{}{(*[]string)(nil)}
-	returnsLTRArray    = []interface{}{(*[]btcjson.ListTransactionsResult)(nil)}
+	returnsBool        = []any{(*bool)(nil)}
+	returnsNumber      = []any{(*float64)(nil)}
+	returnsString      = []any{(*string)(nil)}
+	returnsStringArray = []any{(*[]string)(nil)}
+	returnsLTRArray    = []any{(*[]btcjson.ListTransactionsResult)(nil)}
 )
 
 // Methods contains all methods and result types that help is generated for, in the order their usages are listed.
 var Methods = []struct {
 	Method      string
-	ResultTypes []interface{}
+	ResultTypes []any
 }{
 	{"dumpprivkey", returnsString},
 	{"getaccount", returnsString},
@@ -33,40 +33,40 @@ var Methods = []struct {
 	{"getbalance", append(returnsNumber, returnsNumber[0])},
 	{"getbestblockhash", returnsString},
 	{"getblockcount", returnsNumber},
-	{"getinfo", []interface{}{(*btcjson.InfoWalletResult)(nil)}},
+	{"getinfo", []any{(*btcjson.InfoWalletResult)(nil)}},
 	{"getnewaddress", returnsString},
 	{"getrawchangeaddress", returnsString},
 	{"getreceivedbyaddress", returnsNumber},
-	{"gettransaction", []interface{}{(*btcjson.GetTransactionResult)(nil)}},
+	{"gettransaction", []any{(*btcjson.GetTransactionResult)(nil)}},
 	{"help", append(returnsString, returnsString[0])},
-	{"listaccounts", []interface{}{(*map[string]float64)(nil)}},
-	{"listlockunspent", []interface{}{(*[]btcjson.TransactionInput)(nil)}},
-	{"listsinceblock", []interface{}{(*btcjson.ListSinceBlockResult)(nil)}},
+	{"listaccounts", []any{(*map[string]float64)(nil)}},
+	{"listlockunspent", []any{(*[]btcjson.TransactionInput)(nil)}},
+	{"listsinceblock", []any{(*btcjson.ListSinceBlockResult)(nil)}},
 	{"listtransactions", returnsLTRArray},
-	{"listunspent", []interface{}{(*btcjson.ListUnspentResult)(nil)}},
+	{"listunspent", []any{(*btcjson.ListUnspentResult)(nil)}},
 	{"lockunspent", returnsBool},
 	{"sendfrom", returnsString},
-	{"getpaymentquote", []interface{}{(*btcjson.GetPaymentQuoteResult)(nil)}},
-	{"getbalancesnapshot", []interface{}{(*btcjson.GetBalanceSnapshotResult)(nil)}},
-	{"sendpayment", []interface{}{(*btcjson.ReviewedSendResult)(nil)}},
+	{"getpaymentquote", []any{(*btcjson.GetPaymentQuoteResult)(nil)}},
+	{"getbalancesnapshot", []any{(*btcjson.GetBalanceSnapshotResult)(nil)}},
+	{"sendpayment", []any{(*btcjson.ReviewedSendResult)(nil)}},
 	{"sendmany", returnsString},
 	{"sendtoaddress", returnsString},
 	{"signmessage", returnsString},
-	{"validateaddress", []interface{}{(*btcjson.ValidateAddressWalletResult)(nil)}},
+	{"validateaddress", []any{(*btcjson.ValidateAddressWalletResult)(nil)}},
 	{"verifymessage", returnsBool},
 	{"walletlock", nil},
 	{"walletpassphrase", nil},
 	{"walletpassphrasechange", nil},
 	{"createnewaccount", nil},
-	{"getbestblock", []interface{}{(*btcjson.GetBestBlockResult)(nil)}},
+	{"getbestblock", []any{(*btcjson.GetBestBlockResult)(nil)}},
 	{"listaddresstransactions", returnsLTRArray},
 	{"listalltransactions", returnsLTRArray},
 	{"renameaccount", nil},
 	{"walletislocked", returnsBool},
 	{"chainsynced", returnsBool},
-	{"getsyncprogress", []interface{}{(*btcjson.GetSyncProgressResult)(nil)}},
-	{"removetransaction", []interface{}{(*btcjson.RemoveTransactionResult)(nil)}},
-	{"rebroadcasttransaction", []interface{}{(*btcjson.RebroadcastTransactionResult)(nil)}},
+	{"getsyncprogress", []any{(*btcjson.GetSyncProgressResult)(nil)}},
+	{"removetransaction", []any{(*btcjson.RemoveTransactionResult)(nil)}},
+	{"rebroadcasttransaction", []any{(*btcjson.RebroadcastTransactionResult)(nil)}},
 }
 
 // Generate builds the help text of every method in Methods, keyed by method name, and the one-line usages of all of

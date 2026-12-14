@@ -40,7 +40,7 @@ const (
 
 var errFakeRPC = &btcjson.RPCError{Code: btcjson.ErrRPCInternal.Code, Message: "fake failure"}
 
-func (w *fakeWallet) respond(req rpcRequest) interface{} {
+func (w *fakeWallet) respond(req rpcRequest) any {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	call := req.Method

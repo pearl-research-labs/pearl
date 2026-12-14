@@ -41,7 +41,7 @@ func accountID(w *wallet.Wallet, name string) (uint32, error) {
 // or any of the above special error classes, the server will respond with
 // the JSON-RPC appropriate error code.  All other errors use the wallet
 // catch-all error code, btcjson.ErrRPCWallet.
-type requestHandler func(interface{}, *wallet.Wallet) (interface{}, error)
+type requestHandler func(any, *wallet.Wallet) (any, error)
 
 var rpcHandlers = map[string]requestHandler{
 	// Reference implementation wallet methods
@@ -90,12 +90,12 @@ var rpcHandlers = map[string]requestHandler{
 	"walletislocked":          walletIsLocked,
 }
 
-type lazyHandler func() (interface{}, *btcjson.RPCError)
+type lazyHandler func() (any, *btcjson.RPCError)
 
 func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet) lazyHandler {
 	handler, ok := rpcHandlers[request.Method]
 	if ok {
-		return func() (interface{}, *btcjson.RPCError) {
+		return func() (any, *btcjson.RPCError) {
 			cmd, err := btcjson.UnmarshalCmd(request)
 			if err != nil {
 				return nil, btcjson.ErrRPCInvalidRequest
@@ -109,7 +109,7 @@ func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet) lazyHandler {
 		}
 	}
 
-	return func() (interface{}, *btcjson.RPCError) {
+	return func() (any, *btcjson.RPCError) {
 		return nil, btcjson.ErrRPCMethodNotFound
 	}
 }
@@ -118,7 +118,7 @@ func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet) lazyHandler {
 // Bitcoin Core does. btcjson.UnmarshalCmd leaves such a parameter nil, where an omitted one gets its jsonrpcdefault,
 // and the handlers rely on that default. Optional parameters are the pointer fields of cmd, so a pointer field that is
 // still nil although its parameter was given was given as null. A null required parameter is left as it is.
-func defaultNullParams(request *btcjson.Request, cmd interface{}) {
+func defaultNullParams(request *btcjson.Request, cmd any) {
 	fields := reflect.ValueOf(cmd).Elem()
 	for i := range request.Params {
 		field := fields.Field(i)
@@ -183,7 +183,7 @@ func jsonError(err error) *btcjson.RPCError {
 // dumpPrivKey handles a dumpprivkey request with the private key
 // for a single address, or an appropriate error if the wallet
 // is locked.
-func dumpPrivKey(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func dumpPrivKey(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.DumpPrivKeyCmd)
 
 	addr, err := decodeAddress(cmd.Address, w.ChainParams())
@@ -203,7 +203,7 @@ func dumpPrivKey(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // getAddressesByAccount handles a getaddressesbyaccount request by returning
 // all addresses for an account, or an error if the requested account does
 // not exist.
-func getAddressesByAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getAddressesByAccount(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetAddressesByAccountCmd)
 
 	account, err := accountID(w, cmd.Account)
@@ -226,7 +226,7 @@ func getAddressesByAccount(icmd interface{}, w *wallet.Wallet) (interface{}, err
 // getBalance handles a getbalance request by returning the balance for an
 // account (wallet), or an error if the requested account does not
 // exist.
-func getBalance(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getBalance(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetBalanceCmd)
 
 	var balance btcutil.Amount
@@ -256,7 +256,7 @@ func getBalance(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 
 // getBestBlock handles a getbestblock request by returning a JSON object
 // with the height and hash of the most recently processed block.
-func getBestBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getBestBlock(icmd any, w *wallet.Wallet) (any, error) {
 	blk := w.Manager.SyncedTo()
 	result := &btcjson.GetBestBlockResult{
 		Hash:   blk.Hash.String(),
@@ -267,21 +267,21 @@ func getBestBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 
 // getBestBlockHash handles a getbestblockhash request by returning the hash
 // of the most recently processed block.
-func getBestBlockHash(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getBestBlockHash(icmd any, w *wallet.Wallet) (any, error) {
 	blk := w.Manager.SyncedTo()
 	return blk.Hash.String(), nil
 }
 
 // getBlockCount handles a getblockcount request by returning the chain height
 // of the most recently processed block.
-func getBlockCount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getBlockCount(icmd any, w *wallet.Wallet) (any, error) {
 	blk := w.Manager.SyncedTo()
 	return blk.Height, nil
 }
 
 // getSyncProgress handles a getsyncprogress request by returning the current
 // SPV sync progress across headers, filter headers, and blocks.
-func getSyncProgress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getSyncProgress(icmd any, w *wallet.Wallet) (any, error) {
 	chainClient := w.ChainClient()
 	if chainClient == nil {
 		return nil, &btcjson.RPCError{
@@ -347,7 +347,7 @@ func decodeIDs(ids *[]string) ([]chainhash.Hash, error) {
 
 // removeTransaction handles a removetransaction request by forgetting a pending transaction and its pending dependents
 // so their inputs can be spent again.
-func removeTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func removeTransaction(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.RemoveTransactionCmd)
 
 	txHash, err := decodeTxHash(cmd.TxID)
@@ -373,7 +373,7 @@ func removeTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) 
 
 // rebroadcastTransaction handles a rebroadcasttransaction request by announcing a pending transaction, and its pending
 // ancestors, to the network again.
-func rebroadcastTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func rebroadcastTransaction(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.RebroadcastTransactionCmd)
 
 	txHash, err := decodeTxHash(cmd.TxID)
@@ -409,7 +409,7 @@ func hashStrings(hashes []chainhash.Hash) []string {
 }
 
 // getInfo reports the wallet's verified height. Node fields retain their zero values.
-func getInfo(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getInfo(icmd any, w *wallet.Wallet) (any, error) {
 	info := &btcjson.InfoWalletResult{
 		Blocks: w.Manager.SyncedTo().Height, TestNet: w.ChainParams().Net == wire.TestNet || w.ChainParams().Net == wire.TestNet2,
 	}
@@ -445,7 +445,7 @@ func decodeAddress(s string, params *chaincfg.Params) (btcutil.Address, error) {
 
 // getAccount handles a getaccount request by returning the account name
 // associated with a single address.
-func getAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getAccount(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetAccountCmd)
 
 	addr, err := decodeAddress(cmd.Address, w.ChainParams())
@@ -468,7 +468,7 @@ func getAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 
 // getAccountAddress reuses the latest external address until the wallet
 // records a payment to it. SPV does not monitor the mempool.
-func getAccountAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getAccountAddress(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetAccountAddressCmd)
 
 	account, err := accountID(w, cmd.Account)
@@ -486,7 +486,7 @@ func getAccountAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) 
 // createNewAccount handles a createnewaccount request by creating and
 // returning a new account. If the last account has no transaction history
 // as per BIP 0044 a new account cannot be created so an error will be returned.
-func createNewAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func createNewAccount(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.CreateNewAccountCmd)
 
 	// The wildcard * is reserved by the rpc server with the special meaning
@@ -508,7 +508,7 @@ func createNewAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 
 // renameAccount handles a renameaccount request by renaming an account.
 // If the account does not exist an appropriate error will be returned.
-func renameAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func renameAccount(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.RenameAccountCmd)
 
 	// The wildcard * is reserved by the rpc server with the special meaning
@@ -530,7 +530,7 @@ func renameAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // error is returned.
 // TODO: Follow BIP 0044 and warn if number of unused addresses exceeds
 // the gap limit.
-func getNewAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getNewAddress(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetNewAddressCmd)
 
 	var acctName string
@@ -559,7 +559,7 @@ func getNewAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 //
 // Note: bitcoind allows specifying the account as an optional parameter,
 // but ignores the parameter.
-func getRawChangeAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getRawChangeAddress(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetRawChangeAddressCmd)
 
 	var acctName string
@@ -585,7 +585,7 @@ func getRawChangeAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error
 
 // getReceivedByAddress handles a getreceivedbyaddress request by returning
 // the total amount received by a single address.
-func getReceivedByAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getReceivedByAddress(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetReceivedByAddressCmd)
 
 	addr, err := decodeAddress(cmd.Address, w.ChainParams())
@@ -601,7 +601,7 @@ func getReceivedByAddress(icmd interface{}, w *wallet.Wallet) (interface{}, erro
 }
 
 // getTransaction handles a gettransaction request by returning details about a single transaction saved by wallet.
-func getTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getTransaction(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetTransactionCmd)
 
 	txHash, err := decodeTxHash(cmd.Txid)
@@ -634,7 +634,7 @@ var loadHelp = sync.OnceValues(func() (walletHelp, error) {
 })
 
 // help lists wallet methods or describes a single method.
-func help(icmd interface{}, _ *wallet.Wallet) (interface{}, error) {
+func help(icmd any, _ *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.HelpCmd)
 
 	h, err := loadHelp()
@@ -660,7 +660,7 @@ func help(icmd interface{}, _ *wallet.Wallet) (interface{}, error) {
 
 // listAccounts handles a listaccounts request by returning a map of account
 // names to their balances.
-func listAccounts(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func listAccounts(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.ListAccountsCmd)
 
 	accountBalances := map[string]float64{}
@@ -677,7 +677,7 @@ func listAccounts(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 
 // listLockUnspent handles a listlockunspent request by returning an slice of
 // all locked outpoints.
-func listLockUnspent(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func listLockUnspent(icmd any, w *wallet.Wallet) (any, error) {
 	return w.LockedOutpoints(), nil
 }
 
@@ -690,7 +690,7 @@ func listLockUnspent(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // Wallet.ListSinceBlock checks the starting hash and derives lastblock
 // from the same chain view as the results. Older, pruned hashes require a
 // backend that agrees with the wallet's tip.
-func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func listSinceBlock(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.ListSinceBlockCmd)
 
 	targetConf := int64(*cmd.TargetConfirmations)
@@ -721,7 +721,7 @@ func listSinceBlock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 
 // listTransactions handles a listtransactions request by returning an
 // array of maps with details of sent and recevied wallet transactions.
-func listTransactions(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func listTransactions(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.ListTransactionsCmd)
 
 	// TODO: ListTransactions does not currently understand the difference
@@ -746,7 +746,7 @@ func listTransactions(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // transactions.  The form of the reply is identical to listtransactions,
 // but the array elements are limited to transaction details which are
 // about the addresses included in the request.
-func listAddressTransactions(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func listAddressTransactions(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.ListAddressTransactionsCmd)
 
 	if cmd.Account != nil && *cmd.Account != "*" {
@@ -777,7 +777,7 @@ func listAddressTransactions(icmd interface{}, w *wallet.Wallet) (interface{}, e
 // a map with details of sent and recevied wallet transactions.  This is
 // similar to ListTransactions, except it takes only a single optional
 // argument for the account name and replies with all transactions.
-func listAllTransactions(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func listAllTransactions(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.ListAllTransactionsCmd)
 
 	if cmd.Account != nil && *cmd.Account != "*" {
@@ -791,7 +791,7 @@ func listAllTransactions(icmd interface{}, w *wallet.Wallet) (interface{}, error
 }
 
 // listUnspent handles the listunspent command.
-func listUnspent(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func listUnspent(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.ListUnspentCmd)
 
 	if cmd.Addresses != nil && len(*cmd.Addresses) > 0 {
@@ -805,7 +805,7 @@ func listUnspent(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 }
 
 // lockUnspent handles the lockunspent command.
-func lockUnspent(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func lockUnspent(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.LockUnspentCmd)
 
 	switch {
@@ -850,7 +850,7 @@ func makeOutputs(pairs map[string]btcutil.Amount, chainParams *chaincfg.Params) 
 	return outputs, nil
 }
 
-func getBalanceSnapshot(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getBalanceSnapshot(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetBalanceSnapshotCmd)
 	var account *uint32
 	if cmd.Account != "*" {
@@ -866,7 +866,7 @@ func getBalanceSnapshot(icmd interface{}, w *wallet.Wallet) (interface{}, error)
 	return w.BalanceSnapshot(account, confirmations(*cmd.MinConf))
 }
 
-func getPaymentQuote(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func getPaymentQuote(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetPaymentQuoteCmd)
 	id, err := accountID(w, cmd.Account)
 	if err != nil {
@@ -899,7 +899,7 @@ func getPaymentQuote(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	}, nil
 }
 
-func sendPayment(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func sendPayment(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.SendPaymentCmd)
 	id, err := accountID(w, cmd.Account)
 	if err != nil {
@@ -914,7 +914,7 @@ func sendPayment(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 
 // sendPairs keeps the historical txid reply for calls without a review.
 func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint32, minconf int32,
-	feeRate btcutil.Amount, approval *btcjson.PaymentReview) (interface{}, error) {
+	feeRate btcutil.Amount, approval *btcjson.PaymentReview) (any, error) {
 
 	outputs, err := makeOutputs(amounts, w.ChainParams())
 	if err != nil {
@@ -979,7 +979,7 @@ func validateAndConvertFeeRate(rate float64) (btcutil.Amount, error) {
 // address.  Leftover inputs not sent to the payment address or a fee for
 // the miner are sent back to a new address in the wallet.  Upon success,
 // the TxID for the created transaction is returned.
-func sendFrom(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func sendFrom(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.SendFromCmd)
 
 	// Transaction comments are not yet supported.  Error instead of
@@ -1027,7 +1027,7 @@ func sendFrom(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // payment addresses.  Leftover inputs not sent to the payment address
 // or a fee for the miner are sent back to a new address in the wallet.
 // Upon success, the TxID for the created transaction is returned.
-func sendMany(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func sendMany(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.SendManyCmd)
 
 	// Transaction comments are not yet supported.  Error instead of
@@ -1072,7 +1072,7 @@ func sendMany(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // payment address.  Leftover inputs not sent to the payment address or a fee
 // for the miner are sent back to a new address in the wallet.  Upon success,
 // the TxID for the created transaction is returned.
-func sendToAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func sendToAddress(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.SendToAddressCmd)
 
 	// Transaction comments are not yet supported.  Error instead of
@@ -1110,7 +1110,7 @@ func sendToAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 
 // signMessage signs the given message with the private key for the given
 // address using the Oyster message format.
-func signMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func signMessage(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.SignMessageCmd)
 
 	addr, err := decodeAddress(cmd.Address, w.ChainParams())
@@ -1148,7 +1148,7 @@ func signMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 }
 
 // validateAddress handles the validateaddress command.
-func validateAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func validateAddress(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.ValidateAddressCmd)
 
 	result := btcjson.ValidateAddressWalletResult{}
@@ -1188,7 +1188,7 @@ func validateAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 }
 
 // verifyMessage handles the verifymessage command by verifying an Oyster message signature.
-func verifyMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func verifyMessage(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.VerifyMessageCmd)
 
 	addr, err := decodeAddress(cmd.Address, w.ChainParams())
@@ -1219,14 +1219,14 @@ func verifyMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // walletIsLocked handles the walletislocked extension request by
 // returning the current lock state (false for unlocked, true for locked)
 // of an account.
-func walletIsLocked(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func walletIsLocked(icmd any, w *wallet.Wallet) (any, error) {
 	return w.Locked(), nil
 }
 
 // chainSynced handles the chainsynced extension request by returning
 // whether the wallet has been attached to a chain server and synced up to
 // the best block.
-func chainSynced(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func chainSynced(icmd any, w *wallet.Wallet) (any, error) {
 	if w.ChainClient() == nil {
 		return false, nil
 	}
@@ -1238,7 +1238,7 @@ func chainSynced(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 }
 
 // walletLock handles a walletlock request by locking the wallet.
-func walletLock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func walletLock(icmd any, w *wallet.Wallet) (any, error) {
 	w.Lock()
 	return nil, nil
 }
@@ -1246,7 +1246,7 @@ func walletLock(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // walletPassphrase responds to the walletpassphrase request by unlocking
 // the wallet.  The decryption key is saved in the wallet until timeout
 // seconds expires, after which the wallet is locked.
-func walletPassphrase(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func walletPassphrase(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.WalletPassphraseCmd)
 
 	// A negative timeout is refused, and one too large for a time.Duration would wrap around.
@@ -1267,7 +1267,7 @@ func walletPassphrase(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 // passphrase.
 //
 // The wallet's lock state is left as it was.
-func walletPassphraseChange(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+func walletPassphraseChange(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.WalletPassphraseChangeCmd)
 
 	err := w.ChangePrivatePassphrase([]byte(cmd.OldPassphrase),

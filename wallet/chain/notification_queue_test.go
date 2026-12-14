@@ -37,7 +37,7 @@ func startedQueueClients() map[string]func(t *testing.T) queueClient {
 
 // nextNotification reads the client's next notification, failing the test if none arrives within maxDur or the
 // channel is closed.
-func nextNotification(t *testing.T, client Interface) interface{} {
+func nextNotification(t *testing.T, client Interface) any {
 	t.Helper()
 
 	select {
@@ -52,8 +52,8 @@ func nextNotification(t *testing.T, client Interface) interface{} {
 
 // enqueueBlocks enqueues n alternating block connected and disconnected notifications for heights 1 to n, without
 // reading any, and returns them in the order they were enqueued.
-func enqueueBlocks(c queueClient, n int) []interface{} {
-	want := make([]interface{}, 0, n)
+func enqueueBlocks(c queueClient, n int) []any {
+	want := make([]any, 0, n)
 	for height := int32(1); height <= int32(n); height++ {
 		block := wtxmgr.Block{Hash: chainhash.Hash{byte(height)}, Height: height}
 		blockTime := time.Unix(int64(height), 0)
@@ -80,7 +80,7 @@ func TestNotificationQueueOrder(t *testing.T) {
 			c := start(t)
 			want := enqueueBlocks(c, 200)
 
-			got := make([]interface{}, 0, len(want))
+			got := make([]any, 0, len(want))
 			for range want {
 				got = append(got, nextNotification(t, c))
 			}

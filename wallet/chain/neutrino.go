@@ -33,8 +33,8 @@ type NeutrinoClient struct {
 	newRescan newRescanFunc
 	rescanMtx sync.Mutex
 
-	enqueueNotification chan interface{}
-	dequeueNotification chan interface{}
+	enqueueNotification chan any
+	dequeueNotification chan any
 	startTime           time.Time
 
 	quit       chan struct{}
@@ -86,8 +86,8 @@ func (s *NeutrinoClient) Start(ctx context.Context) error {
 	defer s.clientMtx.Unlock()
 	if !s.started {
 		// Reset the client state.
-		s.enqueueNotification = make(chan interface{})
-		s.dequeueNotification = make(chan interface{})
+		s.enqueueNotification = make(chan any)
+		s.dequeueNotification = make(chan any)
 		s.quit = make(chan struct{})
 		s.started = true
 
@@ -396,7 +396,7 @@ func (s *NeutrinoClient) NotifyReceived(addrs []btcutil.Address) error {
 }
 
 // Notifications provides ordered wallet events.
-func (s *NeutrinoClient) Notifications() <-chan interface{} {
+func (s *NeutrinoClient) Notifications() <-chan any {
 	return s.dequeueNotification
 }
 

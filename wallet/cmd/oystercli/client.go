@@ -76,7 +76,7 @@ func traced[T any](c *client, method string, fn func() (T, error)) (T, error) {
 
 // rawCall invokes an RPC method with positional params and decodes the result into out (skipped when out is nil). It
 // exists for the oyster extension methods that have no typed rpcclient binding.
-func (c *client) rawCall(method string, out interface{}, params ...interface{}) error {
+func (c *client) rawCall(method string, out any, params ...any) error {
 	rawParams := make([]json.RawMessage, 0, len(params))
 	for _, p := range params {
 		raw, err := json.Marshal(p)
@@ -101,8 +101,8 @@ func (c *client) rawCall(method string, out interface{}, params ...interface{}) 
 // isRPCErrorCode reports whether err is a btcjson RPC error with the given
 // code.
 func isRPCErrorCode(err error, code btcjson.RPCErrorCode) bool {
-	var rpcErr *btcjson.RPCError
-	return errors.As(err, &rpcErr) && rpcErr.Code == code
+	rpcErr, ok := errors.AsType[*btcjson.RPCError](err)
+	return ok && rpcErr.Code == code
 }
 
 // --- Status ---
@@ -200,8 +200,7 @@ func (c *client) removeTransaction(txid string, descendants []string) ([]string,
 func (c *client) rebroadcastTransaction(txid string, parents []string) (*btcjson.RebroadcastTransactionResult, error) {
 	var res btcjson.RebroadcastTransactionResult
 	err := c.rawCall("rebroadcasttransaction", &res, txid, parents)
-	var rpcErr *btcjson.RPCError
-	if errors.As(err, &rpcErr) {
+	if _, ok := errors.AsType[*btcjson.RPCError](err); ok {
 		return nil, err
 	}
 	if err != nil || res.Announced == nil {

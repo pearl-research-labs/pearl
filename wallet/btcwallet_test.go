@@ -225,10 +225,10 @@ type recordingChainClient struct {
 
 	rec   *shutdownRecorder
 	w     *wallet.Wallet
-	ntfns chan interface{}
+	ntfns chan any
 }
 
-func (c *recordingChainClient) Notifications() <-chan interface{} { return c.ntfns }
+func (c *recordingChainClient) Notifications() <-chan any { return c.ntfns }
 
 func (c *recordingChainClient) Stop() {
 	c.rec.add(fmt.Sprintf("chain client stop, wallet stopping %v", c.w.ShuttingDown()))
@@ -267,7 +267,7 @@ func TestShutdownOrder(t *testing.T) {
 	require.NoError(t, err)
 	rpcServer := serveRPC(w, []net.Listener{&recordingListener{Listener: lis, rec: rec, loader: loader}})
 
-	chainClient := &recordingChainClient{rec: rec, w: w, ntfns: make(chan interface{})}
+	chainClient := &recordingChainClient{rec: rec, w: w, ntfns: make(chan any)}
 	w.Synchronize(chainClient)
 
 	shutdown(rpcServer, loader)

@@ -58,7 +58,7 @@ const v115ListTransactions = `[` +
 type rpcRequest struct {
 	name    string
 	method  string
-	params  []interface{}
+	params  []any
 	want    string
 	wantErr *btcjson.RPCError
 }
@@ -80,7 +80,7 @@ func runRequests(t *testing.T, w *wallet.Wallet, requests []rpcRequest) {
 }
 
 // answer returns the JSON answer to a request that must succeed.
-func answer(t *testing.T, w *wallet.Wallet, method string, params ...interface{}) string {
+func answer(t *testing.T, w *wallet.Wallet, method string, params ...any) string {
 	t.Helper()
 	resp, rpcErr := callHandler(t, w, method, params...)
 	require.Nil(t, rpcErr, "%s %v", method, params)
@@ -102,24 +102,24 @@ func TestV115ClientReads(t *testing.T) {
 		{name: "locked", method: "walletislocked", want: `true`},
 		{name: "nothing locked", method: "listlockunspent", want: `[]`},
 		// The desktop app sends [undefined, count, from], which JSON encodes as a null account.
-		{name: "desktop", method: "listtransactions", params: []interface{}{nil, 2, 0}, want: v115ListTransactions},
-		{name: "default count", method: "listtransactions", params: []interface{}{"*"}, want: answer(t, w,
+		{name: "desktop", method: "listtransactions", params: []any{nil, 2, 0}, want: v115ListTransactions},
+		{name: "default count", method: "listtransactions", params: []any{"*"}, want: answer(t, w,
 			"listtransactions", "*", 10, 0)},
 		{
-			name: "account", method: "listtransactions", params: []interface{}{"second"},
+			name: "account", method: "listtransactions", params: []any{"second"},
 			wantErr: &btcjson.RPCError{
 				Code: btcjson.ErrRPCWallet, Message: "Transactions are not yet grouped by account",
 			},
 		},
 		{
-			name: "all accounts only", method: "listalltransactions", params: []interface{}{"second"},
+			name: "all accounts only", method: "listalltransactions", params: []any{"second"},
 			wantErr: &btcjson.RPCError{
 				Code:    btcjson.ErrRPCInvalidParameter,
 				Message: "Listing all transactions may only be done for all accounts",
 			},
 		},
 		{
-			name: "invalid parameters", method: "listtransactions", params: []interface{}{"*", "ten"},
+			name: "invalid parameters", method: "listtransactions", params: []any{"*", "ten"},
 			wantErr: btcjson.ErrRPCInvalidRequest,
 		},
 	})
@@ -149,30 +149,30 @@ func TestV115LockAndPassphrase(t *testing.T) {
 
 	runRequests(t, w, []rpcRequest{
 		{
-			name: "wrong passphrase", method: "walletpassphrase", params: []interface{}{"wrong", 60},
+			name: "wrong passphrase", method: "walletpassphrase", params: []any{"wrong", 60},
 			wantErr: wrongUnlock,
 		},
 		{name: "still locked", method: "walletislocked", want: `true`},
-		{name: "unlock", method: "walletpassphrase", params: []interface{}{"t-pass", 3600}, want: `null`},
+		{name: "unlock", method: "walletpassphrase", params: []any{"t-pass", 3600}, want: `null`},
 		{name: "unlocked", method: "walletislocked", want: `false`},
 		{name: "lock", method: "walletlock", want: `null`},
 		{name: "locked", method: "walletislocked", want: `true`},
 		{name: "lock again", method: "walletlock", want: `null`},
 		{
-			name: "wrong old passphrase", method: "walletpassphrasechange", params: []interface{}{"wrong", "n-pass"},
+			name: "wrong old passphrase", method: "walletpassphrasechange", params: []any{"wrong", "n-pass"},
 			wantErr: wrongChange,
 		},
-		{name: "unlock to change", method: "walletpassphrase", params: []interface{}{"t-pass", 3600}, want: `null`},
-		{name: "change", method: "walletpassphrasechange", params: []interface{}{"t-pass", "n-pass"}, want: `null`},
+		{name: "unlock to change", method: "walletpassphrase", params: []any{"t-pass", 3600}, want: `null`},
+		{name: "change", method: "walletpassphrasechange", params: []any{"t-pass", "n-pass"}, want: `null`},
 		// The change leaves the wallet unlocked, although walletPassphraseChange's comment says it locks it.
 		{name: "still unlocked after the change", method: "walletislocked", want: `false`},
 		{name: "lock after the change", method: "walletlock", want: `null`},
-		{name: "old passphrase", method: "walletpassphrase", params: []interface{}{"t-pass", 60}, wantErr: wrongUnlock},
+		{name: "old passphrase", method: "walletpassphrase", params: []any{"t-pass", 60}, wantErr: wrongUnlock},
 		{
-			name: "old passphrase to change", method: "walletpassphrasechange", params: []interface{}{"t-pass", "x"},
+			name: "old passphrase to change", method: "walletpassphrasechange", params: []any{"t-pass", "x"},
 			wantErr: wrongChange,
 		},
-		{name: "new passphrase", method: "walletpassphrase", params: []interface{}{"n-pass", 60}, want: `null`},
+		{name: "new passphrase", method: "walletpassphrase", params: []any{"n-pass", 60}, want: `null`},
 		{name: "unlocked by the new", method: "walletislocked", want: `false`},
 		{name: "lock at the end", method: "walletlock", want: `null`},
 	})
@@ -183,28 +183,28 @@ func TestV115LockAndPassphrase(t *testing.T) {
 func TestV115LockUnspent(t *testing.T) {
 	w := openV115Wallet(t)
 
-	output := func(txid string, vout int) []map[string]interface{} {
-		return []map[string]interface{}{{"txid": txid, "vout": vout}}
+	output := func(txid string, vout int) []map[string]any {
+		return []map[string]any{{"txid": txid, "vout": vout}}
 	}
 	runRequests(t, w, []rpcRequest{
-		{name: "lock", method: "lockunspent", params: []interface{}{false, output(v115MinedTx, 0)}, want: `true`},
-		{name: "lock twice", method: "lockunspent", params: []interface{}{false, output(v115MinedTx, 0)}, want: `true`},
+		{name: "lock", method: "lockunspent", params: []any{false, output(v115MinedTx, 0)}, want: `true`},
+		{name: "lock twice", method: "lockunspent", params: []any{false, output(v115MinedTx, 0)}, want: `true`},
 		{
-			name: "lock another", method: "lockunspent", params: []interface{}{false, output(v115MinedTx, 1)},
+			name: "lock another", method: "lockunspent", params: []any{false, output(v115MinedTx, 1)},
 			want: `true`,
 		},
 		{
-			name: "unlock one", method: "lockunspent", params: []interface{}{true, output(v115MinedTx, 1)},
+			name: "unlock one", method: "lockunspent", params: []any{true, output(v115MinedTx, 1)},
 			want: `true`,
 		},
 		{name: "one locked", method: "listlockunspent", want: `[{"txid":"` + v115MinedTx + `","vout":0}]`},
 		{
-			name: "bad txid", method: "lockunspent", params: []interface{}{false, output("zz", 0)},
+			name: "bad txid", method: "lockunspent", params: []any{false, output("zz", 0)},
 			wantErr: &btcjson.RPCError{
 				Code: btcjson.ErrRPCParse.Code, Message: "encoding/hex: invalid byte: U+007A 'z'",
 			},
 		},
-		{name: "unlock all", method: "lockunspent", params: []interface{}{true, []interface{}{}}, want: `true`},
+		{name: "unlock all", method: "lockunspent", params: []any{true, []any{}}, want: `true`},
 		{name: "none locked", method: "listlockunspent", want: `[]`},
 	})
 }
@@ -259,17 +259,17 @@ func TestV115PendingTransaction(t *testing.T) {
 			want: `{"header_height":114,"filter_header_height":114,"block_height":114,"best_peer_height":114,` +
 				`"connections":3,"synced":false,"relay_peers":3,"send_unavailable":"synchronizing wallet history"}`,
 		},
-		{name: "mined remove", method: "removetransaction", params: []interface{}{v115MinedTx}, wantErr: notPending},
+		{name: "mined remove", method: "removetransaction", params: []any{v115MinedTx}, wantErr: notPending},
 		{
-			name: "mined rebroadcast", method: "rebroadcasttransaction", params: []interface{}{v115MinedTx},
+			name: "mined rebroadcast", method: "rebroadcasttransaction", params: []any{v115MinedTx},
 			wantErr: notPending,
 		},
 		{
-			name: "unknown", method: "removetransaction", params: []interface{}{chainhash.Hash{1}.String()},
+			name: "unknown", method: "removetransaction", params: []any{chainhash.Hash{1}.String()},
 			wantErr: &ErrNoTransactionInfo,
 		},
 		{
-			name: "bad txid", method: "removetransaction", params: []interface{}{"zz"},
+			name: "bad txid", method: "removetransaction", params: []any{"zz"},
 			wantErr: &btcjson.RPCError{
 				Code:    btcjson.ErrRPCDecodeHexString,
 				Message: "Transaction hash string decode failed: encoding/hex: invalid byte: U+007A 'z'",
@@ -316,15 +316,15 @@ func TestV115PendingTransaction(t *testing.T) {
 
 	runRequests(t, w, []rpcRequest{
 		{
-			name: "rebroadcast", method: "rebroadcasttransaction", params: []interface{}{txid},
+			name: "rebroadcast", method: "rebroadcasttransaction", params: []any{txid},
 			want: `{"announced":["` + txid + `"]}`,
 		},
 		{
-			name: "remove", method: "removetransaction", params: []interface{}{txid},
+			name: "remove", method: "removetransaction", params: []any{txid},
 			want: `{"removed":["` + txid + `"]}`,
 		},
-		{name: "removed", method: "removetransaction", params: []interface{}{txid}, wantErr: &ErrNoTransactionInfo},
-		{name: "balance back", method: "getbalance", params: []interface{}{"default", 0}, want: balance},
+		{name: "removed", method: "removetransaction", params: []any{txid}, wantErr: &ErrNoTransactionInfo},
+		{name: "balance back", method: "getbalance", params: []any{"default", 0}, want: balance},
 	})
 	require.Len(t, service.sent, 4)
 }
@@ -338,7 +338,7 @@ func TestV115SignVerifyMessage(t *testing.T) {
 
 	runRequests(t, w, []rpcRequest{
 		{
-			name: "locked", method: "signmessage", params: []interface{}{v115SecondAddr, "hello"},
+			name: "locked", method: "signmessage", params: []any{v115SecondAddr, "hello"},
 			wantErr: &btcjson.RPCError{
 				Code:    btcjson.ErrRPCInvalidAddressOrKey,
 				Message: "Private key not available for address: address manager is locked",
@@ -346,7 +346,7 @@ func TestV115SignVerifyMessage(t *testing.T) {
 		},
 		{
 			name: "verify while locked", method: "verifymessage",
-			params: []interface{}{v115SecondAddr, helloSig, "hello"},
+			params: []any{v115SecondAddr, helloSig, "hello"},
 			want:   `true`,
 		},
 	})
@@ -362,28 +362,28 @@ func TestV115SignVerifyMessage(t *testing.T) {
 	legacySig := answer(t, w, "signmessage", legacy, "hello")
 	runRequests(t, w, []rpcRequest{
 		{
-			name: "sign", method: "signmessage", params: []interface{}{v115SecondAddr, "hello"},
+			name: "sign", method: "signmessage", params: []any{v115SecondAddr, "hello"},
 			want: `"` + helloSig + `"`,
 		},
 		{
 			name: "legacy Taproot commitment", method: "verifymessage",
-			params: []interface{}{legacy, json.RawMessage(legacySig), "hello"}, want: "true",
+			params: []any{legacy, json.RawMessage(legacySig), "hello"}, want: "true",
 		},
 		{
-			name: "other message", method: "verifymessage", params: []interface{}{v115SecondAddr, helloSig, "hello!"},
+			name: "other message", method: "verifymessage", params: []any{v115SecondAddr, helloSig, "hello!"},
 			want: `false`,
 		},
 		{
-			name: "other address", method: "verifymessage", params: []interface{}{v115RenamedAddr, helloSig, "hello"},
+			name: "other address", method: "verifymessage", params: []any{v115RenamedAddr, helloSig, "hello"},
 			want: `false`,
 		},
 		{
 			name: "80 bytes", method: "verifymessage",
-			params: []interface{}{v115SecondAddr, json.RawMessage(sig80), long80},
+			params: []any{v115SecondAddr, json.RawMessage(sig80), long80},
 			want:   `true`,
 		},
 		{
-			name: "not the wallet's", method: "signmessage", params: []interface{}{foreign.EncodeAddress(), "hello"},
+			name: "not the wallet's", method: "signmessage", params: []any{foreign.EncodeAddress(), "hello"},
 			wantErr: &btcjson.RPCError{
 				Code: btcjson.ErrRPCInvalidAddressOrKey,
 				Message: "Private key not available for address: unable to find key for addr " +
@@ -488,7 +488,7 @@ func TestV115ReviewedPayment(t *testing.T) {
 	require.True(t, w.Locked())
 	require.Empty(t, service.sent)
 	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
-	send := func(fee int64) (interface{}, *btcjson.RPCError) {
+	send := func(fee int64) (any, *btcjson.RPCError) {
 		return callHandler(t, w, "sendpayment", "", v115SecondAddr, q.Amount, 10000, 0, btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors})
 	}
 	_, rpcErr := send(q.Fee - 1)

@@ -7,11 +7,11 @@ type discardScan struct{}
 // runNotificationQueue moves notifications from enqueue to dequeue in the order they arrive, holding the ones the
 // reader has not taken yet without bound, so a sender never waits on the reader. It returns when quit is closed,
 // dropping the notifications still held, or once enqueue is closed and every held notification was delivered.
-func runNotificationQueue(enqueue <-chan interface{}, dequeue chan<- interface{}, quit <-chan struct{}) {
+func runNotificationQueue(enqueue <-chan any, dequeue chan<- any, quit <-chan struct{}) {
 	var (
-		notifications []interface{}
-		out           chan<- interface{}
-		next          interface{}
+		notifications []any
+		out           chan<- any
+		next          any
 	)
 	for {
 		select {

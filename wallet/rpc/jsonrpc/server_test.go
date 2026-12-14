@@ -369,7 +369,7 @@ func TestThrottle(t *testing.T) {
 // handler in the package-level table, so it does not run in parallel.
 func TestStopAfterHandlerPanic(t *testing.T) {
 	saved := rpcHandlers["getbalance"]
-	rpcHandlers["getbalance"] = func(interface{}, *wallet.Wallet) (interface{}, error) {
+	rpcHandlers["getbalance"] = func(any, *wallet.Wallet) (any, error) {
 		panic("handler panic")
 	}
 	t.Cleanup(func() { rpcHandlers["getbalance"] = saved })
