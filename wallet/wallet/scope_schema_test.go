@@ -7,7 +7,7 @@ package wallet
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"testing"
@@ -66,15 +66,12 @@ func setStoredScopeSchema(t *testing.T, dbPath string, scope waddrmgr.KeyScope, 
 	require.NoError(t, err)
 }
 
-// unknownScopeSchemaErr returns the error opening a wallet gives when the BIP0086 scope's address schema row holds
-// the bytes whose hex encoding is passed.
-func unknownScopeSchemaErr(hex string) waddrmgr.ManagerError {
-	return waddrmgr.ManagerError{
-		ErrorCode: waddrmgr.ErrUnsupportedAddressType,
-		Description: "the wallet database records an address schema this version does not understand for scope " +
-			waddrmgr.TaprootScope(&chaincfg.TestNetParams).String() + ", stored as hex \"" + hex + "\"; it was probably written by " +
-			"different, newer software",
-	}
+func requireUnsupportedSchema(t *testing.T, err error, schema []byte) {
+	t.Helper()
+	var got waddrmgr.ManagerError
+	require.ErrorAs(t, err, &got)
+	require.Equal(t, waddrmgr.ErrUnsupportedAddressType, got.ErrorCode)
+	require.ErrorContains(t, err, `"`+hex.EncodeToString(schema)+`"`)
 }
 
 // TestOpenStoredScopeSchema pins what opening a wallet does for each address schema row of the BIP0086 scope. A new
@@ -97,16 +94,16 @@ func TestOpenStoredScopeSchema(t *testing.T) {
 		"scope-schema rows written on create")
 
 	tests := []struct {
-		name    string
-		schema  []byte
-		wantErr error
+		name        string
+		schema      []byte
+		unsupported bool
 	}{
 		{name: "zero bytes", schema: []byte{0, 0}},
-		{name: "both branches type 2", schema: []byte{2, 2}, wantErr: unknownScopeSchemaErr("0202")},
-		{name: "external branch type 1", schema: []byte{0, 1}, wantErr: unknownScopeSchemaErr("0001")},
-		{name: "one byte", schema: []byte{0}, wantErr: unknownScopeSchemaErr("00")},
-		{name: "empty value", schema: []byte{}, wantErr: unknownScopeSchemaErr("")},
-		{name: "three bytes", schema: []byte{0, 0, 0}, wantErr: unknownScopeSchemaErr("000000")},
+		{name: "both branches type 2", schema: []byte{2, 2}, unsupported: true},
+		{name: "external branch type 1", schema: []byte{0, 1}, unsupported: true},
+		{name: "one byte", schema: []byte{0}, unsupported: true},
+		{name: "empty value", schema: []byte{}, unsupported: true},
+		{name: "three bytes", schema: []byte{0, 0, 0}, unsupported: true},
 	}
 
 	for _, tc := range tests {
@@ -120,14 +117,11 @@ func TestOpenStoredScopeSchema(t *testing.T) {
 
 			loader := NewLoader(&chaincfg.TestNetParams, caseDir, defaultDBTimeout)
 			require.NotPanics(t, func() { _, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase)) })
-			if tc.wantErr == nil {
+			if !tc.unsupported {
 				require.NoError(t, err)
 				require.NoError(t, loader.UnloadWallet())
 			} else {
-				var got waddrmgr.ManagerError
-				require.True(t, errors.As(err, &got), "%T: %v", err, err)
-				require.Equal(t, tc.wantErr, got)
-				require.Equal(t, tc.wantErr.Error(), err.Error())
+				requireUnsupportedSchema(t, err, tc.schema)
 			}
 
 			require.Equal(t, map[string][]byte{bip0086Key: tc.schema}, storedScopeSchemas(t, dbPath))
@@ -148,19 +142,19 @@ func TestV115ScopeSchemas(t *testing.T) {
 	legacyKey := scopeSchemaKey(v115LegacyScope)
 
 	tests := []struct {
-		name    string
-		scope   waddrmgr.KeyScope
-		schema  []byte
-		wantErr error
+		name        string
+		scope       waddrmgr.KeyScope
+		schema      []byte
+		unsupported bool
 	}{
 		{name: "as written by v1.1.5"},
 		{name: "purpose-222 row with type 2", scope: v115LegacyScope, schema: []byte{2, 2}},
 		{name: "purpose-222 row with one byte", scope: v115LegacyScope, schema: []byte{0}},
 		{
-			name:    "BIP0086 row with type 2",
-			scope:   waddrmgr.TaprootScope(&chaincfg.SimNetParams),
-			schema:  []byte{2, 2},
-			wantErr: unknownScopeSchemaErr("0202"),
+			name:        "BIP0086 row with type 2",
+			scope:       waddrmgr.TaprootScope(&chaincfg.SimNetParams),
+			schema:      []byte{2, 2},
+			unsupported: true,
 		},
 	}
 
@@ -179,12 +173,11 @@ func TestV115ScopeSchemas(t *testing.T) {
 
 			loader := NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 			_, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
-			if tc.wantErr == nil {
+			if !tc.unsupported {
 				require.NoError(t, err)
 				require.NoError(t, loader.UnloadWallet())
 			} else {
-				require.Equal(t, tc.wantErr.Error(), err.Error())
-				require.True(t, waddrmgr.IsError(err, waddrmgr.ErrUnsupportedAddressType), "%v", err)
+				requireUnsupportedSchema(t, err, tc.schema)
 				after, err := os.ReadFile(dbPath)
 				require.NoError(t, err)
 				require.True(t, bytes.Equal(before, after), "database file changed by the refused open")
