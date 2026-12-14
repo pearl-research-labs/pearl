@@ -7,6 +7,7 @@ package btcjson_test
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
@@ -198,5 +199,16 @@ func TestReviewedPaymentGrains(t *testing.T) {
 	payment := cmd.(*btcjson.SendPaymentCmd)
 	if payment.Amount != 4503599627370497 || payment.Review.FeeLimit != 10000000000000001 {
 		t.Fatalf("decoded payment %+v", payment)
+	}
+}
+
+func TestPaymentReviewArguments(t *testing.T) {
+	usage, err := btcjson.MethodUsageText("sendpayment")
+	if err != nil || !strings.Contains(usage, `"fee_limit":n`) {
+		t.Fatalf("usage %q, error %v", usage, err)
+	}
+	_, err = btcjson.NewCmd("sendpayment", "default", "recipient", 10000, 1000, 1, "null")
+	if err == nil {
+		t.Fatal("accepted null payment review")
 	}
 }

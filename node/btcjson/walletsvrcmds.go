@@ -641,7 +641,7 @@ type SendPaymentCmd struct {
 
 // PaymentReview bounds a submission by total fee in grains and pending parents.
 type PaymentReview struct {
-	FeeLimit  int64    `json:"fee_limit"`
+	FeeLimit  int64    `json:"fee_limit" jsonrpcusage:"\"fee_limit\":n"`
 	Max       bool     `json:"max"`
 	Ancestors []string `json:"ancestors"`
 }
