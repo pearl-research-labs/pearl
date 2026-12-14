@@ -42,9 +42,7 @@ def prefill_layer():
 
     _drop_moe_slots(graph_replay)
     patch = pytest.MonkeyPatch()
-    patch.setattr(
-        settings_module, "_settings", RuntimeSettings(min_mining_tokens=4, warmup_compile=False)
-    )
+    patch.setattr(settings_module, "_settings", RuntimeSettings())
     config = dataclasses.replace(GRAPH_REPLAY, moe_rows_max_bucket=_ROWS)
     for module in (graph_replay, fp8_moe):
         patch.setattr(module, "GRAPH_REPLAY", config)
@@ -61,7 +59,7 @@ def prefill_layer():
         swiglu=True,
         global_experts=_G,
     )
-    assert graph_replay.layer_buckets(up, ()) == (_ROWS,)
+    assert graph_replay.layer_buckets(up) == (_ROWS,)
     local_ids = torch.cat((torch.arange(_E), torch.full((_G - _E + 1,), _E))).to(
         device="cuda", dtype=torch.int32
     )

@@ -136,14 +136,13 @@ def mined_buckets(kind: LaunchKind, layer_name: str = "") -> tuple[int, ...]:
     return tuple(bucket for bucket in GRAPH_REPLAY.buckets if floor <= bucket <= ceiling)
 
 
-def layer_buckets(state: "LayerState", eager_buckets: tuple[int, ...]) -> tuple[int, ...]:
-    """The buckets ``state``'s mined launches run at: the eager buckets, or
-    when mining in CUDA graphs the captured buckets of its kind -- a dense layer's, or
+def layer_buckets(state: "LayerState") -> tuple[int, ...]:
+    """The captured buckets ``state``'s mined launches run at: a dense layer's, or
     the gathered-row (prefill) launch of an MoE gate/up served from B' (its
-    down state linked). A down state mines no launch of its own; the decode
-    LPS launches are warmed by ``lps``."""
+    down state linked); none without mining in CUDA graphs. A down state mines
+    no launch of its own; the decode LPS launches are warmed by ``lps``."""
     if not enabled():
-        return eager_buckets
+        return ()
     if not state.experts:
         return mined_buckets("dense")
     from .w2_lps import linked_down
@@ -151,9 +150,9 @@ def layer_buckets(state: "LayerState", eager_buckets: tuple[int, ...]) -> tuple[
     return mined_buckets("moe_rows") if linked_down(state) is not None else ()
 
 
-def hit_signal_rows(eager_buckets: tuple[int, ...]) -> int:
+def hit_signal_rows() -> int:
     """Rows a dense hit payload can reach (the hit signal's capacity)."""
-    return max(mined_buckets("dense") if enabled() else eager_buckets)
+    return max(mined_buckets("dense"))
 
 
 @contextlib.contextmanager

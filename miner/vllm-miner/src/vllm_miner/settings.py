@@ -29,11 +29,7 @@ class RuntimeSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="pearl_")
 
     ignored_layers: Annotated[tuple[str, ...], NoDecode] = ()
-    min_mining_tokens: int = Field(default=1024, ge=4)
-    m_buckets: Annotated[tuple[int, ...], NoDecode] = (2048, 8192)
-    warmup_compile: bool = True
     winner_check_inflight_limit: int = Field(default=8, ge=1)
-    completion_inflight_limit: int = Field(default=8, ge=1, le=256)
     oom_cooldown_s: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
     recon_chunk_rows: int = Field(default=4096, ge=1)
     cpu_b_prepare_threads: int = Field(default=8, ge=1)
@@ -62,27 +58,6 @@ class RuntimeSettings(BaseSettings):
         if value.strip().lower() == "auto":
             return "auto"
         return parse_cpu_list(value)
-
-    @field_validator("m_buckets", mode="before")
-    @classmethod
-    def _parse_m_buckets(cls, value: object) -> object:
-        if isinstance(value, str):
-            value = tuple(int(part) for part in value.split(",") if part.strip())
-        buckets = tuple(sorted(int(v) for v in cast(Iterable[int | str], value)))
-        if not buckets:
-            raise ValueError("m_buckets must not be empty")
-        if any(b <= 0 or b % 64 for b in buckets):
-            raise ValueError(f"m_buckets must be positive multiples of 64, got {buckets}")
-        # HitSignal reserves (max_m, max_k) indexed by uint32.
-        from .mining_config import max_mineable_k
-
-        max_m = ((1 << 32) - 1) // max_mineable_k()
-        if buckets[-1] > max_m:
-            raise ValueError(
-                f"largest m_bucket {buckets[-1]} times max mineable k {max_mineable_k()} "
-                f"overflows the hit signal's uint32 capacity; keep buckets <= {max_m}"
-            )
-        return buckets
 
 
 _settings: RuntimeSettings | None = None

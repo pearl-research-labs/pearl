@@ -1,8 +1,8 @@
-"""Opaque ``pearl::apply_linear`` torch custom op and eager MoE mining entry point.
+"""Opaque ``pearl::apply_linear`` torch custom op and the captured MoE mining entry point.
 
-When the worker captures CUDA graphs, mining runs only inside captured graphs
-(``graph_replay``): eager forwards serve unmined, and a dense layer's captured
-launch records the mined pipeline within its capture bounds.
+Mining runs only inside captured CUDA graphs (``graph_replay``): a dense layer's
+captured launch records the mined pipeline within its capture bounds, and every
+eager forward -- all of them under ``--enforce-eager`` -- serves unmined.
 """
 
 from collections.abc import Callable
@@ -12,13 +12,6 @@ import torch
 from miner_utils import get_logger
 
 from . import graph_replay
-from .capture import (
-    gpu_mining_producer,
-    in_graph_setup_no_mining,
-    mining_attempt,
-    mining_launches_suspended,
-)
-from .settings import miner_settings, runtime_settings
 from .state import JobContext, LayerState, fp8_fallback_gemm, lookup_state
 
 if TYPE_CHECKING:
@@ -26,33 +19,6 @@ if TYPE_CHECKING:
     from .pipeline import MoeCapture, MoeOutput, PlanesInput
 
 _LOGGER = get_logger(__name__)
-
-
-def _eager_mining_blocked(state: LayerState, m_tokens: int) -> bool:
-    return (
-        not state.mineable
-        or miner_settings().no_mining
-        or graph_replay.enabled()
-        or m_tokens < runtime_settings().min_mining_tokens
-        or in_graph_setup_no_mining()
-        or mining_launches_suspended()
-    )
-
-
-def _eager_bucket(state: LayerState, m_tokens: int) -> int | None:
-    from .pipeline import pick_bucket, variant_ready
-
-    settings = runtime_settings()
-    bucket = pick_bucket(m_tokens)
-    if bucket is None:
-        _LOGGER.warning(
-            f"{m_tokens} tokens exceeds the largest PEARL_M_BUCKETS entry "
-            f"({settings.m_buckets[-1]}); such forwards serve without mining.",
-        )
-        return None
-    if settings.warmup_compile and not variant_ready(bucket, state):
-        return None
-    return bucket
 
 
 def _captured_admission(state: LayerState, m_tokens: int) -> tuple[int, JobContext] | None:
@@ -121,15 +87,11 @@ def _try_mine_captured(
 def _try_mine(
     state: LayerState, x2d: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor | None:
-    if torch.cuda.is_current_stream_capturing():
-        return _try_mine_captured(state, x2d, bias)
-    from .pipeline import run_mining_forward
-
-    return _mine_eager(
-        state,
-        x2d.shape[0],
-        lambda ctx, bucket: run_mining_forward(state, ctx, x2d.contiguous(), bias, bucket),
-    )
+    """The mined forward when a CUDA graph capture records it; an eager forward
+    serves unmined (None)."""
+    if not torch.cuda.is_current_stream_capturing():
+        return None
+    return _try_mine_captured(state, x2d, bias)
 
 
 def moe_launch_admissible(state: LayerState, m_tokens: int) -> bool:
@@ -189,15 +151,14 @@ def try_mine_moe[T](
 ) -> T | None:
     """Mine one MoE layer's first grouped GEMM when admissible; else return None.
 
-    Under a capture: a launch over gathered real rows (kind ``moe_rows``; BF16
-    rows or their committed planes, :class:`.pipeline.PlanesInput`) and its
+    Only under a capture: a launch over gathered real rows (kind ``moe_rows``;
+    BF16 rows or their committed planes, :class:`.pipeline.PlanesInput`) and its
     ``tail`` are recorded into the graph (``pipeline.mine_moe_launch_captured``);
-    every replay rebuilds the routing on the device. In eager mode, the launch
-    uses BF16 rows."""
+    every replay rebuilds the routing on the device. An eager forward serves
+    unmined."""
     from .moe import topk_ids_shape_error
-    from .pipeline import PlanesInput, run_mining_moe_forward
+    from .pipeline import PlanesInput
 
-    planes = isinstance(x2d, PlanesInput)
     rows = x2d.codes if isinstance(x2d, PlanesInput) else x2d
     m_tokens = rows.shape[0]
     problem = topk_ids_shape_error(topk_ids, m_tokens, state.top_k)
@@ -206,60 +167,16 @@ def try_mine_moe[T](
     if problem is not None:
         _LOGGER.warning(f"{state.layer_name}: {problem}; serving this forward unmined")
         return None
-    if torch.cuda.is_current_stream_capturing():
-        admitted = _captured_moe_capture(state, m_tokens)
-        if admitted is None:
-            return None
-        from .pipeline import mine_moe_launch_captured
-
-        bucket, capture = admitted
-        c, routing = mine_moe_launch_captured(state, bucket, x2d, topk_ids, capture)
-        return tail(c, routing)
-    if planes:
-        raise ValueError("an eager MoE launch takes BF16 rows")
-    x = rows
-    return _mine_eager(
-        state,
-        m_tokens,
-        lambda ctx, bucket: run_mining_moe_forward(
-            state, ctx, x.contiguous(), topk_ids, bucket, tail=tail
-        ),
-    )
-
-
-def _mine_eager[T](
-    state: LayerState, m_tokens: int, launch: Callable[[JobContext, int], T | None]
-) -> T | None:
-    if _eager_mining_blocked(state, m_tokens):
+    if not torch.cuda.is_current_stream_capturing():
         return None
-    bucket = _eager_bucket(state, m_tokens)
-    if bucket is None:
+    admitted = _captured_moe_capture(state, m_tokens)
+    if admitted is None:
         return None
+    from .pipeline import mine_moe_launch_captured
 
-    from .job_prep import current_context, current_job
-
-    try:
-        with gpu_mining_producer() as admitted:
-            if not admitted:
-                return None
-            with mining_attempt(state.weight.device) as attempt:
-                if not attempt:
-                    return None
-                ctx = current_context(state, current_job())
-                if ctx is None:
-                    return None
-                out = launch(ctx, bucket)
-                attempt.mark_success(out is not None)
-                return out
-    except torch.cuda.OutOfMemoryError:
-        _LOGGER.warning(
-            f"mining OOM on {state.weight.device}; suspending device mining for "
-            f"{runtime_settings().oom_cooldown_s}s while serving uses fallback",
-        )
-        return None
-    except Exception as exc:
-        state.disable_mining(f"deterministic forward failure ({type(exc).__name__})")
-        return None
+    bucket, capture = admitted
+    c, routing = mine_moe_launch_captured(state, bucket, x2d, topk_ids, capture)
+    return tail(c, routing)
 
 
 _LIB = torch.library.Library("pearl", "DEF")

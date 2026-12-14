@@ -50,12 +50,7 @@ def vllm_single_rank(vllm_default_config):
 
 @pytest.fixture
 def mined_settings(monkeypatch):
-    settings = RuntimeSettings(
-        m_buckets=(256,),
-        min_mining_tokens=4,
-        warmup_compile=False,
-        ignored_layers=("re:.*\\.skipme", "exact.layer"),
-    )
+    settings = RuntimeSettings(ignored_layers=("re:.*\\.skipme", "exact.layer"))
     monkeypatch.setattr(settings_module, "_settings", settings)
     return settings
 

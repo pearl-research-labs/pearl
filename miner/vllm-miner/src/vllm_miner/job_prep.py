@@ -25,7 +25,7 @@ from .cpu_b import (
     take_cpu_prepared,
 )
 from .mining_config import commitment_keys_for, mining_configuration, threshold_bytes_for
-from .settings import miner_settings, pinned_regeneration, runtime_settings
+from .settings import miner_settings, pinned_regeneration
 from .state import (
     BProofContext,
     JobContext,
@@ -394,7 +394,6 @@ def publish_live_job() -> None:
         return
     from .lps import admitted_layers
 
-    eager_buckets = runtime_settings().m_buckets
     states = all_states()
     lps_layers = admitted_layers(states)
     with graph_replay.graph_submission():
@@ -403,7 +402,7 @@ def publish_live_job() -> None:
                 state.unmined_workspace is not None or state.layer_id in lps_layers
             )
             if not state.mineable or not (
-                serves_from_published_weights or graph_replay.layer_buckets(state, eager_buckets)
+                serves_from_published_weights or graph_replay.layer_buckets(state)
             ):
                 continue
             try:
@@ -465,7 +464,7 @@ def prepare_mining(job: MiningJob | None) -> bool:
                 if not attempt:
                     ready = False
                     continue
-                if runtime_settings().warmup_compile and not warmup_layer_variants(state):
+                if not warmup_layer_variants(state):
                     state.disable_mining("configured pipeline warmup could not become ready")
                     ready = False
                     continue

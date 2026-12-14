@@ -5,31 +5,22 @@ from pearl_gemm import R
 from vllm_miner import memory
 
 
-def test_peak_reservation_uses_process_wide_completion_bound(monkeypatch):
-    state = SimpleNamespace(
-        mineable=True,
-        n=16,
-        k=8,
-        experts=0,
-        top_k=0,
-        weight=SimpleNamespace(device="cuda:0"),
-    )
-    settings = SimpleNamespace(
-        m_buckets=(2,),
-        completion_inflight_limit=7,
-        warmup_compile=True,
-    )
-    monkeypatch.setattr(memory, "all_states", lambda: [state])
-    monkeypatch.setattr(memory, "runtime_settings", lambda: settings)
-    monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=False))
-    monkeypatch.setattr(memory, "max_mineable_k", lambda: 8)
-    monkeypatch.setattr(memory, "launch_bytes", lambda *_args: 100)
-    monkeypatch.setattr(memory, "_FRAGMENTATION_FACTOR", 1.0)
-    monkeypatch.setattr(memory, "_RESERVE_ALIGNMENT", 1)
+def test_peak_reservation_is_zero_without_cuda_graphs(monkeypatch):
+    """Mining runs only in captured CUDA graphs: a worker that captures none
+    (``--enforce-eager``) serves unmined and keeps nothing off the KV cache."""
+    from vllm_miner import graph_replay
 
-    # signal payload=20, signal lock+payload=24, owned CPU snapshot allowance=20,
-    # seven launch leases=700, plus the fixed one-byte cushion.
-    assert memory.estimate_peak_mining_bytes() == 745
+    state = SimpleNamespace(
+        mineable=True, n=16, k=8, experts=0, top_k=0, weight=SimpleNamespace(device="cuda:0")
+    )
+    monkeypatch.setattr(graph_replay, "_captures_graphs", False)
+    monkeypatch.setattr(memory, "all_states", lambda: [state])
+    monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=False))
+    monkeypatch.setattr(
+        memory, "launch_bytes", lambda *_args: pytest.fail("eager serving sized a launch")
+    )
+
+    assert memory.estimate_peak_mining_bytes() == 0
 
 
 def test_moe_launch_bytes_cover_the_gathered_operands():
@@ -42,43 +33,6 @@ def test_moe_launch_bytes_cover_the_gathered_operands():
     gathered = cum_m * k + 2 * cum_m * 2 * R + 2 * cum_m  # A', A peel, alpha A
     assert extra >= gathered + 4 * cum_m  # + at least the routing table
     assert extra < gathered + cum_m * k  # no int8 codes copy
-
-
-@pytest.mark.parametrize(
-    "experts,top_k,n_e", [(4, 2, 256), (64, 8, 2048), (128, 6, 1536), (8, 1, 512)]
-)
-def test_moe_tail_bytes_are_the_adapter_tail(experts, top_k, n_e):
-    """The tail is the activation, the ``w2`` output, the weighted rows, the
-    slot-order copy and the reduced output over ``cum_m`` rows -- not a dense
-    ``(m, E * n_e)``."""
-    m, k = 512, 4096
-    cum_m = m * top_k
-    tail = memory._moe_tail_bytes(m, experts * n_e, k, experts, top_k)
-    assert tail == 2 * cum_m * (n_e // 2) + 3 * (2 * cum_m * k) + 6 * cum_m + 2 * m * k
-    assert tail < 2 * m * experts * n_e + 6 * cum_m * k + 2 * m * k
-
-
-def test_peak_reservation_counts_one_moe_tail(monkeypatch):
-    """The MoE tail is added once (serving thread), not per launch slot."""
-    dense = SimpleNamespace(
-        mineable=True, n=16, k=8, experts=0, top_k=0, weight=SimpleNamespace(device="cuda:0")
-    )
-    moe = SimpleNamespace(
-        mineable=True, n=16, k=8, experts=4, top_k=2, weight=SimpleNamespace(device="cuda:0")
-    )
-    settings = SimpleNamespace(m_buckets=(2,), completion_inflight_limit=7, warmup_compile=True)
-    monkeypatch.setattr(memory, "runtime_settings", lambda: settings)
-    monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=False))
-    monkeypatch.setattr(memory, "max_mineable_k", lambda: 8)
-    monkeypatch.setattr(memory, "launch_bytes", lambda *_args: 100)
-    monkeypatch.setattr(memory, "_moe_tail_bytes", lambda *_args: 1000)
-    monkeypatch.setattr(memory, "_FRAGMENTATION_FACTOR", 1.0)
-    monkeypatch.setattr(memory, "_RESERVE_ALIGNMENT", 1)
-
-    monkeypatch.setattr(memory, "all_states", lambda: [dense])
-    without = memory.estimate_peak_mining_bytes()
-    monkeypatch.setattr(memory, "all_states", lambda: [dense, moe])
-    assert memory.estimate_peak_mining_bytes() == without + 1000
 
 
 def test_peak_reservation_is_zero_when_mining_is_disabled(monkeypatch):
@@ -95,17 +49,15 @@ def test_peak_reservation_is_zero_when_mining_is_disabled(monkeypatch):
 def test_graph_replay_reserves_one_launch_at_the_dense_capture_cap(monkeypatch):
     """When mining in CUDA graphs the mined launches live in the graph pool and replay
     one at a time: one launch at the largest captured dense bucket, and a hit
-    signal sized for that bucket, not the eager buckets."""
+    signal sized for that bucket."""
     from vllm_miner import graph_replay
 
     state = SimpleNamespace(
         mineable=True, n=16, k=8, experts=0, top_k=0, weight=SimpleNamespace(device="cuda:0")
     )
-    settings = SimpleNamespace(m_buckets=(65536,), completion_inflight_limit=7)
     launches = []
     monkeypatch.setattr(graph_replay, "enabled", lambda: True)
     monkeypatch.setattr(memory, "all_states", lambda: [state])
-    monkeypatch.setattr(memory, "runtime_settings", lambda: settings)
     monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     monkeypatch.setattr(memory, "max_mineable_k", lambda: 8)
     monkeypatch.setattr(memory, "launch_bytes", lambda m, *_args: launches.append(m) or m)
@@ -204,11 +156,6 @@ def test_graph_reserve_charges_only_mining_buckets_missing_from_profile(monkeypa
     monkeypatch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     monkeypatch.setattr(w2_lps, "linked_down", lambda up: object() if up is moe else None)
     monkeypatch.setattr(memory, "all_states", lambda: [moe, dense])
-    monkeypatch.setattr(
-        memory,
-        "runtime_settings",
-        lambda: SimpleNamespace(m_buckets=(64, 32768), completion_inflight_limit=2),
-    )
     monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     monkeypatch.setattr(memory, "max_mineable_k", lambda: 8)
     monkeypatch.setattr(memory, "launch_bytes", lambda m, *_args: m)
@@ -226,7 +173,7 @@ def test_graph_reserve_charges_only_mining_buckets_missing_from_profile(monkeypa
     all_covered = frozenset(
         (state.layer_id, bucket)
         for state in (moe, dense)
-        for bucket in graph_replay.layer_buckets(state, ())
+        for bucket in graph_replay.layer_buckets(state)
     )
     monkeypatch.setattr(graph_replay, "_profiled_launches", all_covered)
     assert memory.estimate_peak_mining_bytes() == fixed

@@ -648,6 +648,27 @@ def test_worker_warmup_wrapper_suppresses_mined_launches(monkeypatch):
     assert not mining_launches_suspended()
 
 
+@pytest.mark.parametrize("mineable", [True, False])
+def test_eager_worker_skips_mining_preparation(monkeypatch, mineable):
+    """A worker that captures no CUDA graphs (``--enforce-eager``) never mines: its
+    warm-up prepares no B and warms no kernel, logs that mining is disabled when it holds
+    a mineable layer, and serving continues unmined."""
+    from vllm_miner import graph_replay, job_prep, runtime
+
+    warnings: list[str] = []
+    monkeypatch.setattr(graph_replay, "_captures_graphs", False)
+    monkeypatch.setattr(runtime, "miner_settings", lambda: SimpleNamespace(no_mining=False))
+    monkeypatch.setattr("vllm_miner.state.all_states", lambda: [SimpleNamespace(mineable=mineable)])
+    monkeypatch.setattr(
+        job_prep, "prepare_mining", lambda *_args: pytest.fail("eager worker prepared mining")
+    )
+    monkeypatch.setattr(runtime, "_LOGGER", SimpleNamespace(warning=warnings.append))
+
+    assert runtime._prepare_mining() is False
+    assert len(warnings) == int(mineable)
+    assert all("Mining disabled" in message for message in warnings)
+
+
 def test_serving_activity_hook_wraps_the_runner():
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm_miner.runtime import _install_serving_activity_hook

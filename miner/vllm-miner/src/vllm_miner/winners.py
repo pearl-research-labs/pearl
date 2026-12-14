@@ -19,7 +19,6 @@ from .state import JobContext, LayerState, all_states, lookup_state_by_layer_id
 if TYPE_CHECKING:
     from pearl_gemm import Hit, HitSignal
 
-    from .moe import MoeLaunch
     from .pipeline import LeasePool
 
 _LOGGER = get_logger(__name__)
@@ -47,7 +46,7 @@ def _matching_context(
 ) -> JobContext | None:
     """The live context a persistent record names, if any. A dense record must
     carry its payload (the tile's committed A rows); an MoE record is
-    payload-less by design and opens the launch's retained or frozen planes
+    payload-less by design and opens the launch's frozen planes
     (:meth:`WinnerCheckCallback._moe_planes`)."""
     with state.lock:
         ctx = state.job_ctx
@@ -91,38 +90,27 @@ def _matching_context(
 
 @dataclass
 class WinnerCheckCallback:
-    """Consume at most one record after an admitted launch event completes."""
+    """Consume at most one record after a step's mined graph replays complete.
+
+    A captured graph's launches have no per-launch key on the host: the check
+    takes any self-contained record, committed at the launch's
+    :func:`activation_commit_leaf`, and the payload-less MoE records, read with
+    the device's MoE freeze slot (their epilogue froze the launch's routing and
+    planes)."""
 
     signal: "HitSignal"
     leases: "LeasePool"
     manager: AsyncLoopManager
-    pow_key_host: torch.Tensor | None = None
-    moe: "MoeLaunch | None" = None
-    # A captured graph's launches have no per-launch key on the host: the
-    # step's check takes any self-contained record, committed at the
-    # launch's :func:`activation_commit_leaf`, and the payload-less MoE
-    # records, read with the device's MoE freeze slot (their epilogue froze
-    # the launch's routing and planes).
-    graph: bool = False
-
-    def __post_init__(self) -> None:
-        if self.moe is not None and self.pow_key_host is None:
-            raise ValueError("an MoE winner check must own its launch's pow_key")
-        if self.graph and self.pow_key_host is not None:
-            raise ValueError("a graph winner check owns no launch's pow_key")
 
     def __call__(self) -> None:
         try:
-            if self.pow_key_host is None:
-                # A key-less take can meet a captured MoE record: pass the
-                # freeze slot so one its epilogue has not inspected stays put.
-                from . import graph_replay
+            # A key-less take can meet a captured MoE record: pass the
+            # freeze slot so one its epilogue has not inspected stays put.
+            from . import graph_replay
 
-                hit = self.signal.take_owned_hit(
-                    moe_slot=graph_replay.moe_freeze_slot(self.signal.device),
-                )
-            else:
-                hit = self.signal.take_owned_hit(bytes(self.pow_key_host.tolist()))
+            hit = self.signal.take_owned_hit(
+                moe_slot=graph_replay.moe_freeze_slot(self.signal.device),
+            )
             if hit is None:
                 return
             if not hit.valid:
@@ -173,7 +161,7 @@ class WinnerCheckCallback:
             b_rows = [hit.group_id * state.lottery_n + r for r in b_rows]
         else:
             codes_cpu, scales_cpu = hit.codes, hit.scales
-            leaf = activation_commit_leaf(hit.m, hit.k, state.weight.device) if self.graph else None
+            leaf = activation_commit_leaf(hit.m, hit.k, state.weight.device)
             config, comm_a, expected_key = _a_side_chain(
                 ctx, codes_cpu, scales_cpu, leaf=leaf, m=hit.m
             )
@@ -223,47 +211,27 @@ class WinnerCheckCallback:
 
         A graph-replayed launch's routing and planes were frozen into the
         device's slot by its epilogue and read with the record
-        (``Hit.moe_launch``); an eager launch's are the ones this callback
-        retained. The CPU re-derives the jackpot key from them as a safety
-        net: planes that do not reproduce the hit's ``commitment_hash_A``
+        (``Hit.moe_launch``). The CPU re-derives the jackpot key from them as a
+        safety net: planes that do not reproduce the hit's ``commitment_hash_A``
         never open a proof.
         """
         from .zero_pad import ZERO_PAD_LEAF, stages_layer
 
         frozen = hit.moe_launch
-        if frozen is not None:
-            # A record frozen by an epilogue belongs to a graph replay
-            # regardless of which callback took it.
-            planes = (frozen.tokens, frozen.m_indptr, frozen.codes, frozen.scales)
-            commitments = frozen.commitments
-            # A layer that stages LPS pad planes may also replay ordinary
-            # captured launches (committed at activation_commit_leaf); the
-            # frozen record does not say which, so its key picks the leaf.
-            m, k = frozen.codes.shape
-            leaves: tuple[int | None, ...] = (activation_commit_leaf(m, k, state.weight.device),)
-            if stages_layer(state):
-                leaves += (ZERO_PAD_LEAF,)
-        elif self.moe is not None:
-            routing = self.moe.routing
-            planes = (
-                routing.tokens.cpu(),
-                routing.m_indptr.cpu(),
-                self.moe.codes.cpu(),
-                self.moe.scales.cpu(),
-            )
-            commitments = bytes(routing.commitments.cpu())
-            leaves = (None,)
-        elif self.graph:
+        if frozen is None:
             _LOGGER.warning(
                 f"dropping MoE hit on {state.layer_name}: no epilogue froze its replay's planes"
             )
             return None
-        else:
-            _LOGGER.warning(
-                f"dropping MoE hit on {state.layer_name}: consumed by a callback that "
-                "retained no launch"
-            )
-            return None
+        planes = (frozen.tokens, frozen.m_indptr, frozen.codes, frozen.scales)
+        commitments = frozen.commitments
+        # A layer that stages LPS pad planes may also replay ordinary
+        # captured launches (committed at activation_commit_leaf); the
+        # frozen record does not say which, so its key picks the leaf.
+        m, k = frozen.codes.shape
+        leaves: tuple[int | None, ...] = (activation_commit_leaf(m, k, state.weight.device),)
+        if stages_layer(state):
+            leaves += (ZERO_PAD_LEAF,)
         for leaf in leaves:
             config, comm_a, key = _a_side_chain(ctx, planes[2], planes[3], commitments, leaf=leaf)
             if key == hit.commitment_hash_A:

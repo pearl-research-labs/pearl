@@ -4,7 +4,7 @@ import math
 
 from . import graph_replay
 from .mining_config import expert_n, max_mineable_k
-from .settings import miner_settings, runtime_settings
+from .settings import miner_settings
 from .state import all_states, device_config_name
 
 _MIB = 1024**2
@@ -31,20 +31,6 @@ def _moe_launch_bytes(m: int, k: int, experts: int, top_k: int) -> int:
             4 * cum_m,  # tokens (Rflat)
             4 * (experts + 1) + 4 * experts + 64,  # m_indptr, m_valid, HR || HO
             committed(cum_m) + committed(experts),
-        )
-    )
-
-
-def _moe_tail_bytes(m: int, n: int, k: int, experts: int, top_k: int) -> int:
-    cum_m = m * top_k
-    n_e = n // experts
-    return sum(
-        (
-            2 * cum_m * (n_e // 2),  # activation output
-            2 * cum_m * k,  # w2 grouped GEMM output
-            6 * cum_m,  # gathered router weights (source + BF16)
-            4 * cum_m * k,  # weighted rows + scattered slot-order copy
-            2 * m * k,  # reduced output
         )
     )
 
@@ -119,24 +105,24 @@ def _moe_graph_bytes(states) -> int:
 
 
 def _raw_peak_mining_bytes() -> int:
-    settings = runtime_settings()
     states = [state for state in all_states() if state.mineable]
-    if miner_settings().no_mining or not states:
+    # Mining runs only in captured CUDA graphs: eager serving reserves nothing.
+    if miner_settings().no_mining or not graph_replay.enabled() or not states:
         return 0
 
     signal_k = max_mineable_k()
-    signal_m = graph_replay.hit_signal_rows(settings.m_buckets)
+    signal_m = graph_replay.hit_signal_rows()
     signal_payload = signal_m * signal_k + 2 * signal_m * (signal_k // 8)
     signal_bytes = 4 + signal_payload
     owned_hit_bytes = signal_payload
 
-    profiled = graph_replay.profiled_launches() if graph_replay.enabled() else frozenset()
+    profiled = graph_replay.profiled_launches()
     # A profiled launch and its tail live in vLLM's graph pool. Keep the
     # conservative reserve for every layer/bucket the profile did not record.
     unprofiled = [
         (state, m)
         for state in states
-        for m in graph_replay.layer_buckets(state, settings.m_buckets)
+        for m in graph_replay.layer_buckets(state)
         if not profiled or (state.layer_id, m) not in profiled
     ]
     max_launch = max(
@@ -146,10 +132,9 @@ def _raw_peak_mining_bytes() -> int:
         ),
         default=0,
     )
-    tail_bytes = _moe_rows_tail_bytes if graph_replay.enabled() else _moe_tail_bytes
     moe_tail = max(
         (
-            tail_bytes(m, state.n, state.k, state.experts, state.top_k)
+            _moe_rows_tail_bytes(m, state.n, state.k, state.experts, state.top_k)
             for state, m in unprofiled
             if state.experts
         ),
@@ -157,17 +142,15 @@ def _raw_peak_mining_bytes() -> int:
     )
     from .lps import lps_reserve_bytes
 
-    # Every captured mining launch lives in the framework's graph pool
-    # and replays one at a time; eager launches overlap up to the completion
-    # slots.
-    launch_slots = 1 if graph_replay.enabled() else settings.completion_inflight_limit
+    # Every captured mining launch lives in the framework's graph pool and
+    # replays one at a time.
     return (
         signal_bytes
         + owned_hit_bytes
-        + launch_slots * max_launch
+        + max_launch
         + moe_tail
         + lps_reserve_bytes(states)
-        + (_moe_graph_bytes(states) if graph_replay.enabled() else 0)
+        + _moe_graph_bytes(states)
     )
 
 

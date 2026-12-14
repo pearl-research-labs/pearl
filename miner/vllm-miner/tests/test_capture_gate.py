@@ -375,6 +375,5 @@ def test_capture_window_admits_captured_launches_while_the_gate_holds(monkeypatc
     with gcs.mining_suspended_for_capture("capture_model"), graph_replay.capture_window():
         with gpu_mining_producer() as admitted:
             assert not admitted
-        assert linear_op._eager_mining_blocked(state, 4096)
         assert linear_op._captured_admission(state, 4096) == (4096, state.job_ctx)
     assert linear_op._captured_admission(state, 4096) is None

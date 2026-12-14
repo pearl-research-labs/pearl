@@ -1,7 +1,8 @@
 """Greedy generations under ``--quantization pearl`` match recorded references.
 
-Each model serves once through the mined pipeline and once with the
-``MINER_NO_MINING`` kill switch. Regenerate ``reference_outputs.json`` with
+Each model serves eagerly (``--enforce-eager``) once with mining enabled and once with
+the ``MINER_NO_MINING`` kill switch. Mining runs only inside captured CUDA graphs, so
+both serve unmined and credit nothing. Regenerate ``reference_outputs.json`` with
 ``REGENERATE_VLLM_REFERENCES=true``.
 """
 
@@ -66,8 +67,6 @@ def references():
 def test_generation_matches_reference(model_id, mining, references, monkeypatch):
     monkeypatch.setenv("MINER_NO_MINING", str(not mining).lower())
     monkeypatch.setenv("MINER_NO_GATEWAY", "true")
-    # Mine the short reference prompts' prefills too.
-    monkeypatch.setenv("PEARL_MIN_MINING_TOKENS", "4")
     # Lets collective_rpc ship the counter probe below to the worker.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     from vllm import SamplingParams
@@ -85,7 +84,8 @@ def test_generation_matches_reference(model_id, mining, references, monkeypatch)
             elif references.get(key) != text:
                 mismatches[key] = {"expected": references.get(key), "actual": text}
         assert not mismatches, json.dumps(mismatches, indent=2, ensure_ascii=False)
-        assert (llm.collective_rpc(_credited_hashes)[0] > 0) == mining
+        # Eager serving never mines, with or without the kill switch.
+        assert llm.collective_rpc(_credited_hashes)[0] == 0
     finally:
         llm.llm_engine.engine_core.shutdown()
 

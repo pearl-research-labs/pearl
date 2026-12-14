@@ -31,9 +31,7 @@ def layer(request):
     from vllm_miner.settings import RuntimeSettings
 
     patch = pytest.MonkeyPatch()
-    patch.setattr(
-        settings_module, "_settings", RuntimeSettings(min_mining_tokens=4, warmup_compile=False)
-    )
+    patch.setattr(settings_module, "_settings", RuntimeSettings())
     # The links and warm-ups outlive each test's runtime teardown; this
     # fixture's own teardown resets them.
     patch.setattr(runtime, "_reset_loaded_launch_caches", lambda: None)
@@ -464,12 +462,7 @@ def _assert_hit_proves(signal, hit, job) -> None:
         get_mining_job=lambda: job,
         handle_submit_block=lambda opening, _job, timeout: openings.append(opening) or True,
     )
-    check = WinnerCheckCallback(
-        signal,
-        SimpleNamespace(release=lambda: None),
-        manager,
-        graph=True,
-    )
+    check = WinnerCheckCallback(signal, SimpleNamespace(release=lambda: None), manager)
     check._handle_hit(hit)
     assert len(openings) == 1, f"the layer {hit.layer_id} hit was dropped"
     header = IncompleteBlockHeader.from_bytes(job.incomplete_header_bytes)

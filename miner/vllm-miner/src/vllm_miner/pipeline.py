@@ -4,20 +4,19 @@ import math
 import queue
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import torch
-from miner_base.async_loop_manager import AsyncLoopManager, MiningLaunchDecision
+from miner_base.async_loop_manager import AsyncLoopManager
 from miner_base.protocol import Device, local_device
 from miner_utils import get_logger
 
 from . import graph_replay
 from .capture import (
     cuda_device_index,
-    mining_launches_suspended,
     mining_producer_admission_open,
     register_mining_completion,
     report_device_oom,
@@ -31,8 +30,8 @@ from .mining_config import (
     mining_configuration,
     select_tile,
 )
-from .moe import MoeLaunch, MoeRouting, round_robin_routing, route_tokens
-from .runtime import get_async_manager, try_get_async_manager
+from .moe import MoeRouting, round_robin_routing, route_tokens
+from .runtime import try_get_async_manager
 from .settings import runtime_settings
 from .state import (
     JobContext,
@@ -49,7 +48,6 @@ if TYPE_CHECKING:
     from miner_base.protocol import MiningConfiguration
     from pearl_gemm import HitSignal, MoeFreezeSlot
 
-type WinnerCallbackFactory = Callable[..., Callable[[], None]]
 # A mined MoE launch's gate/up output: BF16 rows, or a fused-SwiGLU launch's FP8
 # codes with their 1x128 group scales.
 type MoeOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -128,7 +126,6 @@ class _CompletionWork:
     token: _CompletionToken
     manager: AsyncLoopManager | None = None
     credited_hashes: int | Callable[[], int] = 0
-    state: LayerState | None = None
     device: torch.device | None = None
     holds_completion_lease: bool = False
 
@@ -155,10 +152,6 @@ def _run_completion_work(work: _CompletionWork) -> None:
     except BaseException as exc:
         if isinstance(exc, torch.cuda.OutOfMemoryError) and work.device is not None:
             report_device_oom(work.device)
-        elif work.state is not None:
-            work.state.disable_mining(
-                f"asynchronous launch completion failed ({type(exc).__name__})"
-            )
         _LOGGER.opt(exception=True).warning("mining completion callback crashed")
     finally:
         try:
@@ -199,7 +192,6 @@ def _start_launch_completion(
     *,
     manager: AsyncLoopManager | None = None,
     credited_hashes: int | Callable[[], int] = 0,
-    state: LayerState | None = None,
     device: torch.device | None = None,
     holds_completion_lease: bool = False,
 ) -> None:
@@ -214,7 +206,6 @@ def _start_launch_completion(
         token=token,
         manager=manager,
         credited_hashes=credited_hashes,
-        state=state,
         device=device,
         holds_completion_lease=holds_completion_lease,
     )
@@ -233,7 +224,7 @@ def hit_signal_for(device: torch.device) -> "HitSignal":
     from pearl_gemm import HitSignal, HitSignalConfig
 
     index = cuda_device_index(device)
-    max_m = graph_replay.hit_signal_rows(runtime_settings().m_buckets)
+    max_m = graph_replay.hit_signal_rows()
     max_k = max_mineable_k()
     signal = _HIT_SIGNALS.get(index)
     if signal is not None:
@@ -254,9 +245,8 @@ def hit_signal_for(device: torch.device) -> "HitSignal":
 
 
 def mining_buckets() -> tuple[int, ...]:
-    """Padded launch row counts: the graph buckets when mining runs in captured
-    graphs, else the configured eager buckets."""
-    return GRAPH_REPLAY.buckets if graph_replay.enabled() else runtime_settings().m_buckets
+    """Padded launch row counts: the graph buckets (mining runs only in captured graphs)."""
+    return GRAPH_REPLAY.buckets
 
 
 def reserve_hit_signals() -> None:
@@ -284,35 +274,14 @@ def lottery_tile(state: LayerState) -> LotteryTileSpec:
     return tile
 
 
-def moe_launch_credit(state: LayerState, expert_rows: Sequence[int]) -> int:
-    """Credited effective work for an MoE launch's whole per-expert lottery tiles."""
-    tile = lottery_tile(state)
-    rows = sum(int(count) // tile.rows for count in expert_rows) * tile.rows
-    if not rows:
-        return 0
-    return effective_work_per_matmul(rows, state.lottery_n, state.k, device=state.committed_device)
-
-
-class _DeferredMoeCredit:
-    """Non-blocking pinned D2H copy of per-expert counts, reduced after event completion."""
-
-    def __init__(self, state: LayerState, m_valid: torch.Tensor) -> None:
-        self.state = state
-        self.counts = torch.empty_like(m_valid, device="cpu", pin_memory=True)
-        self.counts.copy_(m_valid, non_blocking=True)
-
-    def __call__(self) -> int:
-        return moe_launch_credit(self.state, self.counts.tolist())
-
-
 class _StepCredit:
     """One serving step's replay credit, readable once its event completed:
     the dense launches' drained manifest credit plus the exact credit of the
     captured MoE launches replayed since the last drain.
 
-    Each MoE replay's epilogue added its whole-tile rows (the rows
-    :func:`moe_launch_credit` counts) to its layer's device counter; credit
-    is linear in rows, so one reduction per layer covers every replay.
+    Each MoE replay's epilogue added its whole-tile rows (each expert's rows
+    in whole lottery tiles) to its layer's device counter; credit is linear
+    in rows, so one reduction per layer covers every replay.
     """
 
     def __init__(self, dense: int, moe_rows: "graph_replay.MoeTileRows | None") -> None:
@@ -731,344 +700,6 @@ def _grouped_mixed_gemm(
     return out
 
 
-def _register_launch_event(event: torch.cuda.Event) -> None:
-    try:
-        register_mining_completion(event)
-    except BaseException as exc:
-        event.synchronize()
-        _LOGGER.warning(
-            f"mining completion registration failed ({type(exc).__name__}); "
-            "launch completed synchronously"
-        )
-
-
-@dataclass
-class _OwnedRecordDiscard:
-    """Drain only a failed launch's own published hit record so the shared latch never wedges."""
-
-    signal: "HitSignal"
-    a_keys: torch.Tensor
-    pow_key_host: torch.Tensor | None
-    leases: LeasePool
-
-    def __call__(self) -> None:
-        try:
-            owner = (
-                bytes(self.pow_key_host.tolist())
-                if self.pow_key_host is not None
-                else bytes(self.a_keys[64:96].cpu().tolist())
-            )
-            if self.signal.take_owned_hit(owner) is not None:
-                _LOGGER.warning("dropped the hit record of a launch whose continuation failed")
-        except Exception as exc:
-            from pearl_gemm import HitSignalPoisonedError
-
-            if isinstance(exc, HitSignalPoisonedError):
-                from .winners import disable_mining_after_poisoning
-
-                disable_mining_after_poisoning(self.signal)
-            else:
-                _LOGGER.opt(exception=True).warning(
-                    "failed launch's hit record could not be inspected"
-                )
-        finally:
-            self.leases.release()
-
-
-def _fence_abandoned_launch(
-    state: LayerState,
-    published: tuple["HitSignal", torch.Tensor, torch.Tensor | None] | None,
-    holds_completion_lease: bool,
-) -> bool:
-    device = state.weight.device
-    cleanup_event: torch.cuda.Event | None = None
-    try:
-        cleanup_event = torch.cuda.Event()
-        cleanup_event.record()
-        _register_launch_event(cleanup_event)
-    except BaseException:
-        cleanup_event = None
-        torch.cuda.current_stream(device).synchronize()
-    if published is None:
-        return False
-    signal, a_keys, key_copy = published
-    discard = _OwnedRecordDiscard(signal, a_keys, key_copy, WINNER_LEASES)
-    if cleanup_event is None:
-        discard()
-        if holds_completion_lease:
-            _COMPLETION_LEASES.release()
-        return True
-    _start_launch_completion(
-        cleanup_event,
-        discard,
-        WINNER_LEASES.release,
-        state=state,
-        device=device,
-        holds_completion_lease=holds_completion_lease,
-    )
-    return True
-
-
-@dataclass(frozen=True)
-class _MinedLaunch:
-    output: torch.Tensor
-    routing: MoeRouting | None
-    result: object = None
-
-
-def _acquire_leases(
-    decision: MiningLaunchDecision,
-) -> tuple[bool, WinnerCallbackFactory | None] | None:
-    winner_callback_factory: WinnerCallbackFactory | None = None
-    if decision.retain_winner:
-        from .winners import WinnerCheckCallback
-
-        winner_callback_factory = WinnerCheckCallback
-    if not _COMPLETION_LEASES.try_acquire(runtime_settings().completion_inflight_limit):
-        return None
-    if decision.retain_winner and not WINNER_LEASES.try_acquire(
-        runtime_settings().winner_check_inflight_limit
-    ):
-        _COMPLETION_LEASES.release()
-        return None
-    return decision.retain_winner, winner_callback_factory
-
-
-def _prepare_routing_and_moe_credit(
-    state: LayerState, buffers: LayerBuffers, topk_ids: torch.Tensor | None
-) -> tuple[MoeRouting | None, _DeferredMoeCredit | None]:
-    if state.experts:
-        if topk_ids is None:
-            raise ValueError(f"MoE layer {state.layer_name} launches with the router's topk_ids")
-        routing = route_tokens(topk_ids, state.experts, buffers.key_a_dev)
-        return routing, _DeferredMoeCredit(state, routing.m_valid)
-    if topk_ids is not None:
-        raise ValueError(f"dense layer {state.layer_name} takes no topk_ids")
-    return None, None
-
-
-def _build_winner_callback(
-    leased: bool,
-    factory: WinnerCallbackFactory | None,
-    hit_signal: "HitSignal",
-    manager: AsyncLoopManager,
-    pow_key_host: torch.Tensor | None,
-    routing: MoeRouting | None,
-    codes: torch.Tensor,
-    scales: torch.Tensor,
-) -> tuple[Callable[[], None], Callable[[], None]]:
-    if not leased:
-        return _noop, _noop
-    assert factory is not None and pow_key_host is not None
-    cb = factory(
-        signal=hit_signal,
-        leases=WINNER_LEASES,
-        manager=manager,
-        pow_key_host=pow_key_host,
-        moe=None if routing is None else MoeLaunch(routing, codes, scales),
-    )
-    return cb, WINNER_LEASES.release
-
-
-def _mine_admitted_launch(
-    manager: AsyncLoopManager,
-    decision: MiningLaunchDecision,
-    state: LayerState,
-    ctx: JobContext,
-    m_bucket: int,
-    m_tokens: int,
-    fill: Callable[[torch.Tensor], object],
-    *,
-    bias: torch.Tensor | None = None,
-    topk_ids: torch.Tensor | None = None,
-    tail: MoeTail | None = None,
-) -> _MinedLaunch | None:
-    _ensure_completion_worker_started()
-    if bias is not None and state.experts:
-        raise ValueError("an MoE launch returns the permuted expert output; add bias per expert")
-    acquired = _acquire_leases(decision)
-    if acquired is None:
-        return None
-    leased, winner_callback_factory = acquired
-    holds_completion = True
-
-    device = state.weight.device
-    buffers = state.buffers
-    assert buffers is not None
-    work_may_be_enqueued = False
-    completion_published = False
-    published: tuple[HitSignal, torch.Tensor, torch.Tensor | None] | None = None
-    try:
-        pow_key_host = torch.empty(32, dtype=torch.uint8, pin_memory=True) if leased else None
-        a_launch = torch.empty(m_bucket, state.k, dtype=torch.bfloat16, device=device)
-        work_may_be_enqueued = True
-
-        routing, moe_credit = _prepare_routing_and_moe_credit(state, buffers, topk_ids)
-        fill(a_launch[:m_tokens])
-        if m_tokens < m_bucket:
-            a_launch[m_tokens:].zero_()
-        hit_signal = hit_signal_for(device)
-        codes, scales, a_keys, c = _launch_stages(
-            buffers,
-            ctx.config,
-            a_launch,
-            hit_signal,
-            layer_id=state.layer_id,
-            record_hits=leased,
-            routing=routing,
-        )
-        if pow_key_host is not None:
-            published = (hit_signal, a_keys, None)
-            pow_key_host.copy_(a_keys[64:96], non_blocking=True)
-            published = (hit_signal, a_keys, pow_key_host)
-        if bias is not None:
-            c[:m_tokens].add_(bias)
-        if tail is not None and routing is None:
-            raise ValueError("a launch tail needs an MoE launch")
-        result = tail(c, routing) if tail is not None and routing is not None else None
-        credit: int | Callable[[], int] = (
-            effective_work_per_matmul(m_bucket, state.n, state.k, device=state.committed_device)
-            if moe_credit is None
-            else moe_credit
-        )
-
-        signal_event = torch.cuda.Event()
-        signal_event.record()
-        _register_launch_event(signal_event)
-        callback, release = _build_winner_callback(
-            leased,
-            winner_callback_factory,
-            hit_signal,
-            manager,
-            pow_key_host,
-            routing,
-            codes,
-            scales,
-        )
-
-        _start_launch_completion(
-            signal_event,
-            callback,
-            release,
-            manager=manager,
-            credited_hashes=credit,
-            state=state,
-            device=device,
-            holds_completion_lease=holds_completion,
-        )
-        holds_completion = False
-        leased = False
-        completion_published = True
-        return _MinedLaunch(c, routing, result)
-    finally:
-        try:
-            if (
-                work_may_be_enqueued
-                and not completion_published
-                and _fence_abandoned_launch(state, published, holds_completion)
-            ):
-                leased = False
-                holds_completion = False
-        finally:
-            if leased:
-                WINNER_LEASES.release()
-            if holds_completion:
-                _COMPLETION_LEASES.release()
-
-
-def _mine_launch(
-    state: LayerState,
-    ctx: JobContext,
-    m_bucket: int,
-    m_tokens: int,
-    fill: Callable[[torch.Tensor], object],
-    *,
-    bias: torch.Tensor | None = None,
-    topk_ids: torch.Tensor | None = None,
-    tail: MoeTail | None = None,
-) -> _MinedLaunch | None:
-    if mining_launches_suspended():
-        return None
-    manager = get_async_manager()
-    with manager.mining_launch_admission(ctx.job) as decision:
-        if not decision.launch:
-            return None
-        return _mine_admitted_launch(
-            manager,
-            decision,
-            state,
-            ctx,
-            m_bucket,
-            m_tokens,
-            fill,
-            bias=bias,
-            topk_ids=topk_ids,
-            tail=tail,
-        )
-
-
-def mine_launch(
-    state: LayerState,
-    ctx: JobContext,
-    m_bucket: int,
-    m_tokens: int,
-    fill: Callable[[torch.Tensor], object],
-    *,
-    bias: torch.Tensor | None = None,
-) -> torch.Tensor | None:
-    if state.experts:
-        raise ValueError(f"MoE layer {state.layer_name} launches through mine_moe_launch")
-    launched = _mine_launch(state, ctx, m_bucket, m_tokens, fill, bias=bias)
-    return None if launched is None else launched.output
-
-
-def mine_moe_launch(
-    state: LayerState,
-    ctx: JobContext,
-    m_bucket: int,
-    m_tokens: int,
-    fill: Callable[[torch.Tensor], object],
-    topk_ids: torch.Tensor,
-    tail: MoeTail | None = None,
-) -> _MinedLaunch | None:
-    if not state.experts:
-        raise ValueError(f"dense layer {state.layer_name} launches through mine_launch")
-    return _mine_launch(
-        state, ctx, m_bucket, m_tokens, fill, bias=None, topk_ids=topk_ids, tail=tail
-    )
-
-
-def run_mining_forward(
-    state: LayerState,
-    ctx: JobContext,
-    x2d: torch.Tensor,
-    bias: torch.Tensor | None,
-    m_bucket: int,
-) -> torch.Tensor | None:
-    m_tokens = x2d.shape[0]
-    c = mine_launch(state, ctx, m_bucket, m_tokens, lambda a: a[:m_tokens].copy_(x2d), bias=bias)
-    return None if c is None else c[:m_tokens]
-
-
-def run_mining_moe_forward(
-    state: LayerState,
-    ctx: JobContext,
-    x2d: torch.Tensor,
-    topk_ids: torch.Tensor,
-    m_bucket: int,
-    tail: MoeTail | None = None,
-) -> object | None:
-    m_tokens = x2d.shape[0]
-    launched = mine_moe_launch(
-        state, ctx, m_bucket, m_tokens, lambda a: a[:m_tokens].copy_(x2d), topk_ids, tail=tail
-    )
-    if launched is None:
-        return None
-    if launched.routing is None:
-        raise RuntimeError("an admitted MoE serving launch emits its routing")
-    return (launched.output, launched.routing) if tail is None else launched.result
-
-
 def _check_captured_x2d(state: LayerState, m_bucket: int, x2d: torch.Tensor) -> None:
     if x2d.dim() != 2 or x2d.shape[1] != state.k:
         raise ValueError(f"expected x2d of shape [tokens, {state.k}], got {tuple(x2d.shape)}")
@@ -1204,9 +835,7 @@ def _graph_winner_check(
     if WINNER_LEASES.try_acquire(runtime_settings().winner_check_inflight_limit):
         from .winners import WinnerCheckCallback
 
-        callback = WinnerCheckCallback(
-            signal=signal, leases=WINNER_LEASES, manager=manager, graph=True
-        )
+        callback = WinnerCheckCallback(signal=signal, leases=WINNER_LEASES, manager=manager)
         return callback, WINNER_LEASES.release
     _schedule_graph_hit_sweep(device)
     return _noop, _noop
@@ -1281,9 +910,7 @@ def _sweep_hit_signal(signal: "HitSignal") -> None:
             manager = try_get_async_manager()
             if manager is not None and manager.get_mining_job() is not None:
                 # The callback releases its winner lease itself.
-                WinnerCheckCallback(
-                    signal=signal, leases=WINNER_LEASES, manager=manager, graph=True
-                )()
+                WinnerCheckCallback(signal=signal, leases=WINNER_LEASES, manager=manager)()
                 return
             try:
                 # No live job: nothing could open this record, so drop it and
@@ -1455,7 +1082,7 @@ def warmup_layer_variants(state: LayerState) -> bool:
     assert state.buffers is not None
     device = state.weight.device
     config = mining_configuration(state.k, state.n, state.experts, device=state.committed_device)
-    buckets = graph_replay.layer_buckets(state, runtime_settings().m_buckets)
+    buckets = graph_replay.layer_buckets(state)
     for m_bucket in buckets:
         if not mining_producer_admission_open():
             return False
@@ -1465,17 +1092,11 @@ def warmup_layer_variants(state: LayerState) -> bool:
                 continue
         try:
             dummy = torch.zeros(m_bucket, state.k, dtype=torch.bfloat16, device=device)
-            # For mining in CUDA graphs, use the captured launch variant
-            # (mine_launch_captured / mine_moe_launch_captured).
-            captured = graph_replay.enabled()
-            leaf = activation_commit_leaf(m_bucket, state.k, device) if captured else None
+            # The captured launch variant (mine_launch_captured / mine_moe_launch_captured).
+            leaf = activation_commit_leaf(m_bucket, state.k, device)
             routing = (
                 round_robin_routing(
-                    m_bucket,
-                    state.experts,
-                    state.top_k,
-                    state.buffers.key_a_dev,
-                    **({} if leaf is None else {"chunk_size": leaf}),
+                    m_bucket, state.experts, state.top_k, state.buffers.key_a_dev, chunk_size=leaf
                 )
                 if state.experts
                 else None
@@ -1489,8 +1110,8 @@ def warmup_layer_variants(state: LayerState) -> bool:
                 record_hits=False,
                 routing=routing,
                 a_leaf=leaf,
-                swiglu=captured and state.swiglu,
-                indexed_a=captured,
+                swiglu=state.swiglu,
+                indexed_a=True,
             )
             ev = torch.cuda.Event()
             ev.record()

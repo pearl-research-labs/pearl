@@ -239,16 +239,3 @@ def round_robin_routing(
     """The committed round-robin routing of a synthetic (warmup) launch."""
     ids = round_robin_topk_ids(m_tokens, experts, top_k, key_a_dev.device)
     return route_tokens(ids, experts, key_a_dev, chunk_size=chunk_size)
-
-
-@dataclass(frozen=True)
-class MoeLaunch:
-    """What a winner check retains beyond the payload-less MoE hit record:
-    the routing table and the *unpermuted* committed planes. The runtime
-    launches the grouped kernel without its optional expert-row snapshot;
-    the proof opens the full activation tree at the tile's global token
-    indices."""
-
-    routing: MoeRouting
-    codes: torch.Tensor
-    scales: torch.Tensor

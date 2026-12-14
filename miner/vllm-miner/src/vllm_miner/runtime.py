@@ -258,16 +258,12 @@ def _mining_recordable() -> bool:
         return False
     from . import lps, w2_lps
     from .pipeline import variant_ready
-    from .settings import runtime_settings
     from .state import all_states
 
-    buckets = runtime_settings().m_buckets
     states = [state for state in all_states() if state.mineable]
     if not states or not all(
         state.job_ctx is not None
-        and all(
-            variant_ready(bucket, state) for bucket in graph_replay.layer_buckets(state, buckets)
-        )
+        and all(variant_ready(bucket, state) for bucket in graph_replay.layer_buckets(state))
         for state in states
     ):
         return False
@@ -419,6 +415,18 @@ def _prepare_mining() -> bool:
     from .cpu_b import start_cpu_b_service
     from .job_prep import current_job, prepare_mining
 
+    if not graph_replay.enabled() and not miner_settings().no_mining:
+        # Mining runs only inside captured CUDA graphs: eager serving (--enforce-eager or
+        # cudagraph_mode NONE) skips B preparation and kernel warmup and serves unmined.
+        from .state import all_states
+
+        if any(state.mineable for state in all_states()):
+            _LOGGER.warning(
+                "Mining disabled: this worker captures no CUDA graphs (--enforce-eager or "
+                "cudagraph_mode NONE), and mining runs only inside captured graphs. "
+                "Serving continues unmined."
+            )
+        return False
     try:
         ready = prepare_mining(current_job())
     except Exception:

@@ -1,9 +1,8 @@
 import sys
 import threading
-from contextlib import nullcontext
 from dataclasses import replace
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -15,7 +14,6 @@ from pearl_gateway.comm.dataclasses import MiningJob
 from vllm_miner import pipeline, winners
 from vllm_miner.mining_config import (
     commitment_keys_for,
-    effective_work_per_matmul,
     lottery_threshold,
     mining_configuration,
     threshold_bytes_for,
@@ -29,6 +27,13 @@ _DEVICE = Device.BLACKWELL
 
 
 pytestmark = pytest.mark.no_runtime
+
+
+@pytest.fixture
+def config_leaf(monkeypatch):
+    """Host records commit A at their configuration's own leaf (the device's
+    per-launch leaf needs the CUDA kernels' size table)."""
+    monkeypatch.setattr(winners, "activation_commit_leaf", lambda *_args: None)
 
 
 class _Leases:
@@ -160,6 +165,7 @@ def test_hit_signal_poison_disables_device_and_releases_lease(monkeypatch):
 @pytest.mark.parametrize("previous_header", [False, True])
 def test_validated_persistent_hit_builds_canonical_opening(
     monkeypatch,
+    config_leaf,
     job_replaced_during_handoff,
     previous_header,
 ):
@@ -211,6 +217,7 @@ def test_validated_persistent_hit_builds_canonical_opening(
         n=b.int_values.shape[0],
         lottery_n=b.int_values.shape[0],
         k=k,
+        weight=SimpleNamespace(device=torch.device("cpu")),
         weight_cpu=b.int_values,
         weight_scale_cpu=b.scales,
         lock=threading.Lock(),
@@ -364,36 +371,14 @@ def test_hit_stamped_with_a_stale_b_seed_is_dropped(monkeypatch):
     )
 
 
-def test_winner_callback_consumes_only_its_launch_record():
-    """The callback passes its launch's pinned ``pow_key`` to the signal, so a
-    record another launch published is left for that launch's check."""
-    owners = []
-
-    class Signal(_Signal):
-        def take_owned_hit(self, owner=None, *, moe_slot=None):
-            owners.append(owner)
-            return None
-
-    key = bytes(range(32))
-    leases = _Leases()
-    WinnerCheckCallback(
-        signal=Signal(),
-        leases=leases,
-        manager=SimpleNamespace(),
-        pow_key_host=torch.tensor(list(key), dtype=torch.uint8),
-    )()
-    assert owners == [key] and leases.releases == 1
-    with pytest.raises(ValueError, match="pow_key"):
-        WinnerCheckCallback(signal=Signal(), leases=leases, manager=SimpleNamespace(), moe=object())
-
-
 def _moe_winner_fixture(group_id: int):
-    """A retained MoE launch's host view: 4 experts of ``n_e = 256`` stacked
-    rows, round-robin top-2 routing of 64 tokens, and an always-win job."""
+    """A captured MoE launch's host view: 4 experts of ``n_e = 256`` stacked
+    rows, round-robin top-2 routing of 64 tokens, an always-win job, and the
+    hit's record frozen by the launch's epilogue."""
     from miner_base.block_submission import PrebuiltCommitment
     from pearl_mining import BlockHeader as CompleteBlockHeader
     from pearl_mining import IncompleteBlockHeader as BlockHeader
-    from vllm_miner.moe import MoeLaunch, MoeRouting
+    from vllm_miner.moe import MoeRouting
 
     k, experts, n_e, top_k, m = 2048, 4, 256, 2, 64
     config = mining_configuration(k, experts * n_e, experts, device=_DEVICE)
@@ -467,6 +452,7 @@ def _moe_winner_fixture(group_id: int):
         lottery_n=n_e,
         experts=experts,
         k=k,
+        weight=SimpleNamespace(device=torch.device("cpu")),
         weight_cpu=b.int_values,
         weight_scale_cpu=b.scales,
         lock=threading.Lock(),
@@ -488,16 +474,21 @@ def _moe_winner_fixture(group_id: int):
         target=threshold_bytes_for(job, k, n_e, device=_DEVICE),
         codes=None,
         scales=None,
-        moe_launch=None,  # an eager launch's record: no epilogue froze it
+        moe_launch=SimpleNamespace(
+            tokens=routing.tokens,
+            m_indptr=routing.m_indptr,
+            commitments=bytes(routing.commitments),
+            codes=a.int_values,
+            scales=a.scales,
+        ),
     )
-    moe = MoeLaunch(routing, a.int_values, a.scales)
-    return job, state, hit, moe, per_expert
+    return job, state, hit, per_expert
 
 
 @pytest.mark.parametrize("previous_header", [False, True])
-def test_moe_hit_opens_the_routed_tokens_and_expert_rows(monkeypatch, previous_header):
-    """A payload-less MoE record resolves through the launch's retained
-    routing: its expert-local tile becomes the expert's routed tokens and its
+def test_moe_hit_opens_the_routed_tokens_and_expert_rows(monkeypatch, config_leaf, previous_header):
+    """A payload-less MoE record resolves through the routing its epilogue
+    froze: its expert-local tile becomes the expert's routed tokens and its
     stacked weight rows, and the opening carries a routing witness the cert-v4
     verifier accepts."""
     from miner_base.block_submission import create_proof
@@ -508,7 +499,7 @@ def test_moe_hit_opens_the_routed_tokens_and_expert_rows(monkeypatch, previous_h
     )
 
     w = 2
-    job, state, hit, moe, per_expert = _moe_winner_fixture(w)
+    job, state, hit, per_expert = _moe_winner_fixture(w)
     if previous_header:
         header = IncompleteBlockHeader.from_bytes(job.incomplete_header_bytes)
         header.timestamp += 1
@@ -529,13 +520,7 @@ def test_moe_hit_opens_the_routed_tokens_and_expert_rows(monkeypatch, previous_h
             return True
 
     monkeypatch.setattr(winners, "lookup_state_by_layer_id", lambda _layer_id: state)
-    callback = WinnerCheckCallback(
-        signal=_Signal(hit),
-        leases=_Leases(),
-        manager=Manager(),
-        pow_key_host=torch.zeros(32, dtype=torch.uint8),
-        moe=moe,
-    )
+    callback = WinnerCheckCallback(signal=_Signal(hit), leases=_Leases(), manager=Manager())
     callback._handle_hit(hit)
 
     if previous_header:
@@ -550,7 +535,7 @@ def test_moe_hit_opens_the_routed_tokens_and_expert_rows(monkeypatch, previous_h
     assert opening.b_column_indices == tuple(
         w * state.lottery_n + c for c in tile_indices(config.tile_cols, hit.tile_column)
     )
-    assert opening.a_codes is moe.codes and opening.b_codes is state.weight_cpu
+    assert opening.a_codes is hit.moe_launch.codes and opening.b_codes is state.weight_cpu
     header = IncompleteBlockHeader.from_bytes(job.incomplete_header_bytes)
     proof = create_proof(opening, header, job.parent_header)
     assert proof.moe is not None and proof.moe_witness.w == w
@@ -559,7 +544,7 @@ def test_moe_hit_opens_the_routed_tokens_and_expert_rows(monkeypatch, previous_h
 
 
 def test_moe_hit_outside_the_expert_range_is_dropped():
-    job, state, hit, moe, _ = _moe_winner_fixture(4)
+    job, state, hit, _ = _moe_winner_fixture(4)
     manager = SimpleNamespace(get_mining_job=lambda: job)
     assert winners._matching_context(hit, state, manager) is None
     # A dense layer never opens a payload-less record.
@@ -569,378 +554,11 @@ def test_moe_hit_outside_the_expert_range_is_dropped():
     )
 
 
-def test_launch_asks_submission_gate_about_its_captured_job(monkeypatch):
-    legacy_job = MiningJob(
-        incomplete_header_bytes=bytes(range(76)),
-        target=1,
-        cert_version=CertificateVersion.ZK_DENSE,
-    )
-    checked_jobs = []
-
-    class Manager:
-        def __init__(self):
-            self.credited = 0
-
-        def mining_launch_admission(self, job):
-            checked_jobs.append(job)
-            return nullcontext(SimpleNamespace(launch=True, retain_winner=False))
-
-        def increment_credited_hashes(self, count):
-            self.credited += count
-
-    order = []
-
-    class Event:
-        def record(self):
-            order.append("event")
-
-    manager = Manager()
-    output = MagicMock()
-    output.__getitem__.return_value = output
-    bias = object()
-    output.add_.side_effect = lambda candidate: order.append(("bias", candidate)) or output
-    launch_args = []
-    monkeypatch.setattr(pipeline, "get_async_manager", lambda: manager)
-    monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: object())
-    monkeypatch.setattr(pipeline, "_ensure_completion_worker_started", lambda: None)
-    activation = MagicMock()
-    monkeypatch.setattr(pipeline.torch, "empty", lambda *_args, **_kwargs: activation)
-
-    def launch(*_args, **kwargs):
-        launch_args.append(kwargs)
-        return object(), object(), object(), output
-
-    monkeypatch.setattr(pipeline, "_launch_stages", launch)
-    monkeypatch.setattr(pipeline.torch.cuda, "Event", Event)
-    monkeypatch.setattr(pipeline, "register_mining_completion", lambda *_args, **_kwargs: None)
-
-    def complete(
-        _event,
-        callback,
-        _release,
-        *,
-        manager,
-        credited_hashes,
-        holds_completion_lease,
-        **_kwargs,
-    ):
-        try:
-            manager.increment_credited_hashes(credited_hashes)
-            callback()
-        finally:
-            if holds_completion_lease:
-                pipeline._COMPLETION_LEASES.release()
-
-    monkeypatch.setattr(pipeline, "_start_launch_completion", complete)
-    state = SimpleNamespace(
-        layer_id=5,
-        k=2048,
-        n=128,
-        experts=0,
-        top_k=0,
-        committed_device=_DEVICE,
-        weight=SimpleNamespace(device="cuda:0"),
-        buffers=SimpleNamespace(),
-    )
-    ctx = SimpleNamespace(
-        job=legacy_job,
-        config=object(),
-        threshold_dev=object(),
-    )
-    result = pipeline.mine_launch(
-        state,
-        ctx,
-        256,
-        8,
-        lambda _activation: None,
-        bias=bias,
-    )
-
-    assert result is output
-    assert order == [("bias", bias), "event"]
-    assert checked_jobs == [legacy_job]
-    assert launch_args == [{"layer_id": 5, "record_hits": False, "routing": None}]
-    assert manager.credited == effective_work_per_matmul(256, 128, 2048, device=_DEVICE)
-
-
-def test_completion_registration_failure_synchronizes_exact_event(monkeypatch):
-    order = []
-
-    class Event:
-        @staticmethod
-        def synchronize():
-            order.append("event")
-
-    register_global = Mock(side_effect=RuntimeError("global registry failed"))
-    monkeypatch.setattr(pipeline, "register_mining_completion", register_global)
-
-    pipeline._register_launch_event(Event())
-
-    assert order == ["event"]
-    register_global.assert_called_once()
-
-
-def test_serving_activation_writes_live_prefix_and_zeros_only_tail(monkeypatch):
-    captured = []
-
-    class Event:
-        def record(self):
-            pass
-
-        def synchronize(self):
-            pass
-
-    manager = SimpleNamespace(increment_credited_hashes=lambda _count: None)
-    decision = SimpleNamespace(retain_winner=False)
-    state = SimpleNamespace(
-        layer_id=5,
-        k=8,
-        n=128,
-        experts=0,
-        top_k=0,
-        committed_device=_DEVICE,
-        weight=SimpleNamespace(device=torch.device("cpu")),
-        buffers=SimpleNamespace(),
-    )
-    ctx = SimpleNamespace(config=object())
-    monkeypatch.setattr(pipeline, "_ensure_completion_worker_started", lambda: None)
-    monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: object())
-    monkeypatch.setattr(pipeline, "register_mining_completion", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(pipeline.torch.cuda, "Event", Event)
-    # This test drives the activation/callback plumbing with a toy (n, k); the
-    # credited-work path is exercised elsewhere, so stub it out of the shape.
-    monkeypatch.setattr(pipeline, "effective_work_per_matmul", lambda *_a, **_k: 0)
-
-    def complete(_event, callback, _release, *, holds_completion_lease, **_kwargs):
-        try:
-            callback()
-        finally:
-            if holds_completion_lease:
-                pipeline._COMPLETION_LEASES.release()
-
-    monkeypatch.setattr(pipeline, "_start_launch_completion", complete)
-
-    def launch(_ctx, _config, activation, *_args, **_kwargs):
-        captured.append(activation.clone())
-        return object(), object(), object(), torch.zeros(activation.shape[0], 128)
-
-    monkeypatch.setattr(pipeline, "_launch_stages", launch)
-    live = torch.arange(24, dtype=torch.bfloat16).view(3, 8)
-
-    pipeline._mine_admitted_launch(
-        manager,
-        decision,
-        state,
-        ctx,
-        m_bucket=8,
-        m_tokens=3,
-        fill=lambda prefix: prefix.copy_(live),
-    )
-    full = torch.arange(64, dtype=torch.bfloat16).view(8, 8)
-    pipeline._mine_admitted_launch(
-        manager,
-        decision,
-        state,
-        ctx,
-        m_bucket=8,
-        m_tokens=8,
-        fill=lambda prefix: prefix.copy_(full),
-    )
-
-    assert torch.equal(captured[0][:3], live)
-    assert torch.count_nonzero(captured[0][3:]) == 0
-    assert torch.equal(captured[1], full)
-
-
-def test_partial_fill_failure_registers_cleanup_before_releasing_slot(monkeypatch):
-    pool = pipeline.LeasePool("test")
-    cleanup_events: list[object] = []
-
-    class FakeEvent:
-        def record(self):
-            cleanup_events.append(self)
-
-    def observe_registration(_event):
-        assert pool.held() == 1
-
-    register = Mock(side_effect=observe_registration)
-    state = SimpleNamespace(
-        layer_id=5,
-        k=8,
-        n=128,
-        experts=0,
-        top_k=0,
-        committed_device=_DEVICE,
-        weight=SimpleNamespace(device=torch.device("cpu")),
-        buffers=SimpleNamespace(),
-    )
-    ctx = SimpleNamespace(config=object())
-    decision = SimpleNamespace(retain_winner=False)
-    manager = SimpleNamespace(increment_credited_hashes=lambda _count: None)
-    monkeypatch.setattr(pipeline, "_COMPLETION_LEASES", pool)
-    monkeypatch.setattr(
-        pipeline,
-        "runtime_settings",
-        lambda: SimpleNamespace(completion_inflight_limit=2),
-    )
-    monkeypatch.setattr(pipeline, "_ensure_completion_worker_started", lambda: None)
-    monkeypatch.setattr(pipeline.torch, "empty", lambda *_args, **_kwargs: MagicMock())
-    monkeypatch.setattr(pipeline.torch.cuda, "Event", FakeEvent)
-    monkeypatch.setattr(pipeline, "_register_launch_event", register)
-
-    def partial_fill(_activation):
-        raise RuntimeError("partial fill failed")
-
-    with pytest.raises(RuntimeError, match="partial fill failed"):
-        pipeline._mine_admitted_launch(
-            manager,
-            decision,
-            state,
-            ctx,
-            8,
-            8,
-            partial_fill,
-        )
-
-    assert len(cleanup_events) == 1
-    register.assert_called_once_with(cleanup_events[0])
-    assert pool.held() == 0
-
-
-def test_unretained_launches_decline_before_allocation_when_completions_are_full(
-    monkeypatch,
-):
-    held = []
-    pool = pipeline.LeasePool("test")
-    allocate = Mock(return_value=MagicMock())
-    output = object()
-
-    class FakeEvent:
-        def record(self):
-            pass
-
-    state = SimpleNamespace(
-        layer_id=5,
-        k=8,
-        n=128,
-        experts=0,
-        top_k=0,
-        committed_device=_DEVICE,
-        weight=SimpleNamespace(device=torch.device("cpu")),
-        buffers=SimpleNamespace(),
-    )
-    ctx = SimpleNamespace(config=object())
-    decision = SimpleNamespace(retain_winner=False)
-    manager = SimpleNamespace(increment_credited_hashes=lambda _count: None)
-    monkeypatch.setattr(pipeline, "_COMPLETION_LEASES", pool)
-    monkeypatch.setattr(
-        pipeline,
-        "runtime_settings",
-        lambda: SimpleNamespace(completion_inflight_limit=2),
-    )
-    monkeypatch.setattr(pipeline, "_ensure_completion_worker_started", lambda: None)
-    monkeypatch.setattr(pipeline.torch, "empty", allocate)
-    monkeypatch.setattr(pipeline, "effective_work_per_matmul", lambda *_a, **_k: 0)
-    monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: object())
-    monkeypatch.setattr(
-        pipeline,
-        "_launch_stages",
-        lambda *_args, **_kwargs: (object(), object(), object(), output),
-    )
-    monkeypatch.setattr(pipeline.torch.cuda, "Event", FakeEvent)
-    monkeypatch.setattr(pipeline, "_register_launch_event", lambda *_args: None)
-
-    def hold_completion(_event, _callback, _release, *, holds_completion_lease, **_kwargs):
-        assert holds_completion_lease
-        held.append(pool.release)
-
-    monkeypatch.setattr(pipeline, "_start_launch_completion", hold_completion)
-
-    def launch():
-        launched = pipeline._mine_admitted_launch(
-            manager, decision, state, ctx, 8, 8, lambda _a: None
-        )
-        return launched is not None
-
-    assert launch()
-    assert launch()
-    assert not launch()
-    assert allocate.call_count == 2
-    assert pool.held() == 2
-
-    for release in held:
-        release()
-    assert pool.held() == 0
-
-
-def test_launch_declines_a_job_replaced_before_launch_admission(monkeypatch):
-    stale_job = Mock(spec=MiningJob)
-
-    class Manager:
-        credited = 0
-
-        @staticmethod
-        def mining_launch_admission(job):
-            assert job is stale_job
-            return nullcontext(SimpleNamespace(launch=False, retain_winner=False))
-
-        def increment_credited_hashes(self, count):
-            self.credited += count
-
-    manager = Manager()
-    monkeypatch.setattr(pipeline, "get_async_manager", lambda: manager)
-    allocate = Mock(side_effect=AssertionError("stale launch allocated GPU work"))
-    monkeypatch.setattr(pipeline.torch, "empty", allocate)
-    state = SimpleNamespace(
-        k=2048, n=128, experts=0, top_k=0, weight=SimpleNamespace(device="cuda:0")
-    )
-    ctx = SimpleNamespace(job=stale_job, threshold_dev=object())
-
-    assert pipeline.mine_launch(state, ctx, 256, 8, lambda _activation: None) is None
-    allocate.assert_not_called()
-    assert manager.credited == 0
-
-
 def test_winner_check_lease_underflow_is_an_error():
     leases = pipeline.LeasePool("winner-check")
 
     with pytest.raises(RuntimeError, match="underflow"):
         leases.release()
-
-
-def test_fallback_runner_failure_happens_before_retained_gpu_launch(monkeypatch):
-    job = Mock(spec=MiningJob)
-
-    class BrokenThread:
-        def __init__(self, **_kwargs):
-            pass
-
-        @staticmethod
-        def start():
-            raise RuntimeError("synthetic thread exhaustion")
-
-    manager = SimpleNamespace(
-        mining_launch_admission=lambda candidate: nullcontext(
-            SimpleNamespace(
-                launch=candidate is job,
-                retain_winner=True,
-            )
-        )
-    )
-    monkeypatch.setattr(pipeline, "get_async_manager", lambda: manager)
-    monkeypatch.setattr(pipeline, "_completion_thread", None)
-    monkeypatch.setattr(pipeline.threading, "Thread", BrokenThread)
-    allocate = Mock(side_effect=AssertionError("GPU work started before fallback setup"))
-    monkeypatch.setattr(pipeline.torch, "empty", allocate)
-    state = SimpleNamespace(
-        k=2048, n=128, experts=0, top_k=0, weight=SimpleNamespace(device="cuda:0")
-    )
-    ctx = SimpleNamespace(job=job)
-
-    with pytest.raises(RuntimeError, match="thread exhaustion"):
-        pipeline.mine_launch(state, ctx, 256, 8, lambda _activation: None)
-
-    allocate.assert_not_called()
 
 
 def _run_fallback_for_test(
@@ -1102,41 +720,7 @@ def test_failed_fallback_publication_runs_check_synchronously(monkeypatch, failu
     assert pipeline.completions_idle()
 
 
-def test_winner_retention_uses_its_own_configured_capacity(monkeypatch):
-    job = Mock(spec=MiningJob)
-    manager = SimpleNamespace(
-        mining_launch_admission=lambda candidate: nullcontext(
-            SimpleNamespace(
-                launch=candidate is job,
-                retain_winner=True,
-            )
-        )
-    )
-    leases = Mock()
-    leases.try_acquire.return_value = False
-    monkeypatch.setattr(pipeline, "get_async_manager", lambda: manager)
-    monkeypatch.setattr(pipeline, "WINNER_LEASES", leases)
-    monkeypatch.setattr(
-        pipeline,
-        "runtime_settings",
-        lambda: SimpleNamespace(
-            winner_check_inflight_limit=9,
-            completion_inflight_limit=8,
-        ),
-    )
-    allocate = Mock(side_effect=AssertionError("unretained launch allocated GPU work"))
-    monkeypatch.setattr(pipeline.torch, "empty", allocate)
-    state = SimpleNamespace(
-        k=2048, n=128, experts=0, top_k=0, weight=SimpleNamespace(device="cuda:0")
-    )
-    ctx = SimpleNamespace(job=job, threshold_dev=object())
-
-    assert pipeline.mine_launch(state, ctx, 256, 8, lambda _activation: None) is None
-    leases.try_acquire.assert_called_once_with(9)
-    allocate.assert_not_called()
-
-
-def test_moe_hit_on_a_regenerated_b_opens_a_verifying_proof(monkeypatch):
+def test_moe_hit_on_a_regenerated_b_opens_a_verifying_proof(monkeypatch, config_leaf):
     """MINER_PIN_MINING_JOB: the layer keeps no host planes; its B proof context holds CPU B's
     retained subtree values and re-encodes the opened rows from the plane source. The winner
     opening carries a lazy B, regenerates only the subtrees the tile touches, and the proof
@@ -1153,7 +737,7 @@ def test_moe_hit_on_a_regenerated_b_opens_a_verifying_proof(monkeypatch):
 
     monkeypatch.setattr(commitment, "SUBTREE_BYTES", 64 * 1024)
     w = 1
-    job, state, hit, moe, _ = _moe_winner_fixture(w)
+    job, state, hit, _ = _moe_winner_fixture(w)
     ctx = state.job_ctx
     codes, scales = state.weight_cpu, state.weight_scale_cpu
     reads: list[slice] = []
@@ -1188,13 +772,7 @@ def test_moe_hit_on_a_regenerated_b_opens_a_verifying_proof(monkeypatch):
             return True
 
     monkeypatch.setattr(winners, "lookup_state_by_layer_id", lambda _layer_id: state)
-    WinnerCheckCallback(
-        signal=_Signal(hit),
-        leases=_Leases(),
-        manager=Manager(),
-        pow_key_host=torch.zeros(32, dtype=torch.uint8),
-        moe=moe,
-    )._handle_hit(hit)
+    WinnerCheckCallback(signal=_Signal(hit), leases=_Leases(), manager=Manager())._handle_hit(hit)
 
     (opening,) = submitted
     assert opening.b_codes is None and opening.b_regenerated is not None

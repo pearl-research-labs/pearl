@@ -132,8 +132,8 @@ def test_the_mtp_layer_records_no_lps_launch(glm53_mtp, monkeypatch):
 def test_graph_mode_uses_the_graph_buckets(graph_mode):
     assert pipeline.pick_bucket(1) == 64
     assert pipeline.pick_bucket(2049) == 3072
-    assert graph_replay.layer_buckets(_dense_state(), (256,)) == (2048, 3072, 4096)
-    assert graph_replay.hit_signal_rows((8192,)) == 4096
+    assert graph_replay.layer_buckets(_dense_state()) == (2048, 3072, 4096)
+    assert graph_replay.hit_signal_rows() == 4096
 
 
 def test_capture_window_is_thread_local_reentrant_and_suppressible(graph_mode):
@@ -171,7 +171,6 @@ def test_dense_layer_mines_only_prefill_size_captures(graph_mode, monkeypatch, m
     assert (None if admitted is None else admitted[0]) == bucket
     if bucket is not None:
         assert admitted[1] is state.job_ctx
-        assert linear_op._eager_mining_blocked(state, m_tokens)
 
 
 def test_captured_admission_requires_window_context_and_compiled_variant(graph_mode, monkeypatch):
@@ -209,8 +208,8 @@ def test_gathered_moe_rows_mine_only_in_prefill_row_captures(graph_mode, monkeyp
     monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
     monkeypatch.setattr(w2_lps, "linked_down", lambda state: down if state is up else None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert graph_replay.layer_buckets(up, (256,)) == (8192, 16384, 32768)
-    assert graph_replay.layer_buckets(down, (256,)) == ()
+    assert graph_replay.layer_buckets(up) == (8192, 16384, 32768)
+    assert graph_replay.layer_buckets(down) == ()
 
     def rows(state, m):
         admitted = linear_op.captured_moe_admission(state, m, rows=True)
@@ -241,7 +240,7 @@ def test_gathered_moe_rows_mine_only_in_prefill_row_captures(graph_mode, monkeyp
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
         assert not linear_op.moe_launch_admissible(up, 8192)
     monkeypatch.setattr(graph_replay, "_captures_graphs", False)
-    assert graph_replay.layer_buckets(up, (256,)) == (256,)
+    assert graph_replay.layer_buckets(up) == ()
 
 
 def test_profile_coverage_ignores_lps_and_discards_failed_capture(graph_mode, monkeypatch):

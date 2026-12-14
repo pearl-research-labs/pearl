@@ -136,7 +136,8 @@ def host_only_runtime(monkeypatch):
     """No CUDA device to pin; kernel warmup is not part of the preparation decision."""
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
     monkeypatch.setattr(job_prep, "miner_settings", lambda: SimpleNamespace(no_mining=False))
-    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings(warmup_compile=False))
+    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings())
+    monkeypatch.setattr("vllm_miner.pipeline.warmup_layer_variants", lambda _state: True)
     health._BREAKER._states.clear()
     yield
     health._BREAKER._states.clear()
@@ -407,7 +408,6 @@ def test_load_time_job_waits_once_for_the_pinned_job(monkeypatch):
 
 def test_startup_preparation_readies_every_layer(layer, preps, monkeypatch):
     warmed: list[LayerState] = []
-    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings(warmup_compile=True))
     monkeypatch.setattr(
         "vllm_miner.pipeline.warmup_layer_variants",
         lambda state: warmed.append(state) or True,
@@ -421,7 +421,6 @@ def test_startup_preparation_readies_every_layer(layer, preps, monkeypatch):
 
 def test_startup_preparation_without_a_job_warms_but_is_not_ready(layer, preps, monkeypatch):
     warmed: list[LayerState] = []
-    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings(warmup_compile=True))
     monkeypatch.setattr(
         "vllm_miner.pipeline.warmup_layer_variants",
         lambda state: warmed.append(state) or True,
@@ -451,7 +450,6 @@ def test_startup_preparation_isolates_a_failing_layer(layer, monkeypatch):
 
 
 def test_startup_preparation_incomplete_warmup_disables_only_that_layer(layer, preps, monkeypatch):
-    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings(warmup_compile=True))
     monkeypatch.setattr("vllm_miner.pipeline.warmup_layer_variants", lambda state: False)
     assert prepare_mining(_job()) is False
     assert not layer.mineable

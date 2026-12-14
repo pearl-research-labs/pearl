@@ -1,16 +1,16 @@
 """``MINER_NO_MINING`` must stop mining work, not just the launches that credit
 hashes.
 
-Two boundaries own the switch and both are host logic, so both are testable
-without a GPU. The serving op declines before any GPU preparation
-(``linear_op._try_mine``), and startup preparation skips every layer
-(``job_prep.prepare_mining``) -- otherwise an operator who disabled mining
-still pays the GPU B-preparation chain and the kernel warmup launches per
-layer, none of which credit anything. Layers stay FP10-encoded and serve on
-the FP8 fallback either way: encoding happens at load, before any of this.
+Startup preparation skips every layer (``job_prep.prepare_mining``) --
+otherwise an operator who disabled mining still pays the GPU B-preparation
+chain and the kernel warmup launches per layer, none of which credit
+anything. Serving mines only inside captured CUDA graphs, whose capture
+window the switch never opens (``graph_replay.enabled``); an eager forward
+never mines. Layers stay FP10-encoded and serve on the FP8 fallback either
+way: encoding happens at load, before any of this.
 
-Both tests carry a positive control, because "mining did not happen" is the
-assertion a broken guard chain satisfies for free.
+The preparation test carries a positive control, because "mining did not
+happen" is the assertion a broken guard chain satisfies for free.
 """
 
 import sys
@@ -25,9 +25,8 @@ from miner_base.protocol import Device
 from miner_base.settings import MinerSettings
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob
-from vllm_miner import job_prep, linear_op, pipeline
+from vllm_miner import graph_replay, job_prep, linear_op, pipeline
 from vllm_miner import settings as settings_module
-from vllm_miner.capture import suspend_mining_launches
 from vllm_miner.settings import RuntimeSettings
 from vllm_miner.state import (
     LayerState,
@@ -37,24 +36,13 @@ from vllm_miner.state import (
 )
 
 _N, _K = 128, 1024
-# Small enough to keep the probe activation cheap; the exact value is only ever
-# compared against itself.
-_MIN_MINING_TOKENS = 16
 _HEADER = bytes(range(80))
 
 
 @pytest.fixture(autouse=True)
 def pinned_settings(monkeypatch):
-    """Pin the GPU runtime settings this suite reasons about.
-
-    ``warmup_compile`` is on: warmup is the most expensive thing the kill switch
-    has to stop, so the sweep test must be able to observe it.
-    """
-    monkeypatch.setattr(
-        settings_module,
-        "_settings",
-        RuntimeSettings(min_mining_tokens=_MIN_MINING_TOKENS, warmup_compile=True),
-    )
+    """Pin the GPU runtime settings this suite reasons about."""
+    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings())
 
 
 @pytest.fixture
@@ -145,15 +133,12 @@ def test_apply_linear_bf16_fallback_contract(monkeypatch):
     assert fallback.call_args.args[-1] == torch.bfloat16
 
 
-def test_no_mining_gates_the_serving_path(layer, monkeypatch):
-    """The switch must decline the forward, and be the *only* reason it declines.
-
-    ``pick_bucket`` is the first thing past the whole guard chain, so it doubles
-    as a reach detector: with the switch off the same forward must reach it. Were
-    it unreachable for another reason -- an unmineable layer, too few tokens, the
-    capture gate -- the "returns None" assertion would hold with or without the
-    behaviour under test.
-    """
+def test_eager_forward_serves_unmined(layer, monkeypatch):
+    """Mining runs only inside captured CUDA graphs: an eager forward (every
+    forward under ``--enforce-eager``) declines before the mining pipeline, with
+    mining on and a published context. ``pick_bucket`` is the first thing past
+    the captured guard chain, so it doubles as a reach detector; the positive
+    control records the same forward in a capture window."""
     reached: list[int] = []
 
     def reach_detector(m_tokens: int) -> None:
@@ -161,91 +146,19 @@ def test_no_mining_gates_the_serving_path(layer, monkeypatch):
         return None  # no bucket: the caller falls back without touching the GPU
 
     monkeypatch.setattr(pipeline, "pick_bucket", reach_detector)
-    # A host-only run has no stream to query; the capture guards have their own
-    # suite (test_capture_gate) and are not what this test is about.
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    x2d = torch.zeros(_MIN_MINING_TOKENS, _K, dtype=torch.bfloat16)
+    monkeypatch.setattr(settings_module, "_miner_settings", MinerSettings(no_mining=False))
+    layer.job_ctx = SimpleNamespace(job=object())
+    m_tokens = graph_replay.mined_buckets("dense")[0]
+    x2d = torch.zeros(m_tokens, _K, dtype=torch.bfloat16)
 
-    monkeypatch.setattr(settings_module, "_miner_settings", MinerSettings(no_mining=True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     assert linear_op._try_mine(layer, x2d, None) is None
-    assert reached == [], "MINER_NO_MINING did not gate the serving path"
+    assert reached == [], "an eager forward entered the mining pipeline"
 
-    monkeypatch.setattr(settings_module, "_miner_settings", MinerSettings(no_mining=False))
-    assert linear_op._try_mine(layer, x2d, None) is None  # no bucket: fallback
-    assert reached == [_MIN_MINING_TOKENS], "the guard chain blocked for some other reason"
-
-
-def _prepare_failing_mined_forward(layer, monkeypatch, error):
-    attempts = []
-    job = object()
-    layer.job_ctx = SimpleNamespace(job=job)
-    monkeypatch.setattr(settings_module, "_miner_settings", MinerSettings(no_mining=False))
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(job_prep, "current_job", lambda: job)
-    monkeypatch.setattr(pipeline, "pick_bucket", lambda _tokens: 256)
-    monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
-
-    def fail(*_args, **_kwargs):
-        attempts.append(object())
-        raise error
-
-    monkeypatch.setattr(pipeline, "run_mining_forward", fail)
-    gcs._BREAKER._states.clear()
-    return attempts
-
-
-def test_serving_oom_opens_device_cooldown_without_disabling_layer(layer, monkeypatch):
-    attempts = _prepare_failing_mined_forward(
-        layer,
-        monkeypatch,
-        torch.cuda.OutOfMemoryError("synthetic OOM"),
-    )
-    x = torch.zeros(_MIN_MINING_TOKENS, _K, dtype=torch.bfloat16)
-
-    assert linear_op._try_mine(layer, x, None) is None
-    assert linear_op._try_mine(layer, x, None) is None
-
-    assert len(attempts) == 1
-    assert layer.mineable
-    assert layer.disabled_reason is None
-
-
-def test_deterministic_serving_failure_disables_only_layer(layer, monkeypatch):
-    attempts = _prepare_failing_mined_forward(
-        layer,
-        monkeypatch,
-        RuntimeError("synthetic deterministic failure"),
-    )
-    x = torch.zeros(_MIN_MINING_TOKENS, _K, dtype=torch.bfloat16)
-
-    assert linear_op._try_mine(layer, x, None) is None
-    assert linear_op._try_mine(layer, x, None) is None
-
-    assert len(attempts) == 1
-    assert not layer.mineable
-    assert "deterministic forward failure" in layer.disabled_reason
-
-
-def test_framework_warmup_gate_stops_serving_launches(layer, monkeypatch):
-    """A dummy model forward declines before pipeline work, then the same input
-    reaches the pipeline as soon as framework initialization ends."""
-    reached: list[int] = []
-
-    def reach_detector(m_tokens: int) -> None:
-        reached.append(m_tokens)
-        return None
-
-    monkeypatch.setattr(pipeline, "pick_bucket", reach_detector)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(settings_module, "_miner_settings", MinerSettings(no_mining=False))
-    x2d = torch.zeros(_MIN_MINING_TOKENS, _K, dtype=torch.bfloat16)
-
-    with suspend_mining_launches():
-        assert linear_op._try_mine(layer, x2d, None) is None
-    assert reached == [], "a framework warmup forward entered the mining pipeline"
-
-    assert linear_op._try_mine(layer, x2d, None) is None
-    assert reached == [_MIN_MINING_TOKENS], "the warmup gate stayed closed after its scope"
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    monkeypatch.setattr(graph_replay, "in_capture_window", lambda: True)
+    assert linear_op._try_mine(layer, x2d, None) is None  # no bucket: unmined path
+    assert reached == [m_tokens], "the captured guard chain blocked for some other reason"
 
 
 def test_hit_signal_allocates_normal_tensors_during_inference_mode(monkeypatch):
@@ -357,11 +270,8 @@ def test_pipeline_warmup_reports_completion_or_stops(
             gcs.close_mining_admission()
 
     monkeypatch.setattr(gcs, "_admission_closed", False)
-    monkeypatch.setattr(
-        settings_module,
-        "_settings",
-        RuntimeSettings(m_buckets=(256, 512), warmup_compile=True),
-    )
+    monkeypatch.setattr(graph_replay, "layer_buckets", lambda _state: (256, 512))
+    monkeypatch.setattr(pipeline, "activation_commit_leaf", lambda *_args: None)
     monkeypatch.setattr(pipeline, "_ready_variants", set())
     monkeypatch.setattr(pipeline, "_failed_variants", set())
     monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: object())
@@ -375,6 +285,7 @@ def test_pipeline_warmup_reports_completion_or_stops(
         k=_K,
         experts=0,
         top_k=0,
+        swiglu=False,
         committed_device=Device.BLACKWELL,
         layer_name="test.mined.layer",
         layer_id=1,

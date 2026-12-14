@@ -341,25 +341,6 @@ def test_tile_layout_matches_reference_and_kernel(device):
     assert tile_indices(tall.tile_cols, 1) == list(range(32, 64))
 
 
-def test_m_buckets_parse_and_validate(monkeypatch):
-    monkeypatch.setenv("PEARL_M_BUCKETS", "8192,2048")
-    assert RuntimeSettings().m_buckets == (2048, 8192)
-    # 64-multiples below 256 are legal: decode batches use them and mine under
-    # the 64-row kernel tile instead of a 256-row bucket.
-    monkeypatch.setenv("PEARL_M_BUCKETS", "64,2048")
-    assert RuntimeSettings().m_buckets == (64, 2048)
-    for invalid in ("1000", "0", "-256", "32"):
-        monkeypatch.setenv("PEARL_M_BUCKETS", invalid)
-        with pytest.raises(ValueError, match="positive multiples of 64"):
-            RuntimeSettings()
-    # A bucket large enough that bucket * max_mineable_k overflows the hit
-    # signal's uint32 A-codes plane is rejected early, not at signal allocation.
-    overflow = (((1 << 32) - 1) // max_mineable_k() // 256 + 1) * 256
-    monkeypatch.setenv("PEARL_M_BUCKETS", str(overflow))
-    with pytest.raises(ValueError, match="overflows the hit signal"):
-        RuntimeSettings()
-
-
 @pytest.mark.parametrize("value", [0, float("inf"), float("nan")])
 def test_oom_cooldown_is_positive_and_finite(value):
     with pytest.raises(ValueError):

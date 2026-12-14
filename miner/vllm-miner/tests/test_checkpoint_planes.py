@@ -185,9 +185,7 @@ def test_linear_planes_of_a_ue8m0_delegate_regenerate_from_the_checkpoint(
     warm-up, which would run on the Pearl parameters."""
     from vllm_miner.state import unregister_state
 
-    monkeypatch.setattr(
-        settings_module, "_settings", RuntimeSettings(m_buckets=(256,), warmup_compile=False)
-    )
+    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings())
     monkeypatch.setattr(runtime, "_async_manager", None)  # no job to publish at load
     monkeypatch.setattr(vllm_pearl_config, "_checkpoint_location", lambda: (str(tmp_path), None))
     n = 2 * HALF
