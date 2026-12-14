@@ -37,34 +37,15 @@ type recoveryScan struct {
 }
 
 func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
-	scan := &recoveryScan{
-		paths: make(map[string]recoveryPath),
-		request: chain.FilterBlocksRequest{
-			Scripts:          make(map[string]struct{}),
-			WatchedOutPoints: make(map[wire.OutPoint][]byte),
-		},
-	}
+	scan := &recoveryScan{paths: make(map[string]recoveryPath)}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		// Include outputs reserved by pending payments. A payment that
-		// confirms offline may have no change output for us to recognize.
-		addresses, credits, err := w.activeData(tx)
+		var err error
+		_, scan.request, err = w.activeData(tx)
 		if err != nil {
 			return err
 		}
-		for _, credit := range credits {
-			scan.request.WatchedOutPoints[credit.OutPoint] = credit.PkScript
-		}
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		manager := w.Manager.ScopedKeyManager()
-		// Watch recorded outputs as they are. Only derive the lookahead
-		// beyond each branch's stored addresses.
-		for _, addr := range addresses {
-			script, err := txscript.PayToAddrScript(addr)
-			if err != nil {
-				return err
-			}
-			scan.request.Scripts[string(script)] = struct{}{}
-		}
 		return manager.ForEachAccount(ns, func(account uint32) error {
 			props, err := manager.AccountProperties(ns, account)
 			if err != nil {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
@@ -17,24 +18,37 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
-// activeData returns the addresses and outputs to watch during a rescan.
-func (w *Wallet) activeData(dbtx walletdb.ReadTx) ([]btcutil.Address, []wtxmgr.Credit, error) {
-	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
-	txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
-
+// activeData builds the common watch set for recovery and live rescans.
+// The store can also contain credits for unsupported historical addresses.
+func (w *Wallet) activeData(dbtx walletdb.ReadTx) ([]btcutil.Address, chain.FilterBlocksRequest, error) {
+	filter := chain.FilterBlocksRequest{Scripts: make(map[string]struct{})}
 	var addrs []btcutil.Address
-	err := w.Manager.ForEachActiveAddress(
-		addrmgrNs, func(addr btcutil.Address) error {
-			addrs = append(addrs, addr)
-			return nil
-		},
-	)
+	err := w.Manager.ForEachActiveAddress(dbtx.ReadBucket(waddrmgrNamespaceKey), func(addr btcutil.Address) error {
+		script, err := txscript.PayToAddrScript(addr)
+		if err != nil {
+			return err
+		}
+		filter.Scripts[string(script)] = struct{}{}
+		addrs = append(addrs, addr)
+		return nil
+	})
 	if err != nil {
-		return nil, nil, err
+		return nil, filter, err
 	}
 
-	unspent, err := w.TxStore.OutputsToWatch(txmgrNs)
-	return addrs, unspent, err
+	// Include reserved inputs so even a payment without change can be
+	// recognized when it confirms offline.
+	credits, err := w.TxStore.OutputsToWatch(dbtx.ReadBucket(wtxmgrNamespaceKey))
+	if err != nil {
+		return nil, filter, err
+	}
+	filter.WatchedOutPoints = make(map[wire.OutPoint][]byte, len(credits))
+	for _, credit := range credits {
+		if _, ok := filter.Scripts[string(credit.PkScript)]; ok {
+			filter.WatchedOutPoints[credit.OutPoint] = credit.PkScript
+		}
+	}
+	return addrs, filter, nil
 }
 
 // syncWithChain brings the wallet up to date with the current chain server
@@ -115,22 +129,18 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp, detached *cha
 	// transactions sending to all wallet addresses and spending all wallet
 	// UTXOs.
 	var (
-		addrs   []btcutil.Address
-		unspent []wtxmgr.Credit
+		addrs  []btcutil.Address
+		filter chain.FilterBlocksRequest
 	)
 	err = walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
-		addrs, unspent, err = w.activeData(dbtx)
+		addrs, filter, err = w.activeData(dbtx)
 		return err
 	})
 	if err != nil {
 		return err
 	}
 
-	outpoints := make(map[wire.OutPoint][]byte, len(unspent))
-	for _, output := range unspent {
-		outpoints[output.OutPoint] = output.PkScript
-	}
-
+	outpoints := filter.WatchedOutPoints
 	// The rescan starts at the manager's sync tip. The RescanProgress and RescanFinished notifications it produces
 	// are handled by handleChainNotifications once this call returns.
 	startStamp := w.Manager.SyncedTo()

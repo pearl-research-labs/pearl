@@ -212,6 +212,15 @@ func TestImportedKeyCredits(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// Ignore historical imported-key credits during both recovery and live rescans.
+	scan, err := w.newRecoveryScan()
+	require.NoError(t, err)
+	require.NotContains(t, scan.request.Scripts, string(importedScript))
+	require.Len(t, scan.request.WatchedOutPoints, 1)
+	for _, script := range scan.request.WatchedOutPoints {
+		require.Equal(t, defScript, script)
+	}
+
 	// Every balance view counts the default coin only.
 	for _, minConf := range []int32{0, 1} {
 		total, err := w.CalculateBalance(minConf)
