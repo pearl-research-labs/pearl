@@ -63,6 +63,17 @@ type rpcRequest struct {
 	wantErr *btcjson.RPCError
 }
 
+// Decode both sides without losing integer grains or depending on object key order.
+func decodeRPCResult(t *testing.T, b []byte) any {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var result any
+	require.NoError(t, dec.Decode(&result))
+	require.ErrorIs(t, dec.Decode(&result), io.EOF)
+	return result
+}
+
 // runRequests sends each request through the handler table in order and checks its answer.
 func runRequests(t *testing.T, w *wallet.Wallet, requests []rpcRequest) {
 	t.Helper()
@@ -75,7 +86,8 @@ func runRequests(t *testing.T, w *wallet.Wallet, requests []rpcRequest) {
 		}
 		got, err := json.Marshal(resp)
 		require.NoError(t, err)
-		require.Equal(t, r.want, string(got), "%s: %s %v", r.name, r.method, r.params)
+		require.Equal(t, decodeRPCResult(t, []byte(r.want)), decodeRPCResult(t, got),
+			"%s: %s %v", r.name, r.method, r.params)
 	}
 }
 

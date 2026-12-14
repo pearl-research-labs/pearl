@@ -131,13 +131,15 @@ func BenchmarkOysterMessageRealSignVerify(b *testing.B) {
 
 	const message = "Benchmark message"
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		signature, err := signOysterMessage(privKey, nil, addr, message)
-		require.NoError(b, err)
+		if err != nil {
+			b.Fatal(err)
+		}
 		valid, err := verifyOysterMessage(addr, signature, message)
-		require.NoError(b, err)
-		require.True(b, valid)
+		if err != nil || !valid {
+			b.Fatalf("signature verification failed: valid=%v err=%v", valid, err)
+		}
 	}
 }
 
@@ -152,11 +154,11 @@ func BenchmarkOysterMessageVerifyOnly(b *testing.B) {
 	signature, err := signOysterMessage(privKey, nil, addr, message)
 	require.NoError(b, err)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		valid, err := verifyOysterMessage(addr, signature, message)
-		require.NoError(b, err)
-		require.True(b, valid)
+		if err != nil || !valid {
+			b.Fatalf("signature verification failed: valid=%v err=%v", valid, err)
+		}
 	}
 }
 
