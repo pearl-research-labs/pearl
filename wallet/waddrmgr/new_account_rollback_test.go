@@ -190,8 +190,13 @@ func (e *branchTestEnv) createAccount(ns walletdb.ReadWriteBucket, name string, 
 		}
 	}
 
-	// The cached next indexes move only once the transaction commits.
-	e.requireAccountIn(ns, account, name, 0, 0)
+	// The writer sees its own rows. LastExternalAddress still describes
+	// the committed cache until the commit callback runs.
+	props, err := e.sm.AccountProperties(ns, account)
+	require.NoError(e.t, err)
+	require.Equal(e.t, ext, props.ExternalKeyCount)
+	require.Equal(e.t, in, props.InternalKeyCount)
+	e.requireLastExternalIn(ns, account, -1)
 }
 
 // requireAccountAddrs checks that the manager under test finds the first ext external and in internal addresses of

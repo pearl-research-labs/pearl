@@ -428,6 +428,7 @@ func TestFetchAccountRowErrors(t *testing.T) {
 
 	// The entry points that read the account row even when the account is cached.
 	readsCachedAccount := map[string]bool{
+		"AccountProperties":     true,
 		"NextExternalAddresses": true, "NextInternalAddresses": true, "ExtendExternalAddresses": true,
 		"RenameAccount": true,
 	}
