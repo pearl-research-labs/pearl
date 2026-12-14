@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
@@ -235,7 +236,11 @@ func (w *fakeCoinWallet) respond(req rpcRequest) any {
 			if err != nil {
 				panic(err)
 			}
-			op := wire.OutPoint{Hash: *hash, Index: uint32(input["vout"].(float64))}
+			index, err := input["vout"].(json.Number).Int64()
+			if err != nil {
+				return errFakeRPC
+			}
+			op := wire.OutPoint{Hash: *hash, Index: uint32(index)}
 			w.locked[op] = !unlock
 			verb := "lock"
 			if unlock {

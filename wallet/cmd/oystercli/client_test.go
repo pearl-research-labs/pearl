@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -34,30 +33,34 @@ func TestIsRPCErrorCode(t *testing.T) {
 
 // rpcRequest is what fakeRPCClient recorded about the last call it served.
 type rpcRequest struct {
-	Method string        `json:"method"`
-	Params []interface{} `json:"params"`
+	Method string `json:"method"`
+	Params []any  `json:"params"`
 }
 
 // fakeRPCClient dials a client against an in-process JSON-RPC server that
 // answers every call with respond(request) and records the last request. A
 // *btcjson.RPCError from respond is sent as the call's error.
-func fakeRPCClient(t *testing.T, respond func(rpcRequest) interface{}) (*client, *rpcRequest) {
+func fakeRPCClient(t *testing.T, respond func(rpcRequest) any) (*client, *rpcRequest) {
 	t.Helper()
 
 	var last rpcRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			rpcRequest
-			ID interface{} `json:"id"`
+			ID any `json:"id"`
 		}
-		body, _ := io.ReadAll(r.Body)
-		_ = json.Unmarshal(body, &req)
+		dec := json.NewDecoder(r.Body)
+		dec.UseNumber()
+		if !assert.NoError(t, dec.Decode(&req)) {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
 		last = req.rpcRequest
-		var result, rpcErr interface{} = respond(req.rpcRequest), nil
+		var result, rpcErr any = respond(req.rpcRequest), nil
 		if e, ok := result.(*btcjson.RPCError); ok {
 			result, rpcErr = nil, e
 		}
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]any{
 			"jsonrpc": "1.0", "id": req.ID, "result": result, "error": rpcErr,
 		})
 	}))
@@ -71,13 +74,12 @@ func fakeRPCClient(t *testing.T, respond func(rpcRequest) interface{}) (*client,
 	return c, &last
 }
 
-// TestPendingTxCalls checks the two pending-transaction commands go out with
-// the txid as their single positional parameter and decode their results.
+// Both manual actions send the txid and the exact set of approved dependencies.
 func TestPendingTxCalls(t *testing.T) {
 	txid := "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
 	parent := "bb11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
 
-	c, last := fakeRPCClient(t, func(req rpcRequest) interface{} {
+	c, last := fakeRPCClient(t, func(req rpcRequest) any {
 		switch req.Method {
 		case "removetransaction":
 			return map[string][]string{"removed": {txid}}
@@ -89,35 +91,55 @@ func TestPendingTxCalls(t *testing.T) {
 
 	removed, err := c.removeTransaction(txid, []string{})
 	require.NoError(t, err)
-	assert.Equal(t, rpcRequest{"removetransaction", []interface{}{txid, []interface{}{}}}, *last)
+	assert.Equal(t, rpcRequest{"removetransaction", []any{txid, []any{}}}, *last)
 	assert.Equal(t, []string{txid}, removed)
 
 	announced, err := c.rebroadcastTransaction(txid, []string{parent})
 	require.NoError(t, err)
-	assert.Equal(t, rpcRequest{"rebroadcasttransaction", []interface{}{txid, []interface{}{parent}}}, *last)
+	assert.Equal(t, rpcRequest{"rebroadcasttransaction", []any{txid, []any{parent}}}, *last)
 	assert.Equal(t, []string{parent, txid}, announced.Announced)
 }
 
 func TestQuoteRequiresRequestedAmount(t *testing.T) {
-	c, _ := fakeRPCClient(t, func(rpcRequest) interface{} { return btcjson.GetPaymentQuoteResult{Amount: 10001} })
+	c, _ := fakeRPCClient(t, func(rpcRequest) any { return btcjson.GetPaymentQuoteResult{Amount: 10001} })
 	_, err := c.quote("default", "recipient", 10000, 1000, false)
 	require.ErrorContains(t, err, "unexpected payment amount")
 }
 
 func TestSendMissingID(t *testing.T) {
-	c, _ := fakeRPCClient(t, func(rpcRequest) interface{} { return nil })
+	c, _ := fakeRPCClient(t, func(rpcRequest) any { return nil })
 	_, err := c.send("default", "recipient", 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 100000000})
 	require.ErrorContains(t, err, "missing payment ID")
 }
 
 func TestSendUsesIntegerGrains(t *testing.T) {
 	txid := "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
-	c, last := fakeRPCClient(t, func(rpcRequest) interface{} { return btcjson.ReviewedSendResult{TxID: txid} })
+	c, last := fakeRPCClient(t, func(rpcRequest) any { return btcjson.ReviewedSendResult{TxID: txid} })
 
 	addr := "prl1ptt05u0gzvrhtzxjygk0tnzy29pmgylr6nccsl349verhcs5hzqqs26rg9s"
-	hash, err := c.send("default", addr, 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 1<<52 + 1, Fee: 154})
-	require.NoError(t, err)
-	assert.Equal(t, "sendpayment", last.Method)
-	assert.Equal(t, []interface{}{"default", addr, float64(1<<52 + 1), float64(1000), float64(1)}, last.Params[:5])
-	assert.Equal(t, txid, hash.TxID)
+	// The first odd integer above 2^53 changes if it passes through float64.
+	const amount = 1<<53 + 1
+	const parent = "bb11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
+	for _, tc := range []struct {
+		name      string
+		maximum   bool
+		ancestors []string
+		want      []any
+	}{
+		{"regular payment", false, []string{}, []any{}},
+		{"maximum with pending change", true, []string{parent}, []any{parent}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quote := &btcjson.GetPaymentQuoteResult{Amount: amount, Fee: 154, Ancestors: tc.ancestors}
+			result, err := c.send("default", addr, 1000, tc.maximum, quote)
+			require.NoError(t, err)
+			assert.Equal(t, txid, result.TxID)
+			assert.Equal(t, "sendpayment", last.Method)
+			require.Len(t, last.Params, 6)
+			assert.Equal(t, []any{
+				"default", addr, json.Number("9007199254740993"), json.Number("1000"), json.Number("1"),
+				map[string]any{"fee_limit": json.Number("154"), "max": tc.maximum, "ancestors": tc.want},
+			}, last.Params)
+		})
+	}
 }
