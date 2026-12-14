@@ -20,7 +20,6 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
-	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
 // inputCandidates binds each credit to the signer that knows its witness format.
@@ -59,7 +58,6 @@ type paymentPlan struct {
 	authored *txauthor.AuthoredTx
 	account  uint32
 	minconf  int32
-	inputs   []wtxmgr.Credit
 	proofs   map[chainhash.Hash]chainhash.Hash
 }
 
@@ -125,9 +123,6 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 	quote := PaymentQuote{Amount: a.TotalInput - a.Fee - change, Fee: a.Fee, Change: change,
 		InputCount: len(a.Tx.TxIn), VSize: a.VSize, Tip: v.tip, Ancestors: ancestors}
 	plan := &paymentPlan{PaymentQuote: quote, authored: a, account: account, minconf: minconf, proofs: make(map[chainhash.Hash]chainhash.Hash)}
-	for _, in := range a.Tx.TxIn {
-		plan.inputs = append(plan.inputs, v.outputs[in.PreviousOutPoint].Credit)
-	}
 	for _, id := range ancestors {
 		plan.proofs[id] = v.pending[id].WitnessHash()
 	}
@@ -169,10 +164,10 @@ func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *ch
 		return fmt.Errorf("%w: %s", ErrReviewRequired, reason)
 	}
 	v.proofs = p.proofs
-	for _, input := range p.inputs {
-		current := v.outputs[input.OutPoint]
-		if !w.eligible(v, current, p.minconf) || current.InternalAccount() != p.account || current.Amount != input.Amount || !bytes.Equal(current.PkScript, input.PkScript) {
-			return fmt.Errorf("%w: input %v is no longer available", ErrReviewRequired, input.OutPoint)
+	for op, previous := range p.authored.PreviousOutputs {
+		current := v.outputs[op]
+		if !w.eligible(v, current, p.minconf) || current.InternalAccount() != p.account || int64(current.Amount) != previous.Value || !bytes.Equal(current.PkScript, previous.PkScript) {
+			return fmt.Errorf("%w: input %v is no longer available", ErrReviewRequired, op)
 		}
 	}
 	if !slices.Equal(v.ancestors(p.authored.Tx.TxIn), p.Ancestors) || !v.fits(p.Ancestors, p.VSize) {

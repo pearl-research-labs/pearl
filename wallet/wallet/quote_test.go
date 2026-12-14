@@ -103,7 +103,7 @@ func TestRecordRechecksInputAndTip(t *testing.T) {
 			tip := readyAt(testBlockHeight, *testBlockHash)
 			switch change {
 			case "locked":
-				w.LockOutpoint(plan.inputs[0].OutPoint)
+				w.LockOutpoint(plan.authored.Tx.TxIn[0].PreviousOutPoint)
 			case "detached":
 				tip.TipHash[0] ^= 1
 			case "offline":

@@ -72,6 +72,16 @@ type AuthoredTx struct {
 	needsChange bool
 }
 
+// PreviousOutputs iterates over the exact outpoints, values and scripts
+// used to sign. Callers must treat the scripts as read-only.
+func (a *AuthoredTx) PreviousOutputs(yield func(wire.OutPoint, wire.TxOut) bool) {
+	for _, input := range a.inputs {
+		if !yield(input.OutPoint, input.Previous) {
+			return
+		}
+	}
+}
+
 // NewUnsignedTransaction selects inputs in the caller's order. Stop as soon
 // as a payment fits, even if its remainder cannot fund a change output.
 // The template sizes change. Call SetChange before signing if ChangeIndex >= 0.
@@ -162,6 +172,7 @@ func selectInputs(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Se
 		}
 		tx.TxIn = inputs
 		base, witness, total = nextBase, nextWitness, nextTotal
+		input.Fits = nil // Selection is complete for this input. Release the spend view.
 		a.inputs = append(a.inputs, input)
 		if funded || total-fee > a.TotalInput-a.Fee {
 			a.TotalInput, a.VSize, a.Fee = total, vsize, fee
