@@ -9,24 +9,25 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from test_fp8_moe import new_method
+from _mining_jobs import mining_job
+from _moe_layers import (
+    MOE_PREFIX,
+    drop_moe_layer,
+    make_moe_layer,
+    moe_reference,
+    new_method,
+    open_moe_weights,
+    sm100,
+)
 
-pytestmark = [pytest.mark.gpu, pytest.mark.moe]
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.moe,
+    pytest.mark.skipif(not sm100(), reason="the mined MoE launch is SM100-only"),
+]
 
 _E, _G, _TOP_K, _H, _I = 32, 256, 8, 6144, 2048
-_PREFIX = "model.layers.3.mlp.experts"
 _ROWS = 8192  # the per-launch cap these tests pin (the floor too)
-
-
-def _sm100() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    from pearl_gemm._utils._arch import Arch, arch_of
-
-    return arch_of(torch.device("cuda")) is Arch.SM100
-
-
-pytestmark.append(pytest.mark.skipif(not _sm100(), reason="the mined MoE launch is SM100-only"))
 
 
 @pytest.fixture(scope="module")
@@ -34,15 +35,10 @@ def prefill_layer():
     """A fused-SwiGLU layer's gate/up and B2' states serving from B' and mining in
     CUDA graphs capped at 8192 rows per launch (each test warms and primes it as at load); a released
     ``PearlFp8MoEMethod`` over them; and the opened checkpoint-order weights."""
-    from miner_base.prequant import PrequantMatrix
-    from pearl_gemm.grouped_mixed_gemm import interleave_gate_up
-    from test_runtime_gpu import _job
     from vllm_miner import fp8_moe, graph_replay, lps, w2_lps, zero_pad
     from vllm_miner import settings as settings_module
     from vllm_miner.graph_config import GRAPH_REPLAY
-    from vllm_miner.job_prep import prepare_layer
     from vllm_miner.settings import RuntimeSettings
-    from vllm_miner.state import create_layer_state, register_state, unregister_state
 
     _drop_moe_slots(graph_replay)
     patch = pytest.MonkeyPatch()
@@ -54,40 +50,25 @@ def prefill_layer():
         patch.setattr(module, "GRAPH_REPLAY", config)
     patch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     patch.setattr(graph_replay, "_captures_graphs", True)
-    torch.manual_seed(11)
-    w13 = (torch.randn(_E * 2 * _I, _H, dtype=torch.bfloat16) * 0.02).cuda()
-    w2 = (torch.randn(_E * _H, _I, dtype=torch.bfloat16) * 0.02).cuda()
-    common = {
-        "experts": _E,
-        "top_k": _TOP_K,
-        "serve_from_published_weights": True,
-        "global_experts": _G,
-    }
-    up = create_layer_state(_PREFIX, w13, swiglu=True, **common)
-    down = create_layer_state(w2_lps.down_name(_PREFIX), w2, **common)
-    for state in (up, down):
-        register_state(state)
-        assert prepare_layer(state, _job()) is not None
-    w2_lps.link(up, down)
+    up, down = make_moe_layer(
+        MOE_PREFIX,
+        seed=11,
+        experts=_E,
+        hidden=_H,
+        inter=_I,
+        top_k=_TOP_K,
+        scale=0.02,
+        swiglu=True,
+        global_experts=_G,
+    )
     assert graph_replay.layer_buckets(up, ()) == (_ROWS,)
     local_ids = torch.cat((torch.arange(_E), torch.full((_G - _E + 1,), _E))).to(
         device="cuda", dtype=torch.int32
     )
     method = new_method(_state=up, _w2_state=down, _released=True, _local_ids=local_ids)
-    order = interleave_gate_up(torch.arange(2 * _I).view(1, 2 * _I, 1)).view(-1)
-    opened = PrequantMatrix(up.weight_cpu, up.weight_scale_cpu).open().float()
-    opened = opened.view(_E, 2 * _I, _H)[:, order.argsort()]
-    opened_w2 = PrequantMatrix(down.weight_cpu, down.weight_scale_cpu).open().float()
-    yield SimpleNamespace(
-        up=up,
-        down=down,
-        method=method,
-        local_ids=local_ids,
-        w13=opened,
-        w2=opened_w2.view(_E, _H, _I),
-    )
-    for state in (up, down):
-        unregister_state(state)
+    w13, w2 = open_moe_weights(up, down, swiglu=True)
+    yield SimpleNamespace(up=up, down=down, method=method, local_ids=local_ids, w13=w13, w2=w2)
+    drop_moe_layer(up, down)
     lps.reset()
     w2_lps.reset()
     zero_pad.reset()
@@ -113,14 +94,13 @@ def _graph_mode(monkeypatch, prefill_layer):
     The conftest disables mining in CUDA graphs and runtime teardown
     unpublishes the contexts after each test.
     """
-    from test_runtime_gpu import _job
     from vllm_miner import graph_replay, pipeline
     from vllm_miner.job_prep import prepare_layer
 
     monkeypatch.setattr(graph_replay, "_captures_graphs", True)
     for state in (prefill_layer.up, prefill_layer.down):
         if state.job_ctx is None:
-            assert prepare_layer(state, _job()) is not None
+            assert prepare_layer(state, mining_job()) is not None
     # Here, not in the module fixture: the runtime (and its mining admission) is per test.
     assert pipeline.warmup_layer_variants(prefill_layer.up)
     device = prefill_layer.up.weight.device
@@ -143,27 +123,13 @@ def _rel_l2(got: torch.Tensor, want: torch.Tensor) -> float:
     return ((got.float() - want.float()).norm() / want.float().norm()).item()
 
 
-def _exact(layer, x, local, weights) -> torch.Tensor:
-    """The opened weights' FP32 MoE of this rank's routes."""
-    out = torch.zeros(x.shape[0], _H, device="cuda")
-    for expert in range(_E):
-        token, slot = (local == expert).nonzero(as_tuple=True)
-        if token.numel():
-            gate_up = x[token].float() @ layer.w13[expert].cuda().T
-            hidden = torch.nn.functional.silu(gate_up[:, :_I]) * gate_up[:, _I:]
-            out.index_add_(
-                0, token, weights[token, slot, None] * (hidden @ layer.w2[expert].cuda().T)
-            )
-    return out
-
-
 def _assert_like_unmined(layer, x, ids, weights, got, label) -> None:
     """Compare ``got`` against the unmined B' serve of the same rows."""
     from vllm_miner.act_quant import quantize_per_token
 
     a_prime, x_scale = quantize_per_token(x)
     unmined = layer.method._serve(a_prime, x_scale.reshape(-1), weights, ids)
-    exact = _exact(layer, x, layer.local_ids[ids.long()], weights)
+    exact = moe_reference(layer.w13, layer.w2, x, layer.local_ids[ids.long()], weights)
     torch.cuda.synchronize()
     cos = torch.nn.functional.cosine_similarity(got.float().flatten(), unmined.float().flatten(), 0)
     ours, served = _rel_l2(got, exact), _rel_l2(unmined, exact)

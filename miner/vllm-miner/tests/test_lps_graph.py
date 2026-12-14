@@ -5,6 +5,8 @@ of padding rows dropped; and the captured grouped launch over BF16 rows."""
 
 import pytest
 import torch
+from _mining_jobs import always_win_job, mining_job
+from _moe_layers import drop_moe_layer, make_moe_layer, moe_reference, open_moe_weights
 from pearl_gemm._utils._arch import Arch, arch_of
 
 pytestmark = [
@@ -24,12 +26,9 @@ _BLOCK = 256  # launch rows per expert
 def layer(request):
     """A mined MoE layer: its gate/up and down states, linked and prepared
     for a job no tile wins, warmed for the decode buckets."""
-    from test_runtime_gpu import _job
     from vllm_miner import lps, runtime, w2_lps, zero_pad
     from vllm_miner import settings as settings_module
-    from vllm_miner.job_prep import prepare_layer
     from vllm_miner.settings import RuntimeSettings
-    from vllm_miner.state import create_layer_state, register_state, unregister_state
 
     patch = pytest.MonkeyPatch()
     patch.setattr(
@@ -38,31 +37,14 @@ def layer(request):
     # The links and warm-ups outlive each test's runtime teardown; this
     # fixture's own teardown resets them.
     patch.setattr(runtime, "_reset_loaded_launch_caches", lambda: None)
-    torch.manual_seed(5)
-    up = create_layer_state(
-        "model.layers.3.mlp.experts",
-        (torch.randn(_EXPERTS * 2 * _I, _H, dtype=torch.bfloat16) * 1.5).cuda(),
-        experts=_EXPERTS,
-        top_k=_TOP_K,
-        serve_from_published_weights=True,
+    up, down = make_moe_layer(
+        "model.layers.3.mlp.experts", seed=5, experts=_EXPERTS, hidden=_H, inter=_I
     )
-    down = create_layer_state(
-        w2_lps.down_name("model.layers.3.mlp.experts"),
-        (torch.randn(_EXPERTS * _H, _I, dtype=torch.bfloat16) * 1.5).cuda(),
-        experts=_EXPERTS,
-        top_k=_TOP_K,
-        serve_from_published_weights=True,
-    )
-    for state in (up, down):
-        register_state(state)
-        assert prepare_layer(state, _job()) is not None
-    w2_lps.link(up, down)
     id_map = _id_map()
     lps.warm_lps(up, id_map)
     assert lps.is_warm(up)
     yield up, down, id_map
-    for state in (up, down):
-        unregister_state(state)
+    drop_moe_layer(up, down)
     lps.reset()
     w2_lps.reset()
     zero_pad.reset()
@@ -93,21 +75,19 @@ def _unmined_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _reference(up, down, x, ids, weights):
-    from miner_base.prequant import PrequantMatrix
+    w13, w2 = open_moe_weights(up, down, swiglu=False)
+    return moe_reference(w13, w2, x, ids, weights.cpu())
 
-    w13 = PrequantMatrix(up.weight_cpu, up.weight_scale_cpu).open().float()
-    w2 = PrequantMatrix(down.weight_cpu, down.weight_scale_cpu).open().float()
-    w13, w2 = w13.view(_EXPERTS, 2 * _I, _H), w2.view(_EXPERTS, _H, _I)
-    out = torch.zeros(x.shape[0], _H)
-    for t in range(x.shape[0]):
-        for j in range(_TOP_K):
-            e = int(ids[t, j])
-            if e < 0:
-                continue
-            gate_up = w13[e] @ x[t]
-            hidden = torch.nn.functional.silu(gate_up[:_I]) * gate_up[_I:]
-            out[t] += float(weights[t, j]) * (w2[e] @ hidden)
-    return out
+
+def _routing(tokens: int, seed: int | None = None, *, choices: int = _EXPERTS):
+    """Gathered rows, int32 router ids (each row's top ``_TOP_K`` of ``choices``) and router
+    weights, drawn in that order from a generator seeded with ``seed`` (``None``: the default
+    CUDA generator)."""
+    g = None if seed is None else torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(tokens, _H, device="cuda", generator=g).to(torch.bfloat16)
+    ids = torch.rand(tokens, choices, device="cuda", generator=g).topk(_TOP_K, dim=1).indices
+    weights = torch.rand(tokens, _TOP_K, device="cuda", generator=g)
+    return x, ids.to(torch.int32), weights
 
 
 def _record(up, down, captures, a_prime, x_scale, ids, weights, id_map):
@@ -164,14 +144,10 @@ def test_captured_layer_is_the_moe_of_its_routed_tokens(layer, tokens):
     come out zero), and every replay credits the same whole pad tiles."""
     up, down, id_map = layer
     captures = _capture_slot((up, down))
-    g = torch.Generator(device="cuda").manual_seed(tokens)
-    x = torch.randn(tokens, _H, device="cuda", generator=g).to(torch.bfloat16)
+    x, ids, weights = _routing(tokens, seed=tokens)
     a_prime, x_scale = _unmined_rows(x)
-    ids = torch.rand(tokens, _EXPERTS, device="cuda", generator=g).topk(_TOP_K, dim=1).indices
-    ids = ids.to(torch.int32)
     padding = tokens // 8
     ids[tokens - padding :] = -1
-    weights = torch.rand(tokens, _TOP_K, device="cuda", generator=g)
     graph, _, out = _record(up, down, captures, a_prime, x_scale, ids, weights, id_map)
 
     _replay(graph)
@@ -207,12 +183,8 @@ def test_captured_layer_output_is_the_eager_launch(layer):
     up, down, id_map = layer
     captures = _capture_slot((up, down))
     tokens = 128
-    g = torch.Generator(device="cuda").manual_seed(41)
-    x = torch.randn(tokens, _H, device="cuda", generator=g).to(torch.bfloat16)
+    x, ids, weights = _routing(tokens, seed=41)
     a_prime, x_scale = _unmined_rows(x)
-    ids = torch.rand(tokens, _EXPERTS, device="cuda", generator=g).topk(_TOP_K, dim=1).indices
-    ids = ids.to(torch.int32)
-    weights = torch.rand(tokens, _TOP_K, device="cuda", generator=g)
     graph, captured, out = _record(up, down, captures, a_prime, x_scale, ids, weights, id_map)
     _replay(graph)
     live = captured.positions[captured.positions < captured.out.shape[0]].long()
@@ -264,11 +236,7 @@ def test_a_packed_source_takes_the_gather_in_place(layer):
     words = row_words(_H, _TOP_K, torch.float32)
     # Allocated before the capture, as the warm-up does (lps.warm_lps(row_words=)).
     zero_pad.workspace(up, max(lps.DECODE_BUCKETS), lps.PAD_ROWS, words)
-    g = torch.Generator(device="cuda").manual_seed(77)
-    x = torch.randn(tokens, _H, device="cuda", generator=g).to(torch.bfloat16)
-    ids = torch.rand(tokens, _EXPERTS, device="cuda", generator=g).topk(_TOP_K, dim=1).indices
-    ids = ids.to(torch.int32)
-    weights = torch.rand(tokens, _TOP_K, device="cuda", generator=g)
+    x, ids, weights = _routing(tokens, seed=77)
     gathered = torch.empty(tokens, words, dtype=torch.int32, device=device)
     quant_pack_rows(x, weights, ids, gathered)
     codes, scale, w, i = packed_views(gathered, _H, _TOP_K, torch.float32)
@@ -389,19 +357,16 @@ def test_lps_reserve_covers_the_warm_up_and_a_capture(layer, monkeypatch):
     """``lps_reserve_bytes`` covers what LPS allocates after vLLM's profile
     run: the warm-up (workspaces, record staging, one launch per bucket) and
     one captured layer, from a cold start."""
-    from test_runtime_gpu import _job
     from vllm_miner import graph_replay, lps, w2_lps
     from vllm_miner.job_prep import prepare_layer
 
     up, down, id_map = layer
     for state in (up, down):
-        assert prepare_layer(state, _job()) is not None
+        assert prepare_layer(state, mining_job()) is not None
     captures = _capture_slot((up, down))
     tokens = max(lps.DECODE_BUCKETS)
-    x = torch.randn(tokens, _H, device="cuda").to(torch.bfloat16)
+    x, ids, weights = _routing(tokens)
     a_prime, x_scale = _unmined_rows(x)
-    ids = torch.rand(tokens, _EXPERTS, device="cuda").topk(_TOP_K, dim=1).indices.int()
-    weights = torch.rand(tokens, _TOP_K, device="cuda")
     lps.reset()
     w2_lps.link(up, down)
     torch.cuda.synchronize()
@@ -517,22 +482,19 @@ def test_a_pad_plane_hit_freezes_and_proves(layer):
     """Under a job every tile wins, a replay's first hit is on a pad plane:
     the epilogue freezes that plane with its routing, and the winner check's
     opening of it (the 1024-byte leaf the job commits A at) verifies."""
-    from test_runtime_gpu import _always_win_job, _job
     from vllm_miner.job_prep import prepare_layer
     from vllm_miner.lps import PAD_ROWS
     from vllm_miner.pipeline import hit_signal_for
 
     up, down, id_map = layer
-    job = _always_win_job()
+    job = always_win_job()
     for state in (up, down):
         prepare_layer(state, job)
     try:
         captures = _capture_slot((up, down))
         tokens = 64
-        x = torch.randn(tokens, _H, device="cuda").to(torch.bfloat16)
+        x, ids, weights = _routing(tokens)
         a_prime, x_scale = _unmined_rows(x)
-        ids = torch.rand(tokens, _EXPERTS, device="cuda").topk(_TOP_K, dim=1).indices.int()
-        weights = torch.rand(tokens, _TOP_K, device="cuda")
         graph, _, _ = _record(up, down, captures, a_prime, x_scale, ids, weights, id_map)
         signal = hit_signal_for(a_prime.device)
         signal.discard_hit()
@@ -545,7 +507,7 @@ def test_a_pad_plane_hit_freezes_and_proves(layer):
         _assert_hit_proves(signal, hit, job)
     finally:
         for state in (up, down):
-            prepare_layer(state, _job())
+            prepare_layer(state, mining_job())
 
 
 @pytest.mark.parametrize("passes", [1, 2])
@@ -556,26 +518,21 @@ def test_pad_plane_hits_arrive_at_the_jobs_rate(layer, passes):
     drafter's passes, which all read the one record staged per replay)
     records the LPS launch once: the later passes serve unmined, so no pad plane
     is mined or credited twice."""
-    from test_runtime_gpu import _job
     from vllm_miner.job_prep import prepare_layer
     from vllm_miner.pipeline import hit_signal_for, lottery_tile
 
     up, down, id_map = layer
     captures = _capture_slot((up, down))
     tokens = 64
-    g = torch.Generator(device="cuda").manual_seed(91)
-    x = torch.randn(tokens, _H, device="cuda", generator=g).to(torch.bfloat16)
+    x, ids, weights = _routing(tokens, seed=91)
     a_prime, x_scale = _unmined_rows(x)
-    ids = torch.rand(tokens, _EXPERTS, device="cuda", generator=g).topk(_TOP_K, dim=1).indices
-    ids = ids.int()
-    weights = torch.rand(tokens, _TOP_K, device="cuda", generator=g)
     per_pass = _credited_rows(up, ids, id_map)
     tile = lottery_tile(up)
     # Every routed tile's lottery evaluations (pad and real rows), per pass.
     evals = (per_pass + tokens * _TOP_K) // tile.rows * (up.lottery_n // tile.cols)
     replays, rate = 400, 1 / 40
     target = int(2**256 * rate / (evals * tile.rows * tile.cols * up.k))
-    job = _job(target)
+    job = mining_job(target)
     for state in (up, down):
         prepare_layer(state, job)
     try:
@@ -610,7 +567,7 @@ def test_pad_plane_hits_arrive_at_the_jobs_rate(layer, passes):
         assert len(keys) == hits
     finally:
         for state in (up, down):
-            prepare_layer(state, _job())
+            prepare_layer(state, mining_job())
 
 
 def _record_moe_launch(up, capture, x, ids, bucket):
@@ -631,18 +588,14 @@ def test_captured_moe_launch_credits_every_replay(layer):
     the routing from the router ids the graph then reads; its permuted output
     is the opened weights' projection of each routed token."""
     from miner_base.prequant import PrequantMatrix
-    from test_runtime_gpu import _job
     from vllm_miner.job_prep import prepare_layer
     from vllm_miner.pipeline import lottery_tile
 
     up, _, _ = layer
-    assert prepare_layer(up, _job()) is not None
+    assert prepare_layer(up, mining_job()) is not None
     capture = _capture_slot((up,))[0]
     tokens, bucket = 48, 64
-    g = torch.Generator(device="cuda").manual_seed(23)
-    x = torch.randn(tokens, _H, device="cuda", generator=g).to(torch.bfloat16)
-    ids = torch.rand(tokens, _EXPERTS, device="cuda", generator=g).topk(_TOP_K, dim=1).indices
-    ids = ids.int()
+    x, ids, _ = _routing(tokens, seed=23)
     graph, c, routing = _record_moe_launch(up, capture, x, ids, bucket)
     tile = lottery_tile(up).rows
     w13 = PrequantMatrix(up.weight_cpu, up.weight_scale_cpu).open().float()
@@ -668,12 +621,11 @@ def test_captured_moe_launch_credits_every_replay(layer):
 def test_a_captured_moe_launch_hit_freezes_and_proves(layer):
     """Under a job every tile wins, a captured launch's hit freezes its
     unpermuted planes and routing, and the winner check's opening verifies."""
-    from test_runtime_gpu import _always_win_job, _job
     from vllm_miner.job_prep import prepare_layer
     from vllm_miner.pipeline import hit_signal_for
 
     up, _, _ = layer
-    job = _always_win_job()
+    job = always_win_job()
     prepare_layer(up, job)
     try:
         capture = _capture_slot((up,))[0]
@@ -689,7 +641,7 @@ def test_a_captured_moe_launch_hit_freezes_and_proves(layer):
         assert hit.layer_id == up.layer_id and hit.moe_launch.codes.shape[0] == 64
         _assert_hit_proves(signal, hit, job)
     finally:
-        prepare_layer(up, _job())
+        prepare_layer(up, mining_job())
 
 
 _RANKS = 4  # the EP id map's global experts: this rank owns [_EXPERTS, 2 * _EXPERTS)
@@ -701,34 +653,22 @@ def served_layer(layer):
     gate/up rows interleaved, serving from B', EP global ids; linked, prepared
     and LPS-warmed under the identity and EP id maps. With the opened weights
     in checkpoint order (gate rows, then up rows). Under ``layer``'s settings."""
-    from miner_base.prequant import PrequantMatrix
-    from pearl_gemm.grouped_mixed_gemm import interleave_gate_up
-    from test_runtime_gpu import _job
-    from vllm_miner import lps, w2_lps
-    from vllm_miner.job_prep import prepare_layer
-    from vllm_miner.state import create_layer_state, register_state, unregister_state
+    from vllm_miner import lps
 
-    prefix = "model.layers.5.mlp.experts"
-    common = {"experts": _EXPERTS, "top_k": _TOP_K, "serve_from_published_weights": True}
-    common["global_experts"] = _RANKS * _EXPERTS
-    torch.manual_seed(17)
-    w13 = (torch.randn(_EXPERTS * 2 * _I, _H, dtype=torch.bfloat16) * 1.5).cuda()
-    w2 = (torch.randn(_EXPERTS * _H, _I, dtype=torch.bfloat16) * 1.5).cuda()
-    up = create_layer_state(prefix, w13, swiglu=True, **common)
-    down = create_layer_state(w2_lps.down_name(prefix), w2, **common)
-    for state in (up, down):
-        register_state(state)
-        assert prepare_layer(state, _job()) is not None
-    w2_lps.link(up, down)
+    up, down = make_moe_layer(
+        "model.layers.5.mlp.experts",
+        seed=17,
+        experts=_EXPERTS,
+        hidden=_H,
+        inter=_I,
+        swiglu=True,
+        global_experts=_RANKS * _EXPERTS,
+    )
     for id_map in _id_maps().values():
         lps.warm_lps(up, id_map)
-    order = interleave_gate_up(torch.arange(2 * _I).view(1, 2 * _I, 1)).view(-1)
-    opened = PrequantMatrix(up.weight_cpu, up.weight_scale_cpu).open().float()
-    opened = opened.view(_EXPERTS, 2 * _I, _H)[:, order.argsort()]
-    opened_w2 = PrequantMatrix(down.weight_cpu, down.weight_scale_cpu).open().float()
-    yield up, down, opened.cuda(), opened_w2.view(_EXPERTS, _H, _I).cuda()
-    for state in (up, down):
-        unregister_state(state)
+    w13, w2 = open_moe_weights(up, down, swiglu=True)
+    yield up, down, w13.cuda(), w2.cuda()
+    drop_moe_layer(up, down)
 
 
 def _id_maps() -> dict[str, torch.Tensor]:
@@ -752,13 +692,11 @@ def test_the_captured_layer_serves_the_unmined_layer(served_layer, tokens, ids_k
 
     up, down, w13, w2 = served_layer
     id_map = _id_maps()["local" if ids_kind == "local" else "ep"]
-    g = torch.Generator(device="cuda").manual_seed(tokens)
-    a_prime, x_scale = _unmined_rows(torch.randn(tokens, _H, device="cuda", generator=g).bfloat16())
     choices = _EXPERTS if ids_kind == "local" else 2 * _EXPERTS
-    ids = torch.rand(tokens, choices, device="cuda", generator=g).topk(_TOP_K, dim=1).indices
-    ids = (ids + (2 * _EXPERTS if ids_kind == "remote" else 0)).int()
+    x, ids, weights = _routing(tokens, seed=tokens, choices=choices)
+    a_prime, x_scale = _unmined_rows(x)
+    ids += 2 * _EXPERTS if ids_kind == "remote" else 0
     ids[tokens - tokens // 8 :] = -1
-    weights = torch.rand(tokens, _TOP_K, device="cuda", generator=g)
     local = id_map[ids.long()]
 
     def silu_mul(gate_up, _routing):
@@ -780,13 +718,7 @@ def test_the_captured_layer_serves_the_unmined_layer(served_layer, tokens, ids_k
     if ids_kind == "remote":
         assert not mined.any() and int(captures[0].tile_rows) == 0
         return
-    x = a_prime.float() * x_scale[:, None]
-    exact = torch.zeros(tokens, _H, device="cuda")
-    for e in range(_EXPERTS):
-        token, slot = (local == e).nonzero(as_tuple=True)
-        gate_up = x[token] @ w13[e].T
-        hidden = torch.nn.functional.silu(gate_up[:, :_I]) * gate_up[:, _I:]
-        exact.index_add_(0, token, weights[token, slot, None] * (hidden @ w2[e].T))
+    exact = moe_reference(w13, w2, a_prime.float() * x_scale[:, None], local, weights)
 
     def rel(out):
         return ((out.float() - exact).norm() / exact.norm()).item()

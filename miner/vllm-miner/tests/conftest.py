@@ -3,6 +3,12 @@ import torch
 from miner_base.settings import MinerSettings
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "no_runtime: the test needs no GPU mining runtime (``async_manager`` is None)"
+    )
+
+
 @pytest.fixture
 def miner_settings():
     return MinerSettings(no_gateway=True)
@@ -42,5 +48,9 @@ def gpu_async_manager(miner_settings):
 
 
 @pytest.fixture(autouse=True)
-def async_manager(gpu_async_manager):
-    yield gpu_async_manager
+def async_manager(request):
+    """The GPU mining runtime; ``None`` under the ``no_runtime`` marker."""
+    if request.node.get_closest_marker("no_runtime"):
+        yield None
+    else:
+        yield request.getfixturevalue("gpu_async_manager")

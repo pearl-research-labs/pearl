@@ -9,9 +9,11 @@ counted.
 """
 
 import itertools
+import sys
+import threading
 import time
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -126,10 +128,7 @@ def _layer_state(k: int = _K) -> LayerState:
     )
 
 
-@pytest.fixture(autouse=True)
-def async_manager():
-    """Preparation decisions use host buffers without starting the serving runtime."""
-    yield
+pytestmark = pytest.mark.no_runtime
 
 
 @pytest.fixture(autouse=True)
@@ -553,3 +552,57 @@ def test_live_publication_brings_the_lps_layers_to_the_job(preps, live_job, monk
     finally:
         for state in (up, down):
             unregister_state(state)
+
+
+class _FailingLayer:
+    layer_id = 0
+    layer_name = "layer0"
+    unmined_workspace = object()
+
+    def __init__(self):
+        self.mineable = True
+        self.lock = threading.Lock()
+
+    def disable_mining(self, reason):
+        self.mineable = False
+
+
+def test_a_failed_in_place_rewrite_fails_every_later_step(monkeypatch):
+    lps = ModuleType("vllm_miner.lps")
+    lps.admitted_layers = lambda states: set()
+    monkeypatch.setitem(sys.modules, "vllm_miner.lps", lps)
+    monkeypatch.setattr(job_prep, "_corruption_seen", False)
+    monkeypatch.setattr(job_prep, "_published_job", None)
+    layer = _FailingLayer()
+    jobs = iter([object(), object()])
+    monkeypatch.setattr(job_prep, "current_job", lambda: next(jobs))
+    monkeypatch.setattr(job_prep, "all_states", lambda: [layer])
+    monkeypatch.setattr(job_prep, "any_cpu_prepared_waiting", lambda: False)
+
+    def upload_fails(state, job):
+        raise RuntimeError("upload failed")
+
+    monkeypatch.setattr(job_prep, "current_context", upload_fails)
+    with pytest.raises(RuntimeError, match="partly rewritten"):
+        job_prep.publish_live_job()
+    assert not layer.mineable
+    # The layer is no longer mineable, so the loop would skip it: the flag still fails the step.
+    with pytest.raises(RuntimeError, match="partly rewritten"):
+        job_prep.publish_live_job()
+    # A runtime whose registered layers are all intact publishes again.
+    monkeypatch.setattr(job_prep, "all_states", lambda: [])
+    monkeypatch.setattr(job_prep, "current_job", lambda: None)
+    job_prep.publish_live_job()
+
+
+def test_teardown_joins_the_retain_pool(monkeypatch):
+    monkeypatch.setattr(job_prep, "_retain_pool", None)
+    released = threading.Event()
+    pool = job_prep.ThreadPoolExecutor(max_workers=1)
+    pool.submit(released.wait, 5.0)
+    monkeypatch.setattr(job_prep, "_retain_pool", pool)
+    threading.Timer(0.05, released.set).start()
+    job_prep.shutdown_retain_pool()
+    assert job_prep._retain_pool is None
+    assert released.is_set()
+    job_prep.shutdown_retain_pool()

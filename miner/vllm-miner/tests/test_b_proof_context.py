@@ -11,10 +11,7 @@ _ANCESTOR = bytes(range(108))
 _P_B = bytes(range(64, 96))
 
 
-@pytest.fixture(autouse=True)
-def async_manager():
-    """CPU commitment tests do not need the serving runtime."""
-    yield
+pytestmark = pytest.mark.no_runtime
 
 
 def _planes() -> list[torch.Tensor]:

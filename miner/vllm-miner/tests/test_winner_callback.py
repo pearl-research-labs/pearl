@@ -28,10 +28,7 @@ from vllm_miner.winners import WinnerCheckCallback
 _DEVICE = Device.BLACKWELL
 
 
-@pytest.fixture(autouse=True)
-def async_manager():
-    """These host-only unit tests install their own manager seams when needed."""
-    yield None
+pytestmark = pytest.mark.no_runtime
 
 
 class _Leases:

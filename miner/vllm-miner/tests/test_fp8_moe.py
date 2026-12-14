@@ -1,333 +1,41 @@
-"""``PearlFp8MoEMethod``: scope, local ids, the group's release vote, and the unmined B' serve
-of real gate/up and B2' states (GPU) against the opened weights' MoE."""
-
-from types import SimpleNamespace
+"""``PearlFp8MoEMethod``'s unmined serve on GPU: the B' serve of real gate/up and B2' states
+against the opened weights' MoE, and ``w2_lps.quantize_down_rows`` (the serve's B2' operands, by
+row and in prefill-sized peel blocks, from bf16 or FP8 group-scaled rows)."""
 
 import pytest
 import torch
-from test_moe_method_scope import _moe_config, _parallel
-
-_PREFIX = "model.layers.3.mlp.experts"
-
-
-def new_method(**overrides):
-    """A ``PearlFp8MoEMethod`` with the fields its host-side paths read (its constructor
-    needs a device and a loaded delegate)."""
-    from vllm_miner.fp8_moe import PearlFp8MoEMethod
-
-    method = object.__new__(PearlFp8MoEMethod)
-    fields = {
-        "prefix": _PREFIX,
-        "moe": _moe_config(moe_parallel_config=_parallel(use_ep=True, dp_size=2)),
-        "_state": None,
-        "_w2_state": None,
-        "_released": False,
-        "_unmineable": None,
-        "_local_ids": None,
-        "_local_ids_source": None,
-        "_lps_id_map": None,
-        "_lps_id_maps": [],
-        "_lps_row_words": None,
-        "_fuses_swiglu": True,
-        "block_quant": True,
-        "weight_block_size": [128, 128],
-        "weight_scale_refine": None,
-        "moe_block_shape": [128, 128],
-        "weight_scale_name": "weight_scale_inv",
-        "quant_config": SimpleNamespace(activation_scheme="dynamic"),
-    }
-    fields.update(overrides)
-    for name, value in fields.items():
-        setattr(method, name, value)
-    return method
-
-
-def _bare_method(monkeypatch, *, capability=(10, 0), mineable_shape=True, **overrides):
-    """:func:`new_method` on a patched device capability."""
-    from vllm_miner import fp8_moe, lps
-
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: capability)
-    monkeypatch.setattr(fp8_moe, "can_mine_layer", lambda *_args: mineable_shape)
-    # The LPS warm-up's id-map registry (lps.set_id_map) keys real layer states.
-    monkeypatch.setattr(lps, "set_id_map", lambda *_args: None)
-    return new_method(**overrides)
-
-
-def _layer(**fields):
-    layer = SimpleNamespace(_expert_map=None, apply_router_weight_on_input=False)
-    for name, value in fields.items():
-        setattr(layer, name, value)
-    return layer
-
-
-def test_sm100_128x128_dynamic_block_fp8_is_admitted(monkeypatch):
-    assert _bare_method(monkeypatch)._static_unsupported_reason() is None
-
-
-@pytest.mark.parametrize(
-    ("capability", "overrides", "reason"),
-    [
-        ((9, 0), {}, "block-FP8 down-proj on sm90 (SM100 only)"),
-        ((12, 0), {}, "block-FP8 down-proj on sm120 (SM100 only)"),
-        ((10, 0), {"weight_block_size": [64, 128]}, "weight block size [64, 128]"),
-        ((10, 0), {"block_quant": False, "weight_block_size": None}, "weight block size None"),
-        (
-            (10, 0),
-            {"weight_scale_refine": (2, 1), "moe_block_shape": [64, 128]},
-            "block scales refined to [64, 128]",
-        ),
-        (
-            (10, 0),
-            {"quant_config": SimpleNamespace(activation_scheme="static")},
-            "static activation scales",
-        ),
-        ((10, 0), {"mineable_shape": False}, "shape (experts="),
-    ],
-    ids=["sm90", "sm120", "block-64", "per-tensor", "refined", "static-act", "shape"],
+from _moe_layers import (
+    MOE_PREFIX,
+    bare_method,
+    drop_moe_layer,
+    make_moe_layer,
+    moe_reference,
+    open_moe_weights,
+    sm100,
 )
-def test_out_of_scope_block_fp8_layers_are_declined(monkeypatch, capability, overrides, reason):
-    method = _bare_method(monkeypatch, capability=capability, **overrides)
-    assert method._static_unsupported_reason().startswith(reason)
-
-
-def test_load_time_declines_keep_the_delegate(monkeypatch):
-    from vllm_miner import fp8_moe
-
-    method = _bare_method(monkeypatch, _unmineable="no modular block-FP8 backend")
-    assert method._checkpoint_experts(_layer()) is None
-    method = _bare_method(monkeypatch)
-    monkeypatch.setattr(fp8_moe, "is_weights_pre_processed", lambda: True)
-    assert method._checkpoint_experts(_layer()) is None
-
-
-def test_reload_over_a_mined_state_raises(monkeypatch):
-    """The pinned job evicted the planes the state was built from: a reload cannot refresh
-    them in place, so it must not leave the previous checkpoint serving."""
-    method = _bare_method(monkeypatch, _state=object())
-    with pytest.raises(RuntimeError, match="reloaded weights over a mined FP8 MoE state"):
-        method._checkpoint_experts(_layer())
-
-
-def test_expert_map_sends_other_ranks_and_graph_padding_to_the_dropped_id(monkeypatch):
-    """Other ranks' experts (-1 in the map) and a -1 router id (CUDA-graph padding) both
-    become the dropped-route id, never the last expert."""
-    method = _bare_method(monkeypatch, _state=SimpleNamespace(experts=2, weight=torch.empty(0)))
-    expert_map = torch.tensor([-1, 0, -1, 1], dtype=torch.int32)
-    method._map_local_ids(_layer(_expert_map=expert_map))
-    topk_ids = torch.tensor([[1, 3], [-1, 0], [3, -1]])
-    assert method._to_local(topk_ids).tolist() == [[0, 1], [2, 2], [1, 2]]
-    # The captured LPS launch routes through the same map, as int32.
-    assert method._lps_id_map.dtype == torch.int32
-    assert method._lps_id_map.tolist() == method._local_ids.tolist()
-
-
-def test_a_replaced_expert_map_rebuilds_the_ids_outside_a_capture_only(monkeypatch):
-    method = _bare_method(monkeypatch, _state=SimpleNamespace(experts=2, weight=torch.empty(0)))
-    layer = _layer(_expert_map=torch.tensor([0, 1, -1, -1], dtype=torch.int32))
-    method._map_local_ids(layer)
-    assert method._local_ids_current(layer)
-    layer._expert_map = torch.tensor([-1, -1, 0, 1], dtype=torch.int32)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert not method._local_ids_current(layer)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    assert method._local_ids_current(layer)
-    assert method._local_ids.tolist() == [2, 2, 0, 1, 2]
-
-
-@pytest.mark.parametrize(
-    ("m", "sizes"),
-    [
-        (1, [1]),
-        (32768, [32768]),
-        (32769, [16385, 16384]),
-        (70000, [23334, 23334, 23332]),
-    ],
-)
-def test_the_unmined_serve_spans_at_most_the_largest_graph_bucket(m, sizes):
-    """One span up to 32768 rows (the GLM-5.3 topology's 8 x 4096); past it near-equal spans,
-    so no serve allocates a workspace wider than the largest bucket's."""
-    from vllm_miner.fp8_moe import _serve_spans
-
-    spans = _serve_spans(m)
-    assert [s.stop - s.start for s in spans] == sizes
-    assert spans[0].start == 0 and spans[-1].stop == m
-    assert all(a.stop == b.start for a, b in zip(spans, spans[1:], strict=False))
-
-
-@pytest.mark.parametrize(
-    ("gathered", "sequence_parallel", "dropped"),
-    [
-        (300, False, True),
-        (512, False, True),
-        (256, False, False),
-        (513, False, False),
-        (300, True, False),
-    ],
-)
-def test_padding_rows_route_nowhere_on_the_512_row_lps_route(
-    monkeypatch, gathered, sequence_parallel, dropped
-):
-    """vLLM's padding rows (get_moe_padding_mask) route nowhere when the captured LPS launch
-    takes the 512-row route; on the 256-row route, past it, or under sequence parallelism
-    (the mask does not index the rows), the ids are unchanged."""
-    from vllm.model_executor.layers.fused_moe.router import base_router
-    from vllm_miner.fp8_moe import _drop_padding_routes
-
-    ids = torch.arange(24, dtype=torch.int32).view(6, 4)
-    padding = torch.tensor([False, False, False, False, True, True])
-    monkeypatch.setattr(base_router, "get_moe_padding_mask", lambda n: padding[:n])
-    out = _drop_padding_routes(ids, gathered, sequence_parallel)
-    if dropped:
-        assert torch.equal(out[:4], ids[:4]) and bool((out[4:] == -1).all())
-    else:
-        assert out is ids
-    monkeypatch.setattr(base_router, "get_moe_padding_mask", lambda n: None)
-    assert _drop_padding_routes(ids, 300, False) is ids
-
-
-def _release_layer() -> SimpleNamespace:
-    def param(*shape):
-        return torch.nn.Parameter(torch.ones(*shape), requires_grad=False)
-
-    return _layer(
-        w13_weight=param(4, 256, 512),
-        w13_weight_scale_inv=param(4, 2, 4),
-        w2_weight=param(4, 512, 128),
-        w2_weight_scale_inv=param(4, 4, 1),
-    )
-
-
-@pytest.mark.parametrize(
-    ("use_ep", "states", "published", "group_ok", "votes", "released"),
-    [
-        (True, True, True, True, [(True,)], True),
-        (True, True, True, False, [(True,)], False),
-        (True, True, False, True, [(False,)], False),
-        (True, False, True, True, [(False,)], False),
-        (False, True, True, True, [], True),
-    ],
-    ids=["group-ready", "peer-failed", "publish-failed", "no-state", "no-ep"],
-)
-def test_the_group_releases_the_delegate_only_when_every_rank_published(
-    monkeypatch, use_ep, states, published, group_ok, votes, released
-):
-    """Each rank prepares and publishes both states' B' at load, then the EP group
-    votes once on releasing the delegate (a rank without states still votes), so
-    the group never splits between the B' serve and the delegate's dispatch.
-    Without expert parallelism there is no vote."""
-    from vllm_miner import dispatch_pack, fp8_moe, job_prep, vllm_pearl_config
-
-    cast, staged, prepared, publishes = [], [], [], []
-
-    def vote(flags):
-        cast.append(flags)
-        return tuple(flag and group_ok for flag in flags)
-
-    w13, w2 = (
-        SimpleNamespace(name=name, k=512, weight=torch.empty(0)) if states else None
-        for name in ("w13", "w2")
-    )
-    monkeypatch.setattr(vllm_pearl_config, "_publish_at_load", lambda s: prepared.append(s.name))
-    monkeypatch.setattr(
-        job_prep,
-        "publish_serving_weights",
-        lambda s: publishes.append(s.name) or published or s is not w2,
-    )
-    monkeypatch.setattr(fp8_moe, "_ep_all_true", vote)
-    monkeypatch.setattr(fp8_moe, "get_ep_group", lambda: SimpleNamespace(world_size=2))
-    monkeypatch.setattr(fp8_moe, "cuda_device_index", lambda _device: 0)
-    monkeypatch.setattr(dispatch_pack, "warm", lambda *args: staged.append(("warm", args)))
-    monkeypatch.setattr(
-        dispatch_pack, "allocate_staging", lambda *args: staged.append(("stage", args[1:]))
-    )
-    moe = _moe_config(moe_parallel_config=_parallel(use_ep=use_ep, dp_size=2))
-    method = _bare_method(monkeypatch, moe=moe, _state=w13, _w2_state=w2)
-    method.moe_kernel = object()
-    layer = _release_layer()
-    method._release_delegate(layer, method._publish_at_load())
-    assert prepared == publishes == (["w13", "w2"] if states else [])
-    assert cast == votes
-    assert method._released is released
-    assert (method.moe_kernel is None) is released
-    for name in ("w13_weight", "w13_weight_scale_inv", "w2_weight", "w2_weight_scale_inv"):
-        assert (getattr(layer, name).numel() == 0) is released, name
-    if use_ep:
-        assert staged == ([("warm", (512, 8, 0)), ("stage", (512, 8, 2))] if released else [])
-
-
-@pytest.mark.parametrize(
-    "mineable,job", [(True, None), (False, "job")], ids=["no-job", "unmineable"]
-)
-def test_cpu_b_prepares_only_a_mineable_state_under_a_load_time_job(monkeypatch, mineable, job):
-    """Load-time CPU B preparation needs a load-time job and a layer that can mine."""
-    from vllm_miner import job_prep, vllm_pearl_config
-
-    prepared = []
-    monkeypatch.setattr(job_prep, "load_time_job", lambda: job)
-    monkeypatch.setattr(job_prep, "publish_at_load", lambda *args: prepared.append(args))
-    state = SimpleNamespace(mineable=mineable, layer_name=_PREFIX)
-    vllm_pearl_config._publish_at_load(state)
-    assert prepared == []
-
-
-def test_an_unreleased_layer_serves_the_delegate(monkeypatch):
-    from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
-
-    method = _bare_method(monkeypatch)
-    served = []
-    monkeypatch.setattr(Fp8MoEMethod, "apply", lambda self, *args: served.append(args) or "fp8")
-    assert method.apply(_layer(), "x", "w", "ids", None, None) == "fp8"
-    assert len(served) == 1
-
-
-# --------------------------------------------------------------------------- #
-# GPU: the unmined B' serve of real states
-# --------------------------------------------------------------------------- #
 
 _EXPERTS, _TOP_K, _H, _I = 32, 8, 2048, 2048
 
-
-def _sm100() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    from pearl_gemm._utils._arch import Arch, arch_of
-
-    return arch_of(torch.device("cuda")) is Arch.SM100
-
-
-gpu = pytest.mark.skipif(not _sm100(), reason="the B2' down serve is SM100-only")
+gpu = pytest.mark.skipif(not sm100(), reason="the B2' down serve is SM100-only")
 
 
 @pytest.fixture(scope="module")
 def served_layer():
     """A fused-SwiGLU layer's gate/up and B2' states on GPU, B' published for a job, as
     ``PearlFp8MoEMethod`` installs them; and the opened checkpoint-order weights."""
-    from miner_base.prequant import PrequantMatrix
-    from pearl_gemm.grouped_mixed_gemm import interleave_gate_up
-    from test_runtime_gpu import _job
     from vllm_miner import w2_lps
-    from vllm_miner.job_prep import prepare_layer
-    from vllm_miner.state import create_layer_state, register_state, unregister_state
 
-    torch.manual_seed(11)
-    w13 = (torch.randn(_EXPERTS * 2 * _I, _H, dtype=torch.bfloat16) * 1.5).cuda()
-    w2 = (torch.randn(_EXPERTS * _H, _I, dtype=torch.bfloat16) * 1.5).cuda()
-    common = {"experts": _EXPERTS, "top_k": _TOP_K, "serve_from_published_weights": True}
-    up = create_layer_state(_PREFIX, w13, swiglu=True, global_experts=4 * _EXPERTS, **common)
-    down = create_layer_state(w2_lps.down_name(_PREFIX), w2, global_experts=4 * _EXPERTS, **common)
-    for state in (up, down):
-        register_state(state)
-        assert prepare_layer(state, _job()) is not None
-    w2_lps.link(up, down)
-    # The committed gate/up rows are interleaved: undo the permutation for the reference.
-    order = interleave_gate_up(torch.arange(2 * _I).view(1, 2 * _I, 1)).view(-1)
-    opened = PrequantMatrix(up.weight_cpu, up.weight_scale_cpu).open().float()
-    opened = opened.view(_EXPERTS, 2 * _I, _H)[:, order.argsort()]
-    opened_w2 = PrequantMatrix(down.weight_cpu, down.weight_scale_cpu).open().float()
-    yield up, down, opened, opened_w2.view(_EXPERTS, _H, _I)
-    for state in (up, down):
-        unregister_state(state)
+    up, down = make_moe_layer(
+        MOE_PREFIX,
+        seed=11,
+        experts=_EXPERTS,
+        hidden=_H,
+        inter=_I,
+        swiglu=True,
+        global_experts=4 * _EXPERTS,
+    )
+    yield (up, down, *open_moe_weights(up, down, swiglu=True))
+    drop_moe_layer(up, down)
     w2_lps.reset()
 
 
@@ -365,23 +73,6 @@ def _fp8_rows(rows: torch.Tensor) -> torch.Tensor:
     return (rows / scale).to(torch.float8_e4m3fn).float() * scale
 
 
-def _reference(w13, w2, x, ids, weights, *, fp8: bool = False) -> torch.Tensor:
-    """The opened weights' MoE of this rank's routes; ``fp8``: with every GEMM operand through
-    per-row FP8, as a stock per-token FP8 MoE serves it."""
-    quant = _fp8_rows if fp8 else (lambda rows: rows)
-    out = torch.zeros(x.shape[0], _H, device="cuda")
-    x = quant(x.float())
-    for expert in range(_EXPERTS):
-        token, slot = (ids == expert).nonzero(as_tuple=True)
-        if token.numel() == 0:
-            continue
-        gate_up = x[token] @ quant(w13[expert].cuda()).T
-        hidden = quant(torch.nn.functional.silu(gate_up[:, :_I]) * gate_up[:, _I:])
-        down = hidden @ quant(w2[expert].cuda()).T
-        out.index_add_(0, token, weights[token, slot, None] * down)
-    return out
-
-
 @gpu
 @pytest.mark.parametrize("tokens", [1, 64, 512, 4096])
 def test_the_unmined_serve_is_the_opened_weights_moe(served_layer, tokens):
@@ -391,8 +82,9 @@ def test_the_unmined_serve_is_the_opened_weights_moe(served_layer, tokens):
     up, down, w13, w2 = served_layer
     x, ids, weights = _routed(tokens, tokens, dropped=0.1)
     out = _serve(up, down, x, ids, weights)
-    exact = _reference(w13, w2, x, ids, weights)
-    stock = _reference(w13, w2, x, ids, weights, fp8=True)
+    exact = moe_reference(w13, w2, x, ids, weights)
+    # A stock per-token FP8 MoE: every GEMM operand through per-row FP8.
+    stock = moe_reference(w13, w2, x, ids, weights, quant=_fp8_rows)
     assert out.shape == (tokens, _H) and out.dtype == torch.bfloat16
     served_err = (out.float() - exact).norm() / exact.norm()
     stock_err = (stock - exact).norm() / exact.norm()
@@ -469,7 +161,7 @@ def test_the_served_bf16_is_the_delegate_weight(monkeypatch):
     scale = torch.rand(2, 2, 3, device="cuda") * 1e-2 + 1e-3
     kept = data.clone(), scale.clone()
     for ue8m0 in (False, True):
-        method = _bare_method(monkeypatch)
+        method = bare_method(monkeypatch)
         monkeypatch.setattr(method, "_uses_ue8m0_weight_requant", lambda u=ue8m0: u)
         out = method._served_bf16(data, scale)
         want_data, want_scale = data.flatten(0, 1).clone(), scale.flatten(0, 1).clone()
@@ -478,3 +170,130 @@ def test_the_served_bf16_is_the_delegate_weight(monkeypatch):
         assert torch.equal(out, BlockFp8Rows(want_data, want_scale, 128, 128)[0:512])
         assert torch.equal(data.view(torch.uint8), kept[0].view(torch.uint8))
         assert torch.equal(scale, kept[1])
+
+
+# --------------------------------------------------------------------------- #
+# w2_lps.quantize_down_rows: the serve's B2' operands
+# --------------------------------------------------------------------------- #
+
+_R = 32  # down rows' ``R``
+
+
+def _operands(slots: int):
+    return (
+        torch.full((slots, _I), 7, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn),
+        torch.full((slots, 2 * _R), 3.0, dtype=torch.bfloat16, device="cuda"),
+        torch.full((slots,), 5.0, dtype=torch.bfloat16, device="cuda"),
+    )
+
+
+class TestQuantizeDownRows:
+    pytestmark = [
+        pytest.mark.gpu,
+        pytest.mark.moe,
+        pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
+    ]
+
+    @pytest.mark.parametrize(("slots", "routed"), [(1024, 1024), (2048, 1500), (4096, 63)])
+    def test_blocked_peel_writes_the_row_peels_codes_and_scales(self, slots, routed):
+        """Codes and ``alpha`` are the per-row kernel's bytes; the peel is the
+        same exact e4m3 products summed in another fp32 order (within one bf16
+        ulp); rows at or past the routed count are not written."""
+        from vllm_miner.w2_lps import quantize_down_rows
+
+        torch.manual_seed(slots + routed)
+        f2 = (torch.randn(_R, _I, device="cuda") * 8).to(torch.float8_e4m3fn)
+        x = (torch.randn(slots, _I, device="cuda") * 2).to(torch.bfloat16)
+        end = torch.tensor([routed], dtype=torch.int32, device="cuda")
+        rows, blocked = _operands(slots), _operands(slots)
+        quantize_down_rows(x, end, f2, rows)
+        quantize_down_rows(x, end, f2, blocked, block_peel=True)
+        assert torch.equal(blocked[0].view(torch.uint8), rows[0].view(torch.uint8))
+        assert torch.equal(blocked[2], rows[2])
+        got, want = blocked[1][:routed].float(), rows[1][:routed].float()
+        assert torch.equal(got[:, :_R], want[:, :_R])
+        # Both sum the same exact products in fp32: apart from one bf16 ulp of the
+        # larger magnitude, they differ by fp32 accumulation over sum |a_k f_k|.
+        _, exponent = torch.frexp(torch.maximum(got[:, _R:].abs(), want[:, _R:].abs()))
+        ulp = torch.ldexp(torch.ones_like(got[:, _R:]), exponent - 8)
+        magnitude = rows[0][:routed].float().abs() @ f2.float().abs().T
+        assert ((got[:, _R:] - want[:, _R:]).abs() <= ulp + magnitude * 2.0**-20).all()
+        for out, fresh in zip(blocked, _operands(slots), strict=True):
+            assert torch.equal(out[routed:].view(torch.uint8), fresh[routed:].view(torch.uint8))
+
+    @pytest.mark.parametrize("block_peel", [False, True], ids=["row-peel", "blocked-peel"])
+    @pytest.mark.parametrize(("slots", "routed"), [(1024, 1024), (4096, 2900)])
+    def test_group_scaled_fp8_rows_are_their_bf16_rows(self, slots, routed, block_peel):
+        """FP8 SwiGLU codes with 1x128 FP32 group scales (``x_scale``) give the
+        bytes their dequantized bf16 rows give: codes, peel and ``alpha``, rows
+        past the routed count unwritten."""
+        from vllm_miner.w2_lps import quantize_down_rows
+
+        torch.manual_seed(slots + routed)
+        f2 = (torch.randn(_R, _I, device="cuda") * 8).to(torch.float8_e4m3fn)
+        codes = (torch.randn(slots, _I, device="cuda") * 100).to(torch.float8_e4m3fn)
+        scales = torch.rand(slots, _I // 128, device="cuda") * 1e-2 + 1e-4
+        bf16 = (codes.float() * scales.repeat_interleave(128, dim=1)).to(torch.bfloat16)
+        end = torch.tensor([routed], dtype=torch.int32, device="cuda")
+        want, got = _operands(slots), _operands(slots)
+        quantize_down_rows(bf16, end, f2, want, block_peel=block_peel)
+        quantize_down_rows(codes, end, f2, got, block_peel=block_peel, x_scale=scales)
+        for g, w in zip(got, want, strict=True):
+            assert torch.equal(g.view(torch.uint8), w.view(torch.uint8))
+        for out, fresh in zip(got, _operands(slots), strict=True):
+            assert torch.equal(out[routed:].view(torch.uint8), fresh[routed:].view(torch.uint8))
+
+    def test_misshaped_group_scales_are_refused(self):
+        from vllm_miner.w2_lps import quantize_down_rows
+
+        codes = torch.zeros(64, _I, device="cuda").to(torch.float8_e4m3fn)
+        f2 = torch.zeros(_R, _I, device="cuda").to(torch.float8_e4m3fn)
+        end = torch.tensor([64], dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="group scales"):
+            quantize_down_rows(
+                codes, end, f2, _operands(64), x_scale=torch.ones(64, 3, device="cuda")
+            )
+
+    @pytest.mark.skipif(
+        not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+        reason="the CuTe down rows are SM100-only",
+    )
+    def test_cute_and_triton_down_rows_share_alpha_at_every_bf16_amax(self):
+        """The captured launch's CuTe down rows and the serve's Triton rows give
+        the same codes and ``alpha`` for a row of every non-negative finite bf16
+        amax (``silu(88) * u`` is ``88 u`` in fp32: the row's amax spans the bf16
+        grid through ``u``)."""
+        pytest.importorskip("vllm._custom_ops")
+        from pearl_gemm.down_rows import down_rows
+        from vllm_miner.w2_lps import quantize_down_rows
+
+        u = (
+            torch.arange(1 << 15, dtype=torch.int32, device="cuda")
+            .to(torch.int16)
+            .view(torch.bfloat16)
+        )
+        u = u[u.isfinite()]
+        u = torch.cat([u, u[: (-u.numel()) % 128]])
+        rows = u.numel()
+        gate_up = torch.zeros(rows, 2 * _I, dtype=torch.bfloat16, device="cuda")
+        gate_up[:, 0] = 88.0
+        gate_up[:, _I] = u
+        hidden = torch.empty(rows, _I, dtype=torch.bfloat16, device="cuda")
+        torch.ops._C.silu_and_mul(hidden, gate_up)
+        end = torch.tensor([rows], dtype=torch.int32, device="cuda")
+        f2 = torch.zeros(_R, _I, device="cuda").to(torch.float8_e4m3fn)
+        want = _operands(rows)
+        quantize_down_rows(hidden, end, f2, want)
+        got = _operands(rows)
+        down_rows(
+            gate_up,
+            end,
+            torch.arange(rows, dtype=torch.int32, device="cuda"),
+            None,
+            (got[0], None, got[2]),
+            interleave=0,
+            pdl=False,
+        )
+        assert torch.equal(got[0].view(torch.uint8), want[0].view(torch.uint8))
+        differ = (got[2].view(torch.int16) != want[2].view(torch.int16)).nonzero().flatten()
+        assert not differ.numel(), (differ.numel(), hidden[differ[:4], 0].tolist())

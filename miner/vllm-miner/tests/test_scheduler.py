@@ -18,10 +18,7 @@ BLOCK = 16
 BUDGET = 128
 
 
-@pytest.fixture(autouse=True)
-def async_manager():
-    """The scheduler never touches the mining runtime (overrides the conftest GPU fixture)."""
-    yield None
+pytestmark = pytest.mark.no_runtime
 
 
 @pytest.fixture(scope="module")

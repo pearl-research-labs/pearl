@@ -10,13 +10,12 @@ import threading
 from concurrent.futures import Future
 from pathlib import Path
 
-import pearl_mining
 import pytest
 import torch
+from _mining_jobs import MAX_TARGET, always_win_job, mining_job
 from miner_base.commitment import commit_planes
 from miner_base.prequant import PrequantMatrix
 from miner_base.protocol import noise_seed_b
-from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob
 from pearl_gemm import pack_noise_factor, supports_lottery_family
 from pearl_mining import IncompleteBlockHeader as BlockHeader
@@ -43,7 +42,6 @@ pytestmark = pytest.mark.gpu
 _M_BUCKET = 256
 _N, _K = 256, 2048
 _TALL_K = 16384  # GLM-5.2 o_proj: high k
-_MAX_256 = (1 << 256) - 1
 
 # Both mineable shapes commit the preferred 4x64 tile (4x128 is now only the
 # n-omitted back-compat commitment, never used by the runtime). The o_proj entry
@@ -56,39 +54,6 @@ _MINED_SHAPES = {
 }
 _MINED_SHAPE_PARAMS = list(_MINED_SHAPES.values())
 _MINED_SHAPE_IDS = list(_MINED_SHAPES)
-
-
-# The parent every test job extends; miners key B by its complete header.
-_PARENT = pearl_mining.BlockHeader.from_bytes(
-    BlockHeader(
-        version=1,
-        prev_block=b"\x10" * 32,
-        merkle_root=b"\x33" * 32,
-        timestamp=1_699_999_000,
-        nbits=0x1D3FFFFF,
-    ).to_bytes()
-    + b"\x44" * 32
-)
-
-
-def _header() -> BlockHeader:
-    return BlockHeader(
-        version=1,
-        prev_block=bytes(_PARENT.block_hash()),
-        merkle_root=b"\x22" * 32,
-        timestamp=1_700_000_000,
-        nbits=0x1D3FFFFF,
-    )
-
-
-def _job(target: int = 1) -> MiningJob:
-    # target=1: winning is effectively impossible, keeping runs deterministic.
-    return MiningJob(
-        incomplete_header_bytes=bytes(_header().to_bytes()),
-        target=target,
-        cert_version=CertificateVersion.PLAIN_FP8,
-        ancestor_headers=[bytes(_PARENT.to_bytes())],
-    )
 
 
 def _wait_for_polled_job(async_manager, monkeypatch, job: MiningJob, *, no_gateway: bool) -> None:
@@ -245,7 +210,7 @@ def test_prepare_layer_matches_pinned_commitment_chain(layer_state):
     ``pB`` and so into noise seedB -- so the expected seed must pass the layer's
     ``n``."""
     n, k = layer_state.n, layer_state.k
-    job = _job()
+    job = mining_job()
     ctx = prepare_layer(layer_state, job)
 
     key_a, key_b = commitment_keys_for(job)
@@ -305,7 +270,7 @@ def test_prepare_dispatches_gpu_b_chain(layer_state, monkeypatch):
             observed(kernel_name, getattr(pearl_gemm, kernel_name)),
         )
 
-    ctx = prepare_layer(layer_state, _job())
+    ctx = prepare_layer(layer_state, mining_job())
     torch.cuda.synchronize()
 
     assert ctx is not None
@@ -332,19 +297,19 @@ def test_prepare_fails_closed_on_gpu_b_failure(layer_state, monkeypatch):
     monkeypatch.setattr(pearl_gemm, "noise_lines", fail_after_partial_gpu_chain)
 
     with pytest.raises(RuntimeError, match="synthetic GPU B-preparation failure"):
-        prepare_layer(layer_state, _job())
+        prepare_layer(layer_state, mining_job())
 
     assert noise_launches == 1
     assert layer_state.job_ctx is None
 
 
 def test_prepare_republishes_on_new_job(layer_state):
-    first = prepare_layer(layer_state, _job())
-    second = prepare_layer(layer_state, _job(target=7))
+    first = prepare_layer(layer_state, mining_job())
+    second = prepare_layer(layer_state, mining_job(target=7))
     assert (second.key_a, second.key_b) == (first.key_a, first.key_b)  # same header, same keys
     assert second.seed_b == first.seed_b
     assert bytes(layer_state.buffers.threshold_dev.cpu().numpy()) == threshold_bytes_for(
-        _job(target=7), _K, _N, device=layer_state.committed_device
+        mining_job(target=7), _K, _N, device=layer_state.committed_device
     )
     assert layer_state.job_ctx is second
 
@@ -354,7 +319,7 @@ def test_wake_tracks_the_registered_states_cuda_storage(layer_state):
     state and its buffers, and none of its host planes."""
     from vllm_miner.lifecycle import _state_pointers
 
-    prepare_layer(layer_state, _job())
+    prepare_layer(layer_state, mining_job())
     pointers = {
         name: ptr for (lid, name), ptr in _state_pointers().items() if lid == layer_state.layer_id
     }
@@ -370,7 +335,7 @@ def test_wake_tracks_the_registered_states_cuda_storage(layer_state):
 def test_mine_launch_credits_protocol_hashes(layer_state, async_manager, monkeypatch):
     from vllm_miner.pipeline import mine_launch
 
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     ctx = prepare_layer(layer_state, job)
     before = async_manager._inner_hash_counter
@@ -390,7 +355,7 @@ def test_failed_completion_record_fences_real_launch_before_fallback(
     from vllm_miner import linear_op
     from vllm_miner.capture import wait_for_mining_producers_idle
 
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     prepare_layer(layer_state, job)
     x = torch.randn(16, _K, dtype=torch.bfloat16, device="cuda")
@@ -427,7 +392,7 @@ def test_failed_completion_record_fences_real_launch_before_fallback(
 def test_failed_warmup_quiesces_before_publishing_failure(layer_state, async_manager, monkeypatch):
     import vllm_miner.pipeline as pipeline
 
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     prepare_layer(layer_state, job)
     launch_stages = pipeline._launch_stages
@@ -459,7 +424,7 @@ def test_mine_launch_reuses_and_rearms_the_persistent_hit_signal(
     import vllm_miner.pipeline as pipeline
     from vllm_miner.winners import WinnerCheckCallback
 
-    job = _job(target=_MAX_256)
+    job = mining_job(target=MAX_TARGET)
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     ctx = prepare_layer(layer_state, job)
     signal = pipeline.hit_signal_for(layer_state.weight.device)
@@ -515,7 +480,7 @@ def test_real_winner_is_detected_and_reports_committed_tile(
     import vllm_miner.pipeline as pipeline
     from vllm_miner.winners import WinnerCheckCallback
 
-    job = _job(target=_MAX_256)
+    job = mining_job(target=MAX_TARGET)
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     ctx = prepare_layer(layer_state, job)
 
@@ -555,7 +520,7 @@ def test_decode_bucket_routes_to_the_64_row_tile_and_wins(layer_state, async_man
     assert (gemm.tile_m, gemm.tile_n) == (64, 64)
     assert (gemm.ltile_rows, gemm.ltile_cols) == (4, 64)
 
-    job = _job(target=_MAX_256)
+    job = mining_job(target=MAX_TARGET)
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     ctx = prepare_layer(layer_state, job)
 
@@ -601,7 +566,7 @@ def test_decode_bucket_on_a_tall_tile_layer_mines_through_saved_records(
     assert (gemm.ltile_rows, gemm.ltile_cols) == (16, 32)
     assert gemm.tile_m != 64
 
-    job = _job(target=_MAX_256)
+    job = mining_job(target=MAX_TARGET)
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     ctx = prepare_layer(layer_state, job)
 
@@ -629,7 +594,7 @@ def test_a_failed_activation_build_does_not_retire_a_lease(layer_state, async_ma
     of those would silently disable mining for the whole process."""
     from vllm_miner.pipeline import WINNER_LEASES, mine_launch
 
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     ctx = prepare_layer(layer_state, job)
     held_before = WINNER_LEASES.held()
@@ -648,7 +613,7 @@ def test_mined_forward_approximates_fallback(layer_state, async_manager, monkeyp
     from vllm_miner.pipeline import run_mining_forward
     from vllm_miner.state import fp8_fallback_gemm
 
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     ctx = prepare_layer(layer_state, job)
     torch.manual_seed(11)
@@ -692,7 +657,7 @@ def test_real_winner_submission_does_not_consume_launch_capacity(
     monkeypatch.setattr(WINNER_LEASES, "release", observed_lease_release)
     monkeypatch.setattr(async_manager, "_submit_block", blocked_submission)
     async_manager._conf = async_manager._conf.model_copy(update={"submission_inflight_limit": 1})
-    job = _job(target=_MAX_256)
+    job = mining_job(target=MAX_TARGET)
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     ctx = prepare_layer(layer_state, job)
     held_before = WINNER_LEASES.held()
@@ -731,8 +696,8 @@ def test_launch_reprepares_a_stale_context_for_the_live_job(
     launch path before mining, so the launch mines the live job."""
     from vllm_miner.linear_op import _try_mine
 
-    stale = prepare_layer(layer_state, _job(target=3))
-    live = _job(target=7)
+    stale = prepare_layer(layer_state, mining_job(target=3))
+    live = mining_job(target=7)
     _wait_for_polled_job(async_manager, monkeypatch, live, no_gateway=True)
     x = torch.randn(_M_BUCKET, _K, dtype=torch.bfloat16, device="cuda")
     assert _try_mine(layer_state, x, None) is not None
@@ -771,24 +736,6 @@ def moe_layer_state(mined_settings):
     from vllm_miner import pipeline
 
     pipeline._HIT_SIGNALS.pop(state.weight.device.index or 0, None)
-
-
-def _always_win_job() -> MiningJob:
-    """A job whose every lottery tile wins and whose header nbits admit the
-    resulting jackpot, so its proofs verify and submit."""
-    header = BlockHeader(
-        version=1,
-        prev_block=bytes(_PARENT.block_hash()),
-        merkle_root=b"\x22" * 32,
-        timestamp=1_700_000_000,
-        nbits=0x207FFFFF,
-    )
-    return MiningJob(
-        incomplete_header_bytes=bytes(header.to_bytes()),
-        target=_MAX_256,
-        cert_version=CertificateVersion.PLAIN_FP8,
-        ancestor_headers=[bytes(_PARENT.to_bytes())],
-    )
 
 
 def _moe_topk_ids(m_tokens: int) -> torch.Tensor:
@@ -830,11 +777,11 @@ def test_moe_layer_state_commits_the_stacked_weight_without_dense_fallback(moe_l
         _N_E,
     )
     assert state.w_fp8 is None and state.w_fp8_scale is None
-    ctx = prepare_layer(state, _job())
+    ctx = prepare_layer(state, mining_job())
     assert ctx.config.experts == _EXPERTS
     assert ctx.config.p_b(state.n)[-2:] == _EXPERTS.to_bytes(2, "little")
     assert bytes(state.buffers.threshold_dev.cpu().numpy()) == threshold_bytes_for(
-        _job(), _K, _N_E, device=state.committed_device
+        mining_job(), _K, _N_E, device=state.committed_device
     )
 
 
@@ -856,7 +803,7 @@ def test_moe_mined_forward_approximates_each_experts_gemm(
     from vllm_miner.pipeline import run_mining_moe_forward
 
     state = moe_layer_state
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     ctx = prepare_layer(state, job)
     m_tokens = 48
@@ -954,7 +901,7 @@ def test_moe_tail_runs_inside_the_launch_and_holds_drain(
     from vllm_miner.linear_op import try_mine_moe
 
     state = moe_layer_state
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     prepare_layer(state, job)
     x = torch.randn(16, _K, dtype=torch.bfloat16, device="cuda")
@@ -1004,7 +951,7 @@ def test_moe_tail_oom_declines_the_forward_and_opens_the_cooldown(
     from vllm_miner.linear_op import try_mine_moe
 
     state = moe_layer_state
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     prepare_layer(state, job)
     x = torch.randn(16, _K, dtype=torch.bfloat16, device="cuda")
@@ -1031,7 +978,7 @@ def test_moe_forward_declines_a_malformed_router_table(moe_layer_state, async_ma
     from vllm_miner.linear_op import try_mine_moe
 
     state = moe_layer_state
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     prepare_layer(state, job)
     x = torch.randn(16, _K, dtype=torch.bfloat16, device="cuda")
@@ -1089,7 +1036,7 @@ def test_moe_routing_is_enqueued_only_for_admitted_launches(
     from vllm_miner import moe
 
     state = moe_layer_state
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     ctx = prepare_layer(state, job)
     routed = []
@@ -1158,7 +1105,7 @@ def test_winner_check_consumes_only_its_own_launch_record(
 
     works = _capture_completions(pipeline, monkeypatch)
     submitted, done = _recording_submission(async_manager, monkeypatch)
-    job = _always_win_job()
+    job = always_win_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     dense_ctx = prepare_layer(layer_state, job)
     moe_ctx = prepare_layer(moe_layer_state, job)
@@ -1254,7 +1201,7 @@ def test_failed_continuation_after_publication_frees_the_latch(
     import vllm_miner.pipeline as pipeline
 
     submitted, done = _recording_submission(async_manager, monkeypatch)
-    job = _always_win_job()
+    job = always_win_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     dense_ctx = prepare_layer(layer_state, job)
     moe_ctx = prepare_layer(moe_layer_state, job)
@@ -1295,7 +1242,7 @@ def test_failed_continuation_discard_leaves_a_foreign_record_in_place(
 
     works = _capture_completions(pipeline, monkeypatch)
     submitted, done = _recording_submission(async_manager, monkeypatch)
-    job = _always_win_job()
+    job = always_win_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     dense_ctx = prepare_layer(layer_state, job)
     moe_ctx = prepare_layer(moe_layer_state, job)
@@ -1347,16 +1294,16 @@ def test_moe_real_winner_yields_a_verifiable_moe_proof(moe_layer_state, async_ma
         def submit_plain_proof(self, proof, _job):
             submitted.append(proof)
 
-    def submit_block(opening, mining_job):
+    def submit_block(opening, submitted_job):
         try:
             assert opening.moe is not None
             submitted.append(opening)
-            return submit_opened_block(opening, mining_job, RecordingClient()) is not None
+            return submit_opened_block(opening, submitted_job, RecordingClient()) is not None
         finally:
             done.set()
 
     monkeypatch.setattr(async_manager, "_submit_block", submit_block)
-    job = _always_win_job()
+    job = always_win_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     ctx = prepare_layer(state, job)
     m_tokens = 48
@@ -1405,7 +1352,7 @@ def unmined_state(mined_settings, graph_mode, async_manager, monkeypatch):
         serve_from_published_weights=True,
     )
     register_state(state)
-    job = _job()
+    job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     prepare_layer(state, job)
     yield state
@@ -1497,14 +1444,14 @@ def test_a_captured_mined_launch_credits_its_replays_and_its_hit_verifies(
         def submit_plain_proof(self, proof, _job):
             submitted.append(proof)
 
-    def submit_block(opening, mining_job):
+    def submit_block(opening, submitted_job):
         try:
-            return submit_opened_block(opening, mining_job, RecordingClient()) is not None
+            return submit_opened_block(opening, submitted_job, RecordingClient()) is not None
         finally:
             done.set()
 
     monkeypatch.setattr(async_manager, "_submit_block", submit_block)
-    job = _always_win_job()
+    job = always_win_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=False)
     prepare_layer(state, job)
     assert pipeline.warmup_layer_variants(state)
@@ -1531,7 +1478,7 @@ def test_a_captured_mined_launch_credits_its_replays_and_its_hit_verifies(
     exact = x.float() @ _opened_weight(state).T
     assert ((out.float() - exact).norm() / exact.norm()) < 5e-2
     assert pipeline.replay_manifest_credit(manifest, job) == credit
-    assert pipeline.replay_manifest_credit(manifest, _job()) == 0
+    assert pipeline.replay_manifest_credit(manifest, mining_job()) == 0
 
     graph_replay.add_replay_credit(credit, job)
     graph_replay.note_mined_replays()
@@ -1556,7 +1503,7 @@ def test_cpu_b_helper_slot_carries_every_upload(layer_state):
     from vllm_miner.b_prepare_cpu import prepare_b_cpu
     from vllm_miner.cpu_b import SLOT_TENSORS, ProcessPreparer
 
-    job = _job()
+    job = mining_job()
     device = layer_state.committed_device
     expected, _ = prepare_b_cpu(
         layer_state.weight_cpu, layer_state.weight_scale_cpu, job, device=device
@@ -1607,16 +1554,16 @@ def test_load_time_cpu_b_publishes_the_protocol_b_and_a_regenerated_win_verifies
         def submit_plain_proof(self, proof, _job):
             submitted.append(proof)
 
-    def submit_block(opening, mining_job):
+    def submit_block(opening, submitted_job):
         try:
             submitted.append(opening)
-            return submit_opened_block(opening, mining_job, RecordingClient()) is not None
+            return submit_opened_block(opening, submitted_job, RecordingClient()) is not None
         finally:
             done.set()
 
     try:
         assert state.weight_cpu is None
-        job = _always_win_job()
+        job = always_win_job()
         try:
             ctx = publish_at_load(state, job)
         finally:
@@ -1665,7 +1612,7 @@ def test_a_gpu_prepared_b_without_host_planes_retains_its_subtrees_at_publicatio
     state = create_layer_state("test.fallback.layer", weight.cuda(), plane_source=checkpoint_rows)
     assert state.weight_cpu is None
     reads.clear()
-    ctx = prepare_layer(state, _job())
+    ctx = prepare_layer(state, mining_job())
     assert ctx is not None and ctx.b_proof.codes is None
     assert isinstance(ctx.b_proof.retained, Future)
     opening = ctx.b_proof.opening()

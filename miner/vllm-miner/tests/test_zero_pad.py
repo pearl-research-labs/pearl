@@ -1,16 +1,26 @@
-"""Zero-plus-nonce LPS pad planes: the host commitment against the device's,
-and the record stager's ring."""
+"""Zero-plus-nonce LPS pad planes: the host commitment against the device's, and the record
+stager's ring (``zero_pad.ZeroPadStager``) on the host only: an empty ring makes the serving
+thread commit that step itself without discarding the worker's next steps, the staged records
+are the ones a direct commit gives (bit for bit), a job change still recommits and drops the
+ring, and the record worker restarts after a failure. CUDA events and copies are stood in for."""
 
+import collections
+import secrets
+import threading
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from vllm_miner import zero_pad
 
-pytestmark = [
-    pytest.mark.gpu,
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
-]
+
+def needs_cuda(test):
+    """The device tests' marks: ``gpu``, skipped without CUDA."""
+    test = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")(test)
+    return pytest.mark.gpu(test)
+
 
 _K = 6144
 _EXPERTS = 32
@@ -35,6 +45,7 @@ def _nonces(count: int) -> list[bytes]:
     return fixed + [bytes(rng.integers(0, 256, 8, dtype=np.uint8)) for _ in range(count)]
 
 
+@needs_cuda
 @pytest.mark.parametrize("t", [128, 256, 288, 512])
 def test_host_keys_and_stats_match_the_device_commit(t):
     """For every nonce, the host record (keys, ``HR || HO``, plane tails and
@@ -124,6 +135,7 @@ def test_host_keys_and_stats_match_the_device_commit(t):
     assert a_keys(comm.digest, seed_b, key_a, p_a, hrho).to_bytes() == record[0:96]
 
 
+@needs_cuda
 @pytest.mark.parametrize("t", [128, 256, 288])
 def test_constant_planes_are_the_bytes_pre_quant_writes(t):
     """The constant zero planes and every byte value's group encoding equal
@@ -155,6 +167,7 @@ def test_constant_planes_are_the_bytes_pre_quant_writes(t):
     assert bool((probe_scales[:, 1:].view(torch.int16) == zero_pad._ZERO_SCALE_BITS).all())
 
 
+@needs_cuda
 @pytest.mark.parametrize("row_words", [None, (_K + 128) // 4])
 def test_workspace_nbytes_is_what_it_allocates(row_words):
     """``ZeroPadWorkspace.nbytes`` (the LPS memory reserve's term) counts
@@ -183,6 +196,7 @@ def test_workspace_nbytes_is_what_it_allocates(row_words):
     assert sum(held.values()) == nbytes
 
 
+@needs_cuda
 def test_nonces_are_distinct_per_step_slot_and_rank():
     from vllm_miner import zero_pad
 
@@ -195,6 +209,7 @@ def test_nonces_are_distinct_per_step_slot_and_rank():
     assert len(first | second | third) == 3 * zero_pad.MAX_SLOTS
 
 
+@needs_cuda
 def test_batched_nonce_stats_match_the_fma_chain():
     """The pair-unit table reproduces the per-byte fp64-exact FMA chain and
     the pairwise fp32 sum for every byte pair and for random nonces."""
@@ -225,3 +240,199 @@ def test_batched_nonce_stats_match_the_fma_chain():
             want[0].view(np.int32),
             want[1].view(np.int32),
         ), nonces[i]
+
+
+# --------------------------------------------------------------------------- #
+# The record stager's ring (host only)
+# --------------------------------------------------------------------------- #
+
+_MASK = (1 << 48) - 1
+
+
+class _Luts:
+    """Byte tables of NonceLuts' sizes: the record bytes depend on them only through the
+    commit, which both paths share."""
+
+    code_bytes, scale_bytes, zero_scale = bytes(range(256)), bytes(range(256)) * 2, b"\x01\x02"
+
+    def stats_batch(self, nonces):
+        """Per nonce, as NonceLuts' (a function of each nonce alone)."""
+        return nonces.sum(axis=1).astype(np.float32), nonces.max(axis=1).astype(np.float32)
+
+
+class _Event:
+    def record(self, *args, **kwargs):
+        pass
+
+    def query(self):
+        return True
+
+    def synchronize(self):
+        pass
+
+
+class _Ctx:
+    key_a = seed_b = b""
+
+
+class _State:
+    def __init__(self, layer_id):
+        self.layer_id = layer_id
+        self.job_ctx = _Ctx()
+
+
+def _stager(monkeypatch, slots=6, t=256, k=2048):
+    monkeypatch.setattr(zero_pad.torch.cuda, "Event", _Event)
+    s = zero_pad.ZeroPadStager.__new__(zero_pad.ZeroPadStager)
+    s.device, s.t, s.k = torch.device("cpu"), t, k
+    s.staging = torch.zeros(zero_pad.MAX_SLOTS, zero_pad._REC, dtype=torch.uint8)
+    s._host = [torch.zeros(zero_pad.MAX_SLOTS, zero_pad._REC, dtype=torch.uint8) for _ in range(2)]
+    s._host_np = [h.numpy() for h in s._host]
+    s._events, s._turn = [None, None], 0
+    s._slots, s._states = {}, []
+    s._hasher, s._consts = zero_pad.PlaneHasher(t, k, _Luts()), {}
+    s._worker_hasher, s._worker_consts = zero_pad.PlaneHasher(t, k, _Luts()), {}
+    s._rank, s._staged_step = 3, _MASK - 2  # crosses the 48-bit wrap
+    s._ring, s._generation = collections.deque(), 0
+    s._lock, s._worker, s._closed = threading.Condition(), None, False
+    s.prefetch = lambda: None  # the tests drive the worker's steps themselves
+    key_a, seed_b = secrets.token_bytes(32), secrets.token_bytes(32)
+    p_a, hrho = secrets.token_bytes(32), secrets.token_bytes(64)
+    for i in range(slots):
+        state = _State(i)
+        state.job_ctx.key_a, state.job_ctx.seed_b = key_a, seed_b
+        s._slots[i] = i
+        s._states.append(state)
+        s._consts[i] = s._worker_consts[i] = (state.job_ctx, p_a, hrho)
+    return s
+
+
+def _worker_step(s, step):
+    """What the worker appends for ``step``."""
+    ctxs = [state.job_ctx for state in s._states]
+    s._ring.append((step & _MASK, ctxs, s._records(ctxs, step & _MASK)))
+
+
+def _direct(s, step):
+    """The records of ``step`` as the serving thread commits them, slot by slot."""
+    ctxs = [state.job_ctx for state in s._states]
+    pairs = s._stats(range(len(ctxs)), step)
+    return np.stack(
+        [
+            np.frombuffer(
+                s._record(s._hasher, s._consts, i, ctxs[i], step, pairs[i].tobytes()),
+                dtype=np.uint8,
+            )
+            for i in range(len(ctxs))
+        ]
+    )
+
+
+def _staged(s):
+    return s.staging[: len(s._states)].numpy().copy()
+
+
+@pytest.mark.moe
+def test_an_empty_ring_commits_on_the_serving_thread_and_keeps_the_worker_ahead(monkeypatch):
+    s = _stager(monkeypatch)
+    drops = []
+    monkeypatch.setattr(s, "_drop_ring", lambda: drops.append(1))
+    first = (s._staged_step + 1) & _MASK
+    s.stage()  # the worker is behind: this thread commits ``first``
+    assert s._staged_step == first and drops == []
+    assert np.array_equal(_staged(s), _direct(s, first))
+    # The worker's step in flight (``first``, now stale) and the next one arrive.
+    _worker_step(s, first)
+    _worker_step(s, first + 1)
+    committed = []
+    original = s._record
+    monkeypatch.setattr(s, "_record", lambda *a: committed.append(a) or original(*a))
+    s.stage()
+    assert committed == [], "the worker's records were recommitted on the serving thread"
+    assert s._staged_step == (first + 1) & _MASK and drops == [] and not s._ring
+    assert np.array_equal(_staged(s), _direct(s, (first + 1) & _MASK))
+
+
+@pytest.mark.moe
+def test_staged_records_are_the_direct_commits_bit_for_bit(monkeypatch):
+    """Ring or serving thread, step after step across the 48-bit wrap: the same bytes."""
+    s = _stager(monkeypatch)
+    for n in range(6):
+        step = (s._staged_step + 1) & _MASK
+        if n % 3:
+            _worker_step(s, step)
+        s.stage()
+        assert s._staged_step == step
+        assert np.array_equal(_staged(s), _direct(s, step)), n
+
+
+@pytest.mark.moe
+def test_a_job_change_recommits_its_slots_and_drops_the_ring(monkeypatch):
+    s = _stager(monkeypatch)
+    step = (s._staged_step + 1) & _MASK
+    _worker_step(s, step)
+    _worker_step(s, step + 1)
+    s._states[2].job_ctx = new = _Ctx()
+    new.key_a, new.seed_b = s._states[0].job_ctx.key_a, secrets.token_bytes(32)
+    s._consts[2] = (new, *s._consts[2][1:])
+    s.stage()
+    assert not s._ring, "the ring committed for the old job was kept"
+    assert np.array_equal(_staged(s), _direct(s, step))
+
+
+@pytest.mark.moe
+def test_only_replays_of_lps_layers_stage_target_and_mtp_drafter(monkeypatch):
+    """Only replays whose graph includes an LPS layer stage new pad records;
+    drafter and prefill replays leave staged records unspent."""
+    s = _stager(monkeypatch, slots=3)
+    monkeypatch.setattr(zero_pad, "_current_stagers", lambda _device: [s])
+    stages = []
+    monkeypatch.setattr(s, "stage", lambda: stages.append(1))
+    target, drafter, prefill = {0, 1, 2}, {99, 100}, {7, 8}
+
+    for step in range(1, 3):  # decode steps: the target replay, then 5 draft passes
+        assert zero_pad.stage_replay(layers=target)
+        for _ in range(5):
+            assert not zero_pad.stage_replay(layers=drafter)
+        assert len(stages) == step
+    assert not zero_pad.stage_replay(layers=prefill)
+    assert not zero_pad.stage_replay(layers=drafter)
+    assert len(stages) == 2
+    assert zero_pad.stage_replay(layers=target | drafter)
+    assert len(stages) == 3
+
+
+def _failing_stager(records):
+    stager = zero_pad.ZeroPadStager.__new__(zero_pad.ZeroPadStager)
+    stager.device, stager.t, stager.k = "cpu", 256, 512
+    stager._lock = threading.Condition()
+    stager._worker = None
+    stager._closed = False
+    stager._ring = collections.deque()
+    stager._states = [SimpleNamespace(job_ctx=None)]
+    stager._staged_step = 0
+    stager._generation = 0
+    stager._records = records
+    return stager
+
+
+@pytest.mark.no_runtime
+def test_zero_pad_worker_restarts_after_a_failure():
+    calls = []
+
+    def records(ctxs, step):
+        calls.append(step)
+        if len(calls) == 1:
+            raise RuntimeError("record commit failed")
+        return [bytes(zero_pad._REC)] * len(ctxs)
+
+    stager = _failing_stager(records)
+    stager.prefetch()
+    first = stager._worker
+    first.join(10.0)
+    assert not first.is_alive() and stager._worker is None
+    stager.prefetch()
+    with stager._lock:
+        assert stager._lock.wait_for(lambda: len(stager._ring) >= zero_pad.RING, 10.0)
+    stager.close()
+    assert len(calls) > 1

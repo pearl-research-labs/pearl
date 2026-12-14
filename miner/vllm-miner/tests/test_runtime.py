@@ -1,9 +1,13 @@
+import collections
+import sys
 import threading
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
+import torch
 from miner_base.settings import MinerSettings
-from vllm_miner import runtime
+from vllm_miner import pipeline, runtime, winners
 
 
 def test_init_async_manager_honors_env_rpc_transport(monkeypatch):
@@ -206,3 +210,56 @@ def test_delete_state_poisons_when_safety_query_raises(monkeypatch):
     manager.stop.assert_called_once_with(wait_for_submissions=False)
     assert runtime._async_manager is manager
     assert runtime._runtime_poisoned
+
+
+def test_teardown_resets_only_the_loaded_launch_modules(monkeypatch):
+    resets = []
+    for name in ("lps", "zero_pad", "dispatch_pack"):
+        module = ModuleType(f"vllm_miner.{name}")
+        module.reset = lambda name=name: resets.append(name)
+        monkeypatch.setitem(sys.modules, f"vllm_miner.{name}", module)
+    monkeypatch.delitem(sys.modules, "vllm_miner.w2_lps", raising=False)
+    runtime._reset_loaded_launch_caches()
+    assert resets == ["lps", "zero_pad", "dispatch_pack"]
+
+
+# --- run_serving_step_completion never fails a serving step -----------------------------------
+# A step-completion failure, a native panic included (pyo3's ``PanicException`` is a
+# ``BaseException``), is counted and logged; only ``KeyboardInterrupt`` and ``SystemExit``
+# propagate.
+
+
+class PanicException(BaseException):
+    """Stand-in for pyo3's PanicException."""
+
+
+@pytest.fixture
+def failing_step(monkeypatch):
+    monkeypatch.setattr(winners, "_hit_path_failures", collections.Counter())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def fail_with(exc):
+        def completion(device):
+            assert device == torch.device("cuda", 0)
+            raise exc
+
+        monkeypatch.setattr(pipeline, "graph_replay_step_completion", completion)
+
+    return fail_with
+
+
+def test_a_panic_in_step_completion_does_not_reach_serving(failing_step):
+    failing_step(PanicException("verifier panicked"))
+    runtime.run_serving_step_completion()
+    runtime.run_serving_step_completion()
+
+    assert dict(winners._hit_path_failures) == {("step_completion", "PanicException"): 2}
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(1)])
+def test_interrupts_propagate(failing_step, exc):
+    failing_step(exc)
+
+    with pytest.raises(type(exc)):
+        runtime.run_serving_step_completion()
+    assert not winners._hit_path_failures
