@@ -19,9 +19,9 @@ import (
 
 // rawAddressRow returns an address row as the database stores it, <addrType><account><addTime><syncStatus><rdlen>
 // <rawdata>, built without the package's serialization code.
-func rawAddressRow(addrType byte, account uint32, addTime uint64, status byte, rawData []byte) []byte {
+func rawAddressRow(addrType byte, addTime uint64, status byte, rawData []byte) []byte {
 	row := []byte{addrType}
-	row = binary.LittleEndian.AppendUint32(row, account)
+	row = binary.LittleEndian.AppendUint32(row, DefaultAccountNum)
 	row = binary.LittleEndian.AppendUint64(row, addTime)
 	row = append(row, status)
 	row = binary.LittleEndian.AppendUint32(row, uint32(len(rawData)))
@@ -105,7 +105,7 @@ func TestStoredRowBytes(t *testing.T) {
 			addTime := binary.LittleEndian.Uint64(stored[5:13])
 			require.GreaterOrEqual(t, addTime, before)
 			require.LessOrEqual(t, addTime, after)
-			want := rawAddressRow(0, DefaultAccountNum, addTime, 2, rawChainedData(addr.branch, addr.index))
+			want := rawAddressRow(0, addTime, 2, rawChainedData(addr.branch, addr.index))
 			require.Equal(t, want, stored, "branch %d index %d", addr.branch, addr.index)
 
 			var got *dbChainAddressRow
@@ -192,7 +192,7 @@ func TestCorruptStoredTapscriptRoot(t *testing.T) {
 	addrHash := sha256.Sum256(addr.ScriptAddress())
 	rawData := append(rawChainedData(ExternalBranch, 1), bytes.Repeat([]byte{0xab}, 72)...)
 	require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
-		return putRawAddressRow(ns, addrHash[:], DefaultAccountNum, rawAddressRow(0, DefaultAccountNum, 1, 2, rawData))
+		return putRawAddressRow(ns, addrHash[:], DefaultAccountNum, rawAddressRow(0, 1, 2, rawData))
 	}))
 	e.reopen()
 
@@ -209,10 +209,10 @@ func TestCorruptStoredTapscriptRoot(t *testing.T) {
 func TestUnreadableAddressRows(t *testing.T) {
 	t.Parallel()
 	for name, row := range map[string][]byte{
-		"unsupported script": rawAddressRow(2, DefaultAccountNum, 0, 0, nil),
-		"unknown type":       rawAddressRow(0xff, DefaultAccountNum, 0, 0, nil),
+		"unsupported script": rawAddressRow(2, 0, 0, nil),
+		"unknown type":       rawAddressRow(0xff, 0, 0, nil),
 		"short header":       {0},
-		"short derivation":   rawAddressRow(0, DefaultAccountNum, 0, 0, make([]byte, 7)),
+		"short derivation":   rawAddressRow(0, 0, 0, make([]byte, 7)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newBranchTestEnv(t, false)

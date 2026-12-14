@@ -231,8 +231,7 @@ func (s *secSource) key(addr btcutil.Address) (*btcec.PrivateKey, error) {
 	if !ok {
 		return nil, fmt.Errorf("no key for address %s", addr)
 	}
-	copy := *key
-	return &copy, nil
+	return new(*key), nil
 }
 
 // GetScript returns the pkScript of an address created by add.

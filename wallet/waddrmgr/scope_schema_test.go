@@ -7,6 +7,7 @@ package waddrmgr
 import (
 	"bytes"
 	"encoding/hex"
+	"slices"
 	"testing"
 	"time"
 
@@ -235,7 +236,7 @@ func TestDerivedAddressesUnchanged(t *testing.T) {
 		require.NoError(t, err)
 		in, err := sm.NextInternalAddresses(ns, DefaultAccountNum, uint32(len(expectedInternalAddrs)))
 		require.NoError(t, err)
-		created := append(ext, in...)
+		created := slices.Concat(ext, in)
 		require.Len(t, created, len(expectedAddrs))
 		for i, ma := range created {
 			requireExpectedAddr(t, ma, expectedAddrs[i], true)

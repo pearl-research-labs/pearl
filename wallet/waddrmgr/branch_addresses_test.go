@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sync"
 	"testing"
 
@@ -243,7 +244,7 @@ func (e *branchTestEnv) requireLookups(nextExternal, nextInternal uint32) {
 	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		for branch, next := range map[uint32]uint32{ExternalBranch: nextExternal, InternalBranch: nextInternal} {
-			for i := uint32(0); i < next+3; i++ {
+			for i := range next + 3 {
 				ma, err := e.sm.Address(ns, e.wantAddr(branch, i))
 				if i >= next {
 					require.True(e.t, IsError(err, ErrAddressNotFound), "branch %d index %d: %v", branch, i, err)
@@ -468,7 +469,7 @@ func TestBranchAddressesPrivKeys(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				addrs = append(ext, in...)
+				addrs = slices.Concat(ext, in)
 				for _, want := range expectedAddrs {
 					ma, err := e.sm.Address(ns, e.wantAddr(want.derivationInfo.Branch, want.derivationInfo.Index))
 					if err != nil {

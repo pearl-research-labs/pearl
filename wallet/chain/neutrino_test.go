@@ -314,8 +314,7 @@ func TestNeutrinoClientNotifyReceivedRescan(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 100 {
 		name := "notify received"
-		switch {
-		case i%3 == 0:
+		if i%3 == 0 {
 			name = "rescan"
 		}
 		wg.Go(func() { assert.NoError(t, calls[name](), name) })
