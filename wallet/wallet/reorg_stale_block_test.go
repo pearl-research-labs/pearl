@@ -480,3 +480,29 @@ func TestLaggingCachePreservesPendingCoinbaseSpend(t *testing.T) {
 	require.Equal(t, signed.WitnessHash(), rec.MsgTx.WitnessHash())
 	require.Empty(t, eligibleOutputs(t, w, 0, 1))
 }
+
+// Older wallets can have an orphan below a canonical reward. Repair must
+// replay that reward without forgetting a still valid signed spend.
+func TestRepairPreservesPendingCoinbaseSpend(t *testing.T) {
+	w := testWallet(t)
+	client := &chainReadClient{tip: tipHeight}
+	w.chainClient = client
+	setSyncedTip(t, w, forkHeight-1)
+	setSyncedTip(t, w, tipHeight)
+	setBirthdayBlock(t, w)
+	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
+	reward := addCredit(t, w, forkHeight+10, true, 100_000)
+	signed := sendTo(t, w, 50_000, 1)
+	require.Equal(t, reward, signed.TxIn[0].PreviousOutPoint)
+	require.NoError(t, w.rollbackToChain(client, nil))
+	require.Nil(t, txDetails(t, w, orphan.Hash))
+	require.Equal(t, forkHeight-1, w.SyncedTo().Height)
+	rec := txDetails(t, w, signed.TxHash())
+	require.NotNil(t, rec)
+	require.Equal(t, signed.WitnessHash(), rec.MsgTx.WitnessHash())
+	require.Equal(t, reward, addCredit(t, w, forkHeight+10, true, 100_000))
+	for h := forkHeight; h <= tipHeight; h++ {
+		setSyncedTip(t, w, h)
+	}
+	require.Empty(t, eligibleOutputs(t, w, 0, 1))
+}

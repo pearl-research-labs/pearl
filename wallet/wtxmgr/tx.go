@@ -447,18 +447,19 @@ func (s *Store) AddCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 // Rollback removes all blocks at height onwards, moving any transactions within
 // each block to the unconfirmed pool.
 func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
+	return s.RollbackForRescan(ns, height, nil)
+}
+
+// RollbackForRescan also accepts verified block hashes that will be replayed.
+// A coinbase in one of these blocks is temporarily removed, but its spenders
+// must keep their original signed bytes and reservations until replay.
+func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, replay map[int32]chainhash.Hash) error {
 	minedBalance, err := fetchMinedBalance(ns)
 	if err != nil {
 		return err
 	}
 
-	// Keep track of all credits that were removed from coinbase
-	// transactions.  After detaching all blocks, if any transaction record
-	// exists in unmined that spends these outputs, remove them and their
-	// spend chains.
-	//
-	// It is necessary to keep these in memory and fix the unmined
-	// transactions later since blocks are removed in increasing order.
+	// Prune spenders only for coinbase credits that actually left the chain.
 	var coinBaseCredits []wire.OutPoint
 	var heightsToRemove []int32
 
@@ -514,7 +515,9 @@ func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
 					}
 					op.Index = uint32(i)
 
-					coinBaseCredits = append(coinBaseCredits, op)
+					if hash, ok := replay[recBlock.Height]; !ok || hash != recBlock.Hash {
+						coinBaseCredits = append(coinBaseCredits, op)
+					}
 
 					unspentKey, credKey := existsUnspent(ns, &op)
 					if credKey != nil {

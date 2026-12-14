@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
@@ -229,6 +230,21 @@ func (w *Wallet) rollbackToChain(chainClient chainConn, detached *chain.BlockDis
 		return nil
 	}
 
+	// Repair can rewind below a reward that is still canonical. Replaying
+	// that reward must not discard its signed spenders. Resolve these hashes
+	// before opening the write transaction, only when a rewind is needed.
+	replay := make(map[int32]chainhash.Hash)
+	for _, block := range blocks {
+		if block.Height <= target.Height || block.Height > bestHeight {
+			continue
+		}
+		hash, err := chainClient.GetBlockHash(int64(block.Height))
+		if err != nil {
+			return err
+		}
+		replay[block.Height] = *hash
+	}
+
 	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 		txmgrNs := tx.ReadWriteBucket(wtxmgrNamespaceKey)
@@ -246,7 +262,7 @@ func (w *Wallet) rollbackToChain(chainClient chainConn, detached *chain.BlockDis
 		// Rollback unconfirms transactions at and beyond the height it
 		// is given, so start one above the wallet's new tip to leave
 		// that block's transactions confirmed.
-		if err := w.TxStore.Rollback(txmgrNs, target.Height+1); err != nil {
+		if err := w.TxStore.RollbackForRescan(txmgrNs, target.Height+1, replay); err != nil {
 			return fmt.Errorf("unable to roll back the transaction store to height %d: %w", target.Height+1, err)
 		}
 
