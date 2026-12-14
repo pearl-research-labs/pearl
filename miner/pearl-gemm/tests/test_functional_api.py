@@ -16,6 +16,8 @@ from pearl_gemm import (
     noise_lines,
     noisy_quant,
     noisy_quant_b,
+    noisy_quant_b_workspace_shapes,
+    noisy_quant_workspace_shapes,
     pack_noise_factor,
     pre_quant,
     pre_quant_output_shapes,
@@ -66,6 +68,7 @@ def _fake_noise_lines(k: int) -> torch.Tensor:
 
 def _noisy_buffers(m=32, k=512):
     config = default_noisy_quant_config(arch_of())
+    partials, counters = noisy_quant_workspace_shapes(m, k, config)
     codes_shape, scales_shape = pre_quant_output_shapes(m, k)
     codes = torch.zeros(codes_shape, dtype=torch.int8, device="cuda")
     scales = torch.zeros(scales_shape, dtype=torch.bfloat16, device="cuda")
@@ -82,6 +85,8 @@ def _noisy_buffers(m=32, k=512):
         "e1": torch.zeros(m, R, dtype=torch.float8_e4m3fn, device="cuda"),
         "a_prime": torch.zeros(m, k, dtype=torch.float8_e4m3fn, device="cuda"),
         "a_peel": torch.zeros(m, 2 * R, dtype=torch.bfloat16, device="cuda"),
+        "af2_partials": torch.zeros(partials, dtype=torch.float32, device="cuda"),
+        "counters": torch.zeros(counters, dtype=torch.int32, device="cuda"),
         "config": config,
     }
 
@@ -123,6 +128,7 @@ def test_noisy_quant_rejects_mismatched_scales_blob():
 
 def _noisy_b_buffers(n=32, k=512):
     config = NoisyQuantBConfig()
+    partials, counters, gram = noisy_quant_b_workspace_shapes(n, k, config)
     codes_shape, scales_shape = pre_quant_output_shapes(n, k)
     codes = torch.zeros(codes_shape, dtype=torch.int8, device="cuda")
     scales = torch.zeros(scales_shape, dtype=torch.bfloat16, device="cuda")
@@ -139,7 +145,9 @@ def _noisy_b_buffers(n=32, k=512):
         "e2": torch.zeros(n, R, dtype=torch.float8_e4m3fn, device="cuda"),
         "b_prime": torch.zeros(n, k, dtype=torch.float8_e4m3fn, device="cuda"),
         "b_peel": torch.zeros(n, 2 * R, dtype=torch.bfloat16, device="cuda"),
-        "gram": torch.zeros(R, R, dtype=torch.float32, device="cuda"),
+        "bf1_partials": torch.zeros(partials, dtype=torch.float32, device="cuda"),
+        "counters": torch.zeros(counters, dtype=torch.int32, device="cuda"),
+        "gram": torch.zeros(gram, dtype=torch.float32, device="cuda"),
         "config": config,
     }
 

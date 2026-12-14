@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from functools import cache
 
+import torch
 from miner_base.prequant import DEFAULT_BLOCK_SIZE
 from miner_base.protocol import (
     COMMITMENT_CHUNK_SIZE,
@@ -28,6 +29,38 @@ _VERIFIER_MAX_K = 1 << 16
 _VERIFIER_TILE_MAX_K = {(4, 64): 42496, (16, 32): 58368, (4, 128): 22016}
 _K_ALIGNMENT = 512
 _VERIFIER_MAX_DIM = 1 << 24
+
+
+# The tensors one job's B side uploads, in CPU B result-slot order (see ``job_b_tensors``).
+JOB_B_TENSORS = (
+    "f1",
+    "f1_hl",
+    "f2",
+    "e2",
+    "alpha_b",
+    "beta_b",
+    "inv_alpha_b",
+    "b_prime",
+    "b_peel",
+)
+
+
+def job_b_tensors(n: int, k: int) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
+    """Shape and dtype of each of ``JOB_B_TENSORS`` for an ``n x k`` layer, in that order: the
+    layer's GPU buffers and the CPU B result slot are both laid out from it."""
+    e4m3, bf16 = torch.float8_e4m3fn, torch.bfloat16
+    specs = (
+        ((RANK, k), e4m3),
+        ((k, PACKED_NOISE_K), torch.int8),
+        ((RANK, k), e4m3),
+        ((n, RANK), e4m3),
+        ((n,), bf16),
+        ((n,), bf16),
+        ((n,), torch.float32),
+        ((n, k), e4m3),
+        ((n, 2 * RANK), bf16),
+    )
+    return dict(zip(JOB_B_TENSORS, specs, strict=True))
 
 
 def _require_int(value: object, name: str) -> int:
@@ -61,10 +94,6 @@ def _committed_tiles(device: Device) -> tuple[LotteryTileSpec, ...]:
     if device is Device.BLACKWELL:
         return (SMALL_TILE, TALL_TILE, DEFAULT_TILE)
     raise ValueError(f"no committed lottery tiles for {device!r}")
-
-
-def max_verifiable_k(tile_cols: int = TILE_COLS, tile_rows: int = TILE_ROWS) -> int:
-    return _VERIFIER_TILE_MAX_K[(tile_rows, tile_cols)]
 
 
 def max_mineable_k() -> int:
@@ -112,6 +141,15 @@ def mining_configuration(
             a_chunk_size=COMMITMENT_CHUNK_SIZE,
         )
     return replace(cfg, experts=experts) if experts else cfg
+
+
+def activation_commit_leaf(m: int, k: int, device: torch.device) -> int:
+    """The A-tree leaf a captured ``(m, k)`` launch commits: the single-launch
+    decode kernel's (128, 256 or 512 bytes by size) where it applies, else the
+    cert-v4 1024-byte default. MoE routing roots follow the same leaf."""
+    from pearl_gemm import tensor_hash_decode_commit_leaf
+
+    return tensor_hash_decode_commit_leaf(m, k, device) or COMMITMENT_CHUNK_SIZE
 
 
 def commitment_keys_for(

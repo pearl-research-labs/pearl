@@ -1,4 +1,4 @@
-"""Behavioral tests for AsyncLoopManager polling, admission, backpressure, and drain."""
+"""Behavioral tests for AsyncLoopManager polling, admission, backpressure, and shutdown."""
 
 import math
 import shutil
@@ -161,35 +161,12 @@ class TestAdmissionAndAccounting:
         with pytest.raises(ValueError, match="non-negative"):
             manager.increment_credited_hashes(-1)
 
-    @patch("miner_base.async_loop_manager._make_client")
-    def test_launch_admission_modes(self, mock_make_client, miner_config, mock_mining_job):
-        client = Mock(spec=MiningClient)
-        client.get_mining_info.return_value = mock_mining_job
-        mock_make_client.return_value = client
-
-        for settings, expected_retain in [
-            (MinerSettings(no_gateway=False, skip_block_submission=False), True),
-            (MinerSettings(no_gateway=False, skip_block_submission=True), False),
-        ]:
-            manager = AsyncLoopManager(miner_config, settings)
-            manager.start()
-            try:
-                with manager.mining_launch_admission(mock_mining_job) as d:
-                    assert d.launch is True
-                    assert d.retain_winner is expected_retain
-                with manager.mining_launch_admission(Mock(spec=MiningJob)) as d:
-                    assert d.launch is False and d.retain_winner is False
-            finally:
-                manager.stop()
-
     def test_no_gateway_refuses_before_proof_construction(self, miner_config):
         manager = AsyncLoopManager(miner_config, MinerSettings(no_gateway=True))
         manager.start()
         try:
             job = manager.get_mining_job()
             assert job is not None
-            with manager.mining_launch_admission(job) as d:
-                assert d.launch is True and d.retain_winner is False
             with (
                 patch("miner_base.async_loop_manager.submit_opened_block") as mock_submit,
                 patch("miner_base.async_loop_manager._make_client") as mock_client,
@@ -197,7 +174,6 @@ class TestAdmissionAndAccounting:
                 assert not manager.handle_submit_block(Mock(), job)
             mock_submit.assert_not_called()
             mock_client.assert_not_called()
-            assert manager.submission_acknowledgements == 0
         finally:
             manager.stop()
 
@@ -206,8 +182,6 @@ class TestAdmissionAndAccounting:
         for bad in (math.nan, math.inf, -math.inf):
             with pytest.raises(ValueError, match="finite"):
                 manager.handle_submit_block(Mock(), mock_mining_job, timeout=bad)
-            with pytest.raises(ValueError, match="finite"):
-                manager.wait_until_drained(timeout=bad)
 
 
 class TestSubmissionBackpressureAndDrain:
@@ -256,8 +230,10 @@ class TestSubmissionBackpressureAndDrain:
 
             release.release()
             release.release()
-            assert manager.wait_until_drained(timeout=_TIMEOUT_S)
-            assert manager.submission_acknowledgements == 3
+            with manager._submission_condition:
+                assert manager._submission_condition.wait_for(
+                    lambda: manager._pending_submissions == 0, _TIMEOUT_S
+                )
         finally:
             release.release()
             release.release()
@@ -296,39 +272,6 @@ class TestSubmissionBackpressureAndDrain:
             assert result == [False]
         finally:
             release.set()
-            manager.stop()
-
-    @patch("miner_base.async_loop_manager._make_client")
-    def test_ordered_drain_phases(self, mock_make_client, miner_config, mock_mining_job):
-        client = Mock(spec=MiningClient)
-        client.get_mining_info.return_value = mock_mining_job
-        mock_make_client.return_value = client
-        manager = AsyncLoopManager(miner_config, None)
-        manager._submit_block = lambda *_: True
-
-        events: list[str] = []
-        predicate_done = threading.Event()
-        manager.register_drain_barrier(lambda: events.append("barrier"))
-        manager.register_drain_predicate(predicate_done.is_set)
-        manager.register_drain_release(lambda: events.append("release"))
-
-        manager.start()
-        try:
-
-            def finish_continuation():
-                time.sleep(0.05)
-                # Proof submission must remain open while phase 1 waits on continuations.
-                assert manager.handle_submit_block(Mock(), mock_mining_job)
-                events.append("continuation_submitted")
-                predicate_done.set()
-
-            t = threading.Thread(target=finish_continuation)
-            t.start()
-            assert manager.wait_until_drained(timeout=_TIMEOUT_S)
-            t.join(timeout=_TIMEOUT_S)
-            assert events == ["barrier", "continuation_submitted", "release"]
-            assert manager.submission_acknowledgements == 1
-        finally:
             manager.stop()
 
     def test_submission_failure_log_does_not_render_locals(self, miner_config):
@@ -536,3 +479,84 @@ class TestSubmissionBackpressureAndDrain:
                 assert manager.started
             finally:
                 manager.stop()
+
+
+class TestPinnedMiningJob:
+    """MINER_PIN_MINING_JOB: the first mining job is kept for the life of the process."""
+
+    @pytest.fixture
+    def manager(self, miner_config) -> AsyncLoopManager:
+        return AsyncLoopManager(
+            miner_config, MinerSettings(pin_mining_job=True, skip_block_submission=True)
+        )
+
+    @staticmethod
+    def _job() -> Mock:
+        job = Mock(spec=MiningJob)
+        job.cert_version = CertificateVersion.PLAIN_FP8
+        return job
+
+    @staticmethod
+    def _run_poll_loop(manager: AsyncLoopManager, poll_once: Mock) -> bool:
+        """Run ``_poll_loop`` for 0.2 s, stop it; return whether it was still running."""
+        manager._poll_once = poll_once
+        stop_event = threading.Event()
+        thread = threading.Thread(target=manager._poll_loop, args=(stop_event,), daemon=True)
+        thread.start()
+        thread.join(0.2)
+        alive = thread.is_alive()
+        stop_event.set()
+        thread.join(_TIMEOUT_S)
+        assert not thread.is_alive()
+        return alive
+
+    def test_keeps_mining_the_first_job(self, manager):
+        """Later jobs and stale-job retirements neither replace the first job nor fire
+        job-changed callbacks."""
+        changed = []
+        manager.register_mining_job_changed_callback(lambda: changed.append(True))
+        first, second = self._job(), self._job()
+
+        assert not manager._publish_mining_job(None)
+        assert manager._publish_mining_job(first)
+        assert not manager._publish_mining_job(second)
+        assert not manager._publish_mining_job(None)
+        assert changed == [True]
+        assert manager.get_mining_job() is first
+
+    def test_wait_for_mining_job_wakes_when_the_first_job_is_published(self, manager):
+        assert manager.wait_for_mining_job(0.01) is None
+        job = self._job()
+        publisher = threading.Timer(0.05, manager._publish_mining_job, (job,))
+        publisher.start()
+        assert manager.wait_for_mining_job(30.0) is job
+        publisher.join()
+
+    def test_poll_crash_teardown_clears_a_pinned_job(self, manager):
+        assert manager._publish_mining_job(self._job())
+        manager._teardown_after_poll_crash()
+        assert manager.get_mining_job() is None
+
+    def test_pinned_job_ignores_retirement_outside_a_stop(self, manager):
+        assert manager._publish_mining_job(self._job())
+        assert not manager._publish_mining_job(None)
+        manager._stop_in_progress = True
+        assert manager._publish_mining_job(None)
+        assert manager.get_mining_job() is None
+
+    def test_poll_loop_stops_polling_once_pinned(self, manager):
+        assert manager._publish_mining_job(self._job())
+        poll_once = Mock(return_value=True)
+        assert self._run_poll_loop(manager, poll_once)
+        poll_once.assert_not_called()
+
+    def test_poll_loop_polls_until_the_first_job_is_pinned(self, manager):
+        job = self._job()
+
+        def publish(stop_event: threading.Event) -> bool:
+            manager._publish_mining_job(job)
+            return True
+
+        poll_once = Mock(side_effect=publish)
+        self._run_poll_loop(manager, poll_once)
+        assert poll_once.call_count == 1

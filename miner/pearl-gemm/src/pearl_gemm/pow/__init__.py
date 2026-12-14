@@ -10,6 +10,7 @@ from ._hit_signal import (
     HitSignalConfig,
     HitSignalPoisonedError,
 )
+from ._moe_freeze import MoeFreezeSlot, moe_launch_epilogue
 
 __all__ = [
     "HIT_PAYLOAD_K_ALIGN",
@@ -20,4 +21,6 @@ __all__ = [
     "HitSignal",
     "HitSignalConfig",
     "HitSignalPoisonedError",
+    "MoeFreezeSlot",
+    "moe_launch_epilogue",
 ]

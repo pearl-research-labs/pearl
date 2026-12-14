@@ -9,8 +9,11 @@ counted.
 """
 
 import itertools
+import sys
+import threading
+import time
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -125,10 +128,7 @@ def _layer_state(k: int = _K) -> LayerState:
     )
 
 
-@pytest.fixture(autouse=True)
-def async_manager():
-    """Preparation decisions use host buffers without starting the serving runtime."""
-    yield
+pytestmark = pytest.mark.no_runtime
 
 
 @pytest.fixture(autouse=True)
@@ -136,7 +136,8 @@ def host_only_runtime(monkeypatch):
     """No CUDA device to pin; kernel warmup is not part of the preparation decision."""
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
     monkeypatch.setattr(job_prep, "miner_settings", lambda: SimpleNamespace(no_mining=False))
-    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings(warmup_compile=False))
+    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings())
+    monkeypatch.setattr("vllm_miner.pipeline.warmup_layer_variants", lambda _state: True)
     health._BREAKER._states.clear()
     yield
     health._BREAKER._states.clear()
@@ -335,6 +336,29 @@ def test_unpublish_forgets_every_registered_layer(layer, preps):
         unregister_state(other)
 
 
+def test_teardown_keeps_an_evicted_layers_pinned_b_for_a_reinitialized_runtime(layer, preps):
+    """An evicted layer's pinned context is its only B: runtime teardown keeps it, so a
+    re-initialized runtime mines the pinned job (or a job on its ancestor) again instead of
+    failing to rebuild B and disabling the layer."""
+    layer.weight_cpu = layer.weight_scale_cpu = None
+    layer.plane_source = lambda rows: torch.zeros(rows.stop - rows.start, _K)
+    job = _job()
+    ctx = prepare_layer(layer, job)
+    assert ctx is not None and len(preps) == 1
+    # Evicted (``evict_resident_planes``): one-element storage at the nominal shape.
+    planes, layer.weight = layer.weight, torch.zeros(1, dtype=torch.int8).expand(_N, _K)
+    try:
+        assert not layer.planes_resident
+        unpublish_contexts()
+        assert layer.job_ctx is ctx
+        assert current_context(layer, job) is ctx
+        retargeted = current_context(layer, _job(target=7))
+        assert retargeted is not None and retargeted.seed_b == ctx.seed_b
+        assert len(preps) == 1 and layer.mineable
+    finally:
+        layer.weight = planes  # the registry's key
+
+
 def test_current_job_is_none_without_a_runtime(monkeypatch):
     from vllm_miner import runtime
 
@@ -344,9 +368,46 @@ def test_current_job_is_none_without_a_runtime(monkeypatch):
     assert current_job() is None
 
 
+def test_load_time_job_waits_once_for_the_pinned_job(monkeypatch):
+    """Load-time publication waits for a pinned job's first poll against one deadline shared
+    by every layer, so later layers do not wait again; runtime teardown resets it. Unpinned
+    miners never wait."""
+    from miner_base.settings import MinerSettings
+    from vllm_miner import runtime
+
+    job = SimpleNamespace(name="pinned")
+    timeouts: list[float] = []
+
+    def no_job_yet(timeout: float) -> None:
+        timeouts.append(timeout)
+
+    manager = SimpleNamespace(wait_for_mining_job=no_job_yet)
+    monkeypatch.setattr(runtime, "_async_manager", manager)
+    monkeypatch.setattr(
+        settings_module, "_miner_settings", MinerSettings(no_gateway=True, pin_mining_job=True)
+    )
+    monkeypatch.setattr(job_prep, "_load_time_deadline", None)
+    started = time.monotonic()
+    assert job_prep.load_time_job() is None
+    assert started <= job_prep._load_time_deadline - job_prep.LOAD_TIME_JOB_TIMEOUT_S
+    assert 0.0 < timeouts[0] <= job_prep.LOAD_TIME_JOB_TIMEOUT_S
+
+    job_prep._load_time_deadline = time.monotonic()  # the shared deadline has passed
+    assert job_prep.load_time_job() is None
+    assert timeouts[1] == 0.0
+
+    unpublish_contexts()  # runtime teardown: a re-initialized runtime waits afresh
+    assert job_prep.load_time_job() is None
+    assert 0.0 < timeouts[2] <= job_prep.LOAD_TIME_JOB_TIMEOUT_S
+
+    manager.wait_for_mining_job = lambda timeout: job
+    assert job_prep.load_time_job() is job
+    monkeypatch.setattr(settings_module, "_miner_settings", MinerSettings(no_gateway=True))
+    assert job_prep.load_time_job() is None
+
+
 def test_startup_preparation_readies_every_layer(layer, preps, monkeypatch):
     warmed: list[LayerState] = []
-    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings(warmup_compile=True))
     monkeypatch.setattr(
         "vllm_miner.pipeline.warmup_layer_variants",
         lambda state: warmed.append(state) or True,
@@ -360,7 +421,6 @@ def test_startup_preparation_readies_every_layer(layer, preps, monkeypatch):
 
 def test_startup_preparation_without_a_job_warms_but_is_not_ready(layer, preps, monkeypatch):
     warmed: list[LayerState] = []
-    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings(warmup_compile=True))
     monkeypatch.setattr(
         "vllm_miner.pipeline.warmup_layer_variants",
         lambda state: warmed.append(state) or True,
@@ -390,7 +450,6 @@ def test_startup_preparation_isolates_a_failing_layer(layer, monkeypatch):
 
 
 def test_startup_preparation_incomplete_warmup_disables_only_that_layer(layer, preps, monkeypatch):
-    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings(warmup_compile=True))
     monkeypatch.setattr("vllm_miner.pipeline.warmup_layer_variants", lambda state: False)
     assert prepare_mining(_job()) is False
     assert not layer.mineable
@@ -401,3 +460,147 @@ def test_kill_switch_skips_preparation(layer, preps, monkeypatch):
     monkeypatch.setattr(job_prep, "miner_settings", lambda: SimpleNamespace(no_mining=True))
     assert prepare_mining(_job()) is False
     assert preps == [] and layer.job_ctx is None
+
+
+@pytest.fixture
+def live_job(monkeypatch):
+    """Mining in CUDA graphs enabled, with a live job for :func:`job_prep.publish_live_job`."""
+    from vllm_miner import graph_replay
+
+    job = _job()
+    monkeypatch.setattr(graph_replay, "enabled", lambda: True)
+    monkeypatch.setattr(job_prep, "current_job", lambda: job)
+    monkeypatch.setattr(job_prep, "_published_job", None)
+    return job
+
+
+def test_live_publication_skips_layers_no_graph_reads(layer, preps, live_job):
+    """When mining in CUDA graphs only the layers captured graphs read are brought to
+    the live job: a dense layer (its captured buckets) and a B'-serving layer,
+    not an MoE layer, whose launches no graph records."""
+    moe = _layer_state()
+    moe.experts, moe.top_k = 8, 8
+    served = _layer_state()
+    served.experts, served.top_k = 8, 8
+    served.unmined_workspace = object()
+    for state in (moe, served):
+        register_state(state)
+    try:
+        job_prep.publish_live_job()
+        assert {id(state) for state, _ in preps} == {id(layer), id(served)}
+        assert moe.job_ctx is None
+    finally:
+        for state in (moe, served):
+            unregister_state(state)
+
+
+def test_failed_live_publication_of_a_published_weight_layer_fails_closed(
+    layer, live_job, monkeypatch
+):
+    """A publication that fails after its first upload leaves a B'-serving
+    layer's buffers from two jobs: the failure propagates instead of only
+    disabling the layer's mining. A layer not served from B' is disabled."""
+
+    def upload_f2_then_fail(state, key_a, key_b, p_b, buffers) -> bytes:
+        buffers.f2.fill_(1.0)
+        raise RuntimeError("failed after the F2 upload")
+
+    monkeypatch.setattr(job_prep, "_prepare_b_on_gpu", upload_f2_then_fail)
+    job_prep.publish_live_job()
+    assert not layer.mineable and layer.job_ctx is None
+
+    served = _layer_state()
+    served.unmined_workspace = object()
+    register_state(served)
+    try:
+        monkeypatch.setattr(job_prep, "current_job", lambda: _job(target=7))
+        with pytest.raises(RuntimeError, match="partly rewritten") as raised:
+            job_prep.publish_live_job()
+        assert isinstance(raised.value.__cause__, RuntimeError)
+        assert not served.mineable and served.job_ctx is None
+        assert job_prep._published_job is live_job
+    finally:
+        unregister_state(served)
+
+
+def test_live_publication_brings_the_lps_layers_to_the_job(preps, live_job, monkeypatch):
+    """An LPS layer pair (gate/up linked to its down state) serves its decode
+    forwards from B': both are published, and a failure fails closed."""
+    from vllm_miner import lps, w2_lps
+
+    monkeypatch.setattr(lps, "supported", lambda state: state.experts > 0)
+    monkeypatch.setattr(w2_lps, "_DOWNS", {})
+    up, down = _layer_state(), _layer_state()
+    down.layer_name += w2_lps.DOWN_SUFFIX
+    for state in (up, down):
+        state.experts, state.top_k = 8, 8
+        register_state(state)
+    try:
+        w2_lps.link(up, down)
+        job_prep.publish_live_job()
+        assert {id(state) for state, _ in preps} == {id(up), id(down)}
+
+        def fail(*_args):
+            raise RuntimeError("kernel failed")
+
+        monkeypatch.setattr(job_prep, "_prepare_b_on_gpu", fail)
+        monkeypatch.setattr(job_prep, "current_job", lambda: _job(parent=_OTHER_PARENT))
+        with pytest.raises(RuntimeError, match="partly rewritten"):
+            job_prep.publish_live_job()
+    finally:
+        for state in (up, down):
+            unregister_state(state)
+
+
+class _FailingLayer:
+    layer_id = 0
+    layer_name = "layer0"
+    unmined_workspace = object()
+
+    def __init__(self):
+        self.mineable = True
+        self.lock = threading.Lock()
+
+    def disable_mining(self, reason):
+        self.mineable = False
+
+
+def test_a_failed_in_place_rewrite_fails_every_later_step(monkeypatch):
+    lps = ModuleType("vllm_miner.lps")
+    lps.admitted_layers = lambda states: set()
+    monkeypatch.setitem(sys.modules, "vllm_miner.lps", lps)
+    monkeypatch.setattr(job_prep, "_corruption_seen", False)
+    monkeypatch.setattr(job_prep, "_published_job", None)
+    layer = _FailingLayer()
+    jobs = iter([object(), object()])
+    monkeypatch.setattr(job_prep, "current_job", lambda: next(jobs))
+    monkeypatch.setattr(job_prep, "all_states", lambda: [layer])
+    monkeypatch.setattr(job_prep, "any_cpu_prepared_waiting", lambda: False)
+
+    def upload_fails(state, job):
+        raise RuntimeError("upload failed")
+
+    monkeypatch.setattr(job_prep, "current_context", upload_fails)
+    with pytest.raises(RuntimeError, match="partly rewritten"):
+        job_prep.publish_live_job()
+    assert not layer.mineable
+    # The layer is no longer mineable, so the loop would skip it: the flag still fails the step.
+    with pytest.raises(RuntimeError, match="partly rewritten"):
+        job_prep.publish_live_job()
+    # A runtime whose registered layers are all intact publishes again.
+    monkeypatch.setattr(job_prep, "all_states", lambda: [])
+    monkeypatch.setattr(job_prep, "current_job", lambda: None)
+    job_prep.publish_live_job()
+
+
+def test_teardown_joins_the_retain_pool(monkeypatch):
+    monkeypatch.setattr(job_prep, "_retain_pool", None)
+    released = threading.Event()
+    pool = job_prep.ThreadPoolExecutor(max_workers=1)
+    pool.submit(released.wait, 5.0)
+    monkeypatch.setattr(job_prep, "_retain_pool", pool)
+    threading.Timer(0.05, released.set).start()
+    job_prep.shutdown_retain_pool()
+    assert job_prep._retain_pool is None
+    assert released.is_set()
+    job_prep.shutdown_retain_pool()

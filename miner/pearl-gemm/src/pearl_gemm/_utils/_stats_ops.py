@@ -60,23 +60,6 @@ def abs_max_bf16x2(acc, v):
     )
 
 
-def hmax_bf16x2_f32(v):
-    """max of the two bf16 lanes, widened (exactly) to fp32."""
-    return _asm_f32(
-        "{\n\t"
-        ".reg .b32 t;\n\t"
-        ".reg .f32 a, b;\n\t"
-        "shl.b32 t, $1, 16;\n\t"
-        "mov.b32 a, t;\n\t"
-        "and.b32 t, $1, 0xFFFF0000;\n\t"
-        "mov.b32 b, t;\n\t"
-        "max.f32 $0, a, b;\n\t"
-        "}",
-        "=f,r",
-        cutlass.Uint32(v),
-    )
-
-
 def bf16x2_lo_f32(v):
     """Exactly widen the low bf16 lane to fp32."""
     return _asm_f32(

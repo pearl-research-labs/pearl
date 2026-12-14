@@ -5,10 +5,7 @@ opcode the verifier's H100 replay (``zk-pow/src/v4/api/utils.rs``) models,
 so the noise term is bit-exact against the Hopper reference. The
 ``A' @ F2^T`` peel uses warp-level f16 MMAs with f32 accumulators instead:
 the reference peel is a near-exact f32 path that QGMMA's 14-bit window
-cannot match. The topology, the quantize chain and the register-direct peel
-are ``_kernel_register_peel._NoisyQuantRegisterPeel``'s; this module supplies
-the noise dot, the E1 operand tile, and the f32 staging tile the transposed
-noise accumulator is read back through.
+cannot match.
 """
 
 from typing import NamedTuple
@@ -143,7 +140,7 @@ class _NoisyQuantSm90(_NoisyQuantRegisterPeel):
         )
 
     @cute.jit
-    def _noise_values(self, noise, row_half, first_fragment_row, noise_values):
+    def _noise_words(self, noise, row_half, first_fragment_row, noise_words):
         """Two f32 staging reads per pair."""
         coords = noise.fragment_coords
         for block in cutlass.range_constexpr(2 * self.bk // self.n_group):
@@ -152,5 +149,5 @@ class _NoisyQuantSm90(_NoisyQuantRegisterPeel):
             for fragment_half in cutlass.range_constexpr(2):
                 noise_row = 16 * row_half + first_fragment_row + 8 * fragment_half
                 pair = fragment_half + 2 * block
-                noise_values[2 * pair] = noise.staging[(noise_row, col_lo)]
-                noise_values[2 * pair + 1] = noise.staging[(noise_row, col_hi)]
+                noise_words[2 * pair] = noise.staging[(noise_row, col_lo)]
+                noise_words[2 * pair + 1] = noise.staging[(noise_row, col_hi)]

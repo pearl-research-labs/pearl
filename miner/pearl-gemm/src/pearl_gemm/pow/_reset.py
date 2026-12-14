@@ -11,7 +11,7 @@ from cutlass.cute.runtime import from_dlpack
 from .._utils._arch import Arch, require_arch
 from .._utils._compile import get_or_compile
 from .._utils._stream import get_stream
-from ._hit_signal import HitRecordLayout
+from ._hit_signal import LOCK_IDLE, HitRecordLayout
 
 # Plain sys/gpu-scope atomics and fences: one source for every family.
 _SUPPORTED_ARCHS = (Arch.SM90, Arch.SM100, Arch.SM120)
@@ -33,17 +33,20 @@ def _reset_kernel(record: cute.Tensor, lock: cute.Tensor):
             scope="sys",
         )
         if status != 0:
-            # A new producer may claim immediately after the CAS, so clear
-            # every host-visible marker and make those stores system-visible
-            # before atomically opening the device latch.
+            # A new producer may claim immediately after the exchange, so
+            # clear every host-visible marker and make those stores
+            # system-visible before atomically opening the device latch.
+            # A published record's latch is held (claimed or inspected), and
+            # no producer can claim until it opens, so the exchange never
+            # overwrites a live claim.
             record[HitRecordLayout.MAGIC] = Uint32(0)
             record[HitRecordLayout.MAGIC + 1] = Uint32(0)
+            record[HitRecordLayout.FROZEN] = Uint32(0)
             record[HitRecordLayout.STATUS] = Uint32(0)
             cute.arch.fence_acq_rel_sys()
-            cute.arch.atomic_cas(
-                ptr=lock.iterator.llvm_ptr,
-                cmp=Int32(1),
-                val=Int32(0),
+            cute.arch.atomic_exch(
+                lock.iterator.llvm_ptr,
+                Int32(LOCK_IDLE),
                 sem="acq_rel",
                 scope="gpu",
             )

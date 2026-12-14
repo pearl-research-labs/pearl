@@ -8,6 +8,7 @@ from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob
 from pearl_mining import IncompleteBlockHeader as BlockHeader
 from vllm_miner.mining_config import (
+    _VERIFIER_TILE_MAX_K,
     DEFAULT_TILE,
     PACKED_NOISE_K,
     RANK,
@@ -23,7 +24,6 @@ from vllm_miner.mining_config import (
     lottery_hashes_per_matmul,
     lottery_threshold,
     max_mineable_k,
-    max_verifiable_k,
     mining_configuration,
     select_tile,
     threshold_bytes_for,
@@ -207,9 +207,9 @@ def test_mineable_domain_and_tile_selection(device):
     the verifier's Blake3 witness bound, and n is bounded exclusively below 2^24.
     Out-of-domain shapes select no tile, so ``select_tile`` and
     ``is_mineable_shape`` agree."""
-    assert max_verifiable_k() == 22016  # 4x128 cap
-    assert max_verifiable_k(tile_cols=32, tile_rows=16) == 58368  # tall cap
-    assert max_verifiable_k(tile_cols=64, tile_rows=4) == 42496  # 4x64 cap
+    assert _VERIFIER_TILE_MAX_K[(TILE_ROWS, TILE_COLS)] == 22016  # 4x128 cap
+    assert _VERIFIER_TILE_MAX_K[(16, 32)] == 58368  # tall cap
+    assert _VERIFIER_TILE_MAX_K[(4, 64)] == 42496  # 4x64 cap
     assert max_mineable_k() == 58368  # full domain across tiles
     # 4x64 preferred wherever it fits: it unlocks the 64-row decode tile.
     for n, k in ((256, 1024), (256, 22016), (6144, 16384), (6144, 42496)):
@@ -231,9 +231,9 @@ def test_mineable_domain_and_tile_selection(device):
         assert select_tile(n, k, device=device) is None
         assert not is_mineable_shape(n=n, k=k, device=device)
     # The opened strips alone (one byte per element) fit the 2^22-byte witness.
-    assert (TILE_ROWS + TILE_COLS) * max_verifiable_k() <= 1 << 22
-    assert (16 + 32) * max_verifiable_k(tile_cols=32, tile_rows=16) <= 1 << 22
-    assert (4 + 64) * max_verifiable_k(tile_cols=64, tile_rows=4) <= 1 << 22
+    assert (TILE_ROWS + TILE_COLS) * _VERIFIER_TILE_MAX_K[(TILE_ROWS, TILE_COLS)] <= 1 << 22
+    assert (16 + 32) * _VERIFIER_TILE_MAX_K[(16, 32)] <= 1 << 22
+    assert (4 + 64) * _VERIFIER_TILE_MAX_K[(4, 64)] <= 1 << 22
     # The public dimension cap is exclusive: n == 2^24 is rejected after the
     # (n, k) buffers allocate; the largest aligned dim below it stays mineable.
     # (2^24 - 32 is 32- but not 64-aligned: tall-tile-only, so Blackwell-only.)
@@ -339,25 +339,6 @@ def test_tile_layout_matches_reference_and_kernel(device):
     # tile_indices enumerates whole tall tiles: 16-row and 32-col strides.
     assert tile_indices(tall.tile_rows, 1) == list(range(16, 32))
     assert tile_indices(tall.tile_cols, 1) == list(range(32, 64))
-
-
-def test_m_buckets_parse_and_validate(monkeypatch):
-    monkeypatch.setenv("PEARL_M_BUCKETS", "8192,2048")
-    assert RuntimeSettings().m_buckets == (2048, 8192)
-    # 64-multiples below 256 are legal: decode batches use them and mine under
-    # the 64-row kernel tile instead of a 256-row bucket.
-    monkeypatch.setenv("PEARL_M_BUCKETS", "64,2048")
-    assert RuntimeSettings().m_buckets == (64, 2048)
-    for invalid in ("1000", "0", "-256", "32"):
-        monkeypatch.setenv("PEARL_M_BUCKETS", invalid)
-        with pytest.raises(ValueError, match="positive multiples of 64"):
-            RuntimeSettings()
-    # A bucket large enough that bucket * max_mineable_k overflows the hit
-    # signal's uint32 A-codes plane is rejected early, not at signal allocation.
-    overflow = (((1 << 32) - 1) // max_mineable_k() // 256 + 1) * 256
-    monkeypatch.setenv("PEARL_M_BUCKETS", str(overflow))
-    with pytest.raises(ValueError, match="overflows the hit signal"):
-        RuntimeSettings()
 
 
 @pytest.mark.parametrize("value", [0, float("inf"), float("nan")])

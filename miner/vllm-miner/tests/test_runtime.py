@@ -1,9 +1,13 @@
+import collections
+import sys
 import threading
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
+import torch
 from miner_base.settings import MinerSettings
-from vllm_miner import runtime
+from vllm_miner import pipeline, runtime, winners
 
 
 def test_init_async_manager_honors_env_rpc_transport(monkeypatch):
@@ -104,8 +108,6 @@ def test_init_replaces_a_cleanly_stopped_runtime_for_wake(monkeypatch):
 
     assert runtime._async_manager is replacement
     replacement.start.assert_called_once_with()
-    replacement.register_drain_barrier.assert_called_once_with(runtime.close_mining_admission)
-    replacement.register_drain_release.assert_called_once_with(runtime.open_mining_admission)
 
 
 @pytest.mark.parametrize(
@@ -138,56 +140,12 @@ def test_gpu_runtime_release_waits_for_memory_safety(
         wait_for_continuations,
     )
 
-    safe, error = runtime._gpu_runtime_safe_to_release(1.0)
+    safe, error = runtime.wait_for_gpu_runtime_quiesced(1.0)
 
     assert safe is expected
     assert (error is None) is expected
     assert producer_timeout == [1.0]
     assert continuation_timeout == ([] if not producer_idle else [pytest.approx(0.75)])
-
-
-def test_delete_state_cannot_reopen_admission_from_concurrent_flush(monkeypatch):
-    manager = runtime.AsyncLoopManager(Mock(), MinerSettings(no_gateway=True))
-    manager._submission_executor = Mock()
-    manager._accepting_submissions = True
-    phase_two_entered = threading.Event()
-    release_phase_two = threading.Event()
-    close_admission = Mock()
-    open_admission = Mock()
-
-    def wait_submissions(deadline, timeout, generation, stop_event) -> bool:
-        phase_two_entered.set()
-        assert release_phase_two.wait(timeout=5)
-        return manager._is_current_lifecycle(generation, stop_event)
-
-    manager._wait_submissions_empty = wait_submissions
-    manager.register_drain_barrier(close_admission)
-    manager.register_drain_release(open_admission)
-
-    monkeypatch.setattr(runtime, "_async_manager", manager)
-    monkeypatch.setattr(runtime, "_runtime_poisoned", False)
-    monkeypatch.setattr(runtime, "close_mining_admission", close_admission)
-    monkeypatch.setattr(runtime, "_gpu_runtime_safe_to_release", lambda _timeout: (True, None))
-
-    flush_result: list[bool] = []
-    flush = threading.Thread(
-        target=lambda: flush_result.append(manager.wait_until_drained(timeout=5))
-    )
-    try:
-        flush.start()
-        assert phase_two_entered.wait(timeout=5)
-
-        runtime.delete_state()
-        release_phase_two.set()
-        flush.join(timeout=5)
-
-        assert not flush.is_alive()
-        assert flush_result == [False]
-        open_admission.assert_not_called()
-        assert close_admission.call_count == 2
-    finally:
-        release_phase_two.set()
-        flush.join(timeout=5)
 
 
 def test_delete_state_poisons_when_safety_query_raises(monkeypatch):
@@ -196,7 +154,7 @@ def test_delete_state_poisons_when_safety_query_raises(monkeypatch):
     monkeypatch.setattr(runtime, "_runtime_poisoned", False)
     monkeypatch.setattr(
         runtime,
-        "_gpu_runtime_safe_to_release",
+        "wait_for_gpu_runtime_quiesced",
         Mock(side_effect=RuntimeError("CUDA query failed")),
     )
 
@@ -206,3 +164,56 @@ def test_delete_state_poisons_when_safety_query_raises(monkeypatch):
     manager.stop.assert_called_once_with(wait_for_submissions=False)
     assert runtime._async_manager is manager
     assert runtime._runtime_poisoned
+
+
+def test_teardown_resets_only_the_loaded_launch_modules(monkeypatch):
+    resets = []
+    for name in ("lps", "zero_pad", "dispatch_pack"):
+        module = ModuleType(f"vllm_miner.{name}")
+        module.reset = lambda name=name: resets.append(name)
+        monkeypatch.setitem(sys.modules, f"vllm_miner.{name}", module)
+    monkeypatch.delitem(sys.modules, "vllm_miner.w2_lps", raising=False)
+    runtime._reset_loaded_launch_caches()
+    assert resets == ["lps", "zero_pad", "dispatch_pack"]
+
+
+# --- run_serving_step_completion never fails a serving step -----------------------------------
+# A step-completion failure, a native panic included (pyo3's ``PanicException`` is a
+# ``BaseException``), is counted and logged; only ``KeyboardInterrupt`` and ``SystemExit``
+# propagate.
+
+
+class PanicException(BaseException):
+    """Stand-in for pyo3's PanicException."""
+
+
+@pytest.fixture
+def failing_step(monkeypatch):
+    monkeypatch.setattr(winners, "_hit_path_failures", collections.Counter())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def fail_with(exc):
+        def completion(device):
+            assert device == torch.device("cuda", 0)
+            raise exc
+
+        monkeypatch.setattr(pipeline, "graph_replay_step_completion", completion)
+
+    return fail_with
+
+
+def test_a_panic_in_step_completion_does_not_reach_serving(failing_step):
+    failing_step(PanicException("verifier panicked"))
+    runtime.run_serving_step_completion()
+    runtime.run_serving_step_completion()
+
+    assert dict(winners._hit_path_failures) == {("step_completion", "PanicException"): 2}
+
+
+@pytest.mark.parametrize("exc", [KeyboardInterrupt(), SystemExit(1)])
+def test_interrupts_propagate(failing_step, exc):
+    failing_step(exc)
+
+    with pytest.raises(type(exc)):
+        runtime.run_serving_step_completion()
+    assert not winners._hit_path_failures

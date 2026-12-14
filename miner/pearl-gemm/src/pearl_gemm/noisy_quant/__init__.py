@@ -8,19 +8,29 @@ fused device kernels, and ``_host.py`` the functional caller-owned launch.
 """
 
 from ._host import (
+    PAD_RECORD_WORDS,
     NoiseLoadMode,
     NoisyQuantConfig,
+    PadScatter,
     default_noisy_quant_config,
     noisy_quant,
+    noisy_quant_config_kwargs,
+    noisy_quant_workspace_shapes,
     pack_noise_factor,
+    resolve_noisy_quant_config,
     validate_noisy_quant_config,
 )
 
 __all__ = [
+    "PAD_RECORD_WORDS",
     "NoiseLoadMode",
     "NoisyQuantConfig",
+    "PadScatter",
     "default_noisy_quant_config",
     "noisy_quant",
+    "noisy_quant_config_kwargs",
+    "noisy_quant_workspace_shapes",
     "pack_noise_factor",
+    "resolve_noisy_quant_config",
     "validate_noisy_quant_config",
 ]

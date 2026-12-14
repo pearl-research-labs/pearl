@@ -2,22 +2,22 @@
 work already in flight. Pure host logic: no GPU needed."""
 
 import threading
-import time
 from collections import deque
+from types import SimpleNamespace
 
 import pytest
+import torch
 import vllm_miner.capture as gcs
-from miner_base.async_loop_manager import AsyncLoopManager
-from miner_base.settings import MinerSettings
-from pearl_gateway.config import MinerRpcConfig
+from vllm_miner import graph_replay, linear_op, pipeline
 from vllm_miner.capture import (
     gpu_mining_producer,
     graph_setup_no_mining,
-    in_graph_setup_no_mining,
-    mining_launches_suspended,
-    suspend_mining_launches,
     wait_for_mining_producers_idle,
 )
+
+
+def _gate_raised() -> bool:
+    return gcs._process_global_depth > 0
 
 
 def test_gate_refuses_producers_while_raised():
@@ -25,7 +25,7 @@ def test_gate_refuses_producers_while_raised():
         assert admitted  # open by default
 
     with graph_setup_no_mining():
-        assert in_graph_setup_no_mining()
+        assert _gate_raised()
         with gpu_mining_producer() as admitted:
             assert not admitted  # refused: capture owns the GPU
 
@@ -33,19 +33,29 @@ def test_gate_refuses_producers_while_raised():
         assert admitted  # released
 
 
+def test_graph_setup_no_mining_context_is_reentrant():
+    assert not _gate_raised()
+    with graph_setup_no_mining():
+        assert _gate_raised()
+        with graph_setup_no_mining():
+            assert _gate_raised()
+        assert _gate_raised()
+    assert not _gate_raised()
+
+
 def test_shared_capture_scope_gates_before_wait_and_holds_through_capture(monkeypatch):
     events = []
 
     def wait(timeout):
-        events.append(("wait", timeout, in_graph_setup_no_mining()))
+        events.append(("wait", timeout, _gate_raised()))
         return True
 
     monkeypatch.setattr(gcs, "wait_for_mining_producers_idle", wait)
     with gcs.mining_suspended_for_capture("lazy-vision", timeout=7.0):
-        events.append(("capture", in_graph_setup_no_mining()))
+        events.append(("capture", _gate_raised()))
 
     assert events == [("wait", 7.0, True), ("capture", True)]
-    assert not in_graph_setup_no_mining()
+    assert not _gate_raised()
 
 
 def test_shared_capture_scope_timeout_retains_durable_gate(_open_admission, monkeypatch):
@@ -57,8 +67,8 @@ def test_shared_capture_scope_timeout_retains_durable_gate(_open_admission, monk
     ):
         pytest.fail("capture began before mining quiesced")
 
-    assert not in_graph_setup_no_mining()
-    assert mining_launches_suspended()
+    assert not _gate_raised()
+    assert gcs._producer_permanently_suspended
     with gpu_mining_producer() as admitted:
         assert not admitted
 
@@ -72,18 +82,10 @@ def test_shared_capture_scope_exception_retains_durable_gate(_open_admission, mo
     ):
         raise RuntimeError("partial capture")
 
-    assert not in_graph_setup_no_mining()
-    assert mining_launches_suspended()
+    assert not _gate_raised()
+    assert gcs._producer_permanently_suspended
     with gpu_mining_producer() as admitted:
         assert not admitted
-
-
-def test_launch_suspension_does_not_block_context_preparation(_open_admission):
-    with suspend_mining_launches():
-        assert mining_launches_suspended()
-        with gpu_mining_producer() as admitted:
-            assert admitted
-    assert not mining_launches_suspended()
 
 
 def test_capture_waits_for_inflight_producer():
@@ -134,8 +136,6 @@ def _open_admission(monkeypatch):
     """close_mining_admission is sticky by design; isolate it per test."""
     monkeypatch.setattr(gcs, "_admission_closed", False)
     monkeypatch.setattr(gcs, "_process_global_depth", 0)
-    monkeypatch.setattr(gcs, "_launch_suspension_depth", 0)
-    monkeypatch.setattr(gcs, "_capture_launch_suspended", False)
     monkeypatch.setattr(gcs, "_producer_permanently_suspended", False)
     monkeypatch.setattr(gcs, "_pending_completions", deque())
 
@@ -143,11 +143,9 @@ def _open_admission(monkeypatch):
 def test_pending_completion_blocks_idle(_open_admission):
     event = _FakeEvent()
     gcs.register_mining_completion(event)
-    assert not gcs.mining_gpu_work_idle()
     assert not gcs.wait_for_mining_producers_idle(timeout=0.05)
     event.done = True
     assert gcs.wait_for_mining_producers_idle(timeout=1.0)
-    assert gcs.mining_gpu_work_idle()
 
 
 def test_completion_poll_does_not_oversleep_timeout(_open_admission, monkeypatch):
@@ -226,9 +224,9 @@ def test_waiters_see_idle_even_when_a_lagging_event_is_at_the_front(_open_admiss
     slow, fast = _FakeEvent(), _FakeEvent(done=True)
     gcs.register_mining_completion(slow)
     gcs.register_mining_completion(fast)
-    assert not gcs.mining_gpu_work_idle()
+    assert not gcs.wait_for_mining_producers_idle(timeout=0.05)
     slow.done = True
-    assert gcs.mining_gpu_work_idle()
+    assert gcs.wait_for_mining_producers_idle(timeout=1.0)
 
 
 def test_gate_depth_is_visible_across_threads(_open_admission):
@@ -236,110 +234,38 @@ def test_gate_depth_is_visible_across_threads(_open_admission):
     thread while producers may run on other threads."""
     seen = []
     with graph_setup_no_mining():
-        t = threading.Thread(target=lambda: seen.append(in_graph_setup_no_mining()))
+        t = threading.Thread(target=lambda: seen.append(_gate_raised()))
         t.start()
         t.join()
     assert seen == [True]
 
 
-def _drain_manager() -> AsyncLoopManager:
-    """A real manager, unstarted: __init__ sets every field the drain path reads.
+def test_capture_window_admits_captured_launches_while_the_gate_holds(monkeypatch):
+    """Mining in CUDA graphs keeps the gate's default: during capture_model the eager
+    producers stay refused, and only launches the capture window admits
+    record (into the graph, not onto the GPU)."""
+    # Imported before hit_signal_for is patched: lps binds pipeline.hit_signal_for at import.
+    import vllm_miner.lps  # noqa: F401
 
-    Constructed rather than stubbed so future manager state cannot silently
-    bypass these tests.
-    """
-    return AsyncLoopManager(MinerRpcConfig(), MinerSettings(no_gateway=True))
-
-
-def test_flush_completes_while_a_producer_loop_keeps_running(_open_admission):
-    """A flush must not require a global gap in producer admission.
-
-    Serving forwards take a producer slot per launch, so a drain that waits
-    for ``_active_producers == 0`` while leaving admission open can wait for a
-    window that never opens under load. The flush closes admission, waits, and
-    re-opens.
-    """
-    manager = _drain_manager()
-    manager.register_drain_predicate(gcs.mining_gpu_work_idle)
-    manager.register_drain_barrier(gcs.close_mining_admission)
-    manager.register_drain_release(gcs.open_mining_admission)
-
-    stop = threading.Event()
-    admitted_after_flush = []
-
-    def producer_loop() -> None:
-        while not stop.is_set():
-            with gcs.gpu_mining_producer() as admitted:
-                if admitted:
-                    time.sleep(0.001)
-
-    driver = threading.Thread(target=producer_loop, daemon=True)
-    driver.start()
-    try:
-        assert manager.wait_until_drained(timeout=5.0), (
-            "flush timed out while a producer loop was running"
-        )
-        # Re-opened: the loop must be able to mine again after a flush.
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not admitted_after_flush:
-            with gcs.gpu_mining_producer() as admitted:
-                if admitted:
-                    admitted_after_flush.append(True)
-        assert admitted_after_flush, "flush left mining admission closed"
-    finally:
-        stop.set()
-        driver.join(timeout=5.0)
-
-
-def test_overlapping_flushes_run_complete_serial_cycles(_open_admission):
-    """Each concurrent caller owns one complete close/wait/reopen cycle."""
-    manager = _drain_manager()
-    lock = threading.Lock()
-    barrier_count = 0
-    release_count = 0
-
-    def barrier() -> None:
-        nonlocal barrier_count
-        gcs.close_mining_admission()
-        with lock:
-            barrier_count += 1
-
-    def release() -> None:
-        nonlocal release_count
-        with lock:
-            release_count += 1
-        gcs.open_mining_admission()
-
-    manager.register_drain_barrier(barrier)
-    manager.register_drain_release(release)
-    results: list[bool] = []
-    flushes = [
-        threading.Thread(target=lambda: results.append(manager.wait_until_drained(timeout=5.0)))
-        for _ in range(2)
-    ]
-    for flush in flushes:
-        flush.start()
-    for flush in flushes:
-        flush.join(timeout=5.0)
-
-    assert all(not flush.is_alive() for flush in flushes)
-    assert results == [True, True]
-    assert barrier_count == 2
-    assert release_count == 2
-    with gpu_mining_producer() as admitted:
-        assert admitted
-
-
-def test_nested_producer_slots_keep_the_holder_named(_open_admission):
-    """One thread can hold nested slots; releasing the inner one must not erase a
-    holder the outer one still owns, or the diagnostic reports no holder while
-    the count says otherwise -- exactly when it is needed most."""
-    with gpu_mining_producer() as outer:
-        assert outer
-        with gpu_mining_producer() as inner:
-            assert inner
-            assert not gcs.mining_gpu_work_idle()
-        assert not gcs.mining_gpu_work_idle(), "the outer slot is still held"
-        assert gcs._producer_slots, "the outer holder must still be named"
-    assert gcs.mining_gpu_work_idle()
-    assert not gcs._producer_slots, "every slot released, so no holder remains"
+    monkeypatch.setattr(graph_replay, "_captures_graphs", True)
+    monkeypatch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=False))
+    monkeypatch.setattr(graph_replay, "_install_capture_end_hooks", lambda: None)
+    monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: None)
+    monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
+    monkeypatch.setattr(gcs, "wait_for_mining_producers_idle", lambda _timeout: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    state = SimpleNamespace(
+        layer_id=3,
+        layer_name="model.layers.3.self_attn.o_proj",
+        mineable=True,
+        experts=0,
+        n=6144,
+        k=16384,
+        job_ctx=SimpleNamespace(job=object()),
+        lock=threading.Lock(),
+    )
+    with gcs.mining_suspended_for_capture("capture_model"), graph_replay.capture_window():
+        with gpu_mining_producer() as admitted:
+            assert not admitted
+        assert linear_op._captured_admission(state, 4096) == (4096, state.job_ctx)
+    assert linear_op._captured_admission(state, 4096) is None

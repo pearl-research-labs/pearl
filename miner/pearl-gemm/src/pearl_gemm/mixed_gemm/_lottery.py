@@ -7,17 +7,16 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Boolean, Int32, Int64, Uint32, const_expr
 
+from .._utils._stats_ops import _asm_u32
 from ..pow._hit_signal import HIT_RECORD_MAGIC_WORDS, HitRecordLayout
 from ..protocol_constants import PEEL_COLS
-from ..tensor_hash_plus_stats._blake3 import _rotr32
 
 R2 = PEEL_COLS  # 2r peel columns
 DEFAULT_LTILE_ROWS = 4  # default merged lottery tile rows; 16 is also supported
 DEFAULT_LTILE_COLS = 128  # default merged tile cols
 # Committed merged lottery tile geometries the kernel implements: supported
-# ``ltile_rows``, and per row count the supported ``ltile_cols``. The 4-row
-# family keeps its historical column set; the 16-row family exists only to
-# shrink the peel proof (16x32), so it supports a single column count.
+# ``ltile_rows``, and per row count the supported ``ltile_cols``. The 16-row
+# family shrinks the peel proof (16x32) and supports a single column count.
 SUPPORTED_LTILE_ROWS: tuple[int, ...] = (4, 16)
 SUPPORTED_LTILE_COLS: dict[int, tuple[int, ...]] = {4: (64, 128, 192, 256), 16: (32,)}
 LANES = 16  # subtiles (= message words) per lottery tile
@@ -29,8 +28,15 @@ _HIT_COPY_UNROLL = 8
 
 
 def _fold_word(folded, word):
-    """One step of the lottery word fold: ``rotr32(folded * _FOLD_MUL + word, 19)``."""
-    return _rotr32(folded * Uint32(_FOLD_MUL) + word, 19)
+    """One step of the lottery word fold: ``rotr32(folded * _FOLD_MUL + word, 19)``.
+
+    Uses an explicit funnel shift (``shf.r.wrap.b32``).
+    """
+    return _asm_u32(
+        "shf.r.wrap.b32 $0, $1, $1, 19;",
+        "=r,r",
+        Uint32(folded * Uint32(_FOLD_MUL) + word),
+    )
 
 
 def _select(pred, a, b):
@@ -63,7 +69,8 @@ def _quad_transpose(x, quad_lane):
 class _HitGroup(NamedTuple):
     """The expert of a grouped (MoE) hit: the record's ``M`` is its block's
     ``rows``, ``GROUP_ID`` its ``index``, and its payload the plane rows
-    ``[row0, row0 + rows)``."""
+    ``[row0, row0 + rows)`` -- a segmented launch's segment rows, its key the
+    record's ``HASH_A``."""
 
     index: Int32
     row0: Int32
@@ -202,9 +209,12 @@ class _HitPublishMixin:
         win the ballot and mask a publishable hit in the same warp.
 
         ``tile_row``/``tile_column``/``in_bounds`` are the caller's lane-local
-        decode; the leader's values are the published ones. ``group`` (warp
-        uniform) publishes with group semantics: ``M`` is the group's rows,
-        ``GROUP_ID`` its index and the payload its rows of the planes.
+        decode; the leader's values are the published ones. ``group``
+        publishes with group semantics: ``M`` is the group's rows, ``GROUP_ID``
+        its index and the payload its rows of the planes; dense callers omit it
+        and record ``GROUP_ID`` 0. A segmented
+        caller passes lane-local attribution and no payload: only the elected
+        leader's values are published.
         """
         lane = cute.arch.lane_idx()
         # The ballot is deliberately unconditional: even when publication is

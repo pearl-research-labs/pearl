@@ -3,7 +3,7 @@ quantization, and peel kernel.
 
 The lottery-critical noise dot runs on the warp-level ``mma.sync`` e4m3 atom
 (``warp.MmaFP8Op`` m16n8k32), whose K = 32 datapath is bit-identical to the
-``tcgen05`` kind::f8f6f4 atom the verifier's ``B200`` replay models
+``tcgen05`` kind::f8f6f4 atom the verifier's SM100 replay models
 (``zk-pow/src/v4/api/utils.rs``), so the noise term entering the quantize
 chain is bit-exact against SM100 by construction: the four consumer warps
 compute ``noise (16 rows x bk) = E1_half (16 x K, e4m3) @ F1_tile^T (K x bk,
@@ -144,7 +144,7 @@ class _NoisyQuantSm120(_NoisyQuantRegisterPeel):
         factor_pipe.consumer_release(factor_read)
 
     @cute.jit
-    def _noise_values(self, noise, row_half, first_fragment_row, noise_values):
+    def _noise_words(self, noise, row_half, first_fragment_row, noise_words):
         """noise (16, bk) = E1_half @ F1_tile^T, K = 32, one atom per output
         from +0 -- the pinned arithmetic -- then the fp32 pairs straight from
         the accumulator: fragment (c, h, nb) at 4 * nb + 2 * h + c."""
@@ -161,5 +161,5 @@ class _NoisyQuantSm120(_NoisyQuantRegisterPeel):
             for fragment_half in cutlass.range_constexpr(2):
                 value = _C_FRAGMENT_VALUES * block + 2 * fragment_half
                 pair = fragment_half + 2 * block
-                noise_values[2 * pair] = noise_acc[value]
-                noise_values[2 * pair + 1] = noise_acc[value + 1]
+                noise_words[2 * pair] = noise_acc[value]
+                noise_words[2 * pair + 1] = noise_acc[value + 1]

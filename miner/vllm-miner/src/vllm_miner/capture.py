@@ -6,7 +6,6 @@ one condition variable with ``graph_setup_no_mining()`` and
 kernel or completion continuation.
 """
 
-import collections
 import contextlib
 import math
 import threading
@@ -22,19 +21,15 @@ from miner_utils import get_logger
 from .settings import runtime_settings
 
 _LOGGER = get_logger(__name__)
-_IDLE_REPORT_INTERVAL_S = 5.0
 _COMPLETION_POLL_S = 0.005
 DEFAULT_CAPTURE_QUIESCE_TIMEOUT_S = 60.0
 
 _STATE = threading.Condition()
 _process_global_depth = 0
-_launch_suspension_depth = 0
-_capture_launch_suspended = False
 _producer_permanently_suspended = False
+_producers_suspended = False
 _admission_closed = False
 _active_producers = 0
-_producer_slots: collections.Counter[str] = collections.Counter()
-_idle_report_after = 0.0
 
 
 class _CompletionEvent(Protocol):
@@ -69,24 +64,7 @@ def graph_setup_no_mining() -> Iterator[None]:
             _STATE.notify_all()
 
 
-def in_graph_setup_no_mining() -> bool:
-    return _process_global_depth > 0
-
-
-@contextlib.contextmanager
-def suspend_mining_launches() -> Iterator[None]:
-    """Suppress credited mined launches while startup preparation may still run."""
-    global _launch_suspension_depth
-    with _STATE:
-        _launch_suspension_depth += 1
-    try:
-        yield
-    finally:
-        with _STATE:
-            _launch_suspension_depth -= 1
-
-
-def _will_capture_cuda_graphs() -> bool:
+def will_capture_cuda_graphs() -> bool:
     try:
         from vllm.config import get_current_vllm_config
         from vllm.config.compilation import CUDAGraphMode
@@ -98,37 +76,35 @@ def _will_capture_cuda_graphs() -> bool:
         return mode is not None and mode != CUDAGraphMode.NONE
     except Exception:
         _LOGGER.warning(
-            "Could not resolve vLLM CUDA-graph mode; not pre-suspending mining.",
+            "Could not resolve vLLM CUDA-graph mode; assuming no CUDA graphs.",
             exc_info=True,
         )
         return False
 
 
-def suspend_submissions_until_capture_complete() -> None:
-    """Suspend mined launches across model-load -> capture_model when graphs are enabled."""
-    global _capture_launch_suspended
-    if not _will_capture_cuda_graphs():
-        return
+def suspend_mining_producers(reason: str) -> None:
+    """Close producer admission across separate framework hooks (vLLM sleep to wake-up)."""
+    global _producers_suspended
     with _STATE:
-        _capture_launch_suspended = True
+        _producers_suspended = True
+        _STATE.notify_all()
+    _LOGGER.debug(f"Mining producers suspended ({reason})")
 
 
-def resume_submissions_after_capture() -> None:
-    """Resume mined launches after capture_model or on the first real execute step."""
-    global _capture_launch_suspended
+def resume_mining_producers() -> None:
+    global _producers_suspended
     with _STATE:
-        _capture_launch_suspended = False
-
-
-def mining_launches_suspended() -> bool:
-    return (
-        _launch_suspension_depth > 0 or _capture_launch_suspended or _producer_permanently_suspended
-    )
+        _producers_suspended = False
+        _STATE.notify_all()
+    _LOGGER.debug("Mining producers resumed")
 
 
 def mining_producer_admission_open() -> bool:
     return (
-        not _admission_closed and _process_global_depth == 0 and not _producer_permanently_suspended
+        not _admission_closed
+        and _process_global_depth == 0
+        and not _producer_permanently_suspended
+        and not _producers_suspended
     )
 
 
@@ -140,7 +116,6 @@ def gpu_mining_producer() -> Iterator[bool]:
         admitted = mining_producer_admission_open()
         if admitted:
             _active_producers += 1
-            _producer_slots[threading.current_thread().name] += 1
     if not admitted:
         yield False
         return
@@ -149,10 +124,6 @@ def gpu_mining_producer() -> Iterator[bool]:
     finally:
         with _STATE:
             _active_producers -= 1
-            name = threading.current_thread().name
-            _producer_slots[name] -= 1
-            if _producer_slots[name] <= 0:
-                del _producer_slots[name]
             _STATE.notify_all()
 
 
@@ -181,28 +152,6 @@ def _prune_completions_locked() -> None:
     survivors = [e for e in _pending_completions if not e.query()]
     _pending_completions.clear()
     _pending_completions.extend(survivors)
-
-
-def mining_gpu_work_idle() -> bool:
-    global _idle_report_after
-    with _STATE:
-        producers, completions = _active_producers, 0
-        holders = sorted(f"{name}x{count}" for name, count in _producer_slots.items())
-        if not producers:
-            _prune_completions_locked()
-            completions = len(_pending_completions)
-        if not producers and not completions:
-            _idle_report_after = 0.0
-            return True
-        now = time.monotonic()
-        if now < _idle_report_after:
-            return False
-        _idle_report_after = now + _IDLE_REPORT_INTERVAL_S
-    _LOGGER.warning(
-        f"Mining GPU work not idle: active_producers={producers} "
-        f"pending_completions={completions} holders={holders or 'none'}"
-    )
-    return False
 
 
 def wait_for_mining_producers_idle(timeout: float) -> bool:

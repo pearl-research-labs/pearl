@@ -805,3 +805,105 @@ def test_failed_canonical_proof_is_rejected(mock_verify):
 
     mock_verify.assert_called_once()
     client.submit_plain_proof.assert_not_called()
+
+
+def _regenerated(opening: OpenedBlockInfo, key_b: bytes, reads: list[slice] | None = None):
+    from miner_base.block_submission import RegeneratedB
+    from miner_base.commitment import retain_planes
+
+    codes, scales = opening.b_codes, opening.b_scales
+    retained = retain_planes([codes, scales], key_b, opening.mining_config.chunk_size, threads=4)
+
+    def read_rows(rows: slice) -> tuple[torch.Tensor, torch.Tensor]:
+        if reads is not None:
+            reads.append(rows)
+        return codes[rows].clone(), scales[rows].clone()
+
+    return replace(
+        opening,
+        b_codes=None,
+        b_scales=None,
+        b_regenerated=RegeneratedB(retained, read_rows),
+    )
+
+
+@pytest.mark.parametrize("subtree_bytes", [4096, None])
+@pytest.mark.parametrize("tile", list(_TILE_CONFIGS))
+def test_regenerated_b_proof_equals_the_host_plane_proof(tile, subtree_bytes, monkeypatch):
+    """A B kept only as retained subtree values, opened from regenerated rows, yields the
+    byte-identical proof of the host-plane path, and the verifier accepts it."""
+    from miner_base import commitment
+
+    if subtree_bytes is not None:
+        monkeypatch.setattr(commitment, "SUBTREE_BYTES", subtree_bytes)
+    header = make_plain_peel_header(nbits=ALWAYS_WIN_NBITS)
+    _, key_b = commitment_keys(bytes(header.to_bytes()), PARENT_BYTES)
+    opening = _opening(config=_TILE_CONFIGS[tile]())
+    reads: list[slice] = []
+    lazy = _regenerated(opening, key_b, reads)
+
+    proof = create_proof(lazy.owned_copy(), header, PARENT_BYTES)
+    assert proof.to_base64() == create_proof(opening, header, PARENT_BYTES).to_base64()
+    accepted, message = verify_plain_proof_for_cert_version(CERT_VERSION_PLAIN_FP8, header, proof)
+    assert accepted, message
+    assert len(reads) == 1
+    if subtree_bytes is not None:
+        # Small subtrees: the opening regenerates only the rows around the opened tile.
+        assert reads[0].stop - reads[0].start < _N
+
+    # Random B rows: still the same proof bytes as the whole-tree opening.
+    gen = torch.Generator().manual_seed(7)
+    b = PrequantMatrix.encode(
+        torch.randn(_N, opening.mining_config.common_dim, generator=gen).to(torch.bfloat16)
+    )
+    noisy = replace(opening, b_codes=b.int_values, b_scales=b.scales)
+    assert (
+        create_proof(_regenerated(noisy, key_b), header, PARENT_BYTES).to_base64()
+        == create_proof(noisy, header, PARENT_BYTES).to_base64()
+    )
+
+
+def test_regenerated_moe_b_proof_verifies(monkeypatch):
+    from miner_base import commitment
+
+    monkeypatch.setattr(commitment, "SUBTREE_BYTES", 8192)
+    per_expert, w, tile = _round_robin_routing(4, 2), 2, 3
+    experts, n_e = len(per_expert), _N
+    config = replace(default_mining_config(k=_K, rank=32, ltile_cols=128), experts=experts)
+    a = PrequantMatrix.encode(torch.zeros(_M, _K, dtype=torch.bfloat16))
+    b = PrequantMatrix.encode(torch.zeros(experts * n_e, _K, dtype=torch.bfloat16))
+    moe = MoEBlockInfo(
+        expert_index=w,
+        inner_a_rows=tuple(_tile_indices(config.tile_rows, tile)),
+        routing=tuple(t for rows in per_expert for t in rows),
+        offsets=tuple(_cumulative(per_expert)),
+    )
+    expert_rows = moe.expert_rows()
+    opening = OpenedBlockInfo(
+        a_row_indices=tuple(expert_rows[i] for i in moe.inner_a_rows),
+        b_column_indices=tuple(w * n_e + c for c in _tile_indices(config.tile_cols, 0)),
+        a_codes=a.int_values,
+        a_scales=a.scales,
+        b_codes=b.int_values,
+        b_scales=b.scales,
+        mining_config=config,
+        moe=moe,
+    )
+    header = make_plain_peel_header(nbits=ALWAYS_WIN_NBITS)
+    _, key_b = commitment_keys(bytes(header.to_bytes()), PARENT_BYTES)
+    proof = create_proof(_regenerated(opening, key_b), header, PARENT_BYTES)
+    assert proof.to_base64() == create_proof(opening, header, PARENT_BYTES).to_base64()
+    accepted, message = verify_plain_proof_for_cert_version(CERT_VERSION_PLAIN_FP8, header, proof)
+    assert accepted, message
+
+
+def test_regenerated_b_rejects_another_job_and_host_planes():
+    header = make_plain_peel_header(nbits=ALWAYS_WIN_NBITS)
+    _, key_b = commitment_keys(bytes(header.to_bytes()), PARENT_BYTES)
+    opening = _opening()
+    other = _regenerated(opening, bytes(32))
+    with pytest.raises(ValueError, match="another job"):
+        create_proof(other, header, PARENT_BYTES)
+    lazy = _regenerated(opening, key_b)
+    with pytest.raises(ValueError, match="no host planes"):
+        create_proof(replace(lazy, b_codes=opening.b_codes), header, PARENT_BYTES)

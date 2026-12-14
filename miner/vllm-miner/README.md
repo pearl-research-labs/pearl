@@ -10,12 +10,18 @@ Select the plugin with `--quantization pearl` (BF16 checkpoints carry no
 quantization config; the plugin default-constructs). At load time every
 supported linear layer is encoded to the schema's committed FP10 planes (one
 int8 code per value + one BF16 scale per 8 values) with the reference
-`PrequantMatrix.encode`, and an FP8 fallback operand is derived from those
-planes. Eligible prefills run the four-op mined pipeline
-(`pre_quant -> tensor_hash_plus_stats -> noisy_quant -> mixed_gemm`). Decode,
-small batches, capture windows, no-job periods, and mining failures serve
-through the FP8 fallback GEMM; startup also remains available on that fallback
-when initial B preparation is not yet ready. Excluded and unsupported layers
+`PrequantMatrix.encode`. Unmined forwards serve from the published B'; an FP8
+weight copy derived from the planes serves them instead when mining in graphs
+is off, or when a layer's B' cannot be published at load. Mining runs only
+inside captured CUDA graphs (see
+[Mining in CUDA graphs](#mining-in-cuda-graphs)): an eligible captured launch
+records the four-op mined pipeline
+(`pre_quant -> tensor_hash_plus_stats -> noisy_quant -> mixed_gemm`), and every
+replay mines. Eager forwards, captured sizes outside the mining bounds, no-job
+periods, and mining failures serve unmined; startup also remains available
+unmined when initial B preparation is not yet ready. Under `--enforce-eager`
+(no captured graphs) nothing mines: the worker logs once that mining is
+disabled and serves every forward unmined. Excluded and unsupported layers
 keep vLLM's unquantized BF16 path. All mined launches share one persistent
 `pearl_gemm.HitSignal` per CUDA device; the event-gated consumer atomically
 copies and re-arms it before validating a candidate, so the first-wins latch is
@@ -40,9 +46,9 @@ Capability gates:
 - Dense linear layers: a mined local shard needs `k % 512 == 0`,
   `n % 128 == 0`, and `n, k % 16 == 0` (FP8 fallback alignment). Layers that
   cannot mine on this device/shape keep their original BF16 path.
-- MoE expert layers (BF16 routed experts, see
-  [MoE expert mining](#moe-expert-mining)) mine their first grouped GEMM on
-  SM90, SM100 and SM120. MLA `.kv_b_proj` parameters stay on their source scheme
+- MoE expert layers mine only from block-FP8 checkpoints (see
+  [MoE expert mining](#moe-expert-mining)); BF16 routed experts keep vLLM's own
+  unquantized MoE method. MLA `.kv_b_proj` parameters stay on their source scheme
   because the model reads those weights directly instead of exclusively
   through the linear quantization method.
 - The worker subtracts a bounded post-profile allowance for the persistent hit
@@ -68,38 +74,32 @@ keeps the checkpoint's source scheme.
 
 ### MoE expert mining
 
-A BF16 routed-expert layer (vLLM `RoutedExperts`) is served by
-`PearlMoEMethod`, which mines the layer's first grouped GEMM, the fused
-gate/up projection `w13`. Its stacked `(E, 2I, H)` weight is committed as one
-`(E * 2I, H)` B operand whose expert count is bound into `pB`. A mined forward
-commits, seeds and noises the activation once at its token addresses, exactly
-like a dense layer; the router's expert ids are then sorted into the canonical
-routing table (each expert's tokens ascending), whose keyed roots `HR || HO`
-are bound into `noise seedA`. The noised rows are gathered into expert order
-and `pearl_gemm.grouped_mixed_gemm` runs every expert's `x_e @ w13_e^T` with
-the lottery on an expert-local lattice. The activation, the `w2` grouped GEMM
-and the router-weighted combine stay plain PyTorch. A winning tile is opened
-from the full committed activation at its routed tokens, plus the routing
-witness (`R[w]`'s opening and the offsets), into a cert-v4 MoE proof.
+A block-FP8 routed-expert layer (vLLM `RoutedExperts`) is served by
+`PearlFp8MoEMethod`, which mines the layer's fused gate/up projection `w13`
+(and, at decode, `w2`; see [Mining in CUDA graphs](#mining-in-cuda-graphs)).
+The stacked `(E, 2I, H)` weight is committed as one `(E * 2I, H)` B operand
+whose expert count is bound into `pB`. A mined forward commits, seeds and
+noises the activation once at its token addresses, exactly like a dense layer;
+the router's expert ids are then sorted into the canonical routing table (each
+expert's tokens ascending), whose keyed roots `HR || HO` are bound into
+`noise seedA`. The noised rows are gathered into expert order and
+`pearl_gemm.grouped_mixed_gemm` runs every expert's `x_e @ w13_e^T` with the
+lottery on an expert-local lattice. A winning tile is opened from the full
+committed activation at its routed tokens, plus the routing witness (`R[w]`'s
+opening and the offsets), into a cert-v4 MoE proof.
 
-Gates (a layer outside them keeps the engine's own unmined MoE path):
+Gates (a layer outside them keeps the checkpoint's own MoE method):
 
-- SM90, SM100 or SM120 with `pearl_gemm.supports_grouped_mixed_gemm`; SM120 runs the
-  grouped kernel's static tile schedule.
+- SM100, 128x128 weight blocks and dynamic activation scales; the worker must
+  capture CUDA graphs (an eager worker keeps the checkpoint method). Expert
+  parallelism is supported.
 - Per-expert `n_e = 2I` must be a multiple of the 128-column MoE lottery
   lattice (no lottery tile straddles two experts) and `(n_e, H)` must be a
   mineable dense shape (`H % 512 == 0`, `2048 <= H`).
-- BF16 checkpoint experts with an act-and-mul activation; no SwiGLU gate
-  parameters, expert biases, shared experts, LoRA, expert parallelism, or
-  router weights applied on the input. Quantized expert checkpoints keep
-  their source scheme.
-- `PearlMoEMethod` forces vLLM's Triton MoE backend for the layer (the
-  FlashInfer backends re-lay the expert weights out); ignored but otherwise
-  mineable expert layers also take it, unmined.
-- Mining is eager only: the routing is data dependent, so CUDA-graph captures
-  and declined forwards (small batches, no job, oversize buckets) serve the
-  inherited Triton path. A mined forward is credited with the whole lottery
-  tiles of every expert.
+- An act-and-mul activation; no SwiGLU gate parameters, expert biases, LoRA,
+  or router weights applied on the input.
+- BF16 (unquantized) routed experts are not mined: `pearl` returns no method
+  for them, so vLLM serves them with its own `UnquantizedFusedMoEMethod`.
 
 This upcast is **lossy in the sense that it cannot recover what the checkpoint
 already discarded**: mining and serving then run over already-quantized
@@ -110,17 +110,17 @@ once at load.
 ### CPU B preparation
 
 A layer's B side is keyed by a complete ancestor header and is reused while
-that ancestor stays in the four-header state window; once the window drops
-it, the first launch prepares a fresh B on the GPU inline, so every mined
-layer pays that preparation on the serving path at once. Instead, a helper process
-prepares the fresh B side on the host CPU ahead of time: the committed planes' digest,
-the noise lines, and B' and its peel, bit-identical to the GPU chain (the
-`pearl_mining` CPU B kernels, AVX-512 where the CPU has it). The next launch of that layer uploads
-it in place on the serving stream instead of running the GPU chain; a layer
-whose result is not ready in time still prepares inline. The helper maps the
-layers' host planes once (about one byte per weight element plus scales) and
-returns B' through a few page-locked shared slots, each the size of the
-largest mined layer (Hopper and Blackwell commitments).
+that ancestor stays in the four-header state window. A helper process prepares
+each mined layer's next B on the host CPU before its ancestor leaves the window:
+the committed planes' digest, the noise lines, and B' and its peel, bit-identical
+to the GPU chain (the `pearl_mining` CPU B kernels, AVX-512 where available).
+Each result lands in a page-locked shared slot that carries every
+`JOB_B_TENSORS` upload (`mining_config.py`), sized for the largest mined layer.
+Between two steps, `job_prep.publish_live_job` copies a ready result into the
+layer's steady GPU buffers that the captured graphs read. A layer with no ready
+result prepares its B on the GPU instead. Layers without host planes
+(`MINER_PIN_MINING_JOB`) prepare their B once at load and are not served by
+the helper.
 
 ## Installation
 
@@ -139,14 +139,27 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct --quantization pearl ...
 
 The authoritative names, defaults, bounds, and example for all `PEARL_*`
 execution controls are under [Runtime configuration](#runtime-configuration).
-Initial mining readiness and job loss fail open to FP8 serving; a job change
-re-prepares each layer's B operands in place on the serving stream the first
-time that layer launches under the new job. CUDA ownership failures remain
+Initial mining readiness and job loss fail open to unmined serving; a job change
+re-prepares each mined layer's B operands in place on the serving thread between
+two steps. CUDA ownership failures remain
 fail-closed and require worker restart.
 
 Shared miner knobs (`MINER_`-prefixed, `miner_base.settings`): `MINER_NO_MINING`,
-`MINER_NO_GATEWAY`, `MINER_SKIP_BLOCK_SUBMISSION`, and
-`MINER_SUBMISSION_INFLIGHT_LIMIT` (bounded CPU proof/RPC handoffs, default `8`).
+`MINER_NO_GATEWAY`, `MINER_SKIP_BLOCK_SUBMISSION`,
+`MINER_SUBMISSION_INFLIGHT_LIMIT` (bounded CPU proof/RPC handoffs, default `8`),
+and `MINER_PIN_MINING_JOB` (default `false`; see
+[Pinned mining job](#pinned-mining-job)).
+
+### Prefill cadence
+
+The plugin makes `vllm_miner.scheduler.StrictCadenceAsyncScheduler` vLLM's
+default scheduler (the log names the active one; a `--scheduler-cls` you pass
+is kept, and then the rules below are off). With data parallelism and
+`--prefill-schedule-interval N`, every prefill runs on a step that is a
+multiple of `N`, on all ranks together: a backlog left by the last cadence step
+waits for the next one, and a rank with only prefill work runs a dummy step
+until then instead of prefilling alone. Without `--prefill-schedule-interval`
+(default `1`) scheduling is stock.
 
 ## Running the Docker image
 
@@ -159,8 +172,8 @@ docker run --rm -it --gpus all -p 8000:8000 -p 8337:8337 -p 8339:8339 \
   --max-model-len 8192 --gpu-memory-utilization 0.9
 ```
 
-`--quantization pearl` encodes the mineable layers and every eligible served
-forward mines; the container passes `"$@"` through to `vllm serve` unchanged.
+`--quantization pearl` encodes the mineable layers and every eligible
+captured-graph replay mines; the container passes `"$@"` through to `vllm serve` unchanged.
 Set `MINER_NO_MINING=true` to run serve-only.
 
 ### Container lifecycle
@@ -174,17 +187,19 @@ dropped.
 ### Mining kill switch
 
 `MINER_NO_MINING=true` is the operator kill switch and stops mining
-altogether: no request-time mining, no B preparation and no kernel warmup.
+altogether: no captured mining, no B preparation and no kernel warmup.
 Selected layers are still FP10-encoded at load and serve on the FP8 fallback
 GEMM.
 
 Notes / constraints:
 
-- CUDA graphs work with vLLM's default `cudagraph_mode`; captured graphs
-  always replay the FP8 fallback, so mining runs on eager prefills.
-- TP/DP/EP workers own independent runtime, accounting, winner, and drain
-  state. Dense `LinearBase` shards route through Pearl, as do BF16 routed
-  experts without expert parallelism; other fused expert GEMMs remain native.
+- Mining runs only inside captured CUDA graphs (vLLM's default `cudagraph_mode`),
+  at the sizes set in [Mining in CUDA graphs](#mining-in-cuda-graphs); every other
+  captured size replays the unmined B' fallback. Under `--enforce-eager` (or
+  `cudagraph_mode` `NONE`) the worker serves without mining.
+- TP/DP/EP workers own independent runtime, accounting, winner, and admission
+  state. Dense `LinearBase` shards route through Pearl, as do block-FP8 routed
+  experts; other fused expert GEMMs, BF16 routed experts included, remain native.
 
 ## Runtime configuration
 
@@ -196,11 +211,7 @@ Unsupported devices or layer shapes stay on the serving fallback.
 | Variable | Default | Valid values | Applies to | Effect |
 |---|---:|---|---|---|
 | `PEARL_IGNORED_LAYERS` | empty | comma-separated exact prefixes or `re:` regular expressions | registration | Excludes matching framework layer prefixes from mining. |
-| `PEARL_MIN_MINING_TOKENS` | `1024` | integer `>= 4` | request-time/busy | Sends smaller serving forwards through the FP8 fallback. |
-| `PEARL_M_BUCKETS` | `2048,8192` | non-empty comma-separated positive multiples of 64 | request-time | Bounds compiled kernel variants. Request-time mining uses the smallest fitting bucket and falls back above the largest. |
-| `PEARL_WARMUP_COMPILE` | `true` | boolean | startup/job preparation | Compiles every configured pipeline variant off the serving path before mining engages. |
-| `PEARL_WINNER_CHECK_INFLIGHT_LIMIT` | `8` | integer `>= 1` | all mining launches | Caps retained launches awaiting event-gated inspection of the persistent hit signal. At the cap, mining is declined and serving falls back. |
-| `PEARL_COMPLETION_INFLIGHT_LIMIT` | `8` | integer `1..256` | all mining launches | Caps all event-gated credited launches, including no-gateway launches that retain no winner. At the cap, mining is declined before GPU allocation. Also sizes the mining memory kept off the KV cache (peak reservation scales ~linearly with it); raise only when profiling shows spare memory. |
+| `PEARL_WINNER_CHECK_INFLIGHT_LIMIT` | `8` | integer `>= 1` | mined graph replays | Caps winner checks awaiting event-gated inspection of the persistent hit signal. At the cap, a step's check falls to a background sweep of the signal. |
 | `PEARL_OOM_COOLDOWN_S` | `30` | finite float `> 0` | all mining GPU work | Suspends mining device-wide after OOM, then admits exactly one recovery probe; a no-op/stale attempt does not reopen ordinary admission. Serving continues on fallback without cache flush or device synchronization. |
 | `PEARL_RECON_CHUNK_ROWS` | `4096` | integer `>= 1` | quantized-checkpoint load | Identity rows fed per delegate `apply` when decoding a quantized weight back to BF16. Bounds the upcast's transient workspace; the free-memory budget check is the real OOM gate, so lower this only for a pathological shape whose per-chunk transient is too large. |
 | `PEARL_CPU_B_PREPARE_THREADS` | `8` | integer `>= 1` | job changes | Threads (torch and native kernels) of the helper process that prepares each layer's next B side on the host CPU, before the state window drops the ancestor its current B is keyed by (see [CPU B preparation](#cpu-b-preparation)). Blackwell commitments; other devices keep inline GPU preparation. |
@@ -211,25 +222,65 @@ Every credited launch reports **difficulty-normalized effective work** (`m*n*k`)
 to the gateway, so `total_hash`/hashrate is comparable across shapes/`k` and to
 network difficulty.
 
-Proof/RPC occupancy intentionally does not gate mining launches:
+Proof/RPC occupancy intentionally does not gate mining:
 `MINER_SUBMISSION_INFLIGHT_LIMIT` bounds actual proof work, while the independent
-winner/completion limits bound retained launch state. If a rare winner arrives
-with every proof slot occupied, its handoff waits up to 30 seconds.
+winner-check limit and the graph-step completions in flight bound retained state.
+If a rare winner arrives with every proof slot occupied, its handoff waits up to
+30 seconds.
 
-`PEARL_COMPLETION_INFLIGHT_LIMIT` also sizes the mining memory reserved off the
-KV cache. The default of `8` keeps enough concurrency to overlap mining with
-serving while leaving KV headroom; raise it only after confirming spare device
-memory in the startup log's `Reserved ... for bounded Pearl mining work` line.
+### Mining in CUDA graphs
 
-Example (SM100 request-time mining):
+Mining runs only inside captured CUDA graphs, and its shapes are constants,
+not environment variables. Token counts are per rank; MoE row counts are the
+rows gathered across the expert-parallel group. A worker that captures no
+graphs (`--enforce-eager`) does not mine: it logs once that mining is disabled,
+skips B preparation, kernel warmup and the mining memory reserve, and serves
+every forward unmined.
+
+What mines in a captured graph:
+
+- Block-FP8 routed experts at decode: w13 and w2, in FULL graphs.
+- MoE prefill: w13 on the gathered rows; the down projection is served unmined.
+- Attention `o_proj` in prefill-size captures only; decode serves it from B'.
+- The MTP layer in prefill only (its minimum is above the decode cap).
+
+The token and row ranges, the captured launch buckets and the graph-step
+completions in flight are constants in
+`vllm_miner/graph_replay.py`.
+
+`PEARL_IGNORED_LAYERS` selects the mined layers. For example, to mine only the
+routed experts and the attention `o_proj` of every decoder layer:
+
+```bash
+PEARL_IGNORED_LAYERS='re:^(?!model\.layers\.[0-9]+\.(?:mlp\.experts|self_attn\.o_proj)$).*'
+```
+
+### Pinned mining job
+
+`MINER_PIN_MINING_JOB=true` keeps the first mining job for the life of the
+worker: B is prepared once by CPU B at load, the GPU planes are released after
+publication, and an opened block's planes are regenerated on the CPU from the
+checkpoint rows at proof time. It is a benchmark mode, and the worker logs it: a
+pinned miner keeps mining a stale parent. Without it, job changes re-prepare
+B as described under [CPU B preparation](#cpu-b-preparation).
+
+### Worker sleep, wake-up and reload
+
+Level-1 `sleep` is supported: vLLM maps the offloaded weights back at the same
+addresses, so captured graphs and published B stay valid. Mining producers are
+held from `sleep` until every sleeping tag is awake again, and wake-up checks
+that no Pearl tensor moved. Level-2 `sleep` and `reload_weights` rewrite the
+weights the mining state was encoded from and are refused while any layer is
+registered with Pearl, even with mining disabled, because those layers serve
+from the copies encoded at load; restart the worker to serve new weights. A
+failed sleep, or a Pearl tensor that moved, disables mining for the process
+while serving continues.
+
+Example (SM100):
 
 ```bash
 PEARL_IGNORED_LAYERS='' \
-PEARL_MIN_MINING_TOKENS=1024 \
-PEARL_M_BUCKETS=2048,8192 \
-PEARL_WARMUP_COMPILE=true \
 PEARL_WINNER_CHECK_INFLIGHT_LIMIT=8 \
-PEARL_COMPLETION_INFLIGHT_LIMIT=8 \
 PEARL_OOM_COOLDOWN_S=30 \
 PEARL_RECON_CHUNK_ROWS=4096 \
 vllm serve meta-llama/Llama-3.1-8B-Instruct --quantization pearl

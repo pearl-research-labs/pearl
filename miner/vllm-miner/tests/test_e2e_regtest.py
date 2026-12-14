@@ -1,6 +1,7 @@
 """End-to-end mining against a real regtest node.
 
-vLLM serves a real model with ``--quantization pearl``; its mined prefills submit
+vLLM serves a real model with ``--quantization pearl``; its prefills, replayed in the
+captured dense-mining graph, submit
 FP8 proofs to ``pearl-gateway``, which ZK-proves them and submits blocks to a
 ``pearld --regtest`` node that verifies the V4 certificate before accepting.
 """
@@ -25,6 +26,9 @@ MODEL = os.environ.get("E2E_MODEL", "Qwen/Qwen3-0.6B")
 MINING_ADDRESS = "rprl1p94k8ffwc4ufn78r9cz5ln8zrxjvdeqraecpzu4vuvz36wrszy04qtcg0d2"
 RPC_USER, RPC_PASS = "user", "pass"
 BLOCK_TIMEOUT_S = 1800
+# The smallest captured size that admits dense-layer mining (mining runs only inside
+# captured CUDA graphs).
+DENSE_GRAPH_TOKENS = 2048
 
 
 def _free_port() -> int:
@@ -128,6 +132,11 @@ def test_vllm_mines_block_verified_by_regtest_node(tmp_path):
                 "8192",
                 "--gpu-memory-utilization",
                 "0.5",
+                # Prefill chunks of exactly DENSE_GRAPH_TOKENS replay its captured graph.
+                "--max-num-batched-tokens",
+                str(DENSE_GRAPH_TOKENS),
+                "--compilation-config",
+                json.dumps({"cudagraph_capture_sizes": [1, 2, 4, 8, DENSE_GRAPH_TOKENS]}),
             ],
         )
         _wait_until(
@@ -137,7 +146,7 @@ def test_vllm_mines_block_verified_by_regtest_node(tmp_path):
             "vLLM server",
         )
 
-        # Each prompt is well above PEARL_MIN_MINING_TOKENS, so its prefill is mined.
+        # Each prompt spans more than DENSE_GRAPH_TOKENS, so its first prefill chunk is mined.
         prompt = "Summarize the history of cryptography in detail. " * 300
         deadline = time.monotonic() + BLOCK_TIMEOUT_S
         while node_rpc("getblockcount") < 1:

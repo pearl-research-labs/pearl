@@ -5,6 +5,7 @@
 //! [`prepare_rows`] builds, for every B row, `B'` and the mid half of the B
 //! peel, `(beta (.) E_B@F_B - B') @ F_A^T`, from the row's prequant codes and
 //! scales, its `alpha`, `beta` and `l2`, and the job's lines.
+//! [`row_norms`] gives the exact row norms those row scales come from.
 //!
 //! `B'` is bit-identical to `Fp8E4M3Quant::noisy_quantize` on the committed
 //! device: the noise dot is that device's FP8 atom (an exact integer dot when
@@ -16,12 +17,12 @@
 //! mid half (BF16) take AVX-512 paths the CPU reports at run time; the scalar
 //! paths compute the same `B'`.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use plonky2_maybe_rayon::*;
 
 use crate::v4::api::dtype::fp8_e4m3_to_f32;
 use crate::v4::api::noise::sample_line;
-use crate::v4::api::prequant::BLOCK_SIZE;
+use crate::v4::api::prequant::{BLOCK_SIZE, exact_norms, l2_frame_width};
 use crate::v4::api::primitives::Hash256;
 
 /// Entries per noise line.
@@ -87,6 +88,39 @@ pub fn prepare_rows(rows: &BRows, arithmetic: DeviceArithmetic, b_prime: &mut [u
     let isa = Isa::detect();
     let integer_dot = arithmetic.window_bits == BLACKWELL_WINDOW_BITS && integer_noise_dot_exact(rows.e_b, rows.f_b);
     prepare_rows_with(isa, integer_dot, rows, arithmetic, b_prime, mid)
+}
+
+/// Rows per [`row_norms`] work item.
+const NORM_GRAIN: usize = 64;
+
+/// Writes every B row's exact norms from its prequant planes (`codes`
+/// `(n, k)`, `scales` `(n, k / BLOCK_SIZE)` BF16): the verifier's
+/// [`exact_norms`] `(l2, linf)` BF16 codes, rows in parallel.
+pub fn row_norms(codes: &[i8], scales: &[u16], k: usize, l2: &mut [u16], linf: &mut [u16]) -> Result<()> {
+    ensure!(
+        k > 0 && k.is_multiple_of(BLOCK_SIZE),
+        "k={k} must be a positive multiple of {BLOCK_SIZE}"
+    );
+    // Checked here too, as no row may reach `exact_norms`.
+    l2_frame_width(k)?;
+    let n = l2.len();
+    ensure!(linf.len() == n, "l2 and linf must hold one value per row");
+    let cells = n.checked_mul(k).context("n * k overflows usize")?;
+    ensure!(codes.len() == cells, "codes must be (n, k)");
+    ensure!(scales.len() == cells / BLOCK_SIZE, "scales must be (n, k / {BLOCK_SIZE})");
+    codes
+        .par_chunks(NORM_GRAIN * k)
+        .zip(scales.par_chunks(NORM_GRAIN * k / BLOCK_SIZE))
+        .zip(l2.par_chunks_mut(NORM_GRAIN).zip(linf.par_chunks_mut(NORM_GRAIN)))
+        .enumerate()
+        .try_for_each(|(chunk, ((codes, scales), (l2, linf)))| {
+            let norms = exact_norms(codes, scales, l2.len(), k, BLOCK_SIZE)
+                .with_context(|| format!("rows from {}", chunk * NORM_GRAIN))?;
+            for ((l2, linf), (row_l2, row_linf)) in l2.iter_mut().zip(linf.iter_mut()).zip(norms) {
+                (*l2, *linf) = (row_l2, row_linf);
+            }
+            Ok(())
+        })
 }
 
 // ---- Number formats ----
@@ -478,12 +512,13 @@ fn prepare_rows_with(
         "k={k} must be a positive multiple of {TILE_COLS}"
     );
     ensure!((2..=30).contains(&width), "noise window of {width} bits is not supported");
+    let cells = n.checked_mul(k).context("n * k overflows usize")?;
     ensure!(
-        rows.codes.len() == n * k && b_prime.len() == n * k,
+        rows.codes.len() == cells && b_prime.len() == cells,
         "codes and B' must be (n, k)"
     );
     ensure!(
-        rows.scales.len() == n * k / BLOCK_SIZE,
+        rows.scales.len() == cells / BLOCK_SIZE,
         "scales must be (n, k / {BLOCK_SIZE})"
     );
     ensure!(
@@ -491,7 +526,7 @@ fn prepare_rows_with(
         "alpha, beta and l2 must hold one value per row"
     );
     ensure!(
-        rows.e_b.len() == n * RANK && mid.len() == n * RANK,
+        Some(rows.e_b.len()) == n.checked_mul(RANK) && Some(mid.len()) == n.checked_mul(RANK),
         "E_B and the mid half must be (n, {RANK})"
     );
     ensure!(
@@ -1063,7 +1098,6 @@ mod tests {
     use super::*;
     use crate::v4::api::dtype::f32_to_bf16;
     use crate::v4::api::noise::{Noise, OperandNoise, sample_noise};
-    use crate::v4::api::prequant::exact_norms;
     use crate::v4::api::primitives::Sides;
     use crate::v4::api::public_params::Device;
     use crate::v4::api::quantization::Fp8E4M3Quant;
@@ -1369,5 +1403,54 @@ mod tests {
         let error: f64 = got.iter().zip(expected).map(|(g, e)| (g - e).powi(2)).sum();
         let scale: f64 = expected.iter().map(|e| e.powi(2)).sum();
         (error / scale).sqrt()
+    }
+
+    /// The row norms are the verifier's exact norms, across work items.
+    #[test]
+    fn row_norms_are_the_verifiers_exact_norms() {
+        for (n, k) in [(1, 8), (2 * NORM_GRAIN + 3, 512), (9, 6144)] {
+            let (mut codes, mut scales) = planes(n, k, (n + k) as u64);
+            codes[..k].fill(0); // a zero row
+            if n > 1 {
+                codes[k..2 * k].fill(-128);
+            }
+            for (i, scale) in scales.iter_mut().enumerate() {
+                *scale = match i % 7 {
+                    0 => *scale | 0x8000, // negative
+                    1 => *scale & 0x007F, // subnormal or zero
+                    2 => 0,               // a dead block
+                    _ => *scale,
+                };
+            }
+            let expected = exact_norms(&codes, &scales, n, k, BLOCK_SIZE).unwrap();
+            let (mut l2, mut linf) = (vec![0u16; n], vec![0u16; n]);
+            row_norms(&codes, &scales, k, &mut l2, &mut linf).unwrap();
+            let got: Vec<(u16, u16)> = l2.into_iter().zip(linf).collect();
+            assert_eq!(got, expected, "(n, k) = ({n}, {k})");
+        }
+    }
+
+    /// A non-finite scale fails as the verifier fails it, naming its rows.
+    #[test]
+    fn row_norms_reject_non_finite_scales() {
+        let n = NORM_GRAIN + 1;
+        let mut scales = vec![0x3F80u16; n];
+        scales[NORM_GRAIN] = 0x7F80;
+        let (mut l2, mut linf) = (vec![0u16; n], vec![0u16; n]);
+        let err = row_norms(&vec![1i8; n * 8], &scales, 8, &mut l2, &mut linf).unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("rows from {NORM_GRAIN}")), "{err:#}");
+        assert!(format!("{err:#}").contains("not finite"), "{err:#}");
+    }
+
+    #[test]
+    fn row_norms_validate_shapes() {
+        let (mut l2, mut linf) = (vec![0u16; 2], vec![0u16; 2]);
+        assert!(row_norms(&[0; 16], &[0; 2], 8, &mut l2, &mut linf[..1]).is_err());
+        assert!(row_norms(&[0; 12], &[0; 2], 6, &mut l2, &mut linf).is_err());
+        assert!(row_norms(&[0; 16], &[0; 1], 8, &mut l2, &mut linf).is_err());
+        assert!(row_norms(&[0; 32], &[0; 4], 8, &mut l2, &mut linf).is_err());
+        assert!(row_norms(&[], &[], 1 << 28, &mut [], &mut []).is_err()); // past the L2 frame
+        assert!(row_norms(&[0; 16], &[0; 2], 8, &mut l2, &mut linf).is_ok());
+        assert!(row_norms(&[], &[], 8, &mut [], &mut []).is_ok());
     }
 }

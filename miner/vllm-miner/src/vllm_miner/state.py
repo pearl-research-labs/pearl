@@ -3,13 +3,19 @@
 import itertools
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from functools import cache, lru_cache
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
-from miner_base.block_submission import PrebuiltCommitment
-from miner_base.commitment import PlanarCommitment, commit_planes
+from miner_base.block_submission import PrebuiltCommitment, RegeneratedB
+from miner_base.commitment import (
+    PlanarCommitment,
+    RetainedPlanarCommitment,
+    RowsReader,
+    commit_planes,
+)
 from miner_base.prequant import PrequantMatrix
 from miner_base.protocol import (
     COMMITMENT_CHUNK_SIZE,
@@ -21,6 +27,7 @@ from miner_base.protocol import (
 from miner_utils import get_logger
 from pearl_gateway.comm.dataclasses import MiningJob
 
+from .act_quant import open_rows, quantize_per_token
 from .capture import cuda_device_index
 from .cpu_b import shared_copy
 from .mining_config import (
@@ -30,6 +37,7 @@ from .mining_config import (
     SCALE_BLOCK,
     expert_n,
     is_mineable_shape,
+    job_b_tensors,
     select_tile,
 )
 from .moe import validate_moe_dims
@@ -38,6 +46,12 @@ _LOGGER = get_logger(__name__)
 _NEXT_LAYER_ID = itertools.count(1)
 _FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 _BUILD_CHUNK_ROWS = 4096
+# Rows re-encoded per CPU step when a proof regenerates committed planes.
+_REGENERATE_CHUNK_ROWS = 1024
+# Rows per probe window when checking a plane source against the encoded planes.
+_PROBE_ROWS = 64
+# Committed-order checkpoint BF16 rows of a mined layer (row slice in, CPU ``(rows, k)`` out).
+type PlaneSource = Callable[[slice], torch.Tensor]
 
 
 # ---------------------------------------------------------------------------
@@ -110,23 +124,11 @@ def build_fp8_fallback(
     w_scale = torch.empty(1, n, dtype=torch.float32, device=weight.device)
     for start in range(0, n, _BUILD_CHUNK_ROWS):
         end = min(start + _BUILD_CHUNK_ROWS, n)
-        rows = end - start
-        blocks = weight[start:end].to(torch.float32).reshape(rows, -1, SCALE_BLOCK)
-        opened = (blocks * weight_scale[start:end].to(torch.float32).unsqueeze(-1)).reshape(rows, k)
+        opened = open_rows(weight[start:end], weight_scale[start:end])
         scale = opened.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / _FP8_MAX
         w_fp8[start:end] = (opened / scale).to(torch.float8_e4m3fn)
         w_scale[0, start:end] = scale.squeeze(1)
     return w_fp8, w_scale
-
-
-@cache
-def _resolve_vllm_fp8_quant():
-    try:
-        from vllm import _custom_ops as ops
-
-        return ops.scaled_fp8_quant
-    except Exception:
-        return None
 
 
 def fp8_fallback_gemm(
@@ -137,13 +139,7 @@ def fp8_fallback_gemm(
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Dynamic per-token FP8 quant + rowwise ``torch._scaled_mm``."""
-    vllm_quant = _resolve_vllm_fp8_quant()
-    if vllm_quant is not None:
-        x_fp8, x_scale = vllm_quant(x2d, use_per_token_if_dynamic=True)
-    else:
-        x_f32 = x2d.to(torch.float32)
-        x_scale = x_f32.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / _FP8_MAX
-        x_fp8 = (x_f32 / x_scale).to(torch.float8_e4m3fn)
+    x_fp8, x_scale = quantize_per_token(x2d)
     return torch._scaled_mm(
         x_fp8,
         w_fp8.t(),
@@ -188,17 +184,50 @@ class LayerBuffers:
     threshold_dev: torch.Tensor  # (32,) uint8
 
 
+class UnminedGemmWorkspace(NamedTuple):
+    """Launch scratch of a layer that serves unmined forwards from its published B'
+    (``unmined_gemm``), allocated at load (never in a capture)."""
+
+    # The projection's per-row-tile arrival counters, sized for the largest graph
+    # bucket; every launch leaves them zeroed.
+    counters: torch.Tensor
+    # 32 zero bytes: mixed_gemm's pow key, its never-winning threshold (no
+    # lottery value is below zero) and its B stamp (record_hits=False never
+    # publishes a record).
+    zeros: torch.Tensor
+
+    @classmethod
+    def allocate(cls, device: torch.device) -> "UnminedGemmWorkspace":
+        from pearl_gemm.activation_peel import activation_peel_counters_shape
+
+        from .graph_replay import BUCKETS
+
+        counters_shape = activation_peel_counters_shape(max(BUCKETS))
+        return cls(
+            counters=torch.zeros(counters_shape, dtype=torch.int32, device=device),
+            zeros=torch.zeros(32, dtype=torch.uint8, device=device),
+        )
+
+
 @dataclass
 class BProofContext:
-    """Lazy B-side CPU Merkle tree verified against GPU/CPU ``seed_b``."""
+    """B side of a proof, verified against GPU/CPU ``seed_b``.
+
+    With host planes (``codes``/``scales``) the CPU Merkle tree is built lazily from them.
+    Without (``MINER_PIN_MINING_JOB`` regenerate mode) ``retained`` holds the subtree chaining
+    values computed when the B was published (or their pending computation, for a B the GPU
+    prepared) and ``regenerate(rows)`` re-encodes the committed rows a proof opens.
+    """
 
     key_b: bytes
     ancestor_header: bytes
     seed_b: bytes
     p_b: bytes
-    codes: torch.Tensor
-    scales: torch.Tensor
+    codes: torch.Tensor | None
+    scales: torch.Tensor | None
     commit_leaf: int = COMMITMENT_CHUNK_SIZE
+    retained: RetainedPlanarCommitment | Future[RetainedPlanarCommitment] | None = None
+    regenerate: RowsReader | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _commitment: PlanarCommitment | None = field(default=None, init=False, repr=False)
 
@@ -210,6 +239,36 @@ class BProofContext:
                     raise RuntimeError("CPU B commitment disagrees with GPU plane roots")
                 self._commitment = commitment
             return PrebuiltCommitment(self._commitment, self.key_b)
+
+    def _retained_commitment(self) -> RetainedPlanarCommitment:
+        retained = self.retained
+        if isinstance(retained, Future):
+            retained = retained.result()
+        if retained is None:
+            raise RuntimeError("B proof context has neither host planes nor retained subtrees")
+        if noise_seed_b(retained.digest, self.key_b, self.p_b) != self.seed_b:
+            raise RuntimeError("retained B commitment disagrees with the published seed")
+        return retained
+
+    def opening(self) -> "BOpening":
+        """The B side of an opening: the host planes and their prebuilt tree, or (no host
+        planes) a B whose opened rows are regenerated under the retained subtree values."""
+        if self.codes is not None:
+            return BOpening(self.codes, self.scales, self.prebuilt_commitment(), None)
+        assert self.regenerate is not None
+        return BOpening(
+            None, None, None, RegeneratedB(self._retained_commitment(), self.regenerate)
+        )
+
+
+@dataclass(frozen=True)
+class BOpening:
+    """``OpenedBlockInfo``'s ``b_codes``/``b_scales``/``b_commitment``/``b_regenerated``."""
+
+    codes: torch.Tensor | None
+    scales: torch.Tensor | None
+    commitment: PrebuiltCommitment | None
+    regenerated: RegeneratedB | None
 
 
 @dataclass(frozen=True)
@@ -233,8 +292,8 @@ class LayerState:
     layer_id: int
     weight: torch.Tensor  # (n, k) int8, contiguous, CUDA
     weight_scale: torch.Tensor  # (n, k/8) bfloat16, contiguous, CUDA
-    weight_cpu: torch.Tensor
-    weight_scale_cpu: torch.Tensor
+    weight_cpu: torch.Tensor | None  # None: ``plane_source`` regenerates the planes
+    weight_scale_cpu: torch.Tensor | None
     n: int
     k: int
     mineable: bool
@@ -246,6 +305,48 @@ class LayerState:
     disabled_reason: str | None = None
     experts: int = 0
     top_k: int = 0
+    # MINER_PIN_MINING_JOB: the checkpoint BF16 rows this layer was encoded from (row slice
+    # in, ``(rows, k)`` out), in committed order; replaces the host planes.
+    plane_source: PlaneSource | None = None
+    # Set on layers that serve unmined forwards from their published B'
+    # instead of a weight copy.
+    unmined_workspace: UnminedGemmWorkspace | None = None
+    # Whether ``buffers`` hold a published B'; never reset, since a disabled
+    # layer keeps serving from it.
+    b_prime_published: bool = False
+    # A fused-SwiGLU MoE layer commits its gate/up rows interleaved
+    # (``interleave_gate_up``); its decode launch outputs them in that order.
+    swiglu: bool = False
+    # An expert-parallel MoE layer's expert count across the group: its unmined
+    # serve sizes the grouped tile for this rank's share of the routes.
+    global_experts: int | None = None
+    # Other tensors viewing ``weight`` / ``weight_scale`` storage (the layer's registered
+    # ``nn.Parameter``s), whose metadata eviction rewrites with the planes'.
+    plane_aliases: list[torch.Tensor] = field(default_factory=list, repr=False)
+    # Why the published B' is half rewritten (a failed in-place publication); the layer's
+    # graphs must not serve it again. Never reset.
+    serving_weights_corrupted: str | None = None
+
+    @property
+    def has_host_planes(self) -> bool:
+        return self.weight_cpu is not None
+
+    @property
+    def planes_resident(self) -> bool:
+        """Whether the GPU codes/scales planes still hold the weight (not evicted)."""
+        return self.weight.untyped_storage().nbytes() > self.weight.element_size()
+
+    def host_planes(self, rows: slice = slice(None)) -> tuple[torch.Tensor, torch.Tensor]:
+        """The committed host codes and scales of ``rows`` (all by default): the kept mirrors,
+        or re-encoded on the CPU from ``plane_source`` (a wrong source fails the proof's
+        subtree check)."""
+        start, stop, _ = rows.indices(self.n)
+        rows = slice(start, stop)
+        if self.weight_cpu is not None and self.weight_scale_cpu is not None:
+            return self.weight_cpu[rows], self.weight_scale_cpu[rows]
+        if self.plane_source is None:
+            raise RuntimeError(f"{self.layer_name} keeps no host planes and has no plane source")
+        return regenerate_planes(self.plane_source, rows)
 
     @property
     def lottery_n(self) -> int:
@@ -324,16 +425,11 @@ def _allocate_buffers(n: int, k: int, device: torch.device) -> LayerBuffers:
 
     commit_config, prepare_config = _b_configs(device_config_name(device), n, k)
     z = lambda shape, dtype: torch.zeros(shape, dtype=dtype, device=device)  # noqa: E731
+    uploads = {name: z(shape, dtype) for name, (shape, dtype) in job_b_tensors(n, k).items()}
+    uploads["alpha_b"].fill_(1)
+    uploads["inv_alpha_b"].fill_(1)
     return LayerBuffers(
-        b_prime=z((n, k), torch.float8_e4m3fn),
-        b_peel=z((n, 2 * RANK), torch.bfloat16),
-        alpha_b=torch.ones((n,), dtype=torch.bfloat16, device=device),
-        beta_b=z((n,), torch.bfloat16),
-        inv_alpha_b=torch.ones((n,), dtype=torch.float32, device=device),
-        e2=z((n, RANK), torch.float8_e4m3fn),
-        f1=z((RANK, k), torch.float8_e4m3fn),
-        f1_hl=z((k, PACKED_NOISE_K), torch.int8),
-        f2=z((RANK, k), torch.float8_e4m3fn),
+        **uploads,
         f2_hl=z((k, PACKED_NOISE_K), torch.int8),
         noise_lines=z((k, RANK), torch.float8_e4m3fn),
         root_codes=z((32,), torch.uint8),
@@ -375,10 +471,96 @@ def can_mine_layer(n: int, k: int, device: torch.device, experts: int = 0) -> bo
     )
 
 
+def regenerate_planes(source: PlaneSource, rows: slice) -> tuple[torch.Tensor, torch.Tensor]:
+    """Host int8 codes and BF16 scales of ``rows`` re-encoded from ``source`` on the CPU, so a
+    proof never touches the serving GPU. FP10 blocks lie within a row and the encode is
+    device-independent, so this equals the load-time encode bit for bit."""
+    if rows.stop <= rows.start:
+        raise ValueError(f"cannot regenerate the empty row range {rows}")
+    codes, scales = [], []
+    for start in range(rows.start, rows.stop, _REGENERATE_CHUNK_ROWS):
+        span = slice(start, min(start + _REGENERATE_CHUNK_ROWS, rows.stop))
+        pq = PrequantMatrix.encode(source(span).cpu())
+        codes.append(pq.int_values)
+        scales.append(pq.scales)
+    return torch.cat(codes), torch.cat(scales)
+
+
+def _plane_source_mismatch(
+    source: PlaneSource, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> str | None:
+    """Why ``source`` does not reproduce the just-encoded GPU planes through the proof-time
+    regeneration, or None. Probes the first, middle and last rows (an MoE gate/up stack puts
+    ``up`` in the second half), so a wrong expert or shard mapping shows up at load."""
+    n = weight.shape[0]
+    probe_rows = min(n, _PROBE_ROWS)
+    for start in sorted({0, n // 2 - (n // 2) % probe_rows, n - probe_rows}):
+        rows = slice(start, start + probe_rows)
+        try:
+            codes, scales = regenerate_planes(source, rows)
+        except Exception as exc:  # noqa: BLE001 -- any failure keeps the host planes
+            return f"source failed on rows {start}:{rows.stop} ({type(exc).__name__}: {exc})"
+        if not (
+            torch.equal(codes, weight[rows].cpu())
+            and torch.equal(scales.view(torch.int16), weight_scale[rows].cpu().view(torch.int16))
+        ):
+            return f"rows {start}:{rows.stop} re-encode differently"
+    return None
+
+
+def evict_resident_planes(state: LayerState) -> None:
+    """Free a layer's GPU codes/scales planes in place once its B is published; proofs
+    regenerate opened rows from ``plane_source``. Each storage shrinks to one element and the
+    planes and their ``plane_aliases`` keep their shape with zero strides, so every view stays
+    in bounds. The registry is re-keyed under its lock. Idempotent."""
+    if state.plane_source is None or state.weight_cpu is not None:
+        raise RuntimeError(f"{state.layer_name} cannot regenerate its planes; not evicting them")
+    with state.lock, _REGISTRY_LOCK:
+        if not state.planes_resident:
+            return
+        old_ptr = state.weight.data_ptr()
+        for plane in (state.weight, state.weight_scale):
+            storage = plane.untyped_storage()
+            views = [plane] + [
+                alias
+                for alias in state.plane_aliases
+                if alias.untyped_storage().data_ptr() == storage.data_ptr()
+            ]
+            storage.resize_(plane.element_size())
+            with torch.no_grad():
+                for view in views:
+                    view.set_(storage, 0, view.shape, (0,) * view.dim())
+        if _STATE_REGISTRY.get(old_ptr) is state:
+            del _STATE_REGISTRY[old_ptr]
+            _STATE_REGISTRY[state.weight.data_ptr()] = state
+
+
+def _interleaved_gate_up(bf16_weight: torch.Tensor, experts: int) -> torch.Tensor:
+    """Each expert's gate/up rows in the order a fused-SwiGLU launch reads them."""
+    if not experts:
+        raise ValueError("swiglu is an MoE gate/up layout")
+    from pearl_gemm.grouped_mixed_gemm import interleave_gate_up
+
+    n, k = bf16_weight.shape
+    return interleave_gate_up(bf16_weight.view(experts, n // experts, k)).view(n, k)
+
+
 def create_layer_state(
-    layer_name: str, bf16_weight: torch.Tensor, *, experts: int = 0, top_k: int = 0
+    layer_name: str,
+    bf16_weight: torch.Tensor,
+    *,
+    experts: int = 0,
+    top_k: int = 0,
+    plane_source: PlaneSource | None = None,
+    serve_from_published_weights: bool = False,
+    swiglu: bool = False,
+    global_experts: int | None = None,
 ) -> LayerState:
-    """Encode a loaded BF16 weight and allocate steady per-job mining buffers."""
+    """Encode a loaded BF16 weight and allocate steady per-job mining buffers.
+
+    A ``plane_source`` that reproduces the encoded planes (committed row order) replaces the
+    host mirrors. ``serve_from_published_weights`` serves unmined forwards from the published
+    B' instead of an FP8 weight copy. ``swiglu`` (MoE) commits gate/up rows interleaved."""
     if bf16_weight.dtype != torch.bfloat16 or bf16_weight.dim() != 2 or not bf16_weight.is_cuda:
         raise ValueError(
             f"expected a 2D CUDA bfloat16 weight, got {bf16_weight.dtype} "
@@ -389,16 +571,29 @@ def create_layer_state(
         raise ValueError(f"unsupported mining shape n={n}, k={k}")
     if experts or top_k:
         validate_moe_dims(experts, top_k)
+    if swiglu:
+        bf16_weight = _interleaved_gate_up(bf16_weight, experts)
 
     pq = PrequantMatrix.encode(bf16_weight)
     weight = pq.int_values.contiguous()
     weight_scale = pq.scales.contiguous()
-    w_fp8 = w_fp8_scale = None
-    if not experts:
+    w_fp8 = w_fp8_scale = workspace = None
+    if serve_from_published_weights:
+        workspace = UnminedGemmWorkspace.allocate(weight.device)
+    else:
         w_fp8, w_fp8_scale = build_fp8_fallback(weight, weight_scale)
 
     if not can_mine_layer(n, k, weight.device, experts):
         raise RuntimeError(f"layer {layer_name} (n={n}, k={k}) is not mineable on this device")
+
+    if plane_source is not None:
+        mismatch = _plane_source_mismatch(plane_source, weight, weight_scale)
+        if mismatch is not None:
+            _LOGGER.warning(
+                f"{layer_name}: plane source does not reproduce the committed planes "
+                f"({mismatch}); keeping host planes"
+            )
+            plane_source = None
 
     return LayerState(
         experts=experts,
@@ -407,15 +602,26 @@ def create_layer_state(
         layer_id=next(_NEXT_LAYER_ID),
         weight=weight,
         weight_scale=weight_scale,
-        weight_cpu=shared_copy(weight),
-        weight_scale_cpu=shared_copy(weight_scale),
+        weight_cpu=shared_copy(weight) if plane_source is None else None,
+        weight_scale_cpu=shared_copy(weight_scale) if plane_source is None else None,
+        plane_source=plane_source,
         n=n,
         k=k,
         mineable=True,
         buffers=_allocate_buffers(n, k, weight.device),
         w_fp8=w_fp8,
         w_fp8_scale=w_fp8_scale,
+        unmined_workspace=workspace,
+        swiglu=swiglu,
+        global_experts=global_experts,
     )
+
+
+def install_fp8_fallback(state: LayerState) -> None:
+    """Serve a B' layer's unmined forwards from an FP8 weight copy instead
+    (its B' could not be published before serving)."""
+    state.w_fp8, state.w_fp8_scale = build_fp8_fallback(state.weight, state.weight_scale)
+    state.unmined_workspace = None
 
 
 _STATE_REGISTRY: dict[int, LayerState] = {}
