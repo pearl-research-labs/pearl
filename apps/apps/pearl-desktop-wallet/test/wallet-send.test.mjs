@@ -177,3 +177,14 @@ test('history displays the exact large payment reviewed before sending', () => {
   assert.equal(formatGrains(payment.feeGrains), '0.00000111 PRL');
   assert.equal(formatGrains(Number.MAX_SAFE_INTEGER + 1), 'Unavailable');
 });
+
+test('older Oyster history preserves unique amounts and flags ambiguous grain values', () => {
+  const {activityRows} = loadSource()('src/main/services/wallet-service/transaction-formatter.ts');
+  const [payment, large] = activityRows([
+    {category: 'send', amount: -1.00000001, fee: -0.00000111},
+    {category: 'receive', amount: 70100000.00000004},
+  ]);
+  assert.equal(payment.amountGrains, 100000001);
+  assert.equal(payment.feeGrains, 111);
+  assert.equal(large.amountGrains, undefined);
+});

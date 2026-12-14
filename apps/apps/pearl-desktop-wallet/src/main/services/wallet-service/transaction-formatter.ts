@@ -3,6 +3,8 @@ import {Transaction} from '../../../types/transaction';
 export type RawTransaction = {
   txid: string;
   category: string;
+  amount?: number;
+  fee?: number;
   amount_grains?: number;
   fee_grains?: number;
   confirmations?: number;
@@ -14,15 +16,26 @@ export type RawTransaction = {
   generated?: boolean;
 };
 
+// Older Oyster replies contain only PRL. Use the legacy value only if
+// exactly one integer grain amount maps to it.
+function historyGrains(grains?: number, prl = 0): number | undefined {
+  if (grains !== undefined) return Number.isSafeInteger(grains) ? Math.abs(grains) : undefined;
+  const value = Math.abs(prl);
+  const candidate = Math.round(value * 1e8);
+  if (!Number.isSafeInteger(candidate) || candidate / 1e8 !== value) return undefined;
+  if ((candidate - 1) / 1e8 === value || (candidate + 1) / 1e8 === value) return undefined;
+  return candidate;
+}
+
 function formatTransaction(tx: RawTransaction): Transaction {
-  const amount = tx.amount_grains ?? 0;
+  const amount = historyGrains(tx.amount_grains, tx.amount);
   const isReceived = tx.category === 'receive' || tx.category === 'generate';
 
   return {
     txid: tx.txid,
     type: isReceived ? 'received' : amount === 0 && !tx.address ? 'internal' : 'sent',
-    amountGrains: Math.abs(amount),
-    feeGrains: Math.abs(tx.fee_grains ?? 0),
+    amountGrains: amount,
+    feeGrains: historyGrains(tx.fee_grains, tx.fee),
     confirmations: tx.confirmations || 0,
     time: tx.time * 1000,
     address: tx.address || '',

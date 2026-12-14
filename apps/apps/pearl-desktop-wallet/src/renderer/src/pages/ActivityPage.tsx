@@ -228,11 +228,11 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                         activity.type === 'received' ? 'text-green-700' : 'text-red-500'
                       }`}
                     >
-                      {activity.type === 'received' ? '+' : activity.type === 'internal' ? '' : '-'}
+                      {activity.amountGrains !== undefined && (activity.type === 'received' ? '+' : activity.type === 'internal' ? '' : '-')}
                       {formatGrains(activity.amountGrains)}
                     </div>
                     <div className="text-sm text-gray-600">{activity.confirmations} confirmations</div>
-                    {activity.feeGrains > 0 && (
+                    {activity.feeGrains !== 0 && (
                       <div className="text-xs text-gray-500">Fee: {formatGrains(activity.feeGrains)}</div>
                     )}
                   </div>

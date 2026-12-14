@@ -273,7 +273,7 @@ export default function WalletDashboard() {
                         activity.type === 'received' ? 'text-green-700' : 'text-red-500'
                       }`}
                     >
-                      {activity.type === 'received' ? '+' : activity.type === 'internal' ? '' : '-'}
+                      {activity.amountGrains !== undefined && (activity.type === 'received' ? '+' : activity.type === 'internal' ? '' : '-')}
                       {formatGrains(activity.amountGrains)}
                     </div>
                   </div>
