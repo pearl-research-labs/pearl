@@ -549,13 +549,13 @@ def _launch_prep(
     caller-facing buffer ``names``, the noise key, and the E-line ``msg_base``
     (label and instance index) differ. The compile cache key includes
     ``msg_base``. ``config=None`` is the device family's library
-    default. ``pad_only`` and ``scatter`` are the A-side pad-plane variant
-    (see ``noisy_quant``).
+    default. ``pad_only`` with its ``scatter`` is the A-side pad-plane
+    variant (see ``noisy_quant``).
     """
     # A real bool: ``1`` would alias ``True`` in the compile-cache key.
     require_bool("pad_only", pad_only)
-    if scatter is not None and not pad_only:
-        raise ValueError("scatter requires pad_only")
+    if pad_only != (scatter is not None):
+        raise ValueError("pad_only takes a scatter, and scatter requires pad_only")
     if codes.ndim != 2:
         raise ValueError(f"{names[0]} must be 2D")
     m, k = codes.shape
@@ -635,7 +635,6 @@ def _launch_prep(
         msg_base,
         primed_stride,
         pad_only,
-        scatter is not None,
     )
 
     def compile_variant():
@@ -656,7 +655,7 @@ def _launch_prep(
                 # A pad plane has no peel, so no k-slice rendezvous.
                 "cluster_rendezvous": cluster_rendezvous and not pad_only,
                 "pad_only": pad_only,
-                "has_scatter": scatter is not None,
+                "nonce_tail_only": pad_only,
             }
         return cute.compile(
             _KERNELS[arch](
@@ -668,7 +667,6 @@ def _launch_prep(
                 consts=_scale_constants(device_capability),
                 load_mode=resolved.noise_load_mode,
                 rows=resolved.noise_rows,
-                nonce_tail_only=pad_only,
                 **family_kwargs,
             ),
             *args,
@@ -759,8 +757,8 @@ def noisy_quant(
     whose stats are the only nonzero ones; the caller's contract, not
     validated) without the peel (``a_peel`` is
     left untouched and the k-slice workspaces are not used). A', alpha, beta
-    and E1 equal the full launch's bit for bit. ``scatter`` additionally
-    copies a staged pad record into place first (see ``PadScatter``),
+    and E1 equal the full launch's bit for bit. It takes a ``scatter``, which
+    first copies a staged pad record into place (see ``PadScatter``),
     replacing a separate scatter launch.
     """
     _launch_prep(

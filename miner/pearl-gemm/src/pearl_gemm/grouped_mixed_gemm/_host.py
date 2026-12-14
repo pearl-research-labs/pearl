@@ -272,8 +272,8 @@ def launch_cluster_n(config: GroupedMixedGemmConfig, cum_m: int, num_groups: int
     return select_cluster_n(config.mma_sm, cum_m, num_groups)
 
 
-# The operands that exist only to produce ``out``: the BF16 peel matrices and
-# the row/column unscale vectors. Dropping ``out`` drops all of them.
+# The output and the operands that exist only to produce it: the BF16 peel
+# matrices and the row/column unscale vectors.
 _OUTPUT_OPERANDS = ("out", "a_peel", "b_peel", "alpha_a", "inv_alpha_b")
 
 
@@ -303,7 +303,6 @@ def _u32_fake():
 class _Variant:
     """Every compile-time switch of one mining kernel (the compile cache key)."""
 
-    emit_output: bool
     snapshot_payload: bool
     ltile_rows: int
     ltile_cols: int
@@ -357,21 +356,19 @@ def _compile_variant(capability: tuple, v: _Variant):
     bf16 = cutlass.BFloat16
     a_fake = make_fake_tensor(fp8, (_sym(), _sym(16)), leading_dim=1, divisibility=16)
     b_fake = make_fake_tensor(fp8, (_sym(), _sym(16)), leading_dim=1, divisibility=16)
-    c_fake = pa_fake = pb_fake = ala_fake = alb_fake = None
-    if v.emit_output:
-        c_fake = (
-            make_fake_tensor(fp8, (_sym(), _sym(16)), leading_dim=1, divisibility=16)
-            if v.swiglu_fp8
-            else make_fake_tensor(bf16, (_sym(), _sym(8)), leading_dim=1, divisibility=8)
-        )
-        pa_fake = make_fake_tensor(bf16, (_sym(), R2), leading_dim=1, divisibility=8)
-        pb_fake = make_fake_tensor(bf16, (_sym(), R2), leading_dim=1, divisibility=8)
-        ala_fake = (
-            make_fake_tensor(cutlass.Float32, (_sym(),), leading_dim=0, divisibility=4)
-            if v.reduce_combine
-            else make_fake_tensor(bf16, (_sym(),), leading_dim=0, divisibility=8)
-        )
-        alb_fake = make_fake_tensor(cutlass.Float32, (_sym(),), leading_dim=0, divisibility=4)
+    c_fake = (
+        make_fake_tensor(fp8, (_sym(), _sym(16)), leading_dim=1, divisibility=16)
+        if v.swiglu_fp8
+        else make_fake_tensor(bf16, (_sym(), _sym(8)), leading_dim=1, divisibility=8)
+    )
+    pa_fake = make_fake_tensor(bf16, (_sym(), R2), leading_dim=1, divisibility=8)
+    pb_fake = make_fake_tensor(bf16, (_sym(), R2), leading_dim=1, divisibility=8)
+    ala_fake = (
+        make_fake_tensor(cutlass.Float32, (_sym(),), leading_dim=0, divisibility=4)
+        if v.reduce_combine
+        else make_fake_tensor(bf16, (_sym(),), leading_dim=0, divisibility=8)
+    )
+    alb_fake = make_fake_tensor(cutlass.Float32, (_sym(),), leading_dim=0, divisibility=4)
     key_fake, thr_fake, hash_b_fake = _u32_fake(), _u32_fake(), _u32_fake()
     record_fake = _u32_fake()
     lock_fake = make_fake_tensor(cutlass.Int32, (_sym(),), leading_dim=0, divisibility=4)
@@ -458,12 +455,12 @@ def _trailing_operands(*operands):
     return tuple(operands)
 
 
-def _resolve_emit_output(
-    out: torch.Tensor | None,
-    a_peel: torch.Tensor | None,
-    b_peel: torch.Tensor | None,
-    alpha_a: torch.Tensor | None,
-    inv_alpha_b: torch.Tensor | None,
+def _require_output_operands(
+    out: torch.Tensor,
+    a_peel: torch.Tensor,
+    b_peel: torch.Tensor,
+    alpha_a: torch.Tensor,
+    inv_alpha_b: torch.Tensor,
     cum_m: int,
     num_groups: int,
     n: int,
@@ -472,26 +469,14 @@ def _resolve_emit_output(
     swiglu_fp8: bool = False,
     source_rows: int | None = None,
     reduce_combine: bool = False,
-) -> bool:
-    """Select and validate the output or the lottery-only variant.
+) -> None:
+    """Validate the output, peel and unscale operands, all required.
 
     ``source_rows`` (indexed A): ``a_peel`` / ``alpha_a`` are the
     unpermuted ``source_rows``-row operands the kernel reads by index.
-
-    All five operands present compiles the output kernel, all five ``None``
-    the lottery-only kernel; any other mixture is a caller bug and raises.
     """
-    operands = (out, a_peel, b_peel, alpha_a, inv_alpha_b)
-    present = [t is not None for t in operands]
-    if any(present) != all(present):
-        raise ValueError(
-            f"{', '.join(_OUTPUT_OPERANDS)} must be all present (output kernel) "
-            "or all None (lottery-only kernel)"
-        )
-    if not any(present):
-        if swiglu or reduce_combine:
-            raise ValueError("swiglu / reduce_combine needs the output variant")
-        return False
+    if any(t is None for t in (out, a_peel, b_peel, alpha_a, inv_alpha_b)):
+        raise ValueError(f"{', '.join(_OUTPUT_OPERANDS)} are required")
     out_rows = out.shape[0] if reduce_combine and out.dim() == 2 else cum_m
     for name, tensor, dtype, shape in (
         ("a_peel", a_peel, torch.bfloat16, (source_rows or cum_m, R2)),
@@ -513,7 +498,6 @@ def _resolve_emit_output(
         # The FP8 SwiGLU epilogue stores each 128-code group as 32-byte words.
         alignment = 32 if name == "out" and swiglu_fp8 else 16
         require_tensor(name, tensor, dtype=dtype, shape=shape, device=device, alignment=alignment)
-    return True
 
 
 def _resolve_payload_planes(
@@ -578,13 +562,13 @@ def _validate_segments(
 def grouped_mixed_gemm(
     a_prime: torch.Tensor,
     b_prime: torch.Tensor,
-    a_peel: torch.Tensor | None,
-    b_peel: torch.Tensor | None,
-    alpha_a: torch.Tensor | None,
-    inv_alpha_b: torch.Tensor | None,
+    a_peel: torch.Tensor,
+    b_peel: torch.Tensor,
+    alpha_a: torch.Tensor,
+    inv_alpha_b: torch.Tensor,
     pow_key: torch.Tensor,
     threshold: torch.Tensor,
-    out: torch.Tensor | None,
+    out: torch.Tensor,
     m_indptr: torch.Tensor,
     hit_signal: HitSignal,
     a_codes: torch.Tensor | None,
@@ -626,8 +610,6 @@ def grouped_mixed_gemm(
 
     Variants (SM100 unless noted; each a compile variant):
 
-    - ``out``, ``a_peel``, ``b_peel``, ``alpha_a``, ``inv_alpha_b`` all ``None``:
-      the lottery-only kernel. SM90 / SM120 compile the output kernel only.
     - ``a_codes`` / ``a_scales``: a hit record carries the expert's rows as payload
       when they fit; both ``None`` publishes payload-less records.
     - ``swiglu``: ``out`` is the bf16 ``(cum_m, n / 2)`` silu(gate) * up of
@@ -713,7 +695,7 @@ def grouped_mixed_gemm(
     reduce_combine = _require_combine(
         combine_tokens, arch, a_rows, swiglu, store_rows, route, config, cum_m, device
     )
-    emit_output = _resolve_emit_output(
+    _require_output_operands(
         out,
         a_peel,
         b_peel,
@@ -728,8 +710,6 @@ def grouped_mixed_gemm(
         a_prime.shape[0] if a_rows is not None else None,
         reduce_combine=reduce_combine,
     )
-    if not emit_output and arch is not Arch.SM100:
-        raise ValueError(f"the lottery-only kernel is implemented on SM100 only, got {arch.name}")
     require_u32("layer_id", layer_id)
     require_bool("record_hits", record_hits)
     require_hit_signal(hit_signal, device)
@@ -750,9 +730,7 @@ def grouped_mixed_gemm(
     _require_gemm_route(
         route, launch_flags, a_rows, segments, store_rows, num_groups, cluster_tile_shape_mn[0]
     )
-    store_rows = _resolve_store_rows(
-        store_rows, emit_output, swiglu, config, num_groups, device, arch
-    )
+    store_rows = _resolve_store_rows(store_rows, swiglu, config, num_groups, device, arch)
     _require_active_experts(
         active_experts, const_blocks or route is not None, store_rows, num_groups
     )
@@ -850,7 +828,6 @@ def grouped_mixed_gemm(
             x_scale if peel_order is None else peel_order,
         )
     variant = _Variant(
-        emit_output=emit_output,
         snapshot_payload=snapshot_payload,
         ltile_rows=config.ltile_rows,
         ltile_cols=config.ltile_cols,
@@ -864,7 +841,7 @@ def grouped_mixed_gemm(
         segmented=segments is not None,
         a_gather=a_rows is not None,
         store_rows=store_rows is not None,
-        peel_half=peel_zero_head and out is not None,
+        peel_half=bool(peel_zero_head),
         tile_list=sm100
         and tile_list_fits(cum_m, num_groups, n, cluster_tile_shape_mn, max_active_clusters),
         lottery=lottery,
@@ -1136,7 +1113,6 @@ def _require_launch_grid(
 
 def _resolve_store_rows(
     store_rows: torch.Tensor | None,
-    emit_output: bool,
     swiglu: bool,
     config: GroupedMixedGemmConfig,
     num_groups: int,
@@ -1147,10 +1123,9 @@ def _resolve_store_rows(
     TMA-stored C's ragged bound)."""
     if store_rows is None:
         return None
-    if arch is not Arch.SM100 or not emit_output or swiglu or config.tile_n <= 128:
+    if arch is not Arch.SM100 or swiglu or config.tile_n <= 128:
         raise ValueError(
-            "store_rows needs SM100 and the output variant on a TMA-stored tile "
-            "(tile_n > 128) without the fused SwiGLU"
+            "store_rows needs SM100 and a TMA-stored tile (tile_n > 128) without the fused SwiGLU"
         )
     require_tensor(
         "store_rows", store_rows, dtype=torch.int32, shape=(num_groups,), device=device, alignment=4

@@ -173,7 +173,6 @@ class _NoisyQuantSm100(_NoisyQuant):
         factor_stages: int = 0,
         cluster_rendezvous: bool = False,
         pad_only: bool = False,
-        has_scatter: bool = False,
         tile_groups: int = 1,
     ):
         assert not cluster_rendezvous or 1 < ksplit <= _CLUSTER_KSPLIT_MAX
@@ -181,12 +180,11 @@ class _NoisyQuantSm100(_NoisyQuant):
         # the nonce tail of its last row, with no peel (``a_peel`` is left
         # untouched), so no k-slice rendezvous. Its zero rows' scales are
         # the zero-stats chain's, computed in registers: CTAs without the
-        # last row load no stats and skip the prologue barrier. Transposed
-        # orientation only (rows < 64).
+        # last row load no stats and skip the prologue barrier. It first
+        # scatters its staged pad record into place. Transposed orientation
+        # only (rows < 64).
         assert not pad_only or (nonce_tail_only and not cluster_rendezvous and rows < 64)
-        assert pad_only or not has_scatter
         self.pad_only = pad_only
-        self.has_scatter = has_scatter
         super().__init__(
             bk,
             stages,
@@ -1634,7 +1632,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         mStat: cute.Tensor,  # (2*m*k/512,) f32: commit per-chunk (ssq, absmax)
         mCnt: cute.Tensor,  # (m/rows,) i32 peel counters (dummy when ksplit == 1)
         stream,
-        # The pad-record scatter (``has_scatter``), all u32 words: the record,
+        # The pad-record scatter (``pad_only``), all u32 words: the record,
         # then its destinations a_keys, HR || HO, and the last row's codes,
         # scales and stats tails.
         mPadRecord: cute.Tensor | None = None,
@@ -1987,7 +1985,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         # A scattered pad record's stats pair: the last row's, read from the
         # record because the scatter writes the plane's copy concurrently.
         pad_stats = None
-        if cutlass.const_expr(self.has_scatter):
+        if cutlass.const_expr(self.pad_only):
             pad_stats = cute.make_tensor(
                 cute.recast_ptr(mPadRecord.iterator + _PAD_STATS_WORD, dtype=Float32),
                 cute.make_layout(2),
@@ -2270,7 +2268,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         cute.arch.griddepcontrol_launch_dependents()
 
         if warp_idx == self.producer_warp:
-            if cutlass.const_expr(self.has_scatter):  # noqa: SIM102
+            if cutlass.const_expr(self.pad_only):  # noqa: SIM102
                 # The record's tails sit in the k-slice this CTA alone reads.
                 if has_a:
                     self._scatter_pad_record(

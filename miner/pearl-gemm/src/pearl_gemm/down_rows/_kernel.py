@@ -1,7 +1,8 @@
 """The mined down projection's real-row operands: ``silu_and_mul``, per-token
-FP8 quant and ``alpha`` (or the folded row scale), one routed row per
-8-warp group of a persistent one-CTA-per-SM grid. Bit-exact against the
-reference in ``tests/test_down_rows.py`` at ``I = 2048`` (``down_rows_supports``).
+FP8 quant and the folded row scale, one routed row per 8-warp group of a
+persistent grid that starts early beside the gate/up launch. Bit-exact against
+the reference in ``tests/test_down_rows.py`` at ``I = 2048``
+(``down_rows_supports``).
 """
 
 import cutlass
@@ -13,7 +14,6 @@ from .._utils._ptx import (
     MIN_SCALE,
     RCP_SPLIT,
     asm_n,
-    ld_global_u32,
     per_token_scale,
     quant4,
     st_global_u32,
@@ -34,7 +34,7 @@ INTER = BLOCKS * BLOCK_COLS
 # Rows in flight per CTA: three 8-warp groups (768 threads) fill the register
 # file, so one CTA lands per SM.
 WARPGROUPS = 3
-# ``early``: a routed row ``r`` is a gate/up launch row, its group ``r // GROUP_ROWS``.
+# A routed row ``r`` is a gate/up launch row, its group ``r // GROUP_ROWS``.
 GROUP_ROWS = 256
 GROUP_SHIFT = GROUP_ROWS.bit_length() - 1  # rows are >= 0: r >> GROUP_SHIFT
 
@@ -193,14 +193,13 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, flags
     index_addr: Int64,
     end_addr: Int64,
     a_prime_addr: Int64,
-    alpha_addr: Int64,
+    alpha_addr: Int64,  # unread: the folded row scale replaces alpha
     slots: Int32,
     inter: cutlass.Constexpr[int],
     interleave: cutlass.Constexpr[int],
-    pdl: cutlass.Constexpr[bool],
-    tables_addr: Int64,  # ``early``: the routed-tables word, polled to num_groups
+    tables_addr: Int64,  # the routed-tables word, polled to num_groups
     num_groups: Int32,
-    stored_addr: Int64,  # ``early``: w13 stored-tile counts per group
+    stored_addr: Int64,  # w13 stored-tile counts per group
     store_rows_addr: Int64,
     done_addr: Int64,
     w13_n_tiles: Int32,
@@ -210,9 +209,7 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, flags
     weights_addr: Int64,
     weights_stride: Int64,
     row_scale_addr: Int64,
-    early: cutlass.Constexpr[bool],
     blocked: cutlass.Constexpr[bool],
-    fold_weight: cutlass.Constexpr[bool],
 ):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -229,24 +226,19 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, flags
 
     leader = Int32((wq == 0) & (lane == 0))
 
-    if cutlass.const_expr(early):
-        # Skip the grid-wide wait on w13: wait only until w13's routing warps
-        # publish the routed tables, then release the dependent down GEMM.
-        # The polls spin on relaxed loads and acquire once the word is reached,
-        # since an acquire load invalidates the SM's L1.
-        if tidx == 0:
+    # Skip the grid-wide wait on w13: wait only until w13's routing warps
+    # publish the routed tables, then release the dependent down GEMM.
+    # The polls spin on relaxed loads and acquire once the word is reached,
+    # since an acquire load invalidates the SM's L1.
+    if tidx == 0:
+        seen = _ld_acquire_s32(tables_addr)
+        if seen < num_groups:
+            while seen < num_groups:
+                _nanosleep_128()
+                seen = _ld_relaxed_s32(tables_addr)
             seen = _ld_acquire_s32(tables_addr)
-            if seen < num_groups:
-                while seen < num_groups:
-                    _nanosleep_128()
-                    seen = _ld_relaxed_s32(tables_addr)
-                seen = _ld_acquire_s32(tables_addr)
-        cute.arch.sync_threads()
-        if cutlass.const_expr(pdl):
-            cute.arch.griddepcontrol_launch_dependents()
-    elif cutlass.const_expr(pdl):
-        cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+    cute.arch.sync_threads()
+    cute.arch.griddepcontrol_launch_dependents()
     # The slot's row index is loaded beside the routed count (clamped into
     # the table; slots past the count are never used).
     # Slots fill a CTA's warpgroups first, so CTAs past the routed rows exit at
@@ -260,10 +252,7 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, flags
         # from it (_PREFIX_ROW), so one coalesced load gives the count and
         # every row, with no row table and no load dependent on the count.
         pfx_addr = end_addr + Int64(cutlass.min(lane, num_experts - 1) + 1) * 4
-        if cutlass.const_expr(early):
-            pfx = Int32(_ld_cg_u32(pfx_addr))
-        else:
-            pfx = Int32(ld_global_u32(pfx_addr))
+        pfx = Int32(_ld_cg_u32(pfx_addr))
         end = cutlass.min(
             Int32(
                 _asm_u32(
@@ -275,22 +264,15 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, flags
             ),
             slots,
         )
-    elif cutlass.const_expr(early):
+    else:
         r_next = Int32(_ld_cg_u32(index_addr + Int64(cutlass.min(s0, slots - 1)) * 4))
         end = cutlass.min(Int32(_ld_cg_u32(end_addr)), slots)
-    else:
-        r_next = Int32(ld_global_u32(index_addr + Int64(cutlass.min(s0, slots - 1)) * 4))
-        end = cutlass.min(Int32(ld_global_u32(end_addr)), slots)
 
-    # The A' codes and alpha as CuTe views of their global rows: the stores below
-    # address them through the tensors instead of byte offsets off a raw base.
+    # The A' codes as a CuTe view of their global rows: the stores below
+    # address them through the tensor instead of byte offsets off a raw base.
     gAp = cute.make_tensor(
         cute.make_ptr(cutlass.Uint8, a_prime_addr, cute.AddressSpace.gmem, assumed_align=16),
         cute.make_layout((Int32(0x7FFFFFFF), inter), stride=(inter, 1)),
-    )
-    gAlpha = cute.make_tensor(
-        cute.make_ptr(cutlass.Uint16, alpha_addr, cute.AddressSpace.gmem, assumed_align=2),
-        cute.make_layout(Int32(0x7FFFFFFF)),
     )
     parity = Int32(0)
     for s in cutlass.range(s0, end, step, unroll=1):
@@ -303,25 +285,22 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, flags
             r = Int64(r_next)
         amax_slot = amax_base + parity * (WARPS_PER_ROW * 4)
         parity = parity ^ 1
-        if cutlass.const_expr(early):
+        if cutlass.const_expr(not blocked):
+            r_next = Int32(_ld_cg_u32(index_addr + Int64(cutlass.min(s + step, slots - 1)) * 4))
+        g = Int32(r) >> GROUP_SHIFT
+        if leader != 0:
+            rows_g = rows_e
             if cutlass.const_expr(not blocked):
-                r_next = Int32(_ld_cg_u32(index_addr + Int64(cutlass.min(s + step, slots - 1)) * 4))
-            g = Int32(r) >> GROUP_SHIFT
-            if leader != 0:
-                rows_g = rows_e
-                if cutlass.const_expr(not blocked):
-                    rows_g = Int32(_ld_cg_u32(store_rows_addr + Int64(g) * 4))
-                need = w13_n_tiles * ((rows_g + Int32(127)) >> 7)
-                if need > Int32(0):
+                rows_g = Int32(_ld_cg_u32(store_rows_addr + Int64(g) * 4))
+            need = w13_n_tiles * ((rows_g + Int32(127)) >> 7)
+            if need > Int32(0):
+                seen = _ld_acquire_s32(stored_addr + Int64(g) * 4)
+                if seen < need:
+                    while seen < need:
+                        _nanosleep_128()
+                        seen = _ld_relaxed_s32(stored_addr + Int64(g) * 4)
                     seen = _ld_acquire_s32(stored_addr + Int64(g) * 4)
-                    if seen < need:
-                        while seen < need:
-                            _nanosleep_128()
-                            seen = _ld_relaxed_s32(stored_addr + Int64(g) * 4)
-                        seen = _ld_acquire_s32(stored_addr + Int64(g) * 4)
-            cute.arch.barrier(barrier_id=1 + wg, number_of_threads=WARPS_PER_ROW * 32)
-        elif cutlass.const_expr(not blocked):
-            r_next = Int32(ld_global_u32(index_addr + Int64(cutlass.min(s + step, slots - 1)) * 4))
+        cute.arch.barrier(barrier_id=1 + wg, number_of_threads=WARPS_PER_ROW * 32)
         row = x_addr + r * x_stride * 2
 
         # SwiGLU of this warp's half block: 8 columns per lane.
@@ -334,17 +313,13 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, flags
             up_col = c0 + inter
         # Both loads in one asm block, so the up load issues without waiting
         # for the gate words.
-        gu = _ld2_v4(row + Int64(gate_col) * 2, row + Int64(up_col) * 2, ".cg" if early else "")
+        gu = _ld2_v4(row + Int64(gate_col) * 2, row + Int64(up_col) * 2, ".cg")
         gw, uw = gu[:4], gu[4:]
         # Overlap only lane 0's token lookup with SwiGLU + amax; never stall
         # warp 0 on shuffles or dependent loads before the amax barrier.
         fw_tok = Int32(0)
-        if cutlass.const_expr(fold_weight):  # noqa: SIM102 (trace-time guard)
-            if (wq == 0) & (lane == 0):
-                if cutlass.const_expr(early):
-                    fw_tok = Int32(_ld_cg_u32(w13_arows_addr + r * 4))
-                else:
-                    fw_tok = Int32(ld_global_u32(w13_arows_addr + r * 4))
+        if (wq == 0) & (lane == 0):
+            fw_tok = Int32(_ld_cg_u32(w13_arows_addr + r * 4))
         h = [_asm_u32(_SILU_MUL, "=r,r,r", gw[w], uw[w]) for w in range(4)]
         m = Uint32(0)
         for w in cutlass.range_constexpr(4):
@@ -357,18 +332,14 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, flags
         # overlap scale + FP8 quant instead of delaying warps 1..7 at the barrier.
         fw_pos = Int32(-1)
         fw_wt = Float32(0.0)
-        if cutlass.const_expr(fold_weight):  # noqa: SIM102 (trace-time guard)
-            if wq == 0:
-                fw_tok = cute.arch.shuffle_sync(fw_tok, 0)
-                if lane < 8:
-                    pos_addr = positions_addr + (Int64(fw_tok) * 8 + Int64(lane)) * 4
-                    if cutlass.const_expr(early):
-                        fw_pos = Int32(_ld_cg_u32(pos_addr))
-                    else:
-                        fw_pos = Int32(ld_global_u32(pos_addr))
-                    fw_wt = _ld_global_f32(
-                        weights_addr + (Int64(fw_tok) * weights_stride + Int64(lane)) * 4
-                    )
+        if wq == 0:
+            fw_tok = cute.arch.shuffle_sync(fw_tok, 0)
+            if lane < 8:
+                pos_addr = positions_addr + (Int64(fw_tok) * 8 + Int64(lane)) * 4
+                fw_pos = Int32(_ld_cg_u32(pos_addr))
+                fw_wt = _ld_global_f32(
+                    weights_addr + (Int64(fw_tok) * weights_stride + Int64(lane)) * 4
+                )
         a4 = _ld_shared_v4(amax_slot)
         b4 = _ld_shared_v4(amax_slot + 16)
         amax = _asm_f32(
@@ -399,34 +370,24 @@ def _down_rows_kernel(  # noqa: C901 (one persistent kernel: stage, quant, flags
             cute.local_tile(gAp[Int32(r), None], (QUANT_COLS,), (c0 // QUANT_COLS,)),
         )
         if wq == 0:
-            if cutlass.const_expr(fold_weight):
-                hit_mask = Uint32(cute.arch.vote_ballot_sync(fw_pos == Int32(r)))
-                hit_lane = _asm_u32("bfind.u32 $0, $1;", "=r,r", hit_mask)
-                w_r = cute.arch.shuffle_sync(fw_wt, Int32(hit_lane & Uint32(7)))
-                if lane == 0:
-                    _st_global_f32(
-                        row_scale_addr + r * 4,
-                        _asm_f32("mul.rn.f32 $0, $1, $2;", "=f,f,f", scale, w_r),
-                    )
-            elif lane == 0:
-                alpha = _asm_u32(
-                    "{\n\t.reg .f32 t;\n\t.reg .b16 b;\n\tdiv.full.f32 t, 0f3F800000, $1;\n\t"
-                    "cvt.rn.bf16.f32 b, t;\n\tcvt.u32.u16 $0, b;\n\t}",
-                    "=r,f",
-                    scale,
+            hit_mask = Uint32(cute.arch.vote_ballot_sync(fw_pos == Int32(r)))
+            hit_lane = _asm_u32("bfind.u32 $0, $1;", "=r,r", hit_mask)
+            w_r = cute.arch.shuffle_sync(fw_wt, Int32(hit_lane & Uint32(7)))
+            if lane == 0:
+                _st_global_f32(
+                    row_scale_addr + r * 4,
+                    _asm_f32("mul.rn.f32 $0, $1, $2;", "=f,f,f", scale, w_r),
                 )
-                gAlpha[Int32(r)] = alpha.to(cutlass.Uint16)
-    if cutlass.const_expr(early):
-        # The last CTA resets the early flags that w13 raised (every active
-        # expert's stored tiles reached need before its rows completed here).
-        cute.arch.sync_threads()
-        if tidx == 0:
-            done = _atom_add_acq_rel_u32(done_addr)
-            if Int32(done) == grid - 1:
-                st_global_u32(tables_addr, Uint32(0))
-                st_global_u32(done_addr, Uint32(0))
-                for g in cutlass.range(0, num_groups, 1, unroll=1):
-                    st_global_u32(stored_addr + Int64(g) * 4, Uint32(0))
+    # The last CTA resets the early flags that w13 raised (every active
+    # expert's stored tiles reached need before its rows completed here).
+    cute.arch.sync_threads()
+    if tidx == 0:
+        done = _atom_add_acq_rel_u32(done_addr)
+        if Int32(done) == grid - 1:
+            st_global_u32(tables_addr, Uint32(0))
+            st_global_u32(done_addr, Uint32(0))
+            for g in cutlass.range(0, num_groups, 1, unroll=1):
+                st_global_u32(stored_addr + Int64(g) * 4, Uint32(0))
 
 
 @cute.jit
@@ -454,10 +415,7 @@ def _down_rows_launch(
     stream,
     inter: cutlass.Constexpr[int],
     interleave: cutlass.Constexpr[int],
-    pdl: cutlass.Constexpr[bool],
-    early: cutlass.Constexpr[bool] = False,
-    blocked: cutlass.Constexpr[bool] = False,
-    fold_weight: cutlass.Constexpr[bool] = False,
+    blocked: cutlass.Constexpr[bool],
 ):
     smem_bytes = 2 * WARPGROUPS * WARPS_PER_ROW * 4 + 256
     _down_rows_kernel(
@@ -470,7 +428,6 @@ def _down_rows_launch(
         slots,
         inter,
         interleave,
-        pdl,
         tables_addr,
         num_groups,
         stored_addr,
@@ -483,13 +440,11 @@ def _down_rows_launch(
         weights_addr,
         weights_stride,
         row_scale_addr,
-        early,
         blocked,
-        fold_weight,
     ).launch(
         grid=[grid, 1, 1],
         block=[WARPGROUPS * WARPS_PER_ROW * 32, 1, 1],
         smem=smem_bytes,
         stream=stream,
-        use_pdl=pdl,
+        use_pdl=True,
     )

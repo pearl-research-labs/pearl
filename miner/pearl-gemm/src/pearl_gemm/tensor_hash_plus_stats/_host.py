@@ -160,39 +160,6 @@ def _resolve_config(
     return get_tensor_hash_plus_stats_config(m, k, device=device) if config is None else config
 
 
-def tensor_hash_workspace_split(
-    m: int,
-    k: int,
-    config: TensorHashConfig | None = None,
-    device: torch.device | int | None = None,
-) -> tuple[int, int]:
-    """Return the per-blob roots workspace sizes ``(codes, scales)`` in bytes.
-
-    A sizing/capacity formula only: the runtime split point between the two
-    blobs' slices is internal to the launch (it shrinks when thread
-    coarsening takes effect) and the digests land in ``root_codes`` /
-    ``root_scales`` regardless. ``config=None`` uses the same autotune
-    record the plus-stats launch would pick for ``(m, k)`` on ``device``
-    (current CUDA device when omitted).
-
-    The result is a conservative capacity for every implementation the
-    launch may select for this ``config``: at the decode leaf of a shape the
-    single-launch decode path admits it is the per-blob maximum of the
-    generic and decode layouts, so one buffer serves calls with and without
-    a ``counter``. Launch validation only requires the layout it selects.
-    """
-    config = _resolve_config(config, m, k, device)
-    sizes = _generic_workspace_split(m, k, config)
-    if (
-        _decode_host.shape_is_eligible(m, k)
-        and config.chunk_size == _decode_host.leaf_plan(m, k).leaf_bytes
-    ):
-        sizes = tuple(
-            max(a, b) for a, b in zip(sizes, _decode_host.workspace_split(m, k), strict=True)
-        )
-    return sizes
-
-
 def _generic_workspace_split(m: int, k: int, config: TensorHashConfig) -> tuple[int, int]:
     """Per-blob roots workspace bytes for the generic pair launch."""
     codes_shape, scales_shape = pre_quant_output_shapes(m, k)
@@ -215,8 +182,26 @@ def tensor_hash_workspace_bytes(
     which share one workspace as two back-to-back slices. ``config=None``
     uses the autotune record for ``(m, k)`` on ``device`` (current CUDA
     device when omitted).
+
+    A sizing/capacity formula only: the runtime split point between the two
+    blobs' slices is internal to the launch (it shrinks when thread
+    coarsening takes effect). The result is a conservative capacity for
+    every implementation the launch may select for this ``config``: at the
+    decode leaf of a shape the single-launch decode path admits, each blob's
+    slice is the maximum of the generic and decode layouts', so one buffer
+    serves calls with and without a ``counter``. Launch validation only
+    requires the layout it selects.
     """
-    return sum(tensor_hash_workspace_split(m, k, config, device))
+    config = _resolve_config(config, m, k, device)
+    sizes = _generic_workspace_split(m, k, config)
+    if (
+        _decode_host.shape_is_eligible(m, k)
+        and config.chunk_size == _decode_host.leaf_plan(m, k).leaf_bytes
+    ):
+        sizes = tuple(
+            max(a, b) for a, b in zip(sizes, _decode_host.workspace_split(m, k), strict=True)
+        )
+    return sum(sizes)
 
 
 def tensor_hash_scratchpad_bytes(

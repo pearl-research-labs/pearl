@@ -176,10 +176,9 @@ def _strip_state(alpha, l2, strip_g):
     )
 
 
-# ``2^23 + 128`` as fp32: a biased code byte ``q + 128`` in its low mantissa
-# byte is exactly ``2^23 + 128 + q``.
+# ``2^23`` as fp32: a biased code byte ``q + 128`` in its low mantissa byte is
+# exactly ``2^23 + 128 + q``.
 _CODE_MAGIC = 0x4B000000
-_CODE_BIAS = 0x4B000080
 
 
 # A biased code byte ``q + 128`` in the low mantissa byte of f16 1024 is

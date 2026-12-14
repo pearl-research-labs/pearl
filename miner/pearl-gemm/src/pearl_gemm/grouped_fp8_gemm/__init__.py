@@ -6,8 +6,6 @@ from ._host import (
     SCALE_GRANULARITY_MNK,
     SMALL_TILE_MAX_TOKENS_PER_GROUP,
     WIDE_TILE_MIN_TOKENS_PER_GROUP,
-    select_cluster_n,
-    select_tile_m,
 )
 
 __all__ = [
@@ -15,6 +13,4 @@ __all__ = [
     "SCALE_GRANULARITY_MNK",
     "SMALL_TILE_MAX_TOKENS_PER_GROUP",
     "WIDE_TILE_MIN_TOKENS_PER_GROUP",
-    "select_cluster_n",
-    "select_tile_m",
 ]

@@ -22,9 +22,8 @@ from ._blake3 import (
     _rotr32,
 )
 
-# Flags of a one-shot (single-block, <= 64-byte message) blake3 hash.
-SINGLE_BLOCK_FLAGS = CHUNK_START | CHUNK_END | ROOT
-SINGLE_BLOCK_KEYED_FLAGS = SINGLE_BLOCK_FLAGS | KEYED_HASH
+# Flags of a one-shot (single-block, <= 64-byte message) keyed blake3 hash.
+SINGLE_BLOCK_KEYED_FLAGS = CHUNK_START | CHUNK_END | ROOT | KEYED_HASH
 
 
 def compress(cv, m, block_len, flags):

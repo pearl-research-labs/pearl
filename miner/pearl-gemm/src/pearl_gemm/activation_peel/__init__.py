@@ -5,7 +5,6 @@ from ._host import (
     activation_peel,
     activation_peel_config_is_legal,
     activation_peel_counters_shape,
-    get_activation_peel_config,
 )
 
 __all__ = [
@@ -13,5 +12,4 @@ __all__ = [
     "activation_peel",
     "activation_peel_config_is_legal",
     "activation_peel_counters_shape",
-    "get_activation_peel_config",
 ]

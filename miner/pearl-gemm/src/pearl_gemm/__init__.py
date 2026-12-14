@@ -4,12 +4,6 @@
 that importing ``pearl_gemm`` does not import Triton.
 """
 
-from .down_rows import (
-    DownRowsEarly,
-    DownRowsFoldWeight,
-    down_rows,
-    down_rows_supports,
-)
 from .grouped_mixed_gemm import (
     GroupedMixedGemmConfig,
     grouped_mixed_gemm,
@@ -30,7 +24,6 @@ from .noise_lines import (
     noise_lines,
 )
 from .noisy_quant import (
-    PAD_RECORD_WORDS,
     NoiseLoadMode,
     NoisyQuantConfig,
     PadScatter,
@@ -46,7 +39,6 @@ from .noisy_quant_b import (
     noisy_quant_b_workspace_shapes,
 )
 from .pow import (
-    FrozenMoeLaunch,
     Hit,
     HitRecordLayout,
     HitSignal,
@@ -68,12 +60,10 @@ from .protocol_constants import (
     QUANT_MAX,
     R,
 )
-from .quant_pack import quant_pack_rows, quant_pack_supports
 from .tensor_hash_plus_stats import (
     TensorHashConfig,
     get_tensor_hash_plus_stats_config,
     tensor_hash,
-    tensor_hash_decode_commit_eligible,
     tensor_hash_decode_commit_leaf,
     tensor_hash_plus_stats,
     tensor_hash_plus_stats_b,
@@ -82,14 +72,10 @@ from .tensor_hash_plus_stats import (
     tensor_hash_prefix_scratchpad_bytes,
     tensor_hash_scratchpad_bytes,
     tensor_hash_workspace_bytes,
-    tensor_hash_workspace_split,
 )
 
 __all__ = [
     "BLOCK_SCALE_GROUP",
-    "DownRowsEarly",
-    "DownRowsFoldWeight",
-    "FrozenMoeLaunch",
     "GroupedMixedGemmConfig",
     "Hit",
     "HitRecordLayout",
@@ -104,7 +90,6 @@ __all__ = [
     "MoeFreezeSlot",
     "NOISE_TARGET_NORM",
     "PACKED_NOISE_K",
-    "PAD_RECORD_WORDS",
     "PEEL_COLS",
     "PadScatter",
     "NoiseLoadMode",
@@ -116,8 +101,6 @@ __all__ = [
     "TensorHashConfig",
     "default_mixed_gemm_config",
     "default_noisy_quant_config",
-    "down_rows",
-    "down_rows_supports",
     "get_tensor_hash_plus_stats_config",
     "grouped_mixed_gemm",
     "mixed_gemm",
@@ -130,12 +113,9 @@ __all__ = [
     "pack_noise_factor",
     "pre_quant",
     "pre_quant_output_shapes",
-    "quant_pack_rows",
-    "quant_pack_supports",
     "supports_grouped_mixed_gemm",
     "supports_lottery_family",
     "tensor_hash",
-    "tensor_hash_decode_commit_eligible",
     "tensor_hash_decode_commit_leaf",
     "tensor_hash_plus_stats",
     "tensor_hash_plus_stats_b",
@@ -144,7 +124,6 @@ __all__ = [
     "tensor_hash_prefix_scratchpad_bytes",
     "tensor_hash_scratchpad_bytes",
     "tensor_hash_workspace_bytes",
-    "tensor_hash_workspace_split",
     "validate_mixed_gemm_config",
     "validate_noisy_quant_config",
 ]

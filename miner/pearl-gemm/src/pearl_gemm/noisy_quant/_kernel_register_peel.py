@@ -63,19 +63,8 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         consts: tuple = (0.0, 0.0),
         load_mode: NoiseLoadMode = NoiseLoadMode.RESIDENT,
         rows: int = 16,
-        nonce_tail_only: bool = False,
     ):
-        super().__init__(
-            bk,
-            stages,
-            ksplit,
-            out_stages,
-            msg_base,
-            consts,
-            load_mode,
-            rows,
-            nonce_tail_only,
-        )
+        super().__init__(bk, stages, ksplit, out_stages, msg_base, consts, load_mode, rows)
         # Warp-level (mma.sync) or warpgroup (WGMMA) atoms: no MMA warp, no
         # TMEM drain, and no wide 8-warp consumer group.
         self.consumer_warps = _REGISTER_PEEL_WARPS
@@ -313,7 +302,6 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         a_pipe,
         output_pipe,
         coords: _ConsumerCoords,
-        has_a: cutlass.Boolean,
     ):
         """Stats, noise dot, decode, quantize, and register-direct peel."""
         mAlpha, mBeta = globals_.alpha, globals_.beta
@@ -349,11 +337,6 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         )
         a_fragment = cute.make_rmem_tensor(fragment_coords.shape, bf16)
         a_words = cute.recast_tensor(a_fragment, cutlass.Uint32)
-        if cutlass.const_expr(self.nonce_tail_only):
-            # The zero-CTA substitute: the exact opened value of an all-zero
-            # group is bf16(0 * s) == +0. The has-A CTA overwrites every
-            # element per tile, so one fill covers both cases.
-            a_fragment.fill(bf16(0.0))
         noise_words = cute.make_rmem_tensor(8 * self.bk // self.n_group, Float32)
 
         consumer_warp = cute.arch.make_warp_uniform(thread_idx // 32)
@@ -471,52 +454,25 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
             factor_read.advance()
 
             if cutlass.const_expr(self.a_tile_pipe):
-                if cutlass.const_expr(self.nonce_tail_only):
-                    if has_a:
-                        self._wait_a_tile(a_pipe, tile_index)
-                else:
-                    self._wait_a_tile(a_pipe, tile_index)
+                self._wait_a_tile(a_pipe, tile_index)
             for row_half in cutlass.range_constexpr(row_halves):
-                if cutlass.const_expr(self.nonce_tail_only):
-                    # The has-A CTA loads and opens before the noise dot (a
-                    # one-CTA schedule change); zero CTAs keep a_words at
-                    # the +0 fill and touch neither the pipe nor the blobs.
-                    if has_a:
-                        stage = self._load_a_codes(
-                            a_pipe,
-                            tile_index,
-                            row_half,
-                            tiled_copy_aq,
-                            shared_code_partition,
-                            code_words,
-                        )
-                        self._open_a_fragment(
-                            sAs,
-                            stage,
-                            scale_group_base,
-                            first_fragment_row,
-                            code_words,
-                            a_words,
-                        )
-                else:
-                    stage = self._load_a_codes(
-                        a_pipe,
-                        tile_index,
-                        row_half,
-                        tiled_copy_aq,
-                        shared_code_partition,
-                        code_words,
-                    )
+                stage = self._load_a_codes(
+                    a_pipe,
+                    tile_index,
+                    row_half,
+                    tiled_copy_aq,
+                    shared_code_partition,
+                    code_words,
+                )
                 self._noise_words(noise, row_half, first_fragment_row, noise_words)
-                if cutlass.const_expr(not self.nonce_tail_only):
-                    self._open_a_fragment(
-                        sAs,
-                        stage,
-                        scale_group_base,
-                        first_fragment_row,
-                        code_words,
-                        a_words,
-                    )
+                self._open_a_fragment(
+                    sAs,
+                    stage,
+                    scale_group_base,
+                    first_fragment_row,
+                    code_words,
+                    a_words,
+                )
                 self._quantize_fragment(
                     noise_words,
                     a_words,
@@ -527,17 +483,8 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
                 )
                 if cutlass.const_expr(self.a_tile_pipe):
                     if cutlass.const_expr(row_half == row_halves - 1):
-                        if cutlass.const_expr(self.nonce_tail_only):
-                            if has_a:
-                                self._fence_stage_reads()
-                                self._release_a_tile(a_pipe, tile_index)
-                        else:
-                            self._fence_stage_reads()
-                            self._release_a_tile(a_pipe, tile_index)
-                elif cutlass.const_expr(self.nonce_tail_only):
-                    if has_a:
                         self._fence_stage_reads()
-                        self._release_a_half_tile(a_pipe, tile_index, row_half)
+                        self._release_a_tile(a_pipe, tile_index)
                 else:
                     self._fence_stage_reads()
                     self._release_a_half_tile(a_pipe, tile_index, row_half)
@@ -830,14 +777,6 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         k_slice, row_block, _ = cute.arch.block_idx()
         thread_idx, _, _ = cute.arch.thread_idx()
         lane = thread_idx % 32
-        # With a zero-filled input, the nonce tail lives in A's last row and last k
-        # columns, so exactly one CTA has nonzero A data; every other CTA
-        # substitutes the zero-group opened value and never touches A.
-        if cutlass.const_expr(self.nonce_tail_only):
-            _, row_blocks, _ = cute.arch.grid_dim()
-            has_a = (k_slice == ks - 1) & (row_block == row_blocks - 1)
-        else:
-            has_a = cutlass.Boolean(True)
 
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
@@ -955,7 +894,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
                 first_row_half,
                 first_k_tile,
                 tile_count,
-                has_a,
+                cutlass.Boolean(True),  # every CTA loads A (no pad plane here)
             )
         elif warp_idx == self.output_warp:
             self._run_output_warp(
@@ -1009,5 +948,4 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
                     tile_count,
                     total_k_tiles,
                 ),
-                has_a,
             )

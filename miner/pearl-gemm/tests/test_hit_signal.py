@@ -31,15 +31,8 @@ from pearl_gemm import (
     moe_launch_epilogue,
 )
 from pearl_gemm._utils._arch import arch_of
-from pearl_gemm.pow import (
-    HIT_PAYLOAD_K_ALIGN,
-    HIT_RECORD_MAGIC_WORDS,
-    LOCK_CLAIMED,
-    LOCK_FREEZING,
-    LOCK_IDLE,
-    LOCK_INSPECTED,
-    RECORD_WORDS,
-)
+from pearl_gemm.pow import HIT_PAYLOAD_K_ALIGN, HIT_RECORD_MAGIC_WORDS, RECORD_WORDS
+from pearl_gemm.pow._hit_signal import LOCK_CLAIMED, LOCK_FREEZING, LOCK_IDLE, LOCK_INSPECTED
 from pearl_gemm.protocol_constants import BLOCK_SCALE_GROUP, R
 
 # The family's library default tile as a single CTA (no cluster multicast).

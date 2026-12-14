@@ -15,7 +15,7 @@ launch (or host reference) it must reproduce:
 * the segmented lottery (per-source MoE launches merged into one grouped
   GEMM): each segment is its own lottery (the tile lattice restarts at its
   first row, only tiles in its real rows exist, hashed under its own key),
-  against ``test_grouped_mixed_gemm``'s host enumeration run per segment.
+  against the host enumeration (``tests.helpers.grouped_mixed``) run per segment.
 """
 
 import pytest
@@ -33,24 +33,23 @@ from pearl_gemm.grouped_fp8_gemm._kernel import (
 )
 from pearl_gemm.grouped_mixed_gemm import GemmRoute, _host, interleave_gate_up
 from pearl_gemm.protocol_constants import R
+from tests.helpers.down_rows import fold_weight, reference
 from tests.helpers.grouped_mixed import (
     SM100_TILES,
     a_side,
     b_side,
+    hit_coords,
     launch,
+    lottery_hashes,
+    make_inputs,
     pinned,
     ragged_ops,
+    reference_acc,
     segment_table,
     threshold_bytes,
+    tile_digests,
 )
 from tests.helpers.preprocess import default_config
-from tests.test_grouped_mixed_gemm import (
-    _digests,
-    _lottery_hashes,
-    _make_inputs,
-    _reference_acc,
-    _winner,
-)
 
 pytestmark = pytest.mark.skipif(arch_of() is not Arch.SM100, reason="SM100-only launch variants")
 
@@ -731,11 +730,11 @@ def test_fused_swiglu_publishes_the_lottery_winner(shape):
     """With the committed B interleaved, the fused launch publishes exactly the
     host lottery's single winner (expert, tile row, tile column)."""
     counts, n, k = [128, 64, 200, 4], 256, 512
-    inputs = _make_inputs(counts, n, k, seed=41)
+    inputs = make_inputs(counts, n, k, seed=41)
     for name in ("b_prime", "b_peel", "inv_alpha_b"):
         inputs[name] = interleave_gate_up(inputs[name])
     config = GroupedMixedGemmConfig(**SM100_TILES[shape])
-    hashes = _lottery_hashes(inputs, _reference_acc(inputs), default_config(k))
+    hashes = lottery_hashes(inputs, reference_acc(inputs), default_config(k))
     coord, only_winner = min(hashes.items(), key=lambda item: item[1])
 
     cum_m = inputs["a_prime"].shape[0]
@@ -754,7 +753,7 @@ def test_fused_swiglu_publishes_the_lottery_winner(shape):
             signal=signal,
             swiglu=True,
         )
-        assert _winner(signal) == want
+        assert hit_coords(signal) == want
     if signal.doorbell():
         signal.reset_hit()
 
@@ -962,17 +961,19 @@ def _assert_stored(got, ref, want, *, active: bool = True) -> None:
             assert bool((block == -1.0).all()), e
 
 
-def _early_down_rows(out, route: GemmRoute, store_rows, down_flags) -> tuple[torch.Tensor, ...]:
-    """The down rows of the routed slots, started early on the route launch's
-    ``down_flags`` (its stored tiles and tables-ready word)."""
+def _early_down_rows(out, route: GemmRoute, store_rows, down_flags, rows):
+    """The down rows of the routed slots ``rows``, started early on the route
+    launch's ``down_flags`` (its stored tiles and tables-ready word)."""
     tword, dword = tables_ready_word(_E), early_done_word(_E)
     codes = torch.empty(out.shape[0], _N // 2, dtype=torch.float8_e4m3fn, device="cuda")
     alpha = torch.empty(out.shape[0], dtype=torch.bfloat16, device="cuda")
+    fold = fold_weight(out.shape[0], rows)
     down_rows(
         out,
         route.routed_indptr[-1:],
         route.ordered,
         (codes, alpha),
+        pdl=True,
         early=DownRowsEarly(
             stored=stored_ready_words(down_flags, _E),
             tables=down_flags[tword : tword + 1],
@@ -981,9 +982,10 @@ def _early_down_rows(out, route: GemmRoute, store_rows, down_flags) -> tuple[tor
             w13_n_tiles=_N // 256,
         ),
         blocks=route.routed_indptr,
+        fold_weight=fold,
     )
     torch.cuda.synchronize()
-    return codes, alpha
+    return codes, fold
 
 
 @pytest.mark.parametrize("tokens", _TOKENS)
@@ -992,7 +994,7 @@ def test_route_writes_the_reference_tables_and_signals_the_down_rows(tokens):
     rows those of the launch over the reference tables, launch after launch
     (the flags it leaves zero are reused). Its ``down_flags`` count each
     expert's stored tiles and raise the tables word; the early ``down_rows``
-    over them reads the same rows as a plain ``down_rows`` and zeroes them."""
+    over them quantizes exactly the stored rows (the reference's codes) and zeroes them."""
     p = _route_case(tokens, 100 + tokens, empty=(12, 19, 27))
     want = _route_tables(p["ids"], p["id_map"], p["key"], p["d_key"])
     assert all(int(want["store_rows"][e]) == 0 for e in (12, 19, 27))
@@ -1008,16 +1010,22 @@ def test_route_writes_the_reference_tables_and_signals_the_down_rows(tokens):
         stored = stored_ready_words(down_flags, _E)
         assert torch.equal(stored, (_N // 256) * ((want["store_rows"] + 127) // 128))
         assert int(down_flags[tables_ready_word(_E)]) == _E
-        early = _early_down_rows(got, route, tables[2], down_flags)
+        rows = torch.cat(
+            [
+                torch.arange(_BLOCK * e, _BLOCK * e + routed, dtype=torch.int32, device="cuda")
+                for e, routed in enumerate(want["store_rows"].tolist())
+            ]
+        )
+        codes, fold = _early_down_rows(got, route, tables[2], down_flags, rows)
         assert not down_flags.any()
-        codes, alpha = (torch.empty_like(t) for t in early)
-        down_rows(got, route.routed_indptr[-1:], route.ordered, (codes, alpha),
-                  blocks=route.routed_indptr)  # fmt: skip
-        torch.cuda.synchronize()
-        for e, routed in enumerate(want["store_rows"].tolist()):
-            rows = slice(_BLOCK * e, _BLOCK * e + routed)
-            assert torch.equal(early[0][rows].view(torch.uint8), codes[rows].view(torch.uint8))
-            assert torch.equal(early[1][rows], alpha[rows])
+        want_codes = torch.empty_like(codes)
+        end = torch.tensor([rows.numel()], dtype=torch.int32, device="cuda")
+        scale = reference(got, end, rows, (want_codes,), 0)
+        hit = rows.long()
+        assert torch.equal(codes[hit].view(torch.uint8), want_codes[hit].view(torch.uint8))
+        # The folded scale of slot i is its row's scale times choice i's weight.
+        want_scale = scale[hit] * fold.weights.reshape(-1)[: hit.numel()]
+        assert torch.equal(fold.row_scale[hit].view(torch.int32), want_scale.view(torch.int32))
 
 
 def test_every_expert_mines_without_active_experts():
@@ -1287,7 +1295,7 @@ def _segment_reference(segs, keys, acc, k):
         tiles = torch.stack(
             [acc[row0 + r * lt : row0 + (r + 1) * lt, c * lc : (c + 1) * lc] for r, c in coords]
         )
-        for (r, c), digest in zip(coords, _digests(tiles, keys[s], protocol), strict=True):
+        for (r, c), digest in zip(coords, tile_digests(tiles, keys[s], protocol), strict=True):
             out[(s, r, c)] = digest
     return out
 

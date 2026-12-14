@@ -16,7 +16,6 @@ import pytest
 import torch
 
 from pearl_gemm import (
-    PAD_RECORD_WORDS,
     NoiseLoadMode,
     NoisyQuantConfig,
     PadScatter,
@@ -28,7 +27,7 @@ from pearl_gemm import (
     validate_noisy_quant_config,
 )
 from pearl_gemm._utils._arch import Arch, arch_of
-from pearl_gemm.noisy_quant import resolve_noisy_quant_config
+from pearl_gemm.noisy_quant import PAD_RECORD_WORDS, resolve_noisy_quant_config
 from pearl_gemm.protocol_constants import PACKED_NOISE_K, R
 from tests.helpers.chain import commit_a, f_bases
 from tests.helpers.digests import blackwell_digests, digest, fixture_input
@@ -330,6 +329,23 @@ def _launch_outputs(m, k):
     )
 
 
+def _plane_scatter(codes, scales, stats, key):
+    """A pad record holding ``key`` and the plane's own last-row tails (its
+    scatter rewrites them unchanged): the launch's key, read from the record,
+    and the ``PadScatter``."""
+    record = torch.zeros(PAD_RECORD_WORDS, dtype=torch.uint32, device="cuda")
+    record[8:16] = key.view(torch.uint32)
+    record[40:56] = codes[-1, -_NONCE_TAIL:].view(torch.uint32)
+    record[56:60] = scales[-1, -_NONCE_TAIL // 8 :].view(torch.uint32)
+    record[60:62] = stats[-2:].view(torch.uint32)
+    scatter = PadScatter(
+        record,
+        torch.zeros(24, dtype=torch.uint32, device="cuda"),
+        torch.zeros(16, dtype=torch.uint32, device="cuda"),
+    )
+    return record.view(torch.uint8)[32:64], scatter
+
+
 def _assert_same_bytes(left, right):
     for x, y in zip(left, right, strict=True):
         assert torch.equal(x.view(torch.uint8), y.view(torch.uint8))
@@ -348,23 +364,26 @@ def _assert_same_bytes(left, right):
     ],
 )
 def test_pad_only_matches_full_launch_on_pad_plane(m, k, config_fields):
-    """On a zero-pad plane, pad_only's A', alpha, beta and E1 are the full
-    launch's bit for bit, and it leaves a_peel untouched."""
+    """On a zero-pad plane, pad_only's A', alpha, beta and E1 (its record
+    scattering the plane's own tails) are the full launch's bit for bit, and
+    it leaves a_peel untouched."""
     codes, scales, committed = _commit(_pad_plane(m, k, seed=m + k))
     f1, f2 = f_bases(k)
     config = NoisyQuantConfig(**config_fields)
+    stats = committed.commit_stats
+    key, scatter = _plane_scatter(codes, scales, stats, committed.noise_key_a_dev)
 
-    def launch(**pad):
+    def launch(key, **pad):
         outs = _launch_outputs(m, k)
         noisy_quant(
-            codes, scales, committed.noise_key_a_dev, committed.commit_stats,
+            codes, scales, key, stats,
             pack_noise_factor(f1), f2, *outs, *_workspaces(m, k, config), config=config, **pad,
         )  # fmt: skip
         torch.cuda.synchronize()
         return outs
 
-    full = launch()
-    pad = launch(pad_only=True)
+    full = launch(committed.noise_key_a_dev)
+    pad = launch(key, pad_only=True, scatter=scatter)
     _assert_same_bytes(full[:4], pad[:4])
     assert bool((pad[4] == 7.0).all())
     assert not bool((full[4] == 7.0).all())
@@ -374,7 +393,8 @@ def test_pad_only_matches_full_launch_on_pad_plane(m, k, config_fields):
 def test_pad_scatter_matches_scatter_then_pad_only():
     """The absorbed scatter lands the record's keys, HR || HO and last-row
     tails, and the launch reads the scattered tails: its outputs equal a
-    pad_only launch over the plane the record describes."""
+    pad_only launch over the plane the record describes (whose own record
+    scatters it unchanged)."""
     m, k = 256, 6144
     stale = _pad_plane(m, k, seed=1)
     fresh = stale.clone()
@@ -403,9 +423,11 @@ def test_pad_scatter_matches_scatter_then_pad_only():
         pad_only=True, scatter=scatter,
     )  # fmt: skip
     want = _launch_outputs(m, k)
+    want_stats = fresh_commit.commit_stats
+    want_key, want_scatter = _plane_scatter(want_codes, want_scales, want_stats, key)
     noisy_quant(
-        want_codes, want_scales, key, fresh_commit.commit_stats, pack_noise_factor(f1), f2,
-        *want, *_workspaces(m, k), pad_only=True,
+        want_codes, want_scales, want_key, want_stats, pack_noise_factor(f1), f2,
+        *want, *_workspaces(m, k), pad_only=True, scatter=want_scatter,
     )  # fmt: skip
     torch.cuda.synchronize()
 
@@ -428,20 +450,23 @@ def test_pad_only_rejects_the_direct_orientation(config_fields):
     64-row half-tile rings shallower than their tile."""
     m, k = 128, 2048
     config = NoisyQuantConfig(noise_rows=64, **config_fields)
+    words = torch.zeros(PAD_RECORD_WORDS, dtype=torch.uint32, device="cuda")
     with pytest.raises(ValueError, match="noise_rows 16 or 32"):
         noisy_quant(
             *_zero_inputs(m, k), *_launch_outputs(m, k), *_workspaces(m, k, config),
-            config=config, pad_only=True,
+            config=config, pad_only=True, scatter=PadScatter(words, words[:24], words[24:40]),
         )  # fmt: skip
 
 
-def test_pad_scatter_requires_pad_only():
+@pytest.mark.parametrize("pad_only", [False, True])
+def test_pad_only_and_scatter_go_together(pad_only):
     m, k = 64, 2048
     words = torch.zeros(PAD_RECORD_WORDS, dtype=torch.uint32, device="cuda")
-    with pytest.raises(ValueError, match="scatter requires pad_only"):
+    scatter = None if pad_only else PadScatter(words, words[:24], words[24:40])
+    with pytest.raises(ValueError, match="pad_only takes a scatter"):
         noisy_quant(
             *_zero_inputs(m, k), *_launch_outputs(m, k), *_workspaces(m, k),
-            scatter=PadScatter(words, words[:24], words[24:40]),
+            pad_only=pad_only, scatter=scatter,
         )  # fmt: skip
 
 

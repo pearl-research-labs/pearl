@@ -17,7 +17,7 @@ from .._utils._stream import get_stream
 from .._utils._validation import require_tensor
 from ._kernel import GROUP_ROWS, INTER, PEEL_RANK, _down_rows_launch
 
-# Maximum persistent grid size for early-start launches.
+# Maximum persistent grid size (the launch starts early, beside gate/up).
 EARLY_GRID = 64
 # ``blocks`` prefixes are read by one warp's lanes, one expert per lane: the
 # most experts a ``blocks`` launch takes.
@@ -58,7 +58,7 @@ class DownRowsFoldWeight(NamedTuple):
 
 
 @single_flight_compile
-def _compile_variant(capability, inter, interleave, pdl, early, blocked, fold_weight):
+def _compile_variant(capability, inter, interleave, blocked):
     del capability  # keys the cache per device architecture
     z = Int64(0)
     return cute.compile(
@@ -86,10 +86,7 @@ def _compile_variant(capability, inter, interleave, pdl, early, blocked, fold_we
         make_fake_stream(),
         inter=inter,
         interleave=interleave,
-        pdl=pdl,
-        early=early,
         blocked=blocked,
-        fold_weight=fold_weight,
         options="--enable-tvm-ffi",
     )
 
@@ -165,11 +162,9 @@ def _validate_operands(x, routed, row_index, out, device):
     _require_rows("alpha", alpha, torch.bfloat16, rows, None, device, 2)
 
 
-def _early_words(early: DownRowsEarly | None, device) -> tuple:
+def _early_words(early: DownRowsEarly, device) -> tuple:
     """``(tables, groups, stored, store_rows, done)``: the early flag
-    addresses (0 when unused) and the flag group count."""
-    if early is None:
-        return 0, 0, 0, 0, 0
+    addresses and the flag group count."""
     groups = early.stored.numel()
     stored = _word("early.stored", early.stored, device, groups)
     store_rows = _word("early.store_rows", early.store_rows, device, groups)
@@ -218,63 +213,55 @@ def down_rows(
     out: tuple[torch.Tensor, torch.Tensor],
     *,
     interleave: int = 0,
-    pdl: bool = False,
-    early: DownRowsEarly | None = None,
+    pdl: bool,
+    early: DownRowsEarly,
     blocks: torch.Tensor | None = None,
-    fold_weight: DownRowsFoldWeight | None = None,
+    fold_weight: DownRowsFoldWeight,
 ) -> None:
-    """``out = (a_prime, alpha)`` of routed slots ``s < routed[0]``.
+    """``a_prime`` of ``out = (a_prime, alpha)`` and the folded row scales of
+    routed slots ``s < routed[0]``.
 
     Row ``r = row_index[s]`` of the ``(rows, 2 I)`` bf16 gate/up ``x``
     (``interleave``: blocks of that many gate then up columns) goes through
     vLLM's ``silu_and_mul``, as per-token FP8 codes ``a_prime[r]`` and
-    ``alpha[r] = 1 / scale``; the down launch peels the rows itself.
-    ``pdl``: a programmatic dependent launch.
+    ``DownRowsFoldWeight``'s row scale (``alpha`` is not written); the down
+    launch peels the rows itself.
 
-    ``early`` is ``DownRowsEarly``'s flag protocol;
-    ``fold_weight`` stores ``DownRowsFoldWeight``'s row scales instead of ``alpha``.
+    The launch is a programmatic dependent launch (``pdl`` must be true)
+    following ``DownRowsEarly``'s flag protocol.
     ``blocks``: the routed rows' ``(G + 1,)`` int32 prefix (``G <= 32``) of a
     launch whose experts sit in constant 256-row blocks, real rows first: slot
     ``s`` of expert ``e`` is then row ``256 e + s - blocks[e]`` (``blocks[0]``
     is 0, the count is ``min(blocks[G], row_index.numel())``), and neither
     ``row_index`` (which then only sizes the grid) nor ``routed`` is read.
     """
-    early = None if early is None else DownRowsEarly(*early)
-    fold_weight = None if fold_weight is None else DownRowsFoldWeight(*fold_weight)
+    if not pdl:
+        raise ValueError("down rows: only the programmatic dependent launch is built")
+    early = DownRowsEarly(*early)
+    fold_weight = DownRowsFoldWeight(*fold_weight)
     device = x.device
     inter = _validate_width(x, interleave)
     _validate_operands(x, routed, row_index, out, device)
     a_prime, alpha = out
     tables, groups, stored, store_rows, done = _early_words(early, device)
     row_groups = _row_groups(x, blocks, device)
-    if early is not None and groups < row_groups:
+    if groups < row_groups:
         raise ValueError(
             f"down rows: early flags cover {groups} groups of {GROUP_ROWS} rows, "
             f"the routed rows reach {row_groups}"
         )
-    fold = (0, 0, 0, 0, 0)
-    if fold_weight is not None:
-        fold = _fold_weight_addresses(fold_weight, x.shape[0], device)
+    w13_arows, positions, weights, weights_stride, row_scale = _fold_weight_addresses(
+        fold_weight, x.shape[0], device
+    )
     slots = row_index.numel()
     if not slots:
-        if early is not None:
-            # The early flags are reset only by the launch's last CTA.
-            raise ValueError("down rows: early mode needs at least one slot")
-        return
+        # The early flags are reset only by the launch's last CTA.
+        raise ValueError("down rows: early mode needs at least one slot")
     require_arch("down_rows", device, Arch.SM100)
     compiled = _compile_variant(
-        torch.cuda.get_device_capability(device),
-        inter,
-        interleave,
-        pdl,
-        early is not None,
-        blocks is not None,
-        fold_weight is not None,
+        torch.cuda.get_device_capability(device), inter, interleave, blocks is not None
     )
-    grid = min(torch.cuda.get_device_properties(device).multi_processor_count, slots)
-    if early is not None:
-        grid = min(EARLY_GRID, grid)
-    w13_arows, positions, weights, weights_stride, row_scale = fold
+    grid = min(EARLY_GRID, torch.cuda.get_device_properties(device).multi_processor_count, slots)
     compiled(
         Int64(x.data_ptr()),
         Int64(x.stride(0)),
@@ -289,7 +276,7 @@ def down_rows(
         Int64(stored),
         Int64(store_rows),
         Int64(done),
-        Int32(0 if early is None else early.w13_n_tiles),
+        Int32(early.w13_n_tiles),
         Int32(0 if blocks is None else blocks.numel() - 1),
         Int64(w13_arows),
         Int64(positions),

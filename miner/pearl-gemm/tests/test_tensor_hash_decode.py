@@ -19,7 +19,6 @@ from miner_base.protocol import a_keys as ref_a_keys
 
 from pearl_gemm import (
     TensorHashConfig,
-    tensor_hash_decode_commit_eligible,
     tensor_hash_decode_commit_leaf,
     tensor_hash_plus_stats,
     tensor_hash_scratchpad_bytes,
@@ -28,6 +27,7 @@ from pearl_gemm import (
 from pearl_gemm._utils._arch import arch_of
 from pearl_gemm.protocol_constants import R
 from pearl_gemm.tensor_hash_plus_stats import _decode_host
+from pearl_gemm.tensor_hash_plus_stats._decode_host import tensor_hash_decode_commit_eligible
 from pearl_gemm.tensor_hash_plus_stats._decode_kernel import LeafPlan
 
 # Plain BLAKE3 over shared memory: the single-launch decode commitment runs

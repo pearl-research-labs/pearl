@@ -377,7 +377,7 @@ def mixed_gemm(
     B-side stamp the consumer uses to match the record to its job (the
     runtime stamps noise seedB); the kernel only copies it. ``layer_id`` is a runtime scalar
     (no recompile per value) identifying the launch's layer, so a consumer
-    serving many layers through one signal (the miner) can look up the
+    serving many layers through one signal (the useful miner) can look up the
     layer the hit belongs to; single-layer callers leave the default 0. It is
     serialized as an unsigned 32-bit record word and must be an ``int`` in
     ``[0, 2**32)``. ``record_hits=False`` still runs

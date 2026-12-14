@@ -19,11 +19,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 import torch
-from blake3 import blake3
-from miner_base.protocol import lane_assignment
 
 from pearl_gemm import GroupedMixedGemmConfig, HitSignal, HitSignalConfig, grouped_mixed_gemm
 from pearl_gemm._utils._arch import Arch, arch_of
@@ -32,14 +29,24 @@ from pearl_gemm.grouped_fp8_gemm import (
     WIDE_TILE_MIN_TOKENS_PER_GROUP,
 )
 from pearl_gemm.protocol_constants import R
-from tests.helpers.grouped_mixed import SM100_TILES, threshold_bytes
+from tests.helpers.grouped_mixed import (
+    LTILE_ROWS,
+    SM100_TILES,
+    expert_blocks,
+    group_indptr,
+    hit_coords,
+    int_fp8,
+    lottery_hashes,
+    make_inputs,
+    reference_acc,
+    threshold_bytes,
+    tile_digests,
+)
 from tests.helpers.preprocess import default_config
 
 _OUTPUT_RTOL = 5e-3
 _OUTPUT_ATOL = 0.25
-_LTILE_ROWS = 4
 _EASY_THRESHOLD = (1 << 256) - 1  # every publishable tile wins
-_FOLD_MUL = 0x9E3779B1
 
 # CTA tile shapes every test runs under, per family. SM100: the 1-SM 128x128
 # tile and the 2-CTA 128x256-per-CTA tile (256x256 per pair). SM90: the
@@ -104,60 +111,8 @@ _UNALIGNED_CASES = {
 }
 
 
-def _indptr(counts: list[int], aligned: bool = True) -> torch.Tensor:
-    if aligned:
-        counts = [(c + _LTILE_ROWS - 1) // _LTILE_ROWS * _LTILE_ROWS for c in counts]
-    return torch.tensor([0, *torch.cumsum(torch.tensor(counts), 0).tolist()], dtype=torch.int32)
-
-
-def _int_fp8(*shape: int) -> torch.Tensor:
-    """Integer-valued e4m3 operands: every partial sum is an exact FP32 integer."""
-    return torch.randint(-2, 3, shape, device="cuda").to(torch.float8_e4m3fn)
-
-
-def _make_inputs(
-    counts: list[int],
-    n: int,
-    k: int,
-    seed: int = 0,
-    valid: list[int] | None = None,
-    *,
-    aligned: bool = True,
-    out_tail: int = 0,
-):
-    torch.manual_seed(seed)
-    indptr = _indptr(counts, aligned)
-    cum_m = int(indptr[-1])
-    num_groups = len(counts)
-    # Caller-owned eligible row counts: the block's rows unless ``valid`` is given.
-    m_valid = (
-        (indptr[1:] - indptr[:-1]).cuda()
-        if valid is None
-        else torch.tensor(valid, dtype=torch.int32, device="cuda")
-    )
-    return {
-        "a_prime": _int_fp8(cum_m, k),
-        "b_prime": _int_fp8(num_groups, n, k),
-        "a_peel": torch.randn(cum_m, 2 * R, dtype=torch.bfloat16, device="cuda") * 0.1,
-        "b_peel": torch.randn(num_groups, n, 2 * R, dtype=torch.bfloat16, device="cuda") * 0.1,
-        "alpha_a": (torch.rand(cum_m, device="cuda") + 0.5).to(torch.bfloat16),
-        "inv_alpha_b": torch.reciprocal(torch.rand(num_groups, n, device="cuda") + 0.5),
-        "pow_key": torch.arange(32, dtype=torch.uint8, device="cuda"),
-        "threshold": torch.zeros(32, dtype=torch.uint8, device="cuda"),
-        "m_indptr": indptr.cuda(),
-        "m_valid": m_valid,
-        "hit_signal": HitSignal(HitSignalConfig(max_m=max(1, max(counts)), max_k=k)),
-        "a_codes": torch.randint(-127, 128, (cum_m, k), dtype=torch.int8, device="cuda"),
-        "a_scales": torch.rand(cum_m, k // 8, dtype=torch.bfloat16, device="cuda"),
-        "commitment_hash_b": torch.zeros(32, dtype=torch.uint8, device="cuda"),
-        # ``out`` is carved from a buffer with ``out_tail`` sentinel rows behind
-        # the last expert: rows outside every expert must never be written.
-        "out_tail": out_tail,
-    }
-
-
 _SENTINEL = 12345.0
-# ``grouped_mixed_gemm``'s positional operands, by their ``_make_inputs`` names.
+# ``grouped_mixed_gemm``'s positional operands, by their ``make_inputs`` names.
 _OPERANDS = (
     "a_prime",
     "b_prime",
@@ -190,28 +145,22 @@ def _run(
     record_hits: bool = True,
     layer_id: int = 0,
     payload: bool = True,
-    emit_output: bool = True,
 ):
     """Launch grouped_mixed_gemm; ``payload=False`` withholds the committed
-    planes (payload-less records), ``emit_output=False`` selects the SM100
-    lottery-only kernel (no output, peel or unscale operands)."""
+    planes (payload-less records)."""
     config = _config(config)
     cum_m, _ = inputs["a_prime"].shape
     n = inputs["b_prime"].shape[1]
-    out = None
-    if emit_output:
-        out_big = torch.full(
-            (cum_m + inputs["out_tail"], n), _SENTINEL, dtype=torch.bfloat16, device="cuda"
-        )
-        out = out_big[:cum_m]
-        inputs["out_big"] = out_big
+    out_big = torch.full(
+        (cum_m + inputs["out_tail"], n), _SENTINEL, dtype=torch.bfloat16, device="cuda"
+    )
+    out = out_big[:cum_m]
+    inputs["out_big"] = out_big
     hit_signal = inputs["hit_signal"]
     thr = inputs["threshold"] if threshold is None else threshold_bytes(threshold)
     if hit_signal.doorbell():
         hit_signal.reset_hit()
     override = {"threshold": thr, "out": out}
-    if not emit_output:
-        override |= dict.fromkeys(("a_peel", "b_peel", "alpha_a", "inv_alpha_b"))
     if not payload:
         override |= dict.fromkeys(("a_codes", "a_scales"))
     grouped_mixed_gemm(
@@ -224,86 +173,14 @@ def _run(
     return out, hit_signal
 
 
-def _groups(inputs):
-    """Yield ``(g, start, end)`` of every expert's row block."""
-    indptr = inputs["m_indptr"].cpu().tolist()
-    for g in range(len(indptr) - 1):
-        yield g, indptr[g], indptr[g + 1]
-
-
-def _valid_counts(inputs) -> list[int]:
-    return inputs["m_valid"].cpu().tolist()
-
-
-def _reference_acc(inputs) -> torch.Tensor:
-    """Every expert's ``A'[rows] @ B'[e].T``: exact integers, so bit-identical
-    to the kernel's FP32 accumulator whatever its summation order."""
-    a = inputs["a_prime"].double().cpu()
-    b = inputs["b_prime"].double().cpu()
-    acc = torch.zeros(a.shape[0], b.shape[1], dtype=torch.float64)
-    for g, s, e in _groups(inputs):
-        if e > s:
-            acc[s:e] = a[s:e] @ b[g].T
-    return acc.float()
-
-
 def _output_reference(inputs, acc: torch.Tensor) -> torch.Tensor:
     """Host FP8-upcast accumulator + peel + unscale. Not bit-exact to the MMA peel."""
     out = acc.cuda().clone()
-    for g, s, e in _groups(inputs):
+    for g, s, e in expert_blocks(inputs):
         peel = inputs["a_peel"][s:e].float() @ inputs["b_peel"][g].float().T
         out[s:e] = (out[s:e] + peel) * inputs["inv_alpha_b"][g].reshape(1, -1)
     out *= torch.reciprocal(inputs["alpha_a"].float()).reshape(-1, 1)
     return out
-
-
-def _fold_messages(tiles: torch.Tensor, protocol) -> list[bytes]:
-    """The committed lottery fold of ``(T, ltile_rows, ltile_cols)`` FP32
-    tiles: lane ``j`` folds its subtile's words in ``lane_assignment`` order
-    as ``h = rotl13(h * 0x9E3779B1 + word)``; the 16 lanes are the 64-byte
-    message."""
-    lanes = np.asarray(lane_assignment(protocol.tile_rows, protocol.tile_cols))
-    words = tiles.reshape(tiles.shape[0], -1).contiguous().view(torch.int32).numpy()
-    words = words.astype(np.uint32).astype(np.uint64)[:, lanes]
-    h = np.zeros(words.shape[:2], dtype=np.uint64)
-    for step in range(words.shape[2]):
-        h = (h * _FOLD_MUL + words[:, :, step]) & 0xFFFFFFFF
-        h = ((h << 13) | (h >> 19)) & 0xFFFFFFFF
-    return [row.astype("<u4").tobytes() for row in h]
-
-
-def _digests(tiles: torch.Tensor, pow_key: bytes, protocol) -> list[int]:
-    return [
-        int.from_bytes(blake3(msg, key=pow_key).digest(), "little")
-        for msg in _fold_messages(tiles, protocol)
-    ]
-
-
-def _lottery_hashes(inputs, acc, protocol, *, rows=None) -> dict[tuple[int, int, int], int]:
-    """Mirror the MoE lottery enumeration: every lottery tile of every expert,
-    the lattice restarting at the expert's first row and spanning only its
-    real (``m_valid``) rows unless ``rows(g, s, e)`` overrides the count."""
-    pow_key = bytes(inputs["pow_key"].cpu().numpy())
-    ltile_cols = protocol.tile_cols
-    col_tiles = acc.shape[1] // ltile_cols
-    coords, tiles = [], []
-    for (g, s, e), valid in zip(_groups(inputs), _valid_counts(inputs), strict=True):
-        count = valid if rows is None else rows(g, s, e)
-        for tile_row in range(count // _LTILE_ROWS):
-            r0 = s + tile_row * _LTILE_ROWS
-            for tile_col in range(col_tiles):
-                coords.append((g, tile_row, tile_col))
-                tiles.append(acc[r0 : r0 + _LTILE_ROWS, tile_col * ltile_cols :][:, :ltile_cols])
-    if not tiles:
-        return {}
-    return dict(zip(coords, _digests(torch.stack(tiles), pow_key, protocol), strict=True))
-
-
-def _winner(hit_signal: HitSignal) -> tuple[int, int, int] | None:
-    hit = hit_signal.read_hit()
-    if hit is None or not hit.valid:
-        return None
-    return hit.group_id, hit.tile_row, hit.tile_column
 
 
 def _assert_output_close(got, ref):
@@ -314,9 +191,9 @@ def _assert_output_close(got, ref):
 def test_output_matches_peel_unscale_reference(case):
     """``C''`` of every expert tracks the host peel/unscale algebra."""
     counts, n, k = _CASES[case]
-    inputs = _make_inputs(counts, n, k, seed=sum(counts) + n + k, out_tail=128)
+    inputs = make_inputs(counts, n, k, seed=sum(counts) + n + k, out_tail=128)
     out, _ = _run(inputs)
-    _assert_output_close(out, _output_reference(inputs, _reference_acc(inputs)))
+    _assert_output_close(out, _output_reference(inputs, reference_acc(inputs)))
     assert torch.all(inputs["out_big"][out.shape[0] :] == _SENTINEL)
 
 
@@ -328,22 +205,22 @@ def test_first_winner_matches_expert_local_lottery(case):
     With several admitted tiles the published one is whichever CTA claims the
     lock first, so only membership is asserted."""
     counts, n, k = _CASES[case]
-    inputs = _make_inputs(counts, n, k, seed=3)
+    inputs = make_inputs(counts, n, k, seed=3)
     config = GroupedMixedGemmConfig()
-    hashes = _lottery_hashes(inputs, _reference_acc(inputs), default_config(k))
-    assert len(hashes) == sum(c // _LTILE_ROWS for c in counts) * (n // 128)
+    hashes = lottery_hashes(inputs, reference_acc(inputs), default_config(k))
+    assert len(hashes) == sum(c // LTILE_ROWS for c in counts) * (n // 128)
     ordered = sorted(hashes.items(), key=lambda item: item[1])
 
     median_hash = ordered[len(ordered) // 2][1]
     admitted = {coord for coord, value in hashes.items() if value <= median_hash}
     _, hit_signal = _run(inputs, threshold=median_hash, config=config)
-    assert _winner(hit_signal) in admitted
+    assert hit_coords(hit_signal) in admitted
 
     minimum_coordinate, minimum_hash = ordered[0]
     _, hit_signal = _run(inputs, threshold=minimum_hash, config=config)
-    assert _winner(hit_signal) == minimum_coordinate
+    assert hit_coords(hit_signal) == minimum_coordinate
     _, hit_signal = _run(inputs, threshold=minimum_hash - 1, config=config)
-    assert _winner(hit_signal) is None
+    assert hit_coords(hit_signal) is None
 
 
 @pytest.mark.parametrize("case", list(_PARTIAL_VALID_CASES), ids=list(_PARTIAL_VALID_CASES))
@@ -356,10 +233,10 @@ def test_tiles_past_m_valid_never_publish(case):
     # Seed until the global minimum digest lands on an ineligible tile so the
     # exclusion is observable (the valid-half case hits within a few seeds).
     for seed in range(64):
-        inputs = _make_inputs(counts, n, k, seed=41 + seed, valid=valid)
-        acc = _reference_acc(inputs)
-        real = _lottery_hashes(inputs, acc, protocol)
-        everything = _lottery_hashes(inputs, acc, protocol, rows=lambda g, s, e: e - s)
+        inputs = make_inputs(counts, n, k, seed=41 + seed, valid=valid)
+        acc = reference_acc(inputs)
+        real = lottery_hashes(inputs, acc, protocol)
+        everything = lottery_hashes(inputs, acc, protocol, rows=lambda g, s, e: e - s)
         ineligible = {coord: h for coord, h in everything.items() if coord not in real}
         assert ineligible, "the case must contain tiles past m_valid"
         assert all(everything[c] == h for c, h in real.items())
@@ -372,39 +249,39 @@ def test_tiles_past_m_valid_never_publish(case):
 
     if ineligible_min < real_min:
         _, hit_signal = _run(inputs, threshold=ineligible_min)
-        assert _winner(hit_signal) is None
+        assert hit_coords(hit_signal) is None
     _, hit_signal = _run(inputs, threshold=real_min)
-    assert _winner(hit_signal) == min(real.items(), key=lambda item: item[1])[0]
+    assert hit_coords(hit_signal) == min(real.items(), key=lambda item: item[1])[0]
 
 
 def test_malformed_m_valid_is_clamped_in_kernel():
     """Overlarge valid-row counts clamp to the block size; negative counts
     publish no lottery hits."""
     counts, n, k = _CASES["4x128-ragged"]
-    inputs = _make_inputs(counts, n, k, seed=53)
-    valid_tiles = _lottery_hashes(inputs, _reference_acc(inputs), default_config(k))
+    inputs = make_inputs(counts, n, k, seed=53)
+    valid_tiles = lottery_hashes(inputs, reference_acc(inputs), default_config(k))
     out, hit_signal = _run(inputs, threshold=_EASY_THRESHOLD)
     out = out.clone()
-    assert _winner(hit_signal) in valid_tiles
+    assert hit_coords(hit_signal) in valid_tiles
     over = dict(inputs, m_valid=inputs["m_valid"] + 1000)
     out2, hit_signal2 = _run(over, threshold=_EASY_THRESHOLD)
     assert torch.equal(out2, out)
     # Publication elects the first successful claimant, not the minimum
     # digest, so two launches may name different winners: both must be real.
-    assert _winner(hit_signal2) in valid_tiles
+    assert hit_coords(hit_signal2) in valid_tiles
     # No expert has real rows: nothing may publish, whatever the threshold.
     none = dict(inputs, m_valid=torch.full_like(inputs["m_valid"], -1))
     _, hit_signal3 = _run(none, threshold=_EASY_THRESHOLD)
-    assert _winner(hit_signal3) is None
+    assert hit_coords(hit_signal3) is None
 
 
 def test_hit_record_names_the_expert_and_carries_its_rows():
     """A win tags the expert, reports its block row count, and snapshots the
     expert's rows of the permuted planes."""
     counts, n, k = _CASES["4x128-ragged"]
-    inputs = _make_inputs(counts, n, k, seed=19)
+    inputs = make_inputs(counts, n, k, seed=19)
     pow_key = bytes(inputs["pow_key"].cpu().numpy())
-    hashes = _lottery_hashes(inputs, _reference_acc(inputs), default_config(k))
+    hashes = lottery_hashes(inputs, reference_acc(inputs), default_config(k))
     (group, tile_row, tile_col), only_winner = min(hashes.items(), key=lambda item: item[1])
 
     _, signal = _run(inputs, threshold=only_winner, layer_id=7)
@@ -413,7 +290,7 @@ def test_hit_record_names_the_expert_and_carries_its_rows():
     s, e = inputs["m_indptr"][group].item(), inputs["m_indptr"][group + 1].item()
     assert (hit.group_id, hit.tile_row, hit.tile_column) == (group, tile_row, tile_col)
     assert (hit.m, hit.n, hit.k) == (e - s, n, k)
-    assert (hit.ltile_rows, hit.ltile_cols) == (_LTILE_ROWS, 128)
+    assert (hit.ltile_rows, hit.ltile_cols) == (LTILE_ROWS, 128)
     assert hit.layer_id == 7
     assert hit.codes is not None and hit.scales is not None
     assert torch.equal(hit.codes.reshape(e - s, k), inputs["a_codes"][s:e].cpu())
@@ -427,7 +304,7 @@ def test_hit_record_names_the_expert_and_carries_its_rows():
 
 def test_undersized_signal_publishes_payloadless():
     counts, n, k = _CASES["4x128-even"]
-    inputs = _make_inputs(counts, n, k, seed=23)
+    inputs = make_inputs(counts, n, k, seed=23)
     inputs["hit_signal"] = HitSignal(HitSignalConfig(max_m=1, max_k=64))
     _, signal = _run(inputs, threshold=_EASY_THRESHOLD)
     hit = signal.read_hit()
@@ -444,12 +321,12 @@ def test_payload_of_an_expert_past_two_gib_is_snapshotted():
     if torch.cuda.mem_get_info()[0] < 6 * 2**30:
         pytest.skip("needs ~5 GiB of free device memory for the 2 GiB planes")
     cum_m = sum(counts)
-    inputs = _make_inputs([4, 4], n, k, seed=31)
+    inputs = make_inputs([4, 4], n, k, seed=31)
     torch.manual_seed(31)
     a_prime = torch.zeros(cum_m, k, dtype=torch.float8_e4m3fn, device="cuda")
     a_codes = torch.empty(cum_m, k, dtype=torch.int8, device="cuda")
     a_scales = torch.empty(cum_m, k // 8, dtype=torch.bfloat16, device="cuda")
-    a_prime[-4:] = _int_fp8(4, k)
+    a_prime[-4:] = int_fp8(4, k)
     a_codes[-4:] = torch.randint(-127, 128, (4, k), dtype=torch.int8, device="cuda")
     a_scales[-4:] = torch.rand(4, k // 8, dtype=torch.bfloat16, device="cuda")
     inputs.update(
@@ -458,7 +335,7 @@ def test_payload_of_an_expert_past_two_gib_is_snapshotted():
         a_scales=a_scales,
         a_peel=torch.zeros(cum_m, 2 * R, dtype=torch.bfloat16, device="cuda"),
         alpha_a=torch.ones(cum_m, dtype=torch.bfloat16, device="cuda"),
-        m_indptr=_indptr(counts).cuda(),
+        m_indptr=group_indptr(counts).cuda(),
         m_valid=torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
         hit_signal=HitSignal(HitSignalConfig(max_m=4, max_k=k)),
     )
@@ -484,7 +361,7 @@ def test_payload_of_exactly_two_gib_is_snapshotted_whole():
         pytest.skip("needs ~8 GiB of free device memory for the 2 GiB planes and signal")
     if _TILE_KW["tile_n"] != 128:
         pytest.skip("one tile shape suffices for the host/kernel size arithmetic")
-    inputs = _make_inputs([4], n, k, seed=37)
+    inputs = make_inputs([4], n, k, seed=37)
     # Row- and column-dependent byte patterns (no 2 GiB int32 temporaries).
     rows = torch.arange(m, device="cuda", dtype=torch.int32)
     a_codes = torch.empty(m, k, dtype=torch.int8, device="cuda")
@@ -505,7 +382,7 @@ def test_payload_of_exactly_two_gib_is_snapshotted_whole():
         a_scales=a_scales,
         a_peel=torch.zeros(m, 2 * R, dtype=torch.bfloat16, device="cuda"),
         alpha_a=torch.ones(m, dtype=torch.bfloat16, device="cuda"),
-        m_indptr=_indptr([m]).cuda(),
+        m_indptr=group_indptr([m]).cuda(),
         m_valid=torch.tensor([4], dtype=torch.int32, device="cuda"),
         hit_signal=HitSignal(HitSignalConfig(max_m=m, max_k=k)),
     )
@@ -530,10 +407,10 @@ def test_partial_column_tiles_never_publish(n):
     protocol tile: ``n=128`` publishes nothing, ``n=384`` only column tile 0."""
     if _TILE_KW["tile_n"] != 256:
         pytest.skip("the 4x256 lottery needs the 256-wide CTA tile")
-    inputs = _make_inputs([128, 8, 64, 260], n, 512, seed=29)
+    inputs = make_inputs([128, 8, 64, 260], n, 512, seed=29)
     config = GroupedMixedGemmConfig(ltile_cols=256, **_TILE_KW)
     _, signal = _run(inputs, threshold=_EASY_THRESHOLD, config=config)
-    winner = _winner(signal)
+    winner = hit_coords(signal)
     if n == 128:
         assert winner is None
     else:
@@ -543,7 +420,7 @@ def test_partial_column_tiles_never_publish(n):
 def test_single_tile_launches_are_stable_under_repetition():
     """Repeated single-tile launches preserve the output and the hit
     coordinates/dimensions."""
-    inputs = _make_inputs([4], 128, 512, seed=31)
+    inputs = make_inputs([4], 128, 512, seed=31)
     reference = None
     for _ in range(200):
         out, signal = _run(inputs, threshold=_EASY_THRESHOLD)
@@ -579,8 +456,8 @@ def test_payload_less_variant_publishes_the_same_record_without_planes():
     """Withholding ``a_codes`` / ``a_scales`` selects the variant that carries
     no copy: same winner, same expert tag and coordinates, zero payload bytes."""
     counts, n, k = _CASES["4x128-ragged"]
-    inputs = _make_inputs(counts, n, k, seed=17)
-    only_winner = min(_lottery_hashes(inputs, _reference_acc(inputs), default_config(k)).values())
+    inputs = make_inputs(counts, n, k, seed=17)
+    only_winner = min(lottery_hashes(inputs, reference_acc(inputs), default_config(k)).values())
     _, signal = _run(inputs, threshold=only_winner)
     with_payload = _hit_fields(signal)
     assert with_payload["codes"] is not None
@@ -598,7 +475,7 @@ def test_payload_less_variant_publishes_the_same_record_without_planes():
 def test_record_hits_gates_publication(record_hits):
     """``record_hits`` still hashes; only the flag gates publication."""
     counts, n, k = _CASES["4x128-even"]
-    inputs = _make_inputs(counts, n, k, seed=29)
+    inputs = make_inputs(counts, n, k, seed=29)
     _, signal = _run(inputs, threshold=_EASY_THRESHOLD, record_hits=record_hits)
     assert signal.doorbell() is record_hits
 
@@ -606,7 +483,7 @@ def test_record_hits_gates_publication(record_hits):
 def test_consistency():
     """Repeat launches over the same buffers are bit-identical."""
     counts, n, k = _CASES["4x128-ragged"]
-    inputs = _make_inputs(counts, n, k, seed=5)
+    inputs = make_inputs(counts, n, k, seed=5)
     config = GroupedMixedGemmConfig()
     out0, _ = _run(inputs, threshold=1 << 255, config=config)
     out0 = out0.clone()
@@ -619,7 +496,7 @@ def test_is_cuda_graph_capturable():
     """Capture and replay reproduce the eager ``C''`` exactly and publish."""
     # 40 experts x 128 rows x 16 n-tiles: more tiles than SMs.
     counts, n, k = [128] * 40, 2048, 512
-    inputs = _make_inputs(counts, n, k, seed=37)
+    inputs = make_inputs(counts, n, k, seed=37)
     config = _config()
     out_eager, _ = _run(inputs, threshold=0, config=config)
     out_eager = out_eager.clone()
@@ -708,7 +585,7 @@ def test_default_config_is_auto_and_matches_the_explicit_tile():
     """``config=None`` resolves inside the host (``GroupedMixedGemmConfig.auto``)
     and matches the explicit launch of the tile it picks."""
     counts, n, k = [256, 256, 256, 256], 256, 512
-    inputs = _make_inputs(counts, n, k, seed=59)
+    inputs = make_inputs(counts, n, k, seed=59)
     cum_m = inputs["a_prime"].shape[0]
     # Bypass the tile-shape fixture: ``None`` must resolve inside the host.
     outs = []
@@ -718,15 +595,14 @@ def test_default_config_is_auto_and_matches_the_explicit_tile():
         outs.append(out)
     torch.cuda.synchronize()
     assert torch.equal(outs[0], outs[1])
-    _assert_output_close(outs[0], _output_reference(inputs, _reference_acc(inputs)))
+    _assert_output_close(outs[0], _output_reference(inputs, reference_acc(inputs)))
 
 
 def test_partial_output_operands_raise():
-    """Output, peel and unscale operands are all present (output kernel) or
-    all ``None`` (lottery-only kernel); any other mixture raises."""
+    """Output, peel and unscale operands are all required: a missing one raises."""
     counts, n, k = _CASES["4x128-even"]
-    inputs = _make_inputs(counts, n, k, seed=43)
-    with pytest.raises(ValueError, match="all present"):
+    inputs = make_inputs(counts, n, k, seed=43)
+    with pytest.raises(ValueError, match="are required"):
         out = torch.empty(inputs["a_prime"].shape[0], n, dtype=torch.bfloat16, device="cuda")
         grouped_mixed_gemm(*_operands(inputs, out=out, b_peel=None), config=_config())
 
@@ -734,21 +610,21 @@ def test_partial_output_operands_raise():
 def test_fused_kernels_reject_unsupported_tiles():
     if not _FUSED:
         pytest.skip("SM100 runs the 2-CTA pair and every lottery tile")
-    inputs = _make_inputs([4, 4], 128, 512, seed=67)
+    inputs = make_inputs([4, 4], 128, 512, seed=67)
     # A knob the tile-shape fixture does not override.
     unsupported_tile = (
         GroupedMixedGemmConfig(mma_sm=2)
         if arch_of() is Arch.SM120
         else GroupedMixedGemmConfig(ltile_rows=16, ltile_cols=32)
     )
-    with pytest.raises(ValueError, match=f"runs ltile_rows {_LTILE_ROWS}"):
+    with pytest.raises(ValueError, match=f"runs ltile_rows {LTILE_ROWS}"):
         _run(inputs, config=unsupported_tile)
 
 
 def test_malformed_indptr_stays_in_bounds():
     """Out-of-range and decreasing routing tables launch and write only ``out``'s rows."""
     counts, n, k = _CASES["4x128-ragged"]
-    inputs = _make_inputs(counts, n, k, seed=71, out_tail=128)
+    inputs = make_inputs(counts, n, k, seed=71, out_tail=128)
     cum_m = inputs["a_prime"].shape[0]
     inputs["m_indptr"] = torch.tensor(
         [0, cum_m + 999, -5, cum_m, 3], dtype=torch.int32, device="cuda"
@@ -762,7 +638,7 @@ def test_malformed_indptr_stays_in_bounds():
 def test_zero_extents_are_rejected_before_launch(extent):
     """The mining launch has no empty-problem policy: zero experts, width,
     depth or rows are refused on the host."""
-    inputs = _make_inputs([4], 128, 64, seed=61)
+    inputs = make_inputs([4], 128, 64, seed=61)
     zero = {
         "groups": {"b_prime": inputs["b_prime"][:0]},
         "n": {"b_prime": inputs["b_prime"][:, :0]},
@@ -783,7 +659,7 @@ def test_rejects_groups_past_the_ragged_descriptor_rows():
     from pearl_gemm.grouped_fp8_gemm import MAX_GROUPED_ROWS
     from pearl_gemm.grouped_fp8_gemm._host import _problem_dims
 
-    inputs = _make_inputs([4], 128, 64, seed=59)
+    inputs = make_inputs([4], 128, 64, seed=59)
     huge = torch.empty(1, 64, dtype=torch.float8_e4m3fn, device="cuda")
     a_prime = huge.expand(MAX_GROUPED_ROWS + 4, 64)  # the shape without the 64 GiB
     with pytest.raises(ValueError, match="exceeds the .* rows the ragged TMA views address"):
@@ -827,7 +703,7 @@ def test_written_signal_buffers_cannot_alias_an_input():
     """The kernel writes the signal's record and claim latch as well as its
     payload regions: an input carved from any of them (whatever its dtype or
     offset) is rejected before launch, while read/read sharing stays legal."""
-    inputs = _make_inputs([4], 128, 512, seed=53)
+    inputs = make_inputs([4], 128, 512, seed=53)
     signal = inputs["hit_signal"]
     record_as_bytes = signal.record_device_view.view(torch.uint8)
     aliases = [
@@ -849,9 +725,9 @@ def test_unaligned_experts_output_and_untouched_rows(case):
     sentinel rows behind the last expert (rows outside every expert) are
     never written."""
     counts, n, k = _UNALIGNED_CASES[case]
-    inputs = _make_inputs(counts, n, k, seed=sum(counts) + n, aligned=False, out_tail=128)
+    inputs = make_inputs(counts, n, k, seed=sum(counts) + n, aligned=False, out_tail=128)
     out, _ = _run(inputs)
-    _assert_output_close(out, _output_reference(inputs, _reference_acc(inputs)))
+    _assert_output_close(out, _output_reference(inputs, reference_acc(inputs)))
     cum_m = inputs["a_prime"].shape[0]
     assert torch.all(inputs["out_big"][cum_m:] == _SENTINEL), (
         "rows behind the last expert were written"
@@ -868,17 +744,17 @@ def _straddling_tile_hashes(inputs, acc, protocol) -> dict:
     pow_key = bytes(inputs["pow_key"].cpu().numpy())
     ltile_cols = protocol.tile_cols
     coords, tiles = [], []
-    for g, s, e in _groups(inputs):
+    for g, s, e in expert_blocks(inputs):
         count = e - s
-        if count % _LTILE_ROWS == 0:
+        if count % LTILE_ROWS == 0:
             continue
-        tile_row = count // _LTILE_ROWS
-        rows = torch.zeros(_LTILE_ROWS, acc.shape[1], dtype=acc.dtype)
-        rows[: count % _LTILE_ROWS] = acc[s + tile_row * _LTILE_ROWS : e]
+        tile_row = count // LTILE_ROWS
+        rows = torch.zeros(LTILE_ROWS, acc.shape[1], dtype=acc.dtype)
+        rows[: count % LTILE_ROWS] = acc[s + tile_row * LTILE_ROWS : e]
         for tile_col in range(acc.shape[1] // ltile_cols):
             coords.append((g, tile_row, tile_col))
             tiles.append(rows[:, tile_col * ltile_cols : (tile_col + 1) * ltile_cols])
-    return dict(zip(coords, _digests(torch.stack(tiles), pow_key, protocol), strict=True))
+    return dict(zip(coords, tile_digests(torch.stack(tiles), pow_key, protocol), strict=True))
 
 
 def test_unaligned_experts_partial_tiles_never_publish():
@@ -889,9 +765,9 @@ def test_unaligned_experts_partial_tiles_never_publish():
     counts, n, k = _UNALIGNED_CASES["unaligned-4"]
     protocol = default_config(k)
     for seed in range(64):
-        inputs = _make_inputs(counts, n, k, seed=53 + seed, aligned=False)
-        acc = _reference_acc(inputs)
-        real = _lottery_hashes(inputs, acc, protocol)
+        inputs = make_inputs(counts, n, k, seed=53 + seed, aligned=False)
+        acc = reference_acc(inputs)
+        real = lottery_hashes(inputs, acc, protocol)
         straddling = _straddling_tile_hashes(inputs, acc, protocol)
         assert straddling and not set(straddling) & set(real)
         real_min = min(real.values())
@@ -902,10 +778,10 @@ def test_unaligned_experts_partial_tiles_never_publish():
         pytest.fail("no seed produced a partial-tile global minimum")
 
     _, hit_signal = _run(inputs, threshold=straddle_min)
-    assert _winner(hit_signal) is None
+    assert hit_coords(hit_signal) is None
     _, hit_signal = _run(inputs, threshold=real_min)
     (group, tile_row, tile_col), _ = min(real.items(), key=lambda item: item[1])
-    assert _winner(hit_signal) == (group, tile_row, tile_col)
+    assert hit_coords(hit_signal) == (group, tile_row, tile_col)
     hit = hit_signal.read_hit()
     assert hit.m == counts[group]
     s, e = inputs["m_indptr"][group].item(), inputs["m_indptr"][group + 1].item()
@@ -913,57 +789,8 @@ def test_unaligned_experts_partial_tiles_never_publish():
 
 
 _SM100_ONLY = pytest.mark.skipif(
-    arch_of() is not Arch.SM100, reason="the lottery-only kernel, tile list and N pair are SM100"
+    arch_of() is not Arch.SM100, reason="the tile list and N pair are SM100"
 )
-
-
-@_SM100_ONLY
-@pytest.mark.parametrize("case", ["4x128-ragged"])
-def test_lottery_only_matches_output_variant(case):
-    """The lottery-only kernel publishes the output variant's single-winner
-    record (payload included) and publishes nothing one below it."""
-    counts, n, k = _CASES[case]
-    inputs = _make_inputs(counts, n, k, seed=17)
-    only_winner = min(_lottery_hashes(inputs, _reference_acc(inputs), default_config(k)).values())
-    out, signal = _run(inputs, threshold=only_winner)
-    full = _hit_fields(signal)
-    only_out, only_signal = _run(inputs, threshold=only_winner, emit_output=False)
-    assert out is not None and only_out is None
-    _assert_same_hit(full, _hit_fields(only_signal))
-    _, signal = _run(inputs, threshold=only_winner - 1, emit_output=False)
-    assert _winner(signal) is None
-
-
-@_SM100_ONLY
-def test_lottery_only_is_cuda_graph_capturable():
-    """Captured lottery-only launches stay silent under threshold 0 and
-    publish once the captured threshold admits every tile."""
-    counts, n, k = [128] * 40, 2048, 512
-    inputs = _make_inputs(counts, n, k, seed=37)
-    config = _config()
-    threshold = torch.zeros(32, dtype=torch.uint8, device="cuda")
-    signal = inputs["hit_signal"]
-
-    lottery_only = dict.fromkeys(("a_peel", "b_peel", "alpha_a", "inv_alpha_b", "out"))
-
-    def launch():
-        grouped_mixed_gemm(*_operands(inputs, threshold=threshold, **lottery_only), config=config)
-
-    launch()
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        launch()
-    for _ in range(3):
-        graph.replay()
-        torch.cuda.synchronize()
-    assert not signal.doorbell()
-    threshold.fill_(0xFF)
-    graph.replay()
-    torch.cuda.synchronize()
-    hit = signal.read_hit()
-    assert hit is not None and hit.valid and 0 <= hit.group_id < len(counts)
-    signal.reset_hit()
 
 
 @_SM100_ONLY
@@ -974,8 +801,8 @@ def test_tile_ring_fallback_matches_the_tile_list(case, monkeypatch):
     from pearl_gemm.grouped_mixed_gemm import _host
 
     counts, n, k = _CASES[case]
-    inputs = _make_inputs(counts, n, k, seed=17)
-    only_winner = min(_lottery_hashes(inputs, _reference_acc(inputs), default_config(k)).values())
+    inputs = make_inputs(counts, n, k, seed=17)
+    only_winner = min(lottery_hashes(inputs, reference_acc(inputs), default_config(k)).values())
     out, signal = _run(inputs, threshold=only_winner)
     listed_out, listed_hit = out.clone(), _hit_fields(signal)
     monkeypatch.setattr(_host, "tile_list_fits", lambda *args: False)
@@ -985,8 +812,7 @@ def test_tile_ring_fallback_matches_the_tile_list(case, monkeypatch):
 
 
 @_SM100_ONLY
-@pytest.mark.parametrize("emit_output", [True, False], ids=["output", "lottery_only"])
-def test_mining_n_pair_reuses_its_publish_token_across_tiles(emit_output):
+def test_mining_n_pair_reuses_its_publish_token_across_tiles():
     """Every pair runs several tiles, so the publish token cycles through both
     phases many times per launch: the N pair reproduces the unpaired output
     and single-winner record, launch after launch."""
@@ -996,19 +822,18 @@ def test_mining_n_pair_reuses_its_publish_token_across_tiles(emit_output):
 
     counts = [96 + 8 * (g % 5) for g in range(48)]
     n, k = 2048, 512
-    inputs = _make_inputs(counts, n, k, seed=71)
+    inputs = make_inputs(counts, n, k, seed=71)
     paired = GroupedMixedGemmConfig()
     unpaired = GroupedMixedGemmConfig.pinned(tile_m=128, cluster_n=1)
     assert launch_cluster_n(_config(paired), sum(counts), len(counts)) == 2
     assert launch_cluster_n(_config(unpaired), sum(counts), len(counts)) == 1
-    only_winner = min(_lottery_hashes(inputs, _reference_acc(inputs), default_config(k)).values())
-    out0, signal = _run(inputs, threshold=only_winner, config=unpaired, emit_output=emit_output)
-    out0 = None if out0 is None else out0.clone()
+    only_winner = min(lottery_hashes(inputs, reference_acc(inputs), default_config(k)).values())
+    out0, signal = _run(inputs, threshold=only_winner, config=unpaired)
+    out0 = out0.clone()
     expected_hit = _hit_fields(signal)
     for _ in range(4):
-        out, signal = _run(inputs, threshold=only_winner, config=paired, emit_output=emit_output)
-        if emit_output:
-            assert torch.equal(out, out0)
+        out, signal = _run(inputs, threshold=only_winner, config=paired)
+        assert torch.equal(out, out0)
         _assert_same_hit(expected_hit, _hit_fields(signal))
 
 
@@ -1081,10 +906,11 @@ def flush_end(t):
 
 flush_end.keep = []
 
-from tests.test_grouped_mixed_gemm import _make_inputs, _run
+from tests.helpers.grouped_mixed import make_inputs
+from tests.test_grouped_mixed_gemm import _run
 
 counts = [0] * 31 + [{rows}]
-inputs = _make_inputs(counts, 256, 256, seed=7, aligned=False)
+inputs = make_inputs(counts, 256, 256, seed=7, aligned=False)
 inputs["a_prime"] = flush_end(inputs["a_prime"])
 _run(inputs)
 """
