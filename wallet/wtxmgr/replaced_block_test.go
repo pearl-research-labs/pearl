@@ -19,17 +19,14 @@ import (
 // the store must refuse it, and a rollback must still work on a store in which an earlier release listed the
 // transaction under the replaced block.
 
-// replacedBlockWorld returns the transactions of these tests: F funds A and B, and S spends A.
-func replacedBlockWorld(t *testing.T) *spenderWorld {
+// Funding pays A and B. S spends the first output of A.
+func replacementTxs(t *testing.T) (funding, a, b, spend *creditedTx) {
 	t.Helper()
-
-	w := newSpenderWorld()
-	w.add(t, "F", spendOutput(&chainhash.Hash{0x99}, 0, 10e8, 20e8), []uint32{0, 1}, nil)
-	w.add(t, "A", spendOutput(w.hash("F"), 0, 4e8, 5e8), []uint32{0}, []uint32{1})
-	w.add(t, "B", spendOutput(w.hash("F"), 1, 19e8), []uint32{0}, nil)
-	w.add(t, "S", spendOutput(w.hash("A"), 0, 3e8), []uint32{0}, nil)
-
-	return w
+	funding = creditAll(t, spendOutput(&chainhash.Hash{0x99}, 0, 10e8, 20e8))
+	a = creditAll(t, spendOutput(&funding.Hash, 0, 4e8, 5e8), 1)
+	b = creditAll(t, spendOutput(&funding.Hash, 1, 19e8))
+	spend = creditAll(t, spendOutput(&a.Hash, 0, 3e8))
+	return
 }
 
 // replacementOf returns another block at the height of block.
@@ -40,41 +37,15 @@ func replacementOf(block *BlockMeta) *BlockMeta {
 	return &r
 }
 
-// insertAt records the named transaction and its credits, mined in block or unmined if block is nil.
-func (w *spenderWorld) insertAt(t *testing.T, s *scanTestStore, block *BlockMeta, names ...string) {
-	t.Helper()
-
-	s.update(t, func(ns walletdb.ReadWriteBucket) {
-		for _, name := range names {
-			rec := w.recs[name]
-			require.NoError(t, s.store.InsertTx(ns, rec, block), name)
-			w.addCredits(t, s, ns, block, name)
-		}
-	})
-}
-
-func (w *spenderWorld) addCredits(t *testing.T, s *scanTestStore, ns walletdb.ReadWriteBucket, block *BlockMeta,
-	name string) {
-
-	t.Helper()
-
-	for _, i := range w.txs[name].credits {
-		require.NoError(t, s.store.AddCredit(ns, w.recs[name], block, i, false), name)
-	}
-	for _, i := range w.txs[name].change {
-		require.NoError(t, s.store.AddCredit(ns, w.recs[name], block, i, true), name)
-	}
-}
-
-// insertUnderRecordedBlock records the named transaction as mined in block the way releases before the store
+// insertUnderRecordedBlock records a transaction as mined in block the way releases before the store
 // detached a replaced block did: its hash is appended to the block record the store already holds at that height,
 // whichever block that record names, and its record and credits are keyed by block.
-func (w *spenderWorld) insertUnderRecordedBlock(t *testing.T, s *scanTestStore, block *BlockMeta, names ...string) {
+func (s *scanTestStore) insertUnderRecordedBlock(t *testing.T, block *BlockMeta, txs ...*creditedTx) {
 	t.Helper()
 
 	s.update(t, func(ns walletdb.ReadWriteBucket) {
-		for _, name := range names {
-			rec := w.recs[name]
+		for _, tx := range txs {
+			rec := tx.TxRecord
 			blockKey, blockValue := existsBlockRecord(ns, block.Height)
 			require.NotNil(t, blockValue)
 			blockValue, err := appendRawBlockRecord(blockValue, &rec.Hash)
@@ -83,7 +54,7 @@ func (w *spenderWorld) insertUnderRecordedBlock(t *testing.T, s *scanTestStore, 
 			require.NoError(t, putTxRecord(ns, rec, &block.Block))
 			require.NoError(t, s.store.updateMinedBalance(ns, rec, block))
 			require.NoError(t, s.store.removeDoubleSpends(ns, rec))
-			w.addCredits(t, s, ns, block, name)
+			tx.addCredits(t, s.store, ns, block)
 		}
 	})
 }
@@ -101,44 +72,44 @@ func rollback(t *testing.T, s *scanTestStore, height int32) {
 func TestInsertMinedTxRefusesReplacementBlock(t *testing.T) {
 	t.Parallel()
 
-	w := replacedBlockWorld(t)
-	old, above := w.block(101), w.block(102)
-	replacement := replacementOf(old)
+	funding, a, b, spend := replacementTxs(t)
+	first, old, above := makeBlockMeta(100), makeBlockMeta(101), makeBlockMeta(102)
+	replacement := replacementOf(&old)
 
 	s := newScanTestStore(t)
-	w.insertAt(t, s, w.block(100), "F")
-	w.insertAt(t, s, old, "A")
-	w.insertAt(t, s, above, "S")
+	s.insertAt(t, &first, funding)
+	s.insertAt(t, &old, a)
+	s.insertAt(t, &above, spend)
 
 	// B is new to the store; A was mined in the recorded block as well.
 	before := dumpStore(t, s)
-	for _, name := range []string{"B", "A"} {
+	for _, tx := range []*creditedTx{b, a} {
 		s.update(t, func(ns walletdb.ReadWriteBucket) {
-			require.ErrorIs(t, s.store.InsertTx(ns, w.recs[name], replacement), ErrBlockReplaced, name)
+			require.ErrorIs(t, s.store.InsertTx(ns, tx.TxRecord, replacement), ErrBlockReplaced, tx.Hash)
 		})
 	}
 	require.Equal(t, before, dumpStore(t, s))
 
 	rollback(t, s, old.Height)
-	w.insertAt(t, s, replacement, "B", "A")
+	s.insertAt(t, replacement, b, a)
 
 	s.view(t, func(ns walletdb.ReadBucket) {
 		_, v := existsBlockRecord(ns, old.Height)
 		require.True(t, recordsBlock(v, &replacement.Block), "the block record names the replacement")
 
-		details, err := s.store.TxDetails(ns, w.hash("A"))
+		details, err := s.store.TxDetails(ns, &a.Hash)
 		require.NoError(t, err)
 		assert.Equal(t, replacement.Block, details.Block.Block)
 
 		// S spent an output of A in the block above the replaced one, so the rollback made it unmined again.
-		details, err = s.store.TxDetails(ns, w.hash("S"))
+		details, err = s.store.TxDetails(ns, &spend.Hash)
 		require.NoError(t, err)
 		assert.Equal(t, int32(-1), details.Block.Height)
 	})
 
 	// The same block again is no replacement.
 	s.update(t, func(ns walletdb.ReadWriteBucket) {
-		require.NoError(t, s.store.InsertTx(ns, w.recs["A"], replacement))
+		require.NoError(t, s.store.InsertTx(ns, a.TxRecord, replacement))
 	})
 }
 
@@ -161,45 +132,35 @@ func TestRollbackDetachesDisplacedRecords(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			w := replacedBlockWorld(t)
-			old, above := w.block(101), w.block(102)
-			replacement := replacementOf(old)
+			funding, a, b, spend := replacementTxs(t)
+			first, old, above := makeBlockMeta(100), makeBlockMeta(101), makeBlockMeta(102)
+			replacement := replacementOf(&old)
 
 			s := newScanTestStore(t)
-			w.insertAt(t, s, w.block(100), "F")
-			w.insertAt(t, s, old, "A")
-			w.insertUnderRecordedBlock(t, s, replacement, "A", "B")
+			s.insertAt(t, &first, funding)
+			s.insertAt(t, &old, a)
+			s.insertUnderRecordedBlock(t, replacement, a, b)
 			if test.spent {
-				w.insertAt(t, s, above, "S")
+				s.insertAt(t, &above, spend)
 			}
 			rollback(t, s, old.Height)
 
 			// The same transactions, unmined, over the funding block.
 			want := newScanTestStore(t)
-			w.insertAt(t, want, w.block(100), "F")
-			w.insertAt(t, want, old, "A")
+			want.insertAt(t, &first, funding)
+			want.insertAt(t, &old, a)
 			if test.spent {
-				w.insertAt(t, want, above, "S")
+				want.insertAt(t, &above, spend)
 			}
 			rollback(t, want, old.Height)
-			w.insertAt(t, want, nil, "B")
+			want.insertAt(t, nil, b)
 			require.Equal(t, dumpStore(t, want), dumpStore(t, s))
 
-			s.view(t, func(ns walletdb.ReadBucket) {
-				unspent, err := s.store.UnspentOutputs(ns)
-				require.NoError(t, err)
-				outPoints := make([]wire.OutPoint, 0, len(unspent))
-				for _, c := range unspent {
-					outPoints = append(outPoints, c.OutPoint)
-				}
-				wantUnspent := []wire.OutPoint{w.out("A", 1), w.out("B", 0)}
-				if test.spent {
-					wantUnspent = append(wantUnspent, w.out("S", 0))
-				} else {
-					wantUnspent = append(wantUnspent, w.out("A", 0))
-				}
-				assert.ElementsMatch(t, wantUnspent, outPoints)
-			})
+			if test.spent {
+				s.checkFunds(t, []wire.OutPoint{a.out(1), b.out(0), spend.out(0)}, a.Hash, b.Hash, spend.Hash)
+			} else {
+				s.checkFunds(t, []wire.OutPoint{a.out(0), a.out(1), b.out(0)}, a.Hash, b.Hash)
+			}
 		})
 	}
 }
