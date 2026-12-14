@@ -206,10 +206,6 @@ func (s *Store) updateMinedBalance(ns walletdb.ReadWriteBucket, rec *TxRecord,
 
 	// The scan writes to the credits and unspent buckets only.
 	err = forEachWithPrefix(ns.NestedReadBucket(bucketUnminedCredits), rec.Hash[:], func(k, v []byte) error {
-		// TODO: This should use the raw apis.  The credit value (v)
-		// can be moved from unmined directly to the credits bucket.
-		// The key needs a modification to include the block
-		// height/hash.
 		unmined, err := readRawUnminedCreditRecord(k, v)
 		if err != nil {
 			return err
@@ -764,9 +760,7 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 			return nil
 		})
 		if err != nil {
-			// Check if it's already a storeError, otherwise wrap
-			// it.
-			if _, ok := err.(kindError); ok {
+			if _, ok := errors.AsType[kindError](err); ok {
 				return nil, err
 			}
 
@@ -840,9 +834,7 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 			return nil
 		})
 		if err != nil {
-			// Check if it's already a storeError, otherwise wrap
-			// it.
-			if _, ok := err.(kindError); ok {
+			if _, ok := errors.AsType[kindError](err); ok {
 				return nil, err
 			}
 			return nil, fmt.Errorf("failed iterating unmined credits bucket: %w", err)

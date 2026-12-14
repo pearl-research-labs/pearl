@@ -365,8 +365,10 @@ func TestNewAccountConcurrent(t *testing.T) {
 							return err
 						}
 					}
-					if _, err := e.sm.LastExternalAddress(ns, account); !IsError(err, ErrAddressNotFound) {
-						return fmt.Errorf("LastExternalAddress of uncommitted account %d: %v", account, err)
+					if _, err := e.sm.LastExternalAddress(ns, account); err == nil {
+						return fmt.Errorf("uncommitted account %d already has an address", account)
+					} else if !IsError(err, ErrAddressNotFound) {
+						return fmt.Errorf("LastExternalAddress of uncommitted account %d: %w", account, err)
 					}
 					if rollback {
 						return errTestRollback

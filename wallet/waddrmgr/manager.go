@@ -7,6 +7,7 @@ package waddrmgr
 import (
 	"crypto/rand"
 	"crypto/sha512"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -943,7 +944,7 @@ func storeAccount(ns walletdb.ReadWriteBucket, scope KeyScope, coin *hdkeychain.
 		defer key.Zero()
 		err = checkBranchKeys(key)
 	}
-	if err == hdkeychain.ErrInvalidChild {
+	if errors.Is(err, hdkeychain.ErrInvalidChild) {
 		return managerError(ErrKeyChain, "the provided seed is unusable", hdkeychain.ErrUnusableSeed)
 	}
 	if err != nil {
