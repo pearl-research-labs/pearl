@@ -211,8 +211,6 @@ def _fallback(state: LayerState, x2d: torch.Tensor, bias: torch.Tensor | None) -
     """The unmined forward: the FP8 weight copy, else the published B'."""
     if state.w_fp8 is not None and state.w_fp8_scale is not None:
         return fp8_fallback_gemm(x2d, state.w_fp8, state.w_fp8_scale, bias, torch.bfloat16)
-    if state.unmined_workspace is None:
-        raise ValueError(f"pearl::apply_linear does not serve MoE layer {state.layer_name}")
     if not state.b_prime_published:
         # Load-time publication installs the FP8 copy when it cannot publish B'.
         raise RuntimeError(f"pearl::apply_linear: {state.layer_name} has no published B'")

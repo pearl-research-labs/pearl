@@ -25,78 +25,42 @@ def _is_wrapped(cls: type[object], method_name: str) -> bool:
     return bool(getattr(getattr(cls, method_name), "_pearl_wrapped_once", False))
 
 
-def test_profile_only_capture_keeps_the_one_shot_submission_suspension(monkeypatch):
+def _gate_raised() -> bool:
+    from vllm_miner import capture
+
+    return capture._process_global_depth > 0
+
+
+def test_profile_only_and_real_captures_both_run_under_the_capture_gate(monkeypatch):
     """vLLM's profile_cudagraph_memory re-enters capture_model(profile_only=True)
-    under the memory-profile gate; only the real capture resumes submissions."""
+    under the memory-profile gate; the real capture raises it as well."""
     from vllm_miner import runtime
-    from vllm_miner.capture import in_graph_setup_no_mining
 
     events = []
     monkeypatch.setattr(runtime, "mining_suspended_for_capture", _capture_scope)
-    monkeypatch.setattr(
-        runtime, "resume_submissions_after_capture", lambda: events.append("resume")
-    )
 
     def original(_self, *, profile_only=False):
-        events.append(("capture", profile_only, in_graph_setup_no_mining()))
+        events.append(("capture", profile_only, _gate_raised()))
         return 7
 
     wrapped = runtime._make_capture_model_wrapper(original)
     assert wrapped(object(), profile_only=True) == 7
     assert events == [("capture", True, True)]
     assert wrapped(object()) == 7
-    assert events == [("capture", True, True), ("capture", False, True), "resume"]
+    assert events == [("capture", True, True), ("capture", False, True)]
 
 
-def test_warmup_execute_steps_do_not_resume_submissions(monkeypatch):
-    """vLLM runs warm-up steps through execute_model before capture_model."""
+def test_worker_phase_hooks_gate_profiling_but_not_warmup(monkeypatch):
     from vllm_miner import runtime
-    from vllm_miner.capture import suspend_mining_launches
+    from vllm_miner.capture import gpu_mining_producer, open_mining_admission
 
-    resumed: list[bool] = []
-
-    class FakeRunner:
-        def execute_model(self, scheduler_output, *args, **kwargs):
-            return "executed"
-
-        def sample_tokens(self, *args, **kwargs):
-            return "sampled"
-
-    monkeypatch.setattr(runtime, "_gpu_model_runner_class", lambda: FakeRunner)
-    monkeypatch.setattr(runtime, "resume_submissions_after_capture", lambda: resumed.append(True))
-
-    runtime._install_serving_activity_hook()
-    runner = FakeRunner()
-    with suspend_mining_launches():
-        assert runner.execute_model(SimpleNamespace()) == "executed"
-    assert resumed == []
-    assert runner.execute_model(SimpleNamespace()) == "executed"
-    assert resumed == [True]
-
-
-def test_worker_phase_hooks_choose_hard_profile_and_soft_warmup_gates(monkeypatch):
-    from vllm_miner import runtime
-    from vllm_miner.capture import (
-        gpu_mining_producer,
-        in_graph_setup_no_mining,
-        mining_launches_suspended,
-        open_mining_admission,
-    )
-
-    observed: list[tuple[str, bool, bool, bool]] = []
+    observed: list[tuple[str, bool, bool]] = []
     open_mining_admission()
 
     def record(phase):
         def original(_self):
             with gpu_mining_producer() as admitted:
-                observed.append(
-                    (
-                        phase,
-                        in_graph_setup_no_mining(),
-                        mining_launches_suspended(),
-                        admitted,
-                    )
-                )
+                observed.append((phase, _gate_raised(), admitted))
             return 0
 
         return original
@@ -113,9 +77,9 @@ def test_worker_phase_hooks_choose_hard_profile_and_soft_warmup_gates(monkeypatc
     worker.compile_or_warm_up_model()
 
     assert observed == [
-        ("profile", True, False, False),
-        ("warmup", False, True, True),
-        ("ready", False, True, True),
+        ("profile", True, False),
+        ("warmup", False, True),
+        ("ready", False, True),
     ]
 
 
@@ -144,11 +108,6 @@ def test_local_shard_loading_defers_b_preparation_until_worker_readiness(monkeyp
     monkeypatch.setattr(quant_config, "can_mine_layer", lambda *_args: True)
     monkeypatch.setattr(quant_config, "create_layer_state", lambda *_args, **_kwargs: state)
     monkeypatch.setattr(quant_config, "register_state", registered.append)
-    monkeypatch.setattr(
-        quant_config,
-        "suspend_submissions_until_capture_complete",
-        lambda: None,
-    )
     monkeypatch.setattr(
         job_prep,
         "prepare_layer",
@@ -191,7 +150,6 @@ def test_encoded_state_tensors_replace_the_bf16_weight_parameter(monkeypatch):
     monkeypatch.setattr(quant_config, "can_mine_layer", lambda *_args: True)
     monkeypatch.setattr(quant_config, "create_layer_state", lambda *_args, **_kwargs: state)
     monkeypatch.setattr(quant_config, "register_state", lambda *_args: None)
-    monkeypatch.setattr(quant_config, "suspend_submissions_until_capture_complete", lambda: None)
 
     method = quant_config.PearlLinearMethod("model.layers.0.self_attn.qkv_proj")
     method._n, method._k = n, k
@@ -537,16 +495,13 @@ def test_worker_shutdown_preserves_native_failure_after_mining_failure(monkeypat
 
 def test_worker_memory_profile_wrapper_uses_the_hard_gate(monkeypatch):
     from vllm_miner import runtime
-    from vllm_miner.capture import (
-        gpu_mining_producer,
-        in_graph_setup_no_mining,
-    )
+    from vllm_miner.capture import gpu_mining_producer
 
     observed: list[tuple[bool, bool]] = []
 
     def original(_self):
         with gpu_mining_producer() as admitted:
-            observed.append((in_graph_setup_no_mining(), admitted))
+            observed.append((_gate_raised(), admitted))
         return "profiled"
 
     monkeypatch.setattr(runtime, "mining_suspended_for_capture", _capture_scope)
@@ -575,12 +530,11 @@ def test_capture_timeout_refuses_to_call_vllm_capture(monkeypatch):
     """A quiescence deadline is a capture-safety failure, not a warning."""
     import vllm_miner.capture as capture
     from vllm_miner import runtime
-    from vllm_miner.capture import in_graph_setup_no_mining
 
     events: list[object] = []
 
     def never_idle(timeout: float) -> bool:
-        events.append(("wait", timeout, in_graph_setup_no_mining()))
+        events.append(("wait", timeout, _gate_raised()))
         return False
 
     def original(_self):
@@ -588,11 +542,6 @@ def test_capture_timeout_refuses_to_call_vllm_capture(monkeypatch):
 
     monkeypatch.setattr(capture, "_producer_permanently_suspended", False)
     monkeypatch.setattr(capture, "wait_for_mining_producers_idle", never_idle)
-    monkeypatch.setattr(
-        runtime,
-        "resume_submissions_after_capture",
-        lambda: events.append("resume-submissions"),
-    )
 
     wrapped = runtime._make_capture_model_wrapper(original)
     with pytest.raises(TimeoutError, match="vLLM CUDA-graph capture"):
@@ -601,51 +550,25 @@ def test_capture_timeout_refuses_to_call_vllm_capture(monkeypatch):
     assert events == [
         ("wait", 60.0, True),
     ]
-    assert not in_graph_setup_no_mining()
-    assert capture.mining_launches_suspended()
+    assert not _gate_raised()
+    assert capture._producer_permanently_suspended
     with capture.gpu_mining_producer() as admitted:
         assert not admitted
 
 
-def test_successful_capture_reopens_submissions(monkeypatch):
-    from vllm_miner import runtime
-
-    events = []
-
-    monkeypatch.setattr(runtime, "mining_suspended_for_capture", _capture_scope)
-    monkeypatch.setattr(
-        runtime,
-        "resume_submissions_after_capture",
-        lambda: events.append("resume-submissions"),
-    )
-    wrapped = runtime._make_capture_model_wrapper(
-        lambda _self: events.append("capture") or "captured"
-    )
-
-    assert wrapped(object()) == "captured"
-    assert events == ["capture", "resume-submissions"]
-
-
-def test_worker_warmup_wrapper_suppresses_mined_launches(monkeypatch):
-    from vllm_miner.capture import mining_launches_suspended
+def test_worker_warmup_wrapper_prepares_mining_after_warmup(monkeypatch):
     from vllm_miner.runtime import _make_worker_warmup_wrapper
 
-    observed: list[bool] = []
-    ready: list[bool] = []
-    monkeypatch.setattr(
-        "vllm_miner.runtime._prepare_mining",
-        lambda: ready.append(mining_launches_suspended()),
-    )
+    events: list[str] = []
+    monkeypatch.setattr("vllm_miner.runtime._prepare_mining", lambda: events.append("prepare"))
 
     def original(_self):
-        observed.append(mining_launches_suspended())
+        events.append("warmup")
         return "done"
 
     wrapped = _make_worker_warmup_wrapper(original)
     assert wrapped(object()) == "done"
-    assert observed == [True]
-    assert ready == [True]
-    assert not mining_launches_suspended()
+    assert events == ["warmup", "prepare"]
 
 
 @pytest.mark.parametrize("mineable", [True, False])
@@ -678,40 +601,6 @@ def test_serving_activity_hook_wraps_the_runner():
     assert _is_wrapped(GPUModelRunner, "execute_model")
 
 
-def test_none_cudagraph_mode_never_pre_suspends_launches(monkeypatch):
-    from vllm_miner import capture as gate
-
-    monkeypatch.setattr(gate, "_capture_launch_suspended", False)
-    monkeypatch.setattr(gate, "will_capture_cuda_graphs", lambda: False)
-
-    gate.suspend_submissions_until_capture_complete()
-    assert gate._capture_launch_suspended is False
-
-
-def test_first_real_execute_resumes_when_capture_hook_never_runs(monkeypatch):
-    from vllm_miner import runtime
-
-    resumed: list[bool] = []
-
-    class FakeRunner:
-        def execute_model(self, scheduler_output, *args, **kwargs):
-            return "executed"
-
-        def sample_tokens(self, *args, **kwargs):
-            return "sampled"
-
-    monkeypatch.setattr(runtime, "_gpu_model_runner_class", lambda: FakeRunner)
-    monkeypatch.setattr(runtime, "resume_submissions_after_capture", lambda: resumed.append(True))
-
-    runtime._install_serving_activity_hook()
-    runner = FakeRunner()
-    scheduled = SimpleNamespace(total_num_scheduled_tokens=1)
-    assert runner.execute_model(scheduled, dummy_run=True) == "executed"
-    assert resumed == []
-    assert runner.execute_model(scheduled) == "executed"
-    assert resumed == [True]
-
-
 def test_graph_replay_capture_prepares_b_then_records_inside_the_window(monkeypatch):
     # Imported before hit_signal_for is patched: lps binds pipeline.hit_signal_for at import.
     import vllm_miner.lps  # noqa: F401
@@ -724,9 +613,6 @@ def test_graph_replay_capture_prepares_b_then_records_inside_the_window(monkeypa
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(runtime, "mining_suspended_for_capture", _capture_scope)
     monkeypatch.setattr(runtime, "_prepare_mining", lambda: events.append("prepare"))
-    monkeypatch.setattr(
-        runtime, "resume_submissions_after_capture", lambda: events.append("resume")
-    )
 
     def original(_self, *, profile_only=False):
         events.append(("capture", profile_only, graph_replay.in_capture_window()))
@@ -735,7 +621,7 @@ def test_graph_replay_capture_prepares_b_then_records_inside_the_window(monkeypa
     wrapped(object(), profile_only=True)
     wrapped(object())
     # The memory-profile capture records the unmined path.
-    assert events == [("capture", True, False), "prepare", ("capture", False, True), "resume"]
+    assert events == [("capture", True, False), "prepare", ("capture", False, True)]
     assert not graph_replay.in_capture_window()
 
 
@@ -758,7 +644,6 @@ def test_serving_steps_publish_and_complete_only_when_mining_in_graphs(monkeypat
             return "sampled"
 
     monkeypatch.setattr(runtime, "_gpu_model_runner_class", lambda: FakeRunner)
-    monkeypatch.setattr(runtime, "resume_submissions_after_capture", lambda: None)
     monkeypatch.setattr(graph_replay, "enabled", lambda: graph_enabled)
     monkeypatch.setattr(job_prep, "publish_live_job", lambda: events.append("publish"))
     monkeypatch.setattr(runtime, "run_serving_step_completion", lambda: events.append("complete"))

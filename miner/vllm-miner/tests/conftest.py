@@ -36,11 +36,12 @@ def no_graph_capture(monkeypatch):
 
 @pytest.fixture
 def gpu_async_manager(miner_settings):
-    from vllm_miner.runtime import delete_state, get_async_manager, init_async_manager
+    from vllm_miner.runtime import delete_state, init_async_manager, try_get_async_manager
     from vllm_miner.settings import set_miner_settings
 
     init_async_manager(miner_settings)
-    am = get_async_manager()
+    am = try_get_async_manager()
+    assert am is not None
     am._conf = miner_settings
     set_miner_settings(miner_settings)
     yield am

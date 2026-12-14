@@ -6,9 +6,8 @@ import concurrent.futures
 import math
 import threading
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from collections.abc import Callable
+from contextlib import suppress
 
 from miner_utils import get_logger
 from pearl_gateway.comm.dataclasses import MiningJob
@@ -19,17 +18,8 @@ from .gateway_client import DummyMiningClient, MiningClient
 from .settings import MinerSettings
 
 _LOGGER = get_logger(__name__)
-_DRAIN_PROGRESS_LOG_INTERVAL_SECONDS = 5.0
 _MAX_STALE_JOB_POLLS = 3
 _POLL_INTERVAL_SECONDS = 1.0
-
-
-@dataclass(frozen=True)
-class MiningLaunchDecision:
-    """Whether work may launch and inspect a possible winner."""
-
-    launch: bool
-    retain_winner: bool
 
 
 def _deadline_from_timeout(timeout: float | None) -> float | None:
@@ -75,7 +65,6 @@ class AsyncLoopManager:
         self._startup_rollback = False
         self._stop_in_progress = False
         self._restart_permitted = True
-        self._lifecycle_generation = 0
 
         self._mining_job: MiningJob | None = None
         self._mining_job_lock = threading.RLock()
@@ -89,17 +78,11 @@ class AsyncLoopManager:
         self._submission_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._pending_submissions = 0
         self._accepting_submissions = False
-        self.submission_acknowledgements = 0
 
         self._inflight_clients: set[MiningClient] = set()
         self._inflight_lock = threading.Lock()
         self._aborting = False
         self._abort_event = threading.Event()
-
-        self._drain_predicates: list[Callable[[], bool]] = []
-        self._drain_barriers: list[Callable[[], None]] = []
-        self._drain_releases: list[Callable[[], None]] = []
-        self._drain_lock = threading.Lock()
 
     def start(self) -> None:
         with self._lifecycle_cond:
@@ -118,7 +101,6 @@ class AsyncLoopManager:
             self._starting = True
             self._starting_thread_id = threading.get_ident()
             self._stopping = False
-            self._lifecycle_generation += 1
             stop_event = threading.Event()
             self._stop_event = stop_event
 
@@ -178,7 +160,6 @@ class AsyncLoopManager:
         with self._submission_condition:
             self._pending_submissions = 0
             self._accepting_submissions = False
-            self.submission_acknowledgements = 0
         with self._inflight_lock:
             self._inflight_clients.clear()
             self._aborting = False
@@ -393,13 +374,11 @@ class AsyncLoopManager:
                         f"Proof submission capacity wait ended: {outcome} (waited={elapsed:.3f}s)."
                     )
 
-    def _release_pending_submission(self, *, acknowledged: bool = False) -> None:
+    def _release_pending_submission(self) -> None:
         with self._submission_condition:
             if self._pending_submissions <= 0:
                 raise RuntimeError("proof-submission ownership underflow")
             self._pending_submissions -= 1
-            if acknowledged:
-                self.submission_acknowledgements += 1
             self._submission_condition.notify_all()
 
     def handle_submit_block(
@@ -443,16 +422,15 @@ class AsyncLoopManager:
         return True
 
     def _submission_finished(self, future: concurrent.futures.Future[bool]) -> None:
-        acknowledged = False
         try:
-            acknowledged = future.result()
+            future.result()
         except concurrent.futures.CancelledError:
             _LOGGER.warning("Queued block submission was cancelled during shutdown.")
         except Exception as exc:
             # Omit traceback so Loguru diagnose=True cannot dump proof/job locals.
             _LOGGER.error(f"Block submission failed ({type(exc).__name__}).")
         finally:
-            self._release_pending_submission(acknowledged=acknowledged)
+            self._release_pending_submission()
 
     def _submit_block(self, opened_block_info: OpenedBlockInfo, mining_job: MiningJob) -> bool:
         if self._conf.no_gateway or self._conf.skip_block_submission:
@@ -480,149 +458,6 @@ class AsyncLoopManager:
             return False
         _LOGGER.info("FP8 proof handed to the gateway submission queue.")
         return True
-
-    @contextmanager
-    def mining_launch_admission(self, job: MiningJob) -> Iterator[MiningLaunchDecision]:
-        """Keep job and submission admission stable through launch registration."""
-        with self._submission_condition:
-            if job != self._mining_job:
-                decision = MiningLaunchDecision(False, False)
-            elif (
-                self._conf.no_gateway
-                or self._conf.skip_block_submission
-                or not is_plain_fp8_job(job)
-            ):
-                decision = MiningLaunchDecision(True, False)
-            else:
-                retain = self._accepting_submissions and self._submission_executor is not None
-                decision = MiningLaunchDecision(retain, retain)
-            yield decision
-
-    def register_drain_predicate(self, predicate: Callable[[], bool]) -> None:
-        self._drain_predicates.append(predicate)
-
-    def register_drain_barrier(self, barrier: Callable[[], None]) -> None:
-        self._drain_barriers.append(barrier)
-
-    def register_drain_release(self, release: Callable[[], None]) -> None:
-        self._drain_releases.append(release)
-
-    def _is_current_lifecycle(self, generation: int, stop_event: threading.Event) -> bool:
-        return (
-            not self._stopping
-            and generation == self._lifecycle_generation
-            and stop_event is self._stop_event
-            and not stop_event.is_set()
-        )
-
-    def _run_drain_barriers(self) -> bool:
-        for barrier in self._drain_barriers:
-            try:
-                barrier()
-            except Exception:
-                _LOGGER.opt(exception=True).error("Drain barrier failed; flush aborted.")
-                return False
-        return True
-
-    def _release_drain_admission(self, generation: int) -> None:
-        with self._lifecycle_cond, self._submission_condition:
-            if self._stopping or generation != self._lifecycle_generation:
-                return
-            if self._submission_executor is not None:
-                self._accepting_submissions = True
-                self._submission_condition.notify_all()
-            for release in self._drain_releases:
-                try:
-                    release()
-                except Exception:
-                    _LOGGER.opt(exception=True).error("Drain release failed; mining stays closed.")
-
-    def wait_until_drained(self, timeout: float | None = None) -> bool:
-        """Flush admitted GPU continuations, then close and drain pending proof submissions."""
-        deadline = _deadline_from_timeout(timeout)
-        if deadline is not None and time.monotonic() >= deadline:
-            return False
-        with self._lifecycle_cond:
-            if self._stopping:
-                return False
-            generation = self._lifecycle_generation
-
-        with self._drain_lock:
-            if deadline is not None and time.monotonic() >= deadline:
-                return False
-            with self._lifecycle_cond:
-                if self._stopping or generation != self._lifecycle_generation:
-                    return False
-                stop_event = self._stop_event
-            try:
-                if not self._run_drain_barriers():
-                    return False
-                if not self._wait_predicates(deadline, timeout, generation, stop_event):
-                    return False
-                with self._lifecycle_cond, self._submission_condition:
-                    if not self._is_current_lifecycle(generation, stop_event):
-                        return False
-                    self._accepting_submissions = False
-                    self._submission_condition.notify_all()
-                return self._wait_submissions_empty(deadline, timeout, generation, stop_event)
-            finally:
-                self._release_drain_admission(generation)
-
-    def _wait_predicates(
-        self,
-        deadline: float | None,
-        timeout: float | None,
-        generation: int,
-        stop_event: threading.Event,
-    ) -> bool:
-        started = time.monotonic()
-        next_report = started + _DRAIN_PROGRESS_LOG_INTERVAL_SECONDS
-        while not stop_event.is_set():
-            now = time.monotonic()
-            if deadline is not None and now >= deadline:
-                _LOGGER.warning(f"Flush timed out after {timeout}s waiting for drain predicates.")
-                return False
-            if all(p() for p in self._drain_predicates):
-                with self._lifecycle_cond:
-                    return self._is_current_lifecycle(generation, stop_event) and (
-                        deadline is None or time.monotonic() < deadline
-                    )
-            if now >= next_report:
-                next_report = now + _DRAIN_PROGRESS_LOG_INTERVAL_SECONDS
-                _LOGGER.warning(
-                    f"Flush has been waiting {now - started:.0f}s for drain predicates."
-                )
-            sleep_s = 0.05 if deadline is None else min(0.05, max(0.0, deadline - time.monotonic()))
-            if sleep_s:
-                stop_event.wait(sleep_s)
-        return False
-
-    def _wait_submissions_empty(
-        self,
-        deadline: float | None,
-        timeout: float | None,
-        generation: int,
-        stop_event: threading.Event,
-    ) -> bool:
-        with self._submission_condition:
-            while not stop_event.is_set() and self._pending_submissions > 0:
-                remaining = None if deadline is None else deadline - time.monotonic()
-                if remaining is not None and remaining <= 0:
-                    _LOGGER.warning(
-                        f"Flush timed out after {timeout}s with "
-                        f"{self._pending_submissions} pending submissions."
-                    )
-                    return False
-                wait_s = (
-                    _DRAIN_PROGRESS_LOG_INTERVAL_SECONDS
-                    if remaining is None
-                    else min(_DRAIN_PROGRESS_LOG_INTERVAL_SECONDS, remaining)
-                )
-                self._submission_condition.wait(timeout=wait_s)
-        with self._lifecycle_cond:
-            return self._is_current_lifecycle(generation, stop_event) and (
-                deadline is None or time.monotonic() < deadline
-            )
 
     def _discard_client(self, expected: MiningClient | None = None) -> None:
         with self._lifecycle_cond:

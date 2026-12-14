@@ -11,7 +11,6 @@ from vllm_miner import lifecycle as lifecycle_module
 from vllm_miner.capture import (
     gpu_mining_producer,
     mining_attempt,
-    mining_launches_suspended,
     open_mining_admission,
     resume_mining_producers,
 )
@@ -49,13 +48,13 @@ def test_level_one_sleep_holds_producers_until_every_tag_wakes(owner):
 
     lifecycle.before_sleep(1)
     assert not _admitted()
-    assert mining_launches_suspended()
+    assert capture._producers_suspended
     lifecycle.after_wake(["weights"])
     assert not _admitted()
     lifecycle.after_wake(["kv_cache"])
 
     assert _admitted()
-    assert not mining_launches_suspended()
+    assert not capture._producers_suspended
     assert disabled == []
 
 

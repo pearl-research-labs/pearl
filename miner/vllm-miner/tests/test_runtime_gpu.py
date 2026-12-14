@@ -386,7 +386,6 @@ def test_eager_forward_serves_unmined_with_a_live_job(layer_state, async_manager
     )
     torch.cuda.synchronize()
     assert torch.equal(out, expected)
-    assert async_manager.wait_until_drained(timeout=30)
     assert async_manager._inner_hash_counter == before
 
 
@@ -401,7 +400,13 @@ _EXPERTS, _TOP_K, _N_E = 4, 2, 256
 def moe_layer_state(mined_settings):
     torch.manual_seed(5)
     weight = (torch.randn(_EXPERTS * _N_E, _K, dtype=torch.bfloat16) * 1.5).cuda()
-    state = create_layer_state("test.mined.experts", weight, experts=_EXPERTS, top_k=_TOP_K)
+    state = create_layer_state(
+        "test.mined.experts",
+        weight,
+        experts=_EXPERTS,
+        top_k=_TOP_K,
+        serve_from_published_weights=True,
+    )
     register_state(state)
     yield state
     unregister_state(state)
@@ -630,7 +635,6 @@ def test_a_captured_mined_launch_credits_its_replays_and_its_hit_verifies(
     graph_replay.note_mined_replays()
     pipeline.graph_replay_step_completion(state.weight.device)
     assert done.wait(timeout=60), "no winner reached submission for the always-win replay"
-    assert async_manager.wait_until_drained(timeout=30)
 
     (proof,) = submitted
     header = IncompleteBlockHeader.from_bytes(job.incomplete_header_bytes)
@@ -735,7 +739,6 @@ def test_load_time_cpu_b_publishes_the_protocol_b_and_a_regenerated_win_verifies
         graph_replay.note_mined_replays()
         pipeline.graph_replay_step_completion(state.weight.device)
         assert done.wait(timeout=60), "no winner reached submission for the always-win replay"
-        assert async_manager.wait_until_drained(timeout=30)
     finally:
         unregister_state(state)
         pipeline._HIT_SIGNALS.pop(state.weight.device.index or 0, None)

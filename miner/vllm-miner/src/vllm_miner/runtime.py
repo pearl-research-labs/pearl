@@ -20,12 +20,8 @@ from . import graph_replay
 from .capture import (
     close_mining_admission,
     gpu_mining_producer,
-    in_suspend_mining_launches,
-    mining_gpu_work_idle,
     mining_suspended_for_capture,
     open_mining_admission,
-    resume_submissions_after_capture,
-    suspend_mining_launches,
 )
 from .plugin import wrap_callable_once
 from .settings import miner_settings, set_miner_settings
@@ -44,14 +40,6 @@ _profile_mining_ready = ContextVar("pearl_profile_mining_ready", default=False)
 # ---------------------------------------------------------------------------
 # Process-global AsyncLoopManager lifecycle
 # ---------------------------------------------------------------------------
-
-
-def get_async_manager() -> AsyncLoopManager:
-    if _runtime_poisoned:
-        raise RuntimeError("GPU runtime is poisoned after an incomplete teardown")
-    if _async_manager is None:
-        raise RuntimeError("Async Loop Manager has not been initialized yet")
-    return _async_manager
 
 
 def try_get_async_manager() -> AsyncLoopManager | None:
@@ -85,13 +73,6 @@ def init_async_manager(settings: MinerSettings | None = None) -> None:
 
         resolved = settings if settings is not None else MinerSettings()
         manager = AsyncLoopManager(MinerRpcConfig(), resolved, startup_fail_open=True)
-        from .pipeline import completions_idle
-
-        manager.register_drain_predicate(mining_gpu_work_idle)
-        manager.register_drain_predicate(completions_idle)
-        manager.register_drain_barrier(close_mining_admission)
-        manager.register_drain_release(open_mining_admission)
-
         close_mining_admission()
         manager.start()
         _async_manager = manager
@@ -207,11 +188,9 @@ def _gpu_model_runner_class() -> type[object]:
 def _make_capture_model_wrapper(original: object) -> object:
     def capture_model_no_mining(self: object, *args: object, **kwargs: object) -> object:
         # vLLM's profile_cudagraph_memory runs a throwaway
-        # capture_model(profile_only=True) inside the memory-profile wrapper; the
-        # one-shot submission suspension must outlive it until the real capture.
+        # capture_model(profile_only=True) inside the memory-profile wrapper.
         profile_only = bool(kwargs.get("profile_only"))
         entry_point = "capture_model[profiling]" if profile_only else "capture_model"
-        captured = False
         mined = not profile_only and graph_replay.enabled()
         # During capture, each mining launch records the layer's live B.
         # Publish B and compile every captured variant before the first capture.
@@ -229,20 +208,8 @@ def _make_capture_model_wrapper(original: object) -> object:
             if profile_only and _profile_mining_ready.get()
             else contextlib.nullcontext()
         )
-        try:
-            with mining_suspended_for_capture(entry_point):
-                with window:
-                    result = original(self, *args, **kwargs)
-                captured = True
-                return result
-        finally:
-            if captured and not profile_only:
-                try:
-                    resume_submissions_after_capture()
-                except Exception:
-                    _LOGGER.opt(exception=True).warning(
-                        "Failed to resume winner checks after CUDA-graph capture."
-                    )
+        with mining_suspended_for_capture(entry_point), window:
+            return original(self, *args, **kwargs)
 
     return capture_model_no_mining
 
@@ -310,7 +277,7 @@ def _prepare_pinned_profile() -> bool:
         from .state import all_states
 
         try:
-            with gpu_mining_producer() as admitted, suspend_mining_launches():
+            with gpu_mining_producer() as admitted:
                 states = [state for state in all_states() if state.mineable]
                 job = current_job() if admitted and states else None
                 if job is not None and all(state.job_ctx is not None for state in states):
@@ -446,13 +413,12 @@ def _prepare_mining() -> bool:
 
 
 def _make_worker_warmup_wrapper(original: object) -> object:
-    def warmup_no_mining(self: object, *args: object, **kwargs: object) -> object:
-        with suspend_mining_launches():
-            result = original(self, *args, **kwargs)
-            _prepare_mining()
-            return result
+    def warmup_then_prepare_mining(self: object, *args: object, **kwargs: object) -> object:
+        result = original(self, *args, **kwargs)
+        _prepare_mining()
+        return result
 
-    return warmup_no_mining
+    return warmup_then_prepare_mining
 
 
 def _install_capture_phase_hook() -> None:
@@ -597,13 +563,8 @@ def _install_serving_activity_hook() -> None:
         def execute_model_with_activity(
             self: object, scheduler_output: object, *args: object, **kwargs: object
         ) -> object:
-            # V2 routes profiling forwards through execute_model(dummy_run=True),
-            # and vLLM runs warm-up steps through execute_model before
-            # capture_model; neither is the first serving step.
-            serving = not kwargs.get("dummy_run")
-            if serving and not in_suspend_mining_launches():
-                resume_submissions_after_capture()
-            if not serving or not graph_replay.enabled():
+            # V2 routes profiling forwards through execute_model(dummy_run=True).
+            if kwargs.get("dummy_run") or not graph_replay.enabled():
                 return original(self, scheduler_output, *args, **kwargs)
             from .job_prep import publish_live_job
 

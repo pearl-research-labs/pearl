@@ -108,8 +108,6 @@ def test_init_replaces_a_cleanly_stopped_runtime_for_wake(monkeypatch):
 
     assert runtime._async_manager is replacement
     replacement.start.assert_called_once_with()
-    replacement.register_drain_barrier.assert_called_once_with(runtime.close_mining_admission)
-    replacement.register_drain_release.assert_called_once_with(runtime.open_mining_admission)
 
 
 @pytest.mark.parametrize(
@@ -148,50 +146,6 @@ def test_gpu_runtime_release_waits_for_memory_safety(
     assert (error is None) is expected
     assert producer_timeout == [1.0]
     assert continuation_timeout == ([] if not producer_idle else [pytest.approx(0.75)])
-
-
-def test_delete_state_cannot_reopen_admission_from_concurrent_flush(monkeypatch):
-    manager = runtime.AsyncLoopManager(Mock(), MinerSettings(no_gateway=True))
-    manager._submission_executor = Mock()
-    manager._accepting_submissions = True
-    phase_two_entered = threading.Event()
-    release_phase_two = threading.Event()
-    close_admission = Mock()
-    open_admission = Mock()
-
-    def wait_submissions(deadline, timeout, generation, stop_event) -> bool:
-        phase_two_entered.set()
-        assert release_phase_two.wait(timeout=5)
-        return manager._is_current_lifecycle(generation, stop_event)
-
-    manager._wait_submissions_empty = wait_submissions
-    manager.register_drain_barrier(close_admission)
-    manager.register_drain_release(open_admission)
-
-    monkeypatch.setattr(runtime, "_async_manager", manager)
-    monkeypatch.setattr(runtime, "_runtime_poisoned", False)
-    monkeypatch.setattr(runtime, "close_mining_admission", close_admission)
-    monkeypatch.setattr(runtime, "wait_for_gpu_runtime_quiesced", lambda _timeout: (True, None))
-
-    flush_result: list[bool] = []
-    flush = threading.Thread(
-        target=lambda: flush_result.append(manager.wait_until_drained(timeout=5))
-    )
-    try:
-        flush.start()
-        assert phase_two_entered.wait(timeout=5)
-
-        runtime.delete_state()
-        release_phase_two.set()
-        flush.join(timeout=5)
-
-        assert not flush.is_alive()
-        assert flush_result == [False]
-        open_admission.assert_not_called()
-        assert close_admission.call_count == 2
-    finally:
-        release_phase_two.set()
-        flush.join(timeout=5)
 
 
 def test_delete_state_poisons_when_safety_query_raises(monkeypatch):

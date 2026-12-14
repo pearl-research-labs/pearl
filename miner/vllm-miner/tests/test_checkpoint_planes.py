@@ -464,12 +464,9 @@ def test_a_pinned_startup_frees_the_load_time_buffers_and_names_an_unpublished_l
 
 
 def test_pinned_dense_fallback_warms_before_nested_profiling_capture(startup, monkeypatch):
+    from vllm_miner import capture as gate
     from vllm_miner import memory, pipeline
-    from vllm_miner.capture import (
-        graph_setup_no_mining,
-        in_graph_setup_no_mining,
-        mining_producer_admission_open,
-    )
+    from vllm_miner.capture import graph_setup_no_mining, mining_producer_admission_open
 
     runtime, settings, states, finished = startup
     settings(True)
@@ -496,7 +493,7 @@ def test_pinned_dense_fallback_warms_before_nested_profiling_capture(startup, mo
     monkeypatch.setattr(memory, "estimate_peak_mining_bytes", lambda: 0)
 
     def capture(_self, *, profile_only=False):
-        assert profile_only and in_graph_setup_no_mining()
+        assert profile_only and gate._process_global_depth > 0
         assert warmed == [dense]
         return 4096
 
@@ -512,8 +509,9 @@ def test_pinned_mined_profile_warms_and_votes_before_the_capture_gate(startup, m
 
     import torch
     from vllm import envs
+    from vllm_miner import capture as gate
     from vllm_miner import graph_replay, job_prep, memory, pipeline
-    from vllm_miner.capture import graph_setup_no_mining, in_graph_setup_no_mining
+    from vllm_miner.capture import graph_setup_no_mining
 
     runtime, settings, states, finished = startup
     settings(True)
@@ -522,13 +520,13 @@ def test_pinned_mined_profile_warms_and_votes_before_the_capture_gate(startup, m
 
     def record(phase):
         assert finished == [True]
-        assert not in_graph_setup_no_mining()
+        assert gate._process_global_depth == 0
         events.append(phase)
         return True
 
     @contextlib.contextmanager
     def profiling_capture():
-        assert in_graph_setup_no_mining()
+        assert gate._process_global_depth > 0
         events.append("mined capture")
         yield
 

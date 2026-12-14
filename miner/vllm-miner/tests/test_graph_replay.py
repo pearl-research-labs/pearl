@@ -375,7 +375,6 @@ def test_step_completion_credits_the_live_job_and_checks_mined_replays(step, mon
     ((_callback, kwargs),) = step.started
     # No MoE layer replayed: the step's credit is the dense manifest credit.
     assert kwargs["credited_hashes"]() == 42
-    assert kwargs["holds_completion_lease"]
     assert len(checks) == 1
     assert graph_replay.take_mined_replays() == 0
 
@@ -411,7 +410,7 @@ def test_step_completion_setup_failure_requeues_mined_replays(host, monkeypatch)
         pipeline.graph_replay_step_completion("cuda:0")
     assert graph_replay.take_mined_replays() == 3
     assert graph_replay.take_replay_credit(host.job) == 42
-    assert pipeline._COMPLETION_LEASES.held() == 0
+    assert pipeline._COMPLETION_LEASES._held == 0
 
 
 def test_hit_sweep_thread_start_failure_rolls_back(host, monkeypatch):
@@ -421,7 +420,7 @@ def test_hit_sweep_thread_start_failure_rolls_back(host, monkeypatch):
     monkeypatch.setattr(threading.Thread, "start", refuse)
     with pytest.raises(RuntimeError, match="new thread"):
         pipeline._schedule_graph_hit_sweep("cuda:0")
-    assert pipeline.completions_idle()
+    assert pipeline.wait_for_mining_continuations_idle(0)
     assert pipeline._hit_sweep_active == set()
 
 
@@ -628,9 +627,9 @@ def test_a_failed_replay_still_fences_and_records_no_credit(seams):
     with pytest.raises(RuntimeError, match="replay failed"):
         replay(owner, entry, (), {})
     assert graph_replay.take_replay_credit(seams) == 0
-    from vllm_miner.capture import mining_gpu_work_idle
+    from vllm_miner.capture import wait_for_mining_producers_idle
 
-    assert mining_gpu_work_idle()
+    assert wait_for_mining_producers_idle(0)
 
 
 def test_hooks_install_on_the_vllm_owners():

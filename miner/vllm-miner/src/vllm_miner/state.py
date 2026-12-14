@@ -580,7 +580,7 @@ def create_layer_state(
     w_fp8 = w_fp8_scale = workspace = None
     if serve_from_published_weights:
         workspace = UnminedGemmWorkspace.allocate(weight.device)
-    elif not experts:
+    else:
         w_fp8, w_fp8_scale = build_fp8_fallback(weight, weight_scale)
 
     if not can_mine_layer(n, k, weight.device, experts):

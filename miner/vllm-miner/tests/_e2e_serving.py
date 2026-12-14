@@ -51,9 +51,11 @@ def _prompts(rank: int, phase: str, seqs: int, tokens: int) -> list[dict]:
 
 
 def _credited_hashes(_worker: object) -> int:
-    from vllm_miner.runtime import get_async_manager
+    from vllm_miner.runtime import try_get_async_manager
 
-    return get_async_manager().credited_hashes
+    manager = try_get_async_manager()
+    assert manager is not None
+    return manager.credited_hashes
 
 
 def _run_phase(llm, config: RankConfig, prompts: list[dict], max_tokens: int) -> dict:

@@ -195,7 +195,7 @@ Notes / constraints:
   at the sizes set in [Mining in CUDA graphs](#mining-in-cuda-graphs); every other
   captured size replays the unmined B' fallback. Under `--enforce-eager` (or
   `cudagraph_mode` `NONE`) the worker serves without mining.
-- TP/DP/EP workers own independent runtime, accounting, winner, and drain
+- TP/DP/EP workers own independent runtime, accounting, winner, and admission
   state. Dense `LinearBase` shards route through Pearl, as do block-FP8 routed
   experts; other fused expert GEMMs, BF16 routed experts included, remain native.
 

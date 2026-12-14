@@ -51,7 +51,6 @@ if TYPE_CHECKING:
 # A mined MoE launch's gate/up output: BF16 rows, or a fused-SwiGLU launch's FP8
 # codes with their 1x128 group scales.
 type MoeOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
-type MoeTail = Callable[[MoeOutput, MoeRouting], object]
 
 _LOGGER = get_logger(__name__)
 
@@ -89,18 +88,9 @@ class LeasePool:
                 raise RuntimeError(f"{self._name} lease underflow")
             self._held -= 1
 
-    def held(self) -> int:
-        with self._lock:
-            return self._held
-
 
 _COMPLETION_LEASES = LeasePool("mining completion")
 WINNER_LEASES = LeasePool("winner-check")
-
-
-def completions_idle() -> bool:
-    with _completion_cond:
-        return _pending_completions_count == 0
 
 
 def wait_for_mining_continuations_idle(timeout: float) -> bool:
@@ -120,14 +110,15 @@ class _CompletionToken:
 
 @dataclass(frozen=True)
 class _CompletionWork:
+    """One step's event-gated completion; it holds a ``_COMPLETION_LEASES`` lease."""
+
     event: torch.cuda.Event
     callback: Callable[[], None]
     release: Callable[[], None]
     token: _CompletionToken
-    manager: AsyncLoopManager | None = None
-    credited_hashes: int | Callable[[], int] = 0
-    device: torch.device | None = None
-    holds_completion_lease: bool = False
+    manager: AsyncLoopManager
+    credited_hashes: Callable[[], int]
+    device: torch.device
 
 
 _completion_queue: queue.Queue[_CompletionWork] = queue.Queue(maxsize=_MAX_COMPLETION_QUEUE)
@@ -142,15 +133,13 @@ def _run_completion_work(work: _CompletionWork) -> None:
     callback_entered = False
     try:
         work.event.synchronize()
-        credited = (
-            work.credited_hashes() if callable(work.credited_hashes) else work.credited_hashes
-        )
-        if work.manager is not None and credited:
+        credited = work.credited_hashes()
+        if credited:
             work.manager.increment_credited_hashes(credited)
         callback_entered = True
         work.callback()
     except BaseException as exc:
-        if isinstance(exc, torch.cuda.OutOfMemoryError) and work.device is not None:
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
             report_device_oom(work.device)
         _LOGGER.opt(exception=True).warning("mining completion callback crashed")
     finally:
@@ -160,8 +149,7 @@ def _run_completion_work(work: _CompletionWork) -> None:
         except BaseException:
             _LOGGER.opt(exception=True).warning("mining completion release callback crashed")
         finally:
-            if work.holds_completion_lease:
-                _COMPLETION_LEASES.release()
+            _COMPLETION_LEASES.release()
             with _completion_cond:
                 _pending_completions_count -= 1
                 _completion_cond.notify_all()
@@ -190,11 +178,12 @@ def _start_launch_completion(
     callback: Callable[[], None],
     release: Callable[[], None],
     *,
-    manager: AsyncLoopManager | None = None,
-    credited_hashes: int | Callable[[], int] = 0,
-    device: torch.device | None = None,
-    holds_completion_lease: bool = False,
+    manager: AsyncLoopManager,
+    credited_hashes: Callable[[], int],
+    device: torch.device,
 ) -> None:
+    """Run ``callback`` (credit first) once ``event`` completes, on the completion
+    worker; the caller holds a ``_COMPLETION_LEASES`` lease, released afterwards."""
     global _pending_completions_count
     with _completion_cond:
         _pending_completions_count += 1
@@ -207,7 +196,6 @@ def _start_launch_completion(
         manager=manager,
         credited_hashes=credited_hashes,
         device=device,
-        holds_completion_lease=holds_completion_lease,
     )
     try:
         register_mining_completion(token)
@@ -451,7 +439,6 @@ def _launch_stages(
     a_leaf: int | None = None,
     m: int | None = None,
     swiglu: bool = False,
-    indexed_a: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, MoeOutput]:
     """Launch all four GPU stages without host synchronization; return (codes, scales, a_keys, c).
 
@@ -460,8 +447,7 @@ def _launch_stages(
     overrides the committed A-tree leaf (a captured launch's
     :func:`activation_commit_leaf`); the decode leaves take the single-launch
     commit kernel. MoE only: ``swiglu`` fuses the activation into the grouped
-    GEMM's output, ``indexed_a`` reads the A side by ``routing.tokens`` in the
-    kernel where the tile can (:func:`_grouped_mixed_gemm`).
+    GEMM's output (:func:`_grouped_mixed_gemm`).
     """
     from pearl_gemm import (
         R,
@@ -561,7 +547,6 @@ def _launch_stages(
             layer_id=layer_id,
             record_hits=record_hits,
             swiglu=swiglu,
-            indexed_a=indexed_a,
         )
         return codes, scales, a_keys, out
 
@@ -636,12 +621,11 @@ def _grouped_mixed_gemm(
     layer_id: int,
     record_hits: bool,
     swiglu: bool = False,
-    indexed_a: bool = False,
 ) -> MoeOutput:
     """The MoE tail of ``_launch_stages``: ``grouped_mixed_gemm`` of the noised
     A-side rows in expert order (``routing.tokens``) against the stacked B'
-    viewed per expert. ``indexed_a``, where the tile takes it: the kernel reads
-    A, its peel and row scale by index, the gathered copy's bytes, so the same
+    viewed per expert. Where the tile takes it, the kernel reads A, its peel and
+    row scale by ``routing.tokens`` index, the gathered copy's bytes, so the same
     output and lottery; otherwise the routed rows are gathered first. The
     tile follows the bucket's ``m_bucket * top_k`` rows, not this launch's
     ``cum_m``, so the variant is fixed per bucket (and warmed). Rows past
@@ -668,7 +652,7 @@ def _grouped_mixed_gemm(
     out = _allocate_moe_output(routing.cum_m, n_e, device, swiglu, config.tile_n)
     output, swiglu_scales = out if isinstance(out, tuple) else (out, None)
     index = None
-    if indexed_a and supports_a_rows(config, routing.cum_m, experts, arch_of(device)):
+    if supports_a_rows(config, routing.cum_m, experts, arch_of(device)):
         index = routing.tokens
     else:
         a_prime, a_peel, alpha_a = gather_committed_rows(
@@ -823,7 +807,6 @@ def graph_replay_step_completion(device: torch.device) -> None:
         manager=manager,
         credited_hashes=_StepCredit(credit, moe_rows),
         device=device,
-        holds_completion_lease=True,
     )
 
 
@@ -853,8 +836,9 @@ def _schedule_graph_hit_sweep(device: torch.device) -> None:
     Covers mined replays whose step could not attach the winner check: the
     sweep waits for the enqueued GPU work, then inspects and re-arms the
     signal without another serving step. One sweep per device at a time; it
-    gives up with a warning after ``_HIT_SWEEP_TIMEOUT_S``. Drains wait for it
-    through the completion count.
+    gives up with a warning after ``_HIT_SWEEP_TIMEOUT_S``.
+    :func:`wait_for_mining_continuations_idle` waits for it through the
+    completion count.
     """
     global _pending_completions_count
     index = cuda_device_index(device)
@@ -1034,7 +1018,6 @@ def mine_moe_launch_captured(
         a_leaf=leaf,
         m=m_bucket,
         swiglu=state.swiglu,
-        indexed_a=True,
     )
     moe_launch_epilogue(
         signal,
@@ -1104,7 +1087,6 @@ def warmup_layer_variants(state: LayerState) -> bool:
                 routing=routing,
                 a_leaf=leaf,
                 swiglu=state.swiglu,
-                indexed_a=True,
             )
             ev = torch.cuda.Event()
             ev.record()

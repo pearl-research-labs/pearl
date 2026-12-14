@@ -96,10 +96,6 @@ def _committed_tiles(device: Device) -> tuple[LotteryTileSpec, ...]:
     raise ValueError(f"no committed lottery tiles for {device!r}")
 
 
-def max_verifiable_k(tile_cols: int = TILE_COLS, tile_rows: int = TILE_ROWS) -> int:
-    return _VERIFIER_TILE_MAX_K[(tile_rows, tile_cols)]
-
-
 def max_mineable_k() -> int:
     return max(_VERIFIER_TILE_MAX_K[(t.rows, t.cols)] for t in _TILES)
 

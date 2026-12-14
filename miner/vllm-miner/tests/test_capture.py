@@ -1,13 +1,18 @@
 """Tests for graph setup mining guards."""
 
-from vllm_miner.capture import graph_setup_no_mining, in_graph_setup_no_mining
+import vllm_miner.capture as capture
+from vllm_miner.capture import graph_setup_no_mining
+
+
+def _gate_raised() -> bool:
+    return capture._process_global_depth > 0
 
 
 def test_graph_setup_no_mining_context_is_reentrant():
-    assert not in_graph_setup_no_mining()
+    assert not _gate_raised()
     with graph_setup_no_mining():
-        assert in_graph_setup_no_mining()
+        assert _gate_raised()
         with graph_setup_no_mining():
-            assert in_graph_setup_no_mining()
-        assert in_graph_setup_no_mining()
-    assert not in_graph_setup_no_mining()
+            assert _gate_raised()
+        assert _gate_raised()
+    assert not _gate_raised()

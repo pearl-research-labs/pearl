@@ -21,7 +21,6 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 
 from . import graph_replay
-from .capture import suspend_submissions_until_capture_complete
 from .settings import is_layer_ignored, pinned_regeneration, runtime_settings
 from .state import (
     LayerState,
@@ -252,8 +251,6 @@ class PearlLinearMethod(UnquantizedLinearMethod):
             from .job_prep import publish_serving_weights_at_load
 
             publish_serving_weights_at_load(state)
-        if state.mineable:
-            suspend_submissions_until_capture_complete()
 
     def _plane_source(self, layer: torch.nn.Module, n: int, k: int) -> PlaneSource | None:
         from .checkpoint_planes import CheckpointLinearRows

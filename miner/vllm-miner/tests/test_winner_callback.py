@@ -561,15 +561,16 @@ def test_winner_check_lease_underflow_is_an_error():
         leases.release()
 
 
-def _run_fallback_for_test(
-    event,
-    callback,
-    release,
-    *,
-    manager=None,
-    credited_hashes=0,
-    holds_completion_lease=False,
-):
+@pytest.fixture
+def completion_lease(monkeypatch):
+    """A fresh completion lease pool holding the one lease a completion releases."""
+    pool = pipeline.LeasePool("test completion")
+    monkeypatch.setattr(pipeline, "_COMPLETION_LEASES", pool)
+    assert pool.try_acquire(1)
+    return pool
+
+
+def _run_fallback_for_test(event, callback, release, *, manager=None, credited_hashes=0):
     token = pipeline._CompletionToken()
     with pipeline._completion_cond:
         pipeline._pending_completions_count += 1
@@ -579,9 +580,9 @@ def _run_fallback_for_test(
             callback=callback,
             release=release,
             token=token,
-            manager=manager,
-            credited_hashes=credited_hashes,
-            holds_completion_lease=holds_completion_lease,
+            manager=manager if manager is not None else Mock(),
+            credited_hashes=lambda: credited_hashes,
+            device=torch.device("cpu"),
         )
     )
     assert token.done.is_set()
@@ -599,7 +600,7 @@ def test_lifecycle_wait_includes_event_gated_host_continuations():
     assert pipeline.wait_for_mining_continuations_idle(0)
 
 
-def test_lifecycle_wait_blocks_on_a_real_host_continuation():
+def test_lifecycle_wait_blocks_on_a_real_host_continuation(completion_lease):
     callback_entered = threading.Event()
     allow_callback = threading.Event()
 
@@ -613,7 +614,9 @@ def test_lifecycle_wait_blocks_on_a_real_host_continuation():
         assert allow_callback.wait(1)
 
     pipeline._ensure_completion_worker_started()
-    pipeline._start_launch_completion(Event(), callback, lambda: None)
+    pipeline._start_launch_completion(
+        Event(), callback, lambda: None, manager=Mock(), credited_hashes=lambda: 0, device=None
+    )
     assert callback_entered.wait(1)
     assert not pipeline.wait_for_mining_continuations_idle(0)
 
@@ -621,7 +624,7 @@ def test_lifecycle_wait_blocks_on_a_real_host_continuation():
     assert pipeline.wait_for_mining_continuations_idle(1)
 
 
-def test_fallback_check_runs_after_its_event():
+def test_fallback_check_runs_after_its_event(completion_lease):
     order = []
 
     class Event:
@@ -636,10 +639,10 @@ def test_fallback_check_runs_after_its_event():
     )
 
     assert order == ["event", "callback"]
-    assert pipeline.completions_idle()
+    assert pipeline.wait_for_mining_continuations_idle(0)
 
 
-def test_credit_is_published_only_after_successful_event_completion():
+def test_credit_is_published_only_after_successful_event_completion(completion_lease):
     order = []
     manager = SimpleNamespace(
         increment_credited_hashes=lambda count: order.append(("credit", count))
@@ -661,11 +664,9 @@ def test_credit_is_published_only_after_successful_event_completion():
     assert order == [("event", None), ("credit", 17), ("callback", None)]
 
 
-def test_fallback_check_releases_when_event_wait_fails(monkeypatch):
+def test_fallback_check_releases_when_event_wait_fails(completion_lease):
     releases = []
-    pool = pipeline.LeasePool("test")
-    monkeypatch.setattr(pipeline, "_COMPLETION_LEASES", pool)
-    assert pool.try_acquire(1)
+    pool = completion_lease
 
     class Event:
         @staticmethod
@@ -679,17 +680,18 @@ def test_fallback_check_releases_when_event_wait_fails(monkeypatch):
         lambda: releases.append(True),
         manager=manager,
         credited_hashes=17,
-        holds_completion_lease=True,
     )
 
     assert releases == [True]
-    assert pool.held() == 0
+    assert pool._held == 0
     manager.increment_credited_hashes.assert_not_called()
-    assert pipeline.completions_idle()
+    assert pipeline.wait_for_mining_continuations_idle(0)
 
 
 @pytest.mark.parametrize("failure", ["register", "publish"])
-def test_failed_fallback_publication_runs_check_synchronously(monkeypatch, failure):
+def test_failed_fallback_publication_runs_check_synchronously(
+    monkeypatch, completion_lease, failure
+):
     order = []
 
     class Event:
@@ -714,10 +716,12 @@ def test_failed_fallback_publication_runs_check_synchronously(monkeypatch, failu
     monkeypatch.setattr(pipeline, "register_mining_completion", register)
     monkeypatch.setattr(pipeline, "_completion_queue", SimpleNamespace(put_nowait=publish))
 
-    pipeline._start_launch_completion(Event(), callback, release)
+    pipeline._start_launch_completion(
+        Event(), callback, release, manager=Mock(), credited_hashes=lambda: 0, device=None
+    )
 
     assert order == ["event", "callback", "release"]
-    assert pipeline.completions_idle()
+    assert pipeline.wait_for_mining_continuations_idle(0)
 
 
 def test_moe_hit_on_a_regenerated_b_opens_a_verifying_proof(monkeypatch, config_leaf):
