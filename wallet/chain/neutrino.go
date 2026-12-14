@@ -212,12 +212,6 @@ func (s *NeutrinoClient) GetBlockHeight(blockHash *chainhash.Hash) (int32, error
 	return s.CS.GetBlockHeight(blockHash)
 }
 
-// IsCurrent returns whether the chain backend considers its view of the network
-// as "current".
-func (s *NeutrinoClient) IsCurrent() bool {
-	return s.CS.IsCurrent()
-}
-
 // SendRawTransaction announces a signed transaction once to connected peers.
 func (s *NeutrinoClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	err := s.CS.SendTransaction(tx)

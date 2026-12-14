@@ -36,19 +36,31 @@ func (w *Wallet) progress(c chain.Interface) (*btcjson.GetSyncProgressResult, er
 	return status, err
 }
 
+// Recovery needs a peer-backed tip, even when both local caches agree.
+// Relaying transactions is a separate capability required only for sends.
+func backendSyncReason(p *chain.SyncProgress) string {
+	switch {
+	case p.Incompatible:
+		return "peer must serve full blocks, witness data and compact filters"
+	case p.Connections == 0:
+		return "no connected peers"
+	case !p.Current || p.HeaderHeight != p.FilterHeaderHeight || p.BestPeerHeight != p.HeaderHeight:
+		return "synchronizing block and filter headers"
+	}
+	return ""
+}
+
 func syncStatus(p *chain.SyncProgress, tip waddrmgr.BlockStamp, recovered bool) *btcjson.GetSyncProgressResult {
 	status := &btcjson.GetSyncProgressResult{
 		Exclusive: p.Exclusive, BlockHeight: tip.Height, HeaderHeight: p.HeaderHeight,
 		FilterHeaderHeight: p.FilterHeaderHeight, BestPeerHeight: p.BestPeerHeight,
 		Connections: p.Connections, RelayPeers: p.RelayPeers,
 	}
+	status.SendUnavailable = backendSyncReason(p)
+	if status.SendUnavailable != "" {
+		return status
+	}
 	switch {
-	case p.Incompatible:
-		status.SendUnavailable = "peer must serve full blocks, witness data and compact filters"
-	case p.Connections == 0:
-		status.SendUnavailable = "no connected peers"
-	case !p.Current || p.HeaderHeight != p.FilterHeaderHeight || p.BestPeerHeight != p.HeaderHeight:
-		status.SendUnavailable = "synchronizing block and filter headers"
 	case !recovered || tip.Height != p.HeaderHeight || tip.Hash != p.TipHash:
 		status.SendUnavailable = "synchronizing wallet history"
 	default:

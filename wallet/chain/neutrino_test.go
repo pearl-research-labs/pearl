@@ -197,9 +197,6 @@ func TestNeutrinoClientChainQueries(t *testing.T) {
 		require.Equal(t, int32(9), header.Version)
 		_, err = nc.GetBlockHeader(&chainhash.Hash{10})
 		require.ErrorIs(t, err, errNotImplemented)
-
-		require.True(t, nc.IsCurrent())
-		require.False(t, newClient(&syncChainService{}).IsCurrent())
 	})
 
 	t.Run("errors", func(t *testing.T) {

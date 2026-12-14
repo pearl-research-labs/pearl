@@ -52,10 +52,6 @@ func (m *mockChainClient) GetBlockHeight(*chainhash.Hash) (int32, error) {
 	return 0, errors.New("not implemented")
 }
 
-func (m *mockChainClient) IsCurrent() bool {
-	return true
-}
-
 func (m *mockChainClient) FilterBlocks(*chain.FilterBlocksRequest) (
 	*chain.FilterBlocksResponse, error) {
 	return nil, nil

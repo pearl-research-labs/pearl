@@ -30,7 +30,6 @@ type Interface interface {
 	GetBlockHash(int64) (*chainhash.Hash, error)
 	GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader, error)
 	GetBlockHeight(*chainhash.Hash) (int32, error)
-	IsCurrent() bool
 	FilterBlocks(*FilterBlocksRequest) (*FilterBlocksResponse, error)
 	SendRawTransaction(*wire.MsgTx) (*chainhash.Hash, error)
 	Rescan(*chainhash.Hash, []btcutil.Address, map[wire.OutPoint][]byte) error

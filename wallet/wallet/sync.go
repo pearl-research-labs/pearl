@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
-	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
@@ -48,25 +47,8 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		return err
 	}
 
-	// Neutrino relies on the information given to it by the cfheader server
-	// so it knows exactly whether it's synced up to the server's state or
-	// not, even on dev chains. To recover a Neutrino wallet, we need to
-	// make sure it's synced before we start scanning for addresses,
-	// otherwise we might miss some if we only scan up to its current sync
-	// point.
-	neutrinoRecovery := w.recoveryWindow > 0
-
-	// We'll wait until the backend is synced to ensure we get the latest
-	// MaxReorgDepth blocks to store. We don't do this for development
-	// environments as we can't guarantee a lively chain, except for
-	// Neutrino, where the cfheader server tells us what it believes the
-	// chain tip is.
-	if !w.isDevEnv() || neutrinoRecovery {
-		log.Debug("Waiting for chain backend to sync to tip")
-		if err := w.waitUntilBackendSynced(chainClient); err != nil {
-			return err
-		}
-		log.Debug("Chain backend synced to tip!")
+	if err := w.waitUntilBackendSynced(chainClient); err != nil {
+		return err
 	}
 
 	// If we've yet to find our birthday block, we'll do so now.
@@ -162,11 +144,11 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 	// A block arriving during watch installation still belongs to
 	// discovery. Retry before consuming any live notifications.
 	if w.recoveryWindow > 0 {
-		best, _, err := chainClient.GetBestBlock()
+		p, err := chainClient.SyncProgress()
 		if err != nil {
 			return err
 		}
-		if *best != startStamp.Hash {
+		if !syncStatus(p, startStamp, true).Synced {
 			return wtxmgr.ErrBlockReplaced
 		}
 	}
@@ -347,20 +329,7 @@ func lowestStaleBlockHeight(chainClient chainConn, blocks []wtxmgr.Block, bestHe
 	return 0, nil
 }
 
-// isDevEnv determines whether the wallet is currently under a local developer
-// environment, e.g. simnet or regtest.
-func (w *Wallet) isDevEnv() bool {
-	switch uint32(w.ChainParams().Net) {
-	case uint32(chaincfg.RegressionNetParams.Net):
-	case uint32(chaincfg.SimNetParams.Net):
-	default:
-		return false
-	}
-	return true
-}
-
-// waitUntilBackendSynced blocks until the chain backend considers itself
-// "current".
+// waitUntilBackendSynced waits for a compatible peer and both header chains.
 func (w *Wallet) waitUntilBackendSynced(chainClient chain.Interface) error {
 	// We'll poll every second to determine if our chain considers itself
 	// "current".
@@ -368,7 +337,11 @@ func (w *Wallet) waitUntilBackendSynced(chainClient chain.Interface) error {
 	defer t.Stop()
 
 	for {
-		if chainClient.IsCurrent() {
+		p, err := chainClient.SyncProgress()
+		if err != nil {
+			return err
+		}
+		if backendSyncReason(p) == "" {
 			return nil
 		}
 		select {

@@ -14,6 +14,8 @@ import (
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
+	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,6 +30,10 @@ type staleTipChainClient struct {
 	payment *wire.MsgTx
 
 	rescanStart chainhash.Hash
+}
+
+func (c *staleTipChainClient) SyncProgress() (*chain.SyncProgress, error) {
+	return readyAt(c.tip, branchHash(canonicalBranch, c.tip)), nil
 }
 
 func (c *staleTipChainClient) GetBestBlock() (*chainhash.Hash, int32, error) {
@@ -167,4 +173,38 @@ func TestRecoveryBranchChange(t *testing.T) {
 	require.Equal(t, forkHeight, w.SyncedTo().Height)
 	require.NoError(t, w.syncWithChain(testBirthdayStamp()))
 	require.NotNil(t, txDetails(t, w, payment.TxHash()))
+}
+
+type delayedPeer struct {
+	staleTipChainClient
+	polls int
+}
+
+func (c *delayedPeer) SyncProgress() (*chain.SyncProgress, error) {
+	c.polls++
+	p := readyAt(c.tip, branchHash(canonicalBranch, c.tip))
+	p.RelayPeers = 0 // A blocks-only peer is enough for discovery.
+	if c.polls == 1 {
+		p.Connections = 0
+		c.tip++
+	}
+	return p, nil
+}
+
+func TestRecoveryWaitsForPeer(t *testing.T) {
+	w := testWallet(t)
+	syncManagerTo(t, w, canonicalBranch, forkHeight-2, forkHeight-1)
+	setBirthdayBlock(t, w)
+	var payment *wire.MsgTx
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		a, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{})
+		require.NoError(t, err)
+		payment = recoveryTransaction(t, a.Address())
+		return nil
+	}))
+	c := &delayedPeer{staleTipChainClient: staleTipChainClient{tip: forkHeight - 1, payment: payment}}
+	w.chainClient = c
+	require.NoError(t, w.syncWithChain(testBirthdayStamp()))
+	require.NotNil(t, txDetails(t, w, payment.TxHash()))
+	require.Equal(t, forkHeight, w.SyncedTo().Height)
 }

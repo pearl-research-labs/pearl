@@ -374,7 +374,9 @@ type notifyingChainClient struct {
 	rescanned chan chainhash.Hash
 }
 
-func (c *notifyingChainClient) IsCurrent() bool { return true }
+func (c *notifyingChainClient) SyncProgress() (*chain.SyncProgress, error) {
+	return &chain.SyncProgress{Connections: 1, HeaderHeight: 113, FilterHeaderHeight: 113, BestPeerHeight: 113, Current: true, TipHash: c.hashes[113]}, nil
+}
 
 func (c *notifyingChainClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 	return &c.hashes[113], 113, nil

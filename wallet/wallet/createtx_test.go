@@ -175,11 +175,6 @@ func (c *chainReadClient) GetBlockHeight(*chainhash.Hash) (int32, error) {
 	return c.tip, nil
 }
 
-func (c *chainReadClient) IsCurrent() bool {
-	c.chainRead("IsCurrent")
-	return true
-}
-
 func (c *chainReadClient) SyncProgress() (*chain.SyncProgress, error) {
 	return &chain.SyncProgress{
 		HeaderHeight: c.tip, FilterHeaderHeight: c.tip, BestPeerHeight: c.tip, Connections: 1, RelayPeers: 1, Current: true, TipHash: blockHashAt(c.tip),
