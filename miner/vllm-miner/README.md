@@ -44,9 +44,9 @@ Capability gates:
 - Dense linear layers: a mined local shard needs `k % 512 == 0`,
   `n % 128 == 0`, and `n, k % 16 == 0` (FP8 fallback alignment). Layers that
   cannot mine on this device/shape keep their original BF16 path.
-- MoE expert layers (BF16 routed experts, see
-  [MoE expert mining](#moe-expert-mining)) mine their first grouped GEMM on
-  SM90, SM100 and SM120. MLA `.kv_b_proj` parameters stay on their source scheme
+- MoE expert layers mine only from block-FP8 checkpoints (see
+  [MoE expert mining](#moe-expert-mining)); BF16 routed experts keep vLLM's own
+  unquantized MoE method. MLA `.kv_b_proj` parameters stay on their source scheme
   because the model reads those weights directly instead of exclusively
   through the linear quantization method.
 - The worker subtracts a bounded post-profile allowance for the persistent hit
@@ -72,38 +72,32 @@ keeps the checkpoint's source scheme.
 
 ### MoE expert mining
 
-A BF16 routed-expert layer (vLLM `RoutedExperts`) is served by
-`PearlMoEMethod`, which mines the layer's first grouped GEMM, the fused
-gate/up projection `w13`. Its stacked `(E, 2I, H)` weight is committed as one
-`(E * 2I, H)` B operand whose expert count is bound into `pB`. A mined forward
-commits, seeds and noises the activation once at its token addresses, exactly
-like a dense layer; the router's expert ids are then sorted into the canonical
-routing table (each expert's tokens ascending), whose keyed roots `HR || HO`
-are bound into `noise seedA`. The noised rows are gathered into expert order
-and `pearl_gemm.grouped_mixed_gemm` runs every expert's `x_e @ w13_e^T` with
-the lottery on an expert-local lattice. The activation, the `w2` grouped GEMM
-and the router-weighted combine stay plain PyTorch. A winning tile is opened
-from the full committed activation at its routed tokens, plus the routing
-witness (`R[w]`'s opening and the offsets), into a cert-v4 MoE proof.
+A block-FP8 routed-expert layer (vLLM `RoutedExperts`) is served by
+`PearlFp8MoEMethod`, which mines the layer's fused gate/up projection `w13`
+(and, at decode, `w2`; see [Mining in CUDA graphs](#mining-in-cuda-graphs)).
+The stacked `(E, 2I, H)` weight is committed as one `(E * 2I, H)` B operand
+whose expert count is bound into `pB`. A mined forward commits, seeds and
+noises the activation once at its token addresses, exactly like a dense layer;
+the router's expert ids are then sorted into the canonical routing table (each
+expert's tokens ascending), whose keyed roots `HR || HO` are bound into
+`noise seedA`. The noised rows are gathered into expert order and
+`pearl_gemm.grouped_mixed_gemm` runs every expert's `x_e @ w13_e^T` with the
+lottery on an expert-local lattice. A winning tile is opened from the full
+committed activation at its routed tokens, plus the routing witness (`R[w]`'s
+opening and the offsets), into a cert-v4 MoE proof.
 
-Gates (a layer outside them keeps the engine's own unmined MoE path):
+Gates (a layer outside them keeps the checkpoint's own MoE method):
 
-- SM90, SM100 or SM120 with `pearl_gemm.supports_grouped_mixed_gemm`; SM120 runs the
-  grouped kernel's static tile schedule.
+- SM100, 128x128 weight blocks and dynamic activation scales; the worker must
+  capture CUDA graphs (an eager worker keeps the checkpoint method). Expert
+  parallelism is supported.
 - Per-expert `n_e = 2I` must be a multiple of the 128-column MoE lottery
   lattice (no lottery tile straddles two experts) and `(n_e, H)` must be a
   mineable dense shape (`H % 512 == 0`, `2048 <= H`).
-- BF16 checkpoint experts with an act-and-mul activation; no SwiGLU gate
-  parameters, expert biases, shared experts, LoRA, expert parallelism, or
-  router weights applied on the input. Quantized expert checkpoints keep
-  their source scheme.
-- `PearlMoEMethod` forces vLLM's Triton MoE backend for the layer (the
-  FlashInfer backends re-lay the expert weights out); ignored but otherwise
-  mineable expert layers also take it, unmined.
-- BF16 experts do not mine: mining runs only inside captured CUDA graphs,
-  where their forwards serve the inherited Triton path. Block-FP8 routed
-  experts mine inside captured graphs, under expert parallelism too; see
-  [Mining in CUDA graphs](#mining-in-cuda-graphs).
+- An act-and-mul activation; no SwiGLU gate parameters, expert biases, LoRA,
+  or router weights applied on the input.
+- BF16 (unquantized) routed experts are not mined: `pearl` returns no method
+  for them, so vLLM serves them with its own `UnquantizedFusedMoEMethod`.
 
 This upcast is **lossy in the sense that it cannot recover what the checkpoint
 already discarded**: mining and serving then run over already-quantized
@@ -202,9 +196,8 @@ Notes / constraints:
   captured size replays the unmined B' fallback. Under `--enforce-eager` (or
   `cudagraph_mode` `NONE`) the worker serves without mining.
 - TP/DP/EP workers own independent runtime, accounting, winner, and drain
-  state. Dense `LinearBase` shards route through Pearl, as do BF16 routed
-  experts without expert parallelism and block-FP8 routed experts; other fused
-  expert GEMMs remain native.
+  state. Dense `LinearBase` shards route through Pearl, as do block-FP8 routed
+  experts; other fused expert GEMMs, BF16 routed experts included, remain native.
 
 ## Runtime configuration
 

@@ -552,8 +552,8 @@ def join_pad_stream(device: torch.device) -> None:
 def admitted_layers(states) -> set[int]:
     """The layer ids of ``states`` the LPS path admits: when mining in CUDA graphs, a
     :func:`supported` gate/up state linked to its down projection
-    (:func:`.w2_lps.link`) and that down state. Layers served by a method that
-    links none (the BF16 MoE method) record no LPS launch."""
+    (:func:`.w2_lps.link`) and that down state. A gate/up state with no linked down
+    records no LPS launch."""
     from . import graph_replay
     from .w2_lps import is_down_state, linked_down
 

@@ -122,7 +122,7 @@ def test_lps_reserve_shares_a_workspace_per_shape_and_adds_the_down_launch(monke
     assert with_down - one >= down_bytes
     top2 = SimpleNamespace(**{**vars(up), "top_k": 2})
     assert lps.lps_reserve_bytes([top2]) == 0
-    # A top-8 layer whose method links no down state (the BF16 MoE method).
+    # A top-8 gate/up layer with no linked down state.
     unlinked = _lps_state("model.layers.5.mlp.experts", 32 * 4096, 6144, 5)
     assert lps.lps_reserve_bytes([unlinked]) == 0
     assert lps.lps_reserve_bytes([up, unlinked]) == one

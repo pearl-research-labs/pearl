@@ -1,7 +1,7 @@
 """The captured decode LPS launch and its down launch, recorded standalone in
 one CUDA graph per gathered-token count: the layer's output against the
 opened weights' MoE and the unmined B' serve, the pad rows credited, the routes
-of padding rows dropped; and the captured grouped launch over BF16 rows."""
+of padding rows dropped; and the captured grouped launch over committed planes."""
 
 import pytest
 import torch
@@ -564,19 +564,28 @@ def test_pad_plane_hits_arrive_at_the_jobs_rate(layer, passes):
 
 
 def _record_moe_launch(up, capture, x, ids, bucket):
-    from vllm_miner.pipeline import mine_moe_launch_captured
+    """Record the gate/up launch over the committed planes of BF16 rows ``x`` (quantized
+    once, before the capture; the launch zero-pads them to ``bucket``)."""
+    from pearl_gemm import pre_quant, pre_quant_output_shapes
+    from vllm_miner.pipeline import PlanesInput, mine_moe_launch_captured
 
+    codes_shape, scales_shape = pre_quant_output_shapes(*x.shape)
+    planes = PlanesInput(
+        torch.empty(codes_shape, dtype=torch.int8, device=x.device),
+        torch.empty(scales_shape, dtype=torch.bfloat16, device=x.device),
+    )
+    pre_quant(x.contiguous(), planes.codes, planes.scales)
     # An eager launch first: it compiles the bucket's kernels outside the capture.
-    mine_moe_launch_captured(up, bucket, x, ids, capture)
+    mine_moe_launch_captured(up, bucket, planes, ids, capture)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        c, routing = mine_moe_launch_captured(up, bucket, x, ids, capture)
+        c, routing = mine_moe_launch_captured(up, bucket, planes, ids, capture)
     return graph, c, routing
 
 
 def test_captured_moe_launch_credits_every_replay(layer):
-    """A captured gate/up launch over BF16 rows (zero-padded to its bucket):
+    """A captured gate/up launch over committed planes (zero-padded to its bucket):
     every replay credits the routed experts' whole lottery tiles and rebuilds
     the routing from the router ids the graph then reads; its permuted output
     is the opened weights' projection of each routed token."""

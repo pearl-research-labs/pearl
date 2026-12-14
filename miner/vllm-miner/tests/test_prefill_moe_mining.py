@@ -216,13 +216,18 @@ def test_prefill_graph_mines_gathered_rows_and_matches_the_unmined_serve(prefill
     )
 
 
-def test_planes_and_bf16_rows_record_the_same_launch(prefill_layer):
-    """The launch over a rank's planes (zero rows padding them to the bucket) is the launch
-    over its BF16 rows (zero rows padding them before ``pre_quant``): the same gate/up
-    output and the same credited rows."""
+def test_short_planes_pad_to_the_planes_of_zero_rows_and_credit_the_real_rows(prefill_layer):
+    """A rank's planes shorter than the bucket are padded with the planes ``pre_quant`` writes
+    for zero rows, and the launch over them credits only the real rows' tiles."""
+    from pearl_gemm import pre_quant, pre_quant_output_shapes
     from vllm_miner import graph_replay
     from vllm_miner.linear_op import prepare_moe_planes
-    from vllm_miner.pipeline import MoeCapture, mine_moe_launch_captured
+    from vllm_miner.pipeline import (
+        MoeCapture,
+        PlanesInput,
+        _prepare_planes,
+        mine_moe_launch_captured,
+    )
 
     layer = prefill_layer
     tokens = _ROWS - 100
@@ -230,22 +235,32 @@ def test_planes_and_bf16_rows_record_the_same_launch(prefill_layer):
     local = layer.local_ids[ids.long()]
     capture = MoeCapture.primed(layer.up, layer.up.job_ctx)
     assert capture is not None
-    outputs = []
-    for planes in (False, True):
 
-        def launch(planes=planes):
-            source = prepare_moe_planes(layer.up, x, _ROWS) if planes else x
-            assert source is not None
-            out, _ = mine_moe_launch_captured(layer.up, _ROWS, source, local, capture)
-            return out
+    def launch():
+        planes = prepare_moe_planes(layer.up, x, _ROWS)
+        assert planes is not None
+        out, _ = mine_moe_launch_captured(layer.up, _ROWS, planes, local, capture)
+        return out
 
-        graph, out, _ = _capture(launch, full=False)
-        rows, _ = _replay(graph, graph_replay.moe_tile_rows_counter(layer.up.layer_id), out[0], 1)
-        outputs.append((rows, out[0].clone(), out[1].clone()))
-    (rows_a, codes_a, scales_a), (rows_b, codes_b, scales_b) = outputs
-    assert rows_a == rows_b and rows_a[0] == _credited_rows(layer, local)
-    assert torch.equal(codes_a.view(torch.uint8), codes_b.view(torch.uint8))
-    assert torch.equal(scales_a, scales_b)
+    graph, out, _ = _capture(launch, full=False)
+    rows, _ = _replay(graph, graph_replay.moe_tile_rows_counter(layer.up.layer_id), out[0], 1)
+    assert rows[0] == _credited_rows(layer, local)
+
+    def planes_of(a: torch.Tensor) -> PlanesInput:
+        codes_shape, scales_shape = pre_quant_output_shapes(*a.shape)
+        planes = PlanesInput(
+            torch.empty(codes_shape, dtype=torch.int8, device=a.device),
+            torch.empty(scales_shape, dtype=torch.bfloat16, device=a.device),
+        )
+        pre_quant(a, planes.codes, planes.scales)
+        return planes
+
+    padded = torch.zeros(_ROWS, _H, dtype=torch.bfloat16, device=x.device)
+    padded[:tokens] = x
+    want = planes_of(padded)
+    codes, scales = _prepare_planes(planes_of(x), _ROWS, _H, x.device, None)
+    assert torch.equal(codes.view(torch.uint8), want.codes.view(torch.uint8))
+    assert torch.equal(scales.view(torch.int16), want.scales.view(torch.int16))
 
 
 def test_large_prefill_mines_in_launches_of_the_cap_and_shares_their_scratch(prefill_layer):

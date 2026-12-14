@@ -1,6 +1,6 @@
-"""``PearlMoEMethod`` scope: which ``FusedMoEConfig`` deployments mine and
-which keep the engine's own MoE method; and ``PearlFp8MoEMethod``'s scope, local ids and the
-group's release vote (host-only, no CUDA context)."""
+"""MoE dispatch scope: which ``FusedMoEConfig`` deployments take ``PearlFp8MoEMethod`` and
+which keep the engine's or checkpoint's own MoE method; and ``PearlFp8MoEMethod``'s scope,
+local ids and the group's release vote (host-only, no CUDA context)."""
 
 from types import SimpleNamespace
 
@@ -15,29 +15,25 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 
 
-def test_bf16_silu_tp_only_layer_is_admitted():
-    from vllm_miner.vllm_pearl_config import moe_config_unsupported_reason
-
-    assert moe_config_unsupported_reason(_moe_config()) is None
-
-
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [
-        ({"moe_parallel_config": _parallel(use_ep=True)}, "expert parallelism"),
         ({"has_bias": True}, "expert biases"),
         ({"is_lora_enabled": True}, "LoRA experts"),
         ({"swiglu_limit": 7.0}, "swiglu gate parameters"),
         ({"swiglu_alpha": 1.702}, "swiglu gate parameters"),
         ({"activation": MoEActivation.SILU_NO_MUL}, "activation silu_no_mul"),
     ],
-    ids=["ep", "bias", "lora", "swiglu-limit", "swiglu-alpha", "non-act-and-mul"],
+    ids=["bias", "lora", "swiglu-limit", "swiglu-alpha", "non-act-and-mul"],
 )
-def test_out_of_scope_deployments_are_declined_by_the_reason_predicate(overrides, reason):
-    """The reason is decided from the config alone (dispatch is covered below)."""
-    from vllm_miner.vllm_pearl_config import moe_config_unsupported_reason
+def test_out_of_scope_expert_kernels_are_declined_by_the_reason_predicate(overrides, reason):
+    """The reason is decided from the config alone; expert parallelism is the caller's."""
+    from vllm_miner.vllm_pearl_config import moe_kernel_unsupported_reason
 
-    assert moe_config_unsupported_reason(_moe_config(**overrides)) == reason
+    assert moe_kernel_unsupported_reason(_moe_config()) is None
+    assert moe_kernel_unsupported_reason(_moe_config(**overrides)) == reason
+    ep = _moe_config(moe_parallel_config=_parallel(use_ep=True))
+    assert moe_kernel_unsupported_reason(ep) is None
 
 
 class _FakeRoutedExperts:
@@ -49,80 +45,24 @@ class _FakeRoutedExperts:
         self.apply_router_weight_on_input = False
 
 
-def _dispatch(monkeypatch, moe_config: FusedMoEConfig, prefix: str = "model.layers.0.mlp.experts"):
-    from vllm.config import VllmConfig, set_current_vllm_config
-    from vllm_miner import vllm_pearl_config as vpc
-
-    monkeypatch.setattr(vpc, "RoutedExperts", _FakeRoutedExperts)
-    layer = _FakeRoutedExperts(moe_config)
-    # ``PearlMoEMethod`` is a vLLM ``CustomOp``: constructing it needs the
-    # engine config context, as it would inside ``get_quant_method``.
-    with set_current_vllm_config(VllmConfig()):
-        return vpc.PearlConfig().get_quant_method(layer, prefix)
-
-
-def test_ep_deployment_keeps_the_engine_method_and_backend_at_dispatch(monkeypatch):
-    """An EP layer on a FlashInfer backend is declined at dispatch:
-    ``get_quant_method`` returns None (vLLM keeps its own unquantized method),
-    no ``PearlMoEMethod`` is constructed and the backend is untouched."""
-    from vllm_miner import vllm_pearl_config as vpc
-
-    constructed = []
-    real_method = vpc.PearlMoEMethod
-
-    class RecordingMethod(real_method):
-        def __init__(self, moe, prefix):
-            constructed.append(prefix)
-            super().__init__(moe, prefix)
-
-    monkeypatch.setattr(vpc, "PearlMoEMethod", RecordingMethod)
-    moe = _moe_config(moe_parallel_config=_parallel(use_ep=True))
-    moe.moe_backend = "flashinfer_cutlass"
-
-    assert _dispatch(monkeypatch, moe) is None
-    assert constructed == []
-    assert moe.moe_backend == "flashinfer_cutlass"
-
-
-def test_router_weights_on_the_input_keep_the_engine_method(monkeypatch):
-    moe = _moe_config()
-
-    from vllm.config import VllmConfig, set_current_vllm_config
-    from vllm_miner import vllm_pearl_config as vpc
-
-    monkeypatch.setattr(vpc, "RoutedExperts", _FakeRoutedExperts)
-    layer = _FakeRoutedExperts(moe)
-    layer.apply_router_weight_on_input = True
-    with set_current_vllm_config(VllmConfig()):
-        assert vpc.PearlConfig().get_quant_method(layer, "model.layers.0.mlp.experts") is None
-
-
-def test_ignored_mineable_experts_stay_on_triton_pearl_method(monkeypatch):
-    """An ignored but mineable expert layer still takes PearlMoEMethod so
-    every expert layer of the model runs on the Triton backend."""
+@pytest.mark.parametrize(
+    "parallel", [_parallel(use_ep=False), _parallel(use_ep=True)], ids=["tp", "ep"]
+)
+@pytest.mark.parametrize("ignored", [False, True], ids=["mined", "ignored"])
+def test_unquantized_experts_keep_the_engine_method_and_backend(monkeypatch, parallel, ignored):
+    """BF16 routed experts are not Pearl's: ``get_quant_method`` returns None (vLLM installs
+    its own unquantized method) and the configured backend is untouched."""
     from vllm_miner import vllm_pearl_config as vpc
     from vllm_miner.settings import RuntimeSettings
 
-    settings = RuntimeSettings(ignored_layers=("model.layers.1.mlp.experts",))
+    prefix = "model.layers.1.mlp.experts"
+    settings = RuntimeSettings(ignored_layers=(prefix,) if ignored else ())
     monkeypatch.setattr(vpc, "runtime_settings", lambda: settings)
-    moe = _moe_config()
+    monkeypatch.setattr(vpc, "RoutedExperts", _FakeRoutedExperts)
+    moe = _moe_config(moe_parallel_config=parallel)
     moe.moe_backend = "flashinfer_cutlass"
-    method = _dispatch(monkeypatch, moe, prefix="model.layers.1.mlp.experts")
-    assert isinstance(method, vpc.PearlMoEMethod)
-    assert moe.moe_backend == "triton"
-
-
-def test_admitted_deployment_gets_pearl_method_with_triton_backend(monkeypatch):
-    """Control for the dispatch test: the admitted BF16 TP-only layer is
-    served by ``PearlMoEMethod``, which forces the Triton backend."""
-    from vllm_miner import vllm_pearl_config as vpc
-
-    moe = _moe_config()
-    moe.moe_backend = "flashinfer_cutlass"
-
-    method = _dispatch(monkeypatch, moe)
-    assert isinstance(method, vpc.PearlMoEMethod)
-    assert moe.moe_backend == "triton"
+    assert vpc.PearlConfig().get_quant_method(_FakeRoutedExperts(moe), prefix) is None
+    assert moe.moe_backend == "flashinfer_cutlass"
 
 
 def _fp8_source_method():
@@ -185,18 +125,6 @@ def test_out_of_scope_fp8_parallelism_keeps_the_checkpoint_method(monkeypatch, p
     source = _fp8_source_method()
     method, _ = _fp8_dispatch(monkeypatch, _moe_config(moe_parallel_config=parallel), source)
     assert method is source
-
-
-def test_bf16_experts_still_decline_expert_parallelism():
-    """Lifting the EP refusal is block-FP8 only: the BF16 method keeps it."""
-    from vllm_miner.vllm_pearl_config import (
-        moe_config_unsupported_reason,
-        moe_kernel_unsupported_reason,
-    )
-
-    moe = _moe_config(moe_parallel_config=_parallel(use_ep=True))
-    assert moe_config_unsupported_reason(moe) == "expert parallelism"
-    assert moe_kernel_unsupported_reason(moe) is None
 
 
 def test_ignored_block_fp8_experts_keep_the_checkpoint_method(monkeypatch):

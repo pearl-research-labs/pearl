@@ -191,32 +191,17 @@ def combine_local_rows(
     routing: MoeRouting,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """:func:`combine_routed_rows` of a :func:`route_local_tokens` routing: a dropped route
-    (an expert another rank serves) counts zero, and the rows past ``m_indptr[-1]`` are never
-    read. ``out``: a caller-owned ``(tokens, n)`` output (a span of a longer batch's)."""
+    """Router-weighted sum of each token's ``top_k`` expert outputs ``rows`` (in
+    ``routing``'s expert-permuted order, e.g. a :func:`route_local_tokens` routing): a dropped
+    route (an expert another rank serves) counts zero, and the rows past ``m_indptr[-1]`` are
+    never read.
+    ``out``: a caller-owned ``(tokens, n)`` output (a span of a longer batch's)."""
     from ._moe_rows import combine_committed_rows
 
     assert routing.positions is not None
     return combine_committed_rows(
         rows, routing.positions, topk_weights, routing.m_indptr[-1:], routing.top_k, out=out
     )
-
-
-def combine_routed_rows(
-    rows: torch.Tensor, topk_weights: torch.Tensor, routing: MoeRouting
-) -> torch.Tensor:
-    """Router-weighted sum of each token's ``top_k`` expert outputs.
-
-    ``rows`` is ``(cum_m, n)`` in the routing's expert-permuted order (the
-    grouped GEMM output). The weighted rows are scattered back to router
-    ``(token, slot)`` order with ``index_copy_`` and reduced over the slot axis
-    with a plain ``sum``: two passes, no atomics, so the result is
-    deterministic. Every ``(token, slot)`` position is written because the
-    routing covers all ``m_tokens * top_k`` slots (no dropped rows).
-    """
-    weights = topk_weights.reshape(-1)[routing.slots].unsqueeze(1).to(rows.dtype)
-    by_slot = torch.empty_like(rows).index_copy_(0, routing.slots, rows * weights)
-    return by_slot.view(-1, routing.top_k, rows.shape[1]).sum(1)
 
 
 def round_robin_topk_ids(

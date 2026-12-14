@@ -998,12 +998,12 @@ def _check_captured_planes(state: LayerState, m_bucket: int, planes: PlanesInput
 def mine_moe_launch_captured(
     state: LayerState,
     m_bucket: int,
-    x2d: torch.Tensor | PlanesInput,
+    planes: PlanesInput,
     topk_ids: torch.Tensor,
     capture: MoeCapture,
 ) -> tuple[MoeOutput, MoeRouting]:
     """Record one mined MoE launch and its epilogue into the graph being captured, over
-    ``x2d`` (BF16 rows or committed planes, zero-padded to ``m_bucket``) and local
+    committed ``planes`` (zero-padded to ``m_bucket``) and local
     ``topk_ids`` (id ``state.experts`` is a dropped route). Returns the permuted expert
     output and its routing. The epilogue credits through ``capture.tile_rows`` and freezes a
     hit into ``capture.slot``. Bad inputs fail before any kernel is recorded."""
@@ -1011,15 +1011,8 @@ def mine_moe_launch_captured(
 
     if not state.experts:
         raise ValueError(f"dense layer {state.layer_name} records no MoE launch")
-    if isinstance(x2d, PlanesInput):
-        _check_captured_planes(state, m_bucket, x2d)
-        m_tokens, launch_input = x2d.codes.shape[0], x2d
-    else:
-        _check_captured_x2d(state, m_bucket, x2d)
-        m_tokens, launch_input = x2d.shape[0], x2d
-        if m_tokens < m_bucket or not x2d.is_contiguous():
-            launch_input = torch.zeros(m_bucket, state.k, dtype=torch.bfloat16, device=x2d.device)
-            launch_input[:m_tokens].copy_(x2d)
+    _check_captured_planes(state, m_bucket, planes)
+    m_tokens = planes.codes.shape[0]
     if topk_ids.shape != (m_tokens, state.top_k):
         raise ValueError(f"topk_ids {tuple(topk_ids.shape)} for {m_tokens} tokens")
     if not capture.slot.fits(m_bucket, state.k, m_bucket * state.top_k, state.experts):
@@ -1033,7 +1026,7 @@ def mine_moe_launch_captured(
     codes, scales, a_keys, c = _launch_stages(
         buffers,
         capture.ctx.config,
-        launch_input,
+        planes,
         signal,
         layer_id=state.layer_id,
         record_hits=True,

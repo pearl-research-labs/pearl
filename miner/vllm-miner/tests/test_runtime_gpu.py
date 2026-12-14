@@ -477,36 +477,6 @@ def test_moe_routing_commitments_match_the_host_tree(moe_layer_state):
         assert bytes(routing.commitments.cpu().tolist()) == hr + ho
 
 
-def test_combine_routed_rows_matches_the_per_token_weighted_sum():
-    """The deterministic scatter + slot reduction equals the textbook
-    per-token ``sum_k w[t, k] * y[t, k]`` in fp32, and is bitwise
-    reproducible across calls."""
-    from vllm_miner.moe import combine_routed_rows, route_tokens
-
-    m_tokens, n = 40, 96
-    topk_ids = _moe_topk_ids(m_tokens)
-    key = torch.zeros(32, dtype=torch.uint8, device="cuda")
-    routing = route_tokens(topk_ids, _EXPERTS, key)
-    torch.manual_seed(3)
-    rows = torch.randn(routing.cum_m, n, dtype=torch.bfloat16, device="cuda")
-    weights = torch.rand(m_tokens, _TOP_K, dtype=torch.float32, device="cuda")
-
-    combined = combine_routed_rows(rows, weights, routing)
-    again = combine_routed_rows(rows, weights, routing)
-    torch.cuda.synchronize()
-
-    assert combined.shape == (m_tokens, n) and combined.dtype == rows.dtype
-    assert torch.equal(combined, again)
-    # Per-token oracle: undo the permutation slot by slot in fp32.
-    slots = routing.slots.tolist()
-    y = torch.zeros(m_tokens, _TOP_K, n, dtype=torch.float32)
-    for row, slot in enumerate(slots):
-        y[slot // _TOP_K, slot % _TOP_K] = rows[row].float().cpu()
-    w_bf16 = weights.to(torch.bfloat16).float().cpu()  # the combine weights in the rows' dtype
-    expected = (y * w_bf16.unsqueeze(-1)).sum(1)
-    torch.testing.assert_close(combined.float().cpu(), expected, atol=6e-2, rtol=2e-2)
-
-
 @pytest.fixture
 def graph_mode(monkeypatch):
     from vllm_miner import graph_replay

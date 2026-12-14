@@ -145,21 +145,19 @@ def prepare_moe_planes(state: LayerState, x: torch.Tensor, m_tokens: int) -> "Pl
 
 def try_mine_moe[T](
     state: LayerState,
-    x2d: "torch.Tensor | PlanesInput",
+    planes: "PlanesInput",
     topk_ids: torch.Tensor,
     tail: "Callable[[MoeOutput, MoeRouting], T]",
 ) -> T | None:
     """Mine one MoE layer's first grouped GEMM when admissible; else return None.
 
     Only under a capture: a launch over gathered real rows (kind ``moe_rows``;
-    BF16 rows or their committed planes, :class:`.pipeline.PlanesInput`) and its
-    ``tail`` are recorded into the graph (``pipeline.mine_moe_launch_captured``);
-    every replay rebuilds the routing on the device. An eager forward serves
-    unmined."""
+    their committed planes, :class:`.pipeline.PlanesInput`) and its ``tail`` are
+    recorded into the graph (``pipeline.mine_moe_launch_captured``); every replay
+    rebuilds the routing on the device. An eager forward serves unmined."""
     from .moe import topk_ids_shape_error
-    from .pipeline import PlanesInput
 
-    rows = x2d.codes if isinstance(x2d, PlanesInput) else x2d
+    rows = planes.codes
     m_tokens = rows.shape[0]
     problem = topk_ids_shape_error(topk_ids, m_tokens, state.top_k)
     if problem is None and topk_ids.device != rows.device:
@@ -175,7 +173,7 @@ def try_mine_moe[T](
     from .pipeline import mine_moe_launch_captured
 
     bucket, capture = admitted
-    c, routing = mine_moe_launch_captured(state, bucket, x2d, topk_ids, capture)
+    c, routing = mine_moe_launch_captured(state, bucket, planes, topk_ids, capture)
     return tail(c, routing)
 
 
