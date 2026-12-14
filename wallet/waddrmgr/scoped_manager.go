@@ -363,16 +363,21 @@ func (s *ScopedKeyManager) AccountProperties(ns walletdb.ReadBucket,
 		KeyScope:      s.scope,
 	}
 
-	acctInfo, err := s.loadAccountInfo(ns, account)
-	if err != nil {
+	// Keep key validation on first use, but the cached counters may
+	// already include addresses issued after this reader opened.
+	if _, err := s.loadAccountInfo(ns, account); err != nil {
 		return nil, err
+	}
+	row, err := fetchAccountInfo(ns, &s.scope, account)
+	if err != nil {
+		return nil, maybeConvertDbError(err)
 	}
 	props.AccountName, err = fetchAccountName(ns, &s.scope, account)
 	if err != nil {
 		return nil, err
 	}
-	props.ExternalKeyCount = acctInfo.nextExternalIndex
-	props.InternalKeyCount = acctInfo.nextInternalIndex
+	props.ExternalKeyCount = row.nextExternalIndex
+	props.InternalKeyCount = row.nextInternalIndex
 
 	return props, nil
 }

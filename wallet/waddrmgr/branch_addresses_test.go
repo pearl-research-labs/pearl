@@ -1567,3 +1567,23 @@ func TestLastExternalAddress(t *testing.T) {
 		e.requireLastExternal(DefaultAccountNum, 0)
 	})
 }
+
+func TestRecoveryBranchCountsUseReaderSnapshot(t *testing.T) {
+	e := newBranchTestEnv(t, true)
+	e.growDB()
+	tx, before := e.beginRead()
+	defer tx.Rollback()
+	require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
+		if _, err := e.next(ns, false, 1); err != nil {
+			return err
+		}
+		_, err := e.next(ns, true, 2)
+		return err
+	}))
+	// Neither branch had stored scripts when this recovery reader opened.
+	// Its lookahead must still include index zero on each branch.
+	props, err := e.sm.AccountProperties(before, DefaultAccountNum)
+	require.NoError(t, err)
+	require.Zero(t, props.ExternalKeyCount)
+	require.Zero(t, props.InternalKeyCount)
+}
