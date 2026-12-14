@@ -43,8 +43,6 @@ from .tensor_hash_plus_stats._merkle_host import (
     SUPPORTED_THREAD_LOAD_SIZES,
     SUPPORTED_THREADS_PER_BLOCK,
     _effective_chunks_per_thread,
-    _validate_stats_compatible,
-    supported_chunk_sizes,
     tensor_hash_smem_fits,
 )
 from .tensor_hash_plus_stats._merkle_tree_roots_kernel import SUPPORTED_CHUNKS_PER_THREAD
@@ -69,20 +67,6 @@ ACTIVATION_PEEL_SPACE: list[dict] = [
     for splits in (0, 4, 8, 16, 32)
     for num_warps in (4, 8)
 ]
-
-
-def _stats_chunk_sizes() -> tuple[int, ...]:
-    """The Merkle leaves the stats fusion can launch (sub-block leaves and
-    whole multiples of a stats block). Derived from the kernel gate, so a
-    lifted stats restriction widens the sweep without touching the space."""
-    legal = []
-    for chunk in supported_chunk_sizes():
-        try:
-            _validate_stats_compatible(chunk)
-        except ValueError:
-            continue
-        legal.append(chunk)
-    return tuple(legal)
 
 
 def tensor_hash_launch_space() -> list[dict]:

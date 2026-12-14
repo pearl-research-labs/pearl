@@ -10,7 +10,6 @@ from pearl_gemm._utils._arch import Arch, arch_of
 from pearl_gemm.autotune import (
     SMALL_M_LIMIT,
     TUNERS,
-    _stats_chunk_sizes,
     _sweep,
     autotune,
     committed_lottery,
@@ -458,8 +457,6 @@ def test_tensor_hash_space_matches_stats_path_legal_grid():
     ``MatrixMerkleProof`` are fixed to 1024, so their records could not be
     opened; other leaves are a protocol/verifier experiment)."""
     assert set(supported_chunk_sizes()) == set(range(64, 4096 + 1, 64))
-    # The kernel's stats gate: sub-block leaves plus whole multiples of one.
-    assert set(_stats_chunk_sizes()) == set(range(64, 512, 64)) | set(range(512, 4096 + 1, 512))
     space = tensor_hash_plus_stats_space()
     # The TMA legs are the full grid minus what the local architecture's smem
     # cannot hold (every knob value survives on SM100; SM120's 99 KB drops the
