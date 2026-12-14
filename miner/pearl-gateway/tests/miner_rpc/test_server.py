@@ -404,6 +404,37 @@ class TestMinerRpcServerJsonRpc:
         # Rejected before anything was enqueued for processing.
         server.submission_service.submit_plain_proof.assert_not_called()
 
+    async def test_share_found_is_reported_even_when_the_queue_is_full(
+        self, server, sample_block_template, submit_plain_proof_params, mock_client
+    ):
+        """Finds that do not fit the queue are what shows the difficulty is too low."""
+        sample_block_template.share_target = sample_block_template.target
+        sample_block_template.share_bits = 0x1B00FFFF
+        server.work_cache.current_template = sample_block_template
+        job = MiningJob.from_template(sample_block_template)
+        enqueue(server, *[(None, job)] * server._max_pending)
+
+        response = await server._process_request(
+            self._submit_request(submit_plain_proof_params, 6), mock_client
+        )
+
+        assert response["error"]["message"] == "proof submission queue full"
+        server.submission_service.note_share_found.assert_called_once_with(sample_block_template)
+
+    async def test_share_found_against_a_replaced_target_is_not_reported(
+        self, server, sample_block_template, submit_plain_proof_params, mock_client
+    ):
+        """The pool raised the difficulty after the miner fetched this job."""
+        sample_block_template.share_target = sample_block_template.target // 2
+        sample_block_template.share_bits = 0x1B007FFF
+        server.work_cache.current_template = sample_block_template
+
+        await server._process_request(
+            self._submit_request(submit_plain_proof_params, 7), mock_client
+        )
+
+        server.submission_service.note_share_found.assert_not_called()
+
     async def test_invalid_json_request(self, server, mock_client):
         """Test handling of invalid JSON."""
         request_line = "{ invalid json"

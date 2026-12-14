@@ -44,6 +44,12 @@ class PoolStratumClient:
         # Current share target pushed via mining.set_difficulty (and its compact form)
         self.share_target: int | None = None
         self.share_bits: int | None = None
+        # Last share difficulty of the previous session, suggested to the pool on
+        # reconnect so the miner does not start over from the pool default.
+        self._resume_bits: int | None = None
+        # Set when the pool let a suggestion time out: the handshake must not wait
+        # that long again on every reconnect.
+        self._suggest_unanswered = False
 
         # Notifications are held until the handshake has stored the session's
         # extranonce1: a pool may write work right behind the subscribe reply. Only
@@ -115,6 +121,22 @@ class PoolStratumClient:
             logger.exception("Error submitting proof to pool")
             return False
 
+    async def suggest_difficulty(self, bits: int) -> bool:
+        """Ask the pool to move the share target to ``bits`` (compact). The pool
+        answers with mining.set_difficulty if it agrees. Returns True if accepted."""
+        try:
+            return await self._conn.call("mining.suggest_difficulty", [bits]) is True
+        except JSONRPCError as e:
+            logger.info(f"Pool refused mining.suggest_difficulty: {e}")
+        except TimeoutError:
+            self._suggest_unanswered = True
+            logger.info("Pool did not answer mining.suggest_difficulty")
+        except (ConnectionError, OSError):
+            logger.info("Connection lost during mining.suggest_difficulty")
+        except Exception:
+            logger.exception("Error suggesting a share difficulty to the pool")
+        return False
+
     async def _subscribe_and_authorize(self) -> None:
         """Run the Stratum subscribe + authorize handshake."""
         self._session_ready = False
@@ -127,6 +149,11 @@ class PoolStratumClient:
             parse_extranonce2_size(result[2]) if len(result) > 2 and result[2] is not None else 0
         )
         logger.info(f"Subscribed: extranonce={result[1]} extranonce2_size={self._extranonce2_size}")
+
+        # Resume at the previous session's difficulty. Sent before authorize so the
+        # pool starts there; one that does not support it just refuses.
+        if self._resume_bits is not None and not self._suggest_unanswered:
+            await self.suggest_difficulty(self._resume_bits)
 
         # 2. mining.authorize
         auth_result = await self._conn.call(
@@ -212,6 +239,7 @@ class PoolStratumClient:
         """Handle mining.set_difficulty -- miners now find shares at the pool's difficulty."""
         set_difficulty = StratumSetDifficulty.from_params(params)
         self.share_bits = set_difficulty.bits
+        self._resume_bits = set_difficulty.bits
         self.share_target = bits_to_target(set_difficulty.bits)
         await self.work_cache.update_share_target(self.share_target, self.share_bits)
         logger.info(f"Pool share difficulty updated: bits=0x{set_difficulty.bits:08x}")

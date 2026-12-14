@@ -79,6 +79,19 @@ def bits_to_target(bits: int) -> int:
     return mantissa * (1 << (8 * (exponent - 3)))
 
 
+def target_to_bits(target: int) -> int:
+    """Encode a positive target as compact nBits (inverse of bits_to_target, rounding down)."""
+    if target <= 0:
+        raise ValueError("target must be positive")
+    size = (target.bit_length() + 7) // 8
+    mantissa = target << (8 * (3 - size)) if size <= 3 else target >> (8 * (size - 3))
+    # The top mantissa bit is the sign bit; shift it out to keep the target positive.
+    if mantissa & 0x00800000:
+        mantissa >>= 8
+        size += 1
+    return (size << 24) | mantissa
+
+
 def create_coinbase_transaction(
     height: int,
     coinbase_value: int,

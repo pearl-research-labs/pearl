@@ -259,6 +259,14 @@ class MinerRpcServer:
             logger.info("Rejecting submitPlainProof for a stale job")
             return self._jsonrpc_error(-32000, "stale job", request_id)
 
+        # Count the find before the queue can turn it away: the finds that do not
+        # fit are the evidence that the share difficulty is too low. One searched
+        # against a target the pool has since replaced says nothing about the
+        # current difficulty.
+        template = self.work_cache.current_template
+        if template is not None and mining_job.target == template.share_target:
+            self.submission_service.note_share_found(template)
+
         if len(self._pending) >= self._max_pending:
             # Entries for a previous job would be dropped at dequeue anyway; evict them
             # so they cannot crowd out a proof for the current job.

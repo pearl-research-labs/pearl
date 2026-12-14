@@ -125,6 +125,8 @@ so the `PEARLD_RPC_*` settings are ignored.
 - `POOL_DIFFICULTY` - Start share difficulty, a whole number ≥ 1 in the pool's difficulty unit (the one its dashboard shows). Sent as `d=N` appended to the password, e.g. `x;d=128`. Unset: the pool default. The pool then adjusts it.
 - `POOL_RECONNECT_DELAY_SECONDS` / `POOL_MAX_RECONNECT_DELAY_SECONDS` - Reconnect backoff (defaults: `1` / `60`)
 
+In pool mode the gateway also keeps the share difficulty workable on its own. If the miners find shares faster than the prover can certify them, it asks the pool for a harder share target (`mining.suggest_difficulty`), because the pool only sees the shares that get proven and would otherwise raise the difficulty slowly or not at all. After a reconnect it asks to resume at the difficulty of the session that dropped.
+
 ```bash
 export PEARLD_MINING_ADDRESS="prl1p..."
 export POOL_STRATUM_URL="stratum+ssl://pool.example.com:3443"

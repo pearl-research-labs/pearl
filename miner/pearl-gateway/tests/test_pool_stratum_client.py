@@ -489,6 +489,67 @@ class TestPoolStratumClient:
         mock_update.assert_called_once_with(expected, 0x1E010000)
 
     @pytest.mark.asyncio
+    async def test_suggest_difficulty_sends_compact_bits(
+        self, pool_config: PoolConfig, work_cache: WorkCache
+    ):
+        client, reader, writer = make_connected_client(pool_config, work_cache)
+        listen_task = start_listener(client)
+
+        suggestion = asyncio.create_task(client.suggest_difficulty(0x1A00FFFF))
+        await wait_for_write_count(writer, 1)
+        request = latest_request(writer)
+        assert request["method"] == "mining.suggest_difficulty"
+        assert request["params"] == [0x1A00FFFF]
+        reader.feed_line({"id": request["id"], "result": True})
+
+        assert await suggestion is True
+        await stop_listener(listen_task)
+
+    @pytest.mark.asyncio
+    async def test_suggest_difficulty_refused_by_pool(
+        self, pool_config: PoolConfig, work_cache: WorkCache
+    ):
+        client, reader, writer = make_connected_client(pool_config, work_cache)
+        listen_task = start_listener(client)
+
+        suggestion = asyncio.create_task(client.suggest_difficulty(0x1A00FFFF))
+        await wait_for_write_count(writer, 1)
+        request = latest_request(writer)
+        reader.feed_line({"id": request["id"], "result": None, "error": [20, "Other", None]})
+
+        assert await suggestion is False
+        await stop_listener(listen_task)
+
+    @pytest.mark.asyncio
+    async def test_reconnect_resumes_at_the_previous_share_difficulty(
+        self, pool_config: PoolConfig, work_cache: WorkCache
+    ):
+        """A dropped session must not restart the miner at the pool default."""
+        client, reader, writer = make_connected_client(pool_config, work_cache)
+        await client._on_set_difficulty([0x1A00FFFF])
+        await client._on_disconnect()
+        listen_task = start_listener(client)
+
+        handshake = asyncio.create_task(client._subscribe_and_authorize())
+        await wait_for_write_count(writer, 1)
+        reader.feed_line({"id": latest_request(writer)["id"], "result": [[], "deadbeef"]})
+        await wait_for_write_count(writer, 2)
+
+        suggest_req = latest_request(writer)
+        assert suggest_req["method"] == "mining.suggest_difficulty"
+        assert suggest_req["params"] == [0x1A00FFFF]
+        # A pool without the method refuses; the handshake carries on.
+        reader.feed_line({"id": suggest_req["id"], "result": None, "error": [20, "Other", None]})
+        await wait_for_write_count(writer, 3)
+
+        authorize_req = latest_request(writer)
+        assert authorize_req["method"] == "mining.authorize"
+        reader.feed_line({"id": authorize_req["id"], "result": True})
+        await handshake
+
+        await stop_listener(listen_task)
+
+    @pytest.mark.asyncio
     async def test_listen_dispatches_pool_notifications(
         self, pool_config: PoolConfig, work_cache: WorkCache
     ):

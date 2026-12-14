@@ -1,3 +1,4 @@
+import time
 from typing import TYPE_CHECKING, Any
 
 from miner_utils import get_logger
@@ -6,6 +7,7 @@ from pearl_mining import PlainProof, check_cert_version_eligible
 from pearl_gateway.comm.dataclasses import BlockTemplate
 from pearl_gateway.pearl_client import PearlNodeClient
 from pearl_gateway.proof_generator import ProofGenerator
+from pearl_gateway.share_pacer import SharePacer
 
 if TYPE_CHECKING:
     from pearl_gateway.blockchain_utils.pearl_block import PearlBlock
@@ -45,6 +47,10 @@ class SubmissionService:
             self.debug_mode,
         )
         return ProofGenerator.build_block(public_data, proof_data, template)
+
+    def note_share_found(self, template: BlockTemplate) -> None:
+        """Called for every proof a miner submits for ``template`` at its current
+        target, before queueing. Solo mode has nothing to pace."""
 
     async def submit_plain_proof(
         self, plain_proof: PlainProof, template: BlockTemplate
@@ -111,6 +117,17 @@ class PoolSubmissionService(SubmissionService):
         super().__init__(pearl_client=None, proof_pool=proof_pool)
         self.pool_client = pool_client
         self.work_cache = work_cache
+        self.share_pacer = SharePacer(pool_client)
+
+    def note_share_found(self, template: BlockTemplate) -> None:
+        if template.share_bits is not None:
+            self.share_pacer.record_find(template.share_bits)
+
+    async def _build_block(self, plain_proof: PlainProof, template: BlockTemplate) -> "PearlBlock":
+        started = time.monotonic()
+        block = await super()._build_block(plain_proof, template)
+        self.share_pacer.record_proof(time.monotonic() - started)
+        return block
 
     async def submit_plain_proof(
         self, plain_proof: PlainProof, template: BlockTemplate

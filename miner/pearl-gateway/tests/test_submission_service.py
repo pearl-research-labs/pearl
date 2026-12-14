@@ -241,6 +241,29 @@ class TestPoolSubmission:
         work_cache.current_template = current_template
         return PoolSubmissionService(pool_client, fake_proof_pool, work_cache)
 
+    async def test_pool_submission_feeds_the_share_pacer(
+        self,
+        pool_client,
+        fake_proof_pool,
+        sample_plain_proof,
+        sample_block_template,
+        sample_pearl_block,
+    ):
+        sample_block_template.job_id = "job-1"
+        sample_block_template.share_bits = 0x1B00FFFF
+        service = self._service(pool_client, fake_proof_pool, sample_block_template)
+        service.share_pacer = MagicMock()
+
+        service.note_share_found(sample_block_template)
+        with patch(
+            "pearl_gateway.proof_generator.ProofGenerator.build_block",
+            return_value=sample_pearl_block,
+        ):
+            await service.submit_plain_proof(sample_plain_proof, sample_block_template)
+
+        service.share_pacer.record_find.assert_called_once_with(0x1B00FFFF)
+        service.share_pacer.record_proof.assert_called_once()
+
     async def test_pool_submission_sends_generated_certificate(
         self,
         pool_client,
