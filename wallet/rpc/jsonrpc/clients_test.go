@@ -469,7 +469,7 @@ func TestV115HTTP(t *testing.T) {
 			url := "http://" + lis.Addr().String() + "/"
 			req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(test.body))
 			require.NoError(t, err)
-			req.Header.Set("Authorization", basicAuth("user", "pass"))
+			req.Header.Set("Authorization", basicAuth("pass"))
 			req.Header.Set("Content-Type", "application/json")
 			// A wrong passphrase costs a full key derivation, which takes well over ten seconds on a loaded
 			// machine under the race detector.

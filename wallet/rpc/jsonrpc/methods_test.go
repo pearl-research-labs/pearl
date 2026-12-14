@@ -393,7 +393,7 @@ func TestSendFromWithAnyChainClient(t *testing.T) {
 // time.Duration, and leaves the wallet locked, while 0 and the largest valid timeout unlock it.
 func TestWalletPassphraseTimeoutRange(t *testing.T) {
 	w := newChainTestWallet(t, &chaincfg.SimNetParams, nil)
-	const maxTimeout = int64(math.MaxInt64 / int64(time.Second))
+	const maxTimeout = math.MaxInt64 / int64(time.Second)
 
 	for _, timeout := range []int64{-1, math.MinInt64, maxTimeout + 1, math.MaxInt64} {
 		_, rpcErr := callHandler(t, w, "walletpassphrase", "private", timeout)
