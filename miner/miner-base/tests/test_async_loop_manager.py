@@ -536,3 +536,88 @@ class TestSubmissionBackpressureAndDrain:
                 assert manager.started
             finally:
                 manager.stop()
+
+
+class TestPinnedMiningJob:
+    """MINER_PIN_MINING_JOB: the first mining job is kept for the life of the process."""
+
+    @pytest.fixture
+    def manager(self, miner_config) -> AsyncLoopManager:
+        return AsyncLoopManager(
+            miner_config, MinerSettings(pin_mining_job=True, skip_block_submission=True)
+        )
+
+    @staticmethod
+    def _job() -> Mock:
+        job = Mock(spec=MiningJob)
+        job.cert_version = CertificateVersion.PLAIN_FP8
+        return job
+
+    @staticmethod
+    def _run_poll_loop(manager: AsyncLoopManager, poll_once: Mock) -> bool:
+        """Run ``_poll_loop`` for 0.2 s, stop it; return whether it was still running."""
+        manager._poll_once = poll_once
+        stop_event = threading.Event()
+        thread = threading.Thread(target=manager._poll_loop, args=(stop_event,), daemon=True)
+        thread.start()
+        thread.join(0.2)
+        alive = thread.is_alive()
+        stop_event.set()
+        thread.join(_TIMEOUT_S)
+        assert not thread.is_alive()
+        return alive
+
+    def test_keeps_mining_the_first_job(self, manager):
+        """Later jobs and stale-job retirements neither replace the first job nor fire
+        job-changed callbacks, and launch admission keeps admitting the pinned job."""
+        changed = []
+        manager.register_mining_job_changed_callback(lambda: changed.append(True))
+        first, second = self._job(), self._job()
+
+        assert not manager._publish_mining_job(None)
+        assert manager._publish_mining_job(first)
+        assert not manager._publish_mining_job(second)
+        assert not manager._publish_mining_job(None)
+        assert changed == [True]
+        assert manager.get_mining_job() is first
+        with manager.mining_launch_admission(first) as decision:
+            assert decision.launch
+        with manager.mining_launch_admission(second) as decision:
+            assert not decision.launch
+
+    def test_wait_for_mining_job_wakes_when_the_first_job_is_published(self, manager):
+        assert manager.wait_for_mining_job(0.01) is None
+        job = self._job()
+        publisher = threading.Timer(0.05, manager._publish_mining_job, (job,))
+        publisher.start()
+        assert manager.wait_for_mining_job(30.0) is job
+        publisher.join()
+
+    def test_poll_crash_teardown_clears_a_pinned_job(self, manager):
+        assert manager._publish_mining_job(self._job())
+        manager._teardown_after_poll_crash()
+        assert manager.get_mining_job() is None
+
+    def test_pinned_job_ignores_retirement_outside_a_stop(self, manager):
+        assert manager._publish_mining_job(self._job())
+        assert not manager._publish_mining_job(None)
+        manager._stop_in_progress = True
+        assert manager._publish_mining_job(None)
+        assert manager.get_mining_job() is None
+
+    def test_poll_loop_stops_polling_once_pinned(self, manager):
+        assert manager._publish_mining_job(self._job())
+        poll_once = Mock(return_value=True)
+        assert self._run_poll_loop(manager, poll_once)
+        poll_once.assert_not_called()
+
+    def test_poll_loop_polls_until_the_first_job_is_pinned(self, manager):
+        job = self._job()
+
+        def publish(stop_event: threading.Event) -> bool:
+            manager._publish_mining_job(job)
+            return True
+
+        poll_once = Mock(side_effect=publish)
+        self._run_poll_loop(manager, poll_once)
+        assert poll_once.call_count == 1

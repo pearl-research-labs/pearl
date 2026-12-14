@@ -5,7 +5,7 @@ import random
 import pytest
 import torch
 from miner_base import commitment as cm
-from miner_base.commitment import commit_planes, retain_planes
+from miner_base.commitment import commit_planes, retain_plane, retain_planes
 from miner_base.protocol import HashId
 
 _KEY = bytes(range(32))
@@ -81,3 +81,10 @@ def test_regenerated_rows_must_reproduce_the_retained_values(small_subtrees):
     wrong[10, 0] ^= 1
     with pytest.raises(ValueError, match="retained value"):
         retained.open([10], lambda span: (wrong[span], scales[span]))
+
+
+def test_retain_plane_refuses_an_empty_plane():
+    with pytest.raises(ValueError, match="empty"):
+        retain_plane(
+            torch.empty(0, 16, dtype=torch.uint8), bytes(32), HashId.BLAKE3_CHUNK_1024, threads=1
+        )

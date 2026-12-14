@@ -3,6 +3,7 @@ against the vLLM miner's torch chain)."""
 
 from array import array
 
+import numpy as np
 import pearl_mining
 import pytest
 
@@ -34,7 +35,7 @@ def test_noise_lines_reject_bad_buffers():
         pearl_mining.cpu_b_noise_lines(KEY, 1, 1, array("B", bytes(R)), 0)
 
 
-def prepare(n, k, threads=2, **override):
+def prepare(n, k, threads=2, b_prime=None, mid=None, **override):
     rows = {
         "codes": array("b", [(i * 37) % 255 - 127 for i in range(n * k)]),
         "scales": array("H", [0x3C00] * (n * k // 8)),
@@ -46,7 +47,10 @@ def prepare(n, k, threads=2, **override):
         "f_b": lines(1, 1, k),
     }
     rows.update(override)
-    b_prime, mid = array("B", bytes(n * k)), array("H", bytes(2 * n * R))
+    if b_prime is None:
+        b_prime = array("B", bytes(n * k))
+    if mid is None:
+        mid = array("H", bytes(2 * n * R))
     pearl_mining.cpu_b_prepare_rows(
         *rows.values(),
         window_bits=26,
@@ -138,3 +142,43 @@ def test_subtree_roots_reject_bad_arguments():
         pearl_mining.cpu_b_subtree_roots(KEY, data, 0, 0, 4, array("B", bytes(32)), 1)
     with pytest.raises(ValueError, match="positive"):
         pearl_mining.cpu_b_subtree_roots(KEY, data, 0, 256, 0, array("B", bytes(32)), 1)
+
+
+# An output buffer that overlaps another buffer of the same call is refused.
+
+
+def test_row_norms_refuse_one_buffer_for_both_outputs():
+    shared = array("H", [0])
+    with pytest.raises(ValueError, match="l2 overlaps linf"):
+        pearl_mining.cpu_b_row_norms(
+            array("b", [1] * 8), array("H", [ONE_BF16]), 8, shared, shared, 1
+        )
+
+
+def test_row_norms_refuse_an_output_overlapping_an_input():
+    scales = np.full(2, ONE_BF16, dtype=np.uint16)
+    with pytest.raises(ValueError, match="l2 overlaps scales"):
+        pearl_mining.cpu_b_row_norms(
+            np.ones(16, dtype=np.int8), scales, 8, scales[:1], np.zeros(2, np.uint16), 1
+        )
+
+
+def test_row_norms_accept_adjacent_views_of_one_buffer():
+    out = np.zeros(2, dtype=np.uint16)
+    pearl_mining.cpu_b_row_norms(
+        np.ones(8, dtype=np.int8), np.array([ONE_BF16], np.uint16), 8, out[:1], out[1:], 1
+    )
+    assert out.tolist() == [ONE_BF16, ONE_BF16]
+
+
+def test_prepare_rows_refuses_overlapping_outputs():
+    n, k = 4, 256
+    mid = np.zeros(n * R, dtype=np.uint16)
+    with pytest.raises(ValueError, match="b_prime overlaps mid"):
+        prepare(n, k, threads=1, b_prime=mid.view(np.uint8)[: n * k], mid=mid)
+
+
+def test_subtree_roots_refuse_roots_inside_data():
+    data = np.zeros(1024, dtype=np.uint8)
+    with pytest.raises(ValueError, match="roots overlaps data"):
+        pearl_mining.cpu_b_subtree_roots(KEY, data, 0, 256, 4, data[:32], 1)
