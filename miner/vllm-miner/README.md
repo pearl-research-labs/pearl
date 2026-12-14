@@ -82,8 +82,8 @@ whose expert count is bound into `pB`. A mined forward commits, seeds and
 noises the activation once at its token addresses, exactly like a dense layer;
 the router's expert ids are then sorted into the canonical routing table (each
 expert's tokens ascending), whose keyed roots `HR || HO` are bound into
-`noise seedA`. The noised rows are gathered into expert order and
-`pearl_gemm.grouped_mixed_gemm` runs every expert's `x_e @ w13_e^T` with the
+`noise seedA`. `pearl_gemm.grouped_mixed_gemm` reads the noised rows in
+expert order by token index and runs every expert's `x_e @ w13_e^T` with the
 lottery on an expert-local lattice. A winning tile is opened from the full
 committed activation at its routed tokens, plus the routing witness (`R[w]`'s
 opening and the offsets), into a cert-v4 MoE proof.

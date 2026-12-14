@@ -623,35 +623,36 @@ def _grouped_mixed_gemm(
 ) -> MoeOutput:
     """The MoE tail of ``_launch_stages``: ``grouped_mixed_gemm`` of the noised
     A-side rows in expert order (``routing.tokens``) against the stacked B'
-    viewed per expert. Where the tile takes it, the kernel reads A, its peel and
-    row scale by ``routing.tokens`` index, the gathered copy's bytes, so the same
-    output and lottery; otherwise the routed rows are gathered first. The
+    viewed per expert: the kernel reads A, its peel and row scale by
+    ``routing.tokens`` index (:func:`._moe_rows.indexed_rows_config`). The
     tile follows the bucket's ``m_bucket * top_k`` rows, not this launch's
     ``cum_m``, so the variant is fixed per bucket (and warmed). Rows past
-    ``m_indptr[-1]`` (dropped routes) are neither gathered nor stored."""
+    ``m_indptr[-1]`` (dropped routes) are not stored."""
     from pearl_gemm import GroupedMixedGemmConfig, grouped_mixed_gemm
     from pearl_gemm._utils._arch import arch_of
 
-    from ._moe_rows import indexed_or_gathered
+    from ._moe_rows import indexed_rows_config
 
     experts, n_e, k = routing.experts, buffers.b_prime.shape[0] // routing.experts, a_prime.shape[1]
     tile = select_tile(n_e, k, device=committed_device)
     if tile is None:
         raise RuntimeError(f"no lottery tile for n_e={n_e}, k={k}")
     device = a_prime.device
-    config = GroupedMixedGemmConfig.auto(
-        m_bucket * routing.top_k,
+    config = indexed_rows_config(
+        GroupedMixedGemmConfig.auto(
+            m_bucket * routing.top_k,
+            experts,
+            n=n_e,
+            device=device,
+            ltile_rows=tile.rows,
+            ltile_cols=tile.cols,
+        ),
+        routing.cum_m,
         experts,
-        n=n_e,
-        device=device,
-        ltile_rows=tile.rows,
-        ltile_cols=tile.cols,
+        arch_of(device),
     )
     out = _allocate_moe_output(routing.cum_m, n_e, device, swiglu, config.tile_n)
     output, swiglu_scales = out if isinstance(out, tuple) else (out, None)
-    a_prime, a_peel, alpha_a, index = indexed_or_gathered(
-        config, routing, (a_prime, a_peel, alpha_a), arch_of(device)
-    )
     grouped_mixed_gemm(
         a_prime,
         buffers.b_prime.view(experts, n_e, k),
@@ -673,7 +674,7 @@ def _grouped_mixed_gemm(
         record_hits=record_hits,
         swiglu=swiglu,
         swiglu_scales=swiglu_scales,
-        a_rows=index,
+        a_rows=routing.tokens,
     )
     return out
 

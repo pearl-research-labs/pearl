@@ -8,17 +8,11 @@ later rows unwritten.
 """
 
 from functools import cache
-from typing import TYPE_CHECKING
 
 import torch
 import triton
 import triton.language as tl
 
-if TYPE_CHECKING:
-    from .moe import MoeRouting
-
-_GATHER_BLOCK = 2048
-_GATHER_PROGRAMS_PER_SM = 256
 _COMBINE_ROW_MIN_PROGRAMS_PER_SM = 4
 
 
@@ -28,83 +22,18 @@ def sm_count(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
-@triton.jit
-def _gather_kernel(
-    tokens,
-    limit,
-    a_src,
-    a_dst,
-    a_words,
-    peel_src,
-    peel_dst,
-    peel_words,
-    alpha_src,
-    alpha_dst,
-    BLOCK: tl.constexpr,
-    PEEL_BLOCK: tl.constexpr,
-):
-    for row in range(tl.program_id(0), tl.load(limit), tl.num_programs(0)):
-        src = tl.load(tokens + row).to(tl.int64)
-        dst = row.to(tl.int64)
-        for start in tl.range(0, a_words, BLOCK):
-            cols = start + tl.arange(0, BLOCK)
-            mask = cols < a_words
-            values = tl.load(a_src + src * a_words + cols, mask=mask)
-            tl.store(a_dst + dst * a_words + cols, values, mask=mask)
-        cols = tl.arange(0, PEEL_BLOCK)
-        mask = cols < peel_words
-        values = tl.load(peel_src + src * peel_words + cols, mask=mask)
-        tl.store(peel_dst + dst * peel_words + cols, values, mask=mask)
-        tl.store(alpha_dst + dst, tl.load(alpha_src + src))
+def indexed_rows_config(config, cum_m: int, experts: int, arch):
+    """``config`` for a grouped launch that reads A, its peel and row scale by
+    ``routing.tokens`` index (``a_rows``): a 1-SM tile in the N-pair band runs
+    unpaired, since the pair's A multicast has no indexed form. Any cluster
+    extent computes the same bytes and lottery (``unpaired_config``)."""
+    from pearl_gemm.grouped_mixed_gemm import launch_cluster_n, supports_a_rows, unpaired_config
 
-
-def indexed_or_gathered(
-    config, routing: "MoeRouting", a: tuple[torch.Tensor, torch.Tensor, torch.Tensor], arch
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """``(a_prime, a_peel, alpha_a, a_rows)`` of a grouped launch over ``routing``: the rows
-    ``a`` read by ``routing.tokens`` index where the ``config`` tile takes it, else gathered
-    into expert order first (the same bytes; ``a_rows`` None)."""
-    from pearl_gemm.grouped_mixed_gemm import supports_a_rows
-
-    if supports_a_rows(config, routing.cum_m, routing.experts, arch):
-        return (*a, routing.tokens)
-    return (*_gather_committed_rows(routing.tokens, routing.m_indptr[-1:], *a), None)
-
-
-def _gather_committed_rows(
-    rows: torch.Tensor,
-    limit: torch.Tensor,
-    a_prime: torch.Tensor,
-    a_peel: torch.Tensor,
-    alpha_a: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Row ``i`` of each output is row ``rows[i]`` of its input, for
-    ``i < limit[0]``; later rows are left unwritten."""
-    cum_m = rows.numel()
-    device = a_prime.device
-    a_words = a_prime.view(torch.int32)
-    out_a = torch.empty(cum_m, a_words.shape[1], dtype=torch.int32, device=device)
-    peel_words = a_peel.view(torch.int32)
-    out_peel = torch.empty(cum_m, peel_words.shape[1], dtype=torch.int32, device=device)
-    out_alpha = torch.empty(cum_m, dtype=alpha_a.dtype, device=device)
-    if cum_m:
-        sms = sm_count(device)
-        _gather_kernel[(min(cum_m, _GATHER_PROGRAMS_PER_SM * sms),)](
-            rows,
-            limit,
-            a_words,
-            out_a,
-            a_words.shape[1],
-            peel_words,
-            out_peel,
-            peel_words.shape[1],
-            alpha_a,
-            out_alpha,
-            BLOCK=_GATHER_BLOCK,
-            PEEL_BLOCK=triton.next_power_of_2(max(peel_words.shape[1], 1)),
-            num_warps=4,
-        )
-    return out_a.view(torch.float8_e4m3fn), out_peel.view(a_peel.dtype), out_alpha
+    if config.mma_sm == 1 and launch_cluster_n(config, cum_m, experts) > 1:
+        config = unpaired_config(config)
+    if not supports_a_rows(config, cum_m, experts, arch):
+        raise RuntimeError(f"indexed MoE rows need an SM100 grouped tile, not {arch}")
+    return config
 
 
 @triton.jit

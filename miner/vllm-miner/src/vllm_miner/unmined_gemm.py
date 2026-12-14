@@ -195,27 +195,20 @@ def unmined_moe_forward_quantized(
     SwiGLU for a fused-SwiGLU layer); rows past ``routing.m_indptr[-1]`` (dropped routes) stay
     unwritten. ``routing`` is uncommitted: nothing here is mined. ``bucket`` sizes the tile."""
     from pearl_gemm._utils._arch import arch_of
-    from pearl_gemm.grouped_mixed_gemm import launch_cluster_n, unpaired_config
 
-    from ._moe_rows import indexed_or_gathered
+    from ._moe_rows import indexed_rows_config
 
-    experts = state.experts
     device, slots = a_prime.device, routing.cum_m
     arch = arch_of(device)
-    config = unmined_grouped_config(state, bucket, arch)
-    if config.mma_sm == 1 and launch_cluster_n(config, slots, experts) > 1:
-        # The N pair's A multicast has no gather form: unpaired, the 1-SM tile reads A by
-        # index instead of the gathered copy (the same bytes).
-        config = unpaired_config(config)
+    config = indexed_rows_config(
+        unmined_grouped_config(state, bucket, arch), slots, state.experts, arch
+    )
     n = state.lottery_n // 2 if state.swiglu else state.lottery_n
     out = torch.empty(slots, n, dtype=torch.bfloat16, device=device)
     # Views into a packed dispatch buffer may start off the 16-byte boundary the A-side
     # loads need.
     a_prime, a_peel, alpha_a = (
         t.clone() if t.data_ptr() % 16 else t for t in (a_prime, a_peel, alpha_a)
-    )
-    a_prime, a_peel, alpha_a, index = indexed_or_gathered(
-        config, routing, (a_prime, a_peel, alpha_a), arch
     )
     unmined_grouped_gemm(
         state,
@@ -227,6 +220,6 @@ def unmined_moe_forward_quantized(
         config,
         arch,
         swiglu=state.swiglu,
-        a_rows=index,
+        a_rows=routing.tokens,
     )
     return out
