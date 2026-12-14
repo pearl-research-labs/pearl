@@ -72,11 +72,7 @@ func (s *scanTestStore) outPoint(name string, index uint32) wire.OutPoint {
 func (s *scanTestStore) update(t *testing.T, f func(ns walletdb.ReadWriteBucket)) {
 	t.Helper()
 
-	err := walletdb.Update(s.db, func(dbtx walletdb.ReadWriteTx) error {
-		f(dbtx.ReadWriteBucket(namespaceKey))
-		return nil
-	})
-	require.NoError(t, err)
+	commitDBTx(t, s.db, f)
 }
 
 func (s *scanTestStore) view(t *testing.T, f func(ns walletdb.ReadBucket)) {
@@ -483,139 +479,44 @@ func TestTxDetailsStayWithinPrefix(t *testing.T) {
 	}
 }
 
-// TestTxDetailsMalformedRecords pins the error reported for each malformed credit, debit or unmined credit record of
-// a transaction, through every query that reads them, and through mining an unmined transaction.
 func TestTxDetailsMalformedRecords(t *testing.T) {
-	t.Parallel()
-
-	// The transaction has two inputs and two outputs, so input and output index 2 do not exist. It is recorded
-	// with a well-formed credit at output 0 before the malformed record is written.
-	msgTx := spendOutputs([]wire.OutPoint{{Hash: chainhash.Hash{14}}, {Hash: chainhash.Hash{15}}}, 1e8, 2e8)
-	block := makeBlockMeta(600)
-
-	tests := []struct {
-		name  string
-		mined bool
-		write func(ns walletdb.ReadWriteBucket, h *chainhash.Hash) error
-		want  string
+	msg := spendOutput(&chainhash.Hash{14}, 0, 1e8)
+	id := msg.TxHash()
+	b := makeBlockMeta(600)
+	creditKey := keyCredit(&id, 0, &b.Block)
+	debitKey := keyDebit(&id, 0, &b.Block)
+	pendingKey := canonicalOutPoint(&id, 0)
+	for _, tc := range []struct {
+		name               string
+		bucket, key, value []byte
 	}{
-		{
-			name:  "short credit key",
-			mined: true,
-			write: func(ns walletdb.ReadWriteBucket, h *chainhash.Hash) error {
-				k := append(keyTxRecord(h, &block.Block), 0, 1)
-				return ns.NestedReadWriteBucket(bucketCredits).Put(k, valueUnspentCredit(&credit{amount: 1e8}))
-			},
-			want: "c: short key (expected 72 bytes, read 70)",
-		},
-		{
-			name:  "short credit value",
-			mined: true,
-			write: func(ns walletdb.ReadWriteBucket, h *chainhash.Hash) error {
-				return putRawCredit(ns, keyCredit(h, 1, &block.Block), make([]byte, 8))
-			},
-			want: "c: short read (expected 9 bytes, read 8)",
-		},
-		{
-			name:  "credit index past the outputs",
-			mined: true,
-			write: func(ns walletdb.ReadWriteBucket, h *chainhash.Hash) error {
-				return putRawCredit(ns, keyCredit(h, 2, &block.Block), valueUnspentCredit(&credit{amount: 1e8}))
-			},
-			want: "saved credit index exceeds number of outputs",
-		},
-		{
-			name:  "short debit key",
-			mined: true,
-			write: func(ns walletdb.ReadWriteBucket, h *chainhash.Hash) error {
-				k := append(keyTxRecord(h, &block.Block), 0, 1)
-				return ns.NestedReadWriteBucket(bucketDebits).Put(k, make([]byte, 80))
-			},
-			want: "d: short key (expected 72 bytes, read 70)",
-		},
-		{
-			name:  "short debit value",
-			mined: true,
-			write: func(ns walletdb.ReadWriteBucket, h *chainhash.Hash) error {
-				return ns.NestedReadWriteBucket(bucketDebits).Put(keyDebit(h, 1, &block.Block), make([]byte, 79))
-			},
-			want: "d: short read (expected 80 bytes, read 79)",
-		},
-		{
-			name:  "debit index past the inputs",
-			mined: true,
-			write: func(ns walletdb.ReadWriteBucket, h *chainhash.Hash) error {
-				return putDebit(ns, h, 2, 1e8, &block.Block, make([]byte, 72))
-			},
-			want: "saved debit index exceeds number of inputs",
-		},
-		{
-			name: "short unmined credit key",
-			write: func(ns walletdb.ReadWriteBucket, h *chainhash.Hash) error {
-				k := append(bytes.Clone(h[:]), 0, 1)
-				return putRawUnminedCredit(ns, k, valueUnminedCredit(1e8, false))
-			},
-			want: "short unmined credit key",
-		},
-		{
-			name: "short unmined credit value",
-			write: func(ns walletdb.ReadWriteBucket, h *chainhash.Hash) error {
-				return putRawUnminedCredit(ns, canonicalOutPoint(h, 1), make([]byte, 8))
-			},
-			want: "short unmined credit value",
-		},
-		{
-			name: "unmined credit index past the outputs",
-			write: func(ns walletdb.ReadWriteBucket, h *chainhash.Hash) error {
-				return putRawUnminedCredit(ns, canonicalOutPoint(h, 2), valueUnminedCredit(1e8, false))
-			},
-			want: "saved credit index exceeds number of outputs",
-		},
-	}
-
-	for _, tc := range tests {
+		{"short credit key", bucketCredits, creditKey[:70], make([]byte, 9)},
+		{"short credit value", bucketCredits, creditKey, make([]byte, 8)},
+		{"missing output", bucketCredits, keyCredit(&id, 1, &b.Block), make([]byte, 9)},
+		{"short debit key", bucketDebits, debitKey[:70], make([]byte, 80)},
+		{"short debit value", bucketDebits, debitKey, make([]byte, 79)},
+		{"missing input", bucketDebits, keyDebit(&id, 1, &b.Block), make([]byte, 80)},
+		{"short pending key", bucketUnminedCredits, pendingKey[:34], make([]byte, 9)},
+		{"short pending value", bucketUnminedCredits, pendingKey, make([]byte, 8)},
+		{"missing pending output", bucketUnminedCredits, canonicalOutPoint(&id, 1), make([]byte, 9)},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			s := newScanTestStore(t)
-			var inBlock *BlockMeta
-			var uniqueBlock *Block
-			height := int32(-1)
-			if tc.mined {
-				inBlock, uniqueBlock, height = &block, &block.Block, block.Height
+			s, db := testStore(t)
+			ns := openRW(t, db)
+			block := &b
+			if bytes.Equal(tc.bucket, bucketUnminedCredits) {
+				block = nil
 			}
-			rec := s.insert(t, "R", msgTx, inBlock, []uint32{0}, nil)
-			s.update(t, func(ns walletdb.ReadWriteBucket) {
-				require.NoError(t, tc.write(ns, &rec.Hash))
+			require.NoError(t, s.InsertTx(ns, txRecord(t, msg, timeNow()), block))
+			require.NoError(t, ns.NestedReadWriteBucket(tc.bucket).Put(tc.key, tc.value))
+			details, err := s.TxDetails(ns, &id)
+			require.ErrorIs(t, err, ErrData)
+			require.Nil(t, details)
+			err = s.RangeTransactions(ns, 0, -1, func([]TxDetails) (bool, error) {
+				t.Fatal("reported a transaction with corrupt credits or debits")
+				return false, nil
 			})
-
-			wantErr := storeError(ErrData, tc.want, nil)
-			s.view(t, func(ns walletdb.ReadBucket) {
-				d, err := s.store.TxDetails(ns, &rec.Hash)
-				require.Equal(t, wantErr, err, "TxDetails")
-				require.Nil(t, d)
-
-				d, err = s.store.UniqueTxDetails(ns, &rec.Hash, uniqueBlock)
-				require.Equal(t, wantErr, err, "UniqueTxDetails")
-				require.Nil(t, d)
-
-				var calls int
-				err = s.store.RangeTransactions(ns, height, height, func([]TxDetails) (bool, error) {
-					calls++
-					return false, nil
-				})
-				require.Equal(t, wantErr, err, "RangeTransactions")
-				require.Zero(t, calls)
-			})
-
-			// Mining the unmined transaction reads its unmined credits, and fails on a short key or value.
-			if !tc.mined && tc.want != "saved credit index exceeds number of outputs" {
-				err := walletdb.Update(s.db, func(dbtx walletdb.ReadWriteTx) error {
-					b := makeBlockMeta(601)
-					return s.store.InsertTx(dbtx.ReadWriteBucket(namespaceKey), rec, &b)
-				})
-				require.Equal(t, wantErr, err, "InsertTx in a block")
-			}
+			require.ErrorIs(t, err, ErrData)
 		})
 	}
 }

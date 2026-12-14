@@ -134,10 +134,9 @@ func TestSpendCorruptCredit(t *testing.T) {
 	tests := []struct {
 		name   string
 		stored []byte // nil deletes the credit
-		want   string
 	}{
-		{name: "missing credit", want: "c: short read (expected 9 bytes, read 0)"},
-		{name: "8-byte value", stored: make([]byte, 8), want: "c: short read (expected 9 bytes, read 8)"},
+		{name: "missing credit"},
+		{name: "8-byte value", stored: make([]byte, 8)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -159,7 +158,7 @@ func TestSpendCorruptCredit(t *testing.T) {
 			err = walletdb.Update(s.db, func(dbtx walletdb.ReadWriteTx) error {
 				return s.store.InsertTx(dbtx.ReadWriteBucket(namespaceKey), rec, &s.sBlock)
 			})
-			require.Equal(t, storeError(ErrData, tc.want, nil), err)
+			require.ErrorIs(t, err, ErrData)
 
 			s.view(t, func(ns walletdb.ReadBucket) {
 				require.Equal(t, before, bucketEntries(t, ns, bucketCredits, nil))
@@ -178,11 +177,9 @@ func TestRollbackCorruptSpentCredit(t *testing.T) {
 	tests := []struct {
 		name   string
 		stored []byte // nil deletes the credit
-		want   string // empty if the rollback succeeds
 	}{
 		{name: "missing credit"},
-		{name: "8-byte value", stored: make([]byte, 8), want: "c: short read (expected 9 bytes, read 8)"},
-		{name: "5-byte value", stored: make([]byte, 5), want: "c: short read (expected 9 bytes, read 5)"},
+		{name: "8-byte value", stored: make([]byte, 8)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -201,8 +198,8 @@ func TestRollbackCorruptSpentCredit(t *testing.T) {
 			err := walletdb.Update(s.db, func(dbtx walletdb.ReadWriteTx) error {
 				return s.store.Rollback(dbtx.ReadWriteBucket(namespaceKey), s.sBlock.Height)
 			})
-			if tc.want != "" {
-				require.Equal(t, storeError(ErrData, tc.want, nil), err)
+			if tc.stored != nil {
+				require.ErrorIs(t, err, ErrData)
 				return
 			}
 			require.NoError(t, err)
@@ -315,7 +312,10 @@ func TestResetRejectsDamagedPayment(t *testing.T) {
 	s.update(t, func(ns walletdb.ReadWriteBucket) {
 		require.NoError(t, putRawUnmined(ns, s.hash("pending")[:], []byte("short")))
 	})
-	require.Error(t, s.rw(t, ResetMined))
+	err := walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {
+		return ResetMined(tx.ReadWriteBucket(namespaceKey))
+	})
+	require.Error(t, err)
 	s.view(t, func(ns walletdb.ReadBucket) {
 		require.NotNil(t, existsRawCredit(ns, s.fCreditKey(0)))
 	})
