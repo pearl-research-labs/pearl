@@ -184,8 +184,6 @@ def layout_gemm(
         out,
         layout.m_indptr,
         hit_signal_for(state.weight.device),
-        None,
-        None,
         buffers.seed_b_dev,
         layout.m_valid,
         config=config,

@@ -665,8 +665,6 @@ def _grouped_mixed_gemm(
         output,
         routing.m_indptr,
         hit_signal,
-        None,
-        None,
         buffers.seed_b_dev,
         routing.m_valid,
         config=config,

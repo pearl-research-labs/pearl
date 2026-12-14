@@ -495,12 +495,6 @@ def _require_output_operands(
         require_tensor(name, tensor, dtype=dtype, shape=shape, device=device, alignment=alignment)
 
 
-def _require_no_payload(a_codes: torch.Tensor | None, a_scales: torch.Tensor | None) -> None:
-    """Grouped hits publish payload-less records: both planes must be ``None``."""
-    if a_codes is not None or a_scales is not None:
-        raise ValueError("grouped hits publish payload-less records: pass a_codes/a_scales as None")
-
-
 def _require_fused_kernel_config(arch: Arch, config: GroupedMixedGemmConfig) -> None:
     """SM90 / SM120 run one CTA per tile and the register accumulator's 4-row
     lottery tiles; SM90 tiles are 128 wide."""
@@ -541,8 +535,6 @@ def grouped_mixed_gemm(
     out: torch.Tensor,
     m_indptr: torch.Tensor,
     hit_signal: HitSignal,
-    a_codes: torch.Tensor | None,
-    a_scales: torch.Tensor | None,
     commitment_hash_b: torch.Tensor,
     m_valid: torch.Tensor,
     *,
@@ -580,7 +572,6 @@ def grouped_mixed_gemm(
 
     Variants (SM100 unless noted; each a compile variant):
 
-    - ``a_codes`` / ``a_scales``: must be ``None``; hit records are payload-less.
     - ``swiglu``: ``out`` is the bf16 ``(cum_m, n / 2)`` silu(gate) * up of
       gate/up-interleaved B rows (:func:`interleave_gate_up`); with
       ``swiglu_scales`` ``(cum_m, n / 256)`` f32 it is quantized to e4m3 in 1x128
@@ -719,7 +710,6 @@ def grouped_mixed_gemm(
     ):
         require_tensor(name, tensor, dtype=torch.uint8, shape=(32,), device=device, alignment=16)
     _validate_indptr(m_indptr, num_groups, device)
-    _require_no_payload(a_codes, a_scales)
     if segments is not None:
         _validate_segments(segments, num_groups, arch, device)
     # Values are the kernel's to clamp into the group's block (see

@@ -92,8 +92,6 @@ def launch(
         out,
         ops["m_indptr"],
         signal,
-        None,
-        None,
         zeros,
         ops["m_valid"],
         config=config,
@@ -201,8 +199,6 @@ def make_inputs(
         "m_valid": m_valid,
         "hit_signal": HitSignal(HitSignalConfig(max_m=max(1, max(counts)), max_k=k)),
         # Grouped hits publish payload-less records.
-        "a_codes": None,
-        "a_scales": None,
         "commitment_hash_b": torch.zeros(32, dtype=torch.uint8, device="cuda"),
         # ``out`` is carved from a buffer with ``out_tail`` sentinel rows behind
         # the last expert: rows outside every expert must never be written.

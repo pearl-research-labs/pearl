@@ -122,8 +122,6 @@ _OPERANDS = (
     "out",
     "m_indptr",
     "hit_signal",
-    "a_codes",
-    "a_scales",
     "commitment_hash_b",
     "m_valid",
 )
@@ -287,22 +285,6 @@ def test_hit_record_names_the_expert_payload_less():
     assert hit.codes is None and hit.scales is None
     assert hit.commitment_hash_A == pow_key
     assert hit.target == only_winner.to_bytes(32, "little")
-
-
-def test_payload_planes_are_rejected():
-    """Grouped hits publish payload-less records: ``a_codes`` / ``a_scales`` must be None."""
-    counts, n, k = _CASES["4x128-even"]
-    inputs = make_inputs(counts, n, k, seed=23)
-    out = torch.empty(inputs["a_prime"].shape[0], n, dtype=torch.bfloat16, device="cuda")
-    a_codes = torch.zeros(out.shape[0], k, dtype=torch.int8, device="cuda")
-    a_scales = torch.zeros(out.shape[0], k // 8, dtype=torch.bfloat16, device="cuda")
-    for planes in (
-        {"a_codes": a_codes},
-        {"a_scales": a_scales},
-        {"a_codes": a_codes, "a_scales": a_scales},
-    ):
-        with pytest.raises(ValueError, match="payload-less"):
-            grouped_mixed_gemm(*_operands(inputs, out=out, **planes), config=_config())
 
 
 @pytest.mark.parametrize("n", [128, 384])
@@ -534,7 +516,7 @@ def test_zero_extents_are_rejected_before_launch(extent):
         grouped_mixed_gemm(
             zero.get("a_prime", inputs["a_prime"]),
             zero.get("b_prime", inputs["b_prime"]),
-            *([None] * 13),
+            *([None] * 11),
         )
 
 
@@ -548,7 +530,7 @@ def test_rejects_groups_past_the_ragged_descriptor_rows():
     huge = torch.empty(1, 64, dtype=torch.float8_e4m3fn, device="cuda")
     a_prime = huge.expand(MAX_GROUPED_ROWS + 4, 64)  # the shape without the 64 GiB
     with pytest.raises(ValueError, match="exceeds the .* rows the ragged TMA views address"):
-        grouped_mixed_gemm(a_prime, inputs["b_prime"], *([None] * 13))
+        grouped_mixed_gemm(a_prime, inputs["b_prime"], *([None] * 11))
     assert _problem_dims(huge.expand(MAX_GROUPED_ROWS, 64), inputs["b_prime"])[0] == (
         MAX_GROUPED_ROWS
     )
@@ -566,7 +548,7 @@ def test_rejects_tile_schedules_past_the_int32_scheduler():
         grouped_mixed_gemm(
             one[0].expand(m, 64),
             one.expand(1, n, 64),
-            *([None] * 13),
+            *([None] * 11),
             config=GroupedMixedGemmConfig(mma_sm=1, tile_n=128),
         )
     tile = GroupedMixedGemmConfig(mma_sm=2, tile_n=256).cluster_tile_shape_mn
@@ -579,7 +561,7 @@ def test_rejects_tile_schedules_past_the_int32_scheduler():
         grouped_mixed_gemm(
             one[0].expand(m, 64),
             one.expand(1, n // 4, 64),
-            *([None] * 13),
+            *([None] * 11),
             config=GroupedMixedGemmConfig.pinned(tile_m=64, cluster_n=1, mma_sm=1, tile_n=128),
         )
 

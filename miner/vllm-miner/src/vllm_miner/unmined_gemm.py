@@ -170,8 +170,6 @@ def unmined_grouped_gemm(
         out,
         routing.m_indptr,
         hit_signal_for(out.device),
-        None,
-        None,
         zeros,
         routing.m_valid,
         config=config,
