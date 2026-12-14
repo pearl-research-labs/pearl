@@ -37,9 +37,7 @@ from ..grouped_fp8_gemm._host import (
     WIDE_TILE_MIN_TOKENS_PER_GROUP,
     _problem_dims,
     _require_scheduler_geometry,
-    _sched_counter,
     _sym,
-    _validate_group_order,
     _validate_indptr,
     launch_clusters,
     launch_tile_m,
@@ -62,7 +60,7 @@ from ..grouped_fp8_gemm._kernel import (
     GroupedGemmSm100,
     peel_flag_words,
 )
-from ..grouped_fp8_gemm._schedule import CTA_TILE_M, SCHED_COUNTER_WORDS, SCHEDULERS
+from ..grouped_fp8_gemm._schedule import CTA_TILE_M
 from ..mixed_gemm._kernel_register_acc import LTILE_ROWS
 from ..mixed_gemm._lottery import (
     DEFAULT_LTILE_COLS,
@@ -150,11 +148,11 @@ class GroupedMixedGemmConfig:
     """Compile-time knobs of the MoE mining kernel.
 
     SM100: ``mma_sm`` / ``tile_n`` select the UMMA shape and the per-CTA tile
-    width exactly as ``GroupedFp8GemmConfig`` does (``tile_m`` x ``tile_n``
-    per CTA, the 2-CTA pair covering 256 rows); SM120 has no CTA pairs (``mma_sm=1``)
-    and runs the static schedule only. SM90 runs the static schedule with
-    ``tile_n=128``; ``mma_sm=2`` selects the 256-row tile, one CTA with two
-    consumer warpgroups.
+    width (``tile_m`` x ``tile_n`` per CTA, the 2-CTA pair covering 256 rows);
+    SM120 has no CTA pairs (``mma_sm=1``). SM90 runs ``tile_n=128``;
+    ``mma_sm=2`` selects the 256-row tile, one CTA with two consumer
+    warpgroups. Every arch runs the static persistent schedule in expert
+    order.
     The lottery observables are the same for every tile shape: the lottery
     lattice is expert-local and in ``ltile_rows x ltile_cols`` units, and hit
     records report lottery-tile coordinates.
@@ -162,10 +160,6 @@ class GroupedMixedGemmConfig:
 
     ltile_rows: int = DEFAULT_LTILE_ROWS
     ltile_cols: int = DEFAULT_LTILE_COLS
-    # Persistent tile schedule, as ``GroupedFp8GemmConfig.scheduler``. The
-    # lottery observables (accumulators, messages, the single first winner
-    # at a one-winner threshold) do not depend on which CTA runs a tile.
-    scheduler: str = "static"
     mma_sm: int = 1
     tile_n: int = 128
     # CTA tile height and cluster N extent, pinned by ``auto`` from the rows it
@@ -174,14 +168,12 @@ class GroupedMixedGemmConfig:
     # knobs: neither changes any observable; both are compile-variant keys, so
     # ``auto`` fixes them once per row bucket. Ignored by equality and repr.
     # ``dataclasses.replace`` yields an explicit config (both pins reset and
-    # each launch decides them, e.g. unpaired once the scheduler is dynamic);
-    # call ``auto`` again with the changed knob to keep the bucket's variant.
+    # each launch decides them); call ``auto`` again with the changed knob to
+    # keep the bucket's variant.
     tile_m: int | None = field(default=None, init=False, compare=False, repr=False)
     cluster_n: int | None = field(default=None, init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
-        if self.scheduler not in SCHEDULERS:
-            raise ValueError(f"scheduler must be one of {SCHEDULERS}")
         if type(self.mma_sm) is not int or self.mma_sm not in (1, 2):
             raise ValueError("mma_sm must be 1 or 2")
         if type(self.tile_n) is not int or self.tile_n not in (128, 256):
@@ -218,8 +210,7 @@ class GroupedMixedGemmConfig:
     ) -> GroupedMixedGemmConfig:
         """Tile shape for ``arch`` from the host-known average tokens per expert.
 
-        SM100: the rule of ``GroupedFp8GemmConfig.auto`` (the mining kernel
-        is always full-K): the 2-CTA 256-wide tile from
+        SM100: the 2-CTA 256-wide tile from
         ``WIDE_TILE_MIN_TOKENS_PER_GROUP`` tokens per expert on average, the
         1-SM 128-wide tile below -- 64 rows up to
         ``SMALL_TILE_MAX_TOKENS_PER_GROUP`` tokens per expert on average, else
@@ -250,9 +241,7 @@ class GroupedMixedGemmConfig:
             object.__setattr__(
                 cfg, "tile_m", select_tile_m(cfg.mma_sm, cfg.tile_n, cum_m, num_groups)
             )
-            object.__setattr__(
-                cfg, "cluster_n", _mining_cluster_n(cfg.scheduler, cfg.mma_sm, cum_m, num_groups)
-            )
+            object.__setattr__(cfg, "cluster_n", select_cluster_n(cfg.mma_sm, cum_m, num_groups))
         return cfg
 
     @classmethod
@@ -261,39 +250,26 @@ class GroupedMixedGemmConfig:
         as ``auto`` pins them, for a launch whose rows are only known on the
         device (a segmented launch over constant expert blocks). Only pins
         ``auto`` can choose: the 64-row tile on the 1-SM 128-wide tile, the
-        N pair (``cluster_n=2``) on the 1-SM tile under the static schedule."""
+        N pair (``cluster_n=2``) on the 1-SM tile."""
         cfg = cls(**knobs)
         small = cfg.mma_sm == 1 and cfg.tile_n == 128
         if tile_m not in ((_SMALL_TILE_M_ROWS, _TILE_M_ROWS) if small else (_TILE_M_ROWS,)):
             raise ValueError(
                 f"tile_m={tile_m!r} is no tile height of mma_sm={cfg.mma_sm}, tile_n={cfg.tile_n}"
             )
-        paired = cfg.mma_sm == 1 and cfg.scheduler == "static"
-        if cluster_n not in ((1, 2) if paired else (1,)):
-            raise ValueError(
-                f"cluster_n={cluster_n!r}: 1, or 2 on the 1-SM tile under the static schedule"
-            )
+        if cluster_n not in ((1, 2) if cfg.mma_sm == 1 else (1,)):
+            raise ValueError(f"cluster_n={cluster_n!r}: 1, or 2 on the 1-SM tile")
         object.__setattr__(cfg, "tile_m", tile_m)
         object.__setattr__(cfg, "cluster_n", cluster_n)
         return cfg
 
 
-def _mining_cluster_n(scheduler: str, mma_sm: int, cum_m: int, num_groups: int) -> int:
-    """``select_cluster_n`` for the mining kernel, which pairs only under the
-    static schedule: the N pair's publish token is one arrive and one wait per
-    tile, so both ranks must run the same tile count, and only the static
-    schedule fixes that count per cluster."""
-    if scheduler != "static":
-        return 1
-    return select_cluster_n(mma_sm, cum_m, num_groups)
-
-
 def launch_cluster_n(config: GroupedMixedGemmConfig, cum_m: int, num_groups: int) -> int:
     """The cluster N extent a launch compiles for: the one ``auto`` pinned, or -- for
-    an explicitly constructed config -- the launch's own (``_mining_cluster_n``)."""
+    an explicitly constructed config -- the launch's own (``select_cluster_n``)."""
     if config.cluster_n is not None:
         return config.cluster_n
-    return _mining_cluster_n(config.scheduler, config.mma_sm, cum_m, num_groups)
+    return select_cluster_n(config.mma_sm, cum_m, num_groups)
 
 
 # The operands that exist only to produce ``out``: the BF16 peel matrices and
@@ -331,8 +307,6 @@ class _Variant:
     snapshot_payload: bool
     ltile_rows: int
     ltile_cols: int
-    scheduler: str
-    has_group_order: bool
     mma_sm: int
     tile_n: int
     cluster_n: int
@@ -369,7 +343,7 @@ def _make_kernel(arch: Arch, v: _Variant):
     # Every other switch is a same-named ``GroupedGemmSm100`` keyword; the
     # cluster budget only sizes the launch.
     switches = {f.name: getattr(v, f.name) for f in fields(v) if f.name != "max_active_clusters"}
-    return GroupedGemmSm100(scale_major_k=False, mining=True, **switches)
+    return GroupedGemmSm100(**switches)
 
 
 def _i32_fake():
@@ -402,11 +376,6 @@ def _compile_variant(capability: tuple, v: _Variant):
     record_fake = _u32_fake()
     lock_fake = make_fake_tensor(cutlass.Int32, (_sym(),), leading_dim=0, divisibility=4)
     payload_fakes = tuple(_u32_fake() if v.snapshot_payload else None for _ in range(4))
-    sched_fake = (
-        make_fake_tensor(cutlass.Int32, (SCHED_COUNTER_WORDS,), leading_dim=0, divisibility=1)
-        if v.scheduler == "dynamic"
-        else None
-    )
     return cute.compile(
         kernel.mine,
         a_fake,
@@ -414,8 +383,6 @@ def _compile_variant(capability: tuple, v: _Variant):
         c_fake,
         _i32_fake(),  # m_indptr
         _i32_fake(),  # m_valid
-        sched_fake,
-        _i32_fake() if v.has_group_order else None,
         pa_fake,
         pb_fake,
         ala_fake,
@@ -576,25 +543,19 @@ def _resolve_payload_planes(
     return True
 
 
-def _require_fused_kernel_config(
-    arch: Arch, config: GroupedMixedGemmConfig, group_order: torch.Tensor | None
-) -> None:
-    """SM90 / SM120 run the static schedule in expert order with one CTA per
-    tile and the register accumulator's 4-row lottery tiles; SM90 tiles are
-    128 wide."""
+def _require_fused_kernel_config(arch: Arch, config: GroupedMixedGemmConfig) -> None:
+    """SM90 / SM120 run one CTA per tile and the register accumulator's 4-row
+    lottery tiles; SM90 tiles are 128 wide."""
     if arch is Arch.SM100:
         return
     if (
-        config.scheduler != "static"
-        or group_order is not None
-        or config.ltile_rows != LTILE_ROWS
+        config.ltile_rows != LTILE_ROWS
         or (arch is Arch.SM120 and config.mma_sm != 1)
         or (arch is Arch.SM90 and config.tile_n != 128)
     ):
         raise ValueError(
-            f"{arch.name} runs the static schedule in expert order: scheduler must be "
-            f"'static', group_order None and ltile_rows {LTILE_ROWS}"
-            + (", mma_sm 1 (no CTA pairs)" if arch is Arch.SM120 else ", tile_n 128")
+            f"{arch.name} runs ltile_rows {LTILE_ROWS} and "
+            + ("mma_sm 1 (no CTA pairs)" if arch is Arch.SM120 else "tile_n 128")
         )
 
 
@@ -634,7 +595,6 @@ def grouped_mixed_gemm(
     config: GroupedMixedGemmConfig | None = None,
     layer_id: int = 0,
     record_hits: bool = True,
-    group_order: torch.Tensor | None = None,
     swiglu: bool = False,
     swiglu_scales: torch.Tensor | None = None,
     segments: torch.Tensor | None = None,
@@ -670,7 +630,6 @@ def grouped_mixed_gemm(
       the lottery-only kernel. SM90 / SM120 compile the output kernel only.
     - ``a_codes`` / ``a_scales``: a hit record carries the expert's rows as payload
       when they fit; both ``None`` publishes payload-less records.
-    - ``group_order``: the persistent schedule's group visiting order.
     - ``swiglu``: ``out`` is the bf16 ``(cum_m, n / 2)`` silu(gate) * up of
       gate/up-interleaved B rows (:func:`interleave_gate_up`); with
       ``swiglu_scales`` ``(cum_m, n / 256)`` f32 it is quantized to e4m3 in 1x128
@@ -726,7 +685,7 @@ def grouped_mixed_gemm(
     capability = torch.cuda.get_device_capability(device)
     if config is None:
         config = GroupedMixedGemmConfig.auto(cum_m, num_groups, n=n, arch=arch)
-    _require_fused_kernel_config(arch, config, group_order)
+    _require_fused_kernel_config(arch, config)
     _require_extents(cum_m, num_groups, n, k)
     sm100 = arch is Arch.SM100
     # SM90/SM120 compile a fixed tile shape; a row-dependent key would only
@@ -821,7 +780,6 @@ def grouped_mixed_gemm(
     require_tensor(
         "m_valid", m_valid, dtype=torch.int32, shape=(num_groups,), device=device, alignment=4
     )
-    _validate_group_order(group_order, num_groups, device)
     # Every buffer the kernel writes, the signal's record (published fields;
     # its CUDA alias shares the pinned record's address) and claim latch
     # included: an input carved from either would be overwritten mid-launch.
@@ -850,7 +808,6 @@ def grouped_mixed_gemm(
         ("a_codes", a_codes),
         ("a_scales", a_scales),
         ("commitment_hash_b", commitment_hash_b),
-        ("group_order", group_order),
         ("combine_tokens", combine_tokens),
         ("f2", f2),
         ("x_scale", x_scale),
@@ -897,8 +854,6 @@ def grouped_mixed_gemm(
         snapshot_payload=snapshot_payload,
         ltile_rows=config.ltile_rows,
         ltile_cols=config.ltile_cols,
-        scheduler=config.scheduler,
-        has_group_order=group_order is not None,
         mma_sm=config.mma_sm,
         tile_n=config.tile_n,
         cluster_n=cluster_n,
@@ -911,9 +866,7 @@ def grouped_mixed_gemm(
         store_rows=store_rows is not None,
         peel_half=peel_zero_head and out is not None,
         tile_list=sm100
-        and tile_list_fits(
-            config.scheduler, cum_m, num_groups, n, cluster_tile_shape_mn, max_active_clusters
-        ),
+        and tile_list_fits(cum_m, num_groups, n, cluster_tile_shape_mn, max_active_clusters),
         lottery=lottery,
         gemm_peel=gemm_peel,
         gemm_route=route is not None,
@@ -930,8 +883,6 @@ def grouped_mixed_gemm(
         out,
         m_indptr,
         m_valid,
-        _sched_counter(device) if config.scheduler == "dynamic" else None,
-        group_order,
         a_peel,
         None if b_peel is None else b_peel.view(num_groups * n, R2),
         alpha_a,

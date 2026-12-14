@@ -1,11 +1,9 @@
-"""Group schedule shared by the grouped GEMM kernels (``_kernel`` and
-``_kernel_blockwise``): ragged-row TMA views over a row-grouped operand, the
-persistent schedule's group lookup over ``m_indptr`` and the dynamic
-scheduler's counters, and the TMA atom choice per multicast extent."""
+"""Group schedule of the grouped GEMM kernel (``_kernel``): ragged-row TMA views
+over a row-grouped operand, the persistent schedule's group lookup over
+``m_indptr``, and the TMA atom choice per multicast extent."""
 
 import math
 
-import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
@@ -26,83 +24,18 @@ _RAGGED_ROWS = 2**30
 _RAGGED_EXTRA = 2**31 - 1
 _RAGGED_WRAP = 2**64 // _RAGGED_ROWS  # 2**34
 
-SCHEDULERS = ("static", "dynamic")
 # Output rows per CTA for either UMMA shape (the 2-CTA instruction spans the
 # pair, so the cluster tile is ``CTA_TILE_M * mma_sm`` rows).
 CTA_TILE_M = 128
-# Dynamic scheduler state, one Int32 pair per device: [0] next linear tile to
-# hand out (past the initial static assignment), [1] clusters that have
-# finished fetching. Both are zero between launches (the kernel resets them).
-SCHED_COUNTER_WORDS = 2
 # Groups resolved per warp-cooperative ``m_indptr`` window scan (one lane
 # per group, the last lane only supplies the window's end row).
 _SCAN_GROUPS_PER_ITER = 31
 
 
 class GroupScheduleMixin:
-    """Group-schedule helpers, the launch entry and the epilogue copy partitions of
-    both ``GroupedGemmSm100`` kernels; they read the kernel's ``cluster_tile_shape_mn``
-    and ``acc_view_shape_mnk``."""
-
-    @cute.jit
-    def __call__(
-        self,
-        a: cute.Tensor,
-        b: cute.Tensor,
-        c: cute.Tensor,
-        sfa: cute.Tensor,
-        sfb: cute.Tensor,
-        m_indptr: cute.Tensor,
-        sched_counter: cute.Tensor | None,
-        group_order: cute.Tensor | None,
-        max_active_clusters: cutlass.Constexpr,
-        stream: cuda.CUstream,
-    ):
-        """Launch the grouped GEMM.
-
-        :param a: (cum_m, k) e4m3, K-major
-        :param b: (num_groups * n, k) e4m3, K-major (groups stacked along rows)
-        :param c: (cum_m, n) bf16, N-major
-        :param sfa: (k/128, cum_m) fp32 for MN-major scales, (cum_m, k/128) for K-major
-        :param sfb: (num_groups, k/128, n/128) fp32 for MN-major, (num_groups, n/128, k/128) for K-major
-        :param m_indptr: (num_groups + 1,) int32 exclusive prefix sums (no alignment)
-        :param sched_counter: (2,) int32 zeroed dynamic-scheduler counters
-            (``scheduler="dynamic"`` only, else ``None``)
-        :param group_order: (num_groups,) int32 permutation giving the group
-            visiting order (``has_group_order`` only, else ``None``)
-
-        Contract (checked by the host wrapper ``grouped_fp8_gemm``, which
-        raises ``TypeError`` for non-tensors and ``ValueError`` otherwise
-        before anything is launched; this method itself performs no
-        validation): every operand is contiguous, on one CUDA device and
-        16-byte aligned (``m_indptr`` / ``group_order`` 4-byte); ``k`` is a
-        multiple of 16 and ``n`` of 8, with 128-multiples required for the
-        scale layouts; ``sfa`` / ``sfb`` are the 1x128 / 128x128 unit scale
-        planes in the compiled major mode. ``m_indptr`` should be
-        non-decreasing exclusive prefix sums ending at ``cum_m`` and
-        ``group_order`` a permutation, but their *values* are never read on
-        the host (no device sync): the kernel clamps every group's rows into
-        ``[0, cum_m)`` and every ``group_order`` entry into
-        ``[0, num_groups)`` (``_clamp_rows`` / ``_clamp_group``), so a
-        malformed table cannot address memory outside the operands; what it
-        computes is unspecified. All operands, including ``m_indptr``, are
-        read asynchronously on ``stream`` -- the caller must not modify them
-        until the launch completes (stream ordering).
-        """
-        assert not self.mining, "mining variants launch through ``mine``"
-        self._launch(
-            a,
-            b,
-            c,
-            sfa,
-            sfb,
-            m_indptr,
-            c.shape[1],
-            max_active_clusters,
-            stream,
-            sched_counter=sched_counter,
-            group_order=group_order,
-        )
+    """Group-schedule helpers and the epilogue copy partitions of
+    ``GroupedGemmSm100``; they read the kernel's ``cluster_tile_shape_mn`` and
+    ``acc_view_shape_mnk``."""
 
     def epilog_tmem_copy_and_partition(
         self,
@@ -171,13 +104,6 @@ class GroupScheduleMixin:
         return row0, row1
 
     @cute.jit
-    def _clamp_group(self, group_idx: Int32, num_groups: Int32) -> Int32:
-        """A ``group_order`` entry clamped into ``[0, num_groups)`` (the host
-        never reads the table; an entry outside it must not index past
-        ``m_indptr``)."""
-        return cutlass.min(cutlass.max(group_idx, Int32(0)), num_groups - 1)
-
-    @cute.jit
     def _group_rows(self, m_indptr: cute.Tensor, group_idx: Int32, cum_m: Int32):
         """(row offset, row count) of ``group_idx``, clamped into ``[0, cum_m)``."""
         m_off, m_end = self._clamp_rows(m_indptr[group_idx], m_indptr[group_idx + 1], cum_m)
@@ -231,13 +157,12 @@ class GroupScheduleMixin:
         group_end: Int32,
         m_tiles_g: Int32,
         m_indptr: cute.Tensor,
-        mOrder: cute.Tensor | None,
         num_groups: Int32,
         cum_m: Int32,
         n_tiles: Int32,
         lane_idx: Int32,
     ):
-        """Resolve the group (position in visiting order) owning ``linear_idx``.
+        """Resolve the group owning ``linear_idx``.
 
         ``(pos, tiles_before, group_end, m_tiles_g)`` is the cached window of
         the previously resolved group: it owns linear tiles
@@ -261,15 +186,10 @@ class GroupScheduleMixin:
                 g = win_start + lane_idx
                 row0 = Int32(0)
                 row1 = Int32(0)
-                if cutlass.const_expr(mOrder is None):
-                    if g <= num_groups:
-                        row0 = cutlass.min(cutlass.max(m_indptr[g], Int32(0)), cum_m)
-                    row1 = cute.arch.shuffle_sync_down(row0, offset=1)
-                    row1 = cutlass.max(row1, row0)
-                else:
-                    if g < num_groups:
-                        src = self._clamp_group(mOrder[g], num_groups)
-                        row0, row1 = self._clamp_rows(m_indptr[src], m_indptr[src + 1], cum_m)
+                if g <= num_groups:
+                    row0 = cutlass.min(cutlass.max(m_indptr[g], Int32(0)), cum_m)
+                row1 = cute.arch.shuffle_sync_down(row0, offset=1)
+                row1 = cutlass.max(row1, row0)
                 lane_m_tiles = Int32(0)
                 if Boolean(g < num_groups) & Boolean(lane_idx < scan_groups):
                     lane_m_tiles = (row1 - row0 + cluster_tile_m - 1) // cluster_tile_m
@@ -296,30 +216,6 @@ class GroupScheduleMixin:
                 tiles_before = win_begin + prev_tiles
                 group_end = tiles_before + m_tiles_g * n_tiles
         return pos, tiles_before, group_end, m_tiles_g
-
-    @cute.jit
-    def _fetch_next_tile(self, mSched: cute.Tensor, num_clusters: Int32, lane_idx: Int32) -> Int32:
-        """Claim the next linear tile index from the global counter (whole warp)."""
-        next_idx = Int32(0)
-        if lane_idx == 0:
-            next_idx = num_clusters + cute.arch.atomic_add(
-                mSched.iterator, Int32(1), sem="relaxed", scope="gpu"
-            )
-        return cute.arch.shuffle_sync(next_idx, 0)
-
-    @cute.jit
-    def _retire_cluster(self, mSched: cute.Tensor, num_clusters: Int32, lane_idx: Int32):
-        """Count this cluster as done; the last one re-zeroes both counters.
-
-        Every cluster's final fetch precedes its retire (release), so the last
-        retiree (acquire) resets after all fetches of this launch, leaving the
-        counters zero for the next launch without a host memset.
-        """
-        if lane_idx == 0:
-            done = cute.arch.atomic_add(mSched.iterator + 1, Int32(1), sem="acq_rel", scope="gpu")
-            if done == num_clusters - 1:
-                mSched[0] = Int32(0)
-                mSched[1] = Int32(0)
 
     def epilog_gmem_copy_and_partition(
         self,

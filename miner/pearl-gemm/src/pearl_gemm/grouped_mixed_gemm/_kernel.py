@@ -160,8 +160,6 @@ class _GroupedFusedGemm:
         c: cute.Tensor,
         m_indptr: cute.Tensor,
         m_valid: cute.Tensor,
-        sched_counter: cute.Tensor | None,
-        group_order: cute.Tensor | None,
         a_peel: cute.Tensor,
         b_peel: cute.Tensor,
         alpha_a: cute.Tensor,
@@ -183,9 +181,6 @@ class _GroupedFusedGemm:
     ):
         """Launch over ``grouped_mixed_gemm``'s operands (see
         ``GroupedGemmSm100.mine`` for each argument)."""
-        assert sched_counter is None and group_order is None, (
-            "the fused grouped kernels run the static schedule in expert order"
-        )
         self.__call__(
             a,
             b,

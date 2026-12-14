@@ -14,6 +14,10 @@ tiles past ``m_valid`` or partial tiles never publishing.
 """
 
 import dataclasses
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -23,7 +27,10 @@ from miner_base.protocol import lane_assignment
 
 from pearl_gemm import GroupedMixedGemmConfig, HitSignal, HitSignalConfig, grouped_mixed_gemm
 from pearl_gemm._utils._arch import Arch, arch_of
-from pearl_gemm.grouped_fp8_gemm import WIDE_TILE_MIN_TOKENS_PER_GROUP
+from pearl_gemm.grouped_fp8_gemm import (
+    SMALL_TILE_MAX_TOKENS_PER_GROUP,
+    WIDE_TILE_MIN_TOKENS_PER_GROUP,
+)
 from pearl_gemm.protocol_constants import R
 from tests.helpers.grouped_mixed import SM100_TILES, threshold_bytes
 from tests.helpers.preprocess import default_config
@@ -50,13 +57,8 @@ _FAMILY_TILE_SHAPES = {
     },
 }
 _TILE_SHAPES = _FAMILY_TILE_SHAPES[arch_of()]
-# The fused SM90 / SM120 kernels run only the static schedule, in expert order.
+# The fused SM90 / SM120 kernels (register accumulator, no CTA pairs on SM120).
 _FUSED = arch_of() in (Arch.SM90, Arch.SM120)
-_FUSED_STATIC_ONLY = (
-    "the fused SM90 / SM120 kernels run the static schedule in expert order "
-    "(no dynamic / group_order)"
-)
-_SCHEDULERS = ["static"] if _FUSED else ["static", "dynamic"]
 
 
 @pytest.fixture(autouse=True, params=list(_TILE_SHAPES), ids=list(_TILE_SHAPES))
@@ -68,9 +70,14 @@ _TILE_KW: dict = next(iter(_TILE_SHAPES.values()))
 
 
 def _config(config: GroupedMixedGemmConfig | None = None) -> GroupedMixedGemmConfig:
-    """The test's config with the parametrized tile shape applied."""
+    """The test's config with the parametrized tile shape applied (a pinned
+    config keeps its pins)."""
     config = GroupedMixedGemmConfig() if config is None else config
-    return dataclasses.replace(config, **_TILE_KW)
+    tiled = dataclasses.replace(config, **_TILE_KW)
+    if config.cluster_n is None:
+        return tiled
+    knobs = {f.name: getattr(tiled, f.name) for f in dataclasses.fields(tiled) if f.init}
+    return GroupedMixedGemmConfig.pinned(tile_m=config.tile_m, cluster_n=config.cluster_n, **knobs)
 
 
 # (expert token counts, n, k). Counts mix whole CTA tiles, multi-CTA experts,
@@ -182,7 +189,6 @@ def _run(
     config: GroupedMixedGemmConfig | None = None,
     record_hits: bool = True,
     layer_id: int = 0,
-    group_order: torch.Tensor | None = None,
     payload: bool = True,
     emit_output: bool = True,
 ):
@@ -213,7 +219,6 @@ def _run(
         config=config,
         layer_id=layer_id,
         record_hits=record_hits,
-        group_order=group_order,
     )
     torch.cuda.synchronize()
     return out, hit_signal
@@ -316,16 +321,15 @@ def test_output_matches_peel_unscale_reference(case):
 
 
 @pytest.mark.parametrize("case", ["4x128-ragged", "4x128-empty-expert", "4x128-wide"])
-@pytest.mark.parametrize("scheduler", _SCHEDULERS)
-def test_first_winner_matches_expert_local_lottery(case, scheduler):
+def test_first_winner_matches_expert_local_lottery(case):
     """A single-winner threshold pins the exact (expert, tile) of the host
     enumeration; one below it publishes nothing.
 
     With several admitted tiles the published one is whichever CTA claims the
-    lock first, so only membership is asserted -- for either schedule."""
+    lock first, so only membership is asserted."""
     counts, n, k = _CASES[case]
     inputs = _make_inputs(counts, n, k, seed=3)
-    config = GroupedMixedGemmConfig(scheduler=scheduler)
+    config = GroupedMixedGemmConfig()
     hashes = _lottery_hashes(inputs, _reference_acc(inputs), default_config(k))
     assert len(hashes) == sum(c // _LTILE_ROWS for c in counts) * (n // 128)
     ordered = sorted(hashes.items(), key=lambda item: item[1])
@@ -340,32 +344,6 @@ def test_first_winner_matches_expert_local_lottery(case, scheduler):
     assert _winner(hit_signal) == minimum_coordinate
     _, hit_signal = _run(inputs, threshold=minimum_hash - 1, config=config)
     assert _winner(hit_signal) is None
-
-
-@pytest.mark.skipif(_FUSED, reason=_FUSED_STATIC_ONLY)
-def test_dynamic_schedule_matches_static_on_every_lottery_observable():
-    """More tiles than SMs with skewed experts: the dynamic schedule (and the
-    LPT visiting order) reproduce the static output and the single winner bit
-    for bit, across repeated launches."""
-    counts = [4 * ((5 * g) % 17 + 1) for g in range(40)]
-    counts[2], counts[9], counts[21], counts[33] = 600, 0, 260, 0
-    n, k = 2048, 512
-    inputs = _make_inputs(counts, n, k, seed=53)
-    out0, _ = _run(inputs, threshold=0)
-    out0 = out0.clone()
-    only_winner = min(_lottery_hashes(inputs, _reference_acc(inputs), default_config(k)).values())
-    _, signal = _run(inputs, threshold=only_winner)
-    expected_hit = _hit_fields(signal)
-    order = torch.tensor(
-        sorted(range(len(counts)), key=lambda g: -counts[g]), dtype=torch.int32, device="cuda"
-    )
-    dynamic = GroupedMixedGemmConfig(scheduler="dynamic")
-    for config, group_order in ((dynamic, None), (dynamic, order), (None, order)):
-        for _ in range(3):
-            out, _ = _run(inputs, threshold=0, config=config, group_order=group_order)
-            assert torch.equal(out, out0)
-        _, signal = _run(inputs, threshold=only_winner, config=config, group_order=group_order)
-        _assert_same_hit(expected_hit, _hit_fields(signal))
 
 
 @pytest.mark.parametrize("case", list(_PARTIAL_VALID_CASES), ids=list(_PARTIAL_VALID_CASES))
@@ -625,12 +603,11 @@ def test_record_hits_gates_publication(record_hits):
     assert signal.doorbell() is record_hits
 
 
-@pytest.mark.parametrize("scheduler", _SCHEDULERS)
-def test_consistency(scheduler):
+def test_consistency():
     """Repeat launches over the same buffers are bit-identical."""
     counts, n, k = _CASES["4x128-ragged"]
     inputs = _make_inputs(counts, n, k, seed=5)
-    config = GroupedMixedGemmConfig(scheduler=scheduler)
+    config = GroupedMixedGemmConfig()
     out0, _ = _run(inputs, threshold=1 << 255, config=config)
     out0 = out0.clone()
     for _ in range(4):
@@ -638,14 +615,12 @@ def test_consistency(scheduler):
         assert torch.equal(out, out0)
 
 
-@pytest.mark.parametrize("scheduler", _SCHEDULERS)
-def test_is_cuda_graph_capturable(scheduler):
+def test_is_cuda_graph_capturable():
     """Capture and replay reproduce the eager ``C''`` exactly and publish."""
-    # 40 experts x 128 rows x 16 n-tiles: more tiles than SMs, so the dynamic
-    # fetch and the in-kernel counter reset run on every replay.
+    # 40 experts x 128 rows x 16 n-tiles: more tiles than SMs.
     counts, n, k = [128] * 40, 2048, 512
     inputs = _make_inputs(counts, n, k, seed=37)
-    config = _config(GroupedMixedGemmConfig(scheduler=scheduler))
+    config = _config()
     out_eager, _ = _run(inputs, threshold=0, config=config)
     out_eager = out_eager.clone()
     out = torch.zeros_like(out_eager)
@@ -683,9 +658,6 @@ def test_auto_config_selects_the_tile_by_average_tokens_per_group():
     below, at = WIDE_TILE_MIN_TOKENS_PER_GROUP * e - 1, WIDE_TILE_MIN_TOKENS_PER_GROUP * e
     assert auto(below, e, arch=Arch.SM100) == GroupedMixedGemmConfig()
     assert auto(at, e, arch=Arch.SM100) == GroupedMixedGemmConfig(mma_sm=2, tile_n=256)
-    assert auto(at, e, arch=Arch.SM100, scheduler="dynamic") == GroupedMixedGemmConfig(
-        mma_sm=2, tile_n=256, scheduler="dynamic"
-    )
     # Explicit tile knobs override the rule instead of clashing with it.
     assert auto(at, e, arch=Arch.SM100, mma_sm=1, tile_n=128) == GroupedMixedGemmConfig()
     assert auto(below, e, arch=Arch.SM90) == GroupedMixedGemmConfig()
@@ -701,6 +673,24 @@ def test_auto_config_selects_the_tile_by_average_tokens_per_group():
         GroupedMixedGemmConfig(tile_n=128, ltile_cols=256)
 
 
+def test_auto_config_pairs_the_1sm_tile_between_the_small_and_the_wide_tile():
+    """SM100 pins ``cluster_n=2`` on the 1-SM tile strictly between
+    ``SMALL_TILE_MAX_TOKENS_PER_GROUP`` and ``WIDE_TILE_MIN_TOKENS_PER_GROUP``
+    tokens per expert, with the 64-row tile up to the former; the 2-CTA tile
+    stays single."""
+    e = 32
+    auto = GroupedMixedGemmConfig.auto
+    small_max, wide_min = SMALL_TILE_MAX_TOKENS_PER_GROUP * e, WIDE_TILE_MIN_TOKENS_PER_GROUP * e
+    small = auto(small_max, e, arch=Arch.SM100)
+    assert (small.tile_m, small.cluster_n) == (64, 1)
+    paired = auto(small_max + 1, e, arch=Arch.SM100)
+    assert (paired.tile_m, paired.cluster_n) == (128, 2)
+    assert auto(wide_min - 1, e, arch=Arch.SM100).cluster_n == 2
+    assert auto(small_max + 1, e, arch=Arch.SM100, mma_sm=2).cluster_n == 1
+    wide = auto(wide_min, e, arch=Arch.SM100)
+    assert (wide.mma_sm, wide.tile_m, wide.cluster_n) == (2, 128, 1)
+
+
 def test_pinned_config_takes_only_the_pins_auto_can_choose():
     pinned = GroupedMixedGemmConfig.pinned
     unpaired = pinned(tile_m=128, cluster_n=1, mma_sm=2, tile_n=256)
@@ -712,8 +702,6 @@ def test_pinned_config_takes_only_the_pins_auto_can_choose():
         pinned(tile_m=96, cluster_n=1)
     with pytest.raises(ValueError, match="cluster_n"):
         pinned(tile_m=128, cluster_n=2, mma_sm=2, tile_n=256)
-    with pytest.raises(ValueError, match="cluster_n"):
-        pinned(tile_m=128, cluster_n=2, scheduler="dynamic")
 
 
 def test_default_config_is_auto_and_matches_the_explicit_tile():
@@ -743,27 +731,21 @@ def test_partial_output_operands_raise():
         grouped_mixed_gemm(*_operands(inputs, out=out, b_peel=None), config=_config())
 
 
-def test_fused_kernels_reject_unsupported_tiles_and_schedules():
+def test_fused_kernels_reject_unsupported_tiles():
     if not _FUSED:
-        pytest.skip("SM100 runs the 2-CTA pair and every schedule")
+        pytest.skip("SM100 runs the 2-CTA pair and every lottery tile")
     inputs = _make_inputs([4, 4], 128, 512, seed=67)
-    order = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
     # A knob the tile-shape fixture does not override.
     unsupported_tile = (
         GroupedMixedGemmConfig(mma_sm=2)
         if arch_of() is Arch.SM120
         else GroupedMixedGemmConfig(ltile_rows=16, ltile_cols=32)
     )
-    for config, group_order in (
-        (unsupported_tile, None),
-        (GroupedMixedGemmConfig(scheduler="dynamic"), None),
-        (None, order),
-    ):
-        with pytest.raises(ValueError, match="static schedule in expert order"):
-            _run(inputs, config=config, group_order=group_order)
+    with pytest.raises(ValueError, match=f"runs ltile_rows {_LTILE_ROWS}"):
+        _run(inputs, config=unsupported_tile)
 
 
-def test_malformed_indptr_and_group_order_stay_in_bounds():
+def test_malformed_indptr_stays_in_bounds():
     """Out-of-range and decreasing routing tables launch and write only ``out``'s rows."""
     counts, n, k = _CASES["4x128-ragged"]
     inputs = _make_inputs(counts, n, k, seed=71, out_tail=128)
@@ -771,21 +753,15 @@ def test_malformed_indptr_and_group_order_stay_in_bounds():
     inputs["m_indptr"] = torch.tensor(
         [0, cum_m + 999, -5, cum_m, 3], dtype=torch.int32, device="cuda"
     )
-    order = torch.tensor([7, -1, 2, 2], dtype=torch.int32, device="cuda")
-    launches = [(None, None)]
-    if not _FUSED:
-        launches += [(None, order), (GroupedMixedGemmConfig(scheduler="dynamic"), order)]
-    for config, group_order in launches:
-        _run(inputs, config=config, group_order=group_order)
-        assert not torch.all(inputs["out_big"][:cum_m] == _SENTINEL)
-        assert torch.all(inputs["out_big"][cum_m:] == _SENTINEL)
+    _run(inputs)
+    assert not torch.all(inputs["out_big"][:cum_m] == _SENTINEL)
+    assert torch.all(inputs["out_big"][cum_m:] == _SENTINEL)
 
 
 @pytest.mark.parametrize("extent", ["groups", "n", "k", "cum_m"])
 def test_zero_extents_are_rejected_before_launch(extent):
     """The mining launch has no empty-problem policy: zero experts, width,
-    depth or rows are refused on the host (the plain grouped GEMM alone
-    admits ``cum_m = 0``, checked in its own suite)."""
+    depth or rows are refused on the host."""
     inputs = _make_inputs([4], 128, 64, seed=61)
     zero = {
         "groups": {"b_prime": inputs["b_prime"][:0]},
@@ -802,8 +778,7 @@ def test_zero_extents_are_rejected_before_launch(extent):
 
 
 def test_rejects_groups_past_the_ragged_descriptor_rows():
-    """Same bound as ``grouped_fp8_gemm``: a launch whose rows exceed the
-    ragged TMA views' extent would hash zero-filled rows (and could publish
+    """A launch whose rows exceed the ragged TMA views' extent would hash zero-filled rows (and could publish
     them); it is refused on the host-known shape, boundary admitted."""
     from pearl_gemm.grouped_fp8_gemm import MAX_GROUPED_ROWS
     from pearl_gemm.grouped_fp8_gemm._host import _problem_dims
@@ -833,7 +808,6 @@ def test_rejects_tile_schedules_past_the_int32_scheduler():
             *([None] * 13),
             config=GroupedMixedGemmConfig(mma_sm=1, tile_n=128),
         )
-    # The mining config derives the same cluster tile as the plain GEMM's.
     tile = GroupedMixedGemmConfig(mma_sm=2, tile_n=256).cluster_tile_shape_mn
     assert tile == (256, 256)
     _require_scheduler_geometry(m, 1, n, tile)
@@ -961,13 +935,12 @@ def test_lottery_only_matches_output_variant(case):
 
 
 @_SM100_ONLY
-@pytest.mark.parametrize("scheduler", _SCHEDULERS)
-def test_lottery_only_is_cuda_graph_capturable(scheduler):
+def test_lottery_only_is_cuda_graph_capturable():
     """Captured lottery-only launches stay silent under threshold 0 and
     publish once the captured threshold admits every tile."""
     counts, n, k = [128] * 40, 2048, 512
     inputs = _make_inputs(counts, n, k, seed=37)
-    config = _config(GroupedMixedGemmConfig(scheduler=scheduler))
+    config = _config()
     threshold = torch.zeros(32, dtype=torch.uint8, device="cuda")
     signal = inputs["hit_signal"]
 
@@ -1015,8 +988,8 @@ def test_tile_ring_fallback_matches_the_tile_list(case, monkeypatch):
 @pytest.mark.parametrize("emit_output", [True, False], ids=["output", "lottery_only"])
 def test_mining_n_pair_reuses_its_publish_token_across_tiles(emit_output):
     """Every pair runs several tiles, so the publish token cycles through both
-    phases many times per launch: the static N pair reproduces the unpaired
-    (dynamic) output and single-winner record, launch after launch."""
+    phases many times per launch: the N pair reproduces the unpaired output
+    and single-winner record, launch after launch."""
     if _TILE_KW["mma_sm"] != 1:
         pytest.skip("the N pair is the 1-SM tile's cluster shape")
     from pearl_gemm.grouped_mixed_gemm._host import launch_cluster_n
@@ -1024,16 +997,110 @@ def test_mining_n_pair_reuses_its_publish_token_across_tiles(emit_output):
     counts = [96 + 8 * (g % 5) for g in range(48)]
     n, k = 2048, 512
     inputs = _make_inputs(counts, n, k, seed=71)
-    static = GroupedMixedGemmConfig()
-    dynamic = GroupedMixedGemmConfig(scheduler="dynamic")
-    assert launch_cluster_n(_config(static), sum(counts), len(counts)) == 2
-    assert launch_cluster_n(_config(dynamic), sum(counts), len(counts)) == 1
+    paired = GroupedMixedGemmConfig()
+    unpaired = GroupedMixedGemmConfig.pinned(tile_m=128, cluster_n=1)
+    assert launch_cluster_n(_config(paired), sum(counts), len(counts)) == 2
+    assert launch_cluster_n(_config(unpaired), sum(counts), len(counts)) == 1
     only_winner = min(_lottery_hashes(inputs, _reference_acc(inputs), default_config(k)).values())
-    out0, signal = _run(inputs, threshold=only_winner, config=dynamic, emit_output=emit_output)
+    out0, signal = _run(inputs, threshold=only_winner, config=unpaired, emit_output=emit_output)
     out0 = None if out0 is None else out0.clone()
     expected_hit = _hit_fields(signal)
     for _ in range(4):
-        out, signal = _run(inputs, threshold=only_winner, config=static, emit_output=emit_output)
+        out, signal = _run(inputs, threshold=only_winner, config=paired, emit_output=emit_output)
         if emit_output:
             assert torch.equal(out, out0)
         _assert_same_hit(expected_hit, _hit_fields(signal))
+
+
+def test_problem_dims_bounds():
+    """The host-known shape bounds: ``MAX_GROUPED_ROWS`` rows and the
+    kernel's signed 32-bit B extents are admitted at the boundary."""
+    from pearl_gemm.grouped_fp8_gemm import MAX_GROUPED_ROWS
+    from pearl_gemm.grouped_fp8_gemm._host import _problem_dims
+
+    def expanded(rows: int, *tail: int) -> torch.Tensor:
+        # A zero-stride view: the advertised shape without the allocation.
+        one = torch.empty(1, *tail, dtype=torch.float8_e4m3fn, device="cuda")
+        return one.expand(rows, *tail)
+
+    k = 64
+    b = expanded(1, 128, k)
+    assert _problem_dims(expanded(MAX_GROUPED_ROWS, k), b) == (MAX_GROUPED_ROWS, 1, 128, k)
+    with pytest.raises(ValueError, match="signed 32-bit"):
+        _problem_dims(expanded(4, k), expanded(2**15, 2**16, k))
+    assert _problem_dims(expanded(4, k), expanded(2**15, 2**16 - 8, k))[1:] == (
+        2**15,
+        2**16 - 8,
+        k,
+    )
+
+
+def test_scheduler_geometry_bounds():
+    """The ``Int32`` tile-schedule bound on host-known shapes; the boundaries
+    themselves are admitted."""
+    from pearl_gemm.grouped_fp8_gemm._host import _INT32_MAX, _require_scheduler_geometry
+
+    tile = (128, 256)
+    _require_scheduler_geometry(4, 1, _INT32_MAX - 255, tile)
+    with pytest.raises(ValueError, match="rounded up"):
+        _require_scheduler_geometry(4, 1, _INT32_MAX - 254, tile)
+    # The tile-count bound counts every group's round-up: 2**14 M tiles
+    # times 2**16 - 1 N tiles fits with one group, not with two.
+    tile = GroupedMixedGemmConfig(mma_sm=1, tile_n=128).cluster_tile_shape_mn
+    _require_scheduler_geometry(2**21 - 128, 1, 2**23 - 128, tile)
+    with pytest.raises(ValueError, match="no headroom"):
+        _require_scheduler_geometry(2**21 - 128, 2, 2**23 - 128, tile)
+
+
+# -- A read bounds ---------------------------------------------------------------
+#
+# The grouped GEMM never reads past its A operand. A few-row A placed flush
+# against the end of its own allocation (the caching allocator off, so the
+# bytes after it are unmapped): a load that touches memory past A's last row
+# faults, as a ragged-row TMA descriptor over A did on B200. Each case runs
+# in its own process (the allocator setting is process-wide and a fault
+# poisons the context).
+
+_ROOT = Path(__file__).resolve().parents[1]
+
+_A_BOUNDS_SCRIPT = """
+import torch
+
+_PAGE = 2 << 20
+
+
+def flush_end(t):
+    nbytes = t.numel() * t.element_size()
+    size = -(-nbytes // _PAGE) * _PAGE
+    buf = torch.empty(size, dtype=torch.uint8, device="cuda")
+    out = buf[size - nbytes :].view(t.dtype).view(t.shape)
+    out.copy_(t)
+    flush_end.keep.append(buf)
+    return out
+
+
+flush_end.keep = []
+
+from tests.test_grouped_mixed_gemm import _make_inputs, _run
+
+counts = [0] * 31 + [{rows}]
+inputs = _make_inputs(counts, 256, 256, seed=7, aligned=False)
+inputs["a_prime"] = flush_end(inputs["a_prime"])
+_run(inputs)
+"""
+
+
+@pytest.mark.parametrize("rows", [1, 11])
+def test_few_row_a_at_an_unmapped_end(rows):
+    if _TILE_KW is not next(iter(_TILE_SHAPES.values())):
+        pytest.skip("the subprocess runs the default tile shape")
+    env = {**os.environ, "PYTORCH_NO_CUDA_MEMORY_CACHING": "1"}
+    done = subprocess.run(
+        [sys.executable, "-c", _A_BOUNDS_SCRIPT.format(rows=rows)],
+        cwd=_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]

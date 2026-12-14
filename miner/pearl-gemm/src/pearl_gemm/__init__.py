@@ -10,11 +10,6 @@ from .down_rows import (
     down_rows,
     down_rows_supports,
 )
-from .grouped_fp8_gemm import (
-    GroupedFp8GemmConfig,
-    grouped_fp8_gemm,
-    grouped_fp8_gemm_scale_shapes,
-)
 from .grouped_mixed_gemm import (
     GroupedMixedGemmConfig,
     grouped_mixed_gemm,
@@ -95,7 +90,6 @@ __all__ = [
     "DownRowsEarly",
     "DownRowsFoldWeight",
     "FrozenMoeLaunch",
-    "GroupedFp8GemmConfig",
     "GroupedMixedGemmConfig",
     "Hit",
     "HitRecordLayout",
@@ -125,8 +119,6 @@ __all__ = [
     "down_rows",
     "down_rows_supports",
     "get_tensor_hash_plus_stats_config",
-    "grouped_fp8_gemm",
-    "grouped_fp8_gemm_scale_shapes",
     "grouped_mixed_gemm",
     "mixed_gemm",
     "moe_launch_epilogue",
