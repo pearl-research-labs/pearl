@@ -87,11 +87,15 @@ func TestWalletPaymentLostReply(t *testing.T) {
 			}
 			return nil, io.ErrUnexpectedEOF
 		}))
-		req := newPostTestRequest()
-		req.method = method
-		c.handleSendPostMessage(t.Context(), req)
-		require.ErrorIs(t, (<-req.responseChan).err, io.ErrUnexpectedEOF)
-		require.Equal(t, 1, calls, method)
+		for _, tries := range []int{0, 3} {
+			calls = 0
+			c.config.HTTPPostTries = tries
+			req := newPostTestRequest()
+			req.method = method
+			c.handleSendPostMessage(t.Context(), req)
+			require.ErrorIs(t, (<-req.responseChan).err, io.ErrUnexpectedEOF)
+			require.Equal(t, 1, calls, method)
+		}
 		require.Zero(t, c.httpClient.Timeout)
 	}
 }

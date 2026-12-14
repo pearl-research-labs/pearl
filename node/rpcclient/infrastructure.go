@@ -791,13 +791,13 @@ out:
 // provided response channel.
 func (c *Client) handleSendPostMessage(ctx context.Context, jReq *jsonRequest) {
 	tries := c.config.HTTPPostTries
-	if tries < 1 {
-		// Oyster may have committed the payment before the reply was
-		// lost. Replaying the same request could pay a second time.
-		switch jReq.method {
-		case "sendfrom", "sendmany", "sendpayment", "sendtoaddress", "rebroadcasttransaction", "removetransaction":
-			tries = 1
-		default:
+	// A transport failure can follow a successful wallet commit. Never
+	// apply the client's read retry policy to a payment or manual action.
+	switch jReq.method {
+	case "sendfrom", "sendmany", "sendpayment", "sendtoaddress", "rebroadcasttransaction", "removetransaction":
+		tries = 1
+	default:
+		if tries < 1 {
 			tries = 10
 		}
 	}
@@ -1313,9 +1313,9 @@ type ConnConfig struct {
 	HTTPPostMode bool
 
 	// HTTPPostTries is the number of times an HTTP POST request is attempted
-	// before giving up.  Values less than one fall back to the default of
-	// 10, or one for individual wallet payment, removal and rebroadcast
-	// requests. Use one to disable retries for the whole client.
+	// before giving up. Values less than one default to 10. Individual wallet
+	// payment, removal and rebroadcast requests always have one attempt.
+	// Use one to disable retries for the whole client.
 	HTTPPostTries int
 
 	// ExtraHeaders specifies the extra headers when perform request. It's

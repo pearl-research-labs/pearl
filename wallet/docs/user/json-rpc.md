@@ -17,7 +17,8 @@ server unless `--username` and `--password` are set. A missing or wrong
 password is HTTP 401.
 
 POST bodies are JSON-RPC 1.0 (`jsonrpc`, `method`, `params`, `id`) and are
-limited to 4 MiB. At most 10 clients are served at once (`--rpcmaxclients`).
+limited to 4 MiB. Use integer JSON literals for grain amounts and counts,
+without decimal points or exponents. At most 10 clients are served at once (`--rpcmaxclients`).
 
 ## TLS
 
@@ -160,8 +161,9 @@ Oyster submits only the new transaction and never retries automatically.
 
 #### Manage a pending payment
 
-Disable automatic HTTP retries for wallet writes. For the Go RPC client,
-set `HTTPPostTries: 1` and submit each payment separately. A lost reply
+Disable automatic HTTP retries for wallet writes. The Go RPC client always
+attempts each individual payment, removal or rebroadcast once. Submit these
+calls separately. A lost reply
 can mean the payment was recorded. Check history before submitting again.
 `gettransaction` with `[txid, false, true]` includes pending `ancestors` and
 `descendants` when present. Show the affected IDs and get explicit approval.
