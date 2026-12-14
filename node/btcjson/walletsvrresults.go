@@ -424,7 +424,7 @@ type GetPaymentQuoteResult struct {
 	Ancestors   []string `json:"ancestors"`
 }
 
-// ReviewedSendResult is returned only for sendmany with a review.
+// ReviewedSendResult reports the recorded payment and any immediate relay warning.
 type ReviewedSendResult struct {
 	TxID    string `json:"txid"`
 	Warning string `json:"warning,omitempty"`

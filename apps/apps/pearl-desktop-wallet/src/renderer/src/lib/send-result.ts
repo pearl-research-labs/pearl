@@ -1,4 +1,3 @@
-// Keep the payment in integer grains until the legacy sendmany boundary.
 export function parseGrains(text: string): number {
   const match = /^(\d+)(?:\.(\d{0,8}))?$/.exec(text.trim());
   if (!match) throw new Error('Enter a PRL amount with up to eight decimal places.');

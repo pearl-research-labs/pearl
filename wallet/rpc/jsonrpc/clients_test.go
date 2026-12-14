@@ -482,7 +482,7 @@ func TestV115ReviewedPayment(t *testing.T) {
 	require.Empty(t, service.sent)
 	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
 	send := func(fee int64) (interface{}, *btcjson.RPCError) {
-		return callHandler(t, w, "sendmany", "", map[string]float64{v115SecondAddr: 1.5}, 0.0001, 0, "", btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors})
+		return callHandler(t, w, "sendpayment", "", v115SecondAddr, q.Amount, 10000, 0, btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors})
 	}
 	_, rpcErr := send(q.Fee - 1)
 	require.NotNil(t, rpcErr)

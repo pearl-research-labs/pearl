@@ -177,7 +177,7 @@ export default function WalletDashboard() {
 
           {/* Action Buttons */}
           {/*
-            Wallet RPCs that hit the bolt write path (getnewaddress, sendmany, change
+            Wallet RPCs that hit the bolt write path (getnewaddress, sendpayment, change
             password) block on the recovery write txn held only during block scanning and
             time out after 10s. Header and filter-header downloads do not touch the wallet
             DB, so RPCs stay responsive in those phases. Disable write actions only while

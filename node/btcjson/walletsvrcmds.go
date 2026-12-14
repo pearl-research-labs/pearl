@@ -628,7 +628,18 @@ type GetBalanceSnapshotCmd struct {
 	MinConf *int `jsonrpcdefault:"1"`
 }
 
-// PaymentReview is an optional final sendmany argument. FeeLimit is in grains.
+// SendPaymentCmd submits a reviewed quote in the same integer units.
+// Amount is the reviewed recipient amount, including for Max.
+type SendPaymentCmd struct {
+	Account string
+	Address string
+	Amount  int64
+	FeeRate int64
+	MinConf int
+	Review  PaymentReview
+}
+
+// PaymentReview bounds a submission by total fee in grains and pending parents.
 type PaymentReview struct {
 	FeeLimit  int64    `json:"fee_limit"`
 	Max       bool     `json:"max"`
@@ -642,7 +653,6 @@ type SendManyCmd struct {
 	FeeRatePerKb float64            // Required: fee rate in PRL/KB
 	MinConf      *int               `jsonrpcdefault:"1"`
 	Comment      *string
-	Review       *PaymentReview
 }
 
 // NewSendManyCmd returns a new instance which can be used to issue a sendmany
@@ -1199,6 +1209,7 @@ func init() {
 	MustRegisterCmd("sendfrom", (*SendFromCmd)(nil), flags)
 	MustRegisterCmd("getpaymentquote", (*GetPaymentQuoteCmd)(nil), flags)
 	MustRegisterCmd("getbalancesnapshot", (*GetBalanceSnapshotCmd)(nil), flags)
+	MustRegisterCmd("sendpayment", (*SendPaymentCmd)(nil), flags)
 	MustRegisterCmd("sendmany", (*SendManyCmd)(nil), flags)
 	MustRegisterCmd("sendtoaddress", (*SendToAddressCmd)(nil), flags)
 	MustRegisterCmd("setaccount", (*SetAccountCmd)(nil), flags)

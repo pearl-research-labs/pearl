@@ -68,6 +68,7 @@ var rpcHandlers = map[string]requestHandler{
 	"lockunspent":            lockUnspent,
 	"sendfrom":               sendFrom,
 	"sendmany":               sendMany,
+	"sendpayment":            sendPayment,
 	"sendtoaddress":          sendToAddress,
 	"signmessage":            signMessage,
 	"validateaddress":        validateAddress,
@@ -889,6 +890,19 @@ func getPaymentQuote(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		Change: int64(q.Change), InputCount: q.InputCount, VSize: q.VSize, BlockHeight: q.Tip.Height, BlockHash: q.Tip.Hash.String(), Ancestors: hashStrings(q.Ancestors)}, nil
 }
 
+func sendPayment(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
+	cmd := icmd.(*btcjson.SendPaymentCmd)
+	id, err := accountID(w, cmd.Account)
+	if err != nil {
+		return nil, err
+	}
+	if cmd.MinConf < 0 {
+		return nil, ErrNeedPositiveMinconf
+	}
+	return sendPairs(w, map[string]btcutil.Amount{cmd.Address: btcutil.Amount(cmd.Amount)},
+		id, confirmations(cmd.MinConf), btcutil.Amount(cmd.FeeRate), &cmd.Review)
+}
+
 // sendPairs keeps the historical txid reply for calls without a review.
 func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint32, minconf int32,
 	feeSatPerKb btcutil.Amount, approval *btcjson.PaymentReview) (interface{}, error) {
@@ -1012,14 +1026,9 @@ func sendMany(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	// Keep requiring a name on legacy, unreviewed sends.
-	account := uint32(waddrmgr.DefaultAccountNum)
-	if cmd.FromAccount != "" || cmd.Review == nil {
-		var err error
-		account, err = w.AccountNumber(cmd.FromAccount)
-		if err != nil {
-			return nil, err
-		}
+	account, err := w.AccountNumber(cmd.FromAccount)
+	if err != nil {
+		return nil, err
 	}
 
 	// Check that minconf is positive.
@@ -1028,7 +1037,6 @@ func sendMany(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		return nil, ErrNeedPositiveMinconf
 	}
 
-	// Recreate address/amount pairs, using dcrutil.Amount.
 	pairs := make(map[string]btcutil.Amount, len(cmd.Amounts))
 	for k, v := range cmd.Amounts {
 		amt, err := btcutil.NewAmount(v)
@@ -1043,7 +1051,7 @@ func sendMany(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		return nil, err
 	}
 
-	return sendPairs(w, pairs, account, minConf, feeRate, cmd.Review)
+	return sendPairs(w, pairs, account, minConf, feeRate, nil)
 }
 
 // sendToAddress handles a sendtoaddress RPC request by creating a new

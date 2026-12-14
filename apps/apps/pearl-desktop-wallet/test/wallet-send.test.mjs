@@ -81,20 +81,28 @@ test('review preserves exact grains and approved ancestors through IPC', async (
   const txid = 'aa'.repeat(32);
   const {bridge, requests} = walletBridge({result: {txid, warning: 'Pending'}, error: null});
   assert.deepEqual(await bridge.wallet.sendFromDefaultAccount(review), {ok: true, txid, warning: 'Pending'});
-  assert.equal(requests[0].method, 'sendmany');
+  assert.equal(requests[0].method, 'sendpayment');
   assert.deepEqual(requests[0].params, [
     '',
-    {recipient: 0.00298221},
-    0.00001,
+    'recipient',
+    298221,
+    1000,
     0,
-    '',
     {fee_limit: 1779, max: true, ancestors: review.quote.ancestors},
   ]);
 });
 
+test('send large safe integer amounts without a PRL round trip', async () => {
+  const {bridge, requests} = walletBridge({result: {txid: 'aa'.repeat(32)}});
+  const amount = 2 ** 52 + 1;
+  const result = await bridge.wallet.sendFromDefaultAccount({...review, quote: {...review.quote, amount}});
+  assert.equal(result.ok, true);
+  assert.equal(requests[0].params[2], amount);
+});
+
 test('reject inexact rates and amounts before submitting the reviewed payment', async () => {
   const {bridge, requests} = walletBridge(null);
-  for (const value of [2 ** 52 - 1, 2 ** 52 + 1, Number.MAX_SAFE_INTEGER + 1]) {
+  for (const value of [1.5, Number.MAX_SAFE_INTEGER + 1]) {
     await assert.rejects(bridge.wallet.quotePayment('recipient', 0, value, true), /fee rate/);
     const badRate = await bridge.wallet.sendFromDefaultAccount({...review, rate: value});
     const badAmount = await bridge.wallet.sendFromDefaultAccount({...review, quote: {...review.quote, amount: value}});

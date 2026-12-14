@@ -795,7 +795,7 @@ func (c *Client) handleSendPostMessage(ctx context.Context, jReq *jsonRequest) {
 		// Oyster may have committed the payment before the reply was
 		// lost. Replaying the same request could pay a second time.
 		switch jReq.method {
-		case "sendfrom", "sendmany", "sendtoaddress", "rebroadcasttransaction", "removetransaction":
+		case "sendfrom", "sendmany", "sendpayment", "sendtoaddress", "rebroadcasttransaction", "removetransaction":
 			tries = 1
 		default:
 			tries = 10

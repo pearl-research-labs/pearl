@@ -215,21 +215,16 @@ func (c *client) quote(account, address string, amount, rate btcutil.Amount, max
 	if err := c.rawCall("getpaymentquote", &res, account, address, int64(amount), int64(rate), 1, maximum); err != nil {
 		return nil, err
 	}
-	// Only offer a review if sendmany's PRL arguments preserve the quote.
-	for _, value := range []btcutil.Amount{btcutil.Amount(res.Amount), rate} {
-		back, err := btcutil.NewAmount(value.ToPRL())
-		if err != nil || back != value || value <= 0 {
-			return nil, errors.New("the amount or fee rate cannot be represented exactly")
-		}
+	if res.Amount <= 0 || (!maximum && res.Amount != int64(amount)) {
+		return nil, errors.New("wallet returned an unexpected payment amount")
 	}
 	return &res, nil
 }
 
 func (c *client) send(account, address string, rate btcutil.Amount, maximum bool, q *btcjson.GetPaymentQuoteResult) (*btcjson.ReviewedSendResult, error) {
-	amounts := map[string]float64{address: btcutil.Amount(q.Amount).ToPRL()}
 	review := btcjson.PaymentReview{FeeLimit: q.Fee, Max: maximum, Ancestors: q.Ancestors}
 	var res btcjson.ReviewedSendResult
-	err := c.rawCall("sendmany", &res, account, amounts, rate.ToPRL(), 1, "", review)
+	err := c.rawCall("sendpayment", &res, account, address, q.Amount, int64(rate), 1, review)
 	if err == nil && res.TxID == "" {
 		return nil, errors.New("missing payment ID in the wallet reply")
 	}

@@ -98,17 +98,10 @@ func TestPendingTxCalls(t *testing.T) {
 	assert.Equal(t, []string{parent, txid}, announced.Announced)
 }
 
-func TestQuoteRequiresExactSendValues(t *testing.T) {
-	const inexact = 1<<52 + 1
-	amount := int64(inexact)
-	c, _ := fakeRPCClient(t, func(rpcRequest) interface{} { return btcjson.GetPaymentQuoteResult{Amount: amount} })
-	_, err := c.quote("default", "recipient", 0, 1000, true)
-	require.ErrorContains(t, err, "represented exactly")
-	amount = 298221
-	_, err = c.quote("default", "recipient", 0, inexact, true)
-	require.ErrorContains(t, err, "represented exactly")
-	_, err = c.quote("default", "recipient", 0, 1000, true)
-	require.NoError(t, err)
+func TestQuoteRequiresRequestedAmount(t *testing.T) {
+	c, _ := fakeRPCClient(t, func(rpcRequest) interface{} { return btcjson.GetPaymentQuoteResult{Amount: 10001} })
+	_, err := c.quote("default", "recipient", 10000, 1000, false)
+	require.ErrorContains(t, err, "unexpected payment amount")
 }
 
 func TestSendMissingID(t *testing.T) {
@@ -117,13 +110,14 @@ func TestSendMissingID(t *testing.T) {
 	require.ErrorContains(t, err, "missing payment ID")
 }
 
-func TestSendUsesSendmany(t *testing.T) {
+func TestSendUsesIntegerGrains(t *testing.T) {
 	txid := "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
 	c, last := fakeRPCClient(t, func(rpcRequest) interface{} { return btcjson.ReviewedSendResult{TxID: txid} })
 
 	addr := "prl1ptt05u0gzvrhtzxjygk0tnzy29pmgylr6nccsl349verhcs5hzqqs26rg9s"
-	hash, err := c.send("default", addr, 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 100000000, Fee: 154})
+	hash, err := c.send("default", addr, 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 1<<52 + 1, Fee: 154})
 	require.NoError(t, err)
-	assert.Equal(t, "sendmany", last.Method)
+	assert.Equal(t, "sendpayment", last.Method)
+	assert.Equal(t, []interface{}{"default", addr, float64(1<<52 + 1), float64(1000), float64(1)}, last.Params[:5])
 	assert.Equal(t, txid, hash.TxID)
 }

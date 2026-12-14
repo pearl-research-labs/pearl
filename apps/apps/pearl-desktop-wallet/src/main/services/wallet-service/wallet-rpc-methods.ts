@@ -10,10 +10,8 @@ import type {
 // Account zero remains stable if another account takes the name 'default'.
 const PRIMARY_ACCOUNT = '';
 
-// sendmany accepts PRL. Match btcutil.NewAmount's positive rounding,
-// including the loss of precision when adding 0.5 to a large integer.
-function exactInPRL(grains: number) {
-  return Number.isSafeInteger(grains) && grains > 0 && Math.trunc((grains / 1e8) * 1e8 + 0.5) === grains;
+function positiveGrains(value: number) {
+  return Number.isSafeInteger(value) && value > 0;
 }
 
 class WalletRpcMethods {
@@ -63,25 +61,27 @@ class WalletRpcMethods {
   }
 
   async quotePayment(address: string, amount: number, rate: number, max: boolean) {
-    if (!exactInPRL(rate)) throw new Error('The fee rate cannot be represented exactly.');
+    if (!positiveGrains(rate)) throw new Error('The fee rate cannot be represented exactly.');
+    if (max ? amount !== 0 : !positiveGrains(amount)) throw new Error('Invalid payment amount.');
     const quote = await this.rpc.call<PaymentQuote>('getpaymentquote', [PRIMARY_ACCOUNT, address, amount, rate, 0, max]);
-    if (!exactInPRL(quote.amount) || ![quote.fee, quote.change, quote.total_debit].every(Number.isSafeInteger)) {
+    if (!positiveGrains(quote.amount) || ![quote.fee, quote.change, quote.total_debit].every(Number.isSafeInteger)) {
       throw new Error('This payment exceeds the desktop wallet’s exact amount range.');
     }
+    if (!max && quote.amount !== amount) throw new Error('Wallet returned an unexpected payment amount.');
     return quote;
   }
 
   async sendFromDefaultAccount({address, quote, rate, max}: PaymentReview): Promise<WalletSendResult> {
-    if (!exactInPRL(quote.amount) || !exactInPRL(rate)) {
+    if (!positiveGrains(quote.amount) || !positiveGrains(rate) || !positiveGrains(quote.fee)) {
       return {ok: false, error: 'The amount or fee rate cannot be represented exactly.'};
     }
     try {
-      const payment = await this.rpc.call<{txid: string; warning?: string}>('sendmany', [
+      const payment = await this.rpc.call<{txid: string; warning?: string}>('sendpayment', [
         PRIMARY_ACCOUNT,
-        {[address]: quote.amount / 1e8},
-        rate / 1e8,
+        address,
+        quote.amount,
+        rate,
         0,
-        '',
         {fee_limit: quote.fee, max, ancestors: quote.ancestors},
       ]);
       if (typeof payment?.txid !== 'string' || !payment.txid)

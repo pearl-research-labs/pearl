@@ -276,7 +276,7 @@ func TestSendAtEndOfInput(t *testing.T) {
 				if req.Method == "walletislocked" {
 					return false
 				}
-				if req.Method == "sendmany" {
+				if req.Method == "sendpayment" {
 					wallet.respond(req)
 					return map[string]any{"txid": txid}
 				}
@@ -292,7 +292,7 @@ func TestSendAtEndOfInput(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			assert.Equal(t, tt.wantSent, callsOf(wallet.called(), "sendmany"))
+			assert.Equal(t, tt.wantSent, callsOf(wallet.called(), "sendpayment"))
 		})
 	}
 }

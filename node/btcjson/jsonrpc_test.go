@@ -184,3 +184,19 @@ func TestRequestPreservesIntegerGrains(t *testing.T) {
 		t.Fatalf("decoded amount %d", got)
 	}
 }
+
+func TestReviewedPaymentGrains(t *testing.T) {
+	const body = `{"method":"sendpayment","params":["","address",4503599627370497,1000,1,{"fee_limit":10000000000000001,"ancestors":[]}]}`
+	var request btcjson.Request
+	if err := json.Unmarshal([]byte(body), &request); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := btcjson.UnmarshalCmd(&request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payment := cmd.(*btcjson.SendPaymentCmd)
+	if payment.Amount != 4503599627370497 || payment.Review.FeeLimit != 10000000000000001 {
+		t.Fatalf("decoded payment %+v", payment)
+	}
+}

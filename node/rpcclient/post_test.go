@@ -76,7 +76,7 @@ func newPostTestRequest() *jsonRequest {
 }
 
 func TestWalletPaymentLostReply(t *testing.T) {
-	for _, method := range []string{"sendfrom", "sendmany", "sendtoaddress", "rebroadcasttransaction", "removetransaction"} {
+	for _, method := range []string{"sendfrom", "sendmany", "sendpayment", "sendtoaddress", "rebroadcasttransaction", "removetransaction"} {
 		calls := 0
 		c := newPostModeTestClient(postRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			calls++

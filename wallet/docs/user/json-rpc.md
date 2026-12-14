@@ -121,6 +121,7 @@ from a known common ancestor if the wallet reports `Block not found`.
 - `lockunspent`
 - `sendfrom`
 - `sendmany`
+- `sendpayment`
 - `sendtoaddress`
 
 #### Review and submit
@@ -136,14 +137,15 @@ from a known common ancestor if the wallet reports `Block not found`.
    Set amount to zero for Max. A locked wallet can quote. Review `amount`,
    `fee`, `total_debit`, `change`, `input_count`, `vsize` and `ancestors`.
    No input is reserved yet.
-3. For a reviewed `sendmany`, use the existing PRL amounts and PRL per
-   1,000 vB rate, followed by the depth, an empty comment and a review
-   object. For example, `{"fee_limit":154,"max":false,"ancestors":[]}`
-   authorizes a total fee of at most 154 grains and no pending parents.
-   Pass the quoted recipient amount even for Max. Changes to Max, higher
-   fees or different parents require a new review. A reviewed call returns
-   `txid` and an optional `warning`. Independent legacy calls without the
-   review still return a transaction ID string.
+3. Call `sendpayment` with
+   `[account, address, amountGrains, grainsPer1000vB, minconf, review]`.
+   Pass the quoted recipient amount even for Max. For example, the review
+   `{"fee_limit":154,"max":false,"ancestors":[]}` authorizes a total fee
+   of at most 154 grains and no pending parents. Changes to Max, higher
+   fees or different parents require a new review. The result contains
+   `txid` and an optional `warning`. Legacy `sendmany` continues to accept
+   PRL amounts and rates and returns a transaction ID string.
+   Use an integer-preserving JSON decoder for grain values.
 
 The minimum new payment rate is 1,000 grains per 1,000 virtual bytes
 (0.00001 PRL). The reviewed `fee_limit` is an absolute amount in grains,
