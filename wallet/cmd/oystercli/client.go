@@ -209,7 +209,9 @@ func (c *client) rebroadcastTransaction(txid string, parents []string) (*btcjson
 	return &res, nil
 }
 
-func (c *client) quote(account, address string, amount, rate btcutil.Amount, maximum bool) (*btcjson.GetPaymentQuoteResult, error) {
+func (c *client) quote(account, address string,
+	amount, rate btcutil.Amount, maximum bool) (*btcjson.GetPaymentQuoteResult, error) {
+
 	var res btcjson.GetPaymentQuoteResult
 	if err := c.rawCall("getpaymentquote", &res, account, address, int64(amount), int64(rate), 1, maximum); err != nil {
 		return nil, err
@@ -220,7 +222,9 @@ func (c *client) quote(account, address string, amount, rate btcutil.Amount, max
 	return &res, nil
 }
 
-func (c *client) send(account, address string, rate btcutil.Amount, maximum bool, q *btcjson.GetPaymentQuoteResult) (*btcjson.ReviewedSendResult, error) {
+func (c *client) send(account, address string, rate btcutil.Amount,
+	maximum bool, q *btcjson.GetPaymentQuoteResult) (*btcjson.ReviewedSendResult, error) {
+
 	review := btcjson.PaymentReview{FeeLimit: q.Fee, Max: maximum, Ancestors: q.Ancestors}
 	var res btcjson.ReviewedSendResult
 	err := c.rawCall("sendpayment", &res, account, address, q.Amount, int64(rate), 1, review)

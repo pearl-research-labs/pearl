@@ -47,7 +47,10 @@ func autoProvision(cfg *config) error {
 	confPath := cfg.oysterConfPath()
 	existing := scrapeOysterConf(confPath)
 	if existing.obsolete != "" {
-		return fmt.Errorf("remove obsolete %s from %s before starting Oyster, use connect=host:port for an exclusive P2P peer", existing.obsolete, confPath)
+		return fmt.Errorf(
+			"remove obsolete %s from %s before starting Oyster, use connect=host:port for an exclusive P2P peer",
+			existing.obsolete, confPath,
+		)
 	}
 	if cfg.RPCUser != "" && cfg.RPCPass != "" {
 		return nil

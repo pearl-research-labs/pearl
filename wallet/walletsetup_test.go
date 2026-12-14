@@ -24,7 +24,8 @@ import (
 const (
 	// testMnemonic and testMnemonicSeedHex are the BIP39 reference vector for an all-zero 128-bit entropy and an empty
 	// passphrase.
-	testMnemonic        = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+	testMnemonic = "abandon abandon abandon abandon abandon abandon " +
+		"abandon abandon abandon abandon abandon about"
 	testMnemonicSeedHex = "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc1" +
 		"9a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4"
 	testPrivPass = "private passphrase"

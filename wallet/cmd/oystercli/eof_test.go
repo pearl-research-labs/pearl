@@ -308,7 +308,8 @@ func testScreensEOF(t *testing.T) {
 
 			require.ErrorIs(t, err, io.EOF)
 			for _, call := range wallet.called() {
-				assert.NotContains(t, []string{"walletlock", "stop", "createnewaccount"}, strings.SplitN(call, "[", 2)[0],
+				method, _, _ := strings.Cut(call, "[")
+				assert.NotContains(t, []string{"walletlock", "stop", "createnewaccount"}, method,
 					"no action runs at the end of input")
 			}
 		})

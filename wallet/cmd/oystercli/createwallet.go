@@ -68,7 +68,8 @@ func createWalletWizard(cfg *config) error {
 				Validate(validateBirthday).
 				Value(&birthday),
 			huh.NewInput().Title("Accounts to recover").
-				Description("Include the default account. Leave empty for one. Additional accounts are named account-1, account-2 and so on.").
+				Description("Include the default account. Leave empty for one. "+
+					"Additional accounts are named account-1, account-2 and so on.").
 				Placeholder("1").Validate(func(value string) error {
 				if strings.TrimSpace(value) == "" {
 					return nil

@@ -234,7 +234,8 @@ func loadConfig() (*config, []string, error) {
 	_, err := preParser.Parse()
 	if err != nil {
 		if e, ok := err.(*flags.Error); !ok || e.Type != flags.ErrHelp {
-			fmt.Fprintln(os.Stderr, "Remove obsolete node RPC and usespv options. Use --connect=host:port for an exclusive P2P peer.")
+			fmt.Fprintln(os.Stderr,
+				"Remove obsolete node RPC and usespv options. Use --connect=host:port for an exclusive P2P peer.")
 		}
 		return nil, nil, err
 	}
@@ -268,7 +269,8 @@ func loadConfig() (*config, []string, error) {
 	if err != nil {
 		if !os.IsNotExist(err) || preCfg.ConfigFile.ExplicitlySet() {
 			fmt.Fprintln(os.Stderr, err)
-			fmt.Fprintln(os.Stderr, "Remove obsolete node RPC and usespv settings. Use connect=host:port for an exclusive P2P peer.")
+			fmt.Fprintln(os.Stderr,
+				"Remove obsolete node RPC and usespv settings. Use connect=host:port for an exclusive P2P peer.")
 			return nil, nil, err
 		}
 		configFileError = err
@@ -517,7 +519,10 @@ func loadConfig() (*config, []string, error) {
 	neutrino.BanDuration = cfg.BanDuration
 	neutrino.BanThreshold = cfg.BanThreshold
 	if len(cfg.RPCListeners) == 0 {
-		cfg.RPCListeners = []string{net.JoinHostPort("127.0.0.1", activeNet.RPCServerPort), net.JoinHostPort("::1", activeNet.RPCServerPort)}
+		cfg.RPCListeners = []string{
+			net.JoinHostPort("127.0.0.1", activeNet.RPCServerPort),
+			net.JoinHostPort("::1", activeNet.RPCServerPort),
+		}
 	}
 
 	// Add default port to all rpc listener addresses if needed and remove

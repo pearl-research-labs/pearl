@@ -320,7 +320,11 @@ func rebroadcastPendingTx(c *client, tx *btcjson.GetTransactionResult) error {
 		for _, id := range tx.Ancestors {
 			fmt.Println(id)
 		}
-		ok, err := confirm("Rebroadcast payment and parents?", "Oyster will submit the original signed parents first.", "Rebroadcast", "Cancel", false)
+		ok, err := confirm(
+			"Rebroadcast payment and parents?",
+			"Oyster will submit the original signed parents first.",
+			"Rebroadcast", "Cancel", false,
+		)
 		if err != nil || !ok {
 			return err
 		}
@@ -343,7 +347,8 @@ func removePendingTx(c *client, tx *btcjson.GetTransactionResult) error {
 		fmt.Println("Also removed", id)
 	}
 	confirmed, err := confirm("Remove this payment locally?",
-		"This releases the inputs and cannot guarantee cancellation. Peers may still confirm the original. Reusing the inputs can cause a duplicate payment.",
+		"This releases the inputs and cannot guarantee cancellation. "+
+			"Peers may still confirm the original. Reusing the inputs can cause a duplicate payment.",
 		"Remove it", "Cancel", false)
 	if err != nil {
 		return err

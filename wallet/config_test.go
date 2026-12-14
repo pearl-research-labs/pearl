@@ -272,7 +272,12 @@ func TestPeerConfiguration(t *testing.T) {
 		require.ErrorContains(t, err, key)
 		require.NotContains(t, err.Error(), "private-value")
 	}
-	for _, args := range [][]string{{"-c", "127.0.0.1"}, {"--connect="}, {"--connect=bad:0"}, {"--connect=other", "--addpeer=host"}} {
+	for _, args := range [][]string{
+		{"-c", "127.0.0.1"},
+		{"--connect="},
+		{"--connect=bad:0"},
+		{"--connect=other", "--addpeer=host"},
+	} {
 		_, err := runLoadConfig(t, conf, args...)
 		require.Error(t, err, args)
 	}

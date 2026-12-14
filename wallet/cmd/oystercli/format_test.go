@@ -108,13 +108,19 @@ func TestFmtPeerCount(t *testing.T) {
 }
 
 func TestSyncPercent(t *testing.T) {
-	assert.Equal(t, "50.0% (50/100)", syncPercent(&btcjson.GetSyncProgressResult{BlockHeight: 50, BestPeerHeight: 100}))
-	// Nearly-but-not-fully synced must not round up to 100.0%.
-	assert.Equal(t, "99.9% (86840/86864)", syncPercent(&btcjson.GetSyncProgressResult{BlockHeight: 86840, BestPeerHeight: 86864}))
-	// Genuinely at the tip shows 100.0%; ahead of the peer is capped.
-	assert.Equal(t, "100.0% (100/100)", syncPercent(&btcjson.GetSyncProgressResult{BlockHeight: 100, BestPeerHeight: 100}))
-	assert.Equal(t, "100.0% (120/100)", syncPercent(&btcjson.GetSyncProgressResult{BlockHeight: 120, BestPeerHeight: 100}))
-	assert.Equal(t, "height 42", syncPercent(&btcjson.GetSyncProgressResult{BlockHeight: 42}))
+	for _, tc := range []struct {
+		height, peer int32
+		want         string
+	}{
+		{50, 100, "50.0% (50/100)"},
+		{86840, 86864, "99.9% (86840/86864)"}, // Only a wallet at or ahead of the tip can show 100%.
+		{100, 100, "100.0% (100/100)"},
+		{120, 100, "100.0% (120/100)"},
+		{42, 0, "height 42"},
+	} {
+		progress := &btcjson.GetSyncProgressResult{BlockHeight: tc.height, BestPeerHeight: tc.peer}
+		assert.Equal(t, tc.want, syncPercent(progress))
+	}
 }
 
 func TestFmtUnixTime(t *testing.T) {

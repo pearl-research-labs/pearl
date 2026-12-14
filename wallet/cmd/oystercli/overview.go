@@ -45,7 +45,11 @@ func overviewScreen(c *client) error {
 		label string
 		value int64
 	}{
-		{"Locked", snapshot.Locked}, {"Immature", snapshot.Immature}, {"Reserved", snapshot.Reserved}, {"Pending change", snapshot.VerifiedChange}, {"Pending receipts", snapshot.Pending},
+		{"Locked", snapshot.Locked},
+		{"Immature", snapshot.Immature},
+		{"Reserved", snapshot.Reserved},
+		{"Pending change", snapshot.VerifiedChange},
+		{"Pending receipts", snapshot.Pending},
 	} {
 		if row.value != 0 {
 			rows = append(rows, [2]string{row.label, fmtPRL(btcutil.Amount(row.value))})

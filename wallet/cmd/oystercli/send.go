@@ -61,7 +61,8 @@ func sendScreen(c *client) error {
 			huh.NewInput().
 				Title("Amount").
 				DescriptionFunc(func() string {
-					return "Confirmed balance " + fmtPRL(accounts[fromAccount]) + ". Enter Max to spend available funds after fees."
+					return "Confirmed balance " + fmtPRL(accounts[fromAccount]) +
+						". Enter Max to spend available funds after fees."
 				}, &fromAccount).
 				Placeholder("0.00 PRL").
 				Validate(func(s string) error {

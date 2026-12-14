@@ -136,7 +136,9 @@ func TestSecurityScreen(t *testing.T) {
 	assert.Contains(t, out, "unknown")
 	assert.Contains(t, out, "currently locked")
 	assert.Contains(t, out, errFakeRPC.Message)
-	assert.Equal(t, []string{"walletislocked", "walletlock", "walletislocked", "walletlock", "walletislocked"}, wallet.called())
+	assert.Equal(t, []string{
+		"walletislocked", "walletlock", "walletislocked", "walletlock", "walletislocked",
+	}, wallet.called())
 }
 
 func TestTroubleshootScreen(t *testing.T) {
