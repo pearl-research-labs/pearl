@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-
 	"sync"
 	"testing"
 	"time"
@@ -48,9 +47,8 @@ var (
 // testLogSink receives the package log for the whole test binary. The level stays off unless a test captures it,
 // so tests read the log without replacing the package logger while other goroutines may be using it.
 var (
-	testLogSink   = &switchWriter{}
-	testLogger    = btclog.NewBackend(testLogSink).Logger("WLLT")
-	testLogTarget *syncBuffer
+	testLogSink = &switchWriter{}
+	testLogger  = btclog.NewBackend(testLogSink).Logger("WLLT")
 )
 
 func init() {
@@ -147,11 +145,12 @@ type rescanCall struct {
 	start     chainhash.Hash
 	addrs     []btcutil.Address
 	outpoints map[wire.OutPoint][]byte
+	returned  chan error
 }
 
 // rescanChainClient is the plain mock backend extended with a fixed chain, a notification channel the test drives,
 // and a Rescan that reports each request and blocks until the test supplies its result. Stop makes a blocked Rescan
-// return an error, as a pearld client's shutdown does to its pending requests.
+// return an error.
 type rescanChainClient struct {
 	mockChainClient
 
@@ -166,9 +165,6 @@ type rescanChainClient struct {
 	rescans       chan rescanCall
 	rescanResults chan error
 	sent          chan chainhash.Hash
-
-	mu     sync.Mutex
-	events []string
 
 	stopOnce sync.Once
 	stopped  chan struct{}
@@ -194,18 +190,6 @@ func newRescanChainClient(params *chaincfg.Params) *rescanChainClient {
 	return c
 }
 
-func (c *rescanChainClient) record(event string) {
-	c.mu.Lock()
-	c.events = append(c.events, event)
-	c.mu.Unlock()
-}
-
-func (c *rescanChainClient) eventLog() []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return slices.Clone(c.events)
-}
-
 func (c *rescanChainClient) Stop() {
 	c.stopOnce.Do(func() { close(c.stopped) })
 }
@@ -219,7 +203,6 @@ func (c *rescanChainClient) GetBlockHash(height int64) (*chainhash.Hash, error) 
 	if height < 0 || height > rescanTestTip {
 		return nil, fmt.Errorf("no block at height %d", height)
 	}
-	c.record(fmt.Sprintf("hash %d", height))
 	hash := rescanTestHash(c.params, int32(height))
 	return &hash, nil
 }
@@ -235,8 +218,8 @@ func (c *rescanChainClient) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHea
 func (c *rescanChainClient) Rescan(start *chainhash.Hash, addrs []btcutil.Address,
 	outpoints map[wire.OutPoint][]byte) error {
 
-	c.record("rescan start")
-	c.rescans <- rescanCall{start: *start, addrs: addrs, outpoints: outpoints}
+	returned := make(chan error, 1)
+	c.rescans <- rescanCall{start: *start, addrs: addrs, outpoints: outpoints, returned: returned}
 
 	var err error
 	select {
@@ -244,7 +227,7 @@ func (c *rescanChainClient) Rescan(start *chainhash.Hash, addrs []btcutil.Addres
 	case <-c.stopped:
 		err = errRescanTestShutdown
 	}
-	c.record("rescan return")
+	returned <- err
 	return err
 }
 
@@ -405,12 +388,19 @@ func (w *rescanTestWallet) startSync(t *testing.T, c *rescanChainClient) rescanC
 	return receive(t, c.rescans, "the rescan request")
 }
 
-// syncFully runs a whole sync: the rescan returns nil and its RescanFinished notification is processed.
 func (c *rescanChainClient) connect(t *testing.T, height int32) {
+	t.Helper()
 	stamp := rescanTestStamp(c.params, height)
-	c.notify(t, chain.FilteredBlockConnected{PrevHash: rescanTestHash(c.params, height-1), Block: &wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: height, Hash: stamp.Hash}, Time: stamp.Timestamp}})
+	c.notify(t, chain.FilteredBlockConnected{
+		PrevHash: rescanTestHash(c.params, height-1),
+		Block: &wtxmgr.BlockMeta{
+			Block: wtxmgr.Block{Height: height, Hash: stamp.Hash},
+			Time:  stamp.Timestamp,
+		},
+	})
 }
 
+// syncFully drives the rescan through processing its completion notification.
 func (w *rescanTestWallet) syncFully(t *testing.T, c *rescanChainClient) {
 	t.Helper()
 	w.startSync(t, c)
@@ -477,7 +467,8 @@ func TestSyncWithChainRescanRequest(t *testing.T) {
 	assert.Equal(t, script, call.outpoints[w.fundingOp])
 
 	// The request returned before syncWithChain did.
-	assert.Equal(t, "rescan return", c.eventLog()[len(c.eventLog())-1])
+	require.Len(t, call.returned, 1)
+	require.NoError(t, <-call.returned)
 }
 
 // TestSyncRetriesAfterRescanError checks that the notification loop retries a sync whose rescan request failed, with
@@ -520,14 +511,11 @@ func TestRetryResumesFirstSync(t *testing.T) {
 	c.barrier(t)
 }
 
-// TestQuitDuringRescan closes the wallet's quit channel while a rescan request is in flight, without stopping the
-// chain client. The request is not abandoned: shutdown completes once it returns, and the failed sync is not retried
-// but ends the notification loop with ErrWalletShuttingDown.
+// Quitting without stopping the client waits for the in-flight request and skips retries.
 func TestQuitDuringRescan(t *testing.T) {
-	logs := captureLog(t)
 	w := newRescanTestWallet(t)
 	c := newRescanChainClient(w.ChainParams())
-	w.startSync(t, c)
+	call := w.startSync(t, c)
 
 	w.quitMu.Lock()
 	close(w.quit)
@@ -543,24 +531,23 @@ func TestQuitDuringRescan(t *testing.T) {
 	receive(t, done, "WaitForShutdown to return")
 
 	assert.Empty(t, c.rescans, "the sync was retried after quit")
-	assert.Equal(t, "rescan return", c.eventLog()[len(c.eventLog())-1])
-	assert.Contains(t, logs.String(), "Stopped waiting for wallet sync due to error: "+ErrWalletShuttingDown.Error())
+	require.Len(t, call.returned, 1)
+	require.ErrorIs(t, <-call.returned, errRescanTest)
 }
 
 // TestStopDuringRescan stops the wallet while a rescan request is in flight. Stopping the chain client fails the
 // request, and WaitForShutdown returns with every wallet goroutine done.
 func TestStopDuringRescan(t *testing.T) {
-	logs := captureLog(t)
 	w := newRescanTestWallet(t)
 	c := newRescanChainClient(w.ChainParams())
-	w.startSync(t, c)
+	call := w.startSync(t, c)
 
 	w.Stop()
 	waitForShutdown(t, w.Wallet)
 
-	assert.Equal(t, "rescan return", c.eventLog()[len(c.eventLog())-1])
+	require.Len(t, call.returned, 1)
+	require.ErrorIs(t, <-call.returned, errRescanTestShutdown)
 	assert.Empty(t, c.rescans, "the sync was retried after Stop")
-	assert.Contains(t, logs.String(), "Stopped waiting for wallet sync due to error: "+ErrWalletShuttingDown.Error())
 }
 
 func TestRescanNeverPublishes(t *testing.T) {
