@@ -280,3 +280,16 @@ func TestShutdownOrder(t *testing.T) {
 	requireDBClosed(t, loader, dir)
 	requireNotBound(t, lis.Addr().String())
 }
+
+// TestProfileListenAddrBindsLoopback checks that the profiling server listens on a loopback address.
+func TestProfileListenAddrBindsLoopback(t *testing.T) {
+	assert.Equal(t, "127.0.0.1:6062", profileListenAddr("6062"))
+
+	ln, err := net.Listen("tcp", profileListenAddr("0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	require.True(t, ok, "listener address type %T", ln.Addr())
+	assert.True(t, tcpAddr.IP.IsLoopback(), "bound %v, want loopback", tcpAddr.IP)
+}
