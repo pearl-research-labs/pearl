@@ -366,34 +366,10 @@ def _make_kernel(arch: Arch, v: _Variant):
         return _GroupedFusedGemmSm120(CTA_TILE_M, v.tile_n, **lottery_flags)
     if arch is Arch.SM90:
         return _GroupedFusedGemmSm90(CTA_TILE_M * v.mma_sm, v.tile_n, **lottery_flags)
-    return GroupedGemmSm100(
-        scale_major_k=False,
-        mma_sm=v.mma_sm,
-        mining=True,
-        emit_output=v.emit_output,
-        scheduler=v.scheduler,
-        has_group_order=v.has_group_order,
-        tile_n=v.tile_n,
-        cluster_n=v.cluster_n,
-        tile_m=v.tile_m,
-        swiglu=v.swiglu,
-        swiglu_fp8=v.swiglu_fp8,
-        segmented=v.segmented,
-        a_gather=v.a_gather,
-        store_rows=v.store_rows,
-        peel_half=v.peel_half,
-        tile_list=v.tile_list,
-        lottery=v.lottery,
-        gemm_peel=v.gemm_peel,
-        gemm_route=v.gemm_route,
-        const_blocks=v.const_blocks,
-        peel_ordered=v.peel_ordered,
-        active_experts=v.active_experts,
-        signal_down=v.signal_down,
-        reduce_combine=v.reduce_combine,
-        route_rows=v.route_rows,
-        **lottery_flags,
-    )
+    # Every other switch is a same-named ``GroupedGemmSm100`` keyword; the
+    # cluster budget only sizes the launch.
+    switches = {f.name: getattr(v, f.name) for f in fields(v) if f.name != "max_active_clusters"}
+    return GroupedGemmSm100(scale_major_k=False, mining=True, **switches)
 
 
 def _i32_fake():
@@ -699,7 +675,8 @@ def grouped_mixed_gemm(
       gate/up-interleaved B rows (:func:`interleave_gate_up`); with
       ``swiglu_scales`` ``(cum_m, n / 256)`` f32 it is quantized to e4m3 in 1x128
       groups (``tile_n == 256``).
-    - ``segments`` (payload-less, see :func:`segment_table`): independently
+    - ``segments`` (payload-less; int32 table laid out as in
+      ``GroupedGemmSm100.mine``): independently
       committed A segments per group, each with its own jackpot key, lottery
       lattice and credited rows; starts are multiples of ``ltile_rows`` within
       the group, a hit records the segment's key as its A commitment hash, and
@@ -1383,48 +1360,3 @@ def interleave_gate_up(t: torch.Tensor) -> torch.Tensor:
         .reshape(groups, n, *rest)
         .contiguous()
     )
-
-
-def segment_table(
-    m_indptr: list[int],
-    segments: list[list[tuple[int, int, int, bytes]]],
-    *,
-    tile_rows: int,
-    experts: list[int] | None = None,
-) -> torch.Tensor:
-    """The flat ``segments`` operand from host values: per group ``g``, its
-    segments as ``(first row, rows, real rows, 32-byte jackpot key)``, in row
-    order, tiling ``[m_indptr[g], m_indptr[g + 1])``. Each segment starts on
-    a ``tile_rows`` (the launch's lottery tile rows) boundary of its group:
-    the kernel publishes a segment's tiles on the group's own tile lattice.
-    ``experts[g]`` is the expert id a hit in group ``g`` names (its record's
-    ``GROUP_ID``: the id of the segments' committed routing); ``g`` when
-    omitted."""
-    if len(segments) != len(m_indptr) - 1:
-        raise ValueError("one segment list per group")
-    if experts is None:
-        experts = list(range(len(segments)))
-    if len(experts) != len(segments) or any(e < 0 for e in experts):
-        raise ValueError("one non-negative expert id per group")
-    starts, words = [0], []
-    for g, group in enumerate(segments):
-        row = m_indptr[g]
-        for row0, rows, valid, key in group:
-            if row0 != row or len(key) != 32 or not 0 <= valid <= rows:
-                raise ValueError(f"group {g}: segments must tile its rows with 32-byte keys")
-            if (row0 - m_indptr[g]) % tile_rows:
-                raise ValueError(
-                    f"group {g}: segment at row {row0} is not on a {tile_rows}-row tile boundary"
-                )
-            row += rows
-            words += [
-                row0,
-                rows,
-                valid,
-                experts[g],
-                *torch.frombuffer(bytearray(key), dtype=torch.int32).tolist(),
-            ]
-        if row != m_indptr[g + 1]:
-            raise ValueError(f"group {g}: segments cover {row - m_indptr[g]} rows")
-        starts.append(starts[-1] + len(group))
-    return torch.tensor(starts + words, dtype=torch.int32)

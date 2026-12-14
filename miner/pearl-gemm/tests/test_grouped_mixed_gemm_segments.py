@@ -17,8 +17,8 @@ import torch
 
 from pearl_gemm import GroupedMixedGemmConfig, HitSignal, HitSignalConfig, grouped_mixed_gemm
 from pearl_gemm._utils._arch import Arch, arch_of
-from pearl_gemm.grouped_mixed_gemm._host import segment_table
 from pearl_gemm.protocol_constants import R
+from tests.helpers.grouped_mixed import segment_table
 from tests.helpers.preprocess import default_config
 from tests.test_grouped_mixed_gemm import _digests
 

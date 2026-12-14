@@ -10,7 +10,7 @@ from pearl_gemm import GroupedMixedGemmConfig, HitSignal, HitSignalConfig
 from pearl_gemm._utils._arch import Arch, arch_of
 from pearl_gemm.grouped_mixed_gemm import _host
 from pearl_gemm.protocol_constants import R
-from tests.helpers.grouped_mixed import launch, pinned
+from tests.helpers.grouped_mixed import launch, pinned, segment_table
 
 pytestmark = pytest.mark.skipif(arch_of() is not Arch.SM100, reason="SM100-only launch variants")
 
@@ -316,8 +316,6 @@ def _padded_problem(real_counts, n, k, seed=11, *, pad_credited=True):
     credited (``valid`` 0), the pad segment is unless ``pad_credited`` is off.
     Group ``e``'s hits name expert ``_EXPERT_BASE + e`` and its pad segment
     hashes under ``_pad_key(e)``."""
-    from pearl_gemm.grouped_mixed_gemm._host import segment_table
-
     g = torch.Generator(device="cuda").manual_seed(seed)
     t, real_rows, lt = _BLOCK_ROWS, 300, 4
     indptr, a_rows, store_rows, segs = [0], [], [], []

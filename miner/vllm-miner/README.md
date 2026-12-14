@@ -196,7 +196,7 @@ GEMM.
 Notes / constraints:
 
 - With CUDA graphs (vLLM's default `cudagraph_mode`), mining runs only inside
-  captured graphs, at the sizes listed under
+  captured graphs, at the sizes set in
   [Mining in CUDA graphs](#mining-in-cuda-graphs); every other captured size replays
   the unmined B' fallback. Under `--enforce-eager` the eager request-time path
   below (`PEARL_MIN_MINING_TOKENS`, `PEARL_M_BUCKETS`) applies unchanged.
@@ -248,18 +248,16 @@ rank; MoE row counts are the rows gathered across the expert-parallel group.
 `PEARL_MIN_MINING_TOKENS`, `PEARL_M_BUCKETS` and `PEARL_COMPLETION_INFLIGHT_LIMIT`
 configure only the eager path (`--enforce-eager`).
 
-| Value | Hard-wired | Constant |
-|---|---|---|
-| Decode MoE mining (w13 + w2, FULL graphs) | `64..512` gathered tokens | `GraphReplayConfig.moe_min_tokens`, `.moe_max_bucket` |
-| In-GEMM routed rows of a decode launch | `512` | `pearl_gemm.grouped_mixed_gemm.ROUTE_MAX_ROWS` |
-| MoE prefill mining (w13 on gathered rows; the down projection is served unmined) | `8192..32768` rows | `GraphReplayConfig.moe_rows_min_tokens`, `.moe_rows_max_bucket` |
-| Attention `o_proj` mining (decode serves it from B') | `2048..4096` tokens | `GraphReplayConfig.dense_min_tokens`, `.dense_max_bucket` |
-| MTP layer minimum (above the decode cap: the drafter mines in prefill only) | `1024` tokens | `GraphReplayConfig.mtp_min_tokens` |
-| Captured launch buckets | `64,128,256,384,512,768,1024,2048,3072,4096,6144,8192,16384,32768` | `GraphReplayConfig.buckets` |
-| Graph-step completions in flight | `2` | `GraphReplayConfig.completion_inflight_limit` |
-| w2 decode launch schedule | static | `vllm_miner/w2_lps.py` |
+What mines in a captured graph:
 
-`GraphReplayConfig` is in `vllm_miner/graph_config.py`.
+- Block-FP8 routed experts at decode: w13 and w2, in FULL graphs.
+- MoE prefill: w13 on the gathered rows; the down projection is served unmined.
+- Attention `o_proj` in prefill-size captures only; decode serves it from B'.
+- The MTP layer in prefill only (its minimum is above the decode cap).
+
+The token and row ranges, the captured launch buckets and the graph-step
+completions in flight are `GraphReplayConfig` defaults in
+`vllm_miner/graph_config.py`.
 
 `PEARL_IGNORED_LAYERS` selects the mined layers. For example, to mine only the
 routed experts and the attention `o_proj` of every decoder layer:

@@ -274,9 +274,11 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
     process-wide hit signal (``pow._hit_signal``), and -- ``emit_output``
     -- the MMA warp adds the BF16 rank-2r peel before the epilogue warps read
     the accumulator, apply the protocol's per-row ``1/alpha_a`` and per-column
-    ``inv_alpha_b`` unscale and TMA-store the BF16 tile. ``emit_output=False``
-    is the lottery-only variant: mainloop, fold, hash, publish; no peel, no
-    output.
+    ``inv_alpha_b`` unscale and store the tile: through SMEM and a TMA store on
+    wide tiles (``tma_store_c``), straight from registers on 128-wide and
+    SwiGLU tiles and on the wide ``store_rows`` tiles ``direct_store_epi``
+    selects. ``emit_output=False`` is the lottery-only variant: mainloop, fold,
+    hash, publish; no peel, no output.
     """
 
     def __init__(  # noqa: C901 (one check per variant flag)
@@ -1156,7 +1158,8 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             tiles reaching past it (pad rows, or the trailing partial tile of an
             unpadded group) are hashed but never published
         :param a_peel: (cum_m, 2R) bf16, :param b_peel: (num_groups * n, 2R) bf16
-        :param alpha_a: (cum_m,) bf16 row scale, :param inv_alpha_b: (num_groups * n,) f32
+        :param alpha_a: (cum_m,) bf16 row scale (``reduce_combine``: an f32 factor
+            applied in place of ``1 / alpha_a``), :param inv_alpha_b: (num_groups * n,) f32
         :param pow_key: (8,) u32 keyed-BLAKE3 key (= cA), :param threshold: (8,) u32 LE
         :param record: (64,) u32 mapped pinned hit record, :param lock: (1,) i32 latch
         :param hash_b: (8,) u32 commitment hash B stamped into hits
@@ -1171,26 +1174,19 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             permuted row (a multiple of ``ltile_rows`` past the group's start),
             its row count, its real row count, its expert id and its 8-word
             jackpot key. ``pow_key`` is then unused.
-        :param a_rows: (``a_gather`` variant only) (cum_m,) int32 source row of
-            every permuted row; ``a`` is then the unpermuted (rows, k) source
-        :param store_rows: (``store_rows`` variant only) (num_groups,) int32:
-            the rows of each group whose output is stored, its first ones
-            (clamped to the group); later rows of ``c`` are left unwritten
-        :param f2: / :param x_scale: / :param launch_flags: (``gemm_peel`` only) the
-            layer's (R, k) e4m3 F2, the first source rows' (m,) fp32 per-row scale
-            (any stride) and ``PEEL_FLAG_WORDS`` int32 words, zero before the
-            first launch (the launch leaves them zero): the launch writes source rows ``[0, m)`` of
-            ``a_peel`` as ``[0 | bf16(A' F2^T)]`` and reads a stored row's
-            ``alpha_a`` as ``bf16(1 / x_scale)``
-        :param route_ids: ... / :param route_indptr: (``gemm_route`` only) the
-            gathered (T, top_k) int32 router ids (any row stride), the
-            ``(global experts + 1,)`` id map, the pad and down pad jackpot keys
-            ((8,) u32), both pad planes' first source rows, and the tables the
-            launch writes besides ``a_rows`` / ``segments`` / ``store_rows``:
-            ``pad_valid``, the down launch's ``segments`` / ``a_rows`` /
-            ``positions``, ``ordered`` and the routed rows' prefix
-            (the down launch's routed layout); ``launch_flags`` then holds
+        :param a_rows: (``a_gather``) / :param store_rows: (``store_rows``) /
+            :param f2: / :param x_scale: / :param launch_flags: (``gemm_peel``) /
+            :param down_flags: (``signal_down``) / :param combine_tokens:
+            (``reduce_combine``): only in those variants, ``grouped_mixed_gemm``'s
+            operands of the same names (see its variant list). ``gemm_peel``
+            without ``peel_ordered`` reads the first ``len(x_scale)`` source rows'
+            ``alpha_a`` as ``bf16(1 / x_scale)``.
+        :param route_ids: ... / :param route_indptr: (``gemm_route`` only)
+            :class:`GemmRoute`'s fields ``ids`` .. ``routed_indptr`` in order (key
+            words as u32, row offsets as Int32); ``launch_flags`` then holds
             ``ROUTE_FLAG_WORDS`` words
+        :param route_overflow: (``gemm_route`` with ``route_rows`` past
+            ``_ROUTE_ONE_BLOCK_ROWS`` only) ``GemmRoute.overflow``, (1,) int32
         :param peel_order: (``peel_ordered`` only) the routed rows' (slots,) int32
             source rows (``ordered``); ``x_scale`` is then the routed rows' (G + 1,)
             int32 prefix, whose last word counts them, and ``launch_flags`` holds

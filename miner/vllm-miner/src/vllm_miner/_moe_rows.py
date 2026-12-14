@@ -12,7 +12,6 @@ from functools import cache
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
 _GATHER_BLOCK = 2048
 _GATHER_PROGRAMS_PER_SM = 256
@@ -155,11 +154,7 @@ def _combine_kernel(
     BLOCK: tl.constexpr,
     CHUNKS: tl.constexpr,
     SKIP_SPARSE: tl.constexpr,
-    PDL: tl.constexpr = False,
 ):
-    if PDL:
-        gdc_wait()
-        gdc_launch_dependents()
     token = tl.program_id(0).to(tl.int64)
     end = tl.load(limit)
     live = TOP_K
@@ -209,13 +204,11 @@ def combine_committed_rows(
     limit: torch.Tensor,
     columns: int,
     *,
-    pdl: bool = False,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``out[t] = sum_j bf16(rows[position[t, j]] * bf16(w[t, j]))`` over the
     router's ``top_k`` columns, a slot at or past ``limit[0]`` counting zero;
-    ``pdl``: a programmatic dependent launch (it waits for its predecessor
-    before reading); ``out``: a caller-owned contiguous ``(tokens, hidden)``
+    ``out``: a caller-owned contiguous ``(tokens, hidden)``
     output (allocated here when None).
 
     Bit-identical to ``(rows[position] * w.to(bf16)).sum(1)`` in torch: the
@@ -258,8 +251,6 @@ def combine_committed_rows(
             BLOCK=block,
             CHUNKS=chunks,
             SKIP_SPARSE=whole_rows,
-            PDL=pdl,
             num_warps=4,
-            launch_pdl=pdl,
         )
     return out

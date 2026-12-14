@@ -11,38 +11,18 @@
 
 ``grouped_fp8_gemm``'s default (``full_k_acc=False``) order: the TMEM accumulator
 restarts every 128-wide K tile and the partials are rescaled per K block. The full-K
-order, the wider tiles and the MoE mining variant live in ``_kernel.py``.
-
-Computes, for every group ``g``::
-
-    out[m_indptr[g]:m_indptr[g+1]] = (a[rows] * sfa) @ (b[g] * sfb[g]).T
-
-with e4m3 inputs, 1x128 (A) / 128x128 (B) FP32 scale factors and a BF16 output.
-Terminology: this module says *group*; a group is one expert's rows (the
-runtime says *expert*). The design follows CUTLASS' ``KernelPtrArrayTmaWarpSpecializedBlockwise1SmSm100``
-/``2SmSm100`` kernels: a 128 x 128 x 128 CTA tile (2-CTA MMA for
-``mma_sm=2``), TMA-fed A/B stages, cp.async-fed scale stages, a TMEM
-accumulator pipeline, a register scale-accumulate pass and a TMA-store
-epilogue. Grouping is descriptor-free: A and C are described by one launch-wide TMA descriptor each
-with a ragged row mode (see ``_RAGGED_ROWS``) so a group is a coordinate
-offset whose rows past the group's end fall outside the descriptor (loads
-zero-fill, stores clip), and B is addressed by its plain row offset. The
-persistent tile schedule (scheduler warp) is either the SM90-style static
-group schedule or a dynamic one fed by a global atomic tile counter; both
-resolve linear tile indices against ``m_indptr`` with a warp-cooperative scan
-(tiles rasterized along M within a group).
-
-Warp roles (12 warps, 384 threads):
+order, the wider tiles and the MoE mining variant live in ``_kernel.py``, whose
+docstring covers the shared computation, terminology, lineage, grouping and
+schedule. What differs here: one 128 x 128 x 128 CTA tile (2-CTA MMA for
+``mma_sm=2``); C, like A, is one launch-wide TMA descriptor with a ragged row
+mode (see ``_RAGGED_ROWS``), so stores clip at the group's end; and two warp
+roles (12 warps, 384 threads, otherwise as in ``_kernel.py``):
 
 * warps 0-3: accumulator-update warps: TMEM -> registers, ``acc*sfa*sfb``
   accumulated across K tiles, final accumulator back to a dedicated TMEM
   region.
 * warps 4-7: epilogue warps (final TMEM region -> registers -> SMEM -> TMA
   store).
-* warp 8: MMA warp
-* warp 9: TMA load warp (A/B tiles)
-* warp 10: scale load warp (cp.async SFA/SFB)
-* warp 11: scheduler warp
 """
 
 import math
