@@ -24,15 +24,15 @@ import (
 )
 
 // inputCandidates binds each credit to the signer that knows its witness format.
-func (w *Wallet) inputCandidates(v *spendView, credits []wtxmgr.Credit) iter.Seq[txauthor.Input] {
+func (v *spendView) inputCandidates(credits []*ownedOutput) iter.Seq[txauthor.Input] {
 	return func(yield func(txauthor.Input) bool) {
 		for _, c := range credits {
 			input := txauthor.Input{
 				OutPoint: c.OutPoint,
 				Previous: wire.TxOut{Value: int64(c.Amount), PkScript: c.PkScript},
 			}
-			if txscript.IsPayToTaproot(c.PkScript) {
-				input.Signer = txauthor.TaprootSigner{Params: w.chainParams, Key: w.TaprootKey}
+			if tr, ok := c.ManagedAddress.(waddrmgr.ManagedTaprootAddress); ok {
+				input.Signer = txauthor.TaprootSigner{Key: tr.PrivKey, Root: tr.TapscriptRoot()}
 			}
 			if c.Height < 0 {
 				input.Fits = v.fitsInputs
@@ -103,7 +103,7 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 	if err != nil {
 		return nil, err
 	}
-	inputs := w.inputCandidates(v, eligible)
+	inputs := v.inputCandidates(eligible)
 	var a *txauthor.AuthoredTx
 	if maximum {
 		a, err = txauthor.NewMaxTransaction(outputs[0].PkScript, rate, inputs)
@@ -171,7 +171,7 @@ func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *ch
 	v.proofs = p.proofs
 	for _, input := range p.inputs {
 		current := v.outputs[input.OutPoint]
-		if !w.eligible(v, current, p.minconf) || current.Account != p.account || current.Amount != input.Amount || !bytes.Equal(current.PkScript, input.PkScript) {
+		if !w.eligible(v, current, p.minconf) || current.InternalAccount() != p.account || current.Amount != input.Amount || !bytes.Equal(current.PkScript, input.PkScript) {
 			return fmt.Errorf("%w: input %v is no longer available", ErrReviewRequired, input.OutPoint)
 		}
 	}

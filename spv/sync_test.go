@@ -226,13 +226,13 @@ func (s *secSource) add(privKey *btcec.PrivateKey) (btcutil.Address, error) {
 	return addr, nil
 }
 
-func (s *secSource) key(addr btcutil.Address) (*btcec.PrivateKey, []byte, error) {
+func (s *secSource) key(addr btcutil.Address) (*btcec.PrivateKey, error) {
 	key, ok := s.keys[addr.String()]
 	if !ok {
-		return nil, nil, fmt.Errorf("no key for address %s", addr)
+		return nil, fmt.Errorf("no key for address %s", addr)
 	}
 	copy := *key
-	return &copy, nil, nil
+	return &copy, nil
 }
 
 // GetScript returns the pkScript of an address created by add.
@@ -443,10 +443,14 @@ func testStartRescan(harness *neutrinoHarness, t *testing.T) {
 	inputs := func(tx *wire.MsgTx) []txauthor.Input {
 		for i, out := range tx.TxOut {
 			if bytes.Equal(out.PkScript, script1) || bytes.Equal(out.PkScript, script2) {
+				addr := addr1
+				if bytes.Equal(out.PkScript, script2) {
+					addr = addr2
+				}
 				return []txauthor.Input{{
 					OutPoint: wire.OutPoint{Hash: tx.TxHash(), Index: uint32(i)},
 					Previous: *out,
-					Signer:   txauthor.TaprootSigner{Params: secSrc.params, Key: secSrc.key},
+					Signer:   txauthor.TaprootSigner{Key: func() (*btcec.PrivateKey, error) { return secSrc.key(addr) }},
 				}}
 			}
 		}

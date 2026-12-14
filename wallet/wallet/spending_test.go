@@ -83,7 +83,11 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 	v := &spendView{verified: make(map[chainhash.Hash][]chainhash.Hash), pending: make(map[chainhash.Hash]*wire.MsgTx)}
 	script := make([]byte, 34)
 	script[0], script[1] = txscript.OP_1, txscript.OP_DATA_32
-	var credits []wtxmgr.Credit
+	addr, err := w.CurrentAddress(0)
+	require.NoError(t, err)
+	owner, err := w.AddressInfo(addr)
+	require.NoError(t, err)
+	var credits []*ownedOutput
 	for i, count := range []int{13, 12, 1} {
 		var ids []chainhash.Hash
 		for range count {
@@ -95,7 +99,7 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 		v.verified[id] = ids
 		c := wtxmgr.Credit{OutPoint: wire.OutPoint{Hash: id}, PkScript: script, Amount: btcutil.Amount(100_000 - 10_000*i)}
 		c.Height = -1
-		credits = append(credits, c)
+		credits = append(credits, &ownedOutput{Credit: c, ManagedAddress: owner})
 	}
 
 	atLimit := append(v.verified[credits[0].Hash], v.verified[credits[1].Hash]...)
@@ -108,7 +112,7 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 	require.True(t, v.fits(atLimit, remaining))
 	require.False(t, v.fits(atLimit, remaining+1))
 
-	inputs := w.inputCandidates(v, credits)
+	inputs := v.inputCandidates(credits)
 	ordinary, err := txauthor.NewUnsignedTransaction([]*wire.TxOut{wire.NewTxOut(150_000, script)}, 1000, inputs, script)
 	require.NoError(t, err)
 	maximum, err := txauthor.NewMaxTransaction(script, 1000, inputs)

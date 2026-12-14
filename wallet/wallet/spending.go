@@ -21,7 +21,6 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
-	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
 // spendView is local to one read of the store. The reservation index
@@ -149,7 +148,7 @@ func (w *Wallet) verifyParent(v *spendView, id chainhash.Hash, depth int) []chai
 			}
 		}
 		if prev.Confs == 0 {
-			if prev.Height != -1 || !prev.Internal {
+			if prev.Height != -1 || !prev.Internal() {
 				return nil
 			}
 			ancestors := w.verifyParent(v, op.Hash, depth+1)
@@ -224,24 +223,24 @@ func (w *Wallet) eligible(v *spendView, out *ownedOutput, minconf int32) bool {
 	if out.Confs > 0 {
 		return true
 	}
-	if out.Height != -1 || !out.Internal {
+	if out.Height != -1 || !out.Internal() {
 		return false
 	}
 	ids := w.verifyParent(v, out.OutPoint.Hash, 1)
 	return ids != nil && v.fits(ids, 0)
 }
 
-func (w *Wallet) candidates(v *spendView, account uint32, minconf int32) ([]wtxmgr.Credit, error) {
+func (w *Wallet) candidates(v *spendView, account uint32, minconf int32) ([]*ownedOutput, error) {
 	if minconf < 0 {
 		return nil, errors.New("negative spend confirmation depth")
 	}
-	var eligible []wtxmgr.Credit
+	var eligible []*ownedOutput
 	for _, out := range v.outputs {
-		if out.Account == account && w.eligible(v, out, minconf) {
-			eligible = append(eligible, out.Credit)
+		if out.InternalAccount() == account && w.eligible(v, out, minconf) {
+			eligible = append(eligible, out)
 		}
 	}
-	slices.SortFunc(eligible, func(a, b wtxmgr.Credit) int {
+	slices.SortFunc(eligible, func(a, b *ownedOutput) int {
 		if a.Height < 0 && b.Height >= 0 {
 			return 1
 		}

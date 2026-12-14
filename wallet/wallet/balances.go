@@ -25,9 +25,7 @@ import (
 type ownedOutput struct {
 	wtxmgr.Credit
 
-	Account  uint32
-	Address  btcutil.Address
-	Internal bool
+	waddrmgr.ManagedAddress
 
 	// Confs is the number of confirmations at the wallet's sync height: 0 for an unmined output and for an output
 	// mined in a block above the sync height.
@@ -42,14 +40,10 @@ func (w *Wallet) scriptOwner(ns walletdb.ReadBucket, script []byte) (waddrmgr.Ma
 		return nil, nil
 	}
 	addr := addrs[0]
-	_, account, err := w.Manager.AddrAccount(ns, addr)
+	ma, err := w.Manager.Address(ns, addr)
 	if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	ma, err := w.Manager.Address(ns, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +51,7 @@ func (w *Wallet) scriptOwner(ns walletdb.ReadBucket, script []byte) (waddrmgr.Ma
 	if err != nil {
 		return nil, err
 	}
-	if ma.InternalAccount() != account || !bytes.Equal(script, expected) {
+	if !bytes.Equal(script, expected) {
 		return nil, fmt.Errorf("address index disagrees with wallet output for %v", addr)
 	}
 	return ma, nil
@@ -68,22 +62,15 @@ func (w *Wallet) ownedCredit(ns walletdb.ReadBucket, credit wtxmgr.Credit, heigh
 	if err != nil || ma == nil {
 		return nil, err
 	}
-	return &ownedOutput{Credit: credit, Account: ma.InternalAccount(), Address: ma.Address(), Internal: ma.Internal(), Confs: calcConf(credit.Height, height)}, nil
+	return &ownedOutput{Credit: credit, ManagedAddress: ma, Confs: calcConf(credit.Height, height)}, nil
 }
 
 func (w *Wallet) mature(output *ownedOutput) bool {
 	return !output.FromCoinBase || output.Confs >= int32(w.chainParams.CoinbaseMaturity)
 }
 
-// ownedUnspent returns the unspent outputs that pay an address the address manager knows, which balances,
-// listunspent and coin selection all start from. An output spent by an unmined transaction is not unspent. Outputs
-// to other addresses, such as those of imported keys, outputs whose script does not pay exactly one address, and
-// coinbase outputs that have not reached coinbase maturity are left out. Locked outputs are included: the balances
-// count them, while listunspent and coin selection leave them out.
-//
-// Confirmations are counted from the sync height stored in dbtx, which is the height the unspent outputs were recorded
-// at. They are not counted from the chain backend's tip, which is ahead of the wallet while it catches up, nor from the
-// manager's in-memory height, which moves when a write transaction commits and so need not be the height dbtx holds.
+// ownedUnspent is the mature, unreserved balance at this snapshot.
+// It includes locked coins. Selection and listunspent use spendView.
 func (w *Wallet) ownedUnspent(dbtx walletdb.ReadTx) ([]ownedOutput, error) {
 	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
 	syncedTo, err := waddrmgr.FetchSyncedTo(addrmgrNs)
@@ -118,7 +105,7 @@ func (w *Wallet) balancesByAccount(dbtx walletdb.ReadTx, minConf int32) (map[uin
 	balances := make(map[uint32]btcutil.Amount)
 	for _, output := range owned {
 		if output.Confs >= minConf {
-			balances[output.Account] += output.Amount
+			balances[output.InternalAccount()] += output.Amount
 		}
 	}
 	return balances, nil
@@ -243,7 +230,7 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32) ([]*btcjson.ListUnspentResu
 			if output.Confs < minconf || output.Confs > maxconf {
 				continue
 			}
-			accountName, err := manager.AccountName(addrmgrNs, output.Account)
+			accountName, err := manager.AccountName(addrmgrNs, output.InternalAccount())
 			if err != nil {
 				return err
 			}
@@ -251,7 +238,7 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32) ([]*btcjson.ListUnspentResu
 			results = append(results, &btcjson.ListUnspentResult{
 				TxID:          output.OutPoint.Hash.String(),
 				Vout:          output.OutPoint.Index,
-				Address:       output.Address.EncodeAddress(),
+				Address:       output.Address().EncodeAddress(),
 				Account:       accountName,
 				ScriptPubKey:  hex.EncodeToString(output.PkScript),
 				Amount:        output.Amount.ToPRL(),
@@ -371,7 +358,7 @@ func (w *Wallet) BalanceSnapshot(account *uint32, minconf int32) (*btcjson.GetBa
 	}
 	result := &btcjson.GetBalanceSnapshotResult{BlockHash: v.tip.Hash.String(), Status: *syncStatus(progress, v.tip, w.ChainSynced())}
 	for op, out := range v.outputs {
-		if account != nil && out.Account != *account {
+		if account != nil && out.InternalAccount() != *account {
 			continue
 		}
 		value := int64(out.Amount)
@@ -390,7 +377,7 @@ func (w *Wallet) BalanceSnapshot(account *uint32, minconf int32) (*btcjson.GetBa
 			if _, locked := v.locked[op]; locked {
 				result.Locked += value
 			}
-		} else if out.Height == -1 && out.Internal && w.verifyParent(v, op.Hash, 1) != nil {
+		} else if out.Height == -1 && out.Internal() && w.verifyParent(v, op.Hash, 1) != nil {
 			result.VerifiedChange += value
 		} else {
 			result.Pending += value

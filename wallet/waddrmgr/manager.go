@@ -332,9 +332,18 @@ func (m *Manager) Address(ns walletdb.ReadBucket,
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
 
-	addr, err := m.scopedManager.Address(ns, address)
+	// The key cache can be ahead of the reader. Require membership
+	// in its account index before returning a cached address.
+	account, err := m.scopedManager.AddrAccount(ns, address)
 	if IsError(err, ErrAddressNotFound) {
 		return nil, errAddressNotFound(address)
+	}
+	if err != nil {
+		return nil, err
+	}
+	addr, err := m.scopedManager.Address(ns, address)
+	if err == nil && addr.InternalAccount() != account {
+		return nil, managerError(ErrDatabase, fmt.Sprintf("address index disagrees with account for %v", address), nil)
 	}
 	return addr, err
 }
@@ -361,16 +370,11 @@ func (m *Manager) MarkUsed(ns walletdb.ReadWriteBucket, address btcutil.Address)
 func (m *Manager) AddrAccount(ns walletdb.ReadBucket,
 	address btcutil.Address) (*ScopedKeyManager, uint32, error) {
 
-	if _, err := m.Address(ns, address); err != nil {
-		return nil, 0, err
-	}
-
-	accNo, err := m.scopedManager.AddrAccount(ns, address)
+	ma, err := m.Address(ns, address)
 	if err != nil {
 		return nil, 0, err
 	}
-
-	return m.scopedManager, accNo, nil
+	return m.scopedManager, ma.InternalAccount(), nil
 }
 
 // ForEachActiveAddress calls the given function with each active address

@@ -256,7 +256,12 @@ func (w *Wallet) findEligibleOutputs(tx walletdb.ReadTx, account uint32, minconf
 	if err != nil {
 		return nil, err
 	}
-	return w.candidates(view, account, max(0, minconf))
+	outputs, err := w.candidates(view, account, max(0, minconf))
+	var credits []wtxmgr.Credit
+	for _, out := range outputs {
+		credits = append(credits, out.Credit)
+	}
+	return credits, err
 }
 
 // eligibleOutputs returns the outputs of account that coin selection may spend with minconf confirmations.
