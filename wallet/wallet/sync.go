@@ -57,10 +57,38 @@ func (w *Wallet) watchCredits(dbtx walletdb.ReadTx, filter *chain.FilterBlocksRe
 	return nil
 }
 
-// syncWithChain brings the wallet up to date with the current chain server
-// connection. It creates a rescan request and blocks until the rescan has
-// finished. The birthday block can be passed in, if set, to ensure we can
-// properly detect if it gets rolled back.
+// initializeBirthday saves the birthday and the starting checkpoint together.
+// Recovery scans after the checkpoint, so start one block before the birthday.
+func (w *Wallet) initializeBirthday(c chain.Interface) (*waddrmgr.BlockStamp, error) {
+	birthday, err := locateBirthdayBlock(c, w.Manager.Birthday())
+	if err != nil {
+		return nil, fmt.Errorf("unable to locate birthday block: %w", err)
+	}
+	height := max(0, birthday.Height-1)
+	hash, err := c.GetBlockHash(int64(height))
+	if err != nil {
+		return nil, err
+	}
+	header, err := c.GetBlockHeader(hash)
+	if err != nil {
+		return nil, err
+	}
+	start := waddrmgr.BlockStamp{Hash: *hash, Height: height, Timestamp: header.Timestamp}
+	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		if err := w.Manager.SetSyncedTo(ns, &start); err != nil {
+			return err
+		}
+		return w.Manager.SetBirthdayBlock(ns, *birthday, true)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unable to persist initial sync data: %w", err)
+	}
+	return birthday, nil
+}
+
+// syncWithChain reconciles the wallet checkpoint, recovers addresses and starts a rescan.
+// The notification handler verifies RescanFinished against the committed tip after this call returns.
 func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp, detached *chain.BlockDisconnected) error {
 	chainClient, err := w.requireChainClient()
 	if err != nil {
@@ -71,46 +99,10 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp, detached *cha
 		return err
 	}
 
-	// If we've yet to find our birthday block, we'll do so now.
 	if birthdayStamp == nil {
-		var err error
-		birthdayStamp, err = locateBirthdayBlock(
-			chainClient, w.Manager.Birthday(),
-		)
-		if err != nil {
-			return fmt.Errorf("unable to locate birthday block: %w",
-				err)
-		}
-
-		// Recovery begins with the block after the checkpoint. Include
-		// the birthday block, even when it contains the first payment.
-		startHeight := max(int32(0), birthdayStamp.Height-1)
-
-		// With the starting height obtained, get the remaining block
-		// details required by the wallet.
-		startHash, err := chainClient.GetBlockHash(int64(startHeight))
+		birthdayStamp, err = w.initializeBirthday(chainClient)
 		if err != nil {
 			return err
-		}
-		startHeader, err := chainClient.GetBlockHeader(startHash)
-		if err != nil {
-			return err
-		}
-
-		err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-			err := w.Manager.SetSyncedTo(ns, &waddrmgr.BlockStamp{
-				Hash:      *startHash,
-				Height:    startHeight,
-				Timestamp: startHeader.Timestamp,
-			})
-			if err != nil {
-				return err
-			}
-			return w.Manager.SetBirthdayBlock(ns, *birthdayStamp, true)
-		})
-		if err != nil {
-			return fmt.Errorf("unable to persist initial sync data: %w", err)
 		}
 	}
 
@@ -120,7 +112,6 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp, detached *cha
 		return err
 	}
 
-	// Recover the wallet's addresses and funds from the chain.  Every wallet Open returns does; only tests turn it off.
 	if w.recoveryWindow > 0 {
 		if err := w.recovery(chainClient, birthdayStamp); err != nil {
 			return fmt.Errorf("unable to perform wallet recovery: %w", err)
@@ -147,8 +138,6 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp, detached *cha
 	}
 
 	outpoints := filter.WatchedOutPoints
-	// The rescan starts at the manager's sync tip. The RescanProgress and RescanFinished notifications it produces
-	// are handled by handleChainNotifications once this call returns.
 	startStamp := w.Manager.SyncedTo()
 	log.Infof("Started rescan from block %v (height %d) for %d addrs, %d outpoints", startStamp.Hash,
 		startStamp.Height, len(addrs), len(outpoints))

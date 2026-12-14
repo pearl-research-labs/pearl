@@ -158,14 +158,9 @@ func (w *Wallet) Synchronize(chainClient chain.Interface) {
 	go w.handleChainNotifications()
 }
 
-// requireChainClient marks that a wallet method can only be completed when the
-// consensus RPC server is set.  This function and all functions that call it
-// are unstable and will need to be moved when the syncing code is moved out of
-// the wallet.
+// requireChainClient checks for an attached chain client. It does not check peer or sync status.
 func (w *Wallet) requireChainClient() (chain.Interface, error) {
-	w.chainClientLock.Lock()
-	chainClient := w.chainClient
-	w.chainClientLock.Unlock()
+	chainClient := w.ChainClient()
 	if chainClient == nil {
 		return nil, errChainNotConnected
 	}
