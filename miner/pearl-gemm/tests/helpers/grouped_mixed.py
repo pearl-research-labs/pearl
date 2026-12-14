@@ -1,8 +1,58 @@
-"""Configs and the launch call shared by the ``grouped_mixed_gemm`` tests."""
+"""Configs, operands and the launch call shared by the ``grouped_mixed_gemm`` tests."""
 
 import torch
 
 from pearl_gemm import GroupedMixedGemmConfig, HitSignal, HitSignalConfig, grouped_mixed_gemm
+from pearl_gemm.protocol_constants import R
+
+# The SM100 CTA tiles: the 1-SM 128x128 tile and the 2-CTA 256-wide tile.
+SM100_TILES = {
+    "sm1_n128": {"mma_sm": 1, "tile_n": 128},
+    "sm2_n256": {"mma_sm": 2, "tile_n": 256},
+}
+
+
+def a_side(rows: int, k: int, g: torch.Generator) -> dict:
+    """``rows`` random A rows: e4m3 ``a``, its bf16 ``a_peel`` and ``alpha_a``."""
+    return {
+        "a": (torch.randn(rows, k, generator=g, device="cuda") * 0.1).to(torch.float8_e4m3fn),
+        "a_peel": torch.randn(rows, 2 * R, generator=g, device="cuda").to(torch.bfloat16) * 0.1,
+        "alpha_a": (torch.rand(rows, generator=g, device="cuda") + 0.5).to(torch.bfloat16),
+    }
+
+
+def b_side(groups: int, n: int, k: int, g: torch.Generator) -> dict:
+    """``groups`` random stacked B sides: ``b_prime``, ``b_peel``, ``inv_alpha_b``."""
+    return {
+        "b_prime": (torch.randn(groups, n, k, generator=g, device="cuda") * 0.1).to(
+            torch.float8_e4m3fn
+        ),
+        "b_peel": torch.randn(groups, n, 2 * R, generator=g, device="cuda").to(torch.bfloat16)
+        * 0.1,
+        "inv_alpha_b": torch.reciprocal(torch.rand(groups, n, generator=g, device="cuda") + 0.5),
+    }
+
+
+def ragged_ops(counts, n: int, k: int, seed: int = 0, *, generator=None, a_rows=None) -> dict:
+    """The ``launch`` operands of groups of ``counts`` rows, drawn from
+    ``generator`` (a CUDA one; a fresh one seeded ``seed`` if omitted).
+    ``a_rows``: the A side's row count when it is a source read by index
+    (default: the groups' rows)."""
+    g = torch.Generator(device="cuda").manual_seed(seed) if generator is None else generator
+    indptr = torch.tensor([0, *torch.cumsum(torch.tensor(counts), 0).tolist()], dtype=torch.int32)
+    rows = int(indptr[-1]) if a_rows is None else a_rows
+    return {
+        **a_side(rows, k, g),
+        **b_side(len(counts), n, k, g),
+        "m_indptr": indptr.cuda(),
+        "m_valid": (indptr[1:] - indptr[:-1]).cuda(),
+        "max_m": max(1, max(counts)),
+    }
+
+
+def threshold_bytes(threshold: int) -> torch.Tensor:
+    """The 32-byte little-endian device threshold of an integer target."""
+    return torch.frombuffer(bytearray(threshold.to_bytes(32, "little")), dtype=torch.uint8).cuda()
 
 
 def pinned(mma_sm: int, tile_n: int, tile_m: int = 128, cluster_n: int = 1, **knobs):
@@ -12,10 +62,15 @@ def pinned(mma_sm: int, tile_n: int, tile_m: int = 128, cluster_n: int = 1, **kn
     )
 
 
-def launch(ops, out, config, *, pow_key=None, threshold: int = 0, signal=None, **features):
+def launch(
+    ops, out, config, *, pow_key=None, threshold: int | torch.Tensor = 0, signal=None, **features
+):
     """One launch over ``ops`` (``a``, ``b_prime``, ``a_peel``, ``b_peel``,
     ``alpha_a``, ``inv_alpha_b``, ``m_indptr``, ``m_valid``, ``max_m``) with
-    every threshold byte ``threshold`` (0: no hit); synchronizes."""
+    every threshold byte ``threshold`` (0: no hit), or the 32 threshold bytes
+    a tensor ``threshold`` holds; synchronizes."""
+    if not isinstance(threshold, torch.Tensor):
+        threshold = torch.full((32,), threshold, dtype=torch.uint8, device="cuda")
     zeros = torch.zeros(32, dtype=torch.uint8, device="cuda")
     if pow_key is None:
         pow_key = torch.arange(32, dtype=torch.uint8, device="cuda")
@@ -29,7 +84,7 @@ def launch(ops, out, config, *, pow_key=None, threshold: int = 0, signal=None, *
         ops["alpha_a"],
         ops["inv_alpha_b"],
         pow_key,
-        torch.full((32,), threshold, dtype=torch.uint8, device="cuda"),
+        threshold,
         out,
         ops["m_indptr"],
         signal,

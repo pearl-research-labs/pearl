@@ -25,6 +25,7 @@ from pearl_gemm import GroupedMixedGemmConfig, HitSignal, HitSignalConfig, group
 from pearl_gemm._utils._arch import Arch, arch_of
 from pearl_gemm.grouped_fp8_gemm import WIDE_TILE_MIN_TOKENS_PER_GROUP
 from pearl_gemm.protocol_constants import R
+from tests.helpers.grouped_mixed import SM100_TILES, threshold_bytes
 from tests.helpers.preprocess import default_config
 
 _OUTPUT_RTOL = 5e-3
@@ -42,10 +43,7 @@ _FAMILY_TILE_SHAPES = {
         "m128": {"mma_sm": 1, "tile_n": 128},
         "m256": {"mma_sm": 2, "tile_n": 128},
     },
-    Arch.SM100: {
-        "sm1_n128": {"mma_sm": 1, "tile_n": 128},
-        "sm2_n256": {"mma_sm": 2, "tile_n": 256},
-    },
+    Arch.SM100: SM100_TILES,
     Arch.SM120: {
         "n128": {"tile_n": 128},
         "n256": {"tile_n": 256},
@@ -152,10 +150,29 @@ def _make_inputs(
 
 
 _SENTINEL = 12345.0
+# ``grouped_mixed_gemm``'s positional operands, by their ``_make_inputs`` names.
+_OPERANDS = (
+    "a_prime",
+    "b_prime",
+    "a_peel",
+    "b_peel",
+    "alpha_a",
+    "inv_alpha_b",
+    "pow_key",
+    "threshold",
+    "out",
+    "m_indptr",
+    "hit_signal",
+    "a_codes",
+    "a_scales",
+    "commitment_hash_b",
+    "m_valid",
+)
 
 
-def _threshold_tensor(threshold: int) -> torch.Tensor:
-    return torch.frombuffer(bytearray(threshold.to_bytes(32, "little")), dtype=torch.uint8).cuda()
+def _operands(inputs, **override) -> list:
+    """The positional operands of a launch over ``inputs``, ``override`` replacing some."""
+    return [override[name] if name in override else inputs[name] for name in _OPERANDS]
 
 
 def _run(
@@ -183,25 +200,16 @@ def _run(
         out = out_big[:cum_m]
         inputs["out_big"] = out_big
     hit_signal = inputs["hit_signal"]
-    thr = inputs["threshold"] if threshold is None else _threshold_tensor(threshold)
+    thr = inputs["threshold"] if threshold is None else threshold_bytes(threshold)
     if hit_signal.doorbell():
         hit_signal.reset_hit()
+    override = {"threshold": thr, "out": out}
+    if not emit_output:
+        override |= dict.fromkeys(("a_peel", "b_peel", "alpha_a", "inv_alpha_b"))
+    if not payload:
+        override |= dict.fromkeys(("a_codes", "a_scales"))
     grouped_mixed_gemm(
-        inputs["a_prime"],
-        inputs["b_prime"],
-        inputs["a_peel"] if emit_output else None,
-        inputs["b_peel"] if emit_output else None,
-        inputs["alpha_a"] if emit_output else None,
-        inputs["inv_alpha_b"] if emit_output else None,
-        inputs["pow_key"],
-        thr,
-        out,
-        inputs["m_indptr"],
-        hit_signal,
-        inputs["a_codes"] if payload else None,
-        inputs["a_scales"] if payload else None,
-        inputs["commitment_hash_b"],
-        inputs["m_valid"],
+        *_operands(inputs, **override),
         config=config,
         layer_id=layer_id,
         record_hits=record_hits,
@@ -604,24 +612,8 @@ def test_payload_less_variant_publishes_the_same_record_without_planes():
     for name in ("group_id", "tile_row", "tile_column", "m", "n", "k", "commitment_hash_A"):
         assert with_payload[name] == without[name], name
     with pytest.raises(ValueError, match="both present"):
-        grouped_mixed_gemm(
-            inputs["a_prime"],
-            inputs["b_prime"],
-            inputs["a_peel"],
-            inputs["b_peel"],
-            inputs["alpha_a"],
-            inputs["inv_alpha_b"],
-            inputs["pow_key"],
-            inputs["threshold"],
-            torch.empty(inputs["a_prime"].shape[0], n, dtype=torch.bfloat16, device="cuda"),
-            inputs["m_indptr"],
-            inputs["hit_signal"],
-            inputs["a_codes"],
-            None,
-            inputs["commitment_hash_b"],
-            inputs["m_valid"],
-            config=_config(),
-        )
+        out = torch.empty(inputs["a_prime"].shape[0], n, dtype=torch.bfloat16, device="cuda")
+        grouped_mixed_gemm(*_operands(inputs, out=out, a_scales=None), config=_config())
 
 
 @pytest.mark.parametrize("record_hits", [True, False], ids=["publish", "no_publish"])
@@ -661,24 +653,7 @@ def test_is_cuda_graph_capturable(scheduler):
     signal = inputs["hit_signal"]
 
     def launch():
-        grouped_mixed_gemm(
-            inputs["a_prime"],
-            inputs["b_prime"],
-            inputs["a_peel"],
-            inputs["b_peel"],
-            inputs["alpha_a"],
-            inputs["inv_alpha_b"],
-            inputs["pow_key"],
-            threshold,
-            out,
-            inputs["m_indptr"],
-            signal,
-            inputs["a_codes"],
-            inputs["a_scales"],
-            inputs["commitment_hash_b"],
-            inputs["m_valid"],
-            config=config,
-        )
+        grouped_mixed_gemm(*_operands(inputs, threshold=threshold, out=out), config=config)
 
     launch()
     torch.cuda.synchronize()
@@ -751,24 +726,7 @@ def test_default_config_is_auto_and_matches_the_explicit_tile():
     outs = []
     for config in (None, GroupedMixedGemmConfig.auto(cum_m, len(counts))):
         out = torch.empty(cum_m, n, dtype=torch.bfloat16, device="cuda")
-        grouped_mixed_gemm(
-            inputs["a_prime"],
-            inputs["b_prime"],
-            inputs["a_peel"],
-            inputs["b_peel"],
-            inputs["alpha_a"],
-            inputs["inv_alpha_b"],
-            inputs["pow_key"],
-            inputs["threshold"],
-            out,
-            inputs["m_indptr"],
-            inputs["hit_signal"],
-            inputs["a_codes"],
-            inputs["a_scales"],
-            inputs["commitment_hash_b"],
-            inputs["m_valid"],
-            config=config,
-        )
+        grouped_mixed_gemm(*_operands(inputs, out=out), config=config)
         outs.append(out)
     torch.cuda.synchronize()
     assert torch.equal(outs[0], outs[1])
@@ -781,24 +739,8 @@ def test_partial_output_operands_raise():
     counts, n, k = _CASES["4x128-even"]
     inputs = _make_inputs(counts, n, k, seed=43)
     with pytest.raises(ValueError, match="all present"):
-        grouped_mixed_gemm(
-            inputs["a_prime"],
-            inputs["b_prime"],
-            inputs["a_peel"],
-            None,
-            inputs["alpha_a"],
-            inputs["inv_alpha_b"],
-            inputs["pow_key"],
-            inputs["threshold"],
-            torch.empty(inputs["a_prime"].shape[0], n, dtype=torch.bfloat16, device="cuda"),
-            inputs["m_indptr"],
-            inputs["hit_signal"],
-            inputs["a_codes"],
-            inputs["a_scales"],
-            inputs["commitment_hash_b"],
-            inputs["m_valid"],
-            config=_config(),
-        )
+        out = torch.empty(inputs["a_prime"].shape[0], n, dtype=torch.bfloat16, device="cuda")
+        grouped_mixed_gemm(*_operands(inputs, out=out, b_peel=None), config=_config())
 
 
 def test_fused_kernels_reject_unsupported_tiles_and_schedules():
@@ -1029,25 +971,10 @@ def test_lottery_only_is_cuda_graph_capturable(scheduler):
     threshold = torch.zeros(32, dtype=torch.uint8, device="cuda")
     signal = inputs["hit_signal"]
 
+    lottery_only = dict.fromkeys(("a_peel", "b_peel", "alpha_a", "inv_alpha_b", "out"))
+
     def launch():
-        grouped_mixed_gemm(
-            inputs["a_prime"],
-            inputs["b_prime"],
-            None,
-            None,
-            None,
-            None,
-            inputs["pow_key"],
-            threshold,
-            None,
-            inputs["m_indptr"],
-            signal,
-            inputs["a_codes"],
-            inputs["a_scales"],
-            inputs["commitment_hash_b"],
-            inputs["m_valid"],
-            config=config,
-        )
+        grouped_mixed_gemm(*_operands(inputs, threshold=threshold, **lottery_only), config=config)
 
     launch()
     torch.cuda.synchronize()
