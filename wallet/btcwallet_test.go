@@ -84,7 +84,7 @@ func TestOpenWalletAndRPC(t *testing.T) {
 	}{
 		{
 			name:   "wallet exists",
-			setup:  func(t *testing.T) string { return createTestWallet(t) },
+			setup:  createTestWallet,
 			opened: true,
 		},
 		{

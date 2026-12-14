@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	_ "net/http/pprof" // nolint:gosec
@@ -132,7 +133,7 @@ func shutdown(rpcServer *jsonrpc.Server, loader *wallet.Loader) {
 // unloadWallet unloads the wallet and closes its database, logging a failure.
 func unloadWallet(loader *wallet.Loader) {
 	err := loader.UnloadWallet()
-	if err != nil && err != wallet.ErrNotLoaded {
+	if err != nil && !errors.Is(err, wallet.ErrNotLoaded) {
 		log.Errorf("Failed to close wallet: %v", err)
 	}
 }

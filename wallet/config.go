@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -454,47 +455,26 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	if cfg.Create {
-		// Error if the create flag is set and the wallet already
-		// exists.
+	if cfg.Create || cfg.CreateFromFile != "" {
 		if dbFileExists {
-			err := fmt.Errorf("the wallet database file `%v` "+
-				"already exists", dbPath)
+			err := fmt.Errorf("the wallet database file `%v` already exists", dbPath)
 			fmt.Fprintln(os.Stderr, err)
 			return nil, nil, err
 		}
-
-		// Ensure the data directory for the network exists.
 		if err := checkCreateDir(netDir); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return nil, nil, err
 		}
+	}
 
-		// Perform the initial wallet creation wizard.
+	switch {
+	case cfg.Create:
 		if err := createWallet(&cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "Unable to create wallet:", err)
 			return nil, nil, err
 		}
-
-		// Created successfully, so exit now with success.
 		os.Exit(0)
-	} else if cfg.CreateFromFile != "" {
-		// Error if the create flag is set and the wallet already
-		// exists.
-		if dbFileExists {
-			err := fmt.Errorf("the wallet database file `%v` "+
-				"already exists", dbPath)
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
-
-		// Ensure the data directory for the network exists.
-		if err := checkCreateDir(netDir); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
-
-		// Read the JSON file that contains the wallet creation data.
+	case cfg.CreateFromFile != "":
 		filePath := cleanAndExpandPath(cfg.CreateFromFile)
 		data, err := os.ReadFile(filePath)
 		if err != nil {
@@ -509,8 +489,9 @@ func loadConfig() (*config, []string, error) {
 		// Print the seed so the operator can back it up.
 		fmt.Println(seed)
 		os.Exit(0)
-	} else if !dbFileExists {
-		err := fmt.Errorf("the wallet does not exist, run with the --create option or --createfromfile to initialize and create it")
+	case !dbFileExists:
+		err := errors.New("the wallet does not exist, run with the --create option or " +
+			"--createfromfile to initialize and create it")
 		fmt.Fprintln(os.Stderr, err)
 		return nil, nil, err
 	}

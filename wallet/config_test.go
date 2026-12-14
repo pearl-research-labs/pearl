@@ -116,6 +116,16 @@ func TestLoadConfigRejectsCreateWithCreateFromFile(t *testing.T) {
 	assert.Nil(t, cfg)
 }
 
+func TestLoadConfigRefusesToOverwriteWallet(t *testing.T) {
+	for _, arg := range []string{"--create", "--createfromfile=wallet.json"} {
+		t.Run(arg, func(t *testing.T) {
+			cfg, err := runLoadConfig(t, "", arg)
+			require.ErrorContains(t, err, "already exists")
+			require.Nil(t, cfg)
+		})
+	}
+}
+
 func TestLoadConfigRejectsCreateTemp(t *testing.T) {
 	const conf = "[Application Options]\nusername=rpcuser\npassword=rpcpass\n"
 
