@@ -96,7 +96,8 @@ func TestRebroadcastTransaction(t *testing.T) {
 	notRelayed := fmt.Errorf("%w: no peer requested", chain.ErrTxNotRelayed)
 	inMempool := fmt.Errorf("%w: in a peer's mempool", chain.ErrTxAlreadyInMempool)
 	confirmed := fmt.Errorf("%w: in a peer's chain", chain.ErrTxAlreadyConfirmed)
-	rejected := errors.New("rejected by a peer")
+	rejected := spvInvalid(t)
+	local := errors.New("local failure")
 
 	// replies are the backend's verdicts in announcement order, parent first; wantAnnounced indexes that order.
 	tests := []struct {
@@ -108,7 +109,8 @@ func TestRebroadcastTransaction(t *testing.T) {
 		{name: "announces pending ancestors first", replies: []error{nil, nil}, wantAnnounced: []int{0, 1}},
 		{name: "a silent parent does not stop the child", replies: []error{notRelayed, nil}, wantAnnounced: []int{1}},
 		{name: "a silent child fails", replies: []error{notRelayed, notRelayed}, wantErr: chain.ErrTxNotRelayed},
-		{name: "a rejected parent stops it", replies: []error{rejected}, wantErr: rejected},
+		{name: "a rejected parent stops it", replies: []error{rejected}, wantAnnounced: []int{0}, wantErr: rejected},
+		{name: "a local failure has no requester", replies: []error{local}, wantErr: local},
 		{
 			name:          "already in mempool counts as announced",
 			replies:       []error{inMempool, inMempool},
@@ -140,12 +142,12 @@ func TestRebroadcastTransaction(t *testing.T) {
 				assert.ErrorIs(t, err, tt.wantErr)
 			} else {
 				require.NoError(t, err)
-				want := make([]chainhash.Hash, 0, len(tt.wantAnnounced))
-				for _, i := range tt.wantAnnounced {
-					want = append(want, order[i])
-				}
-				assert.Equal(t, want, announced)
 			}
+			var want []chainhash.Hash
+			for _, i := range tt.wantAnnounced {
+				want = append(want, order[i])
+			}
+			assert.Equal(t, want, announced)
 
 			unmined, unspent := walletTxState(t, pc.w)
 			assert.Len(t, unmined, 2, "a rebroadcast never drops a record")
@@ -175,29 +177,26 @@ func TestUnminedAncestry(t *testing.T) {
 	assert.Empty(t, unminedAncestry(chainhash.Hash{0xdd}, unmined))
 }
 
-// TestRebroadcastTransactionBackendErrors pins how a rebroadcast reads each backend's answers, as the backend returns
-// them: a transaction a node or peer already holds counts as announced, and any other answer stops the rebroadcast
-// with that error.
+// Peer rejections still identify a requester. Duplicates need no warning.
 func TestRebroadcastTransactionBackendErrors(t *testing.T) {
 	tests := []struct {
-		name          string
-		reply         func(*testing.T) error
-		wantAnnounced bool
+		name      string
+		reply     func(*testing.T) error
+		duplicate bool
 	}{
 		{
-			name: "spv in mempool", wantAnnounced: true,
+			name: "spv in mempool", duplicate: true,
 			reply: func(t *testing.T) error {
 				return spvPeerReject(t, wire.RejectDuplicate, "already have transaction in mempool")
 			},
 		},
 		{
-			name: "spv already confirmed", wantAnnounced: true,
+			name: "spv already confirmed", duplicate: true,
 			reply: func(t *testing.T) error {
 				return spvPeerReject(t, wire.RejectDuplicate, "transaction already exists in blockchain")
 			},
 		},
 		{
-			// This assertion does not say the transaction is confirmed, so it is not announced.
 			name: "spv database assertion",
 			reply: func(t *testing.T) error {
 				return spvPeerReject(t, wire.RejectInvalid,
@@ -214,12 +213,15 @@ func TestRebroadcastTransactionBackendErrors(t *testing.T) {
 			pc.client.send = func(*wire.MsgTx) error { return reply }
 
 			announced, err := pc.w.RebroadcastTransaction(pc.parent.TxHash())
-			if tt.wantAnnounced {
+			if tt.duplicate {
 				require.NoError(t, err)
-				assert.Equal(t, []chainhash.Hash{pc.parent.TxHash()}, announced)
 			} else {
 				require.ErrorIs(t, err, reply)
+			}
+			if errors.Is(reply, chain.ErrTxNotRelayed) {
 				assert.Nil(t, announced)
+			} else {
+				assert.Equal(t, []chainhash.Hash{pc.parent.TxHash()}, announced)
 			}
 
 			unmined, _ := walletTxState(t, pc.w)

@@ -20,6 +20,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/spv/pushtx"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/stretchr/testify/require"
@@ -305,6 +306,12 @@ func TestV115PendingTransaction(t *testing.T) {
 	require.Empty(t, silent.Announced)
 	require.Contains(t, silent.Warning, "No peer requested")
 	require.NotEqual(t, balance, answer(t, w, "getbalance", "default", 0))
+	service.reply = &pushtx.BroadcastError{Code: pushtx.InsufficientFee, Reason: "low fee"}
+	result, rpcErr = callHandler(t, w, "rebroadcasttransaction", txid)
+	require.Nil(t, rpcErr)
+	rejected := result.(*btcjson.RebroadcastTransactionResult)
+	require.Equal(t, []string{txid}, rejected.Announced)
+	require.Contains(t, rejected.Warning, "low fee")
 	service.reply = nil
 
 	runRequests(t, w, []rpcRequest{
@@ -319,7 +326,7 @@ func TestV115PendingTransaction(t *testing.T) {
 		{name: "removed", method: "removetransaction", params: []interface{}{txid}, wantErr: &ErrNoTransactionInfo},
 		{name: "balance back", method: "getbalance", params: []interface{}{"default", 0}, want: balance},
 	})
-	require.Len(t, service.sent, 3)
+	require.Len(t, service.sent, 4)
 }
 
 // TestV115SignVerifyMessage pins signmessage and verifymessage, which oystercli offers, on a copy of the v1.1.5 simnet

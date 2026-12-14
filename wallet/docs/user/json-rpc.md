@@ -168,7 +168,8 @@ can mean the payment was recorded. Check history before submitting again.
 
 - `rebroadcasttransaction` takes `[txid, ancestors]`. It reuses the original
   signed bytes, parents first. A silent peer may already have the payment.
-  Check `announced` for the IDs requested by peers. A `warning` can
+  Check `announced` for the IDs requested by peers, including those
+  subsequently rejected. A request does not imply acceptance. A `warning` can
   accompany an empty list when no peer requested the payment, or a partial
   list if the relay stopped early. Allow three minutes for a full chain
   of 25 transactions. A lost reply leaves the relay outcome uncertain.

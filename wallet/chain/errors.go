@@ -43,3 +43,11 @@ func mapSPVError(err error) error {
 
 	return err
 }
+
+// TransactionRequested reports whether any peer requested the signed bytes.
+// SPV only counts rejections from requesting peers. Local errors and silence
+// do not establish that anyone requested the transaction.
+func TransactionRequested(err error) bool {
+	var verdict *pushtx.BroadcastError
+	return err == nil || (errors.As(err, &verdict) && verdict.Code != pushtx.NotRelayed)
+}
