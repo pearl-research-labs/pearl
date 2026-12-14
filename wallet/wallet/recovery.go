@@ -3,6 +3,7 @@ package wallet
 import (
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/txscript"
@@ -35,6 +36,11 @@ type recoveryScan struct {
 	paths    map[string]recoveryPath
 	request  chain.FilterBlocksRequest
 	added    map[string]struct{} // scripts newly exposed by this batch
+
+	// Scripts with no earlier receipt through checkedThrough. This cache
+	// lasts only for one recovery pass on the same chain.
+	checked        map[string]struct{}
+	checkedThrough int32
 }
 
 func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
@@ -190,15 +196,45 @@ func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks 
 	}
 }
 
-// replayTarget checks only newly exposed scripts against already committed
-// filters. A match requires an ordered replay from before the first receipt,
-// since its spend may have happened before this batch as well.
+// When a branch grows, check the next window of scripts together. This
+// avoids downloading the same historical filters for every new address.
+// The copies never extend the real lookahead or advance a stored index.
+func (scan *recoveryScan) prepareHistoryCheck(w *Wallet, first int32) error {
+	for script := range scan.added {
+		if _, ok := scan.checked[script]; ok {
+			continue
+		}
+		ahead := recoveryScan{paths: make(map[string]recoveryPath)}
+		ahead.request.Scripts = maps.Clone(scan.added)
+		for _, branch := range scan.branches {
+			if branch.next > branch.stored {
+				b := *branch
+				b.lookahead = nil
+				ahead.branches = append(ahead.branches, &b)
+			}
+		}
+		if err := ahead.expand(w); err != nil {
+			return err
+		}
+		scan.checked = ahead.request.Scripts
+		scan.checkedThrough = first - 1
+		break
+	}
+	return nil
+}
+
+// replayTarget finds the first receipt exposed in already committed blocks.
+// Its spend may also precede the current batch, so replay in order.
 func (scan *recoveryScan) replayTarget(w *Wallet, client chain.Interface, birthday, through int32) (*waddrmgr.BlockStamp, error) {
-	if len(scan.added) == 0 {
+	first := max(1, birthday)
+	if len(scan.added) == 0 || through < first {
 		return nil, nil
 	}
-	req := chain.FilterBlocksRequest{Scripts: scan.added}
-	for h := max(1, birthday); h <= through; h++ {
+	if err := scan.prepareHistoryCheck(w, first); err != nil {
+		return nil, err
+	}
+	req := chain.FilterBlocksRequest{Scripts: scan.checked}
+	for h := scan.checkedThrough + 1; h <= through; h++ {
 		if w.ShuttingDown() {
 			return nil, ErrWalletShuttingDown
 		}
@@ -214,11 +250,25 @@ func (scan *recoveryScan) replayTarget(w *Wallet, client chain.Interface, birthd
 		if err != nil {
 			return nil, err
 		}
+		if match != nil && scan.checked != nil {
+			// The hit may lie beyond the actual discovery window. Discard
+			// the cache and check this batch and the rest with exact scripts.
+			scan.checked = nil
+			req.Scripts = scan.added
+			match, err = client.FilterBlocks(&req)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if match != nil {
 			target, err := canonicalStampAt(client, req.Blocks[match.BatchIndex].Height-1)
 			return &target, err
 		}
 		req.Blocks = req.Blocks[:0]
+	}
+	scan.checkedThrough = through
+	for script := range scan.added {
+		delete(scan.checked, script)
 	}
 	return nil, nil
 }
