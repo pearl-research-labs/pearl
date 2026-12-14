@@ -169,3 +169,18 @@ func TestRPCError(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestPreservesIntegerGrains(t *testing.T) {
+	const body = `{"method":"getpaymentquote","params":["","address",10000000000000001,1000]}`
+	var request btcjson.Request
+	if err := json.Unmarshal([]byte(body), &request); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := btcjson.UnmarshalCmd(&request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cmd.(*btcjson.GetPaymentQuoteCmd).Amount; got != 10000000000000001 {
+		t.Fatalf("decoded amount %d", got)
+	}
+}
