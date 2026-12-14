@@ -813,15 +813,16 @@ func NewChainService(cfg Config) (*ChainService, error) {
 	}
 
 	bm, err := newBlockManager(&blockManagerCfg{
-		ChainParams:      s.chainParams,
-		BlockHeaders:     s.BlockHeaders,
-		RegFilterHeaders: s.RegFilterHeaders,
-		TimeSource:       s.timeSource,
-		QueryDispatcher:  s.workManager,
-		BanPeer:          s.BanPeer,
-		GetBlock:         s.GetBlock,
-		firstPeerSignal:  s.firstPeerConnect,
-		queryAllPeers:    s.queryAllPeers,
+		ChainParams:       s.chainParams,
+		BlockHeaders:      s.BlockHeaders,
+		RegFilterHeaders:  s.RegFilterHeaders,
+		TimeSource:        s.timeSource,
+		QueryDispatcher:   s.workManager,
+		BanPeer:           s.BanPeer,
+		GetBlock:          s.GetBlock,
+		firstPeerSignal:   s.firstPeerConnect,
+		updatePeerHeights: s.UpdatePeerHeights,
+		queryAllPeers:     s.queryAllPeers,
 	})
 	if err != nil {
 		return nil, err
@@ -1302,7 +1303,6 @@ func (s *ChainService) handleUpdatePeerHeights(state *peerState, umsg updatePeer
 		// height.
 		if *latestBlkHash == *umsg.newHash {
 			sp.UpdateLastBlockHeight(umsg.newHeight)
-			sp.UpdateLastAnnouncedBlock(nil)
 		}
 	})
 }

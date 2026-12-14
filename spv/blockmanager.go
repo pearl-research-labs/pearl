@@ -101,6 +101,9 @@ type blockManagerCfg struct {
 	// GetBlock fetches a block from the p2p network.
 	GetBlock func(chainhash.Hash, ...QueryOption) (*btcutil.Block, error)
 
+	// updatePeerHeights credits all peers that announced the accepted tip.
+	updatePeerHeights func(*chainhash.Hash, int32, *ServerPeer)
+
 	// firstPeerSignal is a channel that's sent upon once the main daemon
 	// has made its first peer connection. We use this to ensure we don't
 	// try to perform any queries before we have our first peer.
@@ -2527,8 +2530,6 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 				},
 			)
 
-			hmsg.peer.UpdateLastBlockHeight(node.Height)
-
 			b.blkHeaderProgressLogger.LogBlockHeight(
 				blockHeader.Timestamp, node.Height,
 			)
@@ -2756,6 +2757,15 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 
 	// Every header in headerList is now in the store, so later returns must not reset it.
 	listDirty = false
+
+	if tipMoved {
+		hmsg.peer.UpdateLastBlockHeight(finalHeight)
+		// Only one peer supplies the headers for duplicate announcements.
+		// Don't block the header loop on a peer handler queuing new peers.
+		if update := b.cfg.updatePeerHeights; update != nil {
+			b.wg.Go(func() { update(finalHash, finalHeight, hmsg.peer) })
+		}
+	}
 
 	// When this header is a checkpoint, find the next checkpoint.
 	if receivedCheckpoint {

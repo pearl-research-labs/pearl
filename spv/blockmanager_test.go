@@ -1458,3 +1458,37 @@ func TestHandleHeadersSanityFailureKeepsStoreInSync(t *testing.T) {
 	handleHeaders(t, bm, honest, chain[2:])
 	requireHeaderTip(t, bm, hdrStore, 4, chain[3].BlockHeader.BlockHash())
 }
+
+func TestHeaderUpdatesOtherAnnouncingPeers(t *testing.T) {
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	newPeer := func(host string) *ServerPeer {
+		p, err := peer.NewOutboundPeer(&peer.Config{}, host+":123")
+		require.NoError(t, err)
+		return &ServerPeer{Peer: p}
+	}
+	source, relay, other := newPeer("source"), newPeer("relay"), newPeer("other")
+	source.relayDisabled.Store(true)
+	chain := simnetChain(3)
+	handleHeaders(t, bm, source, chain[:2])
+	s := &ChainService{peerHeightsUpdate: make(chan updatePeerHeightsMsg, 1)}
+	bm.cfg.updatePeerHeights = s.UpdatePeerHeights
+	state := &peerState{outboundPeers: map[int32]*ServerPeer{1: source, 2: relay, 3: other}}
+	tip := chain[2].BlockHeader.BlockHash()
+	inv := wire.NewMsgInv()
+	require.NoError(t, inv.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, &tip)))
+	bm.handleInvMsg(&invMsg{inv: inv, peer: source})
+	bm.handleInvMsg(&invMsg{inv: inv, peer: relay})
+	require.Less(t, relay.LastBlock(), int32(3))
+	handleHeaders(t, bm, source, chain[2:])
+	bm.wg.Wait()
+	select {
+	case update := <-s.peerHeightsUpdate:
+		s.handleUpdatePeerHeights(state, update)
+	default:
+		t.Fatal("missing height notification")
+	}
+	require.Equal(t, int32(3), source.LastBlock())
+	require.Equal(t, int32(3), relay.LastBlock())
+	require.Less(t, other.LastBlock(), int32(3))
+}
