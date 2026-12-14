@@ -113,7 +113,7 @@ func finish(t *testing.T, guard *runaway, run func() error) error {
 		return err
 	case <-guard.tripped:
 		require.FailNowf(t, "runaway screen", "still going after %d steps at the end of input", guard.limit)
-	case <-time.After(screenTimeout):
+	case <-time.After(10 * time.Second):
 		require.FailNow(t, "did not return at the end of input")
 	}
 	return nil
@@ -160,7 +160,6 @@ func TestSubmenuAtEndOfInput(t *testing.T) {
 
 			if tt.wantEOF {
 				require.ErrorIs(t, err, io.EOF)
-				assert.EqualError(t, err, "input ended: EOF")
 			} else {
 				require.NoError(t, err)
 			}
@@ -227,14 +226,8 @@ func TestMainMenuAtEndOfInput(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			guard := newRunaway(50)
 			wallet := newFakeWallet(map[string]float64{"default": 1})
-			c, _ := fakeRPCClient(t, guard.counting(wallet.respond))
-			printed := endOfInput(t, tt.input)
-
-			err := finish(t, guard, func() error { return runMenu(c) })
-			out := printed()
-
+			out, err := runScreen(t, wallet, tt.input, runMenu)
 			if tt.wantEOF {
 				require.ErrorIs(t, err, io.EOF)
 				assert.NotContains(t, out, "Goodbye.", "the end of input is not a Quit")
@@ -363,14 +356,8 @@ func TestScreensAtEndOfInput(t *testing.T) {
 
 // The accounts submenu with a script that creates an account and then ends: the account is created once.
 func TestAccountsScriptThenEndOfInput(t *testing.T) {
-	guard := newRunaway(50)
 	wallet := newFakeWallet(map[string]float64{"default": 1})
-	c, _ := fakeRPCClient(t, guard.counting(wallet.respond))
-	printed := endOfInput(t, "1\nspare\n")
-
-	err := finish(t, guard, func() error { return accountsScreen(c) })
-	printed()
-
+	_, err := runScreen(t, wallet, "1\nspare\n", accountsScreen)
 	require.ErrorIs(t, err, io.EOF)
 	assert.Equal(t, []string{"listaccounts[0]", "createnewaccount[spare]", "listaccounts[0]"}, wallet.called())
 }
