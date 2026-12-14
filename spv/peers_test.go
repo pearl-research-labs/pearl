@@ -157,7 +157,7 @@ func TestPeerEndpoint(t *testing.T) {
 	}
 	var dials []string
 	for range 3 {
-		_, _ = peerEndpoint("node.example:44112").dial(resolve, func(addr net.Addr) (net.Conn, error) {
+		_, _ = peerEndpoint("node.example:44112").dial(context.Background(), resolve, func(addr net.Addr) (net.Conn, error) {
 			dials = append(dials, addr.String())
 			return nil, errors.New("offline")
 		})
@@ -165,4 +165,20 @@ func TestPeerEndpoint(t *testing.T) {
 	if len(dials) != 2 || dials[0] != "192.0.2.2:44112" || dials[1] != "192.0.2.3:44112" {
 		t.Fatal(dials)
 	}
+}
+
+func TestPeerDialCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resolve := func(string) ([]net.IP, error) {
+		return []net.IP{net.IPv4(192, 0, 2, 1), net.IPv4(192, 0, 2, 2)}, nil
+	}
+	attempts := 0
+	_, err := peerEndpoint("node.example:44108").dial(ctx, resolve, func(net.Addr) (net.Conn, error) {
+		attempts++
+		cancel()
+		return nil, errors.New("unreachable")
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, attempts)
 }

@@ -668,6 +668,7 @@ type ChainService struct { // nolint:maligned
 	userAgentName    string
 	userAgentVersion string
 
+	cancelDials    context.CancelFunc
 	nameResolver   func(string) ([]net.IP, error)
 	exclusive      bool
 	incompatible   atomic.Bool
@@ -699,35 +700,22 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		cfg.BroadcastTimeout = DefaultBroadcastTimeout
 	}
 
-	// First, we'll sort out the methods that we'll use to established
-	// outbound TCP connections, as well as perform any DNS queries.
-	//
-	// If the dialler was specified, then we'll use that in place of the
-	// default net.Dial function.
-	var (
-		nameResolver func(string) ([]net.IP, error)
-		dialer       func(net.Addr) (net.Conn, error)
-	)
-	if cfg.Dialer != nil {
-		dialer = cfg.Dialer
-	} else {
+	// Stop must interrupt DNS and TCP connection attempts even when a
+	// configured hostname resolves to several unreachable addresses.
+	dialCtx, cancelDials := context.WithCancel(context.Background())
+	dialer := cfg.Dialer
+	if dialer == nil {
+		d := net.Dialer{Timeout: 15 * time.Second}
 		dialer = func(addr net.Addr) (net.Conn, error) {
-			return net.DialTimeout(addr.Network(), addr.String(), 15*time.Second)
+			return d.DialContext(dialCtx, addr.Network(), addr.String())
 		}
 	}
-
-	// Similarly, if the user specified as function to use for name
-	// resolution, then we'll use that everywhere as well.
-	if cfg.NameResolver != nil {
-		nameResolver = cfg.NameResolver
-	} else {
-		nameResolver = net.LookupIP
+	nameResolver := cfg.NameResolver
+	if nameResolver == nil {
+		nameResolver = func(host string) ([]net.IP, error) {
+			return net.DefaultResolver.LookupIP(dialCtx, "ip", host)
+		}
 	}
-
-	// When creating the addr manager, we'll check to see if the user has
-	// provided their own resolution function. If so, then we'll use that
-	// instead as this may be proxying requests over an anonymizing
-	// network.
 	amgr := addrmgr.New(cfg.DataDir, nameResolver)
 
 	s := ChainService{
@@ -744,6 +732,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		userAgentName:     UserAgentName,
 		userAgentVersion:  UserAgentVersion,
 		nameResolver:      nameResolver,
+		cancelDials:       cancelDials,
 		exclusive:         len(cfg.ConnectPeers) != 0,
 		persistToDisk:     cfg.PersistToDisk,
 		broadcastTimeout:  cfg.BroadcastTimeout,
@@ -917,7 +906,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		Dial: func(addr net.Addr) (net.Conn, error) {
 			endpoint, configured := addr.(peerEndpoint)
 			if configured {
-				return endpoint.dial(nameResolver, dialer)
+				return endpoint.dial(dialCtx, nameResolver, dialer)
 			}
 			if s.exclusive {
 				return nil, errors.New("unconfigured peer in exclusive mode")
@@ -1662,6 +1651,7 @@ func (s *ChainService) Stop() error {
 	}
 
 	var returnErr error
+	s.cancelDials()
 	s.connManager.Stop()
 	if err := s.utxoScanner.Stop(); err != nil {
 		log.Errorf("error stopping utxo scanner: %v", err)

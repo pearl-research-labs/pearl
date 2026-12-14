@@ -1,6 +1,7 @@
 package neutrino
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -56,7 +57,10 @@ type peerEndpoint string
 func (p peerEndpoint) Network() string { return "tcp" }
 func (p peerEndpoint) String() string  { return string(p) }
 
-func (p peerEndpoint) dial(resolve func(string) ([]net.IP, error), dial func(net.Addr) (net.Conn, error)) (net.Conn, error) {
+func (p peerEndpoint) dial(ctx context.Context, resolve func(string) ([]net.IP, error), dial func(net.Addr) (net.Conn, error)) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	host, service, err := net.SplitHostPort(string(p))
 	if err != nil {
 		return nil, err
@@ -74,6 +78,9 @@ func (p peerEndpoint) dial(resolve func(string) ([]net.IP, error), dial func(net
 	}
 	err = errors.New("no usable peer addresses")
 	for _, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if ip.To16() == nil || ip.IsUnspecified() || ip.IsMulticast() {
 			continue
 		}
