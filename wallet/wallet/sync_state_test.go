@@ -110,14 +110,7 @@ func TestReadersUseCommittedSyncHeight(t *testing.T) {
 	w := f.w
 	const nextHeight = unspentFixtureSynced + 1
 	next := waddrmgr.BlockStamp{Height: nextHeight, Hash: blockHashAt(nextHeight), Timestamp: time.Unix(1387737310, 0)}
-	var tip *fixtureOutput
-	for _, out := range f.outputs {
-		if out.label == "tip" {
-			tip = out
-		}
-	}
-	require.NotNil(t, tip)
-	_, addrs, _, err := txscript.ExtractPkScriptAddrs(tip.script, w.chainParams)
+	_, addrs, _, err := txscript.ExtractPkScriptAddrs(f.tipScript, w.chainParams)
 	require.NoError(t, err)
 	require.Len(t, addrs, 1)
 
@@ -135,7 +128,7 @@ func TestReadersUseCommittedSyncHeight(t *testing.T) {
 		require.NoError(t, err)
 		a.page, err = w.ListTransactions(0, 100)
 		require.NoError(t, err)
-		a.byAddr, err = w.ListAddressTransactions(map[string]struct{}{string(tip.script): {}})
+		a.byAddr, err = w.ListAddressTransactions(map[string]struct{}{string(f.tipScript): {}})
 		require.NoError(t, err)
 		// The output mined at the old sync height has two confirmations once the new block is recorded.
 		a.received, err = w.TotalReceivedForAddr(addrs[0], 2)
@@ -148,7 +141,7 @@ func TestReadersUseCommittedSyncHeight(t *testing.T) {
 	// What each reader answers once memory and the database agree on the new block.
 	setSyncedTip(t, w, next.Height)
 	want := read(t)
-	require.Equal(t, tip.amount, want.received)
+	require.Equal(t, btcutil.Amount(tipValue), want.received)
 	require.Equal(t, next.Height, want.height)
 	require.NotEmpty(t, want.byAddr)
 
