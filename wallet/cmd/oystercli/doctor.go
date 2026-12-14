@@ -217,16 +217,17 @@ func checkRPC(cfg *config, c *client) []checkResult {
 	results = append(results, checkResult{"Wallet lock", checkPass, lockDetail})
 
 	si, err := c.syncStatus()
-	if err != nil {
+	switch {
+	case err != nil:
 		results = append(results, checkResult{"Chain sync", checkFail,
 			"sync state unavailable: " + friendlyError(err)})
-	} else if si.Synced {
+	case si.Synced:
 		detail := "synced"
 		if si.BlockHeight > 0 {
 			detail = fmt.Sprintf("synced at height %d", si.BlockHeight)
 		}
 		results = append(results, checkResult{"Chain sync", checkPass, detail})
-	} else {
+	default:
 		results = append(results, checkResult{"Chain sync", checkWarn,
 			"still syncing: " + syncPercent(si)})
 	}

@@ -363,14 +363,15 @@ func (w *Wallet) BalanceSnapshot(account *uint32, minconf int32) (*btcjson.GetBa
 			result.Immature += value
 			continue
 		}
-		if out.Confs > 0 {
+		switch {
+		case out.Confs > 0:
 			result.Confirmed += value
 			if _, locked := v.locked[op]; locked {
 				result.Locked += value
 			}
-		} else if out.Height == -1 && out.Internal() && w.verifyParent(v, op.Hash, 1) != nil {
+		case out.Height == -1 && out.Internal() && w.verifyParent(v, op.Hash, 1) != nil:
 			result.VerifiedChange += value
-		} else {
+		default:
 			result.Pending += value
 		}
 		if w.eligible(v, out, minconf) {
