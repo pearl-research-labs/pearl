@@ -143,3 +143,39 @@ func TestPendingChangeRequiresRelayFee(t *testing.T) {
 		require.Equal(t, b.VerifiedChange, b.Available)
 	}
 }
+
+func TestSelectionAlternatives(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		chains                []int
+		confirmed, rate, want int64
+	}{
+		{"package", []int{24, 1, 1}, 0, 1000, 169831},
+		{"marginal confirmed coin", []int{1}, 571, 10_000, 98890},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := testWallet(t)
+			for i, n := range tc.chains {
+				// One P2TR input, recipient and change cost 154 grains.
+				fundWallet(t, w, int64(100_000-10_000*i+n*10_154))
+				sendTo(t, w, 10_000, 1)
+				for j := 1; j < n; j++ {
+					sendTo(t, w, 10_000, 0)
+				}
+			}
+			if tc.confirmed != 0 {
+				fundWallet(t, w, tc.confirmed)
+			}
+			dest := externalTaprootOutput(t, 0)
+			maximum, err := w.QuotePayment(dest, 0, 0, btcutil.Amount(tc.rate), true)
+			require.NoError(t, err)
+			require.EqualValues(t, tc.want, maximum.Amount)
+			dest.Value = tc.want
+			ordinary, err := w.QuotePayment(dest, 0, 0, btcutil.Amount(tc.rate), false)
+			require.NoError(t, err)
+			require.Equal(t, maximum.Ancestors, ordinary.Ancestors)
+			_, _, err = w.SendPayment([]*wire.TxOut{dest}, 0, 0, btcutil.Amount(tc.rate), &PaymentReview{Ancestors: ordinary.Ancestors, FeeLimit: ordinary.Fee})
+			require.NoError(t, err)
+		})
+	}
+}

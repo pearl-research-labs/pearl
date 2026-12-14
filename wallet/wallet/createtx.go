@@ -6,6 +6,7 @@ package wallet
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"iter"
@@ -25,6 +26,7 @@ import (
 // inputCandidates binds each credit to the signer that knows its witness format.
 func (v *spendView) inputCandidates(credits []*ownedOutput) iter.Seq[txauthor.Input] {
 	return func(yield func(txauthor.Input) bool) {
+		var pending bool
 		for _, c := range credits {
 			input := txauthor.Input{
 				OutPoint: c.OutPoint,
@@ -33,7 +35,8 @@ func (v *spendView) inputCandidates(credits []*ownedOutput) iter.Seq[txauthor.In
 			if tr, ok := c.ManagedAddress.(waddrmgr.ManagedTaprootAddress); ok {
 				input.Signer = txauthor.TaprootSigner{Key: tr.PrivKey, Root: tr.TapscriptRoot()}
 			}
-			if c.Height < 0 {
+			pending = pending || c.Height < 0
+			if pending {
 				input.Fits = v.fitsInputs
 			}
 			if !yield(input) {
@@ -41,6 +44,46 @@ func (v *spendView) inputCandidates(credits []*ownedOutput) iter.Seq[txauthor.In
 			}
 		}
 	}
+}
+
+// authorPayment tries confirmed funds first. When pending change is
+// available, at most two further orders can avoid an expensive ancestor
+// chain or a marginal confirmed coin. Never retry signing or publication.
+func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut, rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
+	author := func() (*txauthor.AuthoredTx, error) {
+		inputs := v.inputCandidates(coins)
+		if maximum {
+			return txauthor.NewMaxTransaction(outputs[0].PkScript, rate, inputs)
+		}
+		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
+		return txauthor.NewUnsignedTransaction(outputs, rate, inputs, template[:])
+	}
+	best, err := author()
+	if len(coins) < 2 || coins[len(coins)-1].Height >= 0 || (err != nil && !errors.Is(err, txauthor.ErrInsufficientFunds)) {
+		return best, err
+	}
+	byParents := func(a, b *ownedOutput) int { return cmp.Compare(len(v.verified[a.Hash]), len(v.verified[b.Hash])) }
+	byValue := func(a, b *ownedOutput) int { return cmp.Compare(b.Amount, a.Amount) }
+	for _, order := range []func(a, b *ownedOutput) int{byParents, byValue} {
+		if best != nil && !maximum {
+			break
+		}
+		if slices.IsSortedFunc(coins, order) {
+			continue
+		}
+		slices.SortStableFunc(coins, order)
+		next, nextErr := author()
+		if nextErr != nil {
+			if errors.Is(nextErr, txauthor.ErrInsufficientFunds) {
+				continue
+			}
+			return nil, nextErr
+		}
+		if best == nil || next.TotalInput-next.Fee > best.TotalInput-best.Fee {
+			best, err = next, nil
+		}
+	}
+	return best, err
 }
 
 // PaymentQuote reports the cost of a proposed payment in grains. Quoting
@@ -101,14 +144,7 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 	if err != nil {
 		return nil, err
 	}
-	inputs := v.inputCandidates(eligible)
-	var a *txauthor.AuthoredTx
-	if maximum {
-		a, err = txauthor.NewMaxTransaction(outputs[0].PkScript, rate, inputs)
-	} else {
-		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
-		a, err = txauthor.NewUnsignedTransaction(outputs, rate, inputs, template[:])
-	}
+	a, err := v.authorPayment(eligible, outputs, rate, maximum)
 	if err != nil {
 		return nil, err
 	}
