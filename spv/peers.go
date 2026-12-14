@@ -57,7 +57,9 @@ type peerEndpoint string
 func (p peerEndpoint) Network() string { return "tcp" }
 func (p peerEndpoint) String() string  { return string(p) }
 
-func (p peerEndpoint) dial(ctx context.Context, resolve func(string) ([]net.IP, error), dial func(net.Addr) (net.Conn, error)) (net.Conn, error) {
+func (p peerEndpoint) dial(ctx context.Context, resolve func(string) ([]net.IP, error),
+	dial func(net.Addr) (net.Conn, error)) (net.Conn, error) {
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

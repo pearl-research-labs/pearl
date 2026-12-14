@@ -29,7 +29,9 @@ func startedQueueClients() map[string]func(t *testing.T) queueClient {
 			t.Cleanup(nc.Stop)
 			require.IsType(t, ClientConnected{}, nextNotification(t, nc))
 			return queueClient{nc, func(hash *chainhash.Hash, height int32, ts time.Time) {
-				nc.enqueueNotification <- FilteredBlockConnected{Block: &wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: *hash, Height: height}, Time: ts}}
+				nc.enqueueNotification <- FilteredBlockConnected{
+					Block: &wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: *hash, Height: height}, Time: ts},
+				}
 			}, nc.onBlockDisconnected}
 		},
 	}

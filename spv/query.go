@@ -968,7 +968,7 @@ func newTransactionInv(tx *wire.MsgTx) *wire.MsgInv {
 	return inv
 }
 
-// sendTransaction sends a transaction to relay peers. It reports rejections from peers that requested the transaction, or
+// sendTransaction reports rejections from relay peers that requested the transaction, or
 // pushtx.NotRelayed if none requested it. Peer verdicts are advisory: an error cannot prove that a transaction sent to
 // a peer will never confirm, and nil does not prove mempool acceptance.
 //

@@ -315,7 +315,11 @@ func TestInFlightQueryStopsBeforePeerShutdown(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		service.queryAllPeers(newTransactionInv(wire.NewMsgTx(wire.TxVersion)), func(*ServerPeer, wire.Message, chan<- struct{}, chan<- struct{}) {}, Timeout(time.Minute))
+		service.queryAllPeers(
+			newTransactionInv(wire.NewMsgTx(wire.TxVersion)),
+			func(*ServerPeer, wire.Message, chan<- struct{}, chan<- struct{}) {},
+			Timeout(time.Minute),
+		)
 	}()
 	req := (<-service.query).(getPeersMsg)
 	req.reply <- []*ServerPeer{p.server}

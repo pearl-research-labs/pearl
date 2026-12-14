@@ -178,8 +178,13 @@ func (s *NeutrinoClient) SyncProgress() (*SyncProgress, error) {
 	}
 	peers := s.CS.PeerStatus()
 	progress := &SyncProgress{
-		HeaderHeight: headerHeight, FilterHeaderHeight: filterHeight, BestPeerHeight: peers.BestHeight,
-		Connections: peers.Connections, RelayPeers: peers.RelayPeers, Incompatible: peers.Incompatible, Exclusive: peers.Exclusive,
+		HeaderHeight:       headerHeight,
+		FilterHeaderHeight: filterHeight,
+		BestPeerHeight:     peers.BestHeight,
+		Connections:        peers.Connections,
+		RelayPeers:         peers.RelayPeers,
+		Incompatible:       peers.Incompatible,
+		Exclusive:          peers.Exclusive,
 	}
 	// A matching version height can be advertised by a peer still catching up.
 	if peers.HeaderReply && peers.Connections > 0 && headerHeight == filterHeight && s.CS.IsCurrent() {
@@ -359,7 +364,11 @@ func (s *NeutrinoClient) Rescan(startHash *chainhash.Hash, addrs []btcutil.Addre
 	s.clientMtx.Unlock()
 	if caughtUp {
 		select {
-		case s.enqueueNotification <- &RescanFinished{Hash: startHash, Height: bestBlock.Height, Time: header.Timestamp}:
+		case s.enqueueNotification <- &RescanFinished{
+			Hash:   startHash,
+			Height: bestBlock.Height,
+			Time:   header.Timestamp,
+		}:
 		case <-s.quit:
 		case <-cancel:
 		}

@@ -450,7 +450,9 @@ func testStartRescan(harness *neutrinoHarness, t *testing.T) {
 				return []txauthor.Input{{
 					OutPoint: wire.OutPoint{Hash: tx.TxHash(), Index: uint32(i)},
 					Previous: *out,
-					Signer:   txauthor.TaprootSigner{Key: func() (*btcec.PrivateKey, error) { return secSrc.key(addr) }},
+					Signer: txauthor.TaprootSigner{
+						Key: func() (*btcec.PrivateKey, error) { return secSrc.key(addr) },
+					},
 				}}
 			}
 		}
