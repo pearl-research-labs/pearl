@@ -43,29 +43,27 @@ func TestConcurrentSendsDoNotDoubleSpend(t *testing.T) {
 			wg   sync.WaitGroup
 			sent [2]*wire.MsgTx
 		)
-		for i := range sent {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 60_000)}, 0, 1, 1000)
-				if err == nil {
-					sent[i] = tx
-				}
-			}()
+		outputs := [2]*wire.TxOut{externalTaprootOutput(t, 60_000), externalTaprootOutput(t, 60_000)}
+		var errs [2]error
+		for i, output := range outputs {
+			wg.Go(func() {
+				sent[i], errs[i] = w.SendOutputs([]*wire.TxOut{output}, 0, 1, 1000)
+			})
 		}
 		wg.Wait()
 
 		succeeded := 0
-		for _, tx := range sent {
-			if tx == nil {
+		for i, tx := range sent {
+			if errs[i] != nil {
 				continue
 			}
+			require.NotNil(t, tx)
 			succeeded++
 			for _, txIn := range tx.TxIn {
 				spentBy[txIn.PreviousOutPoint]++
 			}
 		}
-		require.NotZero(t, succeeded, "round %d: neither send succeeded", round)
+		require.NotZero(t, succeeded, "round %d: neither send succeeded: %v", round, errs)
 		if succeeded == 2 {
 			doubleSpends++
 		}
