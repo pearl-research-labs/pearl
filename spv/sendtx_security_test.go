@@ -15,6 +15,7 @@ import (
 )
 
 type broadcastPeerBehavior struct {
+	blocksOnly      bool
 	requestTypes    []wire.InvType
 	repeatRequest   int
 	rejectOnInv     bool
@@ -129,6 +130,7 @@ func broadcastWithTestPeers(t *testing.T, behaviors []broadcastPeerBehavior) (er
 	serverPeers := make([]*ServerPeer, 0, len(behaviors))
 	for _, behavior := range behaviors {
 		p := newBroadcastTestPeer(t, service, behavior)
+		p.server.relayDisabled.Store(behavior.blocksOnly)
 		peers = append(peers, p)
 		serverPeers = append(serverPeers, p.server)
 	}
@@ -176,7 +178,11 @@ func broadcastWithTestPeers(t *testing.T, behaviors []broadcastPeerBehavior) (er
 	select {
 	case err := <-result:
 		for i, p := range peers {
-			require.Positive(t, p.announced.Load(), "peer %d did not receive inv", i)
+			if behaviors[i].blocksOnly {
+				require.Zero(t, p.announced.Load())
+			} else {
+				require.Equal(t, int32(1), p.announced.Load(), "peer %d", i)
+			}
 		}
 		return err, peers
 	case <-time.After(5 * time.Second):
@@ -285,4 +291,13 @@ func TestSendTransactionGetDataInventoryTypes(t *testing.T) {
 			require.Zero(t, peers[0].txReceived.Load(), "non-transaction getdata received a transaction")
 		})
 	}
+}
+
+func TestSendTransactionOmitsBlocksOnlyPeers(t *testing.T) {
+	err, peers := broadcastWithTestPeers(t, []broadcastPeerBehavior{
+		{blocksOnly: true}, {requestTypes: []wire.InvType{wire.InvTypeTx}},
+	})
+	require.NoError(t, err)
+	require.Zero(t, peers[0].txSent.Load())
+	require.Equal(t, int32(1), peers[1].txSent.Load())
 }

@@ -1321,7 +1321,14 @@ func (s *ChainService) handleAddPeerMsg(state *peerState, sp *ServerPeer) bool {
 		return false
 	}
 
-	// TODO: Check for max peers from a single IP.
+	// Parallel handshakes (e.g. two names resolving to the same node)
+	// can both pass the initial check before either receives a verack.
+	var duplicate bool
+	state.forAllPeers(func(p *ServerPeer) { duplicate = duplicate || p.Addr() == sp.Addr() })
+	if duplicate {
+		sp.Disconnect()
+		return false
+	}
 
 	// Limit max number of total peers.
 	if state.Count() >= MaxPeers {
@@ -1477,7 +1484,7 @@ func disconnectPeer(peerList map[int32]*ServerPeer,
 	return false
 }
 
-// SendTransaction announces the transaction to all currently active peers exactly once. A pushtx.Mempool error means a
+// SendTransaction announces the transaction to active relay peers exactly once. A pushtx.Mempool error means a
 // peer already holds it. Nothing re-announces it later; callers that want another attempt call SendTransaction again.
 func (s *ChainService) SendTransaction(tx *wire.MsgTx) error {
 	// TODO(roasbeef): pipe through querying interface
