@@ -7,10 +7,10 @@ package btcjson_test
 import (
 	"encoding/json"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
+	"github.com/stretchr/testify/require"
 )
 
 // TestIsValidIDType ensures the IsValidIDType function behaves as expected.
@@ -174,41 +174,30 @@ func TestRPCError(t *testing.T) {
 func TestRequestPreservesIntegerGrains(t *testing.T) {
 	const body = `{"method":"getpaymentquote","params":["","address",10000000000000001,1000]}`
 	var request btcjson.Request
-	if err := json.Unmarshal([]byte(body), &request); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal([]byte(body), &request))
 	cmd, err := btcjson.UnmarshalCmd(&request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := cmd.(*btcjson.GetPaymentQuoteCmd).Amount; got != 10000000000000001 {
-		t.Fatalf("decoded amount %d", got)
-	}
+	require.NoError(t, err)
+	require.IsType(t, &btcjson.GetPaymentQuoteCmd{}, cmd)
+	require.Equal(t, int64(10_000_000_000_000_001), cmd.(*btcjson.GetPaymentQuoteCmd).Amount)
 }
 
 func TestReviewedPaymentGrains(t *testing.T) {
-	const body = `{"method":"sendpayment","params":["","address",4503599627370497,1000,1,{"fee_limit":10000000000000001,"ancestors":[]}]}`
+	const body = `{"method":"sendpayment","params":["","address",9007199254740993,1000,1,` +
+		`{"fee_limit":10000000000000001,"ancestors":[]}]}`
 	var request btcjson.Request
-	if err := json.Unmarshal([]byte(body), &request); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal([]byte(body), &request))
 	cmd, err := btcjson.UnmarshalCmd(&request)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.IsType(t, &btcjson.SendPaymentCmd{}, cmd)
 	payment := cmd.(*btcjson.SendPaymentCmd)
-	if payment.Amount != 4503599627370497 || payment.Review.FeeLimit != 10000000000000001 {
-		t.Fatalf("decoded payment %+v", payment)
-	}
+	require.Equal(t, int64(9_007_199_254_740_993), payment.Amount)
+	require.Equal(t, int64(10_000_000_000_000_001), payment.Review.FeeLimit)
 }
 
 func TestPaymentReviewArguments(t *testing.T) {
 	usage, err := btcjson.MethodUsageText("sendpayment")
-	if err != nil || !strings.Contains(usage, `"fee_limit":n`) {
-		t.Fatalf("usage %q, error %v", usage, err)
-	}
+	require.NoError(t, err)
+	require.Contains(t, usage, `"fee_limit":n`)
 	_, err = btcjson.NewCmd("sendpayment", "default", "recipient", 10000, 1000, 1, "null")
-	if err == nil {
-		t.Fatal("accepted null payment review")
-	}
+	require.Error(t, err, "accepted null payment review")
 }
