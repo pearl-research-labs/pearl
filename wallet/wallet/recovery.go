@@ -34,6 +34,7 @@ type recoveryScan struct {
 	branches []*recoveryBranch
 	paths    map[string]recoveryPath
 	request  chain.FilterBlocksRequest
+	added    map[string]struct{} // scripts newly exposed by this batch
 }
 
 func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
@@ -89,6 +90,9 @@ func (scan *recoveryScan) expand(w *Wallet) error {
 				key := string(script)
 				scan.paths[key] = recoveryPath{b, index}
 				scan.request.Scripts[key] = struct{}{}
+				if scan.added != nil {
+					scan.added[key] = struct{}{}
+				}
 			}
 		}
 		return nil
@@ -132,20 +136,53 @@ type recoveredTx struct {
 // filterBatch performs all network reads outside the wallet's write
 // transaction. The scan is discarded on any failure and rebuilt on retry.
 func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
+	scan.added = make(map[string]struct{})
+	if len(blocks) == 0 {
+		return nil, nil
+	}
 	for {
-		found, err := scan.filterPass(w, client, blocks)
-		if err != nil {
-			return nil, err
-		}
-
-		// A later block can extend the window over another output of
-		// an earlier match. Revisit the batch before crediting it, so
-		// we also find any intervening spend. Each retry adds a watch.
+		var found []recoveredTx
 		retry := false
-		for _, match := range found {
-			if scan.watchOutputs(match.rec) {
+		remaining := blocks
+		for len(remaining) > 0 {
+			if w.ShuttingDown() {
+				return nil, ErrWalletShuttingDown
+			}
+			scan.request.Blocks = remaining
+			response, err := client.FilterBlocks(&scan.request)
+			if err != nil {
+				return nil, err
+			}
+			if response == nil {
+				break
+			}
+			meta := remaining[response.BatchIndex]
+			before := len(scan.added)
+			if err := scan.discover(w, response.Block); err != nil {
+				return nil, err
+			}
+			// A later discovery can expose a receipt in a block that had
+			// no matches at all. Replay in order, including intervening spends.
+			if len(scan.added) > before && meta.Height > blocks[0].Height {
 				retry = true
 			}
+			for _, tx := range response.Block.Transactions {
+				if !scan.request.Matches(tx) {
+					continue
+				}
+				rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, meta.Time)
+				if err != nil {
+					return nil, err
+				}
+				for index, out := range tx.TxOut {
+					if _, ok := scan.request.Scripts[string(out.PkScript)]; ok {
+						op := wire.OutPoint{Hash: rec.Hash, Index: uint32(index)}
+						scan.request.WatchedOutPoints[op] = out.PkScript
+					}
+				}
+				found = append(found, recoveredTx{rec, meta})
+			}
+			remaining = remaining[response.BatchIndex+1:]
 		}
 		if !retry {
 			return found, nil
@@ -153,53 +190,36 @@ func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks 
 	}
 }
 
-func (scan *recoveryScan) watchOutputs(rec *wtxmgr.TxRecord) bool {
-	added := false
-	for i, out := range rec.MsgTx.TxOut {
-		if _, ok := scan.request.Scripts[string(out.PkScript)]; !ok {
+// earlierReceipt checks only newly exposed scripts against already committed
+// filters. A match requires an ordered replay from before the first receipt,
+// since its spend may have happened before this batch as well.
+func (scan *recoveryScan) earlierReceipt(w *Wallet, client chain.Interface, birthday, through int32) (int32, error) {
+	if len(scan.added) == 0 {
+		return 0, nil
+	}
+	req := chain.FilterBlocksRequest{Scripts: scan.added}
+	for h := max(1, birthday); h <= through; h++ {
+		if w.ShuttingDown() {
+			return 0, ErrWalletShuttingDown
+		}
+		hash, err := client.GetBlockHash(int64(h))
+		if err != nil {
+			return 0, err
+		}
+		req.Blocks = append(req.Blocks, wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: h, Hash: *hash}})
+		if len(req.Blocks) < recoveryBatchSize && h < through {
 			continue
 		}
-		op := wire.OutPoint{Hash: rec.Hash, Index: uint32(i)}
-		if _, ok := scan.request.WatchedOutPoints[op]; !ok {
-			scan.request.WatchedOutPoints[op] = out.PkScript
-			added = true
-		}
-	}
-	return added
-}
-
-func (scan *recoveryScan) filterPass(w *Wallet, client chain.Interface, blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
-	var found []recoveredTx
-	for len(blocks) > 0 {
-		if w.ShuttingDown() {
-			return nil, ErrWalletShuttingDown
-		}
-		scan.request.Blocks = blocks
-		response, err := client.FilterBlocks(&scan.request)
+		match, err := client.FilterBlocks(&req)
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
-		if response == nil {
-			break
+		if match != nil {
+			return req.Blocks[match.BatchIndex].Height, nil
 		}
-		meta := blocks[response.BatchIndex]
-		if err := scan.discover(w, response.Block); err != nil {
-			return nil, err
-		}
-		for _, tx := range response.Block.Transactions {
-			if !scan.request.Matches(tx) {
-				continue
-			}
-			rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, meta.Time)
-			if err != nil {
-				return nil, err
-			}
-			scan.watchOutputs(rec)
-			found = append(found, recoveredTx{rec, meta})
-		}
-		blocks = blocks[response.BatchIndex+1:]
+		req.Blocks = req.Blocks[:0]
 	}
-	return found, nil
+	return 0, nil
 }
 
 func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrmgr.BlockStamp) error {
@@ -287,6 +307,10 @@ func (w *Wallet) recoverThrough(client chain.Interface, birthday int32, prev wad
 		if err != nil {
 			return err
 		}
+		earlier, err := scan.earlierReceipt(w, client, birthday, stamps[0].Height-1)
+		if err != nil {
+			return err
+		}
 		// A reorg while fetching filters invalidates the whole batch.
 		hash, err := client.GetBlockHash(int64(stamp.Height))
 		if err != nil {
@@ -294,6 +318,24 @@ func (w *Wallet) recoverThrough(client chain.Interface, birthday int32, prev wad
 		}
 		if *hash != stamp.Hash {
 			return fmt.Errorf("%w: recovery tip at height %d", wtxmgr.ErrBlockReplaced, stamp.Height)
+		}
+		if earlier != 0 {
+			target, err := canonicalStampAt(client, earlier-1)
+			if err != nil {
+				return err
+			}
+			recorded, err := w.recordedBlocks()
+			if err != nil {
+				return err
+			}
+			if err = w.rewindTo(client, w.Manager.SyncedTo(), target, recorded, best); err != nil {
+				return err
+			}
+			// Keep the expanded window. No newly derived count is durable
+			// until the corresponding history has also been processed.
+			prev = target
+			stamps, blocks = stamps[:0], blocks[:0]
+			continue
 		}
 		if err := scan.commit(w, found, stamps); err != nil {
 			return err

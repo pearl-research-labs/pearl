@@ -163,3 +163,37 @@ func TestRecoveryTracksSpendsBeforeLookaheadExpands(t *testing.T) {
 	require.EqualValues(t, 250_000, balance)
 	require.NotNil(t, txDetails(t, w, spend.TxHash()))
 }
+
+func TestRecoveryFindsOutOfOrderReceipts(t *testing.T) {
+	for _, distance := range []int32{1, recoveryBatchSize} {
+		w := testWallet(t)
+		w.recoveryWindow = 2
+		var payments [2]*wire.MsgTx
+		require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+			for i, index := range []uint32{2, 1} {
+				addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: index})
+				require.NoError(t, err)
+				payments[i] = recoveryTransaction(t, addr.Address())
+				payments[i].TxIn[0].PreviousOutPoint.Index = index
+			}
+			return nil
+		}))
+		start := w.SyncedTo()
+		first := start.Height + 1
+		c := &filterScriptChainClient{prev: start.Hash, tip: first + distance}
+		c.filter = func(_ int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+			for i, b := range req.Blocks {
+				for j, h := range []int32{first, c.tip} {
+					if b.Height == h && req.Matches(payments[j]) {
+						return &chain.FilterBlocksResponse{BatchIndex: uint32(i), Block: &wire.MsgBlock{Transactions: []*wire.MsgTx{payments[j]}}}, nil
+					}
+				}
+			}
+			return nil, nil
+		}
+		require.NoError(t, w.recovery(c, &waddrmgr.BlockStamp{Height: first}))
+		balance, err := w.CalculateAccountBalance(0, 1)
+		require.NoError(t, err)
+		require.EqualValues(t, 200_000, balance, "payments %d blocks apart", distance)
+	}
+}

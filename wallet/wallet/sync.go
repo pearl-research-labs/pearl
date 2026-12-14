@@ -173,13 +173,7 @@ func (w *Wallet) rollbackToChain(chainClient chainConn, detached *chain.BlockDis
 	// The address manager's hash history is overwritten with canonical
 	// hashes as blocks are connected, so a reorg the wallet never applied
 	// survives only in the transaction store.
-	var blocks []wtxmgr.Block
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		var err error
-		blocks, err = w.TxStore.Blocks(tx.ReadBucket(wtxmgrNamespaceKey))
-
-		return err
-	})
+	blocks, err := w.recordedBlocks()
 	if err != nil {
 		return fmt.Errorf("unable to read the wallet's recorded blocks: %w", err)
 	}
@@ -230,6 +224,20 @@ func (w *Wallet) rollbackToChain(chainClient chainConn, detached *chain.BlockDis
 		return nil
 	}
 
+	return w.rewindTo(chainClient, syncedTo, target, blocks, bestHeight)
+}
+
+func (w *Wallet) recordedBlocks() ([]wtxmgr.Block, error) {
+	var blocks []wtxmgr.Block
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		blocks, err = w.TxStore.Blocks(tx.ReadBucket(wtxmgrNamespaceKey))
+		return err
+	})
+	return blocks, err
+}
+
+func (w *Wallet) rewindTo(chainClient chainConn, syncedTo, target waddrmgr.BlockStamp, blocks []wtxmgr.Block, bestHeight int32) error {
 	// Repair can rewind below a reward that is still canonical. Replaying
 	// that reward must not discard its signed spenders. Resolve these hashes
 	// before opening the write transaction, only when a rewind is needed.
