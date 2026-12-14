@@ -181,7 +181,8 @@ func (s *NeutrinoClient) SyncProgress() (*SyncProgress, error) {
 		HeaderHeight: headerHeight, FilterHeaderHeight: filterHeight, BestPeerHeight: peers.BestHeight,
 		Connections: peers.Connections, RelayPeers: peers.RelayPeers, Incompatible: peers.Incompatible, Exclusive: peers.Exclusive,
 	}
-	if peers.Connections > 0 && headerHeight == filterHeight && s.CS.IsCurrent() {
+	// A matching version height can be advertised by a peer still catching up.
+	if peers.HeaderReply && peers.Connections > 0 && headerHeight == filterHeight && s.CS.IsCurrent() {
 		tip, err := s.CS.BestBlock()
 		if err != nil {
 			return nil, err

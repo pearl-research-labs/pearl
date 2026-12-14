@@ -125,6 +125,7 @@ type syncChainService struct {
 	*mockChainService
 
 	headerHeight, filterHeight, peerHeight, connections int32
+	headerReply                                         bool
 	current                                             bool
 	bestBlockErr, headerErr, filterErr                  error
 }
@@ -153,7 +154,7 @@ func (m *syncChainService) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHead
 func (m *syncChainService) BlockHeaderTipHeight() (int32, error)  { return m.headerHeight, m.headerErr }
 func (m *syncChainService) FilterHeaderTipHeight() (int32, error) { return m.filterHeight, m.filterErr }
 func (m *syncChainService) PeerStatus() neutrino.PeerStatus {
-	return neutrino.PeerStatus{Connections: m.connections, BestHeight: m.peerHeight}
+	return neutrino.PeerStatus{Connections: m.connections, BestHeight: m.peerHeight, HeaderReply: m.headerReply}
 }
 func (m *syncChainService) IsCurrent() bool { return m.current }
 
@@ -197,6 +198,18 @@ func TestNeutrinoClientChainQueries(t *testing.T) {
 		require.Equal(t, int32(9), header.Version)
 		_, err = nc.GetBlockHeader(&chainhash.Hash{10})
 		require.ErrorIs(t, err, errNotImplemented)
+	})
+
+	t.Run("cached height waits for the first header reply", func(t *testing.T) {
+		cs := &syncChainService{headerHeight: 9, filterHeight: 9, peerHeight: 9, connections: 1, current: true}
+		client := newClient(cs)
+		p, err := client.SyncProgress()
+		require.NoError(t, err)
+		require.False(t, p.Current)
+		cs.headerReply = true
+		p, err = client.SyncProgress()
+		require.NoError(t, err)
+		require.True(t, p.Current)
 	})
 
 	t.Run("errors", func(t *testing.T) {

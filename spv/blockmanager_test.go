@@ -1492,3 +1492,18 @@ func TestHeaderUpdatesOtherAnnouncingPeers(t *testing.T) {
 	require.Equal(t, int32(3), relay.LastBlock())
 	require.Less(t, other.LastBlock(), int32(3))
 }
+
+func TestEmptyHeadersAtCachedTip(t *testing.T) {
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	p, err := peer.NewOutboundPeer(&peer.Config{}, "source:123")
+	require.NoError(t, err)
+	sp := &ServerPeer{Peer: p}
+	require.False(t, sp.headerReply.Load())
+	handleHeaders(t, bm, sp, nil)
+	require.True(t, sp.headerReply.Load())
+	// The peer now has a shorter chain than it previously advertised.
+	sp.UpdateLastBlockHeight(bm.headerList.Back().Height + 1)
+	bm.handleHeadersMsg(&headersMsg{headers: &wire.MsgHeaders{}, peer: sp})
+	require.True(t, peerDisconnected(sp.Peer))
+}

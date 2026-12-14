@@ -2328,6 +2328,9 @@ func (b *blockManager) handleInvMsg(imsg *invMsg) {
 		height, err := b.cfg.BlockHeaders.HeightFromHash(&invVects[lastBlock].Hash)
 		if err == nil {
 			imsg.peer.UpdateLastBlockHeight(int32(height))
+			if tip := b.headerList.Back(); tip != nil && tip.Height == int32(height) {
+				imsg.peer.headerReply.Store(true)
+			}
 		}
 	}
 
@@ -2399,8 +2402,18 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 	msg := hmsg.headers
 	numHeaders := len(msg.Headers)
 
-	// Nothing to do for an empty headers message.
+	// An empty response at the cached tip completes the initial header
+	// exchange. If a higher-work reorg shortened a peer's chain, its old
+	// high-water mark cannot go down. Reconnect for a fresh version height
+	// instead of ignoring future inventory while waiting for a nonexistent block.
 	if numHeaders == 0 {
+		if tip := b.headerList.Back(); tip != nil {
+			if hmsg.peer.LastBlock() > tip.Height {
+				hmsg.peer.Disconnect()
+				return
+			}
+			hmsg.peer.headerReply.Store(true)
+		}
 		return
 	}
 
@@ -2760,6 +2773,7 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 
 	if tipMoved {
 		hmsg.peer.UpdateLastBlockHeight(finalHeight)
+		hmsg.peer.headerReply.Store(true)
 		// Only one peer supplies the headers for duplicate announcements.
 		// Don't block the header loop on a peer handler queuing new peers.
 		if update := b.cfg.updatePeerHeights; update != nil {

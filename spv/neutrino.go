@@ -165,6 +165,7 @@ type ServerPeer struct {
 	// The following variables must only be used atomically
 	feeFilter     int64
 	relayDisabled atomic.Bool
+	headerReply   atomic.Bool // this connection has supplied or acknowledged headers
 
 	*peer.Peer
 
@@ -1299,6 +1300,7 @@ func (s *ChainService) handleUpdatePeerHeights(state *peerState, umsg updatePeer
 		// height.
 		if *latestBlkHash == *umsg.newHash {
 			sp.UpdateLastBlockHeight(umsg.newHeight)
+			sp.headerReply.Store(true)
 		}
 	})
 }
@@ -1788,7 +1790,7 @@ var _ net.Addr = (*onionAddr)(nil)
 type PeerStatus struct {
 	Exclusive                           bool
 	Connections, RelayPeers, BestHeight int32
-	Incompatible                        bool
+	Incompatible, HeaderReply           bool
 }
 
 func (s *ChainService) PeerStatus() PeerStatus {
@@ -1800,10 +1802,13 @@ func (s *ChainService) PeerStatus() PeerStatus {
 		status.Connections++
 		height := peer.LastBlock()
 		if height > status.BestHeight {
-			status.BestHeight, status.RelayPeers = height, 0
+			status.BestHeight, status.RelayPeers, status.HeaderReply = height, 0, false
 		}
-		if height == status.BestHeight && !peer.relayDisabled.Load() {
-			status.RelayPeers++
+		if height == status.BestHeight {
+			status.HeaderReply = status.HeaderReply || peer.headerReply.Load()
+			if !peer.relayDisabled.Load() {
+				status.RelayPeers++
+			}
 		}
 	}
 	status.Incompatible = status.Connections == 0 && s.incompatible.Load()
