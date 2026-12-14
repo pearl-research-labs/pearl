@@ -150,7 +150,7 @@ class _GroupedFusedGemm:
         in_bounds = Boolean((tile_row + 1) * LTILE_ROWS <= group.valid_rows) & Boolean(
             (tile_column + 1) * self.ltile_cols <= self.problem_n
         )
-        return in_bounds, _HitGroup(group.index, group.row0, group.rows)
+        return in_bounds, _HitGroup(group.index, group.rows)
 
     @cute.jit
     def mine(
@@ -169,10 +169,6 @@ class _GroupedFusedGemm:
         record: cute.Tensor,
         lock: cute.Tensor,
         hash_b: cute.Tensor,
-        codes_src: cute.Tensor | None,
-        scales_src: cute.Tensor | None,
-        codes_dst: cute.Tensor | None,
-        scales_dst: cute.Tensor | None,
         n: Int32,
         layer_id: Int32,
         record_hits: Int32,
@@ -180,7 +176,8 @@ class _GroupedFusedGemm:
         stream: cuda_driver.CUstream,
     ):
         """Launch over ``grouped_mixed_gemm``'s operands (see
-        ``GroupedGemmSm100.mine`` for each argument)."""
+        ``GroupedGemmSm100.mine`` for each argument); grouped hits publish
+        payload-less."""
         self.__call__(
             a,
             b,
@@ -194,10 +191,10 @@ class _GroupedFusedGemm:
             record,
             lock,
             hash_b,
-            codes_src,
-            scales_src,
-            codes_dst,
-            scales_dst,
+            None,
+            None,
+            None,
+            None,
             layer_id,
             record_hits,
             max_active_clusters,

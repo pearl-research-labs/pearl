@@ -68,12 +68,10 @@ def _quad_transpose(x, quad_lane):
 
 class _HitGroup(NamedTuple):
     """The expert of a grouped (MoE) hit: the record's ``M`` is its block's
-    ``rows``, ``GROUP_ID`` its ``index``, and its payload the plane rows
-    ``[row0, row0 + rows)`` -- a segmented launch's segment rows, its key the
-    record's ``HASH_A``."""
+    ``rows`` (a segmented launch's segment rows, its key the record's
+    ``HASH_A``) and ``GROUP_ID`` its ``index``. Grouped hits carry no payload."""
 
     index: Int32
-    row0: Int32
     rows: Int32
 
 
@@ -84,7 +82,7 @@ class _HitPublishMixin:
     (tile_row, tile_column) decode differs per kernel, so callers decode
     lane-locally and hand the coordinates in. Requires the host attributes
     ``problem_m/n/k`` (``problem_n/k`` for grouped hits), ``ltile_rows/ltile_cols``,
-    ``snapshot_payload``, and (dense hits) the payload byte counts.
+    and (dense hits) ``snapshot_payload`` and the payload byte counts.
     """
 
     @cute.jit
@@ -115,10 +113,9 @@ class _HitPublishMixin:
         num_u32: Int32,
         lane: Int32,
     ):
-        """``_hit_warp_copy`` of one group's rows of a plane.
+        """``_hit_warp_copy`` of ``num_u32`` words of a plane.
 
-        The rows start at u32 offset ``src_off_u32`` (64-bit: a group deep
-        into a large plane lies past 2^31 bytes) and span ``num_u32`` words
+        The words start at u32 offset ``src_off_u32`` (64-bit) and span ``num_u32`` words
         (32-bit: bounded by the destination's capacity), both whole 16-byte
         vectors (k is a multiple of 64).
         """
@@ -137,47 +134,6 @@ class _HitPublishMixin:
                 dst_vec[base + u * cute.arch.WARP_SIZE] = staged[u]
         for tail in cutlass.range(full_iters * stride + lane, num_vecs, cute.arch.WARP_SIZE):
             dst_vec[tail] = src_vec[vec_off + Int64(tail)]
-
-    @cute.jit
-    def _snapshot_group_payload(
-        self,
-        group: _HitGroup,
-        k: Int32,
-        mCodesSrc: cute.Tensor,
-        mScalesSrc: cute.Tensor,
-        mCodesDst: cute.Tensor,
-        mScalesDst: cute.Tensor,
-        lane: Int32,
-    ):
-        """Copy the group's rows of both planes when they fit the signal.
-
-        Returns the ``(codes, scales)`` byte counts, zero when skipped (the
-        winning group is not known at launch, so capacity is decided here).
-        64-bit throughout: a group's byte offset into a large plane and a hot
-        group's byte count can exceed 2^31, and the signal admits byte counts
-        up to 2^32 - 1, which a signed 32-bit narrowing would turn negative.
-        Only the word counts are narrowed, after the capacity check bounds
-        them below 2^30.
-        """
-        k64 = Int64(k)
-        row0 = Int64(group.row0)
-        codes_bytes64 = Int64(group.rows) * k64
-        scales_bytes64 = Int64(group.rows) * (k64 // 4)  # (k / 8) bf16 per row
-        codes_bytes = Int64(0)
-        scales_bytes = Int64(0)
-        fits = Boolean(codes_bytes64 <= Int64(cute.size(mCodesDst)) * 4) & Boolean(
-            scales_bytes64 <= Int64(cute.size(mScalesDst)) * 4
-        )
-        if fits:
-            codes_bytes = codes_bytes64
-            scales_bytes = scales_bytes64
-            self._hit_warp_copy_rows(
-                mCodesDst, mCodesSrc, (row0 * k64) // 4, Int32(codes_bytes64 // 4), lane
-            )
-            self._hit_warp_copy_rows(
-                mScalesDst, mScalesSrc, (row0 * (k64 // 4)) // 4, Int32(scales_bytes64 // 4), lane
-            )
-        return codes_bytes, scales_bytes
 
     @cute.jit
     def _publish_hit(
@@ -203,17 +159,16 @@ class _HitPublishMixin:
 
         Protocol (``pow/_hit_signal.py``): ballot the PUBLISHABLE (in-bounds)
         hits -> the leader (first such lane) claims the persistent first-wins
-        latch it never releases -> warp-cooperative payload snapshot ->
+        latch it never releases -> warp-cooperative payload snapshot (dense) ->
         record fields + magic -> system fence -> doorbell LAST. Out-of-bounds
         hits are excluded BEFORE leader election: an edge-tile lane must not
         win the ballot and mask a publishable hit in the same warp.
 
         ``tile_row``/``tile_column``/``in_bounds`` are the caller's lane-local
         decode; the leader's values are the published ones. ``group``
-        publishes with group semantics: ``M`` is the group's rows, ``GROUP_ID``
-        its index and the payload its rows of the planes; dense callers omit it
-        and record ``GROUP_ID`` 0. A segmented
-        caller passes lane-local attribution and no payload: only the elected
+        publishes with group semantics and no payload: ``M`` is the group's rows
+        and ``GROUP_ID`` its index; dense callers omit it and record ``GROUP_ID``
+        0. A segmented caller passes lane-local attribution: only the elected
         leader's values are published.
         """
         lane = cute.arch.lane_idx()
@@ -249,20 +204,9 @@ class _HitPublishMixin:
                 else:
                     record_m = group.rows.to(Uint32)
                     group_id = group.index.to(Uint32)
+                    # Grouped hits publish payload-less.
                     codes_bytes = Uint32(0)
                     scales_bytes = Uint32(0)
-                    if const_expr(self.snapshot_payload):
-                        codes64, scales64 = self._snapshot_group_payload(
-                            group,
-                            self.problem_k,
-                            mCodesSrc,
-                            mScalesSrc,
-                            mCodesDst,
-                            mScalesDst,
-                            lane,
-                        )
-                        codes_bytes = codes64.to(Uint32)
-                        scales_bytes = scales64.to(Uint32)
                 # Every lane fences its own payload stores to system scope,
                 # then the warp syncs, so the leader's publication below
                 # cannot pass them.

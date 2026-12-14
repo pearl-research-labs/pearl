@@ -9,8 +9,8 @@ the folded lottery messages and their keyed BLAKE3 digests. Gates: ``C''``
 against a host FP8-upcast peel/unscale reference to tolerance, the first
 winner (expert, expert-local tile) against a host enumeration of the
 expert-local lottery (tiles restart at each expert's row 0, one jackpot key
-per launch), the expert tag and expert-rows payload of a published hit, and
-tiles past ``m_valid`` or partial tiles never publishing.
+per launch), the expert tag of a published (payload-less) hit, and tiles
+past ``m_valid`` or partial tiles never publishing.
 """
 
 import dataclasses
@@ -22,20 +22,17 @@ from pathlib import Path
 import pytest
 import torch
 
-from pearl_gemm import GroupedMixedGemmConfig, HitSignal, HitSignalConfig, grouped_mixed_gemm
+from pearl_gemm import GroupedMixedGemmConfig, HitSignal, grouped_mixed_gemm
 from pearl_gemm._utils._arch import Arch, arch_of
 from pearl_gemm.grouped_fp8_gemm import (
     SMALL_TILE_MAX_TOKENS_PER_GROUP,
     WIDE_TILE_MIN_TOKENS_PER_GROUP,
 )
-from pearl_gemm.protocol_constants import R
 from tests.helpers.grouped_mixed import (
     LTILE_ROWS,
     SM100_TILES,
     expert_blocks,
-    group_indptr,
     hit_coords,
-    int_fp8,
     lottery_hashes,
     make_inputs,
     reference_acc,
@@ -144,10 +141,8 @@ def _run(
     config: GroupedMixedGemmConfig | None = None,
     record_hits: bool = True,
     layer_id: int = 0,
-    payload: bool = True,
 ):
-    """Launch grouped_mixed_gemm; ``payload=False`` withholds the committed
-    planes (payload-less records)."""
+    """Launch grouped_mixed_gemm."""
     config = _config(config)
     cum_m, _ = inputs["a_prime"].shape
     n = inputs["b_prime"].shape[1]
@@ -161,8 +156,6 @@ def _run(
     if hit_signal.doorbell():
         hit_signal.reset_hit()
     override = {"threshold": thr, "out": out}
-    if not payload:
-        override |= dict.fromkeys(("a_codes", "a_scales"))
     grouped_mixed_gemm(
         *_operands(inputs, **override),
         config=config,
@@ -275,9 +268,8 @@ def test_malformed_m_valid_is_clamped_in_kernel():
     assert hit_coords(hit_signal3) is None
 
 
-def test_hit_record_names_the_expert_and_carries_its_rows():
-    """A win tags the expert, reports its block row count, and snapshots the
-    expert's rows of the permuted planes."""
+def test_hit_record_names_the_expert_payload_less():
+    """A win tags the expert and reports its block row count, with no payload."""
     counts, n, k = _CASES["4x128-ragged"]
     inputs = make_inputs(counts, n, k, seed=19)
     pow_key = bytes(inputs["pow_key"].cpu().numpy())
@@ -292,113 +284,25 @@ def test_hit_record_names_the_expert_and_carries_its_rows():
     assert (hit.m, hit.n, hit.k) == (e - s, n, k)
     assert (hit.ltile_rows, hit.ltile_cols) == (LTILE_ROWS, 128)
     assert hit.layer_id == 7
-    assert hit.codes is not None and hit.scales is not None
-    assert torch.equal(hit.codes.reshape(e - s, k), inputs["a_codes"][s:e].cpu())
-    assert torch.equal(
-        hit.scales.view(torch.uint16).reshape(e - s, k // 8),
-        inputs["a_scales"][s:e].cpu().view(torch.uint16),
-    )
+    assert hit.codes is None and hit.scales is None
     assert hit.commitment_hash_A == pow_key
     assert hit.target == only_winner.to_bytes(32, "little")
 
 
-def test_undersized_signal_publishes_payloadless():
+def test_payload_planes_are_rejected():
+    """Grouped hits publish payload-less records: ``a_codes`` / ``a_scales`` must be None."""
     counts, n, k = _CASES["4x128-even"]
     inputs = make_inputs(counts, n, k, seed=23)
-    inputs["hit_signal"] = HitSignal(HitSignalConfig(max_m=1, max_k=64))
-    _, signal = _run(inputs, threshold=_EASY_THRESHOLD)
-    hit = signal.read_hit()
-    assert hit is not None and hit.valid
-    assert hit.codes is None and hit.scales is None
-    assert hit.m == 128 and hit.k == k
-
-
-def test_payload_of_an_expert_past_two_gib_is_snapshotted():
-    """An expert whose rows start past 2^31 bytes of the plane snapshots the
-    right rows (the payload offset arithmetic is 64-bit)."""
-    k, n = 16384, 128
-    counts = [131072, 4]  # expert 1's codes start at byte 2^31
-    if torch.cuda.mem_get_info()[0] < 6 * 2**30:
-        pytest.skip("needs ~5 GiB of free device memory for the 2 GiB planes")
-    cum_m = sum(counts)
-    inputs = make_inputs([4, 4], n, k, seed=31)
-    torch.manual_seed(31)
-    a_prime = torch.zeros(cum_m, k, dtype=torch.float8_e4m3fn, device="cuda")
-    a_codes = torch.empty(cum_m, k, dtype=torch.int8, device="cuda")
-    a_scales = torch.empty(cum_m, k // 8, dtype=torch.bfloat16, device="cuda")
-    a_prime[-4:] = int_fp8(4, k)
-    a_codes[-4:] = torch.randint(-127, 128, (4, k), dtype=torch.int8, device="cuda")
-    a_scales[-4:] = torch.rand(4, k // 8, dtype=torch.bfloat16, device="cuda")
-    inputs.update(
-        a_prime=a_prime,
-        a_codes=a_codes,
-        a_scales=a_scales,
-        a_peel=torch.zeros(cum_m, 2 * R, dtype=torch.bfloat16, device="cuda"),
-        alpha_a=torch.ones(cum_m, dtype=torch.bfloat16, device="cuda"),
-        m_indptr=group_indptr(counts).cuda(),
-        m_valid=torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
-        hit_signal=HitSignal(HitSignalConfig(max_m=4, max_k=k)),
-    )
-    _, signal = _run(inputs, threshold=_EASY_THRESHOLD)
-    hit = signal.read_hit()
-    assert hit is not None and hit.valid
-    assert (hit.group_id, hit.m, hit.k) == (1, 4, k)
-    assert hit.codes is not None and hit.scales is not None
-    assert torch.equal(hit.codes.reshape(4, k), a_codes[-4:].cpu())
-    assert torch.equal(
-        hit.scales.view(torch.uint16).reshape(4, k // 8), a_scales[-4:].cpu().view(torch.uint16)
-    )
-
-
-def test_payload_of_exactly_two_gib_is_snapshotted_whole():
-    """An expert whose code payload is 2^31 bytes -- inside the signal's
-    ``uint32`` byte budget -- must be copied whole. A signed 32-bit byte count
-    would be negative, copy nothing, and still publish a record declaring the
-    full snapshot, so the host would read stale staging as the expert's rows."""
-    k, n = 16384, 128
-    m = 131072  # one expert: m * k == 2^31 code bytes, m * k / 4 scale bytes
-    if torch.cuda.mem_get_info()[0] < 12 * 2**30:
-        pytest.skip("needs ~8 GiB of free device memory for the 2 GiB planes and signal")
-    if _TILE_KW["tile_n"] != 128:
-        pytest.skip("one tile shape suffices for the host/kernel size arithmetic")
-    inputs = make_inputs([4], n, k, seed=37)
-    # Row- and column-dependent byte patterns (no 2 GiB int32 temporaries).
-    rows = torch.arange(m, device="cuda", dtype=torch.int32)
-    a_codes = torch.empty(m, k, dtype=torch.int8, device="cuda")
-    torch.add(
-        (rows % 251).to(torch.int8).view(m, 1),
-        (torch.arange(k, device="cuda", dtype=torch.int32) % 241).to(torch.int8).view(1, k),
-        out=a_codes,
-    )
-    a_scales = torch.empty(m, k // 8, dtype=torch.bfloat16, device="cuda")
-    torch.add(
-        (rows % 251).to(torch.int16).view(m, 1),
-        (torch.arange(k // 8, device="cuda", dtype=torch.int32) % 239).to(torch.int16).view(1, -1),
-        out=a_scales.view(torch.int16),
-    )
-    inputs.update(
-        a_prime=torch.zeros(m, k, dtype=torch.float8_e4m3fn, device="cuda"),
-        a_codes=a_codes,
-        a_scales=a_scales,
-        a_peel=torch.zeros(m, 2 * R, dtype=torch.bfloat16, device="cuda"),
-        alpha_a=torch.ones(m, dtype=torch.bfloat16, device="cuda"),
-        m_indptr=group_indptr([m]).cuda(),
-        m_valid=torch.tensor([4], dtype=torch.int32, device="cuda"),
-        hit_signal=HitSignal(HitSignalConfig(max_m=m, max_k=k)),
-    )
-    _, signal = _run(inputs, threshold=_EASY_THRESHOLD)
-    hit = signal.read_hit()
-    assert hit is not None and hit.valid
-    assert (hit.group_id, hit.m, hit.k) == (0, m, k)
-    assert hit.codes is not None and hit.scales is not None
-    assert hit.codes.shape == (m, k) and hit.scales.shape == (m, k // 8)
-    # Spot-check rows across the whole plane, the last one included: a
-    # truncated (or skipped) copy leaves them as stale staging.
-    for row in (0, 1, m // 2, m - 2, m - 1):
-        assert torch.equal(hit.codes[row], a_codes[row].cpu()), f"codes row {row}"
-        assert torch.equal(
-            hit.scales[row].view(torch.int16), a_scales[row].cpu().view(torch.int16)
-        ), f"scales row {row}"
+    out = torch.empty(inputs["a_prime"].shape[0], n, dtype=torch.bfloat16, device="cuda")
+    a_codes = torch.zeros(out.shape[0], k, dtype=torch.int8, device="cuda")
+    a_scales = torch.zeros(out.shape[0], k // 8, dtype=torch.bfloat16, device="cuda")
+    for planes in (
+        {"a_codes": a_codes},
+        {"a_scales": a_scales},
+        {"a_codes": a_codes, "a_scales": a_scales},
+    ):
+        with pytest.raises(ValueError, match="payload-less"):
+            grouped_mixed_gemm(*_operands(inputs, out=out, **planes), config=_config())
 
 
 @pytest.mark.parametrize("n", [128, 384])
@@ -450,25 +354,6 @@ def _assert_same_hit(expected: dict, got: dict) -> None:
             assert torch.equal(value, got[name]), f"hit field {name} differs"
         else:
             assert value == got[name], f"hit field {name} differs: {value!r} != {got[name]!r}"
-
-
-def test_payload_less_variant_publishes_the_same_record_without_planes():
-    """Withholding ``a_codes`` / ``a_scales`` selects the variant that carries
-    no copy: same winner, same expert tag and coordinates, zero payload bytes."""
-    counts, n, k = _CASES["4x128-ragged"]
-    inputs = make_inputs(counts, n, k, seed=17)
-    only_winner = min(lottery_hashes(inputs, reference_acc(inputs), default_config(k)).values())
-    _, signal = _run(inputs, threshold=only_winner)
-    with_payload = _hit_fields(signal)
-    assert with_payload["codes"] is not None
-    _, signal = _run(inputs, threshold=only_winner, payload=False)
-    without = _hit_fields(signal)
-    assert without["codes"] is None and without["scales"] is None
-    for name in ("group_id", "tile_row", "tile_column", "m", "n", "k", "commitment_hash_A"):
-        assert with_payload[name] == without[name], name
-    with pytest.raises(ValueError, match="both present"):
-        out = torch.empty(inputs["a_prime"].shape[0], n, dtype=torch.bfloat16, device="cuda")
-        grouped_mixed_gemm(*_operands(inputs, out=out, a_scales=None), config=_config())
 
 
 @pytest.mark.parametrize("record_hits", [True, False], ids=["publish", "no_publish"])
@@ -700,9 +585,9 @@ def test_rejects_tile_schedules_past_the_int32_scheduler():
 
 
 def test_written_signal_buffers_cannot_alias_an_input():
-    """The kernel writes the signal's record and claim latch as well as its
-    payload regions: an input carved from any of them (whatever its dtype or
-    offset) is rejected before launch, while read/read sharing stays legal."""
+    """The kernel writes the signal's record and claim latch: an input carved
+    from either (whatever its dtype or offset) is rejected before launch, while
+    read/read sharing stays legal."""
     inputs = make_inputs([4], 128, 512, seed=53)
     signal = inputs["hit_signal"]
     record_as_bytes = signal.record_device_view.view(torch.uint8)
@@ -710,7 +595,6 @@ def test_written_signal_buffers_cannot_alias_an_input():
         ("hit_signal.record", "commitment_hash_b", record_as_bytes[:32]),  # other dtype
         ("hit_signal.record", "pow_key", record_as_bytes[16:48]),  # offset, partial
         ("hit_signal.lock", "m_valid", signal.lock),  # one group: the latch's exact shape
-        ("hit_signal.codes_payload", "threshold", signal.codes_payload.view(torch.uint8)[:32]),
     ]
     for written, name, alias in aliases:
         with pytest.raises(ValueError, match=f"{written} is written and must not overlap {name}"):
@@ -784,8 +668,7 @@ def test_unaligned_experts_partial_tiles_never_publish():
     assert hit_coords(hit_signal) == (group, tile_row, tile_col)
     hit = hit_signal.read_hit()
     assert hit.m == counts[group]
-    s, e = inputs["m_indptr"][group].item(), inputs["m_indptr"][group + 1].item()
-    assert torch.equal(hit.codes.reshape(e - s, k), inputs["a_codes"][s:e].cpu())
+    assert hit.codes is None
 
 
 _SM100_ONLY = pytest.mark.skipif(

@@ -70,7 +70,6 @@ from ..mixed_gemm._lottery import (
     SUPPORTED_LTILE_ROWS,
 )
 from ..pow import HIT_PAYLOAD_K_ALIGN, HitSignal
-from ..protocol_constants import BLOCK_SCALE_GROUP
 from ._kernel import _GroupedFusedGemmSm90, _GroupedFusedGemmSm120
 
 _SUPPORTED_ARCHS = (Arch.SM90, Arch.SM100, Arch.SM120)
@@ -303,7 +302,6 @@ def _u32_fake():
 class _Variant:
     """Every compile-time switch of one mining kernel (the compile cache key)."""
 
-    snapshot_payload: bool
     ltile_rows: int
     ltile_cols: int
     mma_sm: int
@@ -331,7 +329,6 @@ class _Variant:
 
 def _make_kernel(arch: Arch, v: _Variant):
     lottery_flags = {
-        "snapshot_payload": v.snapshot_payload,
         "ltile_rows": v.ltile_rows,
         "ltile_cols": v.ltile_cols,
     }
@@ -372,7 +369,6 @@ def _compile_variant(capability: tuple, v: _Variant):
     key_fake, thr_fake, hash_b_fake = _u32_fake(), _u32_fake(), _u32_fake()
     record_fake = _u32_fake()
     lock_fake = make_fake_tensor(cutlass.Int32, (_sym(),), leading_dim=0, divisibility=4)
-    payload_fakes = tuple(_u32_fake() if v.snapshot_payload else None for _ in range(4))
     return cute.compile(
         kernel.mine,
         a_fake,
@@ -389,7 +385,6 @@ def _compile_variant(capability: tuple, v: _Variant):
         record_fake,
         lock_fake,
         hash_b_fake,
-        *payload_fakes,
         Int32(0),  # n
         Int32(0),  # layer_id
         Int32(0),  # record_hits
@@ -500,31 +495,10 @@ def _require_output_operands(
         require_tensor(name, tensor, dtype=dtype, shape=shape, device=device, alignment=alignment)
 
 
-def _resolve_payload_planes(
-    a_codes: torch.Tensor | None,
-    a_scales: torch.Tensor | None,
-    cum_m: int,
-    k: int,
-    device: torch.device,
-) -> bool:
-    """Select and validate the payload (both planes) or payload-less (both
-    ``None``) variant; a mixture is a caller bug and raises."""
-    if (a_codes is None) != (a_scales is None):
-        raise ValueError("a_codes and a_scales must be both present (payload) or both None")
-    if a_codes is None:
-        return False
-    require_tensor(
-        "a_codes", a_codes, dtype=torch.int8, shape=(cum_m, k), device=device, alignment=16
-    )
-    require_tensor(
-        "a_scales",
-        a_scales,
-        dtype=torch.bfloat16,
-        shape=(cum_m, k // BLOCK_SCALE_GROUP),
-        device=device,
-        alignment=16,
-    )
-    return True
+def _require_no_payload(a_codes: torch.Tensor | None, a_scales: torch.Tensor | None) -> None:
+    """Grouped hits publish payload-less records: both planes must be ``None``."""
+    if a_codes is not None or a_scales is not None:
+        raise ValueError("grouped hits publish payload-less records: pass a_codes/a_scales as None")
 
 
 def _require_fused_kernel_config(arch: Arch, config: GroupedMixedGemmConfig) -> None:
@@ -543,14 +517,10 @@ def _require_fused_kernel_config(arch: Arch, config: GroupedMixedGemmConfig) -> 
         )
 
 
-def _validate_segments(
-    segments: torch.Tensor, num_groups: int, arch: Arch, snapshot_payload: bool, device
-) -> None:
+def _validate_segments(segments: torch.Tensor, num_groups: int, arch: Arch, device) -> None:
     """The segmented lottery's preconditions (see ``grouped_mixed_gemm``)."""
     if arch is not Arch.SM100:
         raise ValueError("segments are implemented on SM100 only")
-    if snapshot_payload:
-        raise ValueError("segments publish payload-less records: pass a_codes/a_scales as None")
     require_tensor("segments", segments, dtype=torch.int32, device=device, alignment=4)
     words = segments.numel() - num_groups - 1
     if segments.dim() != 1 or words < 0 or words % SEGMENT_WORDS:
@@ -600,7 +570,7 @@ def grouped_mixed_gemm(
     """Launch the MoE mining grouped GEMM into caller-owned outputs.
 
     Operands. A-side tensors (``a_prime`` ``(cum_m, k)`` e4m3, ``a_peel``,
-    ``alpha_a``, ``a_codes``, ``a_scales``) are permuted so expert ``e`` owns rows
+    ``alpha_a``) are permuted so expert ``e`` owns rows
     ``[m_indptr[e], m_indptr[e + 1])`` in ascending token order; B-side tensors
     (``b_prime`` ``(num_groups, n, k)`` e4m3, ``b_peel``, ``inv_alpha_b``) are
     stacked per expert. ``m_valid`` ``(num_groups,)`` int32 is each expert's real
@@ -610,13 +580,12 @@ def grouped_mixed_gemm(
 
     Variants (SM100 unless noted; each a compile variant):
 
-    - ``a_codes`` / ``a_scales``: a hit record carries the expert's rows as payload
-      when they fit; both ``None`` publishes payload-less records.
+    - ``a_codes`` / ``a_scales``: must be ``None``; hit records are payload-less.
     - ``swiglu``: ``out`` is the bf16 ``(cum_m, n / 2)`` silu(gate) * up of
       gate/up-interleaved B rows (:func:`interleave_gate_up`); with
       ``swiglu_scales`` ``(cum_m, n / 256)`` f32 it is quantized to e4m3 in 1x128
       groups (``tile_n == 256``).
-    - ``segments`` (payload-less; int32 table laid out as in
+    - ``segments`` (int32 table laid out as in
       ``GroupedGemmSm100.mine``): independently
       committed A segments per group, each with its own jackpot key, lottery
       lattice and credited rows; starts are multiples of ``ltile_rows`` within
@@ -642,7 +611,8 @@ def grouped_mixed_gemm(
       ``route`` or ``x_scale``): the in-launch peel's rows are source rows
       ``peel_order[s]`` for ``s < peel_indptr[-1] <= len(peel_order)``.
     - ``active_experts`` (``const_blocks`` or ``route`` with ``store_rows``, at
-      most 32 groups): only groups with routed rows are mined.
+      most 32 groups): only groups with routed rows are mined. ``store_rows``,
+      ``const_blocks`` and ``route`` each need it.
     - ``route`` (a :class:`GemmRoute`, with ``launch_flags`` of at least
       ``ROUTE_FLAG_WORDS`` words; indexed-A segmented ``store_rows``, at most 32
       groups): the launch routes its rows itself and writes ``a_rows``,
@@ -689,7 +659,6 @@ def grouped_mixed_gemm(
         out=out,
         segments=segments,
         store_rows=store_rows,
-        a_codes=a_codes,
         peel_zero_head=peel_zero_head,
     )
     reduce_combine = _require_combine(
@@ -750,9 +719,9 @@ def grouped_mixed_gemm(
     ):
         require_tensor(name, tensor, dtype=torch.uint8, shape=(32,), device=device, alignment=16)
     _validate_indptr(m_indptr, num_groups, device)
-    snapshot_payload = _resolve_payload_planes(a_codes, a_scales, cum_m, k, device)
+    _require_no_payload(a_codes, a_scales)
     if segments is not None:
-        _validate_segments(segments, num_groups, arch, snapshot_payload, device)
+        _validate_segments(segments, num_groups, arch, device)
     # Values are the kernel's to clamp into the group's block (see
     # ``_validate_indptr``); no host read.
     require_tensor(
@@ -770,8 +739,6 @@ def grouped_mixed_gemm(
         ("down_flags", down_flags),
         ("hit_signal.record", hit_signal.record_device_view),
         ("hit_signal.lock", hit_signal.lock),
-        ("hit_signal.codes_payload", hit_signal.codes_payload),
-        ("hit_signal.scales_payload", hit_signal.scales_payload),
     ]
     read = [
         ("a_prime", a_prime),
@@ -783,8 +750,6 @@ def grouped_mixed_gemm(
         ("threshold", threshold),
         ("m_indptr", m_indptr),
         ("m_valid", m_valid),
-        ("a_codes", a_codes),
-        ("a_scales", a_scales),
         ("commitment_hash_b", commitment_hash_b),
         ("combine_tokens", combine_tokens),
         ("f2", f2),
@@ -802,19 +767,6 @@ def grouped_mixed_gemm(
         read += [("route.pad_key", route.pad_key), ("route.down_key", route.down_key)]
     require_disjoint_writes(written, read)
 
-    # With the planes present the snapshot is decided per hit at run time
-    # (the winning group's rows must fit the signal); without them the
-    # variant carries no copy and records publish payload-less.
-    payload_views = (
-        (
-            a_codes.view(torch.uint32).reshape(-1),
-            a_scales.view(torch.uint32).reshape(-1),
-            hit_signal.codes_payload.view(torch.uint32),
-            hit_signal.scales_payload.view(torch.uint32),
-        )
-        if snapshot_payload
-        else (None, None, None, None)
-    )
     # An SM90 256-row tile is one CTA, not a CTA pair.
     max_active_clusters = get_max_active_clusters(
         1 if arch is Arch.SM90 else config.mma_sm * cluster_n
@@ -828,7 +780,6 @@ def grouped_mixed_gemm(
             x_scale if peel_order is None else peel_order,
         )
     variant = _Variant(
-        snapshot_payload=snapshot_payload,
         ltile_rows=config.ltile_rows,
         ltile_cols=config.ltile_cols,
         mma_sm=config.mma_sm,
@@ -869,7 +820,6 @@ def grouped_mixed_gemm(
         hit_signal.record_device_view,
         hit_signal.lock,
         commitment_hash_b.view(torch.uint32),
-        *payload_views,
         Int32(n),
         Int32(layer_id),
         Int32(record_hits),
@@ -997,6 +947,9 @@ def _require_active_experts(
             f"active_experts needs const_blocks or route, store_rows and at most "
             f"{_ACTIVE_MAX_GROUPS} groups"
         )
+    # The stored-row launches are the LPS ones, which mine only their active groups.
+    if not active_experts and (whole_blocks or store_rows is not None):
+        raise ValueError("store_rows, const_blocks and route need active_experts")
 
 
 def _require_down_flags(down_flags, gemm_route: bool, store_rows, num_groups: int, arch, device):
@@ -1159,11 +1112,10 @@ def _require_unmined_output(
     out: torch.Tensor | None,
     segments: torch.Tensor | None,
     store_rows: torch.Tensor | None,
-    a_codes: torch.Tensor | None,
     peel_zero_head: bool,
 ) -> None:
     """``lottery=False``'s launch: ``record_hits`` off, ``out`` given, and none
-    of ``segments``, ``store_rows``, the payload or ``peel_zero_head``."""
+    of ``segments``, ``store_rows`` or ``peel_zero_head``."""
     if lottery:
         return
     if (
@@ -1172,11 +1124,10 @@ def _require_unmined_output(
         or peel_zero_head
         or segments is not None
         or store_rows is not None
-        or a_codes is not None
     ):
         raise ValueError(
             "lottery=False is an unmined output launch: record_hits=False with out, and no "
-            "segments, store_rows, payload or peel_zero_head"
+            "segments, store_rows or peel_zero_head"
         )
 
 

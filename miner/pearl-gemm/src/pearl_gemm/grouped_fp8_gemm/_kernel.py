@@ -275,7 +275,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         self,
         *,
         mma_sm: int,
-        snapshot_payload: bool = False,
         ltile_rows: int = DEFAULT_LTILE_ROWS,
         ltile_cols: int = DEFAULT_LTILE_COLS,
         tile_n: int = 128,
@@ -308,15 +307,11 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         # its accumulator (the same operations in the same order, so the same
         # output), which the epilogue then stores.
         if not lottery and not (
-            not segmented
-            and not store_rows
-            and not snapshot_payload
-            and not self.peel_half
-            and cluster_n == 1
+            not segmented and not store_rows and not self.peel_half and cluster_n == 1
         ):
             raise ValueError(
                 "lottery=False needs the plain mining output variant (no segments, store_rows, "
-                "payload, half peel or N pair)"
+                "half peel or N pair)"
             )
         self.lottery = lottery
         self._validate_variant(mma_sm, ltile_rows, ltile_cols, tile_n, cluster_n, tile_m)
@@ -329,10 +324,9 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         # release or proxy fence.
         self.tile_list = tile_list
         self.info_words = _LIST_INFO_WORDS if tile_list else _RING_INFO_WORDS
-        self.snapshot_payload = snapshot_payload
         # Segmented lottery (per-source MoE commitments): each group's
         # rows split into segments, each with its own lottery lattice, real
-        # row count and jackpot key (see ``_segment_of``). Payload-less only.
+        # row count and jackpot key (see ``_segment_of``).
         self.segmented = segmented
         # Indexed A (without the N pair): A is the
         # unpermuted source and permuted row ``r`` is source row
@@ -402,6 +396,11 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         # ``store_rows``; an empty group runs no tile and streams no B.
         if active_experts and not (self.coord_tiles and store_rows):
             raise ValueError("active_experts needs per-warp tile coordinates with store_rows")
+        # The stored-row, routed and constant-block launches are the LPS ones, which
+        # mine only their active groups: so ``store_rows`` implies per-warp tile
+        # coordinates (and the lottery), and those imply ``active_experts``.
+        if (store_rows or gemm_route or const_blocks) and not active_experts:
+            raise ValueError("store_rows, gemm_route and const_blocks need active_experts")
         self.active_experts = active_experts
         # Per-expert stored-tile and tables-ready signaling into the down launch's
         # flags (``signal_down``): allows ``down_rows`` (and ``w2``) to start each
@@ -420,8 +419,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 f"route_rows must be one of {ROUTE_ROWS}, past 256 only with gemm_route"
             )
         self.route_rows = route_rows
-        if self.segmented and snapshot_payload:
-            raise ValueError("the segmented lottery publishes payload-less records only")
         self.ltile_rows = ltile_rows
         self.ltile_cols = ltile_cols
         # Every K tile chains into one TMEM accumulator (never restarted within
@@ -951,10 +948,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         record: cute.Tensor,
         lock: cute.Tensor,
         hash_b: cute.Tensor,
-        codes_src: cute.Tensor | None,
-        scales_src: cute.Tensor | None,
-        codes_dst: cute.Tensor | None,
-        scales_dst: cute.Tensor | None,
         n: Int32,
         layer_id: Int32,
         record_hits: Int32,
@@ -1000,10 +993,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         :param pow_key: (8,) u32 keyed-BLAKE3 key (= cA), :param threshold: (8,) u32 LE
         :param record: (64,) u32 mapped pinned hit record, :param lock: (1,) i32 latch
         :param hash_b: (8,) u32 commitment hash B stamped into hits
-        :param codes_src: flat u32 view of the permuted (cum_m, k) int8 codes plane,
-            :param scales_src: of the permuted (cum_m, k/8) bf16 scales plane; the
-            winning group's rows are snapshotted into ``codes_dst`` / ``scales_dst``
-            when they fit (decided at run time), otherwise the record is payload-less
         :param segments: (segmented variant only) flat u32 segment table: words
             ``[0, G]`` are each group's first segment index (exclusive prefix,
             ``G + 1`` entries), then ``SEGMENT_WORDS`` words per segment: its first
@@ -1047,10 +1036,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         assert all(t is not None for t in output_tensors), (
             "the output, peel and unscale tensors are required"
         )
-        payload_tensors = (codes_src, scales_src, codes_dst, scales_dst)
-        assert all((t is not None) == self.snapshot_payload for t in payload_tensors), (
-            "payload tensor presence must match the compiled snapshot variant"
-        )
         self._launch(
             a,
             b,
@@ -1069,10 +1054,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             record=record,
             lock=lock,
             hash_b=hash_b,
-            codes_src=codes_src,
-            scales_src=scales_src,
-            codes_dst=codes_dst,
-            scales_dst=scales_dst,
             layer_id=layer_id,
             record_hits=record_hits,
             swiglu_scales=swiglu_scales,
@@ -1109,10 +1090,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         record=None,
         lock=None,
         hash_b=None,
-        codes_src=None,
-        scales_src=None,
-        codes_dst=None,
-        scales_dst=None,
         layer_id=None,
         record_hits=None,
         swiglu_scales=None,
@@ -1354,10 +1331,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             record,
             lock,
             hash_b,
-            codes_src,
-            scales_src,
-            codes_dst,
-            scales_dst,
             layer_id,
             record_hits,
             swiglu_scales,
@@ -1518,10 +1491,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         mRecord: cute.Tensor | None,
         mLock: cute.Tensor | None,
         mHashB: cute.Tensor | None,
-        mCodesSrc: cute.Tensor | None,
-        mScalesSrc: cute.Tensor | None,
-        mCodesDst: cute.Tensor | None,
-        mScalesDst: cute.Tensor | None,
         layer_id: Int32 | None,
         record_hits: Int32 | None,
         mSwScales: cute.Tensor | None,
@@ -1953,10 +1922,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 n_tiles = (n + cluster_tile_n - 1) // cluster_tile_n
 
                 linear_idx = Int32(cluster_id)
-                if cutlass.const_expr(self.gemm_peel and self.tile_list):
-                    # The grid's first clusters run the fewest tiles: they run the F2 jobs
-                    # first.
-                    linear_idx = Int32(num_clusters - 1 - cluster_id)
                 # Cached window: group position ``pos`` owns linear tiles
                 # [tiles_before, group_end); zero-width so the first tile scans.
                 pos = Int32(0)
@@ -2003,14 +1968,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                         if is_valid:
                             m_off_s, m_cnt_s = self._group_rows(m_indptr, group_idx, cum_m)
                             store_cnt_s = m_cnt_s
-                            if cutlass.const_expr(self.store_rows):
-                                store_cnt_s = cutlass.min(
-                                    m_cnt_s, cutlass.max(mStoreRows[group_idx], Int32(0))
-                                )
-                                if (cta_tile_m // cluster_shape_m) * (
-                                    self.cta_tile_shape_mnk[0] * cluster_shape_m
-                                ) >= store_cnt_s:
-                                    valid_code = Int32(-1)
                             if cutlass.const_expr(m_valid is not None):
                                 valid_rows_s = cutlass.min(
                                     cutlass.max(m_valid[group_idx], Int32(0)), m_cnt_s
@@ -2021,11 +1978,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                         if list_idx == TILE_LIST_CAP - 1:
                             is_valid = Boolean(False)
                             valid_code = Int32(0)
-                        if cutlass.const_expr(self._f2_wait_in_sched()):  # noqa: SIM102
-                            # The first peel entry rides the second entry's ring: its
-                            # readers find the F2 jobs' A_peel rows written.
-                            if list_idx == 1:
-                                self._wait_f2_jobs(mFlags, mXs, lane_idx)
                         if lane_idx == 0:
                             words = (
                                 cta_tile_m, cta_tile_n, group_idx, valid_code,
@@ -2040,17 +1992,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                         linear_idx = linear_idx + num_clusters
                         keep_going = is_valid
                     else:
-                        if cutlass.const_expr(self.store_rows):  # noqa: SIM102 (trace-time guard)
-                            if is_valid:  # noqa: SIM102 (DSL dynamic Boolean)
-                                _, m_cnt_s = self._group_rows(m_indptr, group_idx, cum_m)
-                                store_cnt_s = cutlass.min(
-                                    m_cnt_s, cutlass.max(mStoreRows[group_idx], Int32(0))
-                                )
-                                if (cta_tile_m // cluster_shape_m) * (
-                                    self.cta_tile_shape_mnk[0] * cluster_shape_m
-                                ) >= store_cnt_s:
-                                    valid_code = Int32(-1)
-
                         tile_info_pipeline.producer_acquire(tile_info_producer_state)
 
                         with cute.arch.elect_one():
@@ -2107,9 +2048,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                     self._f2_job(bidx, mXs),
                     self._f2_k_cnt(bidx, mXs, k_tile_cnt),
                     _l2_eviction_policy("evict_last"),
-                    (tma_atom_a_gather, mPeelOrd, mXs, storage.sA.data_ptr(), lane_idx)
-                    if self.peel_ordered
-                    else None,
                 )
                 if cutlass.const_expr(self.a_gather and self.gather_warps > 1):
                     self.f2_sync_barrier.arrive()
@@ -2340,16 +2278,11 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                                     self._wait_peel_ready(tile_info_pipeline)
                                     peel_ready = Boolean(True)
                             elif cutlass.const_expr(self.gemm_peel):  # noqa: SIM102
+                                # ``_late_first_peel``: the list publisher's F2-ready barrier.
                                 if not peel_ready:
-                                    if cutlass.const_expr(self._f2_wait_in_sched()):
-                                        cute.arch.fence_proxy("async.global")
-                                    elif cutlass.const_expr(self._late_first_peel()):
-                                        self._wait_f2_ready_bar(tile_info_pipeline)
-                                    else:
-                                        self._wait_f2_jobs(mFlags, mXs, lane_idx)
+                                    self._wait_f2_ready_bar(tile_info_pipeline)
                                     peel_ready = Boolean(True)
-                                    if cutlass.const_expr(self._late_first_peel()):
-                                        peel_slot = self._peel_ring_slot(k_tile_cnt)
+                                    peel_slot = self._peel_ring_slot(k_tile_cnt)
                             self._load_peel_entry(
                                 ab_pipeline,
                                 ab_producer_state,
@@ -2400,12 +2333,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                         self._wait_peel_ready(tile_info_pipeline)
                 elif cutlass.const_expr(self.gemm_peel):  # noqa: SIM102 (trace-time guard)
                     if not peel_ready:
-                        if cutlass.const_expr(self._f2_wait_in_sched()):
-                            cute.arch.fence_proxy("async.global")
-                        elif cutlass.const_expr(self._late_first_peel()):
-                            self._wait_f2_ready_bar(tile_info_pipeline)
-                        else:
-                            self._wait_f2_jobs(mFlags, mXs, lane_idx)
+                        self._wait_f2_ready_bar(tile_info_pipeline)
                 self._load_peel_entry(
                     ab_pipeline,
                     ab_producer_state,
@@ -2441,16 +2369,9 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             # matches the rest of its warpgroup (MMA, TMA, scheduler):
             # setmaxnreg is per warpgroup.
             cute.arch.setmaxregister_decrease(self.num_regs_uniform_warps)
-            if cutlass.const_expr(self._rolled_gather_shares()):
-                pass  # its share runs the rolled helper below
-            elif cutlass.const_expr(self.gather_warps > 1):
-                self._gather_helper(
-                    1, tile_info_pipeline, sInfo, ab_pipeline, m_indptr, cum_m,
-                    k_tile_cnt, mARows, tma_atom_a_gather, storage.sA.data_ptr(),
-                    mma_tile_coord_v, lane_idx, mStoreRows, self._f2_entries(bidx, mXs, k_tile_cnt),
-                    (bidx, mPeelOrd, mXs) if self._f2_helper_gather() else None,
-                )  # fmt: skip
-            else:
+            # Indexed A always runs the rolled helper below (every helper share
+            # issues the same op count); otherwise the warp only walks the list.
+            if cutlass.const_expr(not self._rolled_gather_shares()):
                 self._walk_tile_info(tile_info_pipeline, sInfo)
         if cutlass.const_expr(self._rolled_gather_shares()):
             # One copy of the helper for warp 10's share and every
@@ -2472,17 +2393,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                     (bidx, mPeelOrd, mXs) if self._f2_helper_gather() else None,
                 )  # fmt: skip
                 _warp_exit()
-        else:
-            for extra in cutlass.range_constexpr(len(self.gather_extra_warp_id)):
-                if warp_idx == self.gather_extra_warp_id[extra]:
-                    cute.arch.setmaxregister_decrease(self.num_regs_gather_warps)
-                    self._gather_helper(
-                        2 + extra, tile_info_pipeline, sInfo, ab_pipeline, m_indptr, cum_m,
-                        k_tile_cnt, mARows, tma_atom_a_gather, storage.sA.data_ptr(),
-                        mma_tile_coord_v, lane_idx, mStoreRows, self._f2_entries(bidx, mXs, k_tile_cnt),
-                        (bidx, mPeelOrd, mXs) if self._f2_helper_gather() else None,
-                    )  # fmt: skip
-                    _warp_exit()
 
         #
         # Specialized MMA warp
@@ -2788,10 +2698,9 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                     # the routing epilogue warps join first): it idles until its first
                     # accumulator anyway.
                     if warp_idx == self.acc_update_warp_id[-1]:
-                        active = None
-                        if cutlass.const_expr(self.active_experts):
-                            active = self._active_groups(storage)
-                        self._coord_publish_list(tile_info_pipeline, sInfo, active)
+                        self._coord_publish_list(
+                            tile_info_pipeline, sInfo, self._active_groups(storage)
+                        )
 
                 tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
                 tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAccView_fake.layout)
@@ -2946,10 +2855,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                         mRecord,
                         mLock,
                         mHashB,
-                        mCodesSrc,
-                        mScalesSrc,
-                        mCodesDst,
-                        mScalesDst,
                         layer_id,
                         record_hits,
                         tile_m,
@@ -3011,22 +2916,9 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         if cutlass.const_expr(not self.lottery):  # noqa: SIM102 (trace-time guard)
             if warp_idx <= self.acc_update_warp_id[-1]:
                 cute.arch.setmaxregister_increase(self.num_regs_acc_update_warps)
-                if cutlass.const_expr(self.coord_tiles and self.gemm_route):
-                    # Waits on nothing outside the CTA: ahead of the TMEM allocation.
-                    self._coord_route_first(
-                        warp_idx, lane_idx, storage, mRIds, mRIdMap, mRPadKey, r_real_rows,
-                        mARows, mSeg, mStoreRows,
-                    )  # fmt: skip
+                # No per-warp tile coordinates here (they come with store_rows, which
+                # needs the lottery).
                 tmem.wait_for_alloc()
-                if cutlass.const_expr(self.coord_tiles):  # noqa: SIM102 (trace-time guard)
-                    # The tile list's publisher (after the TMEM allocation barrier, which
-                    # the routing epilogue warps join first): it idles until its first
-                    # accumulator anyway.
-                    if warp_idx == self.acc_update_warp_id[-1]:
-                        active = None
-                        if cutlass.const_expr(self.active_experts):
-                            active = self._active_groups(storage)
-                        self._coord_publish_list(tile_info_pipeline, sInfo, active)
                 self._walk_tile_info(tile_info_pipeline, sInfo)
                 self.tmem_free_barrier.arrive()
 
@@ -3129,17 +3021,10 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             tTR_tAcc_stage0 = tTR_tAcc_base[(None, None, None, None, None, 0)]
             tTR_tAcc_stage0 = cute.group_modes(tTR_tAcc_stage0, 3, cute.rank(tTR_tAcc_stage0))
             subtile_cnt = cutlass.const_expr(cute.size(tTR_tAcc_stage0.shape, mode=[3]))
-            # Peeled store_rows tiles go through one compact
+            # store_rows tiles (always direct-store) go through one compact
             # epilogue: a subtile loop that is not unrolled (the epilogue body costs the
             # whole kernel instruction-cache space), output by the first epilogue warp
             # alone when every stored row of the CTA tile sits in its TMEM lane quarter.
-            compact_epi = cutlass.const_expr(
-                self.store_rows
-                and tma_store_c
-                and not self.swiglu
-                and not self.swiglu_fp8
-                and self.cta_tile_shape_mnk[0] == _ACC_VIEW_ROWS
-            )
             compact_stg_epi = cutlass.const_expr(self.store_rows and self.direct_store_epi)
 
             # Every lane of the 128-lane view is one thread; a lane that
@@ -3281,44 +3166,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                             )
                     self.epilog_sync_barrier.arrive_and_wait()
 
-                    if cutlass.const_expr(compact_epi):
-                        solo = store_cnt - tile_info[0] * cta_m <= _TMEM_LANE_QUARTER
-                        num_prev_subtiles = self._compact_epilogue_tile(
-                            tTR_tAcc,
-                            tTR_rAcc,
-                            tiled_copy_t2r,
-                            tiled_copy_r2s,
-                            tRS_rC,
-                            tRS_sC,
-                            bSG_sC,
-                            bSG_gC,
-                            c_pipeline,
-                            tma_atom_c,
-                            peel_acc_pipeline,
-                            peel_acc_consumer_state,
-                            sAlB,
-                            inv_alpha_row,
-                            num_prev_subtiles,
-                            warp_idx,
-                            solo,
-                            subtile_cnt,
-                            epi_tile_n,
-                        )
-                        if cutlass.const_expr(self.signal_down):  # noqa: SIM102 (trace-time guard)
-                            if warp_idx == self.epilog_warp_id[0]:
-                                cute.arch.cp_async_bulk_wait_group(0, read=False)
-                                cute.arch.fence_proxy("async.global")
-                                cute.arch.fence_acq_rel_gpu()
-                                cute.arch.sync_warp()
-                                if lane_idx == 0:
-                                    _red_release_add1(
-                                        Int64(
-                                            (
-                                                mDownFlags.iterator + (_DOWN_WORDS + cur_group_idx)
-                                            ).toint()
-                                        )
-                                    )
-                    elif cutlass.const_expr(compact_stg_epi):
+                    if cutlass.const_expr(compact_stg_epi):
                         solo = store_cnt - tile_info[0] * cta_m <= _TMEM_LANE_QUARTER
                         store_row_valid = row_valid & Boolean(row_local < store_cnt)
                         dst_row = m_off + row_local
@@ -3434,33 +3282,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                                 n // 2,
                                 row_valid,
                             )
-                        if cutlass.const_expr(self.signal_down):
-                            if cutlass.const_expr(tma_store_c):
-                                if warp_idx == self.epilog_warp_id[0]:
-                                    cute.arch.cp_async_bulk_wait_group(0, read=False)
-                                    cute.arch.fence_proxy("async.global")
-                                    cute.arch.fence_acq_rel_gpu()
-                                    cute.arch.sync_warp()
-                                    if lane_idx == 0:
-                                        _red_release_add1(
-                                            Int64(
-                                                (
-                                                    mDownFlags.iterator
-                                                    + (_DOWN_WORDS + cur_group_idx)
-                                                ).toint()
-                                            )
-                                        )
-                            else:
-                                cute.arch.fence_acq_rel_gpu()
-                                self.epilog_sync_barrier.arrive_and_wait()
-                                if warp_idx == self.epilog_warp_id[0] and lane_idx == 0:
-                                    _red_release_add1(
-                                        Int64(
-                                            (
-                                                mDownFlags.iterator + (_DOWN_WORDS + cur_group_idx)
-                                            ).toint()
-                                        )
-                                    )
                 else:
                     peel_acc_pipeline.consumer_wait(peel_acc_consumer_state)
                     with cute.arch.elect_one():
@@ -3519,29 +3340,14 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         f2_job: Int32,
         k_tile_cnt: Int32,
         cache_policy: Int64,
-        ordered: tuple | None = None,
     ) -> pipeline.PipelineState:
         """``gemm_peel``: the TMA warp's F2 job, one ring entry per K tile: this
         CTA's ``_F2_ROWS`` source rows (``[2 _F2_ROWS f2_job + _F2_ROWS cta_v, +)``)
         into the first rows of the A stage (the rest of the stage is stale and
-        its accumulator rows unused) and that K tile of F2. ``peel_ordered``
-        (``ordered`` = the row gather atom, ``ordered``, ``x_scale``, the A stages
-        and the lane): those rows are routed rows, gathered by index four per lane
-        (past the routed rows zero-filled). Returns the advanced ring state."""
-        g_issues, g_rows = Boolean(False), None
-        if cutlass.const_expr(self.peel_ordered and not self._f2_helper_gather()):
-            g_atom, mPeelOrd, mXs, sA_base, lane = ordered
-            g_issues = lane < _F2_ROWS // GATHER_ROWS
-            first = f2_job * 2 * _F2_ROWS + cta_v * _F2_ROWS + lane * GATHER_ROWS
-            live = cutlass.min(self._f2_rows(mXs), mPeelOrd.shape[0])
-            rows = []
-            for i in cutlass.range_constexpr(GATHER_ROWS):
-                src = Int32(-1)
-                if g_issues:  # noqa: SIM102 (DSL dynamic Boolean)
-                    if first + i < live:
-                        src = mPeelOrd[first + i]
-                rows.append(src)
-            g_rows = tuple(rows)
+        its accumulator rows unused) and that K tile of F2. ``peel_ordered``: those
+        rows are routed rows, which the gather helper warps load by index
+        (``_gather_helper``); this warp issues only F2. Returns the advanced ring
+        state."""
         tAsA, tAgA = cpasync.tma_partition(
             tma_atom_f2a,
             0,
@@ -3582,7 +3388,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                     self._load_f2_k_tile(
                         tma_atom_f2a, tAgA, tAsA, tma_atom_f2, tF2gB, tF2sB[j], tma_bar,
                         b_mcast_mask, cache_policy, box_m, stage, stage_boxes, j, k_tile,
-                        g_issues, g_rows, ordered,
                     )  # fmt: skip
             ab_state.advance()
         return ab_state
@@ -3590,28 +3395,11 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
     @cute.jit
     def _load_f2_k_tile(
         self, tma_atom_f2a, tAgA, tAsA, tma_atom_f2, tF2gB, tF2sB, tma_bar, b_mcast_mask,
-        cache_policy, box_m, stage, stage_boxes, j: cutlass.Constexpr, k_tile, g_issues, g_rows,
-        ordered,
+        cache_policy, box_m, stage, stage_boxes, j: cutlass.Constexpr, k_tile,
     ):  # fmt: skip
-        """One K tile of the F2 job into row block ``j`` of ring stage ``stage``."""
-        if cutlass.const_expr(self.peel_ordered):
-            if cutlass.const_expr(not self._f2_helper_gather()):
-                g_atom, sA_base, lane = ordered[0], ordered[3], ordered[4]
-                if g_issues:
-                    cta_m = self.cta_tile_shape_mnk[0]
-                    dst = sA_base + (
-                        stage * (cta_m * GATHER_ROW_BYTES)
-                        + (j * _F2_ROWS + lane * GATHER_ROWS) * GATHER_ROW_BYTES
-                    )
-                    gather4_rows(
-                        g_atom,
-                        dst,
-                        tma_bar,
-                        k_tile * self.mma_tiler[2],
-                        g_rows,
-                        self.use_2cta_instrs,
-                    )
-        else:
+        """One K tile of the F2 job into row block ``j`` of ring stage ``stage``
+        (``peel_ordered``: F2 only, the gather helper warps load the A rows)."""
+        if cutlass.const_expr(not self.peel_ordered):
             cute.copy(
                 tma_atom_f2a,
                 tAgA[(None, box_m, k_tile)],
@@ -3701,18 +3489,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             return peel_slot
         return cutlass.max(cutlass.min(Int32(_FIRST_PEEL_SLOT), k_tile_cnt - 1), peel_slot)
 
-    def _f2_wait_in_sched(self) -> bool:
-        """``gemm_peel``: the list's writer (the schedule warp, or under
-        ``coord_tiles`` the list publisher) waits for the F2 jobs before it
-        publishes the second tile-list entry, whose ring carries the first peel
-        entry (the previous tile's), so the TMA warp never stalls on the flag's
-        round trip mid-tile. Off under ``_late_first_peel``, whose first peel entry is
-        placed after the F2 jobs are due: the CTAs' tile-0 K loops end before them."""
-        return (
-            self.gemm_peel and self.tile_list and self.lottery
-            and not self._late_first_peel() and not self.peel_ordered
-        )  # fmt: skip
-
     @cute.jit
     def _wait_f2_jobs(self, mFlags: cute.Tensor, mXs: cute.Tensor, lane_idx: Int32):
         """Wait (whole warp) until every F2 job's CTAs have written their A_peel
@@ -3739,11 +3515,9 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         backing off), then arrives on the shared peel-ready barrier (release). A
         launch whose first list entry is empty (``active_experts``) has no peel to
         wait for."""
-        has_tile0 = Boolean(True)
-        if cutlass.const_expr(self.active_experts):
-            entry0 = self._tile_info_regs()
-            self._coord_tile_info(Int32(0), entry0, False, self._active_groups(None))
-            has_tile0 = entry0[3] != 0
+        entry0 = self._tile_info_regs()
+        self._coord_tile_info(Int32(0), entry0, False, self._active_groups(None))
+        has_tile0 = entry0[3] != 0
         if has_tile0 and lane_idx == 0:
             expect = self._f2_jobs(mXs) * self.cluster_shape_mn[0]
             self._wait_group_word(mFlags, Int32(_PEEL_READY), expect)
@@ -3912,11 +3686,8 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             )
         self._route_segments(mDSeg, mDKey, e, base, rr_e, p_e, num_groups, lane_idx)
         if lane_idx == 0:
-            pad_valid = p_e
-            if cutlass.const_expr(self.active_experts):
-                # An unmined group credits no pad rows.
-                pad_valid = cutlass.select_(r_e > 0, p_e, Int32(0))
-            mPadValid[e] = pad_valid
+            # An unmined group (``active_experts``) credits no pad rows.
+            mPadValid[e] = cutlass.select_(r_e > 0, p_e, Int32(0))
         ids = cute.make_rmem_tensor((top_k,), Int32)
         for j0 in cutlass.range(lane_idx, r_e, 32, unroll=1):
             t = mARows[base + j0]
@@ -4668,28 +4439,26 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
 
     @cute.jit
     def _coord_tile_info(  # noqa: C901 (one closed form per scheduling variant)
-        self, idx: Int32, tile_info: cute.Tensor, routed: cutlass.Constexpr, active=None
+        self, idx: Int32, tile_info: cute.Tensor, routed: cutlass.Constexpr, active
     ):
         """Tile-list entry ``idx`` of this CTA in closed form (the list builder's
         words). ``routed``: also resolve ``valid_code``'s non-storing case,
         ``store_cnt`` and ``valid_rows`` (under ``gemm_route`` the caller
         orders those reads after the group's routing); otherwise a valid entry
-        reads as storing, all rows. ``active`` (``active_experts``): the group
-        mask whose set bits, in order, are the list's groups."""
+        reads as storing, all rows. ``active`` (``active_experts``, which per-warp
+        coordinates imply): the group mask whose set bits, in order, are the list's
+        groups."""
         lin0, num_clusters, cta_m, n_tiles, num_groups, mStoreRows, m_valid, mFlags, lane_idx, _ = (
             self._coord
         )
         block = self.cta_tile_shape_mnk[0] * self.cluster_shape_mn[0]
-        listed = num_groups
-        total = num_groups * n_tiles
         stride = num_clusters
-        if cutlass.const_expr(self.active_experts):
-            listed = Int32(cute.arch.popc(active))
-            total = listed * n_tiles
-            # Wave balance: spread the tiles evenly over the waves they need.
-            if total > 0:
-                waves = (total + num_clusters - 1) // num_clusters
-                stride = (total + waves - 1) // waves
+        listed = Int32(cute.arch.popc(active))
+        total = listed * n_tiles
+        # Wave balance: spread the tiles evenly over the waves they need.
+        if total > 0:
+            waves = (total + num_clusters - 1) // num_clusters
+            stride = (total + waves - 1) // waves
         lin = lin0 + idx * stride
         is_valid = (lin0 < stride) & (lin < total) & (idx < TILE_LIST_CAP - 1)
         group = Int32(0)
@@ -4700,9 +4469,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         if is_valid:
             rank = lin // n_tiles
             n_tile = lin - rank * n_tiles
-            group = rank
-            if cutlass.const_expr(self.active_experts):
-                group = self._nth_group(active, rank)
+            group = self._nth_group(active, rank)
             valid_code = Int32(1)
             store_cnt = Int32(block)
             if cutlass.const_expr(routed):
@@ -4726,15 +4493,14 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             tile_info[w] = words[w]
 
     @cute.jit
-    def _coord_publish_list(self, tile_info_pipeline, sInfo: cute.Tensor, active=None):  # noqa: C901 (one warp-cooperative list build)
+    def _coord_publish_list(self, tile_info_pipeline, sInfo: cute.Tensor, active):  # noqa: C901 (one warp-cooperative list build)
         """Per-warp coordinates: one warp (an idle fold warp) publishes the CTA's
         whole tile list ahead of its readers, lane ``j`` entry ``j``: under
         ``gemm_route`` entry 0 at once (this CTA's fold warps routed its group,
         ``_coord_route_first``), the rest once every group has counted (one
         batch of loads); otherwise all at once. Under ``gemm_peel`` it then waits
         for every F2 job's A_peel rows and arrives on the F2-ready barrier the TMA
-        warp waits on at its first peel entry (``_late_first_peel``), or, with that
-        placement off, waits for them before entry 1. The list's routed words stay
+        warp waits on at its first peel entry (``_late_first_peel``). The list's routed words stay
         off the producers' tile boundaries (their reads are shared-memory hits).
         ``active``: the group mask (``_active_groups``)."""
         lane_idx, mFlags = self._coord[8], self._coord[7]
@@ -4742,9 +4508,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         self._coord_tile_info(lane_idx, entry, False, active)
         if lane_idx == 0:
             self._coord_publish_entry(tile_info_pipeline, sInfo, lane_idx, entry, active)
-        has_tile0 = Boolean(True)
-        if cutlass.const_expr(self.active_experts):
-            has_tile0 = cute.arch.shuffle_sync(entry[3], 0) != 0
+        has_tile0 = cute.arch.shuffle_sync(entry[3], 0) != 0
         if has_tile0:
             if cutlass.const_expr(self.gemm_route):
                 if lane_idx == 0:
@@ -4755,8 +4519,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                         seen = cute.arch.load(flag_rc, Int32, sem="relaxed", scope="gpu")
                     cute.arch.fence_acq_rel_gpu()
                 cute.arch.sync_warp()
-            if cutlass.const_expr(self._f2_wait_in_sched()):
-                self._wait_f2_jobs(mFlags, self._coord[9], lane_idx)
             if lane_idx > 0:
                 self._coord_publish_entry(tile_info_pipeline, sInfo, lane_idx, entry, active)
             if cutlass.const_expr(self._late_first_peel()):
@@ -4889,8 +4651,8 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         own, so the grid's router and the other CTAs of the group store the same
         words. Ends on a barrier of the fold warps: their stores are ordered
         before the publisher's entry 0 (released on its mbarrier), so the CTA's
-        first tile never waits on the grid's routing. Under ``active_experts`` the
-        same loads first build the group mask, which picks that group."""
+        first tile never waits on the grid's routing. The same loads first build the
+        group mask (``active_experts``), which picks that group."""
         top_k = cutlass.const_expr(ROUTE_TOP_K)
         warps = cutlass.const_expr(len(self.acc_update_warp_id))
         assert warps <= _ROUTE_MASK_WORDS
@@ -4906,35 +4668,24 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         s_map, s_chunks = self._route_first_smem(storage)
         ids = cute.make_rmem_tensor((rounds * top_k,), Int32)
         first = self._tile_info_regs()
-        if cutlass.const_expr(self.active_experts):
-            self._route_first_load(tid, fw, lane_idx, mIds, mIdMap, s_map, ids)
-            self._route_first_mask(fw, lane_idx, t_rows, map_len, num_groups, s_map, s_chunks, ids)
-            self._coord_tile_info(Int32(0), first, False, self._active_groups(storage))
-        else:
-            self._coord_tile_info(Int32(0), first, False)
+        self._route_first_load(tid, fw, lane_idx, mIds, mIdMap, s_map, ids)
+        self._route_first_mask(fw, lane_idx, t_rows, map_len, num_groups, s_map, s_chunks, ids)
+        self._coord_tile_info(Int32(0), first, False, self._active_groups(storage))
         g0 = first[2]
         if first[3] != 0:
             base = g0 * block
             lt = cute.arch.lanemask_lt()
-            if cutlass.const_expr(not self.active_experts):
-                self._route_first_load(tid, fw, lane_idx, mIds, mIdMap, s_map, ids)
             hits = cute.make_rmem_tensor((rounds,), Int32)
             masks = cute.make_rmem_tensor((rounds,), Uint32)
             for r in cutlass.range_constexpr(rounds):
                 c = r * warps + fw
                 t = c * 32 + lane_idx
-                if cutlass.const_expr(self.active_experts):
-                    hit = Int32(-1)
-                    if c * 32 < t_rows:
-                        for j in cutlass.range_constexpr(top_k):
-                            hit = cutlass.select_(
-                                (t < t_rows) & (ids[r * top_k + j] == g0), Int32(j), hit
-                            )
-                else:
-                    row = cute.make_rmem_tensor((top_k,), Int32)
+                hit = Int32(-1)
+                if c * 32 < t_rows:
                     for j in cutlass.range_constexpr(top_k):
-                        row[j] = ids[r * top_k + j]
-                    hit = self._route_hit(g0, row, s_map, map_len, num_groups, t < t_rows)
+                        hit = cutlass.select_(
+                            (t < t_rows) & (ids[r * top_k + j] == g0), Int32(j), hit
+                        )
                 m = Uint32(cute.arch.vote_ballot_sync(hit >= 0))
                 hits[r] = hit
                 masks[r] = m
@@ -4981,7 +4732,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
 
     @cute.jit
     def _coord_publish_entry(
-        self, tile_info_pipeline, sInfo, idx: Int32, entry: cute.Tensor, active=None
+        self, tile_info_pipeline, sInfo, idx: Int32, entry: cute.Tensor, active
     ):
         """Entry ``idx`` with its routed words into ``sInfo``, then its barrier (release)."""
         self._coord_tile_info(idx, entry, True, active)
@@ -5038,10 +4789,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         mRecord: cute.Tensor,
         mLock: cute.Tensor,
         mHashB: cute.Tensor,
-        mCodesSrc: cute.Tensor | None,
-        mScalesSrc: cute.Tensor | None,
-        mCodesDst: cute.Tensor | None,
-        mScalesDst: cute.Tensor | None,
         layer_id: Int32,
         record_hits: Int32,
         tile_m: Int32,
@@ -5060,7 +4807,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
     ):
         """Hash one staged message per acc-update thread and publish the winner.
 
-        Hits publish with group semantics through ``_HitPublishMixin``. A
+        Hits publish with group semantics through ``_HitPublishMixin``, payload-less. A
         publishable lottery tile lies wholly inside the group's real rows
         (tiles reaching into pad rows ``>= m_valid`` do not exist in the
         protocol) and inside ``n`` (a wide CTA tile may overhang it).
@@ -5090,12 +4837,11 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             key = list(chaining_value)
             publish_row = tile_row
             row_ok = Boolean((tile_row + 1) * self.ltile_rows <= m_valid_g)
-            hit_group = _HitGroup(group_idx, m_off, m_cnt)
+            hit_group = _HitGroup(group_idx, m_cnt)
             if cutlass.const_expr(self.segmented):
                 # This message's segment: its key, its own lattice (the row
                 # within the segment) and its real rows. Lane-local -- only the
-                # ballot leader writes the record, and the segmented variant
-                # has no warp-cooperative payload copy.
+                # ballot leader writes the record (no payload copy).
                 _, seg_row0, seg_rows, seg_valid, key_base, expert = self._segment_of(
                     mSeg, indptr_len, group_idx, m_off + tile_row * self.ltile_rows
                 )
@@ -5118,7 +4864,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 )
                 # Attribute the hit to the table's B group; the segment's key
                 # (the record's HASH_A) names its A commitment.
-                hit_group = _HitGroup(expert, seg_row0, seg_rows)
+                hit_group = _HitGroup(expert, seg_rows)
             digest = compress(
                 key,
                 words,
@@ -5139,10 +4885,10 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 mRecord,
                 mLock,
                 mHashB,
-                mCodesSrc,
-                mScalesSrc,
-                mCodesDst,
-                mScalesDst,
+                None,
+                None,
+                None,
+                None,
                 layer_id,
                 record_hits,
                 local_hit,
@@ -5241,75 +4987,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             tTR_gC[(None, None, None, 0, 0, 0, 0, 0)].shape, self.acc_dtype
         )
         return tiled_copy_t2r, tTR_tAcc, tTR_rAcc
-
-    @cute.jit
-    def _compact_epilogue_tile(
-        self,
-        tTR_tAcc: cute.Tensor,
-        tTR_rAcc: cute.Tensor,
-        tiled_copy_t2r: cute.TiledCopy,
-        tiled_copy_r2s: cute.TiledCopy,
-        tRS_rC: cute.Tensor,
-        tRS_sC: cute.Tensor,
-        bSG_sC: cute.Tensor,
-        bSG_gC: cute.Tensor,
-        c_pipeline: pipeline.PipelineTmaStore,
-        tma_atom_c: cute.CopyAtom,
-        peel_acc_pipeline: pipeline.PipelineUmmaAsync,
-        peel_acc_consumer_state: pipeline.PipelineState,
-        sAlB: cute.Tensor,
-        inv_alpha_row: Float32,
-        num_prev_subtiles: Int32,
-        warp_idx: Int32,
-        solo: Boolean,
-        subtile_cnt: cutlass.Constexpr,
-        epi_tile_n: cutlass.Constexpr,
-    ) -> Int32:
-        """Output one peeled tile through a subtile loop that is not unrolled.
-
-        The epilogue's code footprint costs the whole kernel (the warp roles
-        share the SM's instruction cache), so the subtiles share one body. With
-        ``solo`` (every stored row in lane quarter 0) only the first epilogue
-        warp reads and stores, synchronizing itself around the staging buffer,
-        and the other warps release the stage without reading it. Returns the
-        advanced subtile count that selects the staging buffer.
-        """
-        works = warp_idx == self.epilog_warp_id[0] or not solo
-        peel_acc_pipeline.consumer_wait(peel_acc_consumer_state)
-        if works:
-            for subtile_idx in cutlass.range(subtile_cnt, unroll=1):
-                cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile_idx)], tTR_rAcc)
-                if subtile_idx == subtile_cnt - 1:
-                    cute.arch.fence_view_async_tmem_load()
-                    with cute.arch.elect_one():
-                        peel_acc_pipeline.consumer_release(peel_acc_consumer_state)
-                # One vector expression over the subtile's columns, so the
-                # compiler pairs the multiplies into packed f32x2.
-                sAlB_subtile = cute.make_tensor(
-                    sAlB.iterator + subtile_idx * epi_tile_n, cute.make_layout(tTR_rAcc.shape)
-                )
-                tTR_rAcc.store(tTR_rAcc.load() * inv_alpha_row * sAlB_subtile.load())
-                tRS_rC.store(tiled_copy_r2s.retile(tTR_rAcc).load().to(self.c_dtype))
-                c_buffer = num_prev_subtiles % self.num_c_stage
-                cute.copy(tiled_copy_r2s, tRS_rC, tRS_sC[(None, None, None, c_buffer)])
-                cute.arch.fence_proxy("async.shared", space="cta")
-                if solo:
-                    cute.arch.sync_warp()
-                else:
-                    self.epilog_sync_barrier.arrive_and_wait()
-                if warp_idx == self.epilog_warp_id[0]:
-                    cute.copy(tma_atom_c, bSG_sC[(None, c_buffer)], bSG_gC[(None, subtile_idx)])
-                    c_pipeline.producer_commit()
-                    c_pipeline.producer_acquire()
-                if solo:
-                    cute.arch.sync_warp()
-                else:
-                    self.epilog_sync_barrier.arrive_and_wait()
-                num_prev_subtiles = num_prev_subtiles + 1
-        else:
-            with cute.arch.elect_one():
-                peel_acc_pipeline.consumer_release(peel_acc_consumer_state)
-        return num_prev_subtiles
 
     @cute.jit
     def _compact_stg_epilogue_tile(

@@ -1,9 +1,9 @@
 """``grouped_mixed_gemm`` SM100 launch variants, each against the plain
 launch (or host reference) it must reproduce:
 
-* ``store_rows``, indexed A (``a_rows``), the lottery-free output
-  (``lottery=False``) and the segmented padded-block launch with its
-  in-launch peel and token combine;
+* ``store_rows`` validation, indexed A (``a_rows``), the lottery-free output
+  (``lottery=False``) and the segmented constant-block launch (``store_rows``
+  with ``active_experts``) with its in-launch peel and token combine;
 * the fused SwiGLU epilogue (``swiglu=True``): the ``(cum_m, n/2)`` output
   equals the unfused bf16 gate/up output pushed through SwiGLU in the
   kernel's rounding order (the silu exp is ``ex2.approx`` and its divide
@@ -61,9 +61,6 @@ _B_SIDE = ("b_prime", "b_peel", "inv_alpha_b", "m_indptr", "m_valid", "max_m")
 # (rows per group, stored rows per group, n, k, config)
 _STORE_CASES = {
     "2cta": ([256, 512, 128], [16, 300, 128], 512, 1024, None),
-    # 256-row blocks of a few real rows (one empty), unpaired.
-    "2cta-sparse": ([256] * 4, [40, 0, 256, 1], 512, 1024, 128),
-    "2cta-pad512": ([512, 512, 256], [16, 300, 0], 512, 1024, 128),
 }
 _LTILE = {"ltile_rows": 4, "ltile_cols": 64}
 
@@ -77,24 +74,6 @@ def _store_config(tile_m, mma_sm=2, tile_n=256):
 def _store(ops, config, store_rows=None):
     out = torch.full((ops["a"].shape[0], ops["b_prime"].shape[1]), -7.0, dtype=torch.bfloat16)
     return launch(ops, out.cuda(), config, store_rows=store_rows)
-
-
-@pytest.mark.parametrize("case", list(_STORE_CASES), ids=list(_STORE_CASES))
-def test_store_rows_writes_only_the_prefix(case):
-    """Each group's first ``store_rows[g]`` rows equal the full launch's bit
-    for bit; later rows keep what ``out`` held."""
-    counts, stored, n, k, tile_m = _STORE_CASES[case]
-    ops = ragged_ops(counts, n, k)
-    config = _store_config(tile_m)
-    want_out = _store(ops, config)
-    got_out = _store(ops, config, torch.tensor(stored, dtype=torch.int32, device="cuda"))
-    start = 0
-    for count, keep in zip(counts, stored, strict=True):
-        keep = min(keep, count)
-        got, want = got_out[start : start + count], want_out[start : start + count]
-        assert torch.equal(got[:keep].view(torch.int16), want[:keep].view(torch.int16))
-        assert bool((got[keep:] == -7.0).all()), "a row past store_rows was written"
-        start += count
 
 
 def test_store_rows_is_validated():
@@ -114,6 +93,9 @@ def test_store_rows_is_validated():
             _store_config(128, mma_sm=1, tile_n=128),
             torch.tensor(stored, dtype=torch.int32, device="cuda"),
         )
+    # store_rows is the LPS launches' constant-block variant (``active_experts``).
+    with pytest.raises(ValueError, match="need active_experts"):
+        _store(ops, config, torch.tensor(stored, dtype=torch.int32, device="cuda"))
 
 
 # -- indexed A and the lottery-free output ------------------------------------
@@ -311,8 +293,8 @@ def _pad_key(e: int) -> bytes:
 
 def _padded_problem(real_counts, n, k, seed=11, *, pad_credited=True):
     """Each expert's block is its real rows (rounded up to lottery tiles,
-    filler rows repeating its last token) then pad rows filling whole 256-row
-    blocks, read by index from ``[A_real ; A_pad]``; the real segment is never
+    filler rows repeating its last token) then pad rows filling one 256-row
+    block (at most 256 real rows), read by index from ``[A_real ; A_pad]``; the real segment is never
     credited (``valid`` 0), the pad segment is unless ``pad_credited`` is off.
     Group ``e``'s hits name expert ``_EXPERT_BASE + e`` and its pad segment
     hashes under ``_pad_key(e)``."""
@@ -321,7 +303,8 @@ def _padded_problem(real_counts, n, k, seed=11, *, pad_credited=True):
     indptr, a_rows, store_rows, segs = [0], [], [], []
     for e, r in enumerate(real_counts):
         rr = -(-r // lt) * lt
-        block = max(-(-rr // t), 1) * t
+        assert rr <= t, "one constant block per expert"
+        block = t
         pad = block - rr
         tokens = torch.randperm(real_rows, generator=g, device="cuda")[:r].sort().values.tolist()
         filler = [tokens[-1] if tokens else 0] * (rr - r)
@@ -352,8 +335,9 @@ def _padded_problem(real_counts, n, k, seed=11, *, pad_credited=True):
 
 
 def _padded_launch(p, config, *, indexed: bool, gemm_peel=None, signal=None, **features):
-    """The launch at threshold 0 (no hit), or into ``signal`` at the all-ones
-    threshold (every credited tile wins; one publishes)."""
+    """The constant-block launch mining only the experts with stored rows
+    (``active_experts``), at threshold 0 (no hit), or into ``signal`` at the
+    all-ones threshold (every credited tile wins; one publishes)."""
     out = torch.full((p["cum_m"], p["n"]), -1.0, dtype=torch.bfloat16, device="cuda")
     peel = dict(zip(("f2", "x_scale", "launch_flags"), gemm_peel, strict=True)) if gemm_peel else {}
     return launch(
@@ -368,7 +352,7 @@ def _padded_launch(p, config, *, indexed: bool, gemm_peel=None, signal=None, **f
         store_rows=p["store_rows"],
         peel_zero_head=gemm_peel is not None,
         **peel,
-        **features,
+        **({"const_blocks": True, "active_experts": True} | features),
     )
 
 
@@ -462,17 +446,14 @@ def test_pad_segment_hit_names_its_expert_segment_and_key():
 def test_active_experts_mine_only_the_groups_with_stored_rows():
     """``active_experts`` on a const-block launch: a group without stored rows
     runs no tile, so at the all-ones threshold every hit is the one stored
-    group's, and the stored rows equal the launch that mines every group."""
+    group's, and the groups without stored rows keep ``out``."""
     p = _padded_problem([0, 0, 37, 0], 256, 512)
     config = pinned(2, 256)
-    want = _padded_launch(p, config, indexed=True, const_blocks=True)
-    got = _padded_launch(p, config, indexed=True, const_blocks=True, active_experts=True)
-    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    got = _padded_launch(p, config, indexed=True)
+    assert bool((got[:512] == -1.0).all()) and bool((got[768:] == -1.0).all())
     for _ in range(3):
         signal = _signal(p)
-        _padded_launch(
-            p, config, indexed=True, signal=signal, const_blocks=True, active_experts=True
-        )
+        _padded_launch(p, config, indexed=True, signal=signal)
         hit = signal.read_hit()
         assert hit is not None and hit.valid and hit.group_id == _EXPERT_BASE + 2
         signal.reset_hit()
@@ -494,9 +475,7 @@ def test_peel_order_peels_the_routed_rows_in_any_order():
     p["alpha_src"][:m] = (1.0 / x_scale).to(torch.bfloat16)
     flags = torch.zeros(2, dtype=torch.int32, device="cuda")
     p["peel_src"][:m] = float("nan")
-    want_out = _padded_launch(
-        p, config, indexed=True, gemm_peel=(f2, x_scale, flags), const_blocks=True
-    )
+    want_out = _padded_launch(p, config, indexed=True, gemm_peel=(f2, x_scale, flags))
     want_peel = p["peel_src"][:m].clone()
     routed_prefix = torch.tensor([0, 75, 150, 225, m], dtype=torch.int32, device="cuda")
     order = torch.randperm(m, generator=g, device="cuda").to(torch.int32)
@@ -509,7 +488,6 @@ def test_peel_order_peels_the_routed_rows_in_any_order():
             config,
             indexed=True,
             gemm_peel=(f2, None, flags),
-            const_blocks=True,
             peel_order=order,
             peel_indptr=routed_prefix,
         )
@@ -528,7 +506,7 @@ def test_in_launch_peel_rows_past_the_grid_are_refused(monkeypatch, routed):
     f2 = torch.zeros(R, k, dtype=torch.float8_e4m3fn, device="cuda")
     flags = torch.zeros(2, dtype=torch.int32, device="cuda")
     rows = torch.ones(m, device="cuda")
-    features = {"const_blocks": True}
+    features = {}
     if routed:
         features |= {
             "peel_order": torch.arange(m, dtype=torch.int32, device="cuda"),
@@ -561,11 +539,17 @@ def test_combine_tokens_adds_each_row_into_its_token(stray):
     )
     rows_of = [(picks == e).any(1).nonzero().flatten() for e in range(groups)]
     counts = [len(rows) for rows in rows_of]
-    a_rows = torch.cat(rows_of).to(torch.int32)
-    cum_m = sum(counts)
+    # One constant 256-row block per group: its routed tokens, then unstored rows.
+    block = 256
+    cum_m = groups * block
+    a_rows = torch.zeros(cum_m, dtype=torch.int32, device="cuda")
+    keep = torch.zeros(cum_m, dtype=torch.bool)
+    for e, rows in enumerate(rows_of):
+        a_rows[e * block : e * block + len(rows)] = rows.to(torch.int32)
+        keep[e * block : e * block + len(rows)] = True
     alpha = (2.0 ** torch.randint(-1, 2, (tokens,), generator=g, device="cuda")).to(torch.bfloat16)
     store_rows = torch.tensor(counts, dtype=torch.int32, device="cuda")
-    ops = ragged_ops(counts, n, k, generator=g, a_rows=tokens) | {"max_m": tokens}
+    ops = ragged_ops([block] * groups, n, k, generator=g, a_rows=tokens) | {"max_m": tokens}
 
     def combine(out, alpha_a, combine_tokens=None):
         return launch(
@@ -575,11 +559,12 @@ def test_combine_tokens_adds_each_row_into_its_token(stray):
             a_rows=a_rows,
             store_rows=store_rows,
             combine_tokens=combine_tokens,
+            const_blocks=True,
+            active_experts=True,
         )
 
     per_row = combine(torch.empty(cum_m, n, dtype=torch.bfloat16, device="cuda"), alpha)
     combine_tokens = a_rows.clone()
-    keep = torch.ones(cum_m, dtype=torch.bool)
     if stray:
         combine_tokens[0::7] = -1
         combine_tokens[3::7] = tokens
@@ -804,7 +789,7 @@ def _records(base: int, rr: int, pad: int, e: int, key: torch.Tensor) -> list[in
     return [base, rr, 0, e, *[0] * 8, base + rr, pad, pad, e, *key.view(torch.int32).tolist()]
 
 
-def _route_tables(ids, id_map, key, d_key, *, active: bool = True) -> dict:
+def _route_tables(ids, id_map, key, d_key) -> dict:
     """The tables (and overflow count) the route writes for router ``ids``."""
     rows = ids.shape[0]
     imap = id_map.cpu().tolist()
@@ -837,7 +822,7 @@ def _route_tables(ids, id_map, key, d_key, *, active: bool = True) -> dict:
         d_segments += _records(base, rr, pad, e, d_key)
         indptr.append(lo + r)
         store.append(r)
-        pad_valid.append(0 if active and r == 0 else pad)
+        pad_valid.append(0 if r == 0 else pad)
     tables = {
         "segments": segments,
         "a_rows": a_rows,
@@ -898,7 +883,7 @@ def _gemm(p, rows: int = _E * _BLOCK, **features) -> torch.Tensor:
     )
 
 
-def _route_launch(p, segments, a_rows, store_rows, *, route=None, down_flags=None, active=True):
+def _route_launch(p, segments, a_rows, store_rows, *, route=None, down_flags=None):
     return _gemm(
         p,
         segments=segments,
@@ -906,7 +891,7 @@ def _route_launch(p, segments, a_rows, store_rows, *, route=None, down_flags=Non
         store_rows=store_rows,
         route=route,
         launch_flags=None if route is None else p["flags"],
-        active_experts=active,
+        active_experts=True,
         down_flags=down_flags,
     )
 
@@ -948,16 +933,16 @@ def _assert_tables(route: GemmRoute, tables, want) -> None:
         assert want["overflow"] == 0
 
 
-def _assert_stored(got, ref, want, *, active: bool = True) -> None:
+def _assert_stored(got, ref, want) -> None:
     """Every expert's stored rows equal the reference launch's bit for bit and
-    no pad row is stored; under active experts an expert without routed rows
-    stores nothing."""
+    no pad row is stored; an expert without routed rows (not active) stores
+    nothing."""
     for e, stored in enumerate(want["store_rows"].tolist()):
         block = got[_BLOCK * e : _BLOCK * (e + 1)]
         assert bool((block[stored:] == -1.0).all()), f"expert {e} stored a pad row"
         rows = slice(_BLOCK * e, _BLOCK * e + stored)
         assert torch.equal(got[rows].view(torch.int16), ref[rows].view(torch.int16)), e
-        if active and stored == 0:
+        if stored == 0:
             assert bool((block == -1.0).all()), e
 
 
@@ -1026,19 +1011,6 @@ def test_route_writes_the_reference_tables_and_signals_the_down_rows(tokens):
         # The folded scale of slot i is its row's scale times choice i's weight.
         want_scale = scale[hit] * fold.weights.reshape(-1)[: hit.numel()]
         assert torch.equal(fold.row_scale[hit].view(torch.int32), want_scale.view(torch.int32))
-
-
-def test_every_expert_mines_without_active_experts():
-    """Without ``active_experts`` an expert with no routed rows still mines its
-    whole block of pad rows (``pad_valid`` the full block)."""
-    p = _route_case(64, 7, empty=(20, 31))
-    want = _route_tables(p["ids"], p["id_map"], p["key"], p["d_key"], active=False)
-    assert int(want["pad_valid"][20]) == _BLOCK
-    ref = _route_launch(p, want["segments"], want["a_rows"], want["store_rows"], active=False)
-    route, tables = _route(p, want)
-    got = _route_launch(p, *tables, route=route, active=False)
-    _assert_tables(route, tables, want)
-    _assert_stored(got, ref, want, active=False)
 
 
 def test_an_overflowing_expert_keeps_its_block_and_drops_the_rest():
