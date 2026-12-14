@@ -139,7 +139,7 @@ func requireTxDetails(t *testing.T, s *Store, db walletdb.DB, tx *wire.MsgTx, re
 		require.NotNil(t, details)
 		require.Equal(t, txid, details.Hash)
 		require.Equal(t, received, details.Received)
-		requireSameTx(t, tx, &details.MsgTx)
+		require.Equal(t, serializeTx(t, tx), serializeTx(t, &details.MsgTx))
 		require.Equal(t, tx.WitnessHash(), details.MsgTx.WitnessHash())
 
 		return nil
