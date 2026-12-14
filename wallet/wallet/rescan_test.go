@@ -464,7 +464,7 @@ func TestSyncWithChainRescanRequest(t *testing.T) {
 
 	birthday := rescanTestStamp(w.ChainParams(), 0)
 	c.rescanResults <- nil
-	require.NoError(t, w.syncWithChain(&birthday))
+	require.NoError(t, w.syncWithChain(&birthday, nil))
 
 	call := receive(t, c.rescans, "the rescan request")
 	assert.Empty(t, c.rescans, "syncWithChain made more than one rescan request")

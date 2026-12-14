@@ -34,13 +34,13 @@ func (w *Wallet) handleChainNotifications() {
 
 	// A failed attempt may already have committed the birthday block and
 	// several recovery batches. Resume from the database on every retry.
-	resync := func() error {
+	resync := func(detached *chain.BlockDisconnected) error {
 		w.SetChainSynced(false)
 		store := &walletBirthdayStore{db: w.db, manager: w.Manager}
 		for !w.ShuttingDown() {
 			birthday, err := birthdaySanityCheck(chainClient, store)
 			if err == nil || waddrmgr.IsError(err, waddrmgr.ErrBirthdayBlockNotSet) {
-				err = w.syncWithChain(birthday)
+				err = w.syncWithChain(birthday, detached)
 			}
 			if err == nil {
 				return nil
@@ -69,7 +69,11 @@ func (w *Wallet) handleChainNotifications() {
 			// watch set. Reconcile both stores and rebuild watches before
 			// accepting replacement blocks.
 			case chain.ClientConnected, chain.BlockDisconnected:
-				if err := resync(); err != nil {
+				var detached *chain.BlockDisconnected
+				if block, ok := n.(chain.BlockDisconnected); ok {
+					detached = &block
+				}
+				if err := resync(detached); err != nil {
 					log.Infof("Stopped waiting for wallet sync due to error: %v", err)
 
 					return
@@ -100,7 +104,7 @@ func (w *Wallet) handleChainNotifications() {
 			case <-w.quitChan():
 				return
 			}
-			if err := resync(); err != nil {
+			if err := resync(nil); err != nil {
 				return
 			}
 		case <-w.quit:

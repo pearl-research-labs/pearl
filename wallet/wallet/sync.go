@@ -41,7 +41,7 @@ func (w *Wallet) activeData(dbtx walletdb.ReadTx) ([]btcutil.Address, []wtxmgr.C
 // connection. It creates a rescan request and blocks until the rescan has
 // finished. The birthday block can be passed in, if set, to ensure we can
 // properly detect if it gets rolled back.
-func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
+func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp, detached *chain.BlockDisconnected) error {
 	chainClient, err := w.requireChainClient()
 	if err != nil {
 		return err
@@ -96,7 +96,7 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 
 	// Compare previously-seen blocks against the current chain and roll back the ones it no longer has. This comes
 	// before recovery, which scans upward from the wallet's tip and relies on that tip still being on the chain.
-	if err := w.rollbackToChain(chainClient); err != nil {
+	if err := w.rollbackToChain(chainClient, detached); err != nil {
 		return err
 	}
 
@@ -158,7 +158,7 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 // rollbackToChain compares the blocks the wallet has previously seen against
 // the current chain and rolls back the ones that are no longer part of it, so
 // that the rescan which follows re-applies the canonical chain.
-func (w *Wallet) rollbackToChain(chainClient chainConn) error {
+func (w *Wallet) rollbackToChain(chainClient chainConn, detached *chain.BlockDisconnected) error {
 	// The address manager's hash history is overwritten with canonical
 	// hashes as blocks are connected, so a reorg the wallet never applied
 	// survives only in the transaction store.
@@ -194,6 +194,14 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 	})
 	if err != nil {
 		return err
+	}
+
+	// A shorter matching prefix can just be a lagging peer or cache.
+	// Detaching a coinbase deletes its pending spenders, so wait for a
+	// divergent header or a live disconnection of the stored tip.
+	if bestHeight < syncedTo.Height && target.Height == bestHeight &&
+		(detached == nil || detached.Hash != syncedTo.Hash || detached.Height != bestHeight+1) {
+		return fmt.Errorf("%w: waiting for headers beyond height %d", wtxmgr.ErrBlockReplaced, bestHeight)
 	}
 
 	// A stale block at or below the fork point has to be detached

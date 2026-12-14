@@ -97,7 +97,7 @@ func TestSyncFindsPaymentInReplacedTip(t *testing.T) {
 
 		client := &staleTipChainClient{tip: forkHeight + 1, payment: payment}
 		w.chainClient = client
-		require.NoError(t, w.syncWithChain(testBirthdayStamp()))
+		require.NoError(t, w.syncWithChain(testBirthdayStamp(), nil))
 
 		rescanHeight := int32(-1)
 		for h := forkHeight - 2; h <= forkHeight+1; h++ {
@@ -132,7 +132,10 @@ func TestRollbackFromHigherWalletTip(t *testing.T) {
 	setBirthdayBlock(t, w)
 	mineCoinbase(t, w, orphanedBranch, forkHeight)
 	c := &boundedReorgChain{reorgChainConn{branch: canonicalBranch, tip: forkHeight - 1}}
-	require.NoError(t, w.rollbackToChain(c))
+	require.ErrorIs(t, w.rollbackToChain(c, nil), wtxmgr.ErrBlockReplaced)
+	require.Equal(t, forkHeight, w.SyncedTo().Height)
+	c.tip = forkHeight
+	require.NoError(t, w.rollbackToChain(c, nil))
 	require.Equal(t, forkHeight-1, w.SyncedTo().Height)
 }
 
@@ -169,9 +172,9 @@ func TestRecoveryBranchChange(t *testing.T) {
 	setBirthdayBlock(t, w)
 	c := &changingTipClient{staleTipChainClient{tip: forkHeight + 1, payment: payment}, true}
 	w.chainClient = c
-	require.ErrorIs(t, w.syncWithChain(testBirthdayStamp()), wtxmgr.ErrBlockReplaced)
+	require.ErrorIs(t, w.syncWithChain(testBirthdayStamp(), nil), wtxmgr.ErrBlockReplaced)
 	require.Equal(t, forkHeight, w.SyncedTo().Height)
-	require.NoError(t, w.syncWithChain(testBirthdayStamp()))
+	require.NoError(t, w.syncWithChain(testBirthdayStamp(), nil))
 	require.NotNil(t, txDetails(t, w, payment.TxHash()))
 }
 
@@ -204,7 +207,7 @@ func TestRecoveryWaitsForPeer(t *testing.T) {
 	}))
 	c := &delayedPeer{staleTipChainClient: staleTipChainClient{tip: forkHeight - 1, payment: payment}}
 	w.chainClient = c
-	require.NoError(t, w.syncWithChain(testBirthdayStamp()))
+	require.NoError(t, w.syncWithChain(testBirthdayStamp(), nil))
 	require.NotNil(t, txDetails(t, w, payment.TxHash()))
 	require.Equal(t, forkHeight, w.SyncedTo().Height)
 }
