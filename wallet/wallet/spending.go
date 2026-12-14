@@ -155,7 +155,12 @@ func (w *Wallet) verifyParent(v *spendView, id chainhash.Hash, depth int) []chai
 		return nil
 	}
 	tx := btcutil.NewTx(parent)
-	if blockchain.CheckTransactionSanity(tx) != nil || mempool.CheckTransactionStandard(tx, v.tip.Height+1, time.Unix(0, 0), txrules.DefaultRelayFeePerKb, 2) != nil {
+	if err := blockchain.CheckTransactionSanity(tx); err != nil {
+		return nil
+	}
+	if err := mempool.CheckTransactionStandard(
+		tx, v.tip.Height+1, time.Unix(0, 0), txrules.DefaultRelayFeePerKb, mempool.DefaultMaxTxVersion,
+	); err != nil {
 		return nil
 	}
 	var total btcutil.Amount

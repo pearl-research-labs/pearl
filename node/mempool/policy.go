@@ -15,6 +15,9 @@ import (
 )
 
 const (
+	// DefaultMaxTxVersion is the highest transaction version accepted by the default relay policy.
+	DefaultMaxTxVersion = 2
+
 	// maxStandardP2SHSigOps is the maximum number of signature operations
 	// that are considered standard in a pay-to-script-hash script.
 	maxStandardP2SHSigOps = 15
