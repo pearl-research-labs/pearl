@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"fmt"
-
 	"testing"
 	"time"
 
@@ -212,4 +211,39 @@ func TestReplacedBlockTransactionResyncs(t *testing.T) {
 	c.notify(t, chain.FilteredBlockConnected{PrevHash: rescanTestHash(params, height-1), RelevantTxs: []*wtxmgr.TxRecord{found}, Block: block})
 	c.barrier(t)
 	require.Equal(t, block.Block, txDetails(t, w.Wallet, found.Hash).Block.Block)
+}
+
+func TestSendReadiness(t *testing.T) {
+	tip := waddrmgr.BlockStamp{Height: testBlockHeight, Hash: *testBlockHash}
+	ready := func() *chain.SyncProgress { return readyAt(tip.Height, tip.Hash) }
+	require.Empty(t, syncStatus(ready(), tip, true).SendUnavailable)
+	require.False(t, syncStatus(ready(), tip, false).Synced)
+
+	t.Run("synced without relay", func(t *testing.T) {
+		p := ready()
+		p.RelayPeers = 0
+		status := syncStatus(p, tip, true)
+		require.True(t, status.Synced)
+		require.Contains(t, status.SendUnavailable, "relay")
+	})
+	for _, tc := range []struct {
+		name   string
+		change func(*chain.SyncProgress)
+		reason string
+	}{
+		{"disconnected", func(p *chain.SyncProgress) { p.Connections = 0 }, "no connected peers"},
+		{"incompatible", func(p *chain.SyncProgress) { p.Incompatible = true }, "compact filters"},
+		{"peer ahead", func(p *chain.SyncProgress) { p.BestPeerHeight++ }, "headers"},
+		{"peer behind", func(p *chain.SyncProgress) { p.BestPeerHeight-- }, "headers"},
+		{"filters behind", func(p *chain.SyncProgress) { p.FilterHeaderHeight-- }, "headers"},
+		{"different tip", func(p *chain.SyncProgress) { p.TipHash[0] ^= 1 }, "wallet history"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := ready()
+			tc.change(p)
+			status := syncStatus(p, tip, true)
+			require.False(t, status.Synced)
+			require.Contains(t, status.SendUnavailable, tc.reason)
+		})
+	}
 }

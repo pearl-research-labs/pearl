@@ -108,6 +108,72 @@ func testStore(t *testing.T) (*Store, walletdb.DB) {
 	return s, db
 }
 
+// scanTestStore is a store with a set of named transactions inserted through the public API.
+type scanTestStore struct {
+	store *Store
+	db    walletdb.DB
+	recs  map[string]*TxRecord
+}
+
+func newScanTestStore(t *testing.T) *scanTestStore {
+	t.Helper()
+
+	s, db := testStore(t)
+
+	return &scanTestStore{store: s, db: db, recs: make(map[string]*TxRecord)}
+}
+
+// insert records tx under name, mined in block (unmined if block is nil), and marks the outputs listed in credits
+// as credits, those listed in change as change credits.
+func (s *scanTestStore) insert(t *testing.T, name string, tx *wire.MsgTx, block *BlockMeta, credits,
+	change []uint32) *TxRecord {
+
+	t.Helper()
+
+	rec, err := NewTxRecordFromMsgTx(tx, timeNow())
+	require.NoError(t, err)
+	if prev, ok := s.recs[name]; ok {
+		require.Equal(t, prev.Hash, rec.Hash, "name %s reused for another transaction", name)
+	}
+	s.recs[name] = rec
+
+	s.update(t, func(ns walletdb.ReadWriteBucket) {
+		require.NoError(t, s.store.InsertTx(ns, rec, block))
+		for _, i := range credits {
+			require.NoError(t, s.store.AddCredit(ns, rec, block, i, false))
+		}
+		for _, i := range change {
+			require.NoError(t, s.store.AddCredit(ns, rec, block, i, true))
+		}
+	})
+
+	return rec
+}
+
+func (s *scanTestStore) hash(name string) *chainhash.Hash {
+	return &s.recs[name].Hash
+}
+
+func (s *scanTestStore) outPoint(name string, index uint32) wire.OutPoint {
+	return wire.OutPoint{Hash: *s.hash(name), Index: index}
+}
+
+func (s *scanTestStore) update(t *testing.T, f func(ns walletdb.ReadWriteBucket)) {
+	t.Helper()
+
+	commitDBTx(t, s.db, f)
+}
+
+func (s *scanTestStore) view(t *testing.T, f func(ns walletdb.ReadBucket)) {
+	t.Helper()
+
+	err := walletdb.View(s.db, func(dbtx walletdb.ReadTx) error {
+		f(dbtx.ReadBucket(namespaceKey))
+		return nil
+	})
+	require.NoError(t, err)
+}
+
 // txRecord returns a record of tx received at received.
 func txRecord(t *testing.T, tx *wire.MsgTx, received time.Time) *TxRecord {
 	t.Helper()
