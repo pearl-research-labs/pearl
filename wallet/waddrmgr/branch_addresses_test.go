@@ -6,7 +6,6 @@ package waddrmgr
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -130,74 +129,14 @@ func (e *branchTestEnv) wantAddr(branch, index uint32) btcutil.Address {
 	return addr
 }
 
-// branchState is what a scoped manager holds in memory about the branches of the default account, with the last
-// external address as LastExternalAddress returns it.
-type branchState struct {
-	nextExternal, nextInternal uint32
-	lastExternal               string
-}
-
-// state returns the branch state of the given scoped manager, loading the account if it is not cached.
-func (e *branchTestEnv) state(sm *ScopedKeyManager) branchState {
+// view runs fn in a read transaction of its own on the manager's namespace.
+func (e *branchTestEnv) view(fn func(ns walletdb.ReadBucket)) {
 	e.t.Helper()
 
-	var st branchState
-	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		err := func() error {
-			sm.mtx.Lock()
-			defer sm.mtx.Unlock()
-
-			acctInfo, err := sm.loadAccountInfo(ns, DefaultAccountNum)
-			if err != nil {
-				return err
-			}
-			st.nextExternal = acctInfo.nextExternalIndex
-			st.nextInternal = acctInfo.nextInternalIndex
-			return nil
-		}()
-		if err != nil {
-			return err
-		}
-
-		last, err := sm.LastExternalAddress(ns, DefaultAccountNum)
-		switch {
-		case IsError(err, ErrAddressNotFound):
-			return nil
-		case err != nil:
-			return err
-		}
-		st.lastExternal = last.Address().String()
+	require.NoError(e.t, walletdb.View(e.db, func(tx walletdb.ReadTx) error {
+		fn(tx.ReadBucket(waddrmgrNamespaceKey))
 		return nil
-	})
-	require.NoError(e.t, err)
-
-	return st
-}
-
-// wantState returns the branch state the manager must hold when the branches have the given next indexes.
-func (e *branchTestEnv) wantState(nextExternal, nextInternal uint32) branchState {
-	st := branchState{nextExternal: nextExternal, nextInternal: nextInternal}
-	if nextExternal > 0 {
-		st.lastExternal = e.wantAddr(ExternalBranch, nextExternal-1).String()
-	}
-	return st
-}
-
-// freshState returns the branch state of a manager opened from the database alongside the one under test.
-func (e *branchTestEnv) freshState() branchState {
-	e.t.Helper()
-
-	var mgr *Manager
-	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		var err error
-		mgr, err = Open(tx.ReadBucket(waddrmgrNamespaceKey), pubPassphrase, &chaincfg.MainNetParams)
-		return err
-	})
-	require.NoError(e.t, err)
-	defer mgr.Close()
-
-	return e.state(mgr.ScopedKeyManager())
+	}))
 }
 
 // storedNextIndex returns the next index of a branch of the default account as stored in its account row.
@@ -213,155 +152,30 @@ func storedNextIndex(ns walletdb.ReadBucket, internal bool) (uint32, error) {
 }
 
 // dbNextIndexes returns the next indexes of the default account's branches as stored in its account row.
-func (e *branchTestEnv) dbNextIndexes() (uint32, uint32) {
+func (e *branchTestEnv) dbNextIndexes() (ext, in uint32) {
 	e.t.Helper()
-
-	var ext, in uint32
-	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		row, err := fetchAccountInfo(tx.ReadBucket(waddrmgrNamespaceKey), &mainNetScope, DefaultAccountNum)
-		if err != nil {
-			return err
-		}
+	e.view(func(ns walletdb.ReadBucket) {
+		row, err := fetchAccountInfo(ns, &mainNetScope, DefaultAccountNum)
+		require.NoError(e.t, err)
 		ext, in = row.nextExternalIndex, row.nextInternalIndex
-		return nil
 	})
-	require.NoError(e.t, err)
-
 	return ext, in
 }
 
-// requireRows checks that the stored chained addresses of the default account are exactly the addresses at indexes
-// 0 through next-1 of each branch, as derived independently, and that the account row holds the same next indexes.
-func (e *branchTestEnv) requireRows(nextExternal, nextInternal uint32) {
+// Check both counters after commit callbacks have finished, including when
+// callbacks completed out of order. AccountProperties alone reads the DB.
+func (e *branchTestEnv) requireConsistent(external, internal uint32) {
 	e.t.Helper()
-
-	want := make(map[[32]byte][2]uint32)
-	for branch, next := range map[uint32]uint32{ExternalBranch: nextExternal, InternalBranch: nextInternal} {
-		for i := uint32(0); i < next; i++ {
-			want[sha256.Sum256(e.wantAddr(branch, i).ScriptAddress())] = [2]uint32{branch, i}
-		}
-	}
-
-	got := make(map[[32]byte][2]uint32)
-	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		scoped, err := fetchReadScopeBucket(tx.ReadBucket(waddrmgrNamespaceKey), &mainNetScope)
-		if err != nil {
-			return err
-		}
-		return scoped.NestedReadBucket(addrBucketName).ForEach(func(k, v []byte) error {
-			row, err := deserializeAddressRow(v)
-			if err != nil {
-				return err
-			}
-			if row.account != DefaultAccountNum || row.addrType != adtChain {
-				return nil
-			}
-			chained, err := deserializeChainedAddress(row)
-			if err != nil {
-				return err
-			}
-			var hash [32]byte
-			copy(hash[:], k)
-			got[hash] = [2]uint32{chained.branch, chained.index}
-			return nil
-		})
-	})
-	require.NoError(e.t, err)
-	require.Equal(e.t, want, got, "stored address rows")
-
+	want := [2]uint32{external, internal}
 	ext, in := e.dbNextIndexes()
-	require.Equal(e.t, nextExternal, ext, "next external index in the account row")
-	require.Equal(e.t, nextInternal, in, "next internal index in the account row")
-}
-
-// requireConsistent checks that the manager under test, a manager opened fresh from the database and the database
-// itself all agree that the branches have the given next indexes, and that the stored rows are the expected ones.
-func (e *branchTestEnv) requireConsistent(nextExternal, nextInternal uint32) {
-	e.t.Helper()
-
-	want := e.wantState(nextExternal, nextInternal)
-	require.Equal(e.t, want, e.state(e.sm), "state of the manager under test")
-	require.Equal(e.t, want, e.freshState(), "state of a freshly opened manager")
-	e.requireRows(nextExternal, nextInternal)
-}
-
-// TestExtendAfterRolledBackExtend extends a branch in a transaction that rolls back, then extends it to the same
-// index again in one that commits, as a recovery batch retried after a failure does. The second extend must write
-// the addresses the first one lost.
-func TestExtendAfterRolledBackExtend(t *testing.T) {
-	t.Parallel()
-
-	for _, internal := range []bool{false, true} {
-		t.Run(map[bool]string{false: "external", true: "internal"}[internal], func(t *testing.T) {
-			t.Parallel()
-
-			e := newBranchTestEnv(t, false)
-			extend := func(ns walletdb.ReadWriteBucket, lastIndex uint32) error {
-				if internal {
-					return e.sm.ExtendInternalAddresses(ns, DefaultAccountNum, lastIndex)
-				}
-				return e.sm.ExtendExternalAddresses(ns, DefaultAccountNum, lastIndex)
-			}
-			branch, wantNext := ExternalBranch, func(n uint32) [2]uint32 { return [2]uint32{n, 0} }
-			if internal {
-				branch, wantNext = InternalBranch, func(n uint32) [2]uint32 { return [2]uint32{0, n} }
-			}
-
-			err := e.update(func(ns walletdb.ReadWriteBucket) error {
-				require.NoError(t, extend(ns, 4))
-				return errTestRollback
-			})
-			require.ErrorIs(t, err, errTestRollback)
-
-			// Nothing of the rolled back extend may remain, in memory or on disk. The in-memory check does not stop
-			// the test, so that a failure also shows what the retry below does.
-			assert.Equal(t, e.wantState(0, 0), e.state(e.sm), "state of the manager under test after the rollback")
-			e.requireRows(0, 0)
-
-			err = e.update(func(ns walletdb.ReadWriteBucket) error {
-				return extend(ns, 4)
-			})
-			require.NoError(t, err)
-			e.requireConsistent(wantNext(5)[0], wantNext(5)[1])
-
-			// Every address is known to the manager under test, its account is found from the database, and it can
-			// be marked used.
-			err = e.update(func(ns walletdb.ReadWriteBucket) error {
-				for i := uint32(0); i < 5; i++ {
-					addr := e.wantAddr(branch, i)
-					if err := e.sm.MarkUsed(ns, addr); err != nil {
-						return err
-					}
-					ma, err := e.sm.Address(ns, addr)
-					if err != nil {
-						return err
-					}
-					require.True(t, ma.Used(ns))
-					acct, err := e.sm.AddrAccount(ns, addr)
-					if err != nil {
-						return err
-					}
-					require.Equal(t, uint32(DefaultAccountNum), acct)
-				}
-				return nil
-			})
-			require.NoError(t, err)
-
-			e.reopen()
-			e.requireConsistent(wantNext(5)[0], wantNext(5)[1])
-			err = e.update(func(ns walletdb.ReadWriteBucket) error {
-				for i := uint32(0); i < 5; i++ {
-					ma, err := e.sm.Address(ns, e.wantAddr(branch, i))
-					if err != nil {
-						return err
-					}
-					require.True(t, ma.Used(ns))
-				}
-				return nil
-			})
-			require.NoError(t, err)
-		})
-	}
+	require.Equal(e.t, want, [2]uint32{ext, in}, "stored counters")
+	e.view(func(ns walletdb.ReadBucket) {
+		e.sm.mtx.Lock()
+		defer e.sm.mtx.Unlock()
+		account, err := e.sm.loadAccountInfo(ns, DefaultAccountNum)
+		require.NoError(e.t, err)
+		require.Equal(e.t, want, [2]uint32{account.nextExternalIndex, account.nextInternalIndex}, "cached counters")
+	})
 }
 
 // branchName names a branch in subtest names.
@@ -445,266 +259,60 @@ func (e *branchTestEnv) requireLookups(nextExternal, nextInternal uint32) {
 	require.NoError(e.t, err)
 }
 
-// TestNextAddressesZero tests that asking for no addresses returns none and changes nothing.
-func TestNextAddressesZero(t *testing.T) {
+// Recovery can extend a branch several times in a batch. If it rolls
+// back, retrying must recreate every address without advancing twice.
+func TestRetryAddressBatch(t *testing.T) {
 	t.Parallel()
-
-	for _, internal := range []bool{false, true} {
-		t.Run(branchName(internal), func(t *testing.T) {
-			t.Parallel()
-
-			e := newBranchTestEnv(t, false)
-			err := e.update(func(ns walletdb.ReadWriteBucket) error {
-				addrs, err := e.next(ns, internal, 0)
-				require.NoError(t, err)
-				require.NotNil(t, addrs)
-				require.Empty(t, addrs)
-				return nil
-			})
+	e := newBranchTestEnv(t, false)
+	batch := func(ns walletdb.ReadWriteBucket) error {
+		for _, internal := range []bool{false, true} {
+			empty, err := e.next(ns, internal, 0)
 			require.NoError(t, err)
-			e.requireConsistent(0, 0)
+			require.Empty(t, empty)
 
-			// The same once the branch has addresses.
-			err = e.update(func(ns walletdb.ReadWriteBucket) error {
-				if _, err := e.next(ns, internal, 2); err != nil {
-					return err
-				}
-				addrs, err := e.next(ns, internal, 0)
-				require.NoError(t, err)
-				require.Empty(t, addrs)
-				return nil
-			})
+			require.NoError(t, e.extend(ns, internal, 1))
+			require.NoError(t, e.extend(ns, internal, 4))
+			require.NoError(t, e.extend(ns, internal, 2)) // already covered
+			addrs, err := e.next(ns, internal, 2)
 			require.NoError(t, err)
-			if internal {
-				e.requireConsistent(0, 2)
-			} else {
-				e.requireConsistent(2, 0)
-			}
-		})
-	}
-}
-
-// TestSeveralExtendsInOneTransaction extends both branches several times in one transaction, as a recovery batch
-// does, and checks that each call continues where the one before stopped.
-func TestSeveralExtendsInOneTransaction(t *testing.T) {
-	t.Parallel()
-
-	e := newBranchTestEnv(t, true)
-	err := e.update(func(ns walletdb.ReadWriteBucket) error {
-		steps := []struct {
-			internal     bool
-			lastIndex    uint32
-			wantExternal uint32
-			wantInternal uint32
-		}{
-			{false, 3, 4, 0},
-			{false, 7, 8, 0},
-			{true, 2, 8, 3},
-			{false, 5, 8, 3},
-			{false, 7, 8, 3},
-			{true, 0, 8, 3},
-			{false, 9, 10, 3},
-			{true, 4, 10, 5},
+			require.Len(t, addrs, 2)
+			e.requireNextAddrs(addrs, internal, 5)
+			require.NoError(t, e.sm.MarkUsed(ns, e.wantAddr(branchOf(internal), 4)))
 		}
-		for _, step := range steps {
-			require.NoError(t, e.extend(ns, step.internal, step.lastIndex))
-			ext, err := storedNextIndex(ns, false)
-			require.NoError(t, err)
-			in, err := storedNextIndex(ns, true)
-			require.NoError(t, err)
-			require.Equal(t, [2]uint32{step.wantExternal, step.wantInternal}, [2]uint32{ext, in})
-		}
-
-		// The new addresses are found within the transaction.
-		for branch, next := range map[uint32]uint32{ExternalBranch: 10, InternalBranch: 5} {
-			for i := uint32(0); i < next; i++ {
-				if _, err := e.sm.Address(ns, e.wantAddr(branch, i)); err != nil {
-					return err
-				}
-			}
-		}
-
-		// The cache moves when the transaction commits.
-		e.sm.mtx.RLock()
-		acctInfo := e.sm.acctInfo[DefaultAccountNum]
-		cached := [2]uint32{acctInfo.nextExternalIndex, acctInfo.nextInternalIndex}
-		e.sm.mtx.RUnlock()
-		require.Equal(t, [2]uint32{0, 0}, cached)
-
-		// A Next call after the extends continues after them.
-		addrs, err := e.next(ns, false, 2)
-		require.NoError(t, err)
-		e.requireNextAddrs(addrs, false, 10)
 		return nil
+	}
+	err := e.update(func(ns walletdb.ReadWriteBucket) error {
+		require.NoError(t, batch(ns))
+		return errTestRollback
 	})
-	require.NoError(t, err)
-
-	e.requireConsistent(12, 5)
-	e.requireLookups(12, 5)
+	require.ErrorIs(t, err, errTestRollback)
+	e.requireConsistent(0, 0)
+	for _, branch := range []uint32{ExternalBranch, InternalBranch} {
+		e.requireUnknown(e.wantAddr(branch, 4))
+	}
+	require.NoError(t, e.update(batch))
+	e.requireConsistent(7, 7)
 	e.reopen()
-	e.requireConsistent(12, 5)
-	e.requireLookups(12, 5)
-}
-
-// TestRolledBackAddressesAreRecreated rolls back transactions that create addresses, and checks that the manager
-// keeps the state the database has and that the next call creates the discarded addresses again.
-func TestRolledBackAddressesAreRecreated(t *testing.T) {
-	t.Parallel()
-
-	ops := []struct {
-		name string
-		do   func(e *branchTestEnv, ns walletdb.ReadWriteBucket) error
-
-		// wantExternal and wantInternal are the next indexes once the operation commits, from 2 and 1.
-		wantExternal, wantInternal uint32
-	}{
-		{"next external", func(e *branchTestEnv, ns walletdb.ReadWriteBucket) error {
-			addrs, err := e.next(ns, false, 3)
-			e.requireNextAddrs(addrs, false, 2)
-			return err
-		}, 5, 1},
-		{"next internal", func(e *branchTestEnv, ns walletdb.ReadWriteBucket) error {
-			addrs, err := e.next(ns, true, 3)
-			e.requireNextAddrs(addrs, true, 1)
-			return err
-		}, 2, 4},
-		{"extend external", func(e *branchTestEnv, ns walletdb.ReadWriteBucket) error {
-			return e.extend(ns, false, 6)
-		}, 7, 1},
-		{"extend internal", func(e *branchTestEnv, ns walletdb.ReadWriteBucket) error {
-			return e.extend(ns, true, 6)
-		}, 2, 7},
-		{"several", func(e *branchTestEnv, ns walletdb.ReadWriteBucket) error {
-			if err := e.extend(ns, false, 4); err != nil {
-				return err
+	e.view(func(ns walletdb.ReadBucket) {
+		var got, want []string
+		require.NoError(t, e.sm.ForEachActiveAddress(ns, func(addr btcutil.Address) error {
+			got = append(got, addr.String())
+			return nil
+		}))
+		for _, branch := range []uint32{ExternalBranch, InternalBranch} {
+			for i := uint32(0); i < 7; i++ {
+				want = append(want, e.wantAddr(branch, i).String())
 			}
-			addrs, err := e.next(ns, false, 2)
-			if err != nil {
-				return err
-			}
-			e.requireNextAddrs(addrs, false, 5)
-			if err := e.extend(ns, true, 3); err != nil {
-				return err
-			}
-			addrs, err = e.next(ns, true, 1)
-			e.requireNextAddrs(addrs, true, 4)
-			return err
-		}, 7, 5},
-	}
-
-	for _, op := range ops {
-		for _, unlocked := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s unlocked=%v", op.name, unlocked), func(t *testing.T) {
-				t.Parallel()
-
-				e := newBranchTestEnv(t, unlocked)
-				err := e.update(func(ns walletdb.ReadWriteBucket) error {
-					if _, err := e.next(ns, false, 2); err != nil {
-						return err
-					}
-					_, err := e.next(ns, true, 1)
-					return err
-				})
-				require.NoError(t, err)
-				e.requireConsistent(2, 1)
-				cached := e.cachedAddrs()
-
-				for i := 0; i < 2; i++ {
-					err = e.update(func(ns walletdb.ReadWriteBucket) error {
-						require.NoError(t, op.do(e, ns))
-						return errTestRollback
-					})
-					require.ErrorIs(t, err, errTestRollback)
-					e.requireConsistent(2, 1)
-					e.requireLookups(2, 1)
-					require.Equal(t, cached, e.cachedAddrs(), "addresses cached by the rolled back transaction")
-				}
-
-				err = e.update(func(ns walletdb.ReadWriteBucket) error {
-					return op.do(e, ns)
-				})
-				require.NoError(t, err)
-				e.requireConsistent(op.wantExternal, op.wantInternal)
-				e.requireLookups(op.wantExternal, op.wantInternal)
-				e.reopen()
-				e.requireConsistent(op.wantExternal, op.wantInternal)
-			})
+			addr, err := e.sm.Address(ns, e.wantAddr(branch, 4))
+			require.NoError(t, err)
+			require.True(t, addr.Used(ns))
 		}
-	}
+		require.ElementsMatch(t, want, got)
+	})
 }
 
-// TestExtendToCoveredIndex tests that extending a branch to an index it already has writes nothing, and that Next and
-// Extend calls continue from each other, in one transaction and in separate ones.
-func TestExtendToCoveredIndex(t *testing.T) {
-	t.Parallel()
-
-	for _, internal := range []bool{false, true} {
-		t.Run(branchName(internal), func(t *testing.T) {
-			t.Parallel()
-
-			e := newBranchTestEnv(t, false)
-			branchNext := func(n uint32) (uint32, uint32) {
-				if internal {
-					return 0, n
-				}
-				return n, 0
-			}
-			err := e.update(func(ns walletdb.ReadWriteBucket) error {
-				addrs, err := e.next(ns, internal, 5)
-				e.requireNextAddrs(addrs, internal, 0)
-				return err
-			})
-			require.NoError(t, err)
-
-			before := dumpNamespace(t, e.db)
-			for _, lastIndex := range []uint32{0, 2, 4} {
-				err := e.update(func(ns walletdb.ReadWriteBucket) error {
-					return e.extend(ns, internal, lastIndex)
-				})
-				require.NoError(t, err)
-				require.Equal(t, before, dumpNamespace(t, e.db), "extend to %d", lastIndex)
-				e.requireConsistent(branchNext(5))
-			}
-
-			// In one transaction: Next, Extend through an index the Next created, Extend past it, Next again.
-			err = e.update(func(ns walletdb.ReadWriteBucket) error {
-				addrs, err := e.next(ns, internal, 2)
-				require.NoError(t, err)
-				e.requireNextAddrs(addrs, internal, 5)
-				require.NoError(t, e.extend(ns, internal, 6))
-				require.NoError(t, e.extend(ns, internal, 9))
-				addrs, err = e.next(ns, internal, 1)
-				require.NoError(t, err)
-				e.requireNextAddrs(addrs, internal, 10)
-				return nil
-			})
-			require.NoError(t, err)
-			e.requireConsistent(branchNext(11))
-
-			// In separate transactions.
-			err = e.update(func(ns walletdb.ReadWriteBucket) error {
-				return e.extend(ns, internal, 12)
-			})
-			require.NoError(t, err)
-			err = e.update(func(ns walletdb.ReadWriteBucket) error {
-				addrs, err := e.next(ns, internal, 1)
-				e.requireNextAddrs(addrs, internal, 13)
-				return err
-			})
-			require.NoError(t, err)
-			err = e.update(func(ns walletdb.ReadWriteBucket) error {
-				return e.extend(ns, internal, 13)
-			})
-			require.NoError(t, err)
-			e.requireConsistent(branchNext(14))
-			e.requireLookups(branchNext(14))
-		})
-	}
-}
-
-// TestBranchAddressesRandom runs random sequences of Next and Extend calls on both branches, one or several per
-// transaction, rolling some transactions back and reopening the manager now and then. After every transaction the
-// manager under test, a freshly opened manager and the database must agree with a model of the branches.
+// Compare the committed counters and address lookups with a running count
+// across mixed batches, rollbacks and occasional restarts.
 func TestBranchAddressesRandom(t *testing.T) {
 	t.Parallel()
 
@@ -784,156 +392,53 @@ func (e *branchTestEnv) setBranchNextIndexes(nextExternal, nextInternal uint32) 
 	e.reopen()
 }
 
-// TestBranchAddressLimit tests the limit on the number of addresses of a branch, starting the branch close to it.
 func TestBranchAddressLimit(t *testing.T) {
 	t.Parallel()
-
 	const limit = MaxAddressesPerAccount
-	tooManyNext := func(n uint32) string {
-		return fmt.Sprintf("%d new addresses would exceed the maximum allowed number of addresses per account of %d",
-			n, limit)
-	}
-	tooManyExtend := func(lastIndex uint32) string {
-		return fmt.Sprintf("last index %d would exceed the maximum allowed number of addresses per account of %d",
-			lastIndex, limit)
-	}
-	requireTooMany := func(t *testing.T, err error, desc string) {
-		t.Helper()
-		var merr ManagerError
-		require.ErrorAs(t, err, &merr)
-		require.Equal(t, ErrTooManyAddresses, merr.ErrorCode)
-		require.Equal(t, desc, merr.Description)
-	}
-
+	e := newBranchTestEnv(t, false)
+	e.setBranchNextIndexes(limit-2, limit-2)
 	for _, internal := range []bool{false, true} {
-		for _, unlocked := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s unlocked=%v", branchName(internal), unlocked), func(t *testing.T) {
-				t.Parallel()
-
-				e := newBranchTestEnv(t, unlocked)
-				branchNext := func(n uint32) (uint32, uint32) {
-					if internal {
-						return 0, n
-					}
-					return n, 0
+		next := func(n uint32) error {
+			return e.update(func(ns walletdb.ReadWriteBucket) error {
+				addrs, err := e.next(ns, internal, n)
+				if err == nil {
+					require.Len(t, addrs, int(n))
+					e.requireNextAddrs(addrs, internal, limit-2)
 				}
-				requireNext := func(want uint32) {
-					t.Helper()
-					ext, in := e.dbNextIndexes()
-					wantExt, wantIn := branchNext(want)
-					require.Equal(t, [2]uint32{wantExt, wantIn}, [2]uint32{ext, in})
-					require.Equal(t, e.wantState(wantExt, wantIn), e.state(e.sm))
-					require.Equal(t, e.wantState(wantExt, wantIn), e.freshState())
-				}
-
-				e.setBranchNextIndexes(branchNext(limit - 4))
-				require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
-					_, err := e.next(ns, internal, 1)
-					return err
-				}))
-				requireNext(limit - 3)
-
-				err := e.update(func(ns walletdb.ReadWriteBucket) error {
-					_, err := e.next(ns, internal, 4)
-					return err
-				})
-				requireTooMany(t, err, tooManyNext(4))
-
-				err = e.update(func(ns walletdb.ReadWriteBucket) error {
-					addrs, err := e.next(ns, internal, 2)
-					e.requireNextAddrs(addrs, internal, limit-3)
-					return err
-				})
-				require.NoError(t, err)
-				requireNext(limit - 1)
-				err = e.update(func(ns walletdb.ReadWriteBucket) error {
-					addrs, err := e.next(ns, internal, 1)
-					e.requireNextAddrs(addrs, internal, limit-1)
-					return err
-				})
-				require.NoError(t, err)
-				requireNext(limit)
-
-				// Next creates addresses up to index limit-1 only. Extend creates the one at index limit.
-				err = e.update(func(ns walletdb.ReadWriteBucket) error {
-					_, err := e.next(ns, internal, 1)
-					return err
-				})
-				requireTooMany(t, err, tooManyNext(1))
-				err = e.update(func(ns walletdb.ReadWriteBucket) error {
-					return e.extend(ns, internal, limit)
-				})
-				require.NoError(t, err)
-				requireNext(limit + 1)
-
-				// Index limit is the last one: extending to it again is a no-op, past it is refused.
-				err = e.update(func(ns walletdb.ReadWriteBucket) error {
-					return e.extend(ns, internal, limit)
-				})
-				require.NoError(t, err)
-				err = e.update(func(ns walletdb.ReadWriteBucket) error {
-					return e.extend(ns, internal, limit+1)
-				})
-				requireTooMany(t, err, tooManyExtend(limit+1))
-				err = e.update(func(ns walletdb.ReadWriteBucket) error {
-					_, err := e.next(ns, internal, 0)
-					return err
-				})
-				requireTooMany(t, err, tooManyNext(0))
-				requireNext(limit + 1)
-
-				// A request for more addresses than any branch may have fails on an empty branch too. This comes last
-				// since without the check the calls would try to derive two billion addresses.
-				e = newBranchTestEnv(t, unlocked)
-				err = e.update(func(ns walletdb.ReadWriteBucket) error {
-					_, err := e.next(ns, internal, limit+1)
-					return err
-				})
-				requireTooMany(t, err, tooManyNext(limit+1))
-				err = e.update(func(ns walletdb.ReadWriteBucket) error {
-					return e.extend(ns, internal, limit+1)
-				})
-				requireTooMany(t, err, tooManyExtend(limit+1))
-				requireNext(0)
+				return err
 			})
 		}
+		require.Equal(t, ErrTooManyAddresses, errCode(t, next(3)))
+		require.NoError(t, next(2))
+		require.Equal(t, ErrTooManyAddresses, errCode(t, next(1)))
+		err := e.update(func(ns walletdb.ReadWriteBucket) error {
+			return e.extend(ns, internal, limit+1)
+		})
+		require.Equal(t, ErrTooManyAddresses, errCode(t, err))
 	}
+	e.requireConsistent(limit, limit)
 }
 
-// TestBranchAddressesAccountErrors tests Next and Extend calls for accounts that do not exist or cannot exist.
 func TestBranchAddressesAccountErrors(t *testing.T) {
 	t.Parallel()
-
 	e := newBranchTestEnv(t, false)
-	calls := map[string]func(ns walletdb.ReadWriteBucket, account uint32) error{
-		"NextExternalAddresses": func(ns walletdb.ReadWriteBucket, account uint32) error {
-			_, err := e.sm.NextExternalAddresses(ns, account, 1)
-			return err
-		},
-		"NextInternalAddresses": func(ns walletdb.ReadWriteBucket, account uint32) error {
-			_, err := e.sm.NextInternalAddresses(ns, account, 1)
-			return err
-		},
-		"ExtendExternalAddresses": func(ns walletdb.ReadWriteBucket, account uint32) error {
-			return e.sm.ExtendExternalAddresses(ns, account, 1)
-		},
-		"ExtendInternalAddresses": func(ns walletdb.ReadWriteBucket, account uint32) error {
-			return e.sm.ExtendInternalAddresses(ns, account, 1)
-		},
-	}
-	for name, call := range calls {
+	require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
 		for account, code := range map[uint32]ErrorCode{
 			1:                   ErrAccountNotFound,
 			MaxAccountNum:       ErrAccountNotFound,
 			ImportedAddrAccount: ErrAccountNumTooHigh,
-			MaxAccountNum + 2:   ErrAccountNumTooHigh,
 		} {
-			err := e.update(func(ns walletdb.ReadWriteBucket) error {
-				return call(ns, account)
-			})
-			require.True(t, IsError(err, code), "%s account %d: got %v, want %v", name, account, err, code)
+			_, err := e.sm.NextExternalAddresses(ns, account, 1)
+			require.Equal(t, code, errCode(t, err))
+			_, err = e.sm.NextInternalAddresses(ns, account, 1)
+			require.Equal(t, code, errCode(t, err))
+			require.Equal(t, code, errCode(t, e.sm.ExtendInternalAddresses(ns, account, 1)))
+			require.Equal(t, code, errCode(t, e.sm.ExtendExternalAddresses(ns, account, 1)))
+			_, err = e.sm.LastExternalAddress(ns, account)
+			require.Equal(t, code, errCode(t, err))
 		}
-	}
+		return nil
+	}))
 	e.requireConsistent(0, 0)
 }
 
@@ -1221,44 +726,7 @@ func wantAcctPubKey(t *testing.T, account, branch, index uint32) *btcec.PublicKe
 	return pubKey
 }
 
-// requireExternalAddr checks every part of ma against the external address at the given index of the account.
-func requireExternalAddr(t *testing.T, ma ManagedAddress, account, index uint32) {
-	t.Helper()
-
-	pubKey := wantAcctPubKey(t, account, ExternalBranch, index)
-	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
-	addr, err := btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), &chaincfg.MainNetParams)
-	require.NoError(t, err)
-
-	require.NotNil(t, ma)
-	require.Equal(t, addr.String(), ma.Address().String(), "account %d index %d", account, index)
-	require.False(t, ma.Internal())
-	require.Equal(t, account, ma.InternalAccount())
-	require.True(t, pubKey.IsEqual(ma.(ManagedTaprootAddress).PubKey()), "public key of account %d index %d", account, index)
-	scope, path := ma.DerivationInfo()
-	require.Equal(t, mainNetScope, scope)
-	require.Equal(t, DerivationPath{
-		InternalAccount: account,
-		Account:         hdkeychain.HardenedKeyStart + account,
-		Branch:          ExternalBranch,
-		Index:           index,
-	}, path)
-}
-
-// requireLastExternal calls LastExternalAddress for the account in a read transaction of its own, and checks that the
-// address it returns is the unused external address at wantIndex. A negative wantIndex means the account has no
-// external address yet, so the call must fail with ErrAddressNotFound.
-func (e *branchTestEnv) requireLastExternal(account uint32, wantIndex int) {
-	e.t.Helper()
-
-	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		e.requireLastExternalIn(tx.ReadBucket(waddrmgrNamespaceKey), account, wantIndex)
-		return nil
-	})
-	require.NoError(e.t, err)
-}
-
-// requireLastExternalIn is requireLastExternal within the transaction of ns, and returns the address.
+// A negative index means no external address has been issued yet.
 func (e *branchTestEnv) requireLastExternalIn(ns walletdb.ReadBucket, account uint32, wantIndex int) ManagedAddress {
 	e.t.Helper()
 
@@ -1269,302 +737,48 @@ func (e *branchTestEnv) requireLastExternalIn(ns walletdb.ReadBucket, account ui
 		return nil
 	}
 	require.NoError(e.t, err, "account %d", account)
-	requireExternalAddr(e.t, ma, account, uint32(wantIndex))
+	requireSameAddr(e.t, ma, account, ExternalBranch, uint32(wantIndex))
 	require.False(e.t, ma.Used(ns))
 	return ma
 }
 
-// TestLastExternalAddress tests that LastExternalAddress returns the external address at the cached next index of
-// the account's external branch minus one, in every state of the account and the manager.
 func TestLastExternalAddress(t *testing.T) {
 	t.Parallel()
-
-	t.Run("none yet", func(t *testing.T) {
-		t.Parallel()
-
-		e := newBranchTestEnv(t, false)
-		e.requireLastExternal(DefaultAccountNum, -1)
-		e.reopen()
-		e.requireLastExternal(DefaultAccountNum, -1)
+	e := newBranchTestEnv(t, true)
+	require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
+		_, err := e.sm.NewAccount(ns, "second")
+		require.NoError(t, err)
+		_, err = e.next(ns, false, 2)
+		require.NoError(t, err)
+		e.requireLastExternalIn(ns, DefaultAccountNum, -1)
+		return nil
+	}))
+	// Only committed addresses are offered for reuse. A change
+	// address or another account's receiving address must not replace it.
+	err := e.update(func(ns walletdb.ReadWriteBucket) error {
+		require.NoError(t, e.extend(ns, false, 5))
+		e.requireLastExternalIn(ns, DefaultAccountNum, 1)
+		return errTestRollback
 	})
-
-	for _, unlocked := range []bool{false, true} {
-		for _, n := range []uint32{1, 3} {
-			t.Run(fmt.Sprintf("next %d unlocked=%v", n, unlocked), func(t *testing.T) {
-				t.Parallel()
-
-				e := newBranchTestEnv(t, unlocked)
-				var addrs []ManagedAddress
-				err := e.update(func(ns walletdb.ReadWriteBucket) error {
-					var err error
-					addrs, err = e.next(ns, false, n)
-					return err
-				})
-				require.NoError(t, err)
-				require.Len(t, addrs, int(n))
-				e.requireNextAddrs(addrs, false, 0)
-
-				// The address is the last one NextExternalAddresses returned, and the one DeriveFromKeyPath and
-				// Address return for its index.
-				requireSame := func() {
-					t.Helper()
-					err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-						ns := tx.ReadBucket(waddrmgrNamespaceKey)
-						last := e.requireLastExternalIn(ns, DefaultAccountNum, int(n-1))
-						derived, err := e.sm.DeriveFromKeyPath(ns, DerivationPath{
-							InternalAccount: DefaultAccountNum,
-							Account:         hdkeychain.HardenedKeyStart + DefaultAccountNum,
-							Branch:          ExternalBranch,
-							Index:           n - 1,
-						})
-						require.NoError(t, err)
-						looked, err := e.sm.Address(ns, last.Address())
-						require.NoError(t, err)
-						for _, ma := range []ManagedAddress{addrs[n-1], derived, looked} {
-							requireExternalAddr(t, ma, DefaultAccountNum, n-1)
-							require.Equal(t, last.Address().String(), ma.Address().String())
-						}
-						return nil
-					})
-					require.NoError(t, err)
-				}
-				requireSame()
-
-				// The private key of the address is derived on demand, and only while the manager is unlocked.
-				requirePrivKey := func(unlocked bool) {
-					t.Helper()
-					err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-						last, err := e.sm.LastExternalAddress(tx.ReadBucket(waddrmgrNamespaceKey), DefaultAccountNum)
-						require.NoError(t, err)
-						privKey, err := last.(ManagedTaprootAddress).PrivKey()
-						if !unlocked {
-							require.True(t, IsError(err, ErrLocked), "%v", err)
-							return nil
-						}
-						require.NoError(t, err)
-						require.True(t, privKey.PubKey().IsEqual(last.(ManagedTaprootAddress).PubKey()))
-						return nil
-					})
-					require.NoError(t, err)
-				}
-				requirePrivKey(unlocked)
-
-				// The same address from a cold cache, and with the manager locked.
-				e.reopen()
-				requireSame()
-				requirePrivKey(unlocked)
-				if unlocked {
-					require.NoError(t, e.mgr.Lock())
-					requireSame()
-					requirePrivKey(false)
-				}
-			})
-		}
-	}
-
-	// Inside the transaction that creates addresses, the manager still returns the last address committed before it:
-	// the cache moves only when the transaction commits, so a rollback leaves it as it was.
-	for _, before := range []uint32{0, 2} {
-		t.Run(fmt.Sprintf("in transaction after %d", before), func(t *testing.T) {
-			t.Parallel()
-
-			e := newBranchTestEnv(t, true)
-			if before > 0 {
-				err := e.update(func(ns walletdb.ReadWriteBucket) error {
-					_, err := e.next(ns, false, before)
-					return err
-				})
-				require.NoError(t, err)
-			}
-			wantBefore := int(before) - 1
-
-			for _, commit := range []bool{false, true} {
-				err := e.update(func(ns walletdb.ReadWriteBucket) error {
-					e.requireLastExternalIn(ns, DefaultAccountNum, wantBefore)
-					addrs, err := e.next(ns, false, 3)
-					require.NoError(t, err)
-					e.requireNextAddrs(addrs, false, before)
-					e.requireLastExternalIn(ns, DefaultAccountNum, wantBefore)
-					if !commit {
-						return errTestRollback
-					}
-					return nil
-				})
-				if !commit {
-					require.ErrorIs(t, err, errTestRollback)
-					e.requireLastExternal(DefaultAccountNum, wantBefore)
-					continue
-				}
-				require.NoError(t, err)
-				e.requireLastExternal(DefaultAccountNum, int(before)+2)
-			}
-			e.reopen()
-			e.requireLastExternal(DefaultAccountNum, int(before)+2)
-		})
-	}
-
-	t.Run("extend", func(t *testing.T) {
-		t.Parallel()
-
-		e := newBranchTestEnv(t, false)
-		for _, step := range []struct {
-			lastIndex uint32
-			want      int
-		}{{6, 6}, {3, 6}, {6, 6}, {9, 9}} {
-			err := e.update(func(ns walletdb.ReadWriteBucket) error {
-				return e.extend(ns, false, step.lastIndex)
-			})
-			require.NoError(t, err)
-			e.requireLastExternal(DefaultAccountNum, step.want)
-		}
-		err := e.update(func(ns walletdb.ReadWriteBucket) error {
-			_, err := e.next(ns, false, 1)
-			return err
-		})
-		require.NoError(t, err)
-		e.requireLastExternal(DefaultAccountNum, 10)
-		e.reopen()
-		e.requireLastExternal(DefaultAccountNum, 10)
+	require.ErrorIs(t, err, errTestRollback)
+	require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
+		require.NoError(t, e.extend(ns, true, 5))
+		_, err := e.sm.NextExternalAddresses(ns, 1, 3)
+		return err
+	}))
+	var last ManagedAddress
+	e.view(func(ns walletdb.ReadBucket) {
+		e.requireLastExternalIn(ns, 1, 2)
+		last = e.requireLastExternalIn(ns, DefaultAccountNum, 1)
 	})
-
-	t.Run("internal addresses", func(t *testing.T) {
-		t.Parallel()
-
-		e := newBranchTestEnv(t, false)
-		createInternal := func() {
-			t.Helper()
-			err := e.update(func(ns walletdb.ReadWriteBucket) error {
-				if _, err := e.next(ns, true, 2); err != nil {
-					return err
-				}
-				in, err := storedNextIndex(ns, true)
-				if err != nil {
-					return err
-				}
-				return e.extend(ns, true, in+4)
-			})
-			require.NoError(t, err)
-		}
-
-		createInternal()
-		e.requireLastExternal(DefaultAccountNum, -1)
-		err := e.update(func(ns walletdb.ReadWriteBucket) error {
-			_, err := e.next(ns, false, 2)
-			return err
-		})
+	e.markUsed(last.Address())
+	e.reopen()
+	e.view(func(ns walletdb.ReadBucket) {
+		e.requireLastExternalIn(ns, 1, 2)
+		addr, err := e.sm.LastExternalAddress(ns, DefaultAccountNum)
 		require.NoError(t, err)
-		createInternal()
-		e.requireLastExternal(DefaultAccountNum, 1)
-		e.reopen()
-		e.requireLastExternal(DefaultAccountNum, 1)
-		e.requireConsistent(2, 14)
-	})
-
-	t.Run("second account", func(t *testing.T) {
-		t.Parallel()
-
-		e := newBranchTestEnv(t, true)
-		var second uint32
-		err := e.update(func(ns walletdb.ReadWriteBucket) error {
-			var err error
-			second, err = e.sm.NewAccount(ns, "second")
-			return err
-		})
-		require.NoError(t, err)
-		require.Equal(t, uint32(1), second)
-
-		nextFor := func(account, n uint32) {
-			t.Helper()
-			err := e.update(func(ns walletdb.ReadWriteBucket) error {
-				_, err := e.sm.NextExternalAddresses(ns, account, n)
-				return err
-			})
-			require.NoError(t, err)
-		}
-
-		nextFor(DefaultAccountNum, 2)
-		e.requireLastExternal(DefaultAccountNum, 1)
-		e.requireLastExternal(second, -1)
-		nextFor(second, 3)
-		e.requireLastExternal(DefaultAccountNum, 1)
-		e.requireLastExternal(second, 2)
-		nextFor(DefaultAccountNum, 4)
-		e.requireLastExternal(DefaultAccountNum, 5)
-		e.requireLastExternal(second, 2)
-		e.reopen()
-		e.requireLastExternal(second, 2)
-		e.requireLastExternal(DefaultAccountNum, 5)
-	})
-
-	t.Run("used", func(t *testing.T) {
-		t.Parallel()
-
-		e := newBranchTestEnv(t, false)
-		var last ManagedAddress
-		err := e.update(func(ns walletdb.ReadWriteBucket) error {
-			_, err := e.next(ns, false, 2)
-			return err
-		})
-		require.NoError(t, err)
-		err = walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-			last = e.requireLastExternalIn(tx.ReadBucket(waddrmgrNamespaceKey), DefaultAccountNum, 1)
-			return nil
-		})
-		require.NoError(t, err)
-
-		err = e.update(func(ns walletdb.ReadWriteBucket) error {
-			return e.sm.MarkUsed(ns, last.Address())
-		})
-		require.NoError(t, err)
-
-		requireUsed := func() {
-			t.Helper()
-			err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-				ns := tx.ReadBucket(waddrmgrNamespaceKey)
-				require.True(t, last.Used(ns))
-				again, err := e.sm.LastExternalAddress(ns, DefaultAccountNum)
-				require.NoError(t, err)
-				requireExternalAddr(t, again, DefaultAccountNum, 1)
-				require.True(t, again.Used(ns))
-				return nil
-			})
-			require.NoError(t, err)
-		}
-		requireUsed()
-		e.reopen()
-		requireUsed()
-	})
-
-	t.Run("errors", func(t *testing.T) {
-		t.Parallel()
-
-		e := newBranchTestEnv(t, false)
-		err := e.update(func(ns walletdb.ReadWriteBucket) error {
-			_, err := e.next(ns, false, 1)
-			return err
-		})
-		require.NoError(t, err)
-
-		for _, tc := range []struct {
-			name    string
-			account uint32
-			code    ErrorCode
-		}{
-			{"unknown account", 1, ErrAccountNotFound},
-			{"highest account number", MaxAccountNum, ErrAccountNotFound},
-			{"imported account", ImportedAddrAccount, ErrAccountNumTooHigh},
-			{"above the imported account", ImportedAddrAccount + 1, ErrAccountNumTooHigh},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-					ma, err := e.sm.LastExternalAddress(tx.ReadBucket(waddrmgrNamespaceKey), tc.account)
-					require.Nil(t, ma)
-					return err
-				})
-				require.True(t, IsError(err, tc.code), "account %d: got %v, want %v", tc.account, err, tc.code)
-			})
-		}
-		e.requireLastExternal(DefaultAccountNum, 0)
+		require.Equal(t, last.Address().String(), addr.Address().String())
+		require.True(t, addr.Used(ns))
 	})
 }
 

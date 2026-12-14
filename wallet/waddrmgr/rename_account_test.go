@@ -11,16 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// view runs fn in a read transaction of its own on the manager's namespace.
-func (e *branchTestEnv) view(fn func(ns walletdb.ReadBucket)) {
-	e.t.Helper()
-
-	require.NoError(e.t, walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		fn(tx.ReadBucket(waddrmgrNamespaceKey))
-		return nil
-	}))
-}
-
 // requireAccountNameIn checks, within the transaction of ns, that AccountProperties, AccountName and LookupAccount
 // agree that the account is named name, and that LookupAccount finds none of the names in gone.
 func (e *branchTestEnv) requireAccountNameIn(ns walletdb.ReadBucket, account uint32, name string, gone ...string) {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -39,8 +40,12 @@ func requireSameAddr(t *testing.T, ma ManagedAddress, account, branch, index uin
 	require.Equal(t, branch == InternalBranch, ma.Internal())
 	require.Equal(t, account, ma.InternalAccount())
 	require.True(t, wantAcctPubKey(t, account, branch, index).IsEqual(ma.(ManagedTaprootAddress).PubKey()))
-	_, path := ma.DerivationInfo()
-	require.Equal(t, [3]uint32{account, branch, index}, [3]uint32{path.InternalAccount, path.Branch, path.Index})
+	scope, path := ma.DerivationInfo()
+	require.Equal(t, mainNetScope, scope)
+	require.Equal(t, DerivationPath{
+		InternalAccount: account, Account: hdkeychain.HardenedKeyStart + account,
+		Branch: branch, Index: index,
+	}, path)
 }
 
 // requireUnknown checks, in a read transaction of its own, that neither Address nor AddrAccount finds addr.

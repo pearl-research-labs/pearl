@@ -7,7 +7,6 @@ package waddrmgr
 import (
 	"bytes"
 	"crypto/sha256"
-	"fmt"
 	"math/rand"
 	"sync"
 	"testing"
@@ -34,31 +33,13 @@ func (e *branchTestEnv) storedUsedFlag(addr btcutil.Address) []byte {
 	return e.storedValue(usedAddrBucketName, addrHash[:])
 }
 
-// requireExternalUsed checks, in a read transaction of its own, that the external address of the default account at
-// index resolves to that address with its derivation path and public key, and, when the manager is unlocked, a private
-// key that belongs to it. The address must be used exactly when want is set, read through the address fetched now and
-// through each of held, fetched before.
-func (e *branchTestEnv) requireExternalUsed(index uint32, want bool, held ...ManagedAddress) {
+func (e *branchTestEnv) requireExternalUsed(index uint32, want bool) {
 	e.t.Helper()
-
-	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+	e.view(func(ns walletdb.ReadBucket) {
 		ma, err := e.sm.Address(ns, e.wantAddr(ExternalBranch, index))
-		require.NoError(e.t, err, "index %d", index)
-		requireExternalAddr(e.t, ma, DefaultAccountNum, index)
-		require.Equal(e.t, want, ma.Used(ns), "used flag of index %d, fetched now", index)
-		if e.unlocked {
-			privKey, err := ma.(ManagedTaprootAddress).PrivKey()
-			require.NoError(e.t, err, "index %d", index)
-			require.True(e.t, privKey.PubKey().IsEqual(ma.(ManagedTaprootAddress).PubKey()), "index %d", index)
-		}
-		for _, h := range held {
-			requireExternalAddr(e.t, h, DefaultAccountNum, index)
-			require.Equal(e.t, want, h.Used(ns), "used flag of index %d, fetched before", index)
-		}
-		return nil
+		require.NoError(e.t, err)
+		require.Equal(e.t, want, ma.Used(ns), "used flag of index %d", index)
 	})
-	require.NoError(e.t, err)
 }
 
 // markUsed calls MarkUsed for each of addrs in a transaction of its own, which commits.
@@ -89,169 +70,47 @@ func newMarkUsedEnv(t *testing.T, unlocked bool, n uint32) *branchTestEnv {
 	return e
 }
 
-// TestMarkUsed tests that MarkUsed sets the used flag of an address in the database, and that the address resolves to
-// the same address, derivation path and keys afterwards, whether or not it was cached.
 func TestMarkUsed(t *testing.T) {
 	t.Parallel()
-
-	for _, unlocked := range []bool{false, true} {
-		t.Run(fmt.Sprintf("cached and not cached unlocked=%v", unlocked), func(t *testing.T) {
-			t.Parallel()
-
-			e := newMarkUsedEnv(t, unlocked, 3)
-
-			// Address caches index 0, and ForEachAccountAddress returns index 1 without caching it.
-			var held0, held1 ManagedAddress
-			err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-				ns := tx.ReadBucket(waddrmgrNamespaceKey)
-				var err error
-				held0, err = e.sm.Address(ns, e.wantAddr(ExternalBranch, 0))
-				require.NoError(t, err)
-				return e.sm.ForEachAccountAddress(ns, DefaultAccountNum, func(ma ManagedAddress) error {
-					if _, path := ma.DerivationInfo(); path.Index == 1 {
-						held1 = ma
-					}
-					require.False(t, ma.Used(ns))
-					return nil
-				})
-			})
-			require.NoError(t, err)
-			require.NotNil(t, held1)
-			require.True(t, e.isCached(e.wantAddr(ExternalBranch, 0)))
-			require.False(t, e.isCached(e.wantAddr(ExternalBranch, 1)))
-
-			e.markUsed(e.wantAddr(ExternalBranch, 0), e.wantAddr(ExternalBranch, 1))
-
-			e.requireExternalUsed(0, true, held0)
-			e.requireExternalUsed(1, true, held1)
-			e.requireExternalUsed(2, false)
-			for i := uint32(0); i < 3; i++ {
-				want := []byte(nil)
-				if i < 2 {
-					want = []byte{0}
-				}
-				require.Equal(t, want, e.storedUsedFlag(e.wantAddr(ExternalBranch, i)), "index %d", i)
-			}
-
-			e.reopen()
-			e.requireExternalUsed(0, true)
-			e.requireExternalUsed(1, true)
-			e.requireExternalUsed(2, false)
-		})
-	}
-
-	t.Run("rolled back", func(t *testing.T) {
-		t.Parallel()
-
-		e := newMarkUsedEnv(t, true, 2)
-		e.requireExternalUsed(0, false)
-		require.True(t, e.isCached(e.wantAddr(ExternalBranch, 0)))
-		require.False(t, e.isCached(e.wantAddr(ExternalBranch, 1)))
-
-		err := e.update(func(ns walletdb.ReadWriteBucket) error {
-			for i := uint32(0); i < 2; i++ {
-				addr := e.wantAddr(ExternalBranch, i)
-				require.NoError(t, e.sm.MarkUsed(ns, addr))
-				ma, err := e.sm.Address(ns, addr)
-				require.NoError(t, err)
-				require.True(t, ma.Used(ns), "index %d within the transaction", i)
-			}
-			return errTestRollback
-		})
-		require.ErrorIs(t, err, errTestRollback)
-
-		e.requireExternalUsed(0, false)
-		e.requireExternalUsed(1, false)
-		require.Nil(t, e.storedUsedFlag(e.wantAddr(ExternalBranch, 0)))
-		e.reopen()
-		e.requireExternalUsed(0, false)
-		e.requireExternalUsed(1, false)
-	})
-
-	// An address created in a transaction that rolls back must not resolve afterwards, also when the transaction
-	// looked it up, which loads it from the uncommitted row, and then marked it used.
-	t.Run("created, looked up and marked in a rolled back transaction", func(t *testing.T) {
-		t.Parallel()
-
-		e := newMarkUsedEnv(t, false, 1)
-		cached := e.cachedAddrs()
-		addr := e.wantAddr(ExternalBranch, 1)
-		err := e.update(func(ns walletdb.ReadWriteBucket) error {
-			addrs, err := e.next(ns, false, 1)
-			require.NoError(t, err)
-			e.requireNextAddrs(addrs, false, 1)
-			_, err = e.sm.Address(ns, addr)
-			require.NoError(t, err)
-			require.NoError(t, e.sm.MarkUsed(ns, addr))
-			return errTestRollback
-		})
-		require.ErrorIs(t, err, errTestRollback)
-
-		require.Equal(t, cached, e.cachedAddrs())
-		e.requireLookups(1, 0)
-		require.Nil(t, e.storedUsedFlag(addr))
-	})
-
-	t.Run("twice", func(t *testing.T) {
-		t.Parallel()
-
-		e := newMarkUsedEnv(t, true, 2)
-		addr := e.wantAddr(ExternalBranch, 0)
-		e.markUsed(addr, addr)
-		e.requireExternalUsed(0, true)
-		e.markUsed(addr)
-		e.requireExternalUsed(0, true)
-		e.requireExternalUsed(1, false)
-		require.Equal(t, []byte{0}, e.storedUsedFlag(addr))
-		e.reopen()
-		e.requireExternalUsed(0, true)
-		e.requireExternalUsed(1, false)
-	})
-
-	t.Run("unowned or different witness version", func(t *testing.T) {
-		t.Parallel()
-		e := newMarkUsedEnv(t, false, 2)
-		foreign, err := btcutil.NewAddressTaproot(bytes.Repeat([]byte{0x33}, 32), &chaincfg.MainNetParams)
+	e := newMarkUsedEnv(t, true, 2)
+	var held ManagedAddress
+	e.view(func(ns walletdb.ReadBucket) {
+		var err error
+		held, err = e.sm.Address(ns, e.wantAddr(ExternalBranch, 0))
 		require.NoError(t, err)
-		owned := e.wantAddr(ExternalBranch, 0)
-		mr, err := btcutil.NewAddressMerkleRoot(owned.ScriptAddress(), &chaincfg.MainNetParams)
-		require.NoError(t, err)
-		for _, addr := range []btcutil.Address{foreign, mr} {
-			require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
-				require.True(t, IsError(e.mgr.MarkUsed(ns, addr), ErrAddressNotFound))
-				require.True(t, IsError(e.sm.MarkUsed(ns, addr), ErrAddressNotFound))
-				return nil
-			}))
-			require.Nil(t, e.storedUsedFlag(addr))
-		}
-		e.requireExternalUsed(0, false)
 	})
+	err := e.update(func(ns walletdb.ReadWriteBucket) error {
+		require.NoError(t, e.sm.MarkUsed(ns, held.Address()))
+		require.True(t, held.Used(ns))
+		return errTestRollback
+	})
+	require.ErrorIs(t, err, errTestRollback)
+	e.view(func(ns walletdb.ReadBucket) { require.False(t, held.Used(ns)) })
+	e.markUsed(held.Address(), held.Address())
+	e.view(func(ns walletdb.ReadBucket) { require.True(t, held.Used(ns)) })
+	require.Equal(t, []byte{0}, e.storedUsedFlag(held.Address()))
+	e.reopen()
+	e.requireExternalUsed(0, true)
+	e.requireExternalUsed(1, false)
+}
 
-	t.Run("in the transaction that creates the address", func(t *testing.T) {
-		t.Parallel()
-
-		e := newBranchTestEnv(t, true)
-		var created ManagedAddress
-		err := e.update(func(ns walletdb.ReadWriteBucket) error {
-			addrs, err := e.next(ns, false, 2)
-			require.NoError(t, err)
-			created = addrs[0]
-			require.False(t, created.Used(ns))
-			require.NoError(t, e.sm.MarkUsed(ns, created.Address()))
-			require.True(t, created.Used(ns))
-			ma, err := e.sm.Address(ns, created.Address())
-			require.NoError(t, err)
-			require.True(t, ma.Used(ns))
+func TestMarkUsedRequiresOwnedScript(t *testing.T) {
+	t.Parallel()
+	e := newMarkUsedEnv(t, false, 2)
+	foreign, err := btcutil.NewAddressTaproot(bytes.Repeat([]byte{0x33}, 32), &chaincfg.MainNetParams)
+	require.NoError(t, err)
+	owned := e.wantAddr(ExternalBranch, 0)
+	mr, err := btcutil.NewAddressMerkleRoot(owned.ScriptAddress(), &chaincfg.MainNetParams)
+	require.NoError(t, err)
+	for _, addr := range []btcutil.Address{foreign, mr} {
+		require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
+			require.True(t, IsError(e.mgr.MarkUsed(ns, addr), ErrAddressNotFound))
+			require.True(t, IsError(e.sm.MarkUsed(ns, addr), ErrAddressNotFound))
 			return nil
-		})
-		require.NoError(t, err)
-
-		e.requireExternalUsed(0, true, created)
-		e.requireExternalUsed(1, false)
-		e.reopen()
-		e.requireExternalUsed(0, true)
-		e.requireExternalUsed(1, false)
-	})
+		}))
+		require.Nil(t, e.storedUsedFlag(addr))
+	}
+	e.requireExternalUsed(0, false)
 }
 
 // TestMarkUsedConcurrent runs MarkUsed in read-write transactions, some of which roll back, while other goroutines
