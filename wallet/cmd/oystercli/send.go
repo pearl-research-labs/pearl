@@ -12,10 +12,11 @@ import (
 	"charm.land/huh/v2"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/mempool"
 )
 
 // The local default follows the relay floor in grains per 1,000 vB.
-const minRelayFeeRate btcutil.Amount = 1000
+const minRelayFeeRate = mempool.DefaultMinRelayTxFee
 
 // sendScreen walks through paying a single recipient: pick the source account, enter and validate the destination and
 // amount, review a summary, then sign and broadcast (unlocking on demand).

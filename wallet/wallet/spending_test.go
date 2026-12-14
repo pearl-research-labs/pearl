@@ -122,3 +122,24 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 		require.Len(t, v.ancestors(a.Tx.TxIn), 14)
 	}
 }
+
+func TestPendingChangeRequiresRelayFee(t *testing.T) {
+	for _, short := range []int64{0, 1} {
+		w := testWallet(t)
+		fundWallet(t, w, 100_000)
+		out := externalTaprootOutput(t, 50_000)
+		p, err := w.planPayment([]*wire.TxOut{out}, 0, 1, mempool.DefaultMinRelayTxFee, false)
+		require.NoError(t, err)
+		// Mimic a signed payment retained from an older release.
+		out.Value += short
+		p.authored.Fee -= btcutil.Amount(short)
+		require.NoError(t, w.signPayment(p, 0))
+		require.NoError(t, w.PublishTransaction(p.authored.Tx))
+		b, err := w.BalanceSnapshot(nil, 0)
+		require.NoError(t, err)
+		require.EqualValues(t, 100_000, b.Reserved)
+		require.NotNil(t, txDetails(t, w, p.authored.Tx.TxHash()))
+		require.Equal(t, short == 0, b.Available > 0)
+		require.Equal(t, b.VerifiedChange, b.Available)
+	}
+}

@@ -16,7 +16,7 @@ import (
 )
 
 // DefaultRelayFeePerKb is the default minimum relay fee policy for a mempool.
-const DefaultRelayFeePerKb btcutil.Amount = 1e3
+const DefaultRelayFeePerKb = mempool.DefaultMinRelayTxFee
 
 // IsDustOutput determines whether a transaction output is considered dust.
 // Transactions with dust outputs are not standard and are rejected by mempools

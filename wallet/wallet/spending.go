@@ -172,6 +172,11 @@ func (w *Wallet) verifyParent(v *spendView, id chainhash.Hash, depth int) []chai
 			return nil
 		}
 	}
+	// Standardness checks dust, not the fee paid by the parent.
+	size := blockchain.GetTransactionVsize(tx)
+	if total < txrules.FeeForSerializeSize(txrules.DefaultRelayFeePerKb, int(size)) {
+		return nil
+	}
 	if v.proofs != nil {
 		// Txids in the signed inputs commit to the exact previous outputs.
 		// Only reuse a verification for byte-identical witness data.
