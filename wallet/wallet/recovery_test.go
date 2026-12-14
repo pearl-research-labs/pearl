@@ -125,3 +125,41 @@ func TestRestoreSecondAccountBeforeFirstScan(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), next)
 }
+
+func TestRecoveryTracksSpendsBeforeLookaheadExpands(t *testing.T) {
+	w := testWallet(t)
+	w.recoveryWindow = 2
+	var scripts [5][]byte
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		for i := range scripts {
+			ma, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: uint32(i)})
+			require.NoError(t, err)
+			scripts[i], err = txscript.PayToAddrScript(ma.Address())
+			require.NoError(t, err)
+		}
+		return nil
+	}))
+	pay := func(i, j int) *wire.MsgTx {
+		return &wire.MsgTx{TxIn: []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Index: uint32(j)}}},
+			TxOut: []*wire.TxOut{wire.NewTxOut(100_000, scripts[i]), wire.NewTxOut(50_000, scripts[j])}}
+	}
+	first := pay(0, 3)
+	spend := &wire.MsgTx{TxIn: []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Hash: first.TxHash(), Index: 1}}}, TxOut: []*wire.TxOut{externalTaprootOutput(t, 49_000)}}
+	txs := []*wire.MsgTx{first, spend, pay(2, 4)}
+	start := w.SyncedTo()
+	c := &filterScriptChainClient{prev: start.Hash, tip: start.Height + 3}
+	c.filter = func(_ int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+		for i, block := range req.Blocks {
+			tx := txs[block.Height-start.Height-1]
+			if req.Matches(tx) {
+				return &chain.FilterBlocksResponse{BatchIndex: uint32(i), Block: &wire.MsgBlock{Transactions: []*wire.MsgTx{tx}}}, nil
+			}
+		}
+		return nil, nil
+	}
+	require.NoError(t, w.recovery(c, &start))
+	balance, err := w.CalculateAccountBalance(0, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 250_000, balance)
+	require.NotNil(t, txDetails(t, w, spend.TxHash()))
+}

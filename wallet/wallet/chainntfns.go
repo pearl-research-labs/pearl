@@ -5,6 +5,7 @@
 package wallet
 
 import (
+	"errors"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
@@ -137,7 +138,7 @@ func (w *Wallet) applyBlock(n chain.FilteredBlockConnected) error {
 			return wtxmgr.ErrBlockReplaced
 		}
 		for _, rec := range n.RelevantTxs {
-			if _, err := w.addRelevantTx(tx, rec, b); err != nil {
+			if _, err := w.addRelevantTx(tx, rec, b, nil); err != nil {
 				return err
 			}
 		}
@@ -162,7 +163,7 @@ func (w *Wallet) connectBlock(dbtx walletdb.ReadWriteTx, b wtxmgr.BlockMeta) err
 // addRelevantTx records a transaction and returns the wallet destinations
 // to watch. Use the same ownership decision for the credit and the watch.
 func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
-	block *wtxmgr.BlockMeta) ([]btcutil.Address, error) {
+	block *wtxmgr.BlockMeta, watched map[wire.OutPoint][]byte) ([]btcutil.Address, error) {
 
 	addrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
 	txNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
@@ -179,6 +180,13 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
 		}
 		if ma == nil {
 			continue
+		}
+		// If concurrent issuance made another output ours, restart
+		// discovery with that script before crediting an unchecked spend.
+		if watched != nil {
+			if _, ok := watched[wire.OutPoint{Hash: rec.Hash, Index: uint32(i)}]; !ok {
+				return nil, errors.New("wallet addresses changed during recovery")
+			}
 		}
 		owned = append(owned, ma.Address())
 		// Recovery may discover another credit on an existing transaction.

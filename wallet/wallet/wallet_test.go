@@ -208,7 +208,7 @@ func TestListTransactions(t *testing.T) {
 		Time:  time.Unix(1387737310, 0),
 	}
 	require.NoError(t, walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
-		_, err := w.addRelevantTx(dbtx, rec, block)
+		_, err := w.addRelevantTx(dbtx, rec, block, nil)
 		return err
 	}))
 

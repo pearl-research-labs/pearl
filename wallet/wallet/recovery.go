@@ -151,6 +151,43 @@ type recoveredTx struct {
 // filterBatch performs all network reads outside the wallet's write
 // transaction. The scan is discarded on any failure and rebuilt on retry.
 func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
+	for {
+		found, err := scan.filterPass(w, client, blocks)
+		if err != nil {
+			return nil, err
+		}
+
+		// A later block can extend the window over another output of
+		// an earlier match. Revisit the batch before crediting it, so
+		// we also find any intervening spend. Each retry adds a watch.
+		retry := false
+		for _, match := range found {
+			if scan.watchOutputs(match.rec) {
+				retry = true
+			}
+		}
+		if !retry {
+			return found, nil
+		}
+	}
+}
+
+func (scan *recoveryScan) watchOutputs(rec *wtxmgr.TxRecord) bool {
+	added := false
+	for i, out := range rec.MsgTx.TxOut {
+		if _, ok := scan.request.Scripts[string(out.PkScript)]; !ok {
+			continue
+		}
+		op := wire.OutPoint{Hash: rec.Hash, Index: uint32(i)}
+		if _, ok := scan.request.WatchedOutPoints[op]; !ok {
+			scan.request.WatchedOutPoints[op] = out.PkScript
+			added = true
+		}
+	}
+	return added
+}
+
+func (scan *recoveryScan) filterPass(w *Wallet, client chain.Interface, blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
 	var found []recoveredTx
 	for len(blocks) > 0 {
 		if w.ShuttingDown() {
@@ -176,12 +213,7 @@ func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks 
 			if err != nil {
 				return nil, err
 			}
-			for i, out := range tx.TxOut {
-				if _, ok := scan.request.Scripts[string(out.PkScript)]; ok {
-					op := wire.OutPoint{Hash: rec.Hash, Index: uint32(i)}
-					scan.request.WatchedOutPoints[op] = out.PkScript
-				}
-			}
+			scan.watchOutputs(rec)
 			found = append(found, recoveredTx{rec, meta})
 		}
 		blocks = blocks[response.BatchIndex+1:]
@@ -206,7 +238,7 @@ func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrm
 			b.stored = b.next
 		}
 		for _, match := range found {
-			if _, err := w.addRelevantTx(tx, match.rec, &match.block); err != nil {
+			if _, err := w.addRelevantTx(tx, match.rec, &match.block, scan.request.WatchedOutPoints); err != nil {
 				return err
 			}
 		}

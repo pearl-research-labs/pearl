@@ -132,7 +132,7 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, plan *paymentPlan, progress *
 			}
 		}
 		var err error
-		addrs, err = w.addRelevantTx(dbtx, rec, nil)
+		addrs, err = w.addRelevantTx(dbtx, rec, nil, nil)
 		return err
 	})
 	if err != nil {
