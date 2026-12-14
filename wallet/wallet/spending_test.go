@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
@@ -93,8 +94,7 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 	require.NoError(t, err)
 	owner, err := w.AddressInfo(addr)
 	require.NoError(t, err)
-	var credits []*ownedOutput
-	for i, count := range []int{13, 12, 1} {
+	coin := func(count int, amount btcutil.Amount) *ownedOutput {
 		var ids []chainhash.Hash
 		for range count {
 			id := chainhash.Hash{byte(len(v.pending) + 1)}
@@ -103,10 +103,11 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 		}
 		id := ids[len(ids)-1]
 		v.verified[id] = ids
-		c := wtxmgr.Credit{OutPoint: wire.OutPoint{Hash: id}, PkScript: script, Amount: btcutil.Amount(100_000 - 10_000*i)}
+		c := wtxmgr.Credit{OutPoint: wire.OutPoint{Hash: id}, PkScript: script, Amount: amount}
 		c.Height = -1
-		credits = append(credits, &ownedOutput{Credit: c, ManagedAddress: owner})
+		return &ownedOutput{Credit: c, ManagedAddress: owner}
 	}
+	credits := []*ownedOutput{coin(13, 100_000), coin(12, 90_000), coin(1, 80_000)}
 
 	atLimit := append(v.verified[credits[0].Hash], v.verified[credits[1].Hash]...)
 	require.False(t, v.fits(atLimit, 100))
@@ -126,6 +127,16 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 	for _, a := range []*txauthor.AuthoredTx{ordinary, maximum} {
 		require.EqualValues(t, 180_000, a.TotalInput)
 		require.Len(t, v.ancestors(a.Tx.TxIn), 14)
+	}
+
+	// When count is binding, a slightly larger parent should not
+	// crowd out a more valuable coin of the same depth.
+	mixed := []*ownedOutput{coin(13, 100_000), coin(12, 90_000), coin(12, 80_000), coin(12, 10_000)}
+	v.pending[mixed[1].Hash].AddTxOut(wire.NewTxOut(1, script))
+	for _, amount := range []int64{0, 150_000} {
+		selected, err := v.authorPayment(slices.Clone(mixed), []*wire.TxOut{wire.NewTxOut(amount, script)}, 1000, amount == 0)
+		require.NoError(t, err)
+		require.EqualValues(t, 170_000, selected.TotalInput)
 	}
 
 	// Three single parents, only the smaller two fit together by size.

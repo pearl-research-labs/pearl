@@ -46,9 +46,9 @@ func (v *spendView) inputCandidates(credits []*ownedOutput) iter.Seq[txauthor.In
 	}
 }
 
-// authorPayment tries confirmed funds first. When pending change is
-// available, at most two further orders can avoid an expensive ancestor
-// chain or a marginal confirmed coin. Never retry signing or publication.
+// authorPayment tries confirmed funds first. With pending change, try
+// bounded alternatives for package and fee constraints. These attempts
+// only build unsigned transactions, never retry signing or publication.
 func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut, rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
 	author := func() (*txauthor.AuthoredTx, error) {
 		inputs := v.inputCandidates(coins)
@@ -65,16 +65,20 @@ func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut, r
 	if len(coins) < 2 || coins[len(coins)-1].Height >= 0 || (err == nil && !maximum) || (err != nil && !retryable(err)) {
 		return best, err
 	}
-	// Both count and size can exhaust the remaining package allowance.
+	// Try the most valuable coins at each depth before preferring
+	// smaller packages. Either count or size can be the binding limit.
 	sizes := make(map[chainhash.Hash]int64)
 	for id, ids := range v.verified {
 		sizes[id] = v.ancestorSize(ids)
 	}
-	byParents := func(a, b *ownedOutput) int {
-		return cmp.Or(cmp.Compare(len(v.verified[a.Hash]), len(v.verified[b.Hash])), cmp.Compare(sizes[a.Hash], sizes[b.Hash]))
+	byCount := func(a, b *ownedOutput) int {
+		return cmp.Compare(len(v.verified[a.Hash]), len(v.verified[b.Hash]))
+	}
+	byPackage := func(a, b *ownedOutput) int {
+		return cmp.Or(byCount(a, b), cmp.Compare(sizes[a.Hash], sizes[b.Hash]))
 	}
 	byValue := func(a, b *ownedOutput) int { return cmp.Compare(b.Amount, a.Amount) }
-	for _, order := range []func(a, b *ownedOutput) int{byParents, byValue} {
+	for _, order := range []func(a, b *ownedOutput) int{byCount, byPackage, byValue} {
 		if best != nil && !maximum {
 			break
 		}
