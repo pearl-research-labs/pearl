@@ -81,7 +81,6 @@ def noisy_quant_b(
     gram: torch.Tensor,
     *,
     config: NoisyQuantBConfig | None = None,
-    row_base: int = 0,
 ) -> None:
     """Launch B-side noising into caller-owned outputs and workspaces.
 
@@ -100,9 +99,6 @@ def noisy_quant_b(
 
     ``c_b`` is B's 32-byte noise-line key (``Subkey("noise-line", noise
     seedB)``). Cancellation granularity is one launch.
-    ``row_base`` marks the launch as rows ``[row_base, row_base + n)``
-    of a larger stacked B (one EP rank's experts): E2 lines are drawn at
-    those global rows. It is a compile constant (one variant per rank).
     """
     n, k = codes.shape
     device = codes.device
@@ -131,7 +127,6 @@ def noisy_quant_b(
         entry="noisy_quant_b",
         names=_B_SIDE_NAMES,
         msg_base=_noise_base_words(_L_E2),
-        row_base=row_base,
         config=config,
     )
 

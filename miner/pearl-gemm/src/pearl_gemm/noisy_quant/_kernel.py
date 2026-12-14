@@ -171,7 +171,6 @@ class _NoisyQuantSm100(_NoisyQuant):
         rows: int = 16,
         nonce_tail_only: bool = False,
         factor_stages: int = 0,
-        row_base: int = 0,
         cluster_rendezvous: bool = False,
         pad_only: bool = False,
         has_scatter: bool = False,
@@ -199,7 +198,6 @@ class _NoisyQuantSm100(_NoisyQuant):
             rows,
             nonce_tail_only,
             factor_stages,
-            row_base=row_base,
         )
         # A row block's k-slices form one cluster whose rendezvous moves the
         # AF2 partials through distributed shared memory; otherwise they

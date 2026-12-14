@@ -64,7 +64,6 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         load_mode: NoiseLoadMode = NoiseLoadMode.RESIDENT,
         rows: int = 16,
         nonce_tail_only: bool = False,
-        row_base: int = 0,
     ):
         super().__init__(
             bk,
@@ -76,7 +75,6 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
             load_mode,
             rows,
             nonce_tail_only,
-            row_base=row_base,
         )
         # Warp-level (mma.sync) or warpgroup (WGMMA) atoms: no MMA warp, no
         # TMEM drain, and no wide 8-warp consumer group.

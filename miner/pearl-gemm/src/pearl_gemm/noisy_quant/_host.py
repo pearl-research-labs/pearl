@@ -12,7 +12,7 @@ from cutlass.cute.runtime import from_dlpack
 from .._utils._arch import Arch, arch_of, require_arch
 from .._utils._compile import get_or_compile
 from .._utils._stream import get_stream
-from .._utils._validation import require_disjoint_writes, require_tensor
+from .._utils._validation import require_bool, require_disjoint_writes, require_tensor
 from ..protocol_constants import (
     BLOCK_SCALE_GROUP,
     NOISE_TARGET_NORM,
@@ -120,12 +120,6 @@ def default_noisy_quant_config(arch: Arch | None = None) -> NoisyQuantConfig:
 
 
 _compile_cache: dict[tuple, object] = {}
-
-
-def _require_bool(name: str, value: object) -> None:
-    """Reject truthy non-bools (``1`` aliases ``True`` as a compile-cache key)."""
-    if type(value) is not bool:
-        raise TypeError(f"{name} must be bool, got {type(value).__name__}")
 
 
 # Shared-memory geometry mirrored from the kernels' SharedStorage (shared terms):
@@ -443,22 +437,6 @@ def noisy_quant_config_kwargs(config: NoisyQuantConfig) -> dict:
     }
 
 
-def noisy_quant_record_is_legal(m: int, k: int, kwargs: dict, arch: Arch | None = None) -> bool:
-    """True when ``kwargs`` launch at ``(m, k)`` as written, not after ksplit rewrite.
-
-    ``resolve_noisy_quant_config`` can halve ``noise_ksplit`` so ``bk * ksplit``
-    divides ``k``, or raise it to fit the family's shared memory. A persisted
-    record that would change is not the topology that was timed, so
-    ``get_tuned`` must skip it for a farther identity-legal pin (or the
-    library default).
-    """
-    try:
-        requested = NoisyQuantConfig(**kwargs)
-        return resolve_noisy_quant_config(m, k, requested, arch) == requested
-    except (TypeError, ValueError):
-        return False
-
-
 def noisy_quant_workspace_shapes(
     m: int, k: int, config: NoisyQuantConfig | None = None, arch: Arch | None = None
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -562,8 +540,6 @@ def _launch_prep(
     names: tuple[str, ...],
     msg_base: tuple[int, ...],
     config: NoisyQuantConfig | None,
-    nonce_tail_only: bool = False,
-    row_base: int = 0,
     pad_only: bool = False,
     scatter: PadScatter | None = None,
 ) -> None:
@@ -572,14 +548,12 @@ def _launch_prep(
     The two sides run the identical kernel on mirrored operands; only the
     caller-facing buffer ``names``, the noise key, and the E-line ``msg_base``
     (label and instance index) differ. The compile cache key includes
-    ``msg_base`` and ``row_base``. The latter is an offset in physical rows
-    of the global matrix, used only for noise-line addresses; buffer indexing
-    stays local to this launch. ``config=None`` is the device family's library
+    ``msg_base``. ``config=None`` is the device family's library
     default. ``pad_only`` and ``scatter`` are the A-side pad-plane variant
     (see ``noisy_quant``).
     """
-    _require_bool("nonce_tail_only", nonce_tail_only)
-    _require_bool("pad_only", pad_only)
+    # A real bool: ``1`` would alias ``True`` in the compile-cache key.
+    require_bool("pad_only", pad_only)
     if scatter is not None and not pad_only:
         raise ValueError("scatter requires pad_only")
     if codes.ndim != 2:
@@ -659,8 +633,6 @@ def _launch_prep(
         k,
         resolved,
         msg_base,
-        nonce_tail_only or pad_only,
-        row_base,
         primed_stride,
         pad_only,
         scatter is not None,
@@ -671,7 +643,7 @@ def _launch_prep(
         # a differing depth elsewhere) and has a cluster rendezvous.
         family_kwargs = {}
         if arch is Arch.SM100:
-            if nonce_tail_only or pad_only:
+            if pad_only:
                 factor_stages, cluster_rendezvous = _sm100_launch_shape(k, resolved)
                 tile_groups = 1
             else:
@@ -693,11 +665,10 @@ def _launch_prep(
                 resolved.noise_ksplit,
                 out_stages=resolved.noise_out_stages,
                 msg_base=msg_base,
-                row_base=row_base,
                 consts=_scale_constants(device_capability),
                 load_mode=resolved.noise_load_mode,
                 rows=resolved.noise_rows,
-                nonce_tail_only=nonce_tail_only or pad_only,
+                nonce_tail_only=pad_only,
                 **family_kwargs,
             ),
             *args,
@@ -768,7 +739,6 @@ def noisy_quant(
     counters: torch.Tensor,
     *,
     config: NoisyQuantConfig | None = None,
-    nonce_tail_only: bool = False,
     pad_only: bool = False,
     scatter: PadScatter | None = None,
 ) -> None:
@@ -784,15 +754,10 @@ def noisy_quant(
     drawn under B's noise-line key (``LABEL_F1`` / ``LABEL_F2``), so they are
     job constants, unlike the per-nonce ``c_a``.
 
-    ``nonce_tail_only`` compiles the nonce-tail variant, which reads A
-    only in the CTA covering the nonce tail. Its caller contract, not
-    validated: A is zero outside a fixed corner slice. Must be a real
-    ``bool``: ``1`` is rejected so it cannot alias ``True`` in the
-    compile-cache key.
-
     ``pad_only`` (SM100, ``noise_rows`` 16 or 32) launches a zero-pad plane:
     the nonce-tail variant (every code zero but the last row's nonce tail,
-    whose stats are the only nonzero ones) without the peel (``a_peel`` is
+    whose stats are the only nonzero ones; the caller's contract, not
+    validated) without the peel (``a_peel`` is
     left untouched and the k-slice workspaces are not used). A', alpha, beta
     and E1 equal the full launch's bit for bit. ``scatter`` additionally
     copies a staged pad record into place first (see ``PadScatter``),
@@ -816,7 +781,6 @@ def noisy_quant(
         names=_A_SIDE_NAMES,
         msg_base=_noise_base_words(_L_E1),
         config=config,
-        nonce_tail_only=nonce_tail_only,
         pad_only=pad_only,
         scatter=scatter,
     )

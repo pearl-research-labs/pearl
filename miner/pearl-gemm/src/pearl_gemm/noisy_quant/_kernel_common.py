@@ -162,7 +162,6 @@ class _NoisyQuant:
         rows: int = 16,
         nonce_tail_only: bool = False,
         factor_stages: int = 0,
-        row_base: int = 0,
     ):
         # bk == 64 would need an M=64 noise UMMA whose interleaved TMEM
         # fragment none of the t2r drain paths cover.
@@ -191,8 +190,6 @@ class _NoisyQuant:
         self.stages = stages
         self.ksplit = ksplit
         self.out_stages = out_stages
-        # E2 uses the row's position in global B, while buffers stay rank-local.
-        self.row_base = row_base
         self.msg_base = msg_base
         self.consts = consts
         # A MERGED request runs as a RING with the merged stage budget: A
@@ -586,11 +583,10 @@ class _NoisyQuant:
     def _generate_e1_rows(self, mE1, mKey, sE1, sE1B, first_row, lane, k_slice, row_block, parts=1):
         """Generate and stage up to 32 noise rows (E1, or E2 for mirrored B).
 
-        ``row_base`` selects their global physical row addresses; setup derives
-        it from the slice's position in the committed matrix. All input and
-        output buffer indices remain local to the launch. With ``parts > 1``
-        each row is shared by ``parts`` consecutive lanes (``_generate_noise_line``),
-        so the warp stages ``32 / parts`` rows and each lane its slice of them.
+        Each row's noise line is drawn at its launch-local row index. With
+        ``parts > 1`` each row is shared by ``parts`` consecutive lanes
+        (``_generate_noise_line``), so the warp stages ``32 / parts`` rows and
+        each lane its slice of them.
 
         The staging stores go through an rmem ``codes || zero-pad`` image and
         a few vectorized copies instead of R-unrolled scalar store loops.
@@ -611,7 +607,7 @@ class _NoisyQuant:
             e1_line = cute.make_rmem_tensor(values, Float32)
             _generate_noise_line(
                 mKey,
-                cutlass.Uint32(global_row + self.row_base),
+                cutlass.Uint32(global_row),
                 self.msg_base,
                 e1_line,
                 parts,

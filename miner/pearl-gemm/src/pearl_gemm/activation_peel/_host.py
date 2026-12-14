@@ -106,7 +106,6 @@ def activation_peel(
     m: int,
     *,
     config: ActivationPeelConfig | None = None,
-    pdl: bool = False,
 ) -> torch.Tensor:
     """A-side operands for ``mixed_gemm`` from an already-quantized activation.
 
@@ -119,9 +118,6 @@ def activation_peel(
     every launch leaves them zeroed. The per-split fp32 partials are a
     per-launch ``(splits, m_pad, rank)`` allocation. Launches on the current
     stream; ``config`` defaults to the device's tuned record for ``(m_pad, k)``.
-    ``pdl`` launches with programmatic dependent launch: the kernel waits on its
-    predecessor's grid before its first memory access, then releases its
-    dependents (which must not read its outputs before their own wait).
     Returns the partials: a caller that launches a kernel running beside this
     one keeps them alive until that kernel's allocations are made, so the
     allocator cannot hand their memory to it.
@@ -178,8 +174,6 @@ def activation_peel(
         R=rank,
         BLOCK_M=config.block_m,
         BLOCK_K=config.block_k,
-        PDL=pdl,
         num_warps=config.num_warps,
-        launch_pdl=pdl,
     )
     return partials

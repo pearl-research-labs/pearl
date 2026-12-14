@@ -20,7 +20,6 @@ from ..tensor_hash_plus_stats._blake3_ops import (
     compress_rolled,
 )
 
-MAX_E4M3 = QUANT_MAX  # 448.0, the e4m3 quant-grid ceiling
 _NORM_FLOOR = 2.0**-32  # row_norms' (near-)zero-row floor on l2 and linf
 # Noise-line normalization constants (the verifier's ``normalize_line``,
 # ``zk-pow/src/v4/api/noise.rs``): the target norm times the fixed-point
@@ -392,7 +391,7 @@ def _scale_chain(ssq, amax, kf, delta_r, delta_over_std):
     # scale-chain FMA. Round here as well when stats came from another producer.
     linf = cute.arch.fmax(_rndb(cutlass.Float32(amax)), cutlass.Float32(_NORM_FLOOR))
     nb = _rndb(cutlass.Float32(delta_r) * l2 + linf)
-    alpha = _rndb(cutlass.Float32(MAX_E4M3) / nb)
+    alpha = _rndb(cutlass.Float32(QUANT_MAX) / nb)
     beta = _rndb(_rndb(alpha * l2) * cutlass.Float32(delta_over_std))
     return alpha, beta, l2
 
