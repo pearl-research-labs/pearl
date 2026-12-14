@@ -1144,6 +1144,20 @@ func (s *ChainService) NetTotals() (uint64, uint64) {
 		atomic.LoadUint64(&s.bytesSent)
 }
 
+// seedPeers adds DNS results to the public peer cache in automatic mode.
+func (s *ChainService) seedPeers() {
+	connmgr.SeedFromDNS(&s.chainParams, RequiredServices, s.nameResolver, func(addrs []*wire.NetAddressV2) {
+		if len(addrs) == 0 || atomic.LoadInt32(&s.shutdown) != 0 {
+			return
+		}
+		for _, addr := range addrs {
+			addr.Services = RequiredServices
+		}
+		// Use the first address as the source for this DNS batch.
+		s.addrManager.AddAddresses(addrs, addrs[0])
+	})
+}
+
 // peerHandler is used to handle peer operations such as adding and removing
 // peers to and from the server, banning peers, and broadcasting messages to
 // peers.  It must be run in a goroutine.
@@ -1154,36 +1168,24 @@ func (s *ChainService) peerHandler() {
 		outboundGroups:  make(map[string]int),
 	}
 
+	var seedRetry <-chan time.Time
 	if !s.exclusive && !DisableDNSSeed && !isDevNetwork(s.chainParams.Net) {
-		// Add peers discovered through DNS to the address manager.
-		connmgr.SeedFromDNS(&s.chainParams, RequiredServices,
-			s.nameResolver, func(addrs []*wire.NetAddressV2) {
-				var validAddrs []*wire.NetAddressV2
-				for _, addr := range addrs {
-					addr.Services = RequiredServices
-
-					validAddrs = append(validAddrs, addr)
-				}
-
-				if len(validAddrs) == 0 {
-					return
-				}
-
-				// Bitcoind uses a lookup of the dns seeder
-				// here. This is rather strange since the
-				// values looked up by the DNS seed lookups
-				// will vary quite a lot.  to replicate this
-				// behaviour we put all addresses as having
-				// come from the first one.
-				s.addrManager.AddAddresses(
-					validAddrs, validAddrs[0],
-				)
-			})
+		s.seedPeers()
+		seedRetry = time.After(time.Minute)
 	}
 
 out:
 	for {
 		select {
+		case <-seedRetry:
+			// An offline first launch leaves the connection manager with no
+			// addresses to retry. Stop reseeding once it has candidates.
+			seedRetry = nil
+			if state.Count() == 0 && s.addrManager.NumAddresses() == 0 {
+				s.seedPeers()
+				seedRetry = time.After(time.Minute)
+			}
+
 		// New peers connected to the server.
 		case p := <-s.newPeers:
 			s.handleAddPeerMsg(state, p)

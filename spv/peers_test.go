@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/addrmgr"
@@ -181,4 +183,38 @@ func TestPeerDialCancellation(t *testing.T) {
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, attempts)
+}
+
+func TestOfflineSeedRetry(t *testing.T) {
+	for _, exclusive := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			params := chaincfg.MainNetParams
+			params.DNSSeeds = []chaincfg.DNSSeed{{Host: "seed.example"}}
+			var calls atomic.Int32
+			s := &ChainService{
+				chainParams: params, exclusive: exclusive,
+				quit: make(chan struct{}), addrManager: addrmgr.New(t.TempDir(), nil),
+				nameResolver: func(host string) ([]net.IP, error) {
+					if calls.Add(1) == 1 {
+						return nil, errors.New("offline")
+					}
+					return []net.IP{net.IPv4(1, 2, 3, 4)}, nil
+				},
+			}
+			s.wg.Add(1)
+			go s.peerHandler()
+			defer func() { close(s.quit); s.wg.Wait() }()
+			synctest.Wait()
+			require.Zero(t, s.addrManager.NumAddresses())
+			time.Sleep(5 * time.Minute)
+			synctest.Wait()
+			if exclusive {
+				require.Zero(t, calls.Load())
+				require.Zero(t, s.addrManager.NumAddresses())
+			} else {
+				require.Equal(t, int32(2), calls.Load())
+				require.Equal(t, 1, s.addrManager.NumAddresses())
+			}
+		})
+	}
 }
