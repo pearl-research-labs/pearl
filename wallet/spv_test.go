@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	neutrino "github.com/pearl-research-labs/pearl/spv"
+	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/internal/cfgutil"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -70,6 +72,25 @@ func TestSPVChainServiceStoppedAtShutdown(t *testing.T) {
 	assert.False(t, chainServiceRunning(t, cs), "SPV must stop before wallet workers are joined")
 	stop()
 	requireSPVDBClosed(t, netDir)
+}
+
+func TestSPVMissingIndex(t *testing.T) {
+	useTestConfig(t)
+	netDir := useSPVConfig(t)
+	path := filepath.Join(netDir, "block_headers.bin")
+	var header bytes.Buffer
+	require.NoError(t, activeNet.GenesisBlock.BlockHeader().Serialize(&header))
+	require.NoError(t, os.WriteFile(path, header.Bytes(), 0o600))
+
+	_, _, err := newSPVChainClient(netDir)
+	require.ErrorIs(t, err, headerfs.ErrMissingTip)
+	for _, file := range []string{"neutrino.db", "block_headers.bin", "reg_filter_headers.bin"} {
+		require.ErrorContains(t, err, file)
+	}
+	requireSPVDBClosed(t, netDir)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, header.Bytes(), data)
 }
 
 // TestNewSPVChainClientFailure: when neutrino.db or the chain service cannot be created, newSPVChainClient returns

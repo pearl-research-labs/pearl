@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	_ "net/http/pprof" // nolint:gosec
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 
 	neutrino "github.com/pearl-research-labs/pearl/spv"
+	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/rpc/jsonrpc"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
@@ -173,7 +175,11 @@ func newSPVChainClient(netDir string) (*chain.NeutrinoClient, func(), error) {
 			AddPeers:     cfg.AddPeers,
 		})
 	if err != nil {
-		log.Errorf("Couldn't create Neutrino ChainService: %s", err)
+		if errors.Is(err, headerfs.ErrMissingTip) {
+			err = fmt.Errorf("%w. Stop Oyster and move neutrino.db, block_headers.bin and "+
+				"reg_filter_headers.bin aside together in %s. Leave wallet.db in place", err, netDir)
+		}
+		log.Errorf("Cannot start P2P service: %v", err)
 		closeSPVDB(spvdb)
 		return nil, nil, err
 	}
