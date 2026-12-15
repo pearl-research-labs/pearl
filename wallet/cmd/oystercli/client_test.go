@@ -127,6 +127,7 @@ func TestMissingRemovalReply(t *testing.T) {
 		{"absent", &btcjson.RPCError{Code: btcjson.ErrRPCNoTxInfo, Message: "absent"}, "absent locally"},
 		{"pending", btcjson.GetTransactionResult{TxID: id}, "still pending"},
 		{"mined", btcjson.GetTransactionResult{TxID: id, Confirmations: 1}, "confirmed"},
+		{"above checkpoint", btcjson.GetTransactionResult{TxID: id, BlockHash: strings.Repeat("a", 64)}, "block"},
 		{"unknown", nil, "unknown"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

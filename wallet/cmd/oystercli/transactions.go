@@ -264,7 +264,7 @@ func showTransactionDetail(c *client, txid string) error {
 
 	// Rebroadcast and remove recover a stuck send. An incoming 0-conf was never announced by this wallet; forgetting it
 	// would drop the credit (and any spend chained off it) while the payment can still confirm on chain.
-	if tx.Confirmations > 0 || !spendsWalletCoins(tx) {
+	if tx.BlockHash != "" || tx.Confirmations > 0 || !spendsWalletCoins(tx) {
 		return nil
 	}
 	return pendingTxActions(c, tx)

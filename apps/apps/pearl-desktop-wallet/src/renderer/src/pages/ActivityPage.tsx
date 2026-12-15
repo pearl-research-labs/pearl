@@ -12,6 +12,11 @@ interface ActivityPageProps {
   onBack: () => void;
 }
 
+// A mined transaction above the wallet checkpoint can still have zero confirmations.
+function isPending(tx: Pick<Transaction, 'confirmations' | 'blockhash'>) {
+  return tx.confirmations === 0 && !tx.blockhash;
+}
+
 const formatTimeAgo = (timestamp: number): string => {
   const now = Date.now();
   const diff = now - timestamp;
@@ -55,7 +60,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
   const attempted = useLocation().state?.uncertain;
   const uncertain = attempted?.walletName === walletName ? attempted : undefined;
   // Refresh visible history when the dashboard sees new transactions or confirmations.
-  const recentIds = activitiesPreview?.map(tx => [tx.txid, tx.confirmations].join('/')).join(',');
+  const recentIds = activitiesPreview?.map(tx => [tx.txid, tx.blockhash, tx.confirmations].join('/')).join(',');
   const {activities, loading, failed, hasMore, loadMore, reload} = usePagination({pageSize: 10, recentIds});
   const [copiedTxId, setCopiedTxId] = useState<string | null>(null);
   const [busy, setBusy] = useState<{txid: string; action: PendingAction} | null>(null);
@@ -88,8 +93,9 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
 
   const handleRebroadcast = (txid: string) =>
     runPendingAction(txid, 'rebroadcast', async () => {
-      const {ancestors = [], confirmations} = await window.appBridge.wallet.paymentDependencies(txid);
-      if (confirmations > 0) throw new Error('This payment has already confirmed.');
+      const payment = await window.appBridge.wallet.paymentDependencies(txid);
+      if (!isPending(payment)) throw new Error('This payment is no longer pending.');
+      const {ancestors = []} = payment;
       if (ancestors.length) {
         const {response} = await window.appBridge.window.showMessageBox({
           type: 'warning',
@@ -115,8 +121,9 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
 
   const handleRemove = (txid: string) =>
     runPendingAction(txid, 'remove', async () => {
-      const {descendants = [], confirmations} = await window.appBridge.wallet.paymentDependencies(txid);
-      if (confirmations > 0) throw new Error('This payment has already confirmed.');
+      const payment = await window.appBridge.wallet.paymentDependencies(txid);
+      if (!isPending(payment)) throw new Error('This payment is no longer pending.');
+      const {descendants = []} = payment;
       const {response} = await window.appBridge.window.showMessageBox({
         type: 'warning',
         title: 'Remove pending payment',
@@ -237,7 +244,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                 {activity.type === 'sent' && activity.address && (
                   <p className="mt-2 break-all font-mono text-xs text-gray-700">To {activity.address}</p>
                 )}
-                {activity.confirmations === 0 && activity.type !== 'received' && (
+                {isPending(activity) && activity.type !== 'received' && (
                   <div className="mt-3 flex items-center justify-end gap-2 border-t border-gray-100 pt-3">
                     <Button
                       variant="outline"
@@ -267,7 +274,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                     </Button>
                   </div>
                 )}
-                {activity.confirmations === 0 && notice?.txid === activity.txid && (
+                {isPending(activity) && notice?.txid === activity.txid && (
                   <div
                     className={`mt-2 rounded-md px-3 py-2 text-xs ${
                       notice.tone === 'success' ? 'bg-green-50 text-green-800' : 'bg-amber-50 text-amber-800'

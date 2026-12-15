@@ -2,6 +2,7 @@ import {RpcClient, RpcError} from '../rpc-client';
 import type {RawTransaction} from './transaction-formatter';
 import type {
   BalanceSnapshot,
+  PaymentDependencies,
   PaymentQuote,
   PaymentReview,
   WalletSendResult,
@@ -101,12 +102,7 @@ class WalletRpcMethods {
   }
 
   paymentDependencies(txid: string) {
-    return this.rpc.call<{
-      txid: string;
-      confirmations: number;
-      ancestors?: string[];
-      descendants?: string[];
-    }>('gettransaction', [txid, false, true]);
+    return this.rpc.call<PaymentDependencies>('gettransaction', [txid, false, true]);
   }
 
   async removeTransaction(txid: string, descendants: string[]) {
@@ -130,9 +126,9 @@ class WalletRpcMethods {
     if (current?.txid !== txid || !Number.isSafeInteger(current.confirmations)) {
       throw new Error('Removal outcome unknown. Check Activity before reusing the funds.');
     }
-    throw new Error(current.confirmations > 0
-      ? 'The payment has confirmed.'
-      : 'The payment is still pending in this wallet.');
+    if (current.confirmations > 0) throw new Error('The payment has confirmed.');
+    if (current.blockhash) throw new Error('The wallet lists a block for this payment. Wait for synchronization.');
+    throw new Error('The payment is still pending in this wallet.');
   }
 
   async rebroadcastTransaction(txid: string, ancestors: string[] = []) {

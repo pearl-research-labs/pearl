@@ -211,6 +211,8 @@ func (c *client) removeTransaction(txid string, descendants []string) ([]string,
 		return nil, errors.New("removal outcome unknown. Check Transactions before reusing the funds")
 	case tx.Confirmations > 0:
 		return nil, errors.New("payment has confirmed")
+	case tx.BlockHash != "":
+		return nil, errors.New("wallet lists a block for this payment. Wait for synchronization")
 	default:
 		return nil, errors.New("payment is still pending in this wallet")
 	}

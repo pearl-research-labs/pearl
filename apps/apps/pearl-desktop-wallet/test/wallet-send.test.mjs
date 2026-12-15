@@ -196,6 +196,7 @@ test('a lost removal reply triggers one read and no second removal', async () =>
     [{error: {code: -5, message: 'missing'}}, /absent locally/],
     [{result: {txid: id, confirmations: 0}}, /still pending/],
     [{result: {txid: id, confirmations: 1}}, /has confirmed/],
+    [{result: {txid: id, confirmations: 0, blockhash: 'cd'.repeat(32)}}, /Wait for synchronization/],
     [{result: {txid: 'other', confirmations: 0}}, /outcome unknown/],
     [new Error('offline'), /outcome unknown/],
   ]) {
