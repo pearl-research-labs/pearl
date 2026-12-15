@@ -251,6 +251,46 @@ func TestRemovedSendMethods(t *testing.T) {
 	}
 }
 
+// TestRemovedCreateNewAccount checks that createnewaccount answers what any unknown wallet method answers, with or
+// without a name, and that help no longer lists it. Existing accounts keep working; only creating one is gone.
+func TestRemovedCreateNewAccount(t *testing.T) {
+	tests := []struct {
+		name   string
+		params []any
+	}{
+		{"no params", nil},
+		{"new name", []any{"fourth"}},
+		{"reserved name", []any{"*"}},
+		{"empty name", []any{""}},
+	}
+
+	_, requestUsages := wantHelp(t)
+	usages := make(map[string]bool)
+	for line := range strings.SplitSeq(requestUsages, "\n") {
+		usages[strings.Fields(line)[0]] = true
+	}
+	require.True(t, usages["renameaccount"])
+	require.False(t, usages["createnewaccount"])
+	require.NotContains(t, rpcHandlers, "createnewaccount")
+
+	w := newChainTestWallet(t, &chaincfg.SimNetParams, &chain.NeutrinoClient{})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, rpcErr := callHandler(t, w, "createnewaccount", tt.params...)
+			require.Nil(t, resp)
+			require.Equal(t, btcjson.ErrRPCMethodNotFound, rpcErr)
+			require.Equal(t, btcjson.RPCErrorCode(-32601), rpcErr.Code)
+		})
+	}
+
+	resp, rpcErr := callHandler(t, w, "help", "createnewaccount")
+	require.Nil(t, resp)
+	require.Equal(t, &btcjson.RPCError{
+		Code:    btcjson.ErrRPCInvalidParameter,
+		Message: "No help for method 'createnewaccount'",
+	}, rpcErr)
+}
+
 // TestMain makes every wallet these tests create, or whose passphrase they change, derive its keys with the fast
 // scrypt parameters. The key generator is process state, so it is set once here: tests that run in parallel would
 // otherwise swap and restore it under each other.

@@ -309,19 +309,19 @@ func testScreensEOF(t *testing.T) {
 			require.ErrorIs(t, err, io.EOF)
 			for _, call := range wallet.called() {
 				method, _, _ := strings.Cut(call, "[")
-				assert.NotContains(t, []string{"walletlock", "stop", "createnewaccount"}, method,
+				assert.NotContains(t, []string{"walletlock", "stop", "renameaccount"}, method,
 					"no action runs at the end of input")
 			}
 		})
 	}
 }
 
-// The accounts submenu with a script that creates an account and then ends: the account is created once.
+// The accounts submenu with a script that renames an account and then ends: the account is renamed once.
 func testAccountsScript(t *testing.T) {
 	wallet := newFakeWallet(map[string]float64{"default": 1})
-	_, err := runScreen(t, wallet, "1\nspare\n", accountsScreen)
+	_, err := runScreen(t, wallet, "1\n1\nspare\n", accountsScreen)
 	require.ErrorIs(t, err, io.EOF)
-	assert.Equal(t, []string{"listaccounts[0]", "createnewaccount[spare]", "listaccounts[0]"}, wallet.called())
+	assert.Equal(t, []string{"listaccounts[0]", "renameaccount[default spare]", "listaccounts[0]"}, wallet.called())
 }
 
 // lineInput hands out one line per Read whatever the buffer size, ends an unterminated last line, and keeps reporting

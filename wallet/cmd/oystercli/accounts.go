@@ -12,8 +12,8 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// accountsScreen manages wallet accounts: list, create, rename, and address
-// inspection.
+// accountsScreen shows the wallet's accounts: list, rename, and address
+// inspection. Oyster no longer creates accounts.
 func accountsScreen(c *client) error {
 	var names []string
 	listAccounts := func() (string, error) {
@@ -32,7 +32,6 @@ func accountsScreen(c *client) error {
 		return "", nil
 	}
 	return runSubmenu("Accounts", listAccounts,
-		submenuItem{"Create a new account", func() error { return createAccountFlow(c) }},
 		submenuItem{"Rename an account", func() error { return renameAccountFlow(c, names) }},
 		submenuItem{"Show addresses of an account", func() error { return showAccountAddresses(c, names) }},
 	)
@@ -46,26 +45,6 @@ func validateAccountName(s string) error {
 	if s == "*" || strings.EqualFold(s, "imported") {
 		return fmt.Errorf("%q is a reserved account name", s)
 	}
-	return nil
-}
-
-func createAccountFlow(c *client) error {
-	var name string
-	ok, err := runForm(newForm(huh.NewGroup(
-		huh.NewInput().
-			Title("New account name").
-			Description("Creating accounts requires an unlocked wallet.").
-			Validate(validateAccountName).
-			Value(&name),
-	)))
-	if err != nil || !ok {
-		return err
-	}
-	name = strings.TrimSpace(name)
-	if err := withAutoUnlock(c, func() error { return c.createAccount(name) }); err != nil {
-		return err
-	}
-	printSuccess(fmt.Sprintf("Account %q created.", name))
 	return nil
 }
 

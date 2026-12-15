@@ -73,7 +73,12 @@ requests, balances, quotes and reviewed sends, an empty account string
 selects account zero. An explicit name always follows the named account.
 Legacy unreviewed sends still require a name when taking an account.
 
-- `createnewaccount`
+Oyster no longer creates accounts. `createnewaccount` returns
+`Method not found` (-32601). A new wallet has one account, `default`.
+Existing accounts keep working: Oyster lists them, shows their balances and
+addresses, receives and pays from them, and renames them. To keep funds
+apart, use separate wallets.
+
 - `dumpprivkey`
 - `getaccount`
 - `getaccountaddress`
@@ -282,7 +287,6 @@ These are not part of the Bitcoin Core wallet API. They are stable under the
 policy below.
 
 - `chainsynced`
-- `createnewaccount`
 - `getbalancesnapshot`
 - `getbestblock`
 - `getpaymentquote`

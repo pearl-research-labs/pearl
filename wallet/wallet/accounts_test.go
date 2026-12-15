@@ -37,7 +37,8 @@ func requireManagerError(t *testing.T, err error, code waddrmgr.ErrorCode, msg s
 
 // TestV115SimnetAccountMethods runs the account and address methods of the wallet on a copy of the v1.1.5 simnet
 // wallet, which has three accounts with history, and checks their results and their errors for unknown accounts,
-// reserved and duplicate names, and a locked wallet.
+// reserved and duplicate names, and a locked wallet. It also guards that every account of an existing wallet counts:
+// the wallet's balance is the sum of the three accounts' balances, and each account keeps its funds and addresses.
 func TestV115SimnetAccountMethods(t *testing.T) {
 	scope := waddrmgr.TaprootScope(&chaincfg.SimNetParams)
 
@@ -71,6 +72,48 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 		got, err := w.AccountBalances(test.minConf)
 		require.NoError(t, err)
 		require.Equal(t, balances(names, test.want), got, "minconf %d", test.minConf)
+
+		var sum btcutil.Amount
+		for account, want := range test.want {
+			balance, err := w.CalculateAccountBalance(uint32(account), test.minConf)
+			require.NoError(t, err)
+			require.Equal(t, want, balance, "account %d, minconf %d", account, test.minConf)
+			sum += want
+		}
+		total, err := w.CalculateBalance(test.minConf)
+		require.NoError(t, err)
+		require.Equal(t, sum, total, "minconf %d", test.minConf)
+	}
+
+	// The addresses of each account. Some external addresses of the default account commit to a legacy script root,
+	// so they are listed rather than derived.
+	for account, want := range [3][]string{
+		{
+			"rprl1p3kz7makwkzuugwtrzsv2g3ky8q6h0hxr9mm3aelg9n3wcx7f4ussxywqx5",
+			"rprl1p4r62hvl0y6ga987vrxpc9jsffpk5sr85ewezdqaevnwuhmr8a0rqhdcjql",
+			"rprl1p88hjuku05d07lj2k55j2lwpypnkap4mhmudrmlhlnp2tmqae8a6s4q2c9f",
+			"rprl1p97gz67xwsvwt4gjy48f5vkt9dyz9whfc6h590styf7g0kd8ax05qzuwgdg",
+			"rprl1pdqcm4y4mj5z6arpdr5a2pwwf5yclza28wn7j9a4pd7quj0796jfsdhuj26",
+			"rprl1pgvx635kpez2e8rughqf0a39vuuvgm07st2skp6rwd9agnlrawqsq6dwaxf",
+			"rprl1pk0pe7meewv48nhs4khwm3l3jt0m7q3ru69n0kaj4a4un7562tppqt633v2",
+			"rprl1pq8v9rs887js4yakdkxfwcn5effcks7lpfm0lsd2y4t6m7n5gj5tsfrjg27",
+			"rprl1pqfvxwrchf67excvtfgma0wspc54gh7d6l5h4uqlg805x08zm3frss6jewt",
+			"rprl1prwmv5557c7cmgq8yr2l2pe4y2z3mc6dktqzhd6032c8ad8ave50s5hzg4l",
+			"rprl1ptmgfaql28ekfsdvgnu2e8xk2x7dmmtld4hjur6jrn7qwz6kks0zsm7j7mc",
+		},
+		{
+			"rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3",
+			"rprl1p2v3qr5ttqnm42stal86s80f7khyl2p077awaqkvxyyqu8d3qfaeqexwq0y",
+			"rprl1pwt5z8tv7a9upurwvs4dqfl0sr3mrk7q7jcclc42sdafcrjceea0q8es89s",
+		},
+		{
+			"rprl1plsdx3rnq5e4c8nswkkyn6tmfy527exst670pem8rzlhy9ey8ug9q5htgvs",
+			"rprl1pq37p9k96uy407hmtnaqd66zruc62z9w49pyraf2cyq6pee6chfdsg6j0zt",
+		},
+	} {
+		addrs, err := w.AccountAddresses(uint32(account))
+		require.NoError(t, err)
+		require.Equal(t, want, encodeAddrs(addrs), "account %d", account)
 	}
 
 	// Each last external address has a used legacy commitment. Advance

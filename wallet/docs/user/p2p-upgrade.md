@@ -72,6 +72,8 @@ directly for node methods such as `getrawmempool`, `estimatefee` and
 `sendrawtransaction`. Oyster returns method not found for them.
 Oyster also removed the wallet methods `sendtoaddress` and `sendfrom`. Use
 `sendpayment` for one recipient, or `sendmany` with one entry.
+`createnewaccount` is removed too. Existing accounts keep working, and a new
+wallet has one account. To keep funds apart, use separate wallets.
 
 ## First synchronization
 
@@ -132,9 +134,11 @@ sum history must count the fee only once. Only the first send row carries it.
 
 When restoring from seed, include the default account in the account count.
 For example, a count of three scans `default`, `account-1` and `account-2`
-from the beginning. Desktop displays the default account. Use oystercli
-to manage additional accounts. For historical omissions in an existing
-database, follow [Rebuilding transaction history](force_rescans.md).
+from the beginning. A new wallet has one account. If you created more
+accounts with an older release, count all of them.
+Desktop displays the default account. Use oystercli to manage additional
+accounts. For historical omissions in an existing database, follow
+[Rebuilding transaction history](force_rescans.md).
 
 For each restored account, Oyster checks the next 250 valid addresses
 on each of the receiving and change branches. The window advances as it

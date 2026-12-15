@@ -80,7 +80,6 @@ var rpcHandlers = map[string]requestHandler{
 	"getsyncprogress":         getSyncProgress,
 	"removetransaction":       removeTransaction,
 	"rebroadcasttransaction":  rebroadcastTransaction,
-	"createnewaccount":        createNewAccount,
 	"getbestblock":            getBestBlock,
 	"listaddresstransactions": listAddressTransactions,
 	"listalltransactions":     listAllTransactions,
@@ -525,29 +524,6 @@ func getAccountAddress(icmd any, w *wallet.Wallet) (any, error) {
 	}
 
 	return addr.EncodeAddress(), err
-}
-
-// createNewAccount handles a createnewaccount request by creating and
-// returning a new account. If the last account has no transaction history
-// as per BIP 0044 a new account cannot be created so an error will be returned.
-func createNewAccount(icmd any, w *wallet.Wallet) (any, error) {
-	cmd := icmd.(*btcjson.CreateNewAccountCmd)
-
-	// The wildcard * is reserved by the rpc server with the special meaning
-	// of "all accounts", so disallow naming accounts to this string.
-	if cmd.Account == "*" {
-		return nil, &ErrReservedAccountName
-	}
-
-	_, err := w.NextAccount(cmd.Account)
-	if waddrmgr.IsError(err, waddrmgr.ErrLocked) {
-		return nil, &btcjson.RPCError{
-			Code: btcjson.ErrRPCWalletUnlockNeeded,
-			Message: "Creating an account requires the wallet to be unlocked. " +
-				"Enter the wallet passphrase with walletpassphrase to unlock",
-		}
-	}
-	return nil, err
 }
 
 // renameAccount handles a renameaccount request by renaming an account.

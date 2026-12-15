@@ -55,8 +55,6 @@ func (w *fakeWallet) respond(req rpcRequest) any {
 	switch req.Method {
 	case "listaccounts":
 		return w.accounts
-	case "createnewaccount":
-		w.accounts[req.Params[0].(string)] = 0
 	case "renameaccount":
 		old, name := req.Params[0].(string), req.Params[1].(string)
 		w.accounts[name] = w.accounts[old]
@@ -95,37 +93,39 @@ func runScreen(t *testing.T, wallet *fakeWallet, input string, screen func(*clie
 
 func TestAccountsScreen(t *testing.T) {
 	wallet := newFakeWallet(map[string]float64{"default": 1.5, "savings": 20})
-	// Create spare, show savings addresses, then rename the new account.
-	out, err := runScreen(t, wallet, "1\n  spare  \n3\n2\n2\n3\nvault\n4\n", accountsScreen)
+	// Show savings addresses, then rename savings. The screen offers no way to create an account.
+	out, err := runScreen(t, wallet, "2\n2\n1\n2\n  vault  \n3\n", accountsScreen)
 	require.NoError(t, err)
 	assert.Equal(t, []string{
-		"listaccounts[0]", "createnewaccount[spare]",
 		"listaccounts[0]", "getaddressesbyaccount[savings]",
-		"listaccounts[0]", "renameaccount[spare vault]", "listaccounts[0]",
+		"listaccounts[0]", "renameaccount[savings vault]", "listaccounts[0]",
 	}, wallet.called())
+	assert.NotContains(t, out, "Create")
 	assert.Contains(t, out, mainAddr)
 	assert.Contains(t, out, mainAddr2)
 	assert.Contains(t, out, "20.00 PRL")
 	assert.Contains(t, out, "vault")
 }
 
+// A wallet with only the default account lists it and still offers renaming it and showing its addresses.
 func TestFailedAccountActionReturnsToMenu(t *testing.T) {
 	wallet := newFakeWallet(map[string]float64{"default": 1})
-	wallet.fail = map[string]int{"createnewaccount": 1}
-	out, err := runScreen(t, wallet, "1\nspare\n3\n1\n4\n", accountsScreen)
+	wallet.fail = map[string]int{"renameaccount": 1}
+	out, err := runScreen(t, wallet, "1\n1\nspare\n2\n1\n3\n", accountsScreen)
 	require.NoError(t, err)
+	assert.Contains(t, out, "default")
 	assert.Contains(t, out, errFakeRPC.Message)
 	assert.Contains(t, out, mainAddr)
-	assert.Equal(t, 1, callsOf(wallet.called(), "createnewaccount"))
+	assert.Equal(t, 1, callsOf(wallet.called(), "renameaccount"))
 	assert.Contains(t, wallet.called(), "getaddressesbyaccount[default]")
 }
 
 func TestAccountRefreshFailure(t *testing.T) {
 	wallet := newFakeWallet(map[string]float64{"default": 1})
 	wallet.fail = map[string]int{"listaccounts": 2}
-	_, err := runScreen(t, wallet, "1\nspare\n", accountsScreen)
+	_, err := runScreen(t, wallet, "1\n1\nspare\n", accountsScreen)
 	require.True(t, isRPCErrorCode(err, errFakeRPC.Code), "%v", err)
-	assert.Equal(t, 1, callsOf(wallet.called(), "createnewaccount"))
+	assert.Equal(t, 1, callsOf(wallet.called(), "renameaccount"))
 }
 
 func TestSecurityScreen(t *testing.T) {

@@ -728,32 +728,6 @@ func (c *Client) CreateMultisig(requiredSigs int, addresses []btcutil.Address) (
 	return c.CreateMultisigAsync(requiredSigs, addresses).Receive()
 }
 
-// FutureCreateNewAccountResult is a future promise to deliver the result of a
-// CreateNewAccountAsync RPC invocation (or an applicable error).
-type FutureCreateNewAccountResult chan *Response
-
-// Receive waits for the Response promised by the future and returns the
-// result of creating new account.
-func (r FutureCreateNewAccountResult) Receive() error {
-	_, err := ReceiveFuture(r)
-	return err
-}
-
-// CreateNewAccountAsync returns an instance of a type that can be used to get the
-// result of the RPC at some future time by invoking the Receive function on the
-// returned instance.
-//
-// See CreateNewAccount for the blocking version and more details.
-func (c *Client) CreateNewAccountAsync(account string) FutureCreateNewAccountResult {
-	cmd := btcjson.NewCreateNewAccountCmd(account)
-	return c.SendCmd(cmd)
-}
-
-// CreateNewAccount creates a new wallet account.
-func (c *Client) CreateNewAccount(account string) error {
-	return c.CreateNewAccountAsync(account).Receive()
-}
-
 // FutureCreateWalletResult is a future promise to deliver the result of a
 // CreateWalletAsync RPC invocation (or an applicable error).
 type FutureCreateWalletResult chan *Response

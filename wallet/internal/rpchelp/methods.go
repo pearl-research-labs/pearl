@@ -59,7 +59,6 @@ var Methods = []struct {
 	{"walletlock", nil},
 	{"walletpassphrase", nil},
 	{"walletpassphrasechange", nil},
-	{"createnewaccount", nil},
 	{"getbestblock", []any{(*btcjson.GetBestBlockResult)(nil)}},
 	{"listaddresstransactions", returnsLTRArray},
 	{"listalltransactions", returnsLTRArray},

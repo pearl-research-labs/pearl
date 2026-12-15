@@ -7,19 +7,6 @@
 
 package btcjson
 
-// CreateNewAccountCmd defines the createnewaccount JSON-RPC command.
-type CreateNewAccountCmd struct {
-	Account string
-}
-
-// NewCreateNewAccountCmd returns a new instance which can be used to issue a
-// createnewaccount JSON-RPC command.
-func NewCreateNewAccountCmd(account string) *CreateNewAccountCmd {
-	return &CreateNewAccountCmd{
-		Account: account,
-	}
-}
-
 // DumpWalletCmd defines the dumpwallet JSON-RPC command.
 type DumpWalletCmd struct {
 	Filename string
@@ -97,7 +84,6 @@ func init() {
 	// The commands in this file are only usable with a wallet server.
 	flags := UFWalletOnly
 
-	MustRegisterCmd("createnewaccount", (*CreateNewAccountCmd)(nil), flags)
 	MustRegisterCmd("dumpwallet", (*DumpWalletCmd)(nil), flags)
 	MustRegisterCmd("importaddress", (*ImportAddressCmd)(nil), flags)
 	MustRegisterCmd("importpubkey", (*ImportPubKeyCmd)(nil), flags)

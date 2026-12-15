@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"encoding/hex"
 	"testing"
 	"time"
 
@@ -126,6 +127,69 @@ func TestRestoreSecondAccountBeforeFirstScan(t *testing.T) {
 	next, err := w.NextAccount("third")
 	require.NoError(t, err)
 	require.Equal(t, uint32(2), next)
+}
+
+// TestRestoreFindsEveryAccount restores the seed of the v1.1.5 simnet wallet, whose accounts 0 to 2 hold funds, from
+// a block that pays the first external address of each account a different amount. A restore with an account count of
+// three finds each payment in its own account. A restore with a count of one finds only the default account's payment:
+// recovery scans only the accounts the restore created, and a seed does not record how many accounts there were.
+// That is today's documented limit, and the count-of-one case pins it.
+func TestRestoreFindsEveryAccount(t *testing.T) {
+	scope := waddrmgr.TaprootScope(&chaincfg.SimNetParams)
+	seed, err := hex.DecodeString(v115Seed)
+	require.NoError(t, err)
+
+	amounts := []btcutil.Amount{100_000, 200_000, 300_000}
+	payments := make([]*wire.MsgTx, len(amounts))
+	for account, amount := range amounts {
+		addr := deriveV115Addr(t, scope, uint32(account), waddrmgr.ExternalBranch, 0)
+		script, err := txscript.PayToAddrScript(addr)
+		require.NoError(t, err)
+		payments[account] = &wire.MsgTx{
+			TxIn:  []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Index: uint32(account)}}},
+			TxOut: []*wire.TxOut{wire.NewTxOut(int64(amount), script)},
+		}
+	}
+
+	tests := []struct {
+		name  string
+		count uint32
+		want  []AccountBalanceResult
+	}{
+		{"three accounts", 3, []AccountBalanceResult{
+			{AccountNumber: 0, AccountName: "default", AccountBalance: amounts[0]},
+			{AccountNumber: 1, AccountName: "account-1", AccountBalance: amounts[1]},
+			{AccountNumber: 2, AccountName: "account-2", AccountBalance: amounts[2]},
+		}},
+		{"default account only", 1, []AccountBalanceResult{
+			{AccountNumber: 0, AccountName: "default", AccountBalance: amounts[0]},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			loader := NewLoader(&chaincfg.SimNetParams, t.TempDir(), defaultDBTimeout)
+			t.Cleanup(func() { _ = loader.UnloadWallet() })
+			w, err := loader.CreateWithAccounts([]byte("public"), []byte("private"), seed, time.Unix(0, 0), tt.count)
+			require.NoError(t, err)
+			w.recoveryWindow = 3
+			recoverBlock(t, w, payments)
+
+			balances, err := w.AccountBalances(1)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, balances)
+			var sum btcutil.Amount
+			for _, balance := range tt.want {
+				sum += balance.AccountBalance
+			}
+			total, err := w.CalculateBalance(1)
+			require.NoError(t, err)
+			require.Equal(t, sum, total)
+			for account, payment := range payments {
+				found := txDetails(t, w, payment.TxHash()) != nil
+				require.Equal(t, account < int(tt.count), found, "payment to account %d", account)
+			}
+		})
+	}
 }
 
 func TestRecoveryTracksSpendsBeforeLookaheadExpands(t *testing.T) {

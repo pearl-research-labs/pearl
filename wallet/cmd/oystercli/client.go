@@ -144,13 +144,6 @@ func (c *client) accountNames() ([]string, error) {
 	return sortedKeys(accounts), nil
 }
 
-func (c *client) createAccount(name string) error {
-	_, err := traced(c, "createnewaccount", func() (struct{}, error) {
-		return struct{}{}, c.rpc.CreateNewAccount(name)
-	})
-	return err
-}
-
 func (c *client) renameAccount(oldName, newName string) error {
 	_, err := traced(c, "renameaccount", func() (struct{}, error) {
 		return struct{}{}, c.rpc.RenameAccount(oldName, newName)
