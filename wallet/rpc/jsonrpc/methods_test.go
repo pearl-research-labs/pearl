@@ -272,7 +272,7 @@ func callHandler(t *testing.T, w *wallet.Wallet, method string,
 	return lazyApplyHandler(request, w)()
 }
 
-// Node-only fields stay empty even with a live SPV client.
+// getinfo includes compatible P2P connections when a backend is available.
 func TestGetInfoWalletFields(t *testing.T) {
 	networks := []struct {
 		params  *chaincfg.Params
@@ -285,9 +285,10 @@ func TestGetInfoWalletFields(t *testing.T) {
 	backends := []struct {
 		name        string
 		chainClient chain.Interface
+		connections int32
 	}{
-		{"no chain client", nil},
-		{"spv", &chain.NeutrinoClient{}},
+		{"no chain client", nil, 0},
+		{"spv", &idleChainClient{}, 1},
 	}
 
 	for _, network := range networks {
@@ -302,6 +303,7 @@ func TestGetInfoWalletFields(t *testing.T) {
 				require.NoError(t, err)
 				want := &btcjson.InfoWalletResult{
 					WalletVersion: 1,
+					Connections:   backend.connections,
 					Balance:       bal.ToPRL(),
 					Blocks:        7,
 					TestNet:       network.testnet,

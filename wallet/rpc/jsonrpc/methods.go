@@ -424,19 +424,22 @@ func hashStrings(hashes []chainhash.Hash) []string {
 	return strs
 }
 
-// getInfo reports the wallet's verified height. Node fields retain their zero values.
+// getInfo remains readable offline. Use getsyncprogress for send readiness.
 func getInfo(icmd any, w *wallet.Wallet) (any, error) {
 	info := &btcjson.InfoWalletResult{
 		Blocks:  w.Manager.SyncedTo().Height,
 		TestNet: w.ChainParams().Net == wire.TestNet || w.ChainParams().Net == wire.TestNet2,
+	}
+	if c := w.ChainClient(); c != nil {
+		if progress, err := c.SyncProgress(); err == nil {
+			info.Connections = progress.Connections
+		}
 	}
 	bal, err := w.CalculateBalance(1)
 	if err != nil {
 		return nil, err
 	}
 
-	// TODO(davec): This should probably have a database version as opposed
-	// to using the manager version.
 	info.WalletVersion = int32(waddrmgr.LatestMgrVersion)
 	info.Balance = bal.ToPRL()
 	info.PaytxFee = float64(txrules.DefaultRelayFeePerKb)

@@ -31,6 +31,17 @@ func TestWalletSvrCmds(t *testing.T) {
 		unmarshalled interface{}
 	}{
 		{
+			name: "walletislocked",
+			newCmd: func() (any, error) {
+				return btcjson.NewCmd("walletislocked")
+			},
+			staticCmd: func() any {
+				return btcjson.NewWalletIsLockedCmd()
+			},
+			marshalled:   `{"jsonrpc":"1.0","method":"walletislocked","params":[],"id":1}`,
+			unmarshalled: &btcjson.WalletIsLockedCmd{},
+		},
+		{
 			name: "addmultisigaddress",
 			newCmd: func() (interface{}, error) {
 				return btcjson.NewCmd("addmultisigaddress", 2, []string{"031234", "035678"})
