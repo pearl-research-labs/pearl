@@ -6,6 +6,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -114,8 +115,14 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 		Seed              json.RawMessage `json:"Seed"`
 		Bday              *string         `json:"Bday"`
 	}
-	if err := json.Unmarshal(data, &input); err != nil {
+	// An unknown field can be a misspelled Seed, whose omission generates a new wallet.
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil {
 		return "", fmt.Errorf("invalid JSON in createfromfile: %w", err)
+	}
+	if len(bytes.TrimSpace(data[decoder.InputOffset():])) != 0 {
+		return "", fmt.Errorf("createfromfile expects one JSON object")
 	}
 
 	dbDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
@@ -165,8 +172,8 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 	birthday := defaultBirthday(restored)
 	if input.Bday != nil && strings.TrimSpace(*input.Bday) != "" {
 		secs, err := strconv.ParseInt(strings.TrimSpace(*input.Bday), 10, 64)
-		if err != nil {
-			return "", fmt.Errorf("Bday must be unix timestamp in seconds")
+		if err != nil || secs < 0 {
+			return "", fmt.Errorf("Bday must be a nonnegative Unix timestamp in seconds")
 		}
 		birthday = time.Unix(secs, 0)
 	}

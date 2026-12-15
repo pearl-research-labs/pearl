@@ -169,6 +169,25 @@ func TestCreateWalletFromJSONInvalidSeed(t *testing.T) {
 	}
 }
 
+func TestCreateWalletRejectsAmbiguousInput(t *testing.T) {
+	useSimnet(t)
+	useFastKeyGen(t)
+	for name, data := range map[string]string{
+		"misspelled seed":   `{"PrivatePassphrase":"pass","Sead":"` + testMnemonic + `"}`,
+		"negative birthday": `{"PrivatePassphrase":"pass","Seed":"` + testMnemonic + `","Bday":"-1"}`,
+		"second object":     `{"PrivatePassphrase":"pass"} {"Seed":"` + testMnemonic + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config{AppDataDir: cfgutil.NewExplicitString(t.TempDir()), DBTimeout: time.Second}
+			seed, err := createWalletFromJSON(cfg, []byte(data))
+			require.Error(t, err)
+			require.Empty(t, seed)
+			dbDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
+			require.NoFileExists(t, filepath.Join(dbDir, wallet.WalletDBName))
+		})
+	}
+}
+
 func TestRestoreAccountCount(t *testing.T) {
 	useSimnet(t)
 	useFastKeyGen(t)

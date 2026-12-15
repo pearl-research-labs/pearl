@@ -288,6 +288,9 @@ func validateBirthday(s string) error {
 	if err != nil {
 		return fmt.Errorf("use YYYY-MM-DD")
 	}
+	if t.Unix() < 0 {
+		return fmt.Errorf("birthday cannot be before 1970-01-01")
+	}
 	if t.After(time.Now()) {
 		return fmt.Errorf("birthday cannot be in the future")
 	}
