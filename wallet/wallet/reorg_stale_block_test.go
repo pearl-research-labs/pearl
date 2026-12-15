@@ -98,6 +98,10 @@ func (c *reorgChainConn) GetBlockHash(height int64) (*chainhash.Hash, error) {
 func (c *reorgChainConn) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHeader, error) {
 	height := int32(hash[1])<<24 | int32(hash[2])<<16 |
 		int32(hash[3])<<8 | int32(hash[4])
+	// The genesis hash is the network's and does not encode a height.
+	if *hash == branchHash(c.branch, 0) {
+		height = 0
+	}
 
 	return &wire.BlockHeader{
 		PrevBlock: branchHash(c.branch, height-1),

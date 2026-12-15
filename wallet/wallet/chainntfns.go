@@ -240,13 +240,13 @@ type birthdayStore interface {
 	// correctness of its birthday block.
 	BirthdayBlock() (waddrmgr.BlockStamp, bool, error)
 
-	// SetBirthdayBlock updates the birthday block of the wallet to the
-	// given block. The boolean can be used to signal whether this block
-	// should be sanity checked the next time the wallet starts.
+	// SetBirthdayBlock stores the given block as the wallet's verified
+	// birthday block.
 	//
-	// NOTE: This should also set the wallet's synced tip to reflect the new
-	// birthday block. This will allow the wallet to rescan from this point
-	// to detect any potentially missed events.
+	// NOTE: If the wallet's synced tip is below the block, this should also
+	// move the tip to it, so the wallet syncs from its birthday on. A tip at
+	// or above the block stays where it is: the wallet has already scanned
+	// those blocks.
 	SetBirthdayBlock(waddrmgr.BlockStamp) error
 }
 
@@ -281,21 +281,34 @@ func (s *walletBirthdayStore) BirthdayBlock() (waddrmgr.BlockStamp, bool, error)
 	return birthdayBlock, birthdayBlockVerified, err
 }
 
-// SetBirthdayBlock updates the birthday block of the wallet to the
-// given block. The boolean can be used to signal whether this block
-// should be sanity checked the next time the wallet starts.
-//
-// NOTE: This should also set the wallet's synced tip to reflect the new
-// birthday block. This will allow the wallet to rescan from this point
-// to detect any potentially missed events.
+// SetBirthdayBlock stores the given block as the wallet's verified birthday
+// block, and moves the synced tip up to it if the tip is below it. The tip and
+// the birthday block are written in one transaction.
 func (s *walletBirthdayStore) SetBirthdayBlock(block waddrmgr.BlockStamp) error {
 	return walletdb.Update(s.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		err := s.manager.SetBirthdayBlock(ns, block, true)
+		syncedTo, err := waddrmgr.FetchSyncedTo(ns)
 		if err != nil {
 			return err
 		}
-		return s.manager.SetSyncedTo(ns, &block)
+
+		// A wallet synced to or past the block has already scanned it, and
+		// rewinding would need block hashes it may have pruned, so the tip
+		// stays.
+		if block.Height > syncedTo.Height {
+			// The tip moves forward over blocks the wallet has not seen, so
+			// the hash below the new tip is not stored. As initializeBirthday
+			// does, write the tip while no birthday block is stored: the
+			// manager checks for that hash only once a birthday block is set.
+			if err := waddrmgr.DeleteBirthdayBlock(ns); err != nil {
+				return err
+			}
+			if err := s.manager.SetSyncedTo(ns, &block); err != nil {
+				return err
+			}
+		}
+
+		return s.manager.SetBirthdayBlock(ns, block, true)
 	})
 }
 
