@@ -126,14 +126,14 @@ export default function WalletDashboard() {
 
           {/* Balance Section */}
           <div className="space-y-2 text-center">
-            <div className="text-base text-gray-600">Total Balance</div>
+            <div className="text-base text-gray-600">Total including pending</div>
             <div className="text-nowrap text-4xl font-bold text-gray-900 sm:text-5xl">
               {formatGrains(snapshot && snapshot.confirmed + snapshot.verified_change + snapshot.pending)}
             </div>
             {snapshot ? (
               <div className="mt-2 space-y-1 text-sm text-gray-600">
                 <div>
-                  Available {formatGrains(snapshot.available)} · Pending receipts {formatGrains(snapshot.pending)}
+                  Available {formatGrains(snapshot.available)} · Pending {formatGrains(snapshot.pending)}
                 </div>
                 <div>
                   {snapshot.status.exclusive ? 'Configured peers only' : 'Automatic'} · {snapshot.status.connections}{' '}

@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import { BlockList, isIP } from 'net';
 import * as path from 'path';
-import { getCurrentNetwork, type Network } from './network-config';
+import { getCurrentNetwork, getCurrentNetworkConfig, type Network } from './network-config';
 import { NETWORK_SETTINGS_FILE, saveSettings } from './network-settings';
 
 type Profile = {
@@ -56,6 +56,7 @@ export function getPeerSettings() {
   const exclusive = profile.mode === 'exclusive' && validPeer(address, port ?? 0);
   return {
     network,
+    defaultPeerPort: getCurrentNetworkConfig().p2pPort,
     customPeerAddress: typeof address === 'string' ? address : '',
     customPeerPort: typeof port === 'number' ? port : undefined,
     isCustom: !automatic,

@@ -24,7 +24,8 @@ export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
         try {
             const settings = await window.appBridge.manager.getPeerSettings();
             setPeerAddress(settings.customPeerAddress ?? '');
-            setPeerPort(settings.customPeerPort ? String(settings.customPeerPort) : '');
+            const port = settings.isCustom ? settings.customPeerPort : settings.defaultPeerPort;
+            setPeerPort(port ? String(port) : '');
             setNeedsReview(settings.needsReview);
             setNetwork(settings.network);
         } catch (error) {
@@ -131,7 +132,7 @@ export function PeerSettingsModal({ isOpen, onClose }: PeerSettingsModalProps) {
                                 type="number"
                                 value={peerPort}
                                 onChange={(e) => setPeerPort(e.target.value)}
-                                placeholder={network === 'testnet' ? 'P2P port 44112' : 'P2P port 44108'}
+                                placeholder="P2P port (required)"
                                 className="w-full rounded-lg border border-gray-300 px-3 py-2 text-gray-900 focus:border-green-500 focus:outline-none focus:ring-2 focus:ring-green-500/20"
                             />
                         </div>

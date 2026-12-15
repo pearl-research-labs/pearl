@@ -453,7 +453,11 @@ class WalletProcess {
           if (generation !== this.startGeneration) {
             settleResolve({ success: false, message: 'Wallet start cancelled' });
           } else {
-            settleReject(new Error('Wallet process exited before it was ready'));
+            const port = getCurrentNetworkConfig().rpcPort;
+            settleReject(new Error(
+              'Oyster exited before startup completed. Check the wallet log and make sure ' +
+              'no other process is using local RPC port ' + port + '.'
+            ));
           }
         });
 

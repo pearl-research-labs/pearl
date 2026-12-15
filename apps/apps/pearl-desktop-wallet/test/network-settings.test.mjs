@@ -87,6 +87,7 @@ test('private and legacy settings prevent all external calls, changing policy ab
     settings.applyPeerPolicy();
     const signal = settings.externalSignal();
     assert.ok(signal);
+    assert.equal(settings.getPeerSettings().defaultPeerPort, 44108);
     const savePeer = settings.preparePeerChange({address: '::1', port: 44108});
     assert.equal(settings.getCustomPeer(), null);
     savePeer();
@@ -98,6 +99,7 @@ test('private and legacy settings prevent all external calls, changing policy ab
     await assert.rejects(BlockbookClient.estimateFee(1));
     assert.equal(requests, 0);
     setCurrentNetwork('testnet');
+    assert.equal(settings.getPeerSettings().defaultPeerPort, 44112);
     settings.applyPeerPolicy();
     assert.equal(settings.getCustomPeer(), null);
     assert.ok(settings.externalSignal());

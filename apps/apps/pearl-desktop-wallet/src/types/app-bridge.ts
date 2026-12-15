@@ -131,6 +131,7 @@ interface ManagerApi {
     network: string;
     customPeerAddress: string;
     customPeerPort?: number;
+    defaultPeerPort: number;
     isCustom: boolean;
     needsReview: boolean;
   }>;
