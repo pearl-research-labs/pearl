@@ -224,8 +224,10 @@ func TestRebroadcastTransactionBackendErrors(t *testing.T) {
 				assert.Equal(t, []chainhash.Hash{pc.parent.TxHash()}, announced)
 			}
 
-			unmined, _ := walletTxState(t, pc.w)
+			unmined, unspent := walletTxState(t, pc.w)
 			assert.Len(t, unmined, 2, "a rebroadcast never removes a pending transaction")
+			assert.False(t, hasOutPoint(unspent, pc.funding))
+			assert.False(t, hasOutPoint(unspent, pc.child.TxIn[0].PreviousOutPoint))
 		})
 	}
 }

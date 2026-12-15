@@ -167,7 +167,9 @@ func TestPendingChangeRequiresRelayFee(t *testing.T) {
 		out.Value += short
 		p.authored.Fee -= btcutil.Amount(short)
 		require.NoError(t, w.signPayment(p))
-		require.NoError(t, w.PublishTransaction(p.authored.Tx))
+		_, err = w.recordTransaction(p, readyAt(testBlockHeight, *testBlockHash))
+		require.NoError(t, err)
+		w.finishSubmission(p.authored.Tx.TxHash())
 		b, err := w.BalanceSnapshot(nil, 0)
 		require.NoError(t, err)
 		require.EqualValues(t, 100_000, b.Reserved)

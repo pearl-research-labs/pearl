@@ -1,29 +1,65 @@
 package wallet
 
 import (
+	"errors"
 	"sync"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
+	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/require"
 )
 
+type rollbackDB struct {
+	walletdb.DB
+	err error
+}
+
+func (db rollbackDB) Update(write func(walletdb.ReadWriteTx) error, reset func()) error {
+	return db.DB.Update(func(tx walletdb.ReadWriteTx) error {
+		if err := write(tx); err != nil {
+			return err
+		}
+		return db.err
+	}, reset)
+}
+
+func TestPaymentWriteFailure(t *testing.T) {
+	w := testWallet(t)
+	funding := fundWallet(t, w, 100_000)
+	w.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
+		t.Fatal("announced an uncommitted payment")
+		return nil
+	}}
+
+	// No change output, so the only write records the signed payment.
+	failure := errors.New("payment write failed")
+	w.db = rollbackDB{w.db, failure}
+	output := externalTaprootOutput(t, 99_600)
+	tx, warning, err := w.SendPayment([]*wire.TxOut{output}, 0, 1, 1000, nil)
+	require.ErrorIs(t, err, failure)
+	require.Nil(t, tx)
+	require.Empty(t, warning)
+	require.Empty(t, w.submitting)
+	pending, unspent := walletTxState(t, w)
+	require.Empty(t, pending)
+	require.True(t, hasOutPoint(unspent, funding))
+}
+
 func TestLocalProposalCannotReplacePendingChain(t *testing.T) {
 	w := testWallet(t)
-	c := &scriptedChainClient{}
-	w.chainClient = c
+	w.chainClient = &scriptedChainClient{}
 	funding := fundWallet(t, w, 100_000)
-	proposal, err := w.createTx(externalTaprootOutput(t, 40_000), 1)
+	outputs := []*wire.TxOut{externalTaprootOutput(t, 40_000)}
+	proposal, err := w.planPayment(outputs, 0, 1, 1000, false)
 	require.NoError(t, err)
+	require.NoError(t, w.signPayment(proposal))
 	parent := sendTo(t, w, 50_000, 1)
 	child := sendTo(t, w, 20_000, 0)
-	c.send = func(*wire.MsgTx) error {
-		t.Fatal("local conflict reached the backend")
-		return nil
-	}
-	require.Error(t, w.PublishTransaction(proposal.Tx))
+	_, err = w.recordTransaction(proposal, readyAt(testBlockHeight, *testBlockHash))
+	require.ErrorIs(t, err, ErrReviewRequired)
 	pending, spendable := walletTxState(t, w)
 	require.Len(t, pending, 2)
 	require.Equal(t, parent.TxHash(), pending[0].TxHash())
@@ -75,7 +111,7 @@ func TestParentRemovedDuringSigning(t *testing.T) {
 	require.NoError(t, w.signPayment(plan))
 	_, err = w.RemoveTransaction(parent.TxHash())
 	require.NoError(t, err)
-	_, err = w.recordTransaction(plan.authored.Tx, plan, readyAt(testBlockHeight, *testBlockHash))
+	_, err = w.recordTransaction(plan, readyAt(testBlockHeight, *testBlockHash))
 	require.ErrorIs(t, err, ErrReviewRequired)
 	pending, spendable := walletTxState(t, w)
 	require.Empty(t, pending)

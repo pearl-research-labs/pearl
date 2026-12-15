@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,11 +15,9 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
-
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
-
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
@@ -345,44 +342,6 @@ func TestSPVSendRetainsPayment(t *testing.T) {
 	}
 }
 
-func TestSPVRepublishKeepsPendingDescendants(t *testing.T) {
-	verdicts := []error{
-		spvNotRelayed(t),
-		spvInvalid(t),
-		spvPeerReject(t, wire.RejectDuplicate, "transaction already exists in blockchain"),
-	}
-	for _, verdict := range verdicts {
-		t.Run(verdict.Error(), func(t *testing.T) {
-			pc := newPendingChain(t)
-			pc.client.send = func(*wire.MsgTx) error { return verdict }
-
-			require.NoError(t, pc.w.PublishTransaction(pc.parent))
-			unmined, unspent := walletTxState(t, pc.w)
-			require.Len(t, unmined, 2)
-			assert.False(t, hasOutPoint(unspent, pc.funding))
-			assert.False(t, hasOutPoint(unspent, pc.child.TxIn[0].PreviousOutPoint))
-		})
-	}
-}
-
-func TestSPVPublishExternalTransactionNotRelayed(t *testing.T) {
-	w := testWallet(t)
-	funding := fundWallet(t, w, 100_000)
-	created, err := w.createTx(externalTaprootOutput(t, 50_000), 1)
-	require.NoError(t, err)
-
-	// The raw caller already has the signed bytes and may have relayed them elsewhere, even though this wallet has
-	// no transaction record yet.
-	w.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
-		return chain.ErrTxNotRelayed
-	}}
-	require.NoError(t, w.PublishTransaction(created.Tx))
-	unmined, unspent := walletTxState(t, w)
-	require.Len(t, unmined, 1)
-	assert.Equal(t, created.Tx.TxHash(), unmined[0].TxHash())
-	assert.False(t, hasOutPoint(unspent, funding))
-}
-
 func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
 	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
@@ -407,7 +366,8 @@ func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
 	reopened.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
 		return chain.ErrTxNotRelayed
 	}}
-	require.NoError(t, reopened.PublishTransaction(sent))
+	_, err = reopened.RebroadcastTransaction(sent.TxHash())
+	require.ErrorIs(t, err, chain.ErrTxNotRelayed)
 	unmined, unspent := walletTxState(t, reopened)
 	require.Len(t, unmined, 1)
 	var originalBytes, restoredBytes bytes.Buffer

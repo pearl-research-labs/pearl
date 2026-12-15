@@ -115,7 +115,7 @@ func TestRecordRechecksInputAndTip(t *testing.T) {
 			case "witness":
 				plan.proofs[pc.parent.TxHash()] = chainhash.Hash{}
 			}
-			_, err = w.recordTransaction(plan.authored.Tx, plan, tip)
+			_, err = w.recordTransaction(plan, tip)
 			require.ErrorIs(t, err, ErrReviewRequired)
 			pending, _ := walletTxState(t, w)
 			require.Len(t, pending, 2)

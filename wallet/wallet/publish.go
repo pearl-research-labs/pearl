@@ -63,7 +63,7 @@ func (w *Wallet) SendPayment(outputs []*wire.TxOut, account uint32, minconf int3
 		if err != nil {
 			return err
 		}
-		addrs, err = w.recordTransaction(tx, plan, progress)
+		addrs, err = w.recordTransaction(plan, progress)
 		return err
 	})
 	if err != nil {
@@ -72,26 +72,10 @@ func (w *Wallet) SendPayment(outputs []*wire.TxOut, account uint32, minconf int3
 	return tx, w.publishPayment(client, tx, addrs), nil
 }
 
-// PublishTransaction records and relays a signed transaction supplied by a
-// caller. Its bytes may already have been broadcast elsewhere.
-func (w *Wallet) PublishTransaction(tx *wire.MsgTx) error {
-	client, err := w.requireChainClient()
-	if err != nil {
-		return err
-	}
-	addrs, err := w.recordTransaction(tx, nil, nil)
-	if err != nil {
-		return err
-	}
-	w.publishPayment(client, tx, addrs)
-	return nil
-}
-
-// recordTransaction stores a local payment. Unlike a transaction received
-// from the backend, a local proposal cannot replace another pending spend.
-func (w *Wallet) recordTransaction(tx *wire.MsgTx, plan *paymentPlan,
-	progress *chain.SyncProgress) ([]btcutil.Address, error) {
-
+// recordTransaction validates the signed plan and reserves its inputs in
+// the same write transaction. A stale proposal cannot evict a pending spend.
+func (w *Wallet) recordTransaction(plan *paymentPlan, progress *chain.SyncProgress) ([]btcutil.Address, error) {
+	tx := plan.authored.Tx
 	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
 	if err != nil {
 		return nil, err
@@ -108,27 +92,7 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, plan *paymentPlan,
 	}
 	var addrs []btcutil.Address
 	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
-		ns := dbtx.ReadBucket(wtxmgrNamespaceKey)
-		if plan != nil {
-			// Report a stale quote before the store checks for local spend conflicts.
-			if err := w.recheckPayment(dbtx, plan, progress); err != nil {
-				return err
-			}
-		} else {
-			prior, err := w.TxStore.TxDetails(ns, &rec.Hash)
-			if err != nil {
-				return err
-			}
-			if prior != nil {
-				if prior.Block.Height != -1 {
-					return ErrTxConfirmed
-				}
-				if prior.MsgTx.WitnessHash() != tx.WitnessHash() {
-					return errors.New("signed bytes differ from the stored payment")
-				}
-			}
-		}
-		if err := w.TxStore.CheckLocalSpend(ns, rec, plan != nil); err != nil {
+		if err := w.recheckPayment(dbtx, plan, progress); err != nil {
 			return err
 		}
 		var err error
