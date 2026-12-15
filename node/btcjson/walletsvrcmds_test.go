@@ -469,34 +469,6 @@ func TestWalletSvrCmds(t *testing.T) {
 			},
 		},
 		{
-			name: "getreceivedbyaccount",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("getreceivedbyaccount", "acct")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewGetReceivedByAccountCmd("acct", nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"getreceivedbyaccount","params":["acct"],"id":1}`,
-			unmarshalled: &btcjson.GetReceivedByAccountCmd{
-				Account: "acct",
-				MinConf: btcjson.Int(1),
-			},
-		},
-		{
-			name: "getreceivedbyaccount optional",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("getreceivedbyaccount", "acct", 6)
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewGetReceivedByAccountCmd("acct", btcjson.Int(6))
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"getreceivedbyaccount","params":["acct",6],"id":1}`,
-			unmarshalled: &btcjson.GetReceivedByAccountCmd{
-				Account: "acct",
-				MinConf: btcjson.Int(6),
-			},
-		},
-		{
 			name: "getreceivedbyaddress",
 			newCmd: func() (interface{}, error) {
 				return btcjson.NewCmd("getreceivedbyaddress", "1Address")
@@ -703,66 +675,6 @@ func TestWalletSvrCmds(t *testing.T) {
 			},
 			marshalled:   `{"jsonrpc":"1.0","method":"listlockunspent","params":[],"id":1}`,
 			unmarshalled: &btcjson.ListLockUnspentCmd{},
-		},
-		{
-			name: "listreceivedbyaccount",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("listreceivedbyaccount")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewListReceivedByAccountCmd(nil, nil, nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"listreceivedbyaccount","params":[],"id":1}`,
-			unmarshalled: &btcjson.ListReceivedByAccountCmd{
-				MinConf:          btcjson.Int(1),
-				IncludeEmpty:     btcjson.Bool(false),
-				IncludeWatchOnly: btcjson.Bool(false),
-			},
-		},
-		{
-			name: "listreceivedbyaccount optional1",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("listreceivedbyaccount", 6)
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewListReceivedByAccountCmd(btcjson.Int(6), nil, nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"listreceivedbyaccount","params":[6],"id":1}`,
-			unmarshalled: &btcjson.ListReceivedByAccountCmd{
-				MinConf:          btcjson.Int(6),
-				IncludeEmpty:     btcjson.Bool(false),
-				IncludeWatchOnly: btcjson.Bool(false),
-			},
-		},
-		{
-			name: "listreceivedbyaccount optional2",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("listreceivedbyaccount", 6, true)
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewListReceivedByAccountCmd(btcjson.Int(6), btcjson.Bool(true), nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"listreceivedbyaccount","params":[6,true],"id":1}`,
-			unmarshalled: &btcjson.ListReceivedByAccountCmd{
-				MinConf:          btcjson.Int(6),
-				IncludeEmpty:     btcjson.Bool(true),
-				IncludeWatchOnly: btcjson.Bool(false),
-			},
-		},
-		{
-			name: "listreceivedbyaccount optional3",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("listreceivedbyaccount", 6, true, false)
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewListReceivedByAccountCmd(btcjson.Int(6), btcjson.Bool(true), btcjson.Bool(false))
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"listreceivedbyaccount","params":[6,true,false],"id":1}`,
-			unmarshalled: &btcjson.ListReceivedByAccountCmd{
-				MinConf:          btcjson.Int(6),
-				IncludeEmpty:     btcjson.Bool(true),
-				IncludeWatchOnly: btcjson.Bool(false),
-			},
 		},
 		{
 			name: "listreceivedbyaddress",
@@ -1062,57 +974,6 @@ func TestWalletSvrCmds(t *testing.T) {
 			},
 		},
 		{
-			name: "move",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("move", "from", "to", 0.5)
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewMoveCmd("from", "to", 0.5, nil, nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"move","params":["from","to",0.5],"id":1}`,
-			unmarshalled: &btcjson.MoveCmd{
-				FromAccount: "from",
-				ToAccount:   "to",
-				Amount:      0.5,
-				MinConf:     btcjson.Int(1),
-				Comment:     nil,
-			},
-		},
-		{
-			name: "move optional1",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("move", "from", "to", 0.5, 6)
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewMoveCmd("from", "to", 0.5, btcjson.Int(6), nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"move","params":["from","to",0.5,6],"id":1}`,
-			unmarshalled: &btcjson.MoveCmd{
-				FromAccount: "from",
-				ToAccount:   "to",
-				Amount:      0.5,
-				MinConf:     btcjson.Int(6),
-				Comment:     nil,
-			},
-		},
-		{
-			name: "move optional2",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("move", "from", "to", 0.5, 6, "comment")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewMoveCmd("from", "to", 0.5, btcjson.Int(6), btcjson.String("comment"))
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"move","params":["from","to",0.5,6,"comment"],"id":1}`,
-			unmarshalled: &btcjson.MoveCmd{
-				FromAccount: "from",
-				ToAccount:   "to",
-				Amount:      0.5,
-				MinConf:     btcjson.Int(6),
-				Comment:     btcjson.String("comment"),
-			},
-		},
-		{
 			name: "sendmany",
 			newCmd: func() (interface{}, error) {
 				return btcjson.NewCmd("sendmany", "from", `{"1Address":0.5}`, 0.00001)
@@ -1188,20 +1049,6 @@ func TestWalletSvrCmds(t *testing.T) {
 				FeeRatePerKb: 0.00001,
 				MinConf:      btcjson.Int(6),
 				Verbose:      btcjson.Bool(true),
-			},
-		},
-		{
-			name: "setaccount",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("setaccount", "1Address", "acct")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewSetAccountCmd("1Address", "acct")
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"setaccount","params":["1Address","acct"],"id":1}`,
-			unmarshalled: &btcjson.SetAccountCmd{
-				Address: "1Address",
-				Account: "acct",
 			},
 		},
 		{

@@ -276,24 +276,6 @@ func NewGetRawChangeAddressCmd(account, addrType *string) *GetRawChangeAddressCm
 	}
 }
 
-// GetReceivedByAccountCmd defines the getreceivedbyaccount JSON-RPC command.
-type GetReceivedByAccountCmd struct {
-	Account string
-	MinConf *int `jsonrpcdefault:"1"`
-}
-
-// NewGetReceivedByAccountCmd returns a new instance which can be used to issue
-// a getreceivedbyaccount JSON-RPC command.
-//
-// The parameters which are pointers indicate they are optional.  Passing nil
-// for optional parameters will use the default value.
-func NewGetReceivedByAccountCmd(account string, minConf *int) *GetReceivedByAccountCmd {
-	return &GetReceivedByAccountCmd{
-		Account: account,
-		MinConf: minConf,
-	}
-}
-
 // GetReceivedByAddressCmd defines the getreceivedbyaddress JSON-RPC command.
 type GetReceivedByAddressCmd struct {
 	Address string
@@ -443,26 +425,6 @@ func NewListLockUnspentCmd() *ListLockUnspentCmd {
 	return &ListLockUnspentCmd{}
 }
 
-// ListReceivedByAccountCmd defines the listreceivedbyaccount JSON-RPC command.
-type ListReceivedByAccountCmd struct {
-	MinConf          *int  `jsonrpcdefault:"1"`
-	IncludeEmpty     *bool `jsonrpcdefault:"false"`
-	IncludeWatchOnly *bool `jsonrpcdefault:"false"`
-}
-
-// NewListReceivedByAccountCmd returns a new instance which can be used to issue
-// a listreceivedbyaccount JSON-RPC command.
-//
-// The parameters which are pointers indicate they are optional.  Passing nil
-// for optional parameters will use the default value.
-func NewListReceivedByAccountCmd(minConf *int, includeEmpty, includeWatchOnly *bool) *ListReceivedByAccountCmd {
-	return &ListReceivedByAccountCmd{
-		MinConf:          minConf,
-		IncludeEmpty:     includeEmpty,
-		IncludeWatchOnly: includeWatchOnly,
-	}
-}
-
 // ListReceivedByAddressCmd defines the listreceivedbyaddress JSON-RPC command.
 type ListReceivedByAddressCmd struct {
 	MinConf          *int  `jsonrpcdefault:"1"`
@@ -560,30 +522,6 @@ func NewLockUnspentCmd(unlock bool, transactions []TransactionInput) *LockUnspen
 	}
 }
 
-// MoveCmd defines the move JSON-RPC command.
-type MoveCmd struct {
-	FromAccount string
-	ToAccount   string
-	Amount      float64 // In PRL
-	MinConf     *int    `jsonrpcdefault:"1"`
-	Comment     *string
-}
-
-// NewMoveCmd returns a new instance which can be used to issue a move JSON-RPC
-// command.
-//
-// The parameters which are pointers indicate they are optional.  Passing nil
-// for optional parameters will use the default value.
-func NewMoveCmd(fromAccount, toAccount string, amount float64, minConf *int, comment *string) *MoveCmd {
-	return &MoveCmd{
-		FromAccount: fromAccount,
-		ToAccount:   toAccount,
-		Amount:      amount,
-		MinConf:     minConf,
-		Comment:     comment,
-	}
-}
-
 // GetPaymentQuoteCmd uses grains and grains per 1,000 virtual bytes.
 type GetPaymentQuoteCmd struct {
 	Account string
@@ -642,21 +580,6 @@ func NewSendManyCmd(fromAccount string, amounts map[string]float64, feeRatePerKb
 		FeeRatePerKb: feeRatePerKb,
 		MinConf:      minConf,
 		Comment:      comment,
-	}
-}
-
-// SetAccountCmd defines the setaccount JSON-RPC command.
-type SetAccountCmd struct {
-	Address string
-	Account string
-}
-
-// NewSetAccountCmd returns a new instance which can be used to issue a
-// setaccount JSON-RPC command.
-func NewSetAccountCmd(address, account string) *SetAccountCmd {
-	return &SetAccountCmd{
-		Address: address,
-		Account: account,
 	}
 }
 
@@ -1158,7 +1081,6 @@ func init() {
 	MustRegisterCmd("getbalances", (*GetBalancesCmd)(nil), flags)
 	MustRegisterCmd("getnewaddress", (*GetNewAddressCmd)(nil), flags)
 	MustRegisterCmd("getrawchangeaddress", (*GetRawChangeAddressCmd)(nil), flags)
-	MustRegisterCmd("getreceivedbyaccount", (*GetReceivedByAccountCmd)(nil), flags)
 	MustRegisterCmd("getreceivedbyaddress", (*GetReceivedByAddressCmd)(nil), flags)
 	MustRegisterCmd("gettransaction", (*GetTransactionCmd)(nil), flags)
 	MustRegisterCmd("getwalletinfo", (*GetWalletInfoCmd)(nil), flags)
@@ -1168,19 +1090,16 @@ func init() {
 	MustRegisterCmd("listaccounts", (*ListAccountsCmd)(nil), flags)
 	MustRegisterCmd("listaddressgroupings", (*ListAddressGroupingsCmd)(nil), flags)
 	MustRegisterCmd("listlockunspent", (*ListLockUnspentCmd)(nil), flags)
-	MustRegisterCmd("listreceivedbyaccount", (*ListReceivedByAccountCmd)(nil), flags)
 	MustRegisterCmd("listreceivedbyaddress", (*ListReceivedByAddressCmd)(nil), flags)
 	MustRegisterCmd("listsinceblock", (*ListSinceBlockCmd)(nil), flags)
 	MustRegisterCmd("listtransactions", (*ListTransactionsCmd)(nil), flags)
 	MustRegisterCmd("listunspent", (*ListUnspentCmd)(nil), flags)
 	MustRegisterCmd("loadwallet", (*LoadWalletCmd)(nil), flags)
 	MustRegisterCmd("lockunspent", (*LockUnspentCmd)(nil), flags)
-	MustRegisterCmd("move", (*MoveCmd)(nil), flags)
 	MustRegisterCmd("getpaymentquote", (*GetPaymentQuoteCmd)(nil), flags)
 	MustRegisterCmd("getbalancesnapshot", (*GetBalanceSnapshotCmd)(nil), flags)
 	MustRegisterCmd("sendpayment", (*SendPaymentCmd)(nil), flags)
 	MustRegisterCmd("sendmany", (*SendManyCmd)(nil), flags)
-	MustRegisterCmd("setaccount", (*SetAccountCmd)(nil), flags)
 	MustRegisterCmd("settxfee", (*SetTxFeeCmd)(nil), flags)
 	MustRegisterCmd("signmessage", (*SignMessageCmd)(nil), flags)
 	MustRegisterCmd("signrawtransaction", (*SignRawTransactionCmd)(nil), flags)

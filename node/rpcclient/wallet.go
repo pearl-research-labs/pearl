@@ -1109,33 +1109,6 @@ func (c *Client) GetAccount(address btcutil.Address) (string, error) {
 	return c.GetAccountAsync(address).Receive()
 }
 
-// FutureSetAccountResult is a future promise to deliver the result of a
-// SetAccountAsync RPC invocation (or an applicable error).
-type FutureSetAccountResult chan *Response
-
-// Receive waits for the Response promised by the future and returns the result
-// of setting the account to be associated with the passed address.
-func (r FutureSetAccountResult) Receive() error {
-	_, err := ReceiveFuture(r)
-	return err
-}
-
-// SetAccountAsync returns an instance of a type that can be used to get the
-// result of the RPC at some future time by invoking the Receive function on the
-// returned instance.
-//
-// See SetAccount for the blocking version and more details.
-func (c *Client) SetAccountAsync(address btcutil.Address, account string) FutureSetAccountResult {
-	addr := address.EncodeAddress()
-	cmd := btcjson.NewSetAccountCmd(addr, account)
-	return c.SendCmd(cmd)
-}
-
-// SetAccount sets the account associated with the passed address.
-func (c *Client) SetAccount(address btcutil.Address, account string) error {
-	return c.SetAccountAsync(address, account).Receive()
-}
-
 // FutureGetAddressesByAccountResult is a future promise to deliver the result
 // of a GetAddressesByAccountAsync RPC invocation (or an applicable error).
 type FutureGetAddressesByAccountResult struct {
@@ -1187,97 +1160,6 @@ func (c *Client) GetAddressesByAccountAsync(account string) FutureGetAddressesBy
 // passed account.
 func (c *Client) GetAddressesByAccount(account string) ([]btcutil.Address, error) {
 	return c.GetAddressesByAccountAsync(account).Receive()
-}
-
-// FutureMoveResult is a future promise to deliver the result of a MoveAsync,
-// MoveMinConfAsync, or MoveCommentAsync RPC invocation (or an applicable
-// error).
-type FutureMoveResult chan *Response
-
-// Receive waits for the Response promised by the future and returns the result
-// of the move operation.
-func (r FutureMoveResult) Receive() (bool, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return false, err
-	}
-
-	// Unmarshal result as a boolean.
-	var moveResult bool
-	err = json.Unmarshal(res, &moveResult)
-	if err != nil {
-		return false, err
-	}
-
-	return moveResult, nil
-}
-
-// MoveAsync returns an instance of a type that can be used to get the result of
-// the RPC at some future time by invoking the Receive function on the returned
-// instance.
-//
-// See Move for the blocking version and more details.
-func (c *Client) MoveAsync(fromAccount, toAccount string, amount btcutil.Amount) FutureMoveResult {
-	cmd := btcjson.NewMoveCmd(fromAccount, toAccount, amount.ToPRL(), nil,
-		nil)
-	return c.SendCmd(cmd)
-}
-
-// Move moves specified amount from one account in your wallet to another.  Only
-// funds with the default number of minimum confirmations will be used.
-//
-// See MoveMinConf and MoveComment for different options.
-func (c *Client) Move(fromAccount, toAccount string, amount btcutil.Amount) (bool, error) {
-	return c.MoveAsync(fromAccount, toAccount, amount).Receive()
-}
-
-// MoveMinConfAsync returns an instance of a type that can be used to get the
-// result of the RPC at some future time by invoking the Receive function on the
-// returned instance.
-//
-// See MoveMinConf for the blocking version and more details.
-func (c *Client) MoveMinConfAsync(fromAccount, toAccount string,
-	amount btcutil.Amount, minConfirms int) FutureMoveResult {
-
-	cmd := btcjson.NewMoveCmd(fromAccount, toAccount, amount.ToPRL(),
-		&minConfirms, nil)
-	return c.SendCmd(cmd)
-}
-
-// MoveMinConf moves specified amount from one account in your wallet to
-// another.  Only funds with the passed number of minimum confirmations will be
-// used.
-//
-// See Move to use the default number of minimum confirmations and MoveComment
-// for additional options.
-func (c *Client) MoveMinConf(fromAccount, toAccount string, amount btcutil.Amount, minConf int) (bool, error) {
-	return c.MoveMinConfAsync(fromAccount, toAccount, amount, minConf).Receive()
-}
-
-// MoveCommentAsync returns an instance of a type that can be used to get the
-// result of the RPC at some future time by invoking the Receive function on the
-// returned instance.
-//
-// See MoveComment for the blocking version and more details.
-func (c *Client) MoveCommentAsync(fromAccount, toAccount string,
-	amount btcutil.Amount, minConfirms int, comment string) FutureMoveResult {
-
-	cmd := btcjson.NewMoveCmd(fromAccount, toAccount, amount.ToPRL(),
-		&minConfirms, &comment)
-	return c.SendCmd(cmd)
-}
-
-// MoveComment moves specified amount from one account in your wallet to
-// another and stores the provided comment in the wallet.  The comment
-// parameter is only available in the wallet.  Only funds with the passed number
-// of minimum confirmations will be used.
-//
-// See Move and MoveMinConf to use defaults.
-func (c *Client) MoveComment(fromAccount, toAccount string, amount btcutil.Amount,
-	minConf int, comment string) (bool, error) {
-
-	return c.MoveCommentAsync(fromAccount, toAccount, amount, minConf,
-		comment).Receive()
 }
 
 // FutureRenameAccountResult is a future promise to deliver the result of a
@@ -1601,72 +1483,6 @@ func (c *Client) GetBalances() (*btcjson.GetBalancesResult, error) {
 	return c.GetBalancesAsync().Receive()
 }
 
-// FutureGetReceivedByAccountResult is a future promise to deliver the result of
-// a GetReceivedByAccountAsync or GetReceivedByAccountMinConfAsync RPC
-// invocation (or an applicable error).
-type FutureGetReceivedByAccountResult chan *Response
-
-// Receive waits for the Response promised by the future and returns the total
-// amount received with the specified account.
-func (r FutureGetReceivedByAccountResult) Receive() (btcutil.Amount, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return 0, err
-	}
-
-	// Unmarshal result as a floating point number.
-	var balance float64
-	err = json.Unmarshal(res, &balance)
-	if err != nil {
-		return 0, err
-	}
-
-	amount, err := btcutil.NewAmount(balance)
-	if err != nil {
-		return 0, err
-	}
-
-	return amount, nil
-}
-
-// GetReceivedByAccountAsync returns an instance of a type that can be used to
-// get the result of the RPC at some future time by invoking the Receive
-// function on the returned instance.
-//
-// See GetReceivedByAccount for the blocking version and more details.
-func (c *Client) GetReceivedByAccountAsync(account string) FutureGetReceivedByAccountResult {
-	cmd := btcjson.NewGetReceivedByAccountCmd(account, nil)
-	return c.SendCmd(cmd)
-}
-
-// GetReceivedByAccount returns the total amount received with the specified
-// account with at least the default number of minimum confirmations.
-//
-// See GetReceivedByAccountMinConf to override the minimum number of
-// confirmations.
-func (c *Client) GetReceivedByAccount(account string) (btcutil.Amount, error) {
-	return c.GetReceivedByAccountAsync(account).Receive()
-}
-
-// GetReceivedByAccountMinConfAsync returns an instance of a type that can be
-// used to get the result of the RPC at some future time by invoking the Receive
-// function on the returned instance.
-//
-// See GetReceivedByAccountMinConf for the blocking version and more details.
-func (c *Client) GetReceivedByAccountMinConfAsync(account string, minConfirms int) FutureGetReceivedByAccountResult {
-	cmd := btcjson.NewGetReceivedByAccountCmd(account, &minConfirms)
-	return c.SendCmd(cmd)
-}
-
-// GetReceivedByAccountMinConf returns the total amount received with the
-// specified account with at least the specified number of minimum
-// confirmations.
-//
-// See GetReceivedByAccount to use the default minimum number of confirmations.
-func (c *Client) GetReceivedByAccountMinConf(account string, minConfirms int) (btcutil.Amount, error) {
-	return c.GetReceivedByAccountMinConfAsync(account, minConfirms).Receive()
-}
-
 // FutureGetUnconfirmedBalanceResult is a future promise to deliver the result
 // of a GetUnconfirmedBalanceAsync RPC invocation (or an applicable error).
 type FutureGetUnconfirmedBalanceResult chan *Response
@@ -1776,93 +1592,6 @@ func (c *Client) GetReceivedByAddressMinConfAsync(address btcutil.Address, minCo
 // See GetReceivedByAddress to use the default minimum number of confirmations.
 func (c *Client) GetReceivedByAddressMinConf(address btcutil.Address, minConfirms int) (btcutil.Amount, error) {
 	return c.GetReceivedByAddressMinConfAsync(address, minConfirms).Receive()
-}
-
-// FutureListReceivedByAccountResult is a future promise to deliver the result
-// of a ListReceivedByAccountAsync, ListReceivedByAccountMinConfAsync, or
-// ListReceivedByAccountIncludeEmptyAsync RPC invocation (or an applicable
-// error).
-type FutureListReceivedByAccountResult chan *Response
-
-// Receive waits for the Response promised by the future and returns a list of
-// balances by account.
-func (r FutureListReceivedByAccountResult) Receive() ([]btcjson.ListReceivedByAccountResult, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal as an array of listreceivedbyaccount result objects.
-	var received []btcjson.ListReceivedByAccountResult
-	err = json.Unmarshal(res, &received)
-	if err != nil {
-		return nil, err
-	}
-
-	return received, nil
-}
-
-// ListReceivedByAccountAsync returns an instance of a type that can be used to
-// get the result of the RPC at some future time by invoking the Receive
-// function on the returned instance.
-//
-// See ListReceivedByAccount for the blocking version and more details.
-func (c *Client) ListReceivedByAccountAsync() FutureListReceivedByAccountResult {
-	cmd := btcjson.NewListReceivedByAccountCmd(nil, nil, nil)
-	return c.SendCmd(cmd)
-}
-
-// ListReceivedByAccount lists balances by account using the default number
-// of minimum confirmations and including accounts that haven't received any
-// payments.
-//
-// See ListReceivedByAccountMinConf to override the minimum number of
-// confirmations and ListReceivedByAccountIncludeEmpty to filter accounts that
-// haven't received any payments from the results.
-func (c *Client) ListReceivedByAccount() ([]btcjson.ListReceivedByAccountResult, error) {
-	return c.ListReceivedByAccountAsync().Receive()
-}
-
-// ListReceivedByAccountMinConfAsync returns an instance of a type that can be
-// used to get the result of the RPC at some future time by invoking the Receive
-// function on the returned instance.
-//
-// See ListReceivedByAccountMinConf for the blocking version and more details.
-func (c *Client) ListReceivedByAccountMinConfAsync(minConfirms int) FutureListReceivedByAccountResult {
-	cmd := btcjson.NewListReceivedByAccountCmd(&minConfirms, nil, nil)
-	return c.SendCmd(cmd)
-}
-
-// ListReceivedByAccountMinConf lists balances by account using the specified
-// number of minimum confirmations not including accounts that haven't received
-// any payments.
-//
-// See ListReceivedByAccount to use the default minimum number of confirmations
-// and ListReceivedByAccountIncludeEmpty to also include accounts that haven't
-// received any payments in the results.
-func (c *Client) ListReceivedByAccountMinConf(minConfirms int) ([]btcjson.ListReceivedByAccountResult, error) {
-	return c.ListReceivedByAccountMinConfAsync(minConfirms).Receive()
-}
-
-// ListReceivedByAccountIncludeEmptyAsync returns an instance of a type that can
-// be used to get the result of the RPC at some future time by invoking the
-// Receive function on the returned instance.
-//
-// See ListReceivedByAccountIncludeEmpty for the blocking version and more details.
-func (c *Client) ListReceivedByAccountIncludeEmptyAsync(minConfirms int, includeEmpty bool) FutureListReceivedByAccountResult {
-	cmd := btcjson.NewListReceivedByAccountCmd(&minConfirms, &includeEmpty,
-		nil)
-	return c.SendCmd(cmd)
-}
-
-// ListReceivedByAccountIncludeEmpty lists balances by account using the
-// specified number of minimum confirmations and including accounts that
-// haven't received any payments depending on specified flag.
-//
-// See ListReceivedByAccount and ListReceivedByAccountMinConf to use defaults.
-func (c *Client) ListReceivedByAccountIncludeEmpty(minConfirms int, includeEmpty bool) ([]btcjson.ListReceivedByAccountResult, error) {
-	return c.ListReceivedByAccountIncludeEmptyAsync(minConfirms,
-		includeEmpty).Receive()
 }
 
 // FutureListReceivedByAddressResult is a future promise to deliver the result
@@ -2660,4 +2389,3 @@ func (c *Client) LoadWallet(walletName string) (*btcjson.LoadWalletResult, error
 // TODO(davec): Implement
 // encryptwallet (Won't be supported by Oyster since it's always encrypted)
 // listaddressgroupings (NYI in Oyster)
-// listreceivedbyaccount (NYI in Oyster)
