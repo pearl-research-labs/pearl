@@ -96,6 +96,10 @@ type Wallet struct {
 	// recovery.
 	recoveryWindow uint32
 
+	// The chain notification loop owns this set. A hit on a still unissued
+	// script hands the block back to discovery before advancing the checkpoint.
+	liveLookahead map[string]struct{}
+
 	// lockStateMu serializes the changes to the address manager's locked state made by Unlock, Lock, Stop, the relock
 	// timer and ChangePrivatePassphrase with transaction creation, which holds it from coin selection until the
 	// transaction is signed, and for a send recorded, so that the wallet is not locked in between. Holding it across a

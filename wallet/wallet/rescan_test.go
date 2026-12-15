@@ -473,6 +473,102 @@ func TestSyncWithChainRescanRequest(t *testing.T) {
 	require.NoError(t, <-call.returned)
 }
 
+type liveRecoveryClient struct {
+	*rescanChainClient
+	tip   int32
+	block *wire.MsgBlock
+}
+
+func (c *liveRecoveryClient) GetBestBlock() (*chainhash.Hash, int32, error) {
+	return new(rescanTestHash(c.params, c.tip)), c.tip, nil
+}
+
+func (c *liveRecoveryClient) SyncProgress() (*chain.SyncProgress, error) {
+	return readyAt(c.tip, rescanTestHash(c.params, c.tip)), nil
+}
+
+func (c *liveRecoveryClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+	for i, b := range req.Blocks {
+		if b.Height == rescanTestSyncedHeight+1 && req.Matches(c.block.Transactions[0]) {
+			return &chain.FilterBlocksResponse{BatchIndex: uint32(i), Block: c.block}, nil
+		}
+	}
+	return nil, nil
+}
+
+// A restored wallet knows about a paid address at index 0. Indices 1 and 2
+// were issued before the restore but have not received a payment yet.
+func TestLiveRecoveryWindow(t *testing.T) {
+	w := newRescanTestWallet(t)
+	w.recoveryWindow = 2
+	w.Lock()
+	var first, next btcutil.Address
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		for i, to := range map[uint32]*btcutil.Address{2: &first, 4: &next} {
+			addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(ns, waddrmgr.DerivationPath{Index: i})
+			if err != nil {
+				return err
+			}
+			*to = addr.Address()
+		}
+		return nil
+	}))
+	payment := recoveryTransaction(t, first)
+	later := recoveryTransaction(t, next)
+	later.TxIn[0].PreviousOutPoint.Index++
+	c := &liveRecoveryClient{newRescanChainClient(w.ChainParams()), rescanTestSyncedHeight,
+		&wire.MsgBlock{Transactions: []*wire.MsgTx{payment, later}}}
+	w.Synchronize(c)
+	c.rescanResults <- nil
+	c.notify(t, chain.ClientConnected{})
+	c.barrier(t)
+	initial := receive(t, c.rescans, "initial live watches")
+	require.Contains(t, encodeAddrs(initial.addrs), first.EncodeAddress())
+	require.NotContains(t, encodeAddrs(initial.addrs), next.EncodeAddress())
+	_, err := w.AddressInfo(first)
+	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound))
+	// Only the first payment matched the old filter. Discovery must fetch
+	// the whole block and find the second one before committing the tip.
+	c.tip++
+	b := rescanTestStamp(c.params, c.tip)
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(payment, b.Timestamp)
+	require.NoError(t, err)
+	c.rescanResults <- nil
+	c.notify(t, chain.FilteredBlockConnected{PrevHash: initial.start,
+		Block:       &wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: b.Height, Hash: b.Hash}, Time: b.Timestamp},
+		RelevantTxs: []*wtxmgr.TxRecord{rec}})
+	c.barrier(t)
+	updated := receive(t, c.rescans, "expanded watches")
+	require.Equal(t, b.Hash, updated.start)
+	require.True(t, w.Locked())
+	for _, tx := range c.block.Transactions {
+		op := wire.OutPoint{Hash: tx.TxHash()}
+		require.Contains(t, updated.outpoints, op)
+		require.True(t, hasStoredCredit(t, w.Wallet, op))
+	}
+	// Detach the discovery block. The wallet retains the derived addresses,
+	// so reattaching the block can use the ordinary live credit path.
+	c.tip--
+	c.rescanResults <- nil
+	meta := wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: b.Height, Hash: b.Hash}, Time: b.Timestamp}
+	c.notify(t, chain.BlockDisconnected(meta))
+	c.barrier(t)
+	back := receive(t, c.rescans, "watches after rollback")
+	require.Equal(t, initial.start, back.start)
+	require.Contains(t, encodeAddrs(back.addrs), next.EncodeAddress())
+	c.tip++
+	second, err := wtxmgr.NewTxRecordFromMsgTx(later, b.Timestamp)
+	require.NoError(t, err)
+	c.notify(t, chain.FilteredBlockConnected{PrevHash: initial.start, Block: &meta,
+		RelevantTxs: []*wtxmgr.TxRecord{rec, second}})
+	c.barrier(t)
+	require.Equal(t, b.Hash, w.SyncedTo().Hash)
+	require.Equal(t, b.Height, txDetails(t, w.Wallet, second.Hash).Block.Height)
+	require.Empty(t, c.rescans)
+	require.Empty(t, c.sent)
+}
+
 // TestSyncRetriesAfterRescanError checks that the notification loop retries a sync whose rescan request failed, with
 // the same request.
 func TestSyncRetriesAfterRescanError(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -51,62 +52,77 @@ func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 		if err != nil {
 			return err
 		}
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		manager := w.Manager.ScopedKeyManager()
-		return manager.ForEachAccount(ns, func(account uint32) error {
-			props, err := manager.AccountProperties(ns, account)
+		scan.branches, err = w.recoveryBranches(tx.ReadBucket(waddrmgrNamespaceKey))
+		return err
+	})
+	return scan, err
+}
+
+func (w *Wallet) recoveryBranches(ns walletdb.ReadBucket) ([]*recoveryBranch, error) {
+	var branches []*recoveryBranch
+	manager := w.Manager.ScopedKeyManager()
+	err := manager.ForEachAccount(ns, func(account uint32) error {
+		props, err := manager.AccountProperties(ns, account)
+		if err != nil {
+			return err
+		}
+		for branch, count := range []uint32{props.ExternalKeyCount, props.InternalKeyCount} {
+			branches = append(branches, &recoveryBranch{
+				manager: manager,
+				account: account,
+				branch:  uint32(branch),
+				stored:  count,
+				next:    count,
+				horizon: count,
+			})
+		}
+		return nil
+	})
+	return branches, err
+}
+
+// expandWindow derives candidates without advancing the stored account indices.
+// Historical discovery and the live watch set must cover the same valid children.
+func (w *Wallet) expandWindow(ns walletdb.ReadBucket, branches []*recoveryBranch,
+	visit func(recoveryPath, btcutil.Address, string)) error {
+
+	for _, b := range branches {
+		for uint32(len(b.lookahead)) < w.recoveryWindow {
+			index := b.horizon
+			if index >= hdkeychain.HardenedKeyStart {
+				break
+			}
+			b.horizon++
+			addr, err := b.manager.DeriveFromKeyPath(ns, waddrmgr.DerivationPath{
+				InternalAccount: b.account, Account: b.account, Branch: b.branch, Index: index,
+			})
+			if errors.Is(err, hdkeychain.ErrInvalidChild) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
-			for branch, count := range []uint32{props.ExternalKeyCount, props.InternalKeyCount} {
-				scan.branches = append(scan.branches, &recoveryBranch{
-					manager: manager,
-					account: account,
-					branch:  uint32(branch),
-					stored:  count,
-					next:    count,
-					horizon: count,
-				})
+			script, err := txscript.PayToAddrScript(addr.Address())
+			if err != nil {
+				return err
 			}
-			return nil
-		})
-	})
-	return scan, err
+			b.lookahead = append(b.lookahead, index)
+			visit(recoveryPath{b, index}, addr.Address(), string(script))
+		}
+	}
+	return nil
 }
 
 func (scan *recoveryScan) expand(w *Wallet) error {
 	return walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		for _, b := range scan.branches {
-			for uint32(len(b.lookahead)) < w.recoveryWindow {
-				index := b.horizon
-				if index >= hdkeychain.HardenedKeyStart {
-					break
-				}
-				b.horizon++
-				addr, err := b.manager.DeriveFromKeyPath(ns, waddrmgr.DerivationPath{
-					InternalAccount: b.account, Account: b.account, Branch: b.branch, Index: index,
-				})
-				if errors.Is(err, hdkeychain.ErrInvalidChild) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				script, err := txscript.PayToAddrScript(addr.Address())
-				if err != nil {
-					return err
-				}
-				b.lookahead = append(b.lookahead, index)
-				key := string(script)
-				scan.paths[key] = recoveryPath{b, index}
-				scan.request.Scripts[key] = struct{}{}
-				if scan.added != nil {
-					scan.added[key] = struct{}{}
-				}
+		return w.expandWindow(ns, scan.branches, func(path recoveryPath, _ btcutil.Address, key string) {
+			scan.paths[key] = path
+			scan.request.Scripts[key] = struct{}{}
+			if scan.added != nil {
+				scan.added[key] = struct{}{}
 			}
-		}
-		return nil
+		})
 	})
 }
 

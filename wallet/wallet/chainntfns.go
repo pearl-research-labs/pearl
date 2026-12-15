@@ -24,6 +24,8 @@ const (
 	birthdayBlockDelta = 2 * time.Hour
 )
 
+var errDiscoverAddress = errors.New("live block pays a previously unissued address")
+
 func (w *Wallet) handleChainNotifications() {
 	defer w.wg.Done()
 
@@ -82,6 +84,14 @@ func (w *Wallet) handleChainNotifications() {
 			case chain.FilteredBlockConnected:
 				notificationName = "filtered block connected"
 				err = w.applyBlock(n)
+				if errors.Is(err, errDiscoverAddress) {
+					// Replay the full block to discover same-block receipts and
+					// spends, then replace the scan with the expanded window.
+					if err := resync(nil); err != nil {
+						return
+					}
+					continue
+				}
 			case *chain.RescanFinished:
 				notificationName = "rescan finished"
 				tip := w.Manager.SyncedTo()
@@ -179,6 +189,11 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
 			return nil, err
 		}
 		if ma == nil {
+			if block != nil && watched == nil {
+				if _, match := w.liveLookahead[string(output.PkScript)]; match {
+					return nil, errDiscoverAddress
+				}
+			}
 			continue
 		}
 		// If concurrent issuance made another output ours, restart

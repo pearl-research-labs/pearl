@@ -131,7 +131,19 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp, detached *cha
 	)
 	err = walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
 		addrs, filter, err = w.activeData(dbtx)
-		return err
+		if err != nil || w.recoveryWindow == 0 {
+			return err
+		}
+		ns := dbtx.ReadBucket(waddrmgrNamespaceKey)
+		branches, err := w.recoveryBranches(ns)
+		if err != nil {
+			return err
+		}
+		w.liveLookahead = make(map[string]struct{})
+		return w.expandWindow(ns, branches, func(_ recoveryPath, addr btcutil.Address, script string) {
+			addrs = append(addrs, addr)
+			w.liveLookahead[script] = struct{}{}
+		})
 	})
 	if err != nil {
 		return err
