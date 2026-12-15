@@ -54,34 +54,35 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
   const {syncWalletData, walletName, activitiesPreview} = useWalletStore();
   const attempted = useLocation().state?.uncertain;
   const uncertain = attempted?.walletName === walletName ? attempted : undefined;
-  // The dashboard already polls recent transactions. Refresh the full list
-  // if it notices a delayed send, without inferring success from an amount.
-  const recentIds = uncertain ? activitiesPreview?.map(tx => tx.txid).join(',') : undefined;
+  // Refresh visible history when the dashboard sees new transactions or confirmations.
+  const recentIds = activitiesPreview?.map(tx => [tx.txid, tx.confirmations].join('/')).join(',');
   const {activities, loading, failed, hasMore, loadMore, reload} = usePagination({pageSize: 10, recentIds});
   const [copiedTxId, setCopiedTxId] = useState<string | null>(null);
   const [busy, setBusy] = useState<{txid: string; action: PendingAction} | null>(null);
   const [notice, setNotice] = useState<PendingNotice | null>(null);
 
-  // run resolves to the success notice, or null for none. Errors go to a dialog because the reload below can drop their
-  // row, e.g. when a conflicting spend confirmed in the meantime.
-  const runPendingAction = async (txid: string, action: PendingAction, run: () => Promise<string | null>) => {
+  const runPendingAction = async (txid: string, action: PendingAction, run: () => Promise<void>) => {
     setBusy({txid, action});
     setNotice(null);
+    let issue: string | undefined;
     try {
-      const message = await run();
-      if (message) setNotice({txid, tone: 'success', message});
+      await run();
     } catch (err) {
-      const message = getErrorMessage(err);
-      void window.appBridge.window.showMessageBox({
-        type: 'error',
-        title: action === 'rebroadcast' ? 'Rebroadcast failed' : 'Remove failed',
-        message,
-        buttons: ['OK'],
-      });
+      issue = getErrorMessage(err);
     } finally {
       setBusy(null);
       void syncWalletData(true);
       await reload();
+    }
+
+    // A conflict or local removal can remove the row that initiated the action.
+    if (issue) {
+      void window.appBridge.window.showMessageBox({
+        type: 'warning',
+        title: action === 'rebroadcast' ? 'Rebroadcast status' : 'Local removal status',
+        message: issue,
+        buttons: ['OK'],
+      });
     }
   };
 
@@ -99,20 +100,17 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
           defaultId: 0,
           cancelId: 0,
         });
-        if (response !== 1) return null;
+        if (response !== 1) return;
       }
       const {announced, warning} = await window.appBridge.wallet.rebroadcastTransaction(txid, ancestors);
-      if (warning) {
-        await window.appBridge.window.showMessageBox({
-          type: 'warning',
-          title: 'Payment still pending',
-          message: warning,
-          detail: announced.length ? 'Requested by peers\n' + announced.join('\n') : undefined,
-          buttons: ['OK'],
-        });
-        return null;
-      }
-      return 'Announced ' + announced.length + ' transaction(s). Confirmation is still pending.';
+      const requested = announced.length ? ' Requested by peers: ' + announced.join(', ') : '';
+      setNotice({
+        txid,
+        tone: warning ? 'warning' : 'success',
+        message: warning
+          ? warning + requested
+          : 'Announced ' + announced.length + ' transaction(s). Confirmation is still pending.',
+      });
     });
 
   const handleRemove = (txid: string) =>
@@ -129,7 +127,6 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
         cancelId: 0,
       });
       if (response === 1) await window.appBridge.wallet.removeTransaction(txid, descendants);
-      return null;
     });
 
   const handleCopyTxId = async (txid: string) => {
@@ -270,7 +267,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                     </Button>
                   </div>
                 )}
-                {notice?.txid === activity.txid && (
+                {activity.confirmations === 0 && notice?.txid === activity.txid && (
                   <div
                     className={`mt-2 rounded-md px-3 py-2 text-xs ${
                       notice.tone === 'success' ? 'bg-green-50 text-green-800' : 'bg-amber-50 text-amber-800'

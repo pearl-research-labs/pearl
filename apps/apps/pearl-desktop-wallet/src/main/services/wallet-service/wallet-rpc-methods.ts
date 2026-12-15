@@ -101,15 +101,38 @@ class WalletRpcMethods {
   }
 
   paymentDependencies(txid: string) {
-    return this.rpc.call<{ancestors?: string[]; descendants?: string[]; confirmations: number}>('gettransaction', [
-      txid,
-      false,
-      true,
-    ]);
+    return this.rpc.call<{
+      txid: string;
+      confirmations: number;
+      ancestors?: string[];
+      descendants?: string[];
+    }>('gettransaction', [txid, false, true]);
   }
 
-  removeTransaction(txid: string, descendants: string[]) {
-    return this.rpc.call<{removed: string[]}>('removetransaction', [txid, descendants]).then(r => r.removed);
+  async removeTransaction(txid: string, descendants: string[]) {
+    try {
+      const reply = await this.rpc.call<{removed: string[]}>('removetransaction', [txid, descendants]);
+      if (Array.isArray(reply?.removed) && reply.removed.includes(txid)) return reply.removed;
+    } catch (err) {
+      if (err instanceof RpcError) throw err;
+    }
+
+    // A lost reply may follow a committed removal. Read history once and
+    // report what we can verify without repeating the removal.
+    let current;
+    try {
+      current = await this.paymentDependencies(txid);
+    } catch (err) {
+      if (err instanceof RpcError && err.code === -5) {
+        throw new Error('The payment is absent locally but may still confirm on the network.');
+      }
+    }
+    if (current?.txid !== txid || !Number.isSafeInteger(current.confirmations)) {
+      throw new Error('Removal outcome unknown. Check Activity before reusing the funds.');
+    }
+    throw new Error(current.confirmations > 0
+      ? 'The payment has confirmed.'
+      : 'The payment is still pending in this wallet.');
   }
 
   async rebroadcastTransaction(txid: string, ancestors: string[] = []) {

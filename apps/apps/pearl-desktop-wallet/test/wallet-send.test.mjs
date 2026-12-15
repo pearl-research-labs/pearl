@@ -13,8 +13,9 @@ function walletBridge(reply) {
       post: async (_url, request, config) => {
         timeouts.push(config.timeout);
         requests.push(request);
-        if (reply instanceof Error) throw reply;
-        return {data: reply};
+        const response = typeof reply === 'function' ? reply(request) : reply;
+        if (response instanceof Error) throw response;
+        return {data: response};
       },
       isAxiosError: () => false,
     },
@@ -187,4 +188,21 @@ test('older Oyster history preserves unique amounts and flags ambiguous grain va
   assert.equal(payment.amountGrains, 100000001);
   assert.equal(payment.feeGrains, 111);
   assert.equal(large.amountGrains, undefined);
+});
+
+test('a lost removal reply triggers one read and no second removal', async () => {
+  const id = 'ab'.repeat(32);
+  for (const [history, status] of [
+    [{error: {code: -5, message: 'missing'}}, /absent locally/],
+    [{result: {txid: id, confirmations: 0}}, /still pending/],
+    [{result: {txid: id, confirmations: 1}}, /has confirmed/],
+    [{result: {txid: 'other', confirmations: 0}}, /outcome unknown/],
+    [new Error('offline'), /outcome unknown/],
+  ]) {
+    const {bridge, requests} = walletBridge(req =>
+      req.method === 'gettransaction' ? history : new Error('lost reply')
+    );
+    await assert.rejects(bridge.wallet.removeTransaction(id, []), status);
+    assert.deepEqual(requests.map(r => r.method), ['removetransaction', 'gettransaction']);
+  }
 });
