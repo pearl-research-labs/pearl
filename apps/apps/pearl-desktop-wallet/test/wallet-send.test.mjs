@@ -52,7 +52,15 @@ const review = {
   address: 'recipient',
   rate: 1000,
   max: true,
-  quote: {amount: 298221, fee: 1779, ancestors: ['ab'.repeat(32)]},
+  quote: {
+    amount: 298221,
+    fee: 1779,
+    ancestors: ['ab'.repeat(32)],
+    inputs: [
+      {txid: 'cd'.repeat(32), vout: 1},
+      {txid: 'ab'.repeat(32), vout: 0},
+    ],
+  },
 };
 
 test('lost or incomplete replies leave the payment uncertain without a retry', async () => {
@@ -78,7 +86,7 @@ test('wallet rejections allow editing, including insufficient funds and offline 
   }
 });
 
-test('review preserves exact grains and approved ancestors through IPC', async () => {
+test('review preserves exact grains, approved ancestors and quoted inputs through IPC', async () => {
   const txid = 'aa'.repeat(32);
   const {bridge, requests} = walletBridge({result: {txid, warning: 'Pending'}, error: null});
   assert.deepEqual(await bridge.wallet.sendFromDefaultAccount(review), {ok: true, txid, warning: 'Pending'});
@@ -89,8 +97,32 @@ test('review preserves exact grains and approved ancestors through IPC', async (
     298221,
     1000,
     0,
-    {fee_limit: 1779, max: true, ancestors: review.quote.ancestors},
+    {fee_limit: 1779, max: true, ancestors: review.quote.ancestors, inputs: review.quote.inputs},
   ]);
+});
+
+test('a quote without valid inputs is refused before review', async () => {
+  const quote = {...review.quote, change: 0, total_debit: 300000};
+  const txid = 'cd'.repeat(32);
+  for (const inputs of [
+    undefined,
+    null,
+    [],
+    {txid, vout: 0},
+    [{txid: txid.slice(1), vout: 0}],
+    [{txid: 'zz'.repeat(32), vout: 0}],
+    [{txid, vout: -1}],
+    [{txid, vout: 0.5}],
+    [{txid, vout: '0'}],
+    [{txid, vout: 2 ** 53}],
+    [null],
+  ]) {
+    const {bridge, requests} = walletBridge({result: {...quote, inputs}, error: null});
+    await assert.rejects(bridge.wallet.quotePayment('recipient', 0, 1000, true), /does not list the inputs/);
+    assert.equal(requests.length, 1);
+  }
+  const {bridge} = walletBridge({result: quote, error: null});
+  assert.deepEqual((await bridge.wallet.quotePayment('recipient', 0, 1000, true)).inputs, quote.inputs);
 });
 
 test('send large safe integer amounts without a PRL round trip', async () => {

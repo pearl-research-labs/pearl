@@ -640,10 +640,12 @@ type SendPaymentCmd struct {
 }
 
 // PaymentReview bounds a submission by total fee in grains and pending parents.
+// Inputs repeats the quoted inputs in order, so the review approves one payment.
 type PaymentReview struct {
-	FeeLimit  int64    `json:"fee_limit" jsonrpcusage:"\"fee_limit\":n"`
-	Max       bool     `json:"max"`
-	Ancestors []string `json:"ancestors"`
+	FeeLimit  int64              `json:"fee_limit" jsonrpcusage:"\"fee_limit\":n"`
+	Max       bool               `json:"max"`
+	Ancestors []string           `json:"ancestors"`
+	Inputs    []TransactionInput `json:"inputs"`
 }
 
 // SendManyCmd defines the sendmany JSON-RPC command.

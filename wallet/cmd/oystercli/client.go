@@ -251,7 +251,7 @@ func (c *client) quote(account, address string,
 func (c *client) send(account, address string, rate btcutil.Amount,
 	maximum bool, q *btcjson.GetPaymentQuoteResult) (*btcjson.ReviewedSendResult, error) {
 
-	review := btcjson.PaymentReview{FeeLimit: q.Fee, Max: maximum, Ancestors: q.Ancestors}
+	review := btcjson.PaymentReview{FeeLimit: q.Fee, Max: maximum, Ancestors: q.Ancestors, Inputs: q.Inputs}
 	var res btcjson.ReviewedSendResult
 	err := c.rawCall("sendpayment", &res, account, address, q.Amount, int64(rate), 1, review)
 	if err == nil && res.TxID == "" {

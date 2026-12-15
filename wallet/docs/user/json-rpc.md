@@ -141,15 +141,20 @@ from a known common ancestor if the wallet reports `Block not found`.
    `[account, address, amountGrains, grainsPer1000vB, minconf, max]`.
    Set amount to zero for Max. A locked wallet can quote. Review `amount`,
    `fee`, `total_debit`, `change`, `input_count`, `vsize` and `ancestors`.
-   No input is reserved yet.
+   `inputs` lists the selected inputs in transaction order as
+   `{"txid":"...","vout":n}` objects. No input is reserved yet.
 3. Call `sendpayment` with
    `[account, address, amountGrains, grainsPer1000vB, minconf, review]`.
    Pass the quoted recipient amount even for Max. For example, the review
-   `{"fee_limit":154,"max":false,"ancestors":[]}` authorizes a total fee
-   of at most 154 grains and no pending parents. Changes to Max, higher
-   fees or different parents require a new review. The result contains
-   `txid` and an optional `warning`. Legacy `sendmany` continues to accept
-   PRL amounts and rates and returns a transaction ID string.
+   `{"fee_limit":154,"max":false,"ancestors":[],"inputs":[{"txid":"...","vout":0}]}`
+   authorizes a total fee of at most 154 grains, no pending parents and
+   only the quoted inputs. Copy `inputs` from the quote unchanged. Changes
+   to Max, higher fees, different parents or different inputs require a
+   new review. A review is good for one submission: once a payment is
+   recorded from those inputs the same review is refused, so a client
+   that lost a reply checks history instead of sending again. The result
+   contains `txid` and an optional `warning`. Legacy `sendmany` continues
+   to accept PRL amounts and rates and returns a transaction ID string.
    Use an integer-preserving JSON decoder for grain values.
 
 Handle these errors in the review flow.

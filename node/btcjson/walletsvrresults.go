@@ -419,15 +419,16 @@ type WalletProcessPsbtResult struct {
 
 // GetPaymentQuoteResult expresses payment amounts in grains.
 type GetPaymentQuoteResult struct {
-	Amount      int64    `json:"amount"`
-	Fee         int64    `json:"fee"`
-	TotalDebit  int64    `json:"total_debit"`
-	Change      int64    `json:"change"`
-	InputCount  int      `json:"input_count"`
-	VSize       int64    `json:"vsize"`
-	BlockHeight int32    `json:"block_height"`
-	BlockHash   string   `json:"block_hash"`
-	Ancestors   []string `json:"ancestors"`
+	Amount      int64              `json:"amount"`
+	Fee         int64              `json:"fee"`
+	TotalDebit  int64              `json:"total_debit"`
+	Change      int64              `json:"change"`
+	InputCount  int                `json:"input_count"`
+	VSize       int64              `json:"vsize"`
+	BlockHeight int32              `json:"block_height"`
+	BlockHash   string             `json:"block_hash"`
+	Ancestors   []string           `json:"ancestors"`
+	Inputs      []TransactionInput `json:"inputs"`
 }
 
 // ReviewedSendResult reports the recorded payment and any immediate relay warning.

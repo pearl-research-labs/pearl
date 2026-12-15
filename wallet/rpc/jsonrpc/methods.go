@@ -416,6 +416,32 @@ func rebroadcastTransaction(icmd any, w *wallet.Wallet) (any, error) {
 	return result, nil
 }
 
+// outPointInputs never returns nil, so an empty list encodes as [].
+func outPointInputs(ops []wire.OutPoint) []btcjson.TransactionInput {
+	inputs := make([]btcjson.TransactionInput, len(ops))
+	for i, op := range ops {
+		inputs[i] = btcjson.TransactionInput{Txid: op.Hash.String(), Vout: op.Index}
+	}
+	return inputs
+}
+
+// decodeOutPoints applies the full transaction ID rule of decodeIDs.
+func decodeOutPoints(inputs []btcjson.TransactionInput) ([]wire.OutPoint, error) {
+	ids := make([]string, len(inputs))
+	for i, in := range inputs {
+		ids[i] = in.Txid
+	}
+	hashes, err := decodeIDs(&ids)
+	if err != nil {
+		return nil, err
+	}
+	ops := make([]wire.OutPoint, len(inputs))
+	for i, in := range inputs {
+		ops[i] = wire.OutPoint{Hash: hashes[i], Index: in.Vout}
+	}
+	return ops, nil
+}
+
 func hashStrings(hashes []chainhash.Hash) []string {
 	strs := make([]string, len(hashes))
 	for i := range hashes {
@@ -916,6 +942,7 @@ func getPaymentQuote(icmd any, w *wallet.Wallet) (any, error) {
 		BlockHeight: q.Tip.Height,
 		BlockHash:   q.Tip.Hash.String(),
 		Ancestors:   hashStrings(q.Ancestors),
+		Inputs:      outPointInputs(q.Inputs),
 	}, nil
 }
 
@@ -946,10 +973,15 @@ func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint
 		if err != nil {
 			return nil, err
 		}
+		inputs, err := decodeOutPoints(approval.Inputs)
+		if err != nil {
+			return nil, err
+		}
 		review = &wallet.PaymentReview{
 			Max:       approval.Max,
 			FeeLimit:  btcutil.Amount(approval.FeeLimit),
 			Ancestors: ids,
+			Inputs:    inputs,
 		}
 	}
 	tx, warning, err := w.SendPayment(outputs, account, minconf, feeRate, review)

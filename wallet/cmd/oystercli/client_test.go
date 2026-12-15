@@ -160,6 +160,11 @@ func TestSendUsesIntegerGrains(t *testing.T) {
 	// The first odd integer above 2^53 changes if it passes through float64.
 	const amount = 1<<53 + 1
 	const parent = "bb11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
+	inputs := []btcjson.TransactionInput{{Txid: parent, Vout: 2}, {Txid: txid, Vout: 0}}
+	wantInputs := []any{
+		map[string]any{"txid": parent, "vout": json.Number("2")},
+		map[string]any{"txid": txid, "vout": json.Number("0")},
+	}
 	for _, tc := range []struct {
 		name      string
 		maximum   bool
@@ -170,7 +175,7 @@ func TestSendUsesIntegerGrains(t *testing.T) {
 		{"maximum with pending change", true, []string{parent}, []any{parent}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			quote := &btcjson.GetPaymentQuoteResult{Amount: amount, Fee: 154, Ancestors: tc.ancestors}
+			quote := &btcjson.GetPaymentQuoteResult{Amount: amount, Fee: 154, Ancestors: tc.ancestors, Inputs: inputs}
 			result, err := c.send("default", addr, 1000, tc.maximum, quote)
 			require.NoError(t, err)
 			assert.Equal(t, txid, result.TxID)
@@ -178,7 +183,9 @@ func TestSendUsesIntegerGrains(t *testing.T) {
 			require.Len(t, last.Params, 6)
 			assert.Equal(t, []any{
 				"default", addr, json.Number("9007199254740993"), json.Number("1000"), json.Number("1"),
-				map[string]any{"fee_limit": json.Number("154"), "max": tc.maximum, "ancestors": tc.want},
+				map[string]any{
+					"fee_limit": json.Number("154"), "max": tc.maximum, "ancestors": tc.want, "inputs": wantInputs,
+				},
 			}, last.Params)
 		})
 	}

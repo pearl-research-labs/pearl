@@ -514,7 +514,7 @@ func TestV115ReviewedPayment(t *testing.T) {
 	require.Empty(t, service.sent)
 	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
 	send := func(amount, fee int64) (any, *btcjson.RPCError) {
-		review := btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors}
+		review := btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors, Inputs: q.Inputs}
 		return callHandler(t, w, "sendpayment", "", v115SecondAddr, amount, 10_000, 0, review)
 	}
 	amount := before.Available + 1
@@ -536,4 +536,80 @@ func TestV115ReviewedPayment(t *testing.T) {
 	require.Equal(t, before.Available-q.TotalDebit, after.Available)
 	require.Equal(t, q.Change, after.VerifiedChange)
 	require.Equal(t, q.Change+q.TotalDebit, after.Reserved)
+}
+
+// A reviewed sendpayment request sent twice, as after a lost reply, records and announces one payment.
+func TestV115ReviewedPaymentSendsOnce(t *testing.T) {
+	w := openV115Wallet(t)
+	service := &sendingChainService{}
+	w.Synchronize(sendingClient{&chain.NeutrinoClient{CS: service}})
+	w.SetChainSynced(true)
+	quote := answer(t, w, "getpaymentquote", "", v115SecondAddr, 150_000_000, 10_000, 1, false)
+	var raw map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(quote), &raw))
+	require.Contains(t, string(raw["inputs"]), `[{"txid":"`)
+	var q btcjson.GetPaymentQuoteResult
+	require.NoError(t, json.Unmarshal([]byte(quote), &q))
+	require.Len(t, q.Inputs, q.InputCount)
+	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
+	review := btcjson.PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors, Inputs: q.Inputs}
+	resp, rpcErr := callHandler(t, w, "sendpayment", "", v115SecondAddr, q.Amount, 10_000, 1, review)
+	require.Nil(t, rpcErr)
+	require.Len(t, service.sent, 1)
+	require.Equal(t, service.sent[0].String(), resp.(*btcjson.ReviewedSendResult).TxID)
+	history := answer(t, w, "listalltransactions")
+	snapshot := answer(t, w, "getbalancesnapshot", "", 1)
+
+	_, rpcErr = callHandler(t, w, "sendpayment", "", v115SecondAddr, q.Amount, 10_000, 1, review)
+	require.NotNil(t, rpcErr)
+	require.Equal(t, btcjson.ErrRPCInvalidParameter, rpcErr.Code)
+	require.Contains(t, rpcErr.Message, "review a new quote")
+	require.Len(t, service.sent, 1)
+	require.Equal(t, history, answer(t, w, "listalltransactions"))
+	require.Equal(t, snapshot, answer(t, w, "getbalancesnapshot", "", 1))
+}
+
+func TestReviewedPaymentInputEntries(t *testing.T) {
+	w := openV115Wallet(t)
+	service := &sendingChainService{}
+	w.Synchronize(sendingClient{&chain.NeutrinoClient{CS: service}})
+	w.SetChainSynced(true)
+	var q btcjson.GetPaymentQuoteResult
+	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getpaymentquote", "", v115SecondAddr, 150_000_000,
+		10_000, 1, false)), &q))
+	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
+	txid := q.Inputs[0].Txid
+	entry := func(id string, vout int) []any { return []any{map[string]any{"txid": id, "vout": vout}} }
+	invalid, undecodable := btcjson.ErrRPCInvalidParameter, btcjson.ErrRPCInvalidRequest.Code
+	for _, tc := range []struct {
+		name   string
+		inputs any
+		code   btcjson.RPCErrorCode
+	}{
+		{"short txid", entry(txid[:62], int(q.Inputs[0].Vout)), invalid},
+		{"not hex", entry(strings.Repeat("z", 64), 0), btcjson.ErrRPCDecodeHexString},
+		{"negative vout", entry(txid, -1), undecodable},
+		{"not a list", map[string]any{"txid": txid, "vout": 0}, undecodable},
+		{"missing", nil, invalid},
+		{"other input", entry(strings.Repeat("0", 64), 0), invalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			review := map[string]any{"fee_limit": q.Fee, "max": false, "ancestors": q.Ancestors}
+			if tc.inputs != nil {
+				review["inputs"] = tc.inputs
+			}
+			_, rpcErr := callHandler(t, w, "sendpayment", "", v115SecondAddr, q.Amount, 10_000, 1, review)
+			require.NotNil(t, rpcErr)
+			require.Equal(t, tc.code, rpcErr.Code, rpcErr.Message)
+		})
+	}
+	require.Empty(t, service.sent)
+}
+
+func TestQuoteInputsEncodeAsList(t *testing.T) {
+	for _, ops := range [][]wire.OutPoint{nil, {}} {
+		got, err := json.Marshal(btcjson.GetPaymentQuoteResult{Ancestors: []string{}, Inputs: outPointInputs(ops)})
+		require.NoError(t, err)
+		require.Contains(t, string(got), `"inputs":[]`)
+	}
 }

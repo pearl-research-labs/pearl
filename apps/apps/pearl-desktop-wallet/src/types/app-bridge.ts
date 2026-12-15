@@ -38,8 +38,14 @@ export interface PaymentQuote {
   vsize: number;
   input_count: number;
   ancestors: string[];
+  // Selected inputs in transaction order. The review repeats them unchanged.
+  inputs: PaymentInput[];
   block_height: number;
   block_hash: string;
+}
+export interface PaymentInput {
+  txid: string;
+  vout: number;
 }
 export interface BalanceSnapshot {
   confirmed: number;

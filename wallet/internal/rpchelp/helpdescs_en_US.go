@@ -267,6 +267,7 @@ var helpDescs = map[string]string{
 	"getpaymentquoteresult-block_height": "Wallet checkpoint height",
 	"getpaymentquoteresult-block_hash":   "Wallet checkpoint hash",
 	"getpaymentquoteresult-ancestors":    "Pending parents that may need separate manual rebroadcast",
+	"getpaymentquoteresult-inputs":       "Selected inputs in transaction order",
 	"getbalancesnapshot--synopsis": "Read balances in grains, input eligibility and " +
 		"connectivity at one wallet checkpoint. A disconnected wallet can show stale balances.",
 	"getbalancesnapshot-account": "Account name or * for all accounts",
@@ -295,6 +296,7 @@ var helpDescs = map[string]string{
 	"paymentreview-fee_limit":    "Maximum approved total fee in grains",
 	"paymentreview-max":          "Recalculate Max and reject a changed recipient amount",
 	"paymentreview-ancestors":    "Ordered parent IDs approved by the sender",
+	"paymentreview-inputs":       "Quoted inputs, unchanged. The review approves one payment from them.",
 	"reviewedsendresult-txid":    "Transaction ID of the recorded payment",
 	"reviewedsendresult-warning": "Immediate relay or watch warning. Check history before sending again.",
 

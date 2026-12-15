@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -80,15 +81,16 @@ func TestPaymentRequiresReviewedParents(t *testing.T) {
 	}
 	for _, review := range []*PaymentReview{
 		nil,
-		{FeeLimit: q.Fee, Ancestors: q.Ancestors[:1]},
-		{FeeLimit: q.Fee - 1, Ancestors: q.Ancestors},
+		{FeeLimit: q.Fee, Ancestors: q.Ancestors[:1], Inputs: q.Inputs},
+		{FeeLimit: q.Fee - 1, Ancestors: q.Ancestors, Inputs: q.Inputs},
 	} {
 		_, _, err = w.SendPayment(outputs, 0, 0, 1000, review)
 		require.ErrorIs(t, err, ErrReviewRequired)
 	}
 	require.Equal(t, before, internalKeyCount(t, w))
 	require.Empty(t, sent)
-	tx, warning, err := w.SendPayment(outputs, 0, 0, 1000, &PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors})
+	review := &PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors, Inputs: q.Inputs}
+	tx, warning, err := w.SendPayment(outputs, 0, 0, 1000, review)
 	require.NoError(t, err)
 	require.Contains(t, warning, "No peer requested")
 	require.Equal(t, []chainhash.Hash{tx.TxHash()}, sent)
@@ -131,8 +133,124 @@ func TestMaxMustStillMatchReview(t *testing.T) {
 	require.NoError(t, err)
 	out.Value = int64(q.Amount)
 	fundWallet(t, w, 50000)
-	_, _, err = w.SendPayment([]*wire.TxOut{out}, 0, 1, 1000, &PaymentReview{Max: true, FeeLimit: 1000})
+	review := &PaymentReview{Max: true, FeeLimit: 1000, Inputs: q.Inputs}
+	_, _, err = w.SendPayment([]*wire.TxOut{out}, 0, 1, 1000, review)
 	require.ErrorIs(t, err, ErrReviewRequired)
 	pending, _ := walletTxState(t, w)
 	require.Empty(t, pending)
+}
+
+// A review approves one payment from the quoted inputs. Sending the same reviewed request again, as a client might
+// after a lost reply, must not pay twice from other inputs.
+func TestReviewedPaymentSendsOnce(t *testing.T) {
+	w := testWallet(t)
+	var sent []chainhash.Hash
+	w.chainClient = &scriptedChainClient{send: func(tx *wire.MsgTx) error {
+		sent = append(sent, tx.TxHash())
+		return nil
+	}}
+	fundWallet(t, w, 100_000)
+	larger := fundWallet(t, w, 100_001)
+	out := externalTaprootOutput(t, 50_000)
+	q, err := w.QuotePayment(out, 0, 1, 1000, false)
+	require.NoError(t, err)
+	require.Equal(t, []wire.OutPoint{larger}, q.Inputs)
+	review := &PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors, Inputs: q.Inputs}
+
+	first, _, err := w.SendPayment([]*wire.TxOut{out}, 0, 1, 1000, review)
+	require.NoError(t, err)
+	require.Equal(t, larger, first.TxIn[0].PreviousOutPoint)
+	keys := internalKeyCount(t, w)
+	pending, unspent := walletTxState(t, w)
+	balance, err := w.BalanceSnapshot(nil, 1)
+	require.NoError(t, err)
+
+	_, _, err = w.SendPayment([]*wire.TxOut{out}, 0, 1, 1000, review)
+	require.ErrorIs(t, err, ErrReviewRequired)
+	require.Equal(t, []chainhash.Hash{first.TxHash()}, sent)
+	require.Equal(t, keys, internalKeyCount(t, w), "the refusal derived a change address")
+	again, unspentAgain := walletTxState(t, w)
+	require.Len(t, again, 1)
+	require.Equal(t, pending, again)
+	require.Equal(t, unspent, unspentAgain)
+	balanceAgain, err := w.BalanceSnapshot(nil, 1)
+	require.NoError(t, err)
+	require.Equal(t, balance, balanceAgain)
+
+	// Removing the payment releases its input, so a fresh quote and review can spend it.
+	_, err = w.RemoveTransaction(first.TxHash())
+	require.NoError(t, err)
+	q, err = w.QuotePayment(out, 0, 1, 1000, false)
+	require.NoError(t, err)
+	require.Equal(t, []wire.OutPoint{larger}, q.Inputs)
+	review = &PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors, Inputs: q.Inputs}
+	second, _, err := w.SendPayment([]*wire.TxOut{out}, 0, 1, 1000, review)
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{first.TxHash(), second.TxHash()}, sent)
+	pending, _ = walletTxState(t, w)
+	require.Len(t, pending, 1)
+}
+
+func TestReviewMustRepeatQuotedInputs(t *testing.T) {
+	w := testWallet(t)
+	var sent int
+	w.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
+		sent++
+		return nil
+	}}
+	fundWallet(t, w, 100_000)
+	fundWallet(t, w, 100_001)
+	out := externalTaprootOutput(t, 150_000)
+	q, err := w.QuotePayment(out, 0, 1, 1000, false)
+	require.NoError(t, err)
+	require.Len(t, q.Inputs, 2)
+	changed := slices.Clone(q.Inputs)
+	changed[1].Index++
+	keys := internalKeyCount(t, w)
+	for _, tc := range []struct {
+		name   string
+		inputs []wire.OutPoint
+	}{
+		{"none", nil},
+		{"empty", []wire.OutPoint{}},
+		{"one missing", q.Inputs[:1]},
+		{"one changed", changed},
+		{"reordered", []wire.OutPoint{q.Inputs[1], q.Inputs[0]}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			review := &PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors, Inputs: tc.inputs}
+			_, _, err := w.SendPayment([]*wire.TxOut{out}, 0, 1, 1000, review)
+			require.ErrorIs(t, err, ErrReviewRequired)
+			pending, unspent := walletTxState(t, w)
+			require.Empty(t, pending)
+			require.Len(t, unspent, 2)
+		})
+	}
+	require.Equal(t, keys, internalKeyCount(t, w))
+	require.Zero(t, sent)
+	tx, _, err := w.SendPayment([]*wire.TxOut{out}, 0, 1, 1000,
+		&PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors, Inputs: q.Inputs})
+	require.NoError(t, err)
+	got := make([]wire.OutPoint, len(tx.TxIn))
+	for i, in := range tx.TxIn {
+		got[i] = in.PreviousOutPoint
+	}
+	require.Equal(t, q.Inputs, got)
+}
+
+func TestMaxQuoteListsInputs(t *testing.T) {
+	w := testWallet(t)
+	w.chainClient = &scriptedChainClient{}
+	first := fundWallet(t, w, 100_000)
+	second := fundWallet(t, w, 50_000)
+	out := externalTaprootOutput(t, 0)
+	q, err := w.QuotePayment(out, 0, 1, 1000, true)
+	require.NoError(t, err)
+	require.Equal(t, []wire.OutPoint{first, second}, q.Inputs)
+	out.Value = int64(q.Amount)
+	review := &PaymentReview{Max: true, FeeLimit: q.Fee, Inputs: q.Inputs}
+	_, _, err = w.SendPayment([]*wire.TxOut{out}, 0, 1, 1000, &PaymentReview{Max: true, FeeLimit: q.Fee})
+	require.ErrorIs(t, err, ErrReviewRequired)
+	_, _, err = w.SendPayment([]*wire.TxOut{out}, 0, 1, 1000, review)
+	require.NoError(t, err)
 }

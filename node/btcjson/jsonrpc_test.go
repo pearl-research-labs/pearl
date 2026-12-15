@@ -7,6 +7,7 @@ package btcjson_test
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
@@ -192,6 +193,25 @@ func TestReviewedPaymentGrains(t *testing.T) {
 	payment := cmd.(*btcjson.SendPaymentCmd)
 	require.Equal(t, int64(9_007_199_254_740_993), payment.Amount)
 	require.Equal(t, int64(10_000_000_000_000_001), payment.Review.FeeLimit)
+}
+
+func TestPaymentReviewInputs(t *testing.T) {
+	txid := strings.Repeat("ab", 32)
+	review := btcjson.PaymentReview{
+		FeeLimit:  154,
+		Ancestors: []string{},
+		Inputs:    []btcjson.TransactionInput{{Txid: txid, Vout: 3}, {Txid: txid, Vout: 0}},
+	}
+	marshalled, err := btcjson.MarshalCmd(btcjson.RpcVersion1, 1,
+		&btcjson.SendPaymentCmd{Account: "", Address: "address", Amount: 1, FeeRate: 1000, MinConf: 1, Review: review})
+	require.NoError(t, err)
+	require.Contains(t, string(marshalled),
+		`"inputs":[{"txid":"`+txid+`","vout":3},{"txid":"`+txid+`","vout":0}]`)
+	var request btcjson.Request
+	require.NoError(t, json.Unmarshal(marshalled, &request))
+	cmd, err := btcjson.UnmarshalCmd(&request)
+	require.NoError(t, err)
+	require.Equal(t, review, cmd.(*btcjson.SendPaymentCmd).Review)
 }
 
 func TestPaymentReviewArguments(t *testing.T) {

@@ -113,6 +113,9 @@ type PaymentQuote struct {
 	VSize               int64
 	Tip                 waddrmgr.BlockStamp
 	Ancestors           []chainhash.Hash
+	// Inputs lists the planned inputs in transaction order. A review must
+	// repeat them, so it approves one payment from these inputs only.
+	Inputs []wire.OutPoint
 }
 
 type paymentPlan struct {
@@ -176,6 +179,10 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 	if a.ChangeIndex >= 0 {
 		change = btcutil.Amount(a.Tx.TxOut[a.ChangeIndex].Value)
 	}
+	inputs := make([]wire.OutPoint, len(a.Tx.TxIn))
+	for i, in := range a.Tx.TxIn {
+		inputs[i] = in.PreviousOutPoint
+	}
 	plan := &paymentPlan{
 		PaymentQuote: PaymentQuote{
 			Amount:     a.TotalInput - a.Fee - change,
@@ -185,6 +192,7 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 			VSize:      a.VSize,
 			Tip:        v.tip,
 			Ancestors:  ancestors,
+			Inputs:     inputs,
 		},
 		authored: a,
 		account:  account,
@@ -202,6 +210,9 @@ type PaymentReview struct {
 	Max       bool
 	FeeLimit  btcutil.Amount
 	Ancestors []chainhash.Hash
+	// Inputs repeats the quoted inputs. Once a payment from them is
+	// recorded they are reserved, so the same review cannot pay again.
+	Inputs []wire.OutPoint
 }
 
 var ErrReviewRequired = errors.New("payment changed, review a new quote before sending")
@@ -216,6 +227,7 @@ func (p *paymentPlan) checkReview(outputs []*wire.TxOut, review *PaymentReview) 
 	}
 	if p.Fee > review.FeeLimit ||
 		!slices.Equal(p.Ancestors, review.Ancestors) ||
+		!slices.Equal(p.Inputs, review.Inputs) ||
 		(review.Max && p.Amount != btcutil.Amount(outputs[0].Value)) {
 		return ErrReviewRequired
 	}

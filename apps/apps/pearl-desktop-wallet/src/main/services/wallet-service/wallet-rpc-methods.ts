@@ -3,6 +3,7 @@ import type {RawTransaction} from './transaction-formatter';
 import type {
   BalanceSnapshot,
   PaymentDependencies,
+  PaymentInput,
   PaymentQuote,
   PaymentReview,
   WalletSendResult,
@@ -13,6 +14,21 @@ const PRIMARY_ACCOUNT = '';
 
 function positiveGrains(value: number) {
   return Number.isSafeInteger(value) && value > 0;
+}
+
+// An older Oyster quotes without inputs and could not match a review that repeats them.
+function validInputs(inputs: unknown): inputs is PaymentInput[] {
+  return (
+    Array.isArray(inputs) &&
+    inputs.length > 0 &&
+    inputs.every(
+      input =>
+        typeof input?.txid === 'string' &&
+        /^[0-9a-f]{64}$/i.test(input.txid) &&
+        Number.isSafeInteger(input.vout) &&
+        input.vout >= 0
+    )
+  );
 }
 
 class WalletRpcMethods {
@@ -69,6 +85,9 @@ class WalletRpcMethods {
       throw new Error('This payment exceeds the desktop wallet’s exact amount range.');
     }
     if (!max && quote.amount !== amount) throw new Error('Wallet returned an unexpected payment amount.');
+    if (!validInputs(quote.inputs)) {
+      throw new Error('This Oyster version does not list the inputs of a quote. Update Oyster before sending.');
+    }
     return quote;
   }
 
@@ -83,7 +102,7 @@ class WalletRpcMethods {
         quote.amount,
         rate,
         0,
-        {fee_limit: quote.fee, max, ancestors: quote.ancestors},
+        {fee_limit: quote.fee, max, ancestors: quote.ancestors, inputs: quote.inputs},
       ]);
       if (typeof payment?.txid !== 'string' || !payment.txid)
         throw new Error('Missing payment ID in the wallet reply.');

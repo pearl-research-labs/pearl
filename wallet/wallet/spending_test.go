@@ -209,7 +209,7 @@ func TestSelectionAlternatives(t *testing.T) {
 			ordinary, err := w.QuotePayment(dest, 0, 0, btcutil.Amount(tc.rate), false)
 			require.NoError(t, err)
 			require.Equal(t, maximum.Ancestors, ordinary.Ancestors)
-			review := &PaymentReview{Ancestors: ordinary.Ancestors, FeeLimit: ordinary.Fee}
+			review := &PaymentReview{Ancestors: ordinary.Ancestors, FeeLimit: ordinary.Fee, Inputs: ordinary.Inputs}
 			_, _, err = w.SendPayment([]*wire.TxOut{dest}, 0, 0, btcutil.Amount(tc.rate), review)
 			require.NoError(t, err)
 		})
