@@ -206,7 +206,7 @@ func testMainMenuEOF(t *testing.T) {
 	}
 }
 
-// The broadcast confirm defaults to Send, so it is where the end of input would spend: it must not.
+// Only explicit confirmation may send a payment. Enter and EOF both leave the wallet untouched.
 func testSendEOF(t *testing.T) {
 	const txid = "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
 	form := "1\n" + mainAddr + "\n1\n\n"
@@ -219,7 +219,7 @@ func testSendEOF(t *testing.T) {
 		{"the end of input at the confirm sends nothing", form, true, 0},
 		{"the end of input inside the form sends nothing", "1\n" + mainAddr + "\n", true, 0},
 		{"a confirmed send then the end of input sends once", form + "y\n", false, 1},
-		{"Enter on the preselected Send then the end of input sends once", form + "\n", false, 1},
+		{"Enter accepts Cancel and sends nothing", form + "\n", false, 0},
 		{"a cancelled send then the end of input sends nothing", form + "n\n", false, 0},
 	}
 	for _, tt := range tests {
