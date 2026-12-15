@@ -134,6 +134,9 @@ func (w *Wallet) QuotePayment(output *wire.TxOut, account uint32, minconf int32,
 	return &plan.PaymentQuote, nil
 }
 
+// ErrFeeRateTooLow is returned for rates below the local relay floor.
+var ErrFeeRateTooLow = errors.New("fee rate below the minimum relay rate")
+
 func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int32,
 	rate btcutil.Amount, maximum bool) (*paymentPlan, error) {
 
@@ -144,7 +147,7 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 		return nil, errors.New("Max requires exactly one recipient")
 	}
 	if rate < txrules.DefaultRelayFeePerKb {
-		return nil, errors.New("fee rate below the minimum relay rate")
+		return nil, ErrFeeRateTooLow
 	}
 	if !maximum {
 		for _, out := range outputs {

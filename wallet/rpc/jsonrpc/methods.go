@@ -307,10 +307,26 @@ func internalError(err error) *btcjson.RPCError {
 	return &btcjson.RPCError{Code: btcjson.ErrRPCInternal.Code, Message: err.Error()}
 }
 
-// sendTxError maps fresh-send failures. Rebroadcast results must not use the pre-signing failure code.
-func sendTxError(err error) *btcjson.RPCError {
-	if errors.Is(err, chain.ErrTxNotRelayed) {
+// paymentError keeps quote and submission errors consistent. Relay warnings
+// after recording must never be mistaken for a refusal before signing.
+func paymentError(err error) error {
+	switch {
+	case errors.Is(err, wallet.ErrSendUnavailable):
 		return &btcjson.RPCError{Code: btcjson.ErrRPCClientNotConnected, Message: err.Error()}
+	case errors.Is(err, txauthor.ErrInsufficientFunds):
+		return &btcjson.RPCError{Code: btcjson.ErrRPCWalletInsufficientFunds, Message: err.Error()}
+	case errors.Is(err, txrules.ErrAmountNegative):
+		return ErrNeedPositiveAmount
+	case errors.Is(err, txrules.ErrAmountExceedsMax), errors.Is(err, txrules.ErrOutputIsDust),
+		errors.Is(err, txauthor.ErrOutputValueOverflow), errors.Is(err, txauthor.ErrNoOutputs),
+		errors.Is(err, txauthor.ErrTxTooLarge), errors.Is(err, wallet.ErrReviewRequired),
+		errors.Is(err, wallet.ErrFeeRateTooLow):
+		return InvalidParameterError{err}
+	case waddrmgr.IsError(err, waddrmgr.ErrLocked):
+		return &ErrWalletUnlockNeeded
+	}
+	if rpcErr, ok := errors.AsType[btcjson.RPCError](err); ok {
+		return rpcErr
 	}
 	return internalError(err)
 }
@@ -885,7 +901,7 @@ func getPaymentQuote(icmd any, w *wallet.Wallet) (any, error) {
 	}
 	q, err := w.QuotePayment(outputs[0], id, confirmations(*cmd.MinConf), btcutil.Amount(cmd.FeeRate), *cmd.Max)
 	if err != nil {
-		return nil, InvalidParameterError{err}
+		return nil, paymentError(err)
 	}
 	return &btcjson.GetPaymentQuoteResult{
 		Amount:      int64(q.Amount),
@@ -935,20 +951,7 @@ func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint
 	}
 	tx, warning, err := w.SendPayment(outputs, account, minconf, feeRate, review)
 	if err != nil {
-		switch {
-		case errors.Is(err, txrules.ErrAmountNegative):
-			return "", ErrNeedPositiveAmount
-		case errors.Is(err, txauthor.ErrOutputValueOverflow),
-			errors.Is(err, txauthor.ErrNoOutputs),
-			errors.Is(err, wallet.ErrReviewRequired):
-			return "", InvalidParameterError{err}
-		case waddrmgr.IsError(err, waddrmgr.ErrLocked):
-			return "", &ErrWalletUnlockNeeded
-		}
-		if rpcErr, ok := errors.AsType[btcjson.RPCError](err); ok {
-			return "", rpcErr
-		}
-		return "", sendTxError(err)
+		return "", paymentError(err)
 	}
 
 	txHashStr := tx.TxHash().String()

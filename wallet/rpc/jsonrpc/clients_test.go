@@ -517,8 +517,16 @@ func TestV115ReviewedPayment(t *testing.T) {
 		review := btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors}
 		return callHandler(t, w, "sendpayment", "", v115SecondAddr, q.Amount, 10_000, 0, review)
 	}
+	amount := before.Available + 1
+	_, quoteErr := callHandler(t, w, "getpaymentquote", "", v115SecondAddr, amount, 10000, 0, false)
+	_, sendErr := callHandler(t, w, "sendpayment", "", v115SecondAddr, amount, 10000, 0, btcjson.PaymentReview{FeeLimit: q.Fee})
+	for _, err := range []*btcjson.RPCError{quoteErr, sendErr} {
+		require.NotNil(t, err)
+		require.Equal(t, btcjson.ErrRPCWalletInsufficientFunds, err.Code)
+	}
 	_, rpcErr := send(q.Fee - 1)
 	require.NotNil(t, rpcErr)
+	require.Equal(t, btcjson.ErrRPCInvalidParameter, rpcErr.Code)
 	require.Empty(t, service.sent)
 	resp, rpcErr := send(q.Fee)
 	require.Nil(t, rpcErr)

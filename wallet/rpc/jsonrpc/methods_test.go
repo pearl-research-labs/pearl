@@ -23,6 +23,7 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/snacl"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
+	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
@@ -42,20 +43,23 @@ func TestSendRate(t *testing.T) {
 	assert.Equal(t, txrules.DefaultRelayFeePerKb, rate)
 }
 
-func TestSendTxError(t *testing.T) {
-	wrapped := fmt.Errorf("%w: no peers", chain.ErrTxNotRelayed)
+func TestPaymentError(t *testing.T) {
+	wrapped := fmt.Errorf("%w: no peers", wallet.ErrSendUnavailable)
 	for _, tt := range []struct {
 		name     string
 		err      error
 		wantCode btcjson.RPCErrorCode
 	}{
-		{"preflight", chain.ErrTxNotRelayed, btcjson.ErrRPCClientNotConnected},
+		{"insufficient", txauthor.ErrInsufficientFunds, btcjson.ErrRPCWalletInsufficientFunds},
+		{"dust", txrules.ErrOutputIsDust, btcjson.ErrRPCInvalidParameter},
+		{"review", wallet.ErrReviewRequired, btcjson.ErrRPCInvalidParameter},
+		{"relay", chain.ErrTxNotRelayed, btcjson.ErrRPCInternal.Code},
 		{"wrapped preflight", wrapped, btcjson.ErrRPCClientNotConnected},
 		{"text lookalike", errors.New("peer says not relayed"), btcjson.ErrRPCInternal.Code},
 		{"other", errors.New("db closed"), btcjson.ErrRPCInternal.Code},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			rpcErr := jsonError(sendTxError(tt.err))
+			rpcErr := jsonError(paymentError(tt.err))
 			assert.Equal(t, tt.wantCode, rpcErr.Code)
 			assert.Equal(t, tt.err.Error(), rpcErr.Message)
 		})
@@ -375,8 +379,8 @@ func TestSendFromWithAnyChainClient(t *testing.T) {
 		require.NoError(t, err)
 
 		want := &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInternal.Code,
-			Message: "wallet is not connected to a chain backend",
+			Code:    btcjson.ErrRPCClientNotConnected,
+			Message: "sending unavailable: wallet is not connected to a chain backend",
 		}
 
 		resp, rpcErr := callHandler(t, w, "sendfrom", "default", addr.EncodeAddress(), 1, 0.00001)
@@ -549,8 +553,6 @@ func TestSendManyTotalAboveSupply(t *testing.T) {
 
 	resp, rpcErr = callHandler(t, w, "sendmany", "default", amounts(supply/2), 0.00001)
 	require.Nil(t, resp)
-	require.Equal(t, &btcjson.RPCError{
-		Code:    btcjson.ErrRPCInternal.Code,
-		Message: "insufficient funds available to construct transaction",
-	}, rpcErr)
+	require.NotNil(t, rpcErr)
+	require.Equal(t, btcjson.ErrRPCWalletInsufficientFunds, rpcErr.Code)
 }

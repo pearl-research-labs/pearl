@@ -226,7 +226,7 @@ func TestGhostPendingSendRegression(t *testing.T) {
 	funding := fundWallet(t, w, 100_000)
 
 	tx, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
-	require.ErrorIs(t, err, chain.ErrTxNotRelayed)
+	require.ErrorIs(t, err, ErrSendUnavailable)
 	assert.ErrorContains(t, err, "no connected peers")
 	assert.Nil(t, tx)
 
@@ -243,7 +243,7 @@ func TestSPVSendPreflight(t *testing.T) {
 		err     error
 		wantErr error
 	}{
-		{"offline", nil, chain.ErrTxNotRelayed},
+		{"offline", nil, ErrSendUnavailable},
 		{"unavailable", progressErr, progressErr},
 	} {
 		t.Run(test.name, func(t *testing.T) {

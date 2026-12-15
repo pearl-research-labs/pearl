@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
@@ -74,13 +75,17 @@ func syncStatus(p *chain.SyncProgress, tip waddrmgr.BlockStamp, recovered bool) 
 	return status
 }
 
-func (w *Wallet) requireReady(c chain.Interface) error {
-	status, err := w.progress(c)
+// ErrSendUnavailable identifies refusals before signing. After recording,
+// uncertain relay is reported separately alongside the transaction ID.
+var ErrSendUnavailable = errors.New("sending unavailable")
+
+func (w *Wallet) requireReady() error {
+	status, err := w.SyncProgress()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrSendUnavailable, err)
 	}
 	if status.SendUnavailable != "" {
-		return fmt.Errorf("%w: %s", chain.ErrTxNotRelayed, status.SendUnavailable)
+		return fmt.Errorf("%w: %s", ErrSendUnavailable, status.SendUnavailable)
 	}
 	return nil
 }

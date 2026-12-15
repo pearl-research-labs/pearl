@@ -35,16 +35,13 @@ func (w *Wallet) SendPayment(outputs []*wire.TxOut, account uint32, minconf int3
 	if len(outputs) == 0 {
 		return nil, "", txauthor.ErrNoOutputs
 	}
-	client, err := w.requireChainClient()
-	if err != nil {
+	if err := w.requireReady(); err != nil {
 		return nil, "", err
 	}
-	if err := w.requireReady(client); err != nil {
-		return nil, "", err
-	}
+	var client chain.Interface
 	var tx *wire.MsgTx
 	var addrs []btcutil.Address
-	err = w.withUnlocked(func() error {
+	err := w.withUnlocked(func() error {
 		plan, err := w.planPayment(outputs, account, minconf, rate, review != nil && review.Max)
 		if err != nil {
 			return err
@@ -52,10 +49,7 @@ func (w *Wallet) SendPayment(outputs []*wire.TxOut, account uint32, minconf int3
 		if err := plan.checkReview(outputs, review); err != nil {
 			return err
 		}
-		if client, err = w.requireChainClient(); err != nil {
-			return err
-		}
-		if err := w.requireReady(client); err != nil {
+		if err := w.requireReady(); err != nil {
 			return err
 		}
 		if err := w.signPayment(plan); err != nil {

@@ -17,7 +17,7 @@ var (
 	// ErrTxAlreadyConfirmed means the node or a peer already has the transaction in its best chain.
 	ErrTxAlreadyConfirmed = errors.New("transaction already confirmed")
 
-	// ErrTxNotRelayed indicates that no peer requested a transaction, or a new send failed its zero-peer preflight.
+	// ErrTxNotRelayed indicates that no peer requested a transaction.
 	ErrTxNotRelayed = errors.New("transaction not relayed to any peer")
 )
 
