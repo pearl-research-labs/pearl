@@ -244,10 +244,145 @@ func TestConfiguredPeerRetriesServiceMismatch(t *testing.T) {
 	require.False(t, s.banned(addr, true))
 	require.True(t, s.IsBanned(addr))
 	require.NoError(t, s.banStore.BanIPNet(network, banman.InvalidFilterHeader, time.Hour))
-	require.True(t, s.banned(addr, true))
+	require.False(t, s.banned(addr, true))
 	require.NoError(t, s.Start(t.Context()))
 	t.Cleanup(func() { require.NoError(t, s.Stop()) })
 	tip, err := s.BlockHeaderTip()
 	require.NoError(t, err)
-	require.Contains(t, s.PeerStatus(tip).BanReason, banman.InvalidFilterHeader.String())
+	// Only the public IsBanned check above records a skipped peer.
+	require.NotContains(t, s.PeerStatus(tip).BanReason, banman.InvalidFilterHeader.String())
+}
+
+// startBanTestService starts a chain service that dials through dialer and
+// resolves every name to 127.0.0.1.
+func startBanTestService(t *testing.T, connect, add []string,
+	dialer func(net.Addr) (net.Conn, error)) *ChainService {
+
+	t.Helper()
+	d := t.TempDir()
+	db, err := walletdb.Create("bdb", filepath.Join(d, "neutrino.db"), true, 10*time.Second, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	params := chaincfg.MainNetParams
+	params.DNSSeeds = nil
+	if dialer == nil {
+		dialer = func(net.Addr) (net.Conn, error) { return nil, errors.New("offline") }
+	}
+	s, err := NewChainService(Config{
+		DataDir: d, Database: db, ChainParams: params, ConnectPeers: connect, AddPeers: add,
+		NameResolver: func(string) ([]net.IP, error) { return []net.IP{net.IPv4(127, 0, 0, 1)}, nil },
+		Dialer:       dialer,
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.Start(t.Context()))
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+	return s
+}
+
+func TestConfiguredPeerNotBanned(t *testing.T) {
+	const target = "127.0.0.1:44108"
+	reasons := []banman.Reason{banman.ExceededBanThreshold, banman.NoCompactFilters, banman.InvalidFilterHeader,
+		banman.InvalidFilterHeaderCheckpoint, banman.InvalidBlock}
+	for _, tc := range []struct {
+		name         string
+		connect, add []string
+	}{
+		{"exclusive", []string{target}, nil},
+		{"addpeer", nil, []string{target}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startBanTestService(t, tc.connect, tc.add, nil)
+			for _, reason := range reasons {
+				require.NoError(t, s.BanPeer(target, reason), reason)
+				require.False(t, s.IsBanned(target), "ban stored for %s", reason)
+				require.False(t, s.banned(target, true), "configured peer refused for %s", reason)
+			}
+			tip, err := s.BlockHeaderTip()
+			require.NoError(t, err)
+			require.Empty(t, s.PeerStatus(tip).BanReason)
+		})
+	}
+}
+
+func TestConfiguredHostnamePeerNotBanned(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, listener.Close()) })
+	versionSent := make(chan struct{})
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// The service sends its version once it has taken the connection.
+		if _, err := conn.Read(make([]byte, 1)); err == nil {
+			close(versionSent)
+		}
+		<-t.Context().Done()
+	}()
+	s := startBanTestService(t, nil, []string{"peer.example"}, func(net.Addr) (net.Conn, error) {
+		return net.Dial("tcp", listener.Addr().String())
+	})
+	select {
+	case <-versionSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no connection to the configured peer")
+	}
+
+	// Ban sites name the peer by its connected address, not the configured name.
+	addr := listener.Addr().String()
+	require.NoError(t, s.BanPeer(addr, banman.InvalidBlock))
+	require.False(t, s.IsBanned(addr))
+}
+
+func TestStoredBanDoesNotRefuseConfiguredPeer(t *testing.T) {
+	const target = "127.0.0.1:44108"
+	s := startBanTestService(t, []string{target}, nil, nil)
+	network, err := banman.ParseIPNet(target, nil)
+	require.NoError(t, err)
+	require.NoError(t, s.banStore.BanIPNet(network, banman.InvalidBlock, time.Hour))
+	require.True(t, s.IsBanned(target))
+	require.False(t, s.banned(target, true))
+}
+
+func TestPublicPeerStillBanned(t *testing.T) {
+	const public = "1.2.3.4:44108"
+	s := startBanTestService(t, nil, []string{"127.0.0.1:44108"}, nil)
+	require.NoError(t, s.BanPeer(public, banman.InvalidBlock))
+	require.True(t, s.IsBanned(public))
+	require.True(t, s.banned(public, false))
+	tip, err := s.BlockHeaderTip()
+	require.NoError(t, err)
+	require.Contains(t, s.PeerStatus(tip).BanReason, banman.InvalidBlock.String())
+}
+
+func TestUnbanPeer(t *testing.T) {
+	const target, other = "127.0.0.1:44108", "1.2.3.4:44108"
+	for _, tc := range []struct {
+		name         string
+		connect, add []string
+		addr         string
+		wantErr      bool
+	}{
+		// The connection manager already redials the configured peer.
+		{"exclusive configured", []string{target}, nil, target, false},
+		{"addpeer configured", nil, []string{target}, target, false},
+		// Exclusive mode cannot connect any other address.
+		{"exclusive other", []string{target}, nil, other, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startBanTestService(t, tc.connect, tc.add, nil)
+			network, err := banman.ParseIPNet(tc.addr, nil)
+			require.NoError(t, err)
+			require.NoError(t, s.banStore.BanIPNet(network, banman.InvalidBlock, time.Hour))
+			err = s.UnbanPeer(tc.addr, true)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.False(t, s.IsBanned(tc.addr), "ban not lifted")
+		})
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -676,6 +677,9 @@ type ChainService struct { // nolint:maligned
 	incompatible   atomic.Bool
 	lastBan        atomic.Pointer[banman.Status]
 	permanentPeers []peerEndpoint
+	// configuredAddrs holds the connected addresses of persistent requests. Ban sites name a peer by this
+	// address, which differs from a configured hostname.
+	configuredAddrs sync.Map
 
 	broadcastTimeout time.Duration
 }
@@ -1049,11 +1053,8 @@ func (s *ChainService) GetBlockHeight(hash *chainhash.Hash) (int32, error) {
 }
 
 // BanPeer disconnects and bans a peer due to a specific reason for a duration
-// of BanDuration.
+// of BanDuration. A peer the user configured is disconnected but never banned.
 func (s *ChainService) BanPeer(addr string, reason banman.Reason) error {
-	log.Warnf("Banning peer %v: duration=%v, reason=%v", addr, BanDuration,
-		reason)
-
 	// We'll want to disconnect the peer after we return regardless of
 	// whether we ban the peer or not. We do this to prevent a possible race
 	// condition where we end up reconnecting with the peer slightly
@@ -1068,6 +1069,15 @@ func (s *ChainService) BanPeer(addr string, reason banman.Reason) error {
 		}()
 	}()
 
+	// The configured peer may be the wallet's only source. The connection
+	// manager redials it with its retry back-off.
+	if s.exclusive || s.configuredPeer(addr) {
+		log.Warnf("Disconnecting configured peer %v without a ban: reason=%v", addr, reason)
+		return nil
+	}
+
+	log.Warnf("Banning peer %v: duration=%v, reason=%v", addr, BanDuration,
+		reason)
 	ipNet, err := banman.ParseIPNet(addr, nil)
 	if err != nil {
 		return fmt.Errorf("unable to parse IP network for peer %v: %v",
@@ -1091,7 +1101,21 @@ func (s *ChainService) UnbanPeer(addr string, parmanent bool) error {
 		return fmt.Errorf("unable to unban peer: %v", err)
 	}
 
+	// The connection manager already redials configured peers, and exclusive
+	// mode refuses to connect any other address.
+	if s.configuredPeer(addr) {
+		return nil
+	}
 	return s.ConnectNode(addr, parmanent)
+}
+
+// configuredPeer reports whether addr is a configured endpoint or the
+// connected address of a persistent request.
+func (s *ChainService) configuredPeer(addr string) bool {
+	if _, ok := s.configuredAddrs.Load(addr); ok {
+		return true
+	}
+	return slices.Contains(s.permanentPeers, peerEndpoint(addr))
 }
 
 // IsBanned returns true if the peer is banned, and false otherwise.
@@ -1099,9 +1123,13 @@ func (s *ChainService) IsBanned(addr string) bool {
 	return s.banned(addr, false)
 }
 
-// A configured node may have enabled missing services since the last
-// handshake. Recheck its live services without lifting bans on public peers.
+// A configured node is never refused: its services and blocks are rechecked
+// on the live connection, and a stored ban, even one written by an earlier
+// run, does not lock it out. Bans on public peers still apply.
 func (s *ChainService) banned(addr string, configured bool) bool {
+	if configured {
+		return false
+	}
 	ipNet, err := banman.ParseIPNet(addr, nil)
 	if err != nil {
 		log.Errorf("Unable to parse IP network for peer %v: %v", addr,
@@ -1115,7 +1143,7 @@ func (s *ChainService) banned(addr string, configured bool) bool {
 		return false
 	}
 
-	if !banStatus.Banned || (configured && banStatus.Reason == banman.NoCompactFilters) {
+	if !banStatus.Banned {
 		return false
 	}
 	previous := s.lastBan.Swap(&banStatus)
@@ -1560,6 +1588,9 @@ func (s *ChainService) outboundPeerConnected(c *connmgr.ConnReq, conn net.Conn) 
 	peerAddr := c.Addr.String()
 	if _, configured := c.Addr.(peerEndpoint); configured {
 		peerAddr = conn.RemoteAddr().String()
+	}
+	if c.Permanent {
+		s.configuredAddrs.Store(peerAddr, struct{}{})
 	}
 	if s.banned(peerAddr, c.Permanent) {
 		disconnect()
