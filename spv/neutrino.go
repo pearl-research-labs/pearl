@@ -1516,6 +1516,9 @@ func NewPeerConfig(sp *ServerPeer) *peer.Config {
 		Services:         sp.server.services,
 		ProtocolVersion:  wire.ProtocolVersion,
 		DisableRelayTx:   true,
+		// Rotate silent header sources sooner than a full node. The peer stall
+		// handler excludes time spent processing messages on this connection.
+		HeaderResponseTimeout: 30 * time.Second,
 	}
 }
 
