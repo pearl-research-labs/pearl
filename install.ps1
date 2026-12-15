@@ -109,6 +109,22 @@ function Get-ConfValue([string]$Key, [string]$File) {
 	$null
 }
 
+# Copies an existing config next to itself before it is replaced, so the user's own settings are not lost.
+# The copy takes the folder's permissions, as the config written in its place does. Returns the backup path.
+# Throws when no copy could be made; an existing backup is never overwritten.
+function Backup-ConfigFile([string]$File) {
+	$base = "$File.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+	$backup = $base
+	for ($n = 1; Test-Path -LiteralPath $backup; $n++) { $backup = "$base-$n" }
+	try {
+		# overwrite=false: fails rather than write over a file created under this name meanwhile.
+		[IO.File]::Copy($File, $backup, $false)
+	} catch {
+		throw "cannot back up $File; it was not replaced ($($_.Exception.Message))"
+	}
+	$backup
+}
+
 function Test-ConfigHasSecrets([string]$Name, [string]$File) {
 	$keys = switch ($Name) {
 		'oyster' { @('username', 'password') }
@@ -328,8 +344,15 @@ Examples:
 			Write-InstallLog "kept existing config -> $dest"
 			continue
 		}
+		$backup = $null
+		if (Test-Path -LiteralPath $dest -PathType Leaf) { $backup = Backup-ConfigFile $dest }
 		Write-FileAtomic $dest (Get-ConfigBody $name)
-		Write-InstallLog "wrote config -> $dest"
+		if ($backup) {
+			Write-InstallLog "replaced config -> $dest"
+			Write-InstallLog "previous config saved -> $backup"
+		} else {
+			Write-InstallLog "wrote config -> $dest"
+		}
 		$created = $true
 	}
 	if ($created) {

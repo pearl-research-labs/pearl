@@ -401,6 +401,30 @@ EOF
 	esac
 }
 
+# Copies an existing config next to itself before it is replaced, so the user's own settings are not lost.
+# The copy keeps the owner permission bits of the original but never gives group or other access, because
+# the file can hold RPC credentials. Prints the backup path. Fails, leaving no partial copy, when no complete
+# copy could be made; an existing backup is never overwritten.
+backup_config() {
+	_src=$1
+	_base="${_src}.bak-$(date +%Y%m%d-%H%M%S)"
+	_bak=$_base
+	_n=0
+	while [ -e "$_bak" ] || [ -L "$_bak" ]; do
+		_n=$((_n + 1))
+		_bak="${_base}-${_n}"
+	done
+	_mode=$(stat -c %a "$_src" 2> /dev/null || stat -f %Lp "$_src" 2> /dev/null) || return 1
+	_mode=$(printf '%o' $((0${_mode} & 0600))) || return 1
+	# noclobber makes the redirection fail rather than write over a file created under this name meanwhile.
+	(umask 077 && set -C && : > "$_bak") 2> /dev/null || return 1
+	if ! cat "$_src" > "$_bak" || ! cmp -s "$_src" "$_bak" || ! chmod "$_mode" "$_bak"; then
+		rm -f "$_bak"
+		return 1
+	fi
+	printf '%s\n' "$_bak"
+}
+
 conf_get() {
 	[ -f "$2" ] || return 0
 	awk -F= -v key="$1" '$0 ~ "^" key "=" {
@@ -489,8 +513,17 @@ install_default_configs() {
 			info "kept existing config -> ${dest}"
 			continue
 		fi
+		backup=""
+		if [ -f "$dest" ]; then
+			backup=$(backup_config "$dest") || die "cannot back up ${dest}; it was not replaced"
+		fi
 		write_config "$name" "$dest" 600
-		info "wrote config -> ${dest}"
+		if [ -n "$backup" ]; then
+			info "replaced config -> ${dest}"
+			info "previous config saved -> ${backup}"
+		else
+			info "wrote config -> ${dest}"
+		fi
 		created=1
 	done
 
