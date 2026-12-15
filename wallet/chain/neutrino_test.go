@@ -151,9 +151,11 @@ func (m *syncChainService) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHead
 	return &wire.BlockHeader{Version: m.headerHeight}, nil
 }
 
-func (m *syncChainService) BlockHeaderTipHeight() (int32, error)  { return m.headerHeight, m.headerErr }
+func (m *syncChainService) BlockHeaderTip() (headerfs.BlockStamp, error) {
+	return headerfs.BlockStamp{Height: m.headerHeight, Hash: chainhash.Hash{byte(m.headerHeight)}}, m.headerErr
+}
 func (m *syncChainService) FilterHeaderTipHeight() (int32, error) { return m.filterHeight, m.filterErr }
-func (m *syncChainService) PeerStatus() neutrino.PeerStatus {
+func (m *syncChainService) PeerStatus(headerfs.BlockStamp) neutrino.PeerStatus {
 	return neutrino.PeerStatus{Connections: m.connections, BestHeight: m.peerHeight, HeaderReply: m.headerReply}
 }
 func (m *syncChainService) IsCurrent() bool { return m.current }

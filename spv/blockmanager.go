@@ -390,10 +390,12 @@ func (b *blockManager) probeTip(peers *list.List) {
 		return
 	}
 	source := b.SyncPeer()
+	hash := tip.Header.BlockHash()
 	var locator blockchain.BlockLocator
 	for e := peers.Front(); e != nil; e = e.Next() {
 		sp := e.Value.(*ServerPeer)
-		if sp == source || sp.headerReply.Load() || sp.LastBlock() < tip.Height {
+		ack := sp.acknowledgedTip.Load()
+		if sp == source || (ack != nil && *ack == hash) || sp.LastBlock() < tip.Height {
 			continue
 		}
 		if locator == nil {
@@ -2251,7 +2253,7 @@ func (b *blockManager) handleInvMsg(imsg *invMsg) {
 		if err == nil {
 			imsg.peer.UpdateLastBlockHeight(int32(height))
 			if tip := b.headerList.Back(); tip != nil && tip.Height == int32(height) {
-				imsg.peer.headerReply.Store(true)
+				imsg.peer.acknowledgedTip.Store(new(invVects[lastBlock].Hash))
 			}
 		}
 	}
@@ -2334,7 +2336,7 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 				hmsg.peer.Disconnect()
 				return
 			}
-			hmsg.peer.headerReply.Store(true)
+			hmsg.peer.acknowledgedTip.Store(new(tip.Header.BlockHash()))
 		}
 		return
 	}
@@ -2695,7 +2697,7 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 
 	if tipMoved {
 		hmsg.peer.UpdateLastBlockHeight(finalHeight)
-		hmsg.peer.headerReply.Store(true)
+		hmsg.peer.acknowledgedTip.Store(finalHash)
 		// Only one peer supplies the headers for duplicate announcements.
 		// Don't block the header loop on a peer handler queuing new peers.
 		if update := b.cfg.updatePeerHeights; update != nil {
@@ -2704,7 +2706,7 @@ func (b *blockManager) handleHeadersMsg(hmsg *headersMsg) {
 	} else if tip := b.headerList.Back(); tip != nil && tip.Header.BlockHash() == *finalHash {
 		// Another peer may have supplied the same tip first.
 		hmsg.peer.UpdateLastBlockHeight(tip.Height)
-		hmsg.peer.headerReply.Store(true)
+		hmsg.peer.acknowledgedTip.Store(finalHash)
 	}
 
 	// When this header is a checkpoint, find the next checkpoint.

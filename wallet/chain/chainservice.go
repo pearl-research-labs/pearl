@@ -18,9 +18,9 @@ type NeutrinoChainService interface {
 	GetBlock(chainhash.Hash, ...neutrino.QueryOption) (*btcutil.Block, error)
 	GetBlockHeight(*chainhash.Hash) (int32, error)
 	BestBlock() (*headerfs.BlockStamp, error)
-	BlockHeaderTipHeight() (int32, error)
+	BlockHeaderTip() (headerfs.BlockStamp, error)
 	FilterHeaderTipHeight() (int32, error)
-	PeerStatus() neutrino.PeerStatus
+	PeerStatus(headerfs.BlockStamp) neutrino.PeerStatus
 	GetBlockHash(int64) (*chainhash.Hash, error)
 	GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader, error)
 	IsCurrent() bool

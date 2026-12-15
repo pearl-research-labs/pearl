@@ -163,9 +163,9 @@ type msgSubscription struct {
 // blockmanager.
 type ServerPeer struct {
 	// The following variables must only be used atomically
-	feeFilter     int64
-	relayDisabled atomic.Bool
-	headerReply   atomic.Bool // this connection has supplied or acknowledged headers
+	feeFilter       int64
+	relayDisabled   atomic.Bool
+	acknowledgedTip atomic.Pointer[chainhash.Hash] // last block supplied or acknowledged on this connection
 
 	*peer.Peer
 
@@ -987,15 +987,13 @@ func (s *ChainService) BestBlock() (*headerfs.BlockStamp, error) {
 	}, nil
 }
 
-// BlockHeaderTipHeight returns the height of the highest block header in the
-// header store. During initial sync this advances as headers are downloaded
-// from peers.
-func (s *ChainService) BlockHeaderTipHeight() (int32, error) {
-	_, height, err := s.BlockHeaders.ChainTip()
+// BlockHeaderTip returns the validated header tip, which can be ahead of the filters.
+func (s *ChainService) BlockHeaderTip() (headerfs.BlockStamp, error) {
+	header, height, err := s.BlockHeaders.ChainTip()
 	if err != nil {
-		return 0, err
+		return headerfs.BlockStamp{}, err
 	}
-	return int32(height), nil
+	return headerfs.BlockStamp{Height: int32(height), Hash: header.BlockHash(), Timestamp: header.Timestamp}, nil
 }
 
 // FilterHeaderTipHeight returns the height of the highest compact filter
@@ -1300,7 +1298,7 @@ func (s *ChainService) handleUpdatePeerHeights(state *peerState, umsg updatePeer
 		// height.
 		if *latestBlkHash == *umsg.newHash {
 			sp.UpdateLastBlockHeight(umsg.newHeight)
-			sp.headerReply.Store(true)
+			sp.acknowledgedTip.Store(umsg.newHash)
 		}
 	})
 }
@@ -1785,31 +1783,37 @@ func (o *onionAddr) Network() string {
 // Ensure onionAddr implements the net.Addr interface.
 var _ net.Addr = (*onionAddr)(nil)
 
-// PeerStatus describes compatible connections. Only relays that have
-// acknowledged the best reported height can enable payments.
+// PeerStatus counts compatible connections and peers that acknowledged the local tip.
+// BestHeight is a progress estimate from the selected sync source.
 type PeerStatus struct {
 	Exclusive                           bool
 	Connections, RelayPeers, BestHeight int32
 	Incompatible, HeaderReply           bool
 }
 
-func (s *ChainService) PeerStatus() PeerStatus {
+func (s *ChainService) PeerStatus(tip headerfs.BlockStamp) PeerStatus {
 	status := PeerStatus{Exclusive: s.exclusive}
+	source := s.blockManager.SyncPeer()
 	for _, peer := range s.Peers() {
-		if peer.Services()&RequiredServices != RequiredServices {
+		if peer.Services()&RequiredServices != RequiredServices || !peer.Connected() {
 			continue
 		}
 		status.Connections++
-		height := peer.LastBlock()
-		if height > status.BestHeight {
-			status.BestHeight, status.RelayPeers, status.HeaderReply = height, 0, false
+		if peer == source {
+			status.BestHeight = peer.LastBlock()
 		}
-		if height == status.BestHeight && peer.headerReply.Load() {
-			status.HeaderReply = true
-			if !peer.relayDisabled.Load() {
-				status.RelayPeers++
-			}
+		// A peer's version height alone says nothing about which chain it follows.
+		hash := peer.acknowledgedTip.Load()
+		if hash == nil || *hash != tip.Hash || peer.LastBlock() != tip.Height {
+			continue
 		}
+		status.HeaderReply = true
+		if !peer.relayDisabled.Load() {
+			status.RelayPeers++
+		}
+	}
+	if status.HeaderReply {
+		status.BestHeight = max(status.BestHeight, tip.Height)
 	}
 	status.Incompatible = status.Connections == 0 && s.incompatible.Load()
 	return status

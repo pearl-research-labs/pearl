@@ -1559,9 +1559,9 @@ func TestEmptyHeadersAtCachedTip(t *testing.T) {
 	p, err := peer.NewOutboundPeer(&peer.Config{}, "source:123")
 	require.NoError(t, err)
 	sp := &ServerPeer{Peer: p}
-	require.False(t, sp.headerReply.Load())
+	require.Nil(t, sp.acknowledgedTip.Load())
 	handleHeaders(t, bm, sp, nil)
-	require.True(t, sp.headerReply.Load())
+	require.Equal(t, bm.headerList.Back().Header.BlockHash(), *sp.acknowledgedTip.Load())
 	// The peer now has a shorter chain than it previously advertised.
 	sp.UpdateLastBlockHeight(bm.headerList.Back().Height + 1)
 	bm.handleHeadersMsg(&headersMsg{headers: &wire.MsgHeaders{}, peer: sp})
@@ -1574,7 +1574,7 @@ func TestHeaderFailoverAtCachedTip(t *testing.T) {
 	lagging, err := peer.NewOutboundPeer(&peer.Config{}, "lagging:123")
 	require.NoError(t, err)
 	bm.syncPeer = &ServerPeer{Peer: lagging}
-	s := &ChainService{query: make(chan any)}
+	s := &ChainService{query: make(chan any), blockManager: bm}
 	source := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 2}).server
 	source.relayDisabled.Store(true)
 	chain := simnetChain(2)
@@ -1588,7 +1588,7 @@ func TestHeaderFailoverAtCachedTip(t *testing.T) {
 	require.Eventually(t, func() bool { return relay.headerQueries.Load() == 1 }, time.Second, time.Millisecond)
 	status := func(peers ...*ServerPeer) PeerStatus {
 		go func() { (<-s.query).(getPeersMsg).reply <- peers }()
-		return s.PeerStatus()
+		return s.PeerStatus(headerfs.BlockStamp{Height: 2, Hash: chain[1].BlockHeader.BlockHash()})
 	}
 	require.Zero(t, status(source, relay.server).RelayPeers)
 	// A concurrent response can duplicate the tip. This peer must still
@@ -1598,6 +1598,17 @@ func TestHeaderFailoverAtCachedTip(t *testing.T) {
 	p := status(relay.server)
 	require.True(t, p.HeaderReply)
 	require.EqualValues(t, 1, p.RelayPeers)
+	higher := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 1002}).server
+	for _, peers := range [][]*ServerPeer{{relay.server, higher}, {higher, relay.server}} {
+		got := status(peers...)
+		require.True(t, got.HeaderReply)
+		require.EqualValues(t, 1, got.RelayPeers)
+		require.EqualValues(t, 2, got.BestHeight)
+	}
+	relay.server.acknowledgedTip.Store(new(chain[0].BlockHeader.BlockHash()))
+	stale := status(relay.server, higher)
+	require.False(t, stale.HeaderReply)
+	require.Zero(t, stale.RelayPeers)
 }
 
 func TestHeaderProbeAfterInitialSync(t *testing.T) {
@@ -1615,8 +1626,8 @@ func TestHeaderProbeAfterInitialSync(t *testing.T) {
 	bm.NewPeer(source)
 	bm.NewPeer(relay.server)
 	bm.QueueHeaders(&wire.MsgHeaders{Headers: simnetChain(2)}, source)
-	require.Eventually(t, func() bool { return source.headerReply.Load() }, 2*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return source.acknowledgedTip.Load() != nil }, 2*time.Second, time.Millisecond)
 	require.Eventually(t, func() bool { return relay.headerQueries.Load() == 1 }, time.Second, time.Millisecond)
 	bm.QueueHeaders(&wire.MsgHeaders{}, relay.server)
-	require.Eventually(t, func() bool { return relay.server.headerReply.Load() }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return relay.server.acknowledgedTip.Load() != nil }, time.Second, time.Millisecond)
 }

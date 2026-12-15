@@ -44,7 +44,7 @@ func backendSyncReason(p *chain.SyncProgress) string {
 		return "peer must serve full blocks, witness data and compact filters"
 	case p.Connections == 0:
 		return "no connected peers"
-	case !p.Current || p.HeaderHeight != p.FilterHeaderHeight || p.BestPeerHeight != p.HeaderHeight:
+	case !p.Current || p.HeaderHeight != p.FilterHeaderHeight:
 		return "synchronizing block and filter headers"
 	}
 	return ""

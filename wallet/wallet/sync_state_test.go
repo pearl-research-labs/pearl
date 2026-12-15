@@ -227,6 +227,11 @@ func TestSendReadiness(t *testing.T) {
 	require.Empty(t, syncStatus(ready(), tip, true).SendUnavailable)
 	require.False(t, syncStatus(ready(), tip, false).Synced)
 
+	t.Run("peer estimate alone cannot block a verified tip", func(t *testing.T) {
+		p := ready()
+		p.BestPeerHeight += 1000
+		require.Empty(t, syncStatus(p, tip, true).SendUnavailable)
+	})
 	t.Run("synced without relay", func(t *testing.T) {
 		p := ready()
 		p.RelayPeers = 0
@@ -241,8 +246,7 @@ func TestSendReadiness(t *testing.T) {
 	}{
 		{"disconnected", func(p *chain.SyncProgress) { p.Connections = 0 }, "no connected peers"},
 		{"incompatible", func(p *chain.SyncProgress) { p.Incompatible = true }, "compact filters"},
-		{"peer ahead", func(p *chain.SyncProgress) { p.BestPeerHeight++ }, "headers"},
-		{"peer behind", func(p *chain.SyncProgress) { p.BestPeerHeight-- }, "headers"},
+		{"no acknowledged tip", func(p *chain.SyncProgress) { p.Current = false }, "headers"},
 		{"filters behind", func(p *chain.SyncProgress) { p.FilterHeaderHeight-- }, "headers"},
 		{"different tip", func(p *chain.SyncProgress) { p.TipHash[0] ^= 1 }, "wallet history"},
 	} {

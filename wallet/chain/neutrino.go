@@ -168,7 +168,7 @@ func (s *NeutrinoClient) GetBestBlock() (*chainhash.Hash, int32, error) {
 
 // SyncProgress returns the current SPV sync state.
 func (s *NeutrinoClient) SyncProgress() (*SyncProgress, error) {
-	headerHeight, err := s.CS.BlockHeaderTipHeight()
+	header, err := s.CS.BlockHeaderTip()
 	if err != nil {
 		return nil, err
 	}
@@ -176,9 +176,9 @@ func (s *NeutrinoClient) SyncProgress() (*SyncProgress, error) {
 	if err != nil {
 		return nil, err
 	}
-	peers := s.CS.PeerStatus()
+	peers := s.CS.PeerStatus(header)
 	progress := &SyncProgress{
-		HeaderHeight:       headerHeight,
+		HeaderHeight:       header.Height,
 		FilterHeaderHeight: filterHeight,
 		BestPeerHeight:     peers.BestHeight,
 		Connections:        peers.Connections,
@@ -187,12 +187,12 @@ func (s *NeutrinoClient) SyncProgress() (*SyncProgress, error) {
 		Exclusive:          peers.Exclusive,
 	}
 	// A matching version height can be advertised by a peer still catching up.
-	if peers.HeaderReply && peers.Connections > 0 && headerHeight == filterHeight && s.CS.IsCurrent() {
+	if peers.HeaderReply && peers.Connections > 0 && header.Height == filterHeight && s.CS.IsCurrent() {
 		tip, err := s.CS.BestBlock()
 		if err != nil {
 			return nil, err
 		}
-		progress.Current = tip.Height == headerHeight
+		progress.Current = tip.Height == header.Height && tip.Hash == header.Hash
 		progress.TipHash = tip.Hash
 	}
 	return progress, nil
