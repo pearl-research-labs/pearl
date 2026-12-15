@@ -1,0 +1,24 @@
+[build-system]
+requires = ["uv_build>=0.9.18,<0.12.0"]
+build-backend = "uv_build"
+
+[project]
+name = "pearl-stratum-proxy"
+version = "0.1.0"
+description = "Stratum proxy: many Pearl gateways, one pool connection"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "miner-utils",
+  "prometheus-client>=0.23.1",
+  "pydantic-settings>=2.12.0",
+]
+
+[dependency-groups]
+dev = [
+  "pytest-asyncio>=1.2.0",
+  "pytest>=8.3.0",
+]
+
+[project.scripts]
+pearl-stratum-proxy = "pearl_stratum_proxy.main:main"

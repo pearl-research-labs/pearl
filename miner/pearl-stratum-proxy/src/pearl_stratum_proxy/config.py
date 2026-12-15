@@ -1,0 +1,25 @@
+"""Environment configuration: POOL_* for the pool side (shared with the gateway),
+PROXY_* for the fleet side."""
+
+from miner_utils.stratum import PoolConfig
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ProxyPoolConfig(PoolConfig):
+    # One wallet the pool pays for the whole fleet.
+    mining_address: str
+
+
+class ProxyConfig(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="PROXY_")
+
+    bind_host: str = "0.0.0.0"
+    bind_port: int = 3333
+    # Unset accepts any gateway password.
+    password: str = ""
+    # Drop a gateway after this many malformed messages. 0 disables.
+    max_invalid_submits: int = Field(default=50, ge=0)
+    # 0 disables the /metrics endpoint.
+    metrics_port: int = 8340
+    auth_timeout_seconds: float = Field(default=15, gt=0)

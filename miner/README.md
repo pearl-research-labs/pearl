@@ -14,6 +14,7 @@ miner/
 │   └── csrc/               #   C++/CUDA source (uses NVIDIA CUTLASS)
 ├── pearl-gateway/          # Bridge between a Pearl full node and the miner process
 │                           #   (work distribution, block submission, JSON-RPC)
+├── pearl-stratum-proxy/       # Stratum proxy: many gateways, one pool connection
 └── vllm-miner/             # vLLM plugin that replaces quantized linear ops with NoisyGEMM
     └── Dockerfile          #   Production Docker image
 ```
