@@ -154,7 +154,8 @@ from a known common ancestor if the wallet reports `Block not found`.
    recorded from those inputs the same review is refused, so a client
    that lost a reply checks history instead of sending again. The result
    contains `txid` and an optional `warning`. Legacy `sendmany` continues
-   to accept PRL amounts and rates and returns a transaction ID string.
+   to accept PRL amounts and rates and returns a transaction ID string, or
+   this result with `verbose` (see Legacy sends).
    Use an integer-preserving JSON decoder for grain values.
 
 Handle these errors in the review flow.
@@ -179,6 +180,27 @@ visible in read queries and appear as unspendable in `listunspent`.
 Show all pending parent IDs before signing. A peer may lack those parents,
 which can delay confirmation. Users can wait for confirmation instead.
 Oyster submits only the new transaction and never retries automatically.
+
+#### Legacy sends
+
+`sendtoaddress`, `sendmany` and `sendfrom` record and announce a payment
+the same way, once. By default they return only the transaction ID string,
+which does not tell whether a peer took the payment. Oyster never
+rebroadcasts it automatically, and its inputs stay reserved until it
+confirms or you act. Pass `true` as the optional last argument, `verbose`,
+to get the `sendpayment` result instead: `txid` and an optional `warning`.
+`verbose` follows `comment` and `commentto` for `sendtoaddress` and
+`sendfrom`, and `comment` for `sendmany`. Pass `null` for the optional
+arguments you skip. Oyster also logs each warning of a legacy send with
+its transaction ID, whether or not the caller asked for it.
+
+A `warning` means the payment is recorded but a peer rejected it, no peer
+requested it, or Oyster could not watch it until the next sync. After a
+relay warning, rebroadcast the payment with `rebroadcasttransaction` or
+forget it with `removetransaction`, as described under Manage a pending
+payment. A warning is never an error: an error still means nothing
+was recorded or announced, and sending again after a warning could pay
+the recipient twice.
 
 #### Manage a pending payment
 

@@ -19,6 +19,10 @@ var (
 	returnsString      = []any{(*string)(nil)}
 	returnsStringArray = []any{(*[]string)(nil)}
 	returnsLTRArray    = []any{(*[]btcjson.ListTransactionsResult)(nil)}
+
+	// returnsLegacySend is the txid string a legacy send answers by default, then the object it answers with
+	// verbose.
+	returnsLegacySend = []any{(*string)(nil), (*btcjson.ReviewedSendResult)(nil)}
 )
 
 // Methods contains all methods and result types that help is generated for, in the order their usages are listed.
@@ -45,12 +49,12 @@ var Methods = []struct {
 	{"listtransactions", returnsLTRArray},
 	{"listunspent", []any{(*btcjson.ListUnspentResult)(nil)}},
 	{"lockunspent", returnsBool},
-	{"sendfrom", returnsString},
+	{"sendfrom", returnsLegacySend},
 	{"getpaymentquote", []any{(*btcjson.GetPaymentQuoteResult)(nil)}},
 	{"getbalancesnapshot", []any{(*btcjson.GetBalanceSnapshotResult)(nil)}},
 	{"sendpayment", []any{(*btcjson.ReviewedSendResult)(nil)}},
-	{"sendmany", returnsString},
-	{"sendtoaddress", returnsString},
+	{"sendmany", returnsLegacySend},
+	{"sendtoaddress", returnsLegacySend},
 	{"signmessage", returnsString},
 	{"validateaddress", []any{(*btcjson.ValidateAddressWalletResult)(nil)}},
 	{"verifymessage", returnsBool},

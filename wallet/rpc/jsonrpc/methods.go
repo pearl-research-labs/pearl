@@ -956,12 +956,14 @@ func sendPayment(icmd any, w *wallet.Wallet) (any, error) {
 		return nil, ErrNeedPositiveMinconf
 	}
 	return sendPairs(w, map[string]btcutil.Amount{cmd.Address: btcutil.Amount(cmd.Amount)},
-		id, confirmations(cmd.MinConf), btcutil.Amount(cmd.FeeRate), &cmd.Review)
+		id, confirmations(cmd.MinConf), btcutil.Amount(cmd.FeeRate), &cmd.Review, true)
 }
 
-// sendPairs keeps the historical txid reply for calls without a review.
+// sendPairs keeps the historical txid reply for calls without a review, unless verbose asks for the reply of a
+// reviewed send, which carries the relay warning. A send without a review also logs its warning, since the caller
+// may not have asked for it.
 func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint32, minconf int32,
-	feeRate btcutil.Amount, approval *btcjson.PaymentReview) (any, error) {
+	feeRate btcutil.Amount, approval *btcjson.PaymentReview, verbose bool) (any, error) {
 
 	outputs, err := makeOutputs(amounts, w.ChainParams())
 	if err != nil {
@@ -991,7 +993,10 @@ func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint
 
 	txHashStr := tx.TxHash().String()
 	log.Infof("Recorded pending transaction %v", txHashStr)
-	if review != nil {
+	if review == nil && warning != "" {
+		log.Warnf("Recorded pending transaction %v from a legacy send with warning: %s", txHashStr, warning)
+	}
+	if verbose {
 		return &btcjson.ReviewedSendResult{TxID: txHashStr, Warning: warning}, nil
 	}
 	return txHashStr, nil
@@ -1061,7 +1066,7 @@ func sendFrom(icmd any, w *wallet.Wallet) (any, error) {
 		cmd.ToAddress: amt,
 	}
 
-	return sendPairs(w, pairs, account, minConf, feeRate, nil)
+	return sendPairs(w, pairs, account, minConf, feeRate, nil, *cmd.Verbose)
 }
 
 // sendMany handles a sendmany RPC request by creating a new transaction
@@ -1106,7 +1111,7 @@ func sendMany(icmd any, w *wallet.Wallet) (any, error) {
 		return nil, err
 	}
 
-	return sendPairs(w, pairs, account, minConf, feeRate, nil)
+	return sendPairs(w, pairs, account, minConf, feeRate, nil, *cmd.Verbose)
 }
 
 // sendToAddress handles a sendtoaddress RPC request by creating a new
@@ -1147,7 +1152,7 @@ func sendToAddress(icmd any, w *wallet.Wallet) (any, error) {
 	}
 
 	// sendtoaddress always spends from the default account, this matches bitcoind
-	return sendPairs(w, pairs, waddrmgr.DefaultAccountNum, 1, feeRate, nil)
+	return sendPairs(w, pairs, waddrmgr.DefaultAccountNum, 1, feeRate, nil, *cmd.Verbose)
 }
 
 // signMessage signs the given message with the private key for the given

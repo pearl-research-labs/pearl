@@ -593,6 +593,7 @@ type SendFromCmd struct {
 	MinConf      *int    `jsonrpcdefault:"1"`
 	Comment      *string
 	CommentTo    *string
+	Verbose      *bool `jsonrpcdefault:"false"` // Answer the txid and any relay warning as an object
 }
 
 // NewSendFromCmd returns a new instance which can be used to issue a sendfrom
@@ -655,6 +656,7 @@ type SendManyCmd struct {
 	FeeRatePerKb float64            // Required: fee rate in PRL/KB
 	MinConf      *int               `jsonrpcdefault:"1"`
 	Comment      *string
+	Verbose      *bool `jsonrpcdefault:"false"` // Answer the txid and any relay warning as an object
 }
 
 // NewSendManyCmd returns a new instance which can be used to issue a sendmany
@@ -679,6 +681,7 @@ type SendToAddressCmd struct {
 	FeeRatePerKb float64 // Required: fee rate in PRL/KB
 	Comment      *string
 	CommentTo    *string
+	Verbose      *bool `jsonrpcdefault:"false"` // Answer the txid and any relay warning as an object
 }
 
 // NewSendToAddressCmd returns a new instance which can be used to issue a

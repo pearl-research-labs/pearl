@@ -1129,6 +1129,7 @@ func TestWalletSvrCmds(t *testing.T) {
 				MinConf:      btcjson.Int(1),
 				Comment:      nil,
 				CommentTo:    nil,
+				Verbose:      btcjson.Bool(false),
 			},
 		},
 		{
@@ -1148,6 +1149,7 @@ func TestWalletSvrCmds(t *testing.T) {
 				MinConf:      btcjson.Int(6),
 				Comment:      nil,
 				CommentTo:    nil,
+				Verbose:      btcjson.Bool(false),
 			},
 		},
 		{
@@ -1168,6 +1170,7 @@ func TestWalletSvrCmds(t *testing.T) {
 				MinConf:      btcjson.Int(6),
 				Comment:      btcjson.String("comment"),
 				CommentTo:    nil,
+				Verbose:      btcjson.Bool(false),
 			},
 		},
 		{
@@ -1188,6 +1191,7 @@ func TestWalletSvrCmds(t *testing.T) {
 				MinConf:      btcjson.Int(6),
 				Comment:      btcjson.String("comment"),
 				CommentTo:    btcjson.String("commentto"),
+				Verbose:      btcjson.Bool(false),
 			},
 		},
 		{
@@ -1206,6 +1210,7 @@ func TestWalletSvrCmds(t *testing.T) {
 				FeeRatePerKb: 0.00001,
 				MinConf:      btcjson.Int(1),
 				Comment:      nil,
+				Verbose:      btcjson.Bool(false),
 			},
 		},
 		{
@@ -1224,6 +1229,7 @@ func TestWalletSvrCmds(t *testing.T) {
 				FeeRatePerKb: 0.00001,
 				MinConf:      btcjson.Int(6),
 				Comment:      nil,
+				Verbose:      btcjson.Bool(false),
 			},
 		},
 		{
@@ -1242,6 +1248,7 @@ func TestWalletSvrCmds(t *testing.T) {
 				FeeRatePerKb: 0.00001,
 				MinConf:      btcjson.Int(6),
 				Comment:      btcjson.String("comment"),
+				Verbose:      btcjson.Bool(false),
 			},
 		},
 		{
@@ -1259,6 +1266,7 @@ func TestWalletSvrCmds(t *testing.T) {
 				FeeRatePerKb: 0.00001,
 				Comment:      nil,
 				CommentTo:    nil,
+				Verbose:      btcjson.Bool(false),
 			},
 		},
 		{
@@ -1277,6 +1285,68 @@ func TestWalletSvrCmds(t *testing.T) {
 				FeeRatePerKb: 0.00001,
 				Comment:      btcjson.String("comment"),
 				CommentTo:    btcjson.String("commentto"),
+				Verbose:      btcjson.Bool(false),
+			},
+		},
+		{
+			name: "sendfrom verbose",
+			newCmd: func() (interface{}, error) {
+				return btcjson.NewCmd("sendfrom", "from", "1Address", 0.5, 0.00001, (*int)(nil), (*string)(nil),
+					(*string)(nil), true)
+			},
+			staticCmd: func() interface{} {
+				cmd := btcjson.NewSendFromCmd("from", "1Address", 0.5, 0.00001, nil, nil, nil)
+				cmd.Verbose = btcjson.Bool(true)
+				return cmd
+			},
+			marshalled: `{"jsonrpc":"1.0","method":"sendfrom",` +
+				`"params":["from","1Address",0.5,0.00001,null,null,null,true],"id":1}`,
+			unmarshalled: &btcjson.SendFromCmd{
+				FromAccount:  "from",
+				ToAddress:    "1Address",
+				Amount:       0.5,
+				FeeRatePerKb: 0.00001,
+				Verbose:      btcjson.Bool(true),
+			},
+		},
+		{
+			name: "sendmany verbose",
+			newCmd: func() (interface{}, error) {
+				return btcjson.NewCmd("sendmany", "from", `{"1Address":0.5}`, 0.00001, 6, (*string)(nil), true)
+			},
+			staticCmd: func() interface{} {
+				amounts := map[string]float64{"1Address": 0.5}
+				cmd := btcjson.NewSendManyCmd("from", amounts, 0.00001, btcjson.Int(6), nil)
+				cmd.Verbose = btcjson.Bool(true)
+				return cmd
+			},
+			marshalled: `{"jsonrpc":"1.0","method":"sendmany",` +
+				`"params":["from",{"1Address":0.5},0.00001,6,null,true],"id":1}`,
+			unmarshalled: &btcjson.SendManyCmd{
+				FromAccount:  "from",
+				Amounts:      map[string]float64{"1Address": 0.5},
+				FeeRatePerKb: 0.00001,
+				MinConf:      btcjson.Int(6),
+				Verbose:      btcjson.Bool(true),
+			},
+		},
+		{
+			name: "sendtoaddress verbose",
+			newCmd: func() (interface{}, error) {
+				return btcjson.NewCmd("sendtoaddress", "1Address", 0.5, 0.00001, (*string)(nil), (*string)(nil), false)
+			},
+			staticCmd: func() interface{} {
+				cmd := btcjson.NewSendToAddressCmd("1Address", 0.5, 0.00001, nil, nil)
+				cmd.Verbose = btcjson.Bool(false)
+				return cmd
+			},
+			marshalled: `{"jsonrpc":"1.0","method":"sendtoaddress",` +
+				`"params":["1Address",0.5,0.00001,null,null,false],"id":1}`,
+			unmarshalled: &btcjson.SendToAddressCmd{
+				Address:      "1Address",
+				Amount:       0.5,
+				FeeRatePerKb: 0.00001,
+				Verbose:      btcjson.Bool(false),
 			},
 		},
 		{

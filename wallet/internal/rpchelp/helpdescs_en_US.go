@@ -247,7 +247,12 @@ var helpDescs = map[string]string{
 	"sendfrom-minconf":      "Minimum number of block confirmations required before a transaction output is eligible to be spent",
 	"sendfrom-comment":      "Unused",
 	"sendfrom-commentto":    "Unused",
-	"sendfrom--result0":     "The transaction hash of the sent transaction",
+	"sendfrom-verbose": "Answer an object with the transaction ID and any relay warning instead of the " +
+		"transaction ID alone",
+	"sendfrom--condition0": "verbose=false",
+	"sendfrom--condition1": "verbose=true",
+	"sendfrom--result0": "The transaction hash of the recorded transaction. It does not tell whether a peer " +
+		"took the payment: use verbose to see the relay warning",
 
 	"getpaymentquote--synopsis": "Calculate an unsigned payment without reserving coins or " +
 		"unlocking the wallet. All amounts are in grains.",
@@ -311,7 +316,12 @@ var helpDescs = map[string]string{
 	"sendmany-feerateperkb":   "Fee rate in PRL per 1,000 virtual bytes (minimum 0.00001)",
 	"sendmany-minconf":        "Minimum number of block confirmations required before a transaction output is eligible to be spent",
 	"sendmany-comment":        "Unused",
-	"sendmany--result0":       "The transaction hash of the sent transaction",
+	"sendmany-verbose": "Answer an object with the transaction ID and any relay warning instead of the " +
+		"transaction ID alone",
+	"sendmany--condition0": "verbose=false",
+	"sendmany--condition1": "verbose=true",
+	"sendmany--result0": "The transaction hash of the recorded transaction. It does not tell whether a peer " +
+		"took the payment: use verbose to see the relay warning",
 
 	// SendToAddressCmd help.
 	"sendtoaddress--synopsis": "Authors, signs, and sends a transaction that outputs some amount to a payment address.\n" +
@@ -322,7 +332,12 @@ var helpDescs = map[string]string{
 	"sendtoaddress-feerateperkb": "Fee rate in PRL per 1,000 virtual bytes (minimum 0.00001)",
 	"sendtoaddress-comment":      "Unused",
 	"sendtoaddress-commentto":    "Unused",
-	"sendtoaddress--result0":     "The transaction hash of the sent transaction",
+	"sendtoaddress-verbose": "Answer an object with the transaction ID and any relay warning instead of the " +
+		"transaction ID alone",
+	"sendtoaddress--condition0": "verbose=false",
+	"sendtoaddress--condition1": "verbose=true",
+	"sendtoaddress--result0": "The transaction hash of the recorded transaction. It does not tell whether a peer " +
+		"took the payment: use verbose to see the relay warning",
 
 	// SignMessageCmd help.
 	"signmessage--synopsis": "Signs a message for a Taproot address using the Oyster message format.",
