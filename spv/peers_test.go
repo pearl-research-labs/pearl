@@ -223,3 +223,31 @@ func TestOfflineSeedRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestConfiguredPeerRetriesServiceMismatch(t *testing.T) {
+	const addr = "127.0.0.1:44108"
+	path := filepath.Join(t.TempDir(), "neutrino.db")
+	db, err := walletdb.Create("bdb", path, true, time.Second, false)
+	require.NoError(t, err)
+	store, err := banman.NewStore(db)
+	require.NoError(t, err)
+	network, err := banman.ParseIPNet(addr, nil)
+	require.NoError(t, err)
+	require.NoError(t, store.BanIPNet(network, banman.NoCompactFilters, time.Hour))
+	require.NoError(t, db.Close())
+	db, err = walletdb.Open("bdb", path, true, time.Second, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	s, err := NewChainService(Config{DataDir: filepath.Dir(path), Database: db, ChainParams: chaincfg.MainNetParams,
+		ConnectPeers: []string{addr}, Dialer: func(net.Addr) (net.Conn, error) { return nil, errors.New("offline") }})
+	require.NoError(t, err)
+	require.False(t, s.banned(addr, true))
+	require.True(t, s.IsBanned(addr))
+	require.NoError(t, s.banStore.BanIPNet(network, banman.InvalidFilterHeader, time.Hour))
+	require.True(t, s.banned(addr, true))
+	require.NoError(t, s.Start(t.Context()))
+	t.Cleanup(func() { require.NoError(t, s.Stop()) })
+	tip, err := s.BlockHeaderTip()
+	require.NoError(t, err)
+	require.Contains(t, s.PeerStatus(tip).BanReason, banman.InvalidFilterHeader.String())
+}

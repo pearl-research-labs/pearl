@@ -42,6 +42,8 @@ func backendSyncReason(p *chain.SyncProgress) string {
 	switch {
 	case p.Incompatible:
 		return "peer must serve full blocks, witness data and compact filters"
+	case p.Connections == 0 && p.BanReason != "":
+		return p.BanReason
 	case p.Connections == 0:
 		return "no connected peers"
 	case !p.Current || p.HeaderHeight != p.FilterHeaderHeight:

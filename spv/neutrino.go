@@ -257,7 +257,7 @@ func (sp *ServerPeer) OnVersion(_ *peer.Peer, msg *wire.MsgVersion) *wire.MsgRej
 		return nil
 	}
 
-	if sp.server.exclusive {
+	if sp.persistent || sp.server.exclusive {
 		sp.server.incompatible.Store(true)
 		log.Warnf("Configured peer %v lacks full blocks, witness or compact filters", sp.Addr())
 	} else if missing&(wire.SFNodeCF|wire.SFNodeWitness) != 0 {
@@ -674,6 +674,7 @@ type ChainService struct { // nolint:maligned
 	nameResolver   func(string) ([]net.IP, error)
 	exclusive      bool
 	incompatible   atomic.Bool
+	lastBan        atomic.Pointer[banman.Status]
 	permanentPeers []peerEndpoint
 
 	broadcastTimeout time.Duration
@@ -1095,6 +1096,12 @@ func (s *ChainService) UnbanPeer(addr string, parmanent bool) error {
 
 // IsBanned returns true if the peer is banned, and false otherwise.
 func (s *ChainService) IsBanned(addr string) bool {
+	return s.banned(addr, false)
+}
+
+// A configured node may have enabled missing services since the last
+// handshake. Recheck its live services without lifting bans on public peers.
+func (s *ChainService) banned(addr string, configured bool) bool {
 	ipNet, err := banman.ParseIPNet(addr, nil)
 	if err != nil {
 		log.Errorf("Unable to parse IP network for peer %v: %v", addr,
@@ -1108,13 +1115,15 @@ func (s *ChainService) IsBanned(addr string) bool {
 		return false
 	}
 
-	// Log how much time left the peer will remain banned for, if any.
-	if time.Now().Before(banStatus.Expiration) {
-		log.Debugf("Peer %v is banned for another %v", addr,
-			time.Until(banStatus.Expiration))
+	if !banStatus.Banned || (configured && banStatus.Reason == banman.NoCompactFilters) {
+		return false
 	}
-
-	return banStatus.Banned
+	previous := s.lastBan.Swap(&banStatus)
+	if previous == nil || *previous != banStatus {
+		log.Infof("Skipping banned peer %v (%s, %v remaining)", addr, banStatus.Reason,
+			time.Until(banStatus.Expiration).Round(time.Second))
+	}
+	return true
 }
 
 // AddPeer adds a new peer that has already been connected to the server.
@@ -1318,7 +1327,7 @@ func (s *ChainService) handleAddPeerMsg(state *peerState, sp *ServerPeer) bool {
 	}
 
 	// Disconnect banned peers.
-	if s.IsBanned(sp.Addr()) {
+	if s.banned(sp.Addr(), sp.persistent) {
 		sp.Disconnect()
 		return false
 	}
@@ -1350,6 +1359,8 @@ func (s *ChainService) handleAddPeerMsg(state *peerState, sp *ServerPeer) bool {
 	} else {
 		state.outboundPeers[sp.ID()] = sp
 	}
+
+	s.lastBan.Store(nil)
 
 	// Close firstPeerConnect channel so blockManager will be notified.
 	if s.firstPeerConnect != nil {
@@ -1550,7 +1561,7 @@ func (s *ChainService) outboundPeerConnected(c *connmgr.ConnReq, conn net.Conn) 
 	if _, configured := c.Addr.(peerEndpoint); configured {
 		peerAddr = conn.RemoteAddr().String()
 	}
-	if s.IsBanned(peerAddr) {
+	if s.banned(peerAddr, c.Permanent) {
 		disconnect()
 		return
 	}
@@ -1792,6 +1803,7 @@ type PeerStatus struct {
 	Exclusive                           bool
 	Connections, RelayPeers, BestHeight int32
 	Incompatible, HeaderReply           bool
+	BanReason                           string
 }
 
 func (s *ChainService) PeerStatus(tip headerfs.BlockStamp) PeerStatus {
@@ -1818,6 +1830,12 @@ func (s *ChainService) PeerStatus(tip headerfs.BlockStamp) PeerStatus {
 	if status.HeaderReply {
 		status.BestHeight = max(status.BestHeight, tip.Height)
 	}
-	status.Incompatible = status.Connections == 0 && s.incompatible.Load()
+	if status.Connections == 0 {
+		status.Incompatible = s.incompatible.Load()
+		if ban := s.lastBan.Load(); ban != nil && time.Now().Before(ban.Expiration) {
+			status.BanReason = fmt.Sprintf("no connected peers, last peer skipped: %s (ban expires %s)",
+				ban.Reason, ban.Expiration.UTC().Format(time.RFC3339))
+		}
+	}
 	return status
 }

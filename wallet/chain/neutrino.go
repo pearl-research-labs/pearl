@@ -184,6 +184,7 @@ func (s *NeutrinoClient) SyncProgress() (*SyncProgress, error) {
 		Connections:        peers.Connections,
 		RelayPeers:         peers.RelayPeers,
 		Incompatible:       peers.Incompatible,
+		BanReason:          peers.BanReason,
 		Exclusive:          peers.Exclusive,
 	}
 	// A matching version height can be advertised by a peer still catching up.

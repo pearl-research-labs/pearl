@@ -220,3 +220,15 @@ func TestBanStoreUnban(t *testing.T) {
 	requireNotBanned(t, banStore, ipNet1)
 	requireBanned(t, banStore, ipNet2, banman.InvalidBlock, start.Add(time.Hour))
 }
+
+func TestVerifierUpgrade(t *testing.T) {
+	store := createTestBanStore(t, &testClock{t: start})
+	addr := parseIPNet(t, "127.0.0.1:44108")
+	// The pre-upgrade release persisted invalid block verdicts as 5.
+	require.NoError(t, store.BanIPNet(addr, banman.Reason(5), time.Hour))
+	requireNotBanned(t, store, addr)
+	for _, reason := range []banman.Reason{banman.InvalidBlock, banman.InvalidFilterHeader, banman.NoCompactFilters} {
+		require.NoError(t, store.BanIPNet(addr, reason, time.Hour))
+		requireBanned(t, store, addr, reason, start.Add(time.Hour))
+	}
+}

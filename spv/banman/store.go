@@ -212,9 +212,12 @@ func (s *banStore) Status(ipNet *net.IPNet) (Status, error) {
 
 		status := fetchStatus(banIndex, reasonIndex, k)
 
-		// If the IP network's ban duration has expired, we can remove
-		// its entry from the store.
-		if !s.now().Before(status.Expiration) {
+		if !status.Banned {
+			return nil
+		}
+		// Retire only obsolete block verdicts. Service and filter bans
+		// remain valid across verifier upgrades.
+		if status.Reason == invalidBlockBeforeFP8Update || !s.now().Before(status.Expiration) {
 			return removeBannedIPNet(banIndex, reasonIndex, k)
 		}
 

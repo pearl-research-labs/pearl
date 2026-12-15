@@ -18,6 +18,7 @@ type SyncProgress struct {
 	Connections        int32
 	RelayPeers         int32
 	Incompatible       bool
+	BanReason          string
 	Current            bool
 	TipHash            chainhash.Hash
 }

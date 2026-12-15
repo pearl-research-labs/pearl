@@ -20,8 +20,10 @@ const (
 	// invalid filter header checkpoint.
 	InvalidFilterHeaderCheckpoint Reason = 4
 
-	// InvalidBlock signals that a peer served us a bad block.
-	InvalidBlock Reason = 5
+	// A pre-upgrade verifier could reject valid FP8 blocks. Never reuse
+	// its persisted verdict for a block checked under the updated rules.
+	invalidBlockBeforeFP8Update Reason = 5
+	InvalidBlock                Reason = 6
 )
 
 // String returns a human-readable description for the reason a peer was banned.
