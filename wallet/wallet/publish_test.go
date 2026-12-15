@@ -342,16 +342,9 @@ func TestSPVSendRetainsPayment(t *testing.T) {
 	}
 }
 
-func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
-	w := testWallet(t)
-	funding := fundWallet(t, w, 100_000)
-	rejection := spvInvalid(t)
-	w.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
-		return rejection
-	}}
-	sent := sendTo(t, w, 50_000, 1)
-
-	// Reopen a committed database snapshot with fresh wallet and store objects.
+// reopenSnapshot discards all in-memory state, including the address and signing caches.
+func reopenSnapshot(t *testing.T, w *Wallet) *Wallet {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "wallet.db")
 	file, err := os.Create(path)
 	require.NoError(t, err)
@@ -363,10 +356,23 @@ func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
 	reopened, err := Open(db, []byte("hello"), w.chainParams)
 	require.NoError(t, err)
 	t.Cleanup(reopened.Manager.Close)
+	return reopened
+}
+
+func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
+	w := testWallet(t)
+	funding := fundWallet(t, w, 100_000)
+	rejection := spvInvalid(t)
+	w.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
+		return rejection
+	}}
+	sent := sendTo(t, w, 50_000, 1)
+
+	reopened := reopenSnapshot(t, w)
 	reopened.chainClient = &scriptedChainClient{send: func(*wire.MsgTx) error {
 		return chain.ErrTxNotRelayed
 	}}
-	_, err = reopened.RebroadcastTransaction(sent.TxHash())
+	_, err := reopened.RebroadcastTransaction(sent.TxHash())
 	require.ErrorIs(t, err, chain.ErrTxNotRelayed)
 	unmined, unspent := walletTxState(t, reopened)
 	require.Len(t, unmined, 1)

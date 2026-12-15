@@ -567,6 +567,19 @@ func TestLiveRecoveryWindow(t *testing.T) {
 	require.Equal(t, b.Height, txDetails(t, w.Wallet, second.Hash).Block.Height)
 	require.Empty(t, c.rescans)
 	require.Empty(t, c.sent)
+
+	// A fresh process must be able to sign with both discovered keys.
+	reopened := reopenSnapshot(t, w.Wallet)
+	require.NoError(t, reopened.Unlock([]byte("world"), 0))
+	spend, err := reopened.createTx(externalTaprootOutput(t, 250_000), 1)
+	require.NoError(t, err)
+	var spent []wire.OutPoint
+	for _, input := range spend.Tx.TxIn {
+		require.NotEmpty(t, input.DecodeWitness())
+		spent = append(spent, input.PreviousOutPoint)
+	}
+	require.Contains(t, spent, wire.OutPoint{Hash: payment.TxHash()})
+	require.Contains(t, spent, wire.OutPoint{Hash: later.TxHash()})
 }
 
 // TestSyncRetriesAfterRescanError checks that the notification loop retries a sync whose rescan request failed, with
