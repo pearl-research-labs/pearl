@@ -292,9 +292,6 @@ func TestV115ConfirmationCountsOutOfRange(t *testing.T) {
 	}
 	sendError := func(method string, minConf int64) *btcjson.RPCError {
 		params := []any{"second", map[string]float64{secondAddr: 0.5}, feeRate, minConf}
-		if method == "sendfrom" {
-			params = []any{"second", secondAddr, 0.5, feeRate, minConf}
-		}
 		resp, rpcErr := callHandler(t, w, method, params...)
 		require.Nil(t, resp, "%s minconf %d", method, minConf)
 		require.NotNil(t, rpcErr, "%s minconf %d", method, minConf)
@@ -311,7 +308,7 @@ func TestV115ConfirmationCountsOutOfRange(t *testing.T) {
 	accounts := answer("listaccounts")
 	require.Equal(t, `{"default":48440.57698065,"renamed":0.9999845,"second":1.9999787}`, accounts)
 	sendWithOne := map[string]*btcjson.RPCError{
-		"sendmany": sendError("sendmany", 1), "sendfrom": sendError("sendfrom", 1),
+		"sendmany": sendError("sendmany", 1),
 	}
 	for method, rpcErr := range sendWithOne {
 		require.NotEqual(t, needPositive, rpcErr, method)

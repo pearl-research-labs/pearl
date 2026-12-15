@@ -794,7 +794,7 @@ func (c *Client) handleSendPostMessage(ctx context.Context, jReq *jsonRequest) {
 	// A transport failure can follow a successful wallet commit. Never
 	// apply the client's read retry policy to a payment or manual action.
 	switch jReq.method {
-	case "sendfrom", "sendmany", "sendpayment", "sendtoaddress", "rebroadcasttransaction", "removetransaction":
+	case "sendmany", "sendpayment", "rebroadcasttransaction", "removetransaction":
 		tries = 1
 	default:
 		if tries < 1 {

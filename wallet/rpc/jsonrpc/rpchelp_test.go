@@ -109,7 +109,7 @@ func TestHelpOnEveryBackend(t *testing.T) {
 		{"empty command", []any{""}, usages, nil},
 		{"help", []any{"help"}, texts["help"], nil},
 		{"getinfo", []any{"getinfo"}, texts["getinfo"], nil},
-		{"sendfrom", []any{"sendfrom"}, texts["sendfrom"], nil},
+		{"sendmany", []any{"sendmany"}, texts["sendmany"], nil},
 		{"listsinceblock", []any{"listsinceblock"}, texts["listsinceblock"], nil},
 		{"walletpassphrase", []any{"walletpassphrase"}, texts["walletpassphrase"], nil},
 		{"pearld method", []any{"getblock"}, nil, noHelpFor("getblock")},

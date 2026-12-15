@@ -103,20 +103,13 @@ func pendingTxIDs(t *testing.T, w *wallet.Wallet) map[string]bool {
 	return pending
 }
 
-// TestLegacySendRelayWarning checks that sendtoaddress, sendmany and sendfrom record and announce a payment once
-// whatever the peers answer, answer the txid string unless verbose asks for the object sendpayment answers, and log
-// any relay warning with the txid whether or not the caller asked for it.
+// TestLegacySendRelayWarning checks that sendmany records and announces a payment once whatever the peers answer,
+// answers the txid string unless verbose asks for the object sendpayment answers, and logs any relay warning with the
+// txid whether or not the caller asked for it.
 func TestLegacySendRelayWarning(t *testing.T) {
-	// Each method's required parameters, and how many optional parameters come before verbose.
-	methods := []struct {
-		method     string
-		params     []any
-		skipBefore int
-	}{
-		{"sendtoaddress", []any{v115SecondAddr, 1.5, 0.0001}, 2},
-		{"sendmany", []any{"default", map[string]float64{v115SecondAddr: 1.5}, 0.0001}, 2},
-		{"sendfrom", []any{"default", v115SecondAddr, 1.5, 0.0001}, 3},
-	}
+	// The required parameters, then the two optional parameters (minconf and comment) that come before verbose.
+	required := []any{"default", map[string]float64{v115SecondAddr: 1.5}, 0.0001}
+	const skipBefore = 2
 	relays := []struct {
 		name    string
 		reply   error
@@ -143,59 +136,57 @@ func TestLegacySendRelayWarning(t *testing.T) {
 		{name: "verbose", verbose: true, object: true},
 	}
 
-	for _, m := range methods {
-		for _, relay := range relays {
-			for _, mode := range modes {
-				t.Run(m.method+"/"+relay.name+"/"+mode.name, func(t *testing.T) {
-					w := openV115Wallet(t)
-					service := &sendingChainService{reply: relay.reply}
-					w.Synchronize(sendingClient{&chain.NeutrinoClient{CS: service}})
-					w.SetChainSynced(true)
-					require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
-					before := pendingTxIDs(t, w)
+	for _, relay := range relays {
+		for _, mode := range modes {
+			t.Run(relay.name+"/"+mode.name, func(t *testing.T) {
+				w := openV115Wallet(t)
+				service := &sendingChainService{reply: relay.reply}
+				w.Synchronize(sendingClient{&chain.NeutrinoClient{CS: service}})
+				w.SetChainSynced(true)
+				require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
+				before := pendingTxIDs(t, w)
 
-					params := append([]any{}, m.params...)
-					if !mode.omit {
-						for range m.skipBefore {
-							params = append(params, nil)
-						}
-						params = append(params, mode.verbose)
+				params := append([]any{}, required...)
+				if !mode.omit {
+					for range skipBefore {
+						params = append(params, nil)
 					}
-					logged := captureWarnings(t)
-					resp, rpcErr := callHandler(t, w, m.method, params...)
-					require.Nil(t, rpcErr, "a relay outcome must never be an error")
+					params = append(params, mode.verbose)
+				}
+				logged := captureWarnings(t)
+				resp, rpcErr := callHandler(t, w, "sendmany", params...)
+				require.Nil(t, rpcErr, "a relay outcome must never be an error")
 
-					// The payment was announced once and recorded once.
-					require.Len(t, service.sent, 1)
-					txid := service.sent[0].String()
-					after := pendingTxIDs(t, w)
-					for id := range before {
-						delete(after, id)
-					}
-					require.Equal(t, map[string]bool{txid: true}, after)
+				// The payment was announced once and recorded once.
+				require.Len(t, service.sent, 1)
+				txid := service.sent[0].String()
+				after := pendingTxIDs(t, w)
+				for id := range before {
+					delete(after, id)
+				}
+				require.Equal(t, map[string]bool{txid: true}, after)
 
-					if mode.object {
-						result, ok := resp.(*btcjson.ReviewedSendResult)
-						require.True(t, ok, "%s answers %T", m.method, resp)
-						assert.Equal(t, txid, result.TxID)
-						if relay.warning == "" {
-							assert.Empty(t, result.Warning)
-						} else {
-							assert.True(t, strings.HasPrefix(result.Warning, relay.warning), result.Warning)
-						}
-					} else {
-						assert.Equal(t, txid, resp)
-					}
-
+				if mode.object {
+					result, ok := resp.(*btcjson.ReviewedSendResult)
+					require.True(t, ok, "sendmany answers %T", resp)
+					assert.Equal(t, txid, result.TxID)
 					if relay.warning == "" {
-						assert.NotContains(t, logged.String(), "[WRN]")
-						return
+						assert.Empty(t, result.Warning)
+					} else {
+						assert.True(t, strings.HasPrefix(result.Warning, relay.warning), result.Warning)
 					}
-					line := "Recorded pending transaction " + txid + " from a legacy send with warning: "
-					assert.Contains(t, logged.String(), "[WRN]")
-					assert.Contains(t, logged.String(), line+relay.warning)
-				})
-			}
+				} else {
+					assert.Equal(t, txid, resp)
+				}
+
+				if relay.warning == "" {
+					assert.NotContains(t, logged.String(), "[WRN]")
+					return
+				}
+				line := "Recorded pending transaction " + txid + " from a legacy send with warning: "
+				assert.Contains(t, logged.String(), "[WRN]")
+				assert.Contains(t, logged.String(), line+relay.warning)
+			})
 		}
 	}
 }

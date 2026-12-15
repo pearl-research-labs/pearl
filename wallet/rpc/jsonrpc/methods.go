@@ -66,10 +66,8 @@ var rpcHandlers = map[string]requestHandler{
 	"listtransactions":       listTransactions,
 	"listunspent":            listUnspent,
 	"lockunspent":            lockUnspent,
-	"sendfrom":               sendFrom,
 	"sendmany":               sendMany,
 	"sendpayment":            sendPayment,
-	"sendtoaddress":          sendToAddress,
 	"signmessage":            signMessage,
 	"validateaddress":        validateAddress,
 	"verifymessage":          verifyMessage,
@@ -1021,54 +1019,6 @@ func validateAndConvertFeeRate(rate float64) (btcutil.Amount, error) {
 	return feeRate, nil
 }
 
-// sendFrom handles a sendfrom RPC request by creating a new transaction
-// spending unspent transaction outputs for a wallet to another payment
-// address.  Leftover inputs not sent to the payment address or a fee for
-// the miner are sent back to a new address in the wallet.  Upon success,
-// the TxID for the created transaction is returned.
-func sendFrom(icmd any, w *wallet.Wallet) (any, error) {
-	cmd := icmd.(*btcjson.SendFromCmd)
-
-	// Transaction comments are not yet supported.  Error instead of
-	// pretending to save them.
-	if !isNilOrEmpty(cmd.Comment) || !isNilOrEmpty(cmd.CommentTo) {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCUnimplemented,
-			Message: "Transaction comments are not yet supported",
-		}
-	}
-
-	account, err := w.AccountNumber(cmd.FromAccount)
-	if err != nil {
-		return nil, err
-	}
-
-	// Check that signed integer parameters are positive.
-	if cmd.Amount < 0 {
-		return nil, ErrNeedPositiveAmount
-	}
-	minConf := confirmations(*cmd.MinConf)
-	if minConf < 0 {
-		return nil, ErrNeedPositiveMinconf
-	}
-	amt, err := btcutil.NewAmount(cmd.Amount)
-	if err != nil {
-		return nil, err
-	}
-
-	feeRate, err := validateAndConvertFeeRate(cmd.FeeRatePerKb)
-	if err != nil {
-		return nil, err
-	}
-
-	// Create map of address and amount pairs.
-	pairs := map[string]btcutil.Amount{
-		cmd.ToAddress: amt,
-	}
-
-	return sendPairs(w, pairs, account, minConf, feeRate, nil, *cmd.Verbose)
-}
-
 // sendMany handles a sendmany RPC request by creating a new transaction
 // spending unspent transaction outputs for a wallet to any number of
 // payment addresses.  Leftover inputs not sent to the payment address
@@ -1112,47 +1062,6 @@ func sendMany(icmd any, w *wallet.Wallet) (any, error) {
 	}
 
 	return sendPairs(w, pairs, account, minConf, feeRate, nil, *cmd.Verbose)
-}
-
-// sendToAddress handles a sendtoaddress RPC request by creating a new
-// transaction spending unspent transaction outputs for a wallet to another
-// payment address.  Leftover inputs not sent to the payment address or a fee
-// for the miner are sent back to a new address in the wallet.  Upon success,
-// the TxID for the created transaction is returned.
-func sendToAddress(icmd any, w *wallet.Wallet) (any, error) {
-	cmd := icmd.(*btcjson.SendToAddressCmd)
-
-	// Transaction comments are not yet supported.  Error instead of
-	// pretending to save them.
-	if !isNilOrEmpty(cmd.Comment) || !isNilOrEmpty(cmd.CommentTo) {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCUnimplemented,
-			Message: "Transaction comments are not yet supported",
-		}
-	}
-
-	amt, err := btcutil.NewAmount(cmd.Amount)
-	if err != nil {
-		return nil, err
-	}
-
-	// Check that signed integer parameters are positive.
-	if amt < 0 {
-		return nil, ErrNeedPositiveAmount
-	}
-
-	feeRate, err := validateAndConvertFeeRate(cmd.FeeRatePerKb)
-	if err != nil {
-		return nil, err
-	}
-
-	// Mock up map of address and amount pairs.
-	pairs := map[string]btcutil.Amount{
-		cmd.Address: amt,
-	}
-
-	// sendtoaddress always spends from the default account, this matches bitcoind
-	return sendPairs(w, pairs, waddrmgr.DefaultAccountNum, 1, feeRate, nil, *cmd.Verbose)
 }
 
 // signMessage signs the given message with the private key for the given

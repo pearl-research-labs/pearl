@@ -584,35 +584,6 @@ func NewMoveCmd(fromAccount, toAccount string, amount float64, minConf *int, com
 	}
 }
 
-// SendFromCmd defines the sendfrom JSON-RPC command.
-type SendFromCmd struct {
-	FromAccount  string
-	ToAddress    string
-	Amount       float64 // In PRL
-	FeeRatePerKb float64 // Required: fee rate in PRL/KB
-	MinConf      *int    `jsonrpcdefault:"1"`
-	Comment      *string
-	CommentTo    *string
-	Verbose      *bool `jsonrpcdefault:"false"` // Answer the txid and any relay warning as an object
-}
-
-// NewSendFromCmd returns a new instance which can be used to issue a sendfrom
-// JSON-RPC command.
-//
-// The parameters which are pointers indicate they are optional.  Passing nil
-// for optional parameters will use the default value.
-func NewSendFromCmd(fromAccount, toAddress string, amount, feeRatePerKb float64, minConf *int, comment, commentTo *string) *SendFromCmd {
-	return &SendFromCmd{
-		FromAccount:  fromAccount,
-		ToAddress:    toAddress,
-		Amount:       amount,
-		FeeRatePerKb: feeRatePerKb,
-		MinConf:      minConf,
-		Comment:      comment,
-		CommentTo:    commentTo,
-	}
-}
-
 // GetPaymentQuoteCmd uses grains and grains per 1,000 virtual bytes.
 type GetPaymentQuoteCmd struct {
 	Account string
@@ -671,31 +642,6 @@ func NewSendManyCmd(fromAccount string, amounts map[string]float64, feeRatePerKb
 		FeeRatePerKb: feeRatePerKb,
 		MinConf:      minConf,
 		Comment:      comment,
-	}
-}
-
-// SendToAddressCmd defines the sendtoaddress JSON-RPC command.
-type SendToAddressCmd struct {
-	Address      string
-	Amount       float64
-	FeeRatePerKb float64 // Required: fee rate in PRL/KB
-	Comment      *string
-	CommentTo    *string
-	Verbose      *bool `jsonrpcdefault:"false"` // Answer the txid and any relay warning as an object
-}
-
-// NewSendToAddressCmd returns a new instance which can be used to issue a
-// sendtoaddress JSON-RPC command.
-//
-// The parameters which are pointers indicate they are optional.  Passing nil
-// for optional parameters will use the default value.
-func NewSendToAddressCmd(address string, amount, feeRatePerKb float64, comment, commentTo *string) *SendToAddressCmd {
-	return &SendToAddressCmd{
-		Address:      address,
-		Amount:       amount,
-		FeeRatePerKb: feeRatePerKb,
-		Comment:      comment,
-		CommentTo:    commentTo,
 	}
 }
 
@@ -1230,12 +1176,10 @@ func init() {
 	MustRegisterCmd("loadwallet", (*LoadWalletCmd)(nil), flags)
 	MustRegisterCmd("lockunspent", (*LockUnspentCmd)(nil), flags)
 	MustRegisterCmd("move", (*MoveCmd)(nil), flags)
-	MustRegisterCmd("sendfrom", (*SendFromCmd)(nil), flags)
 	MustRegisterCmd("getpaymentquote", (*GetPaymentQuoteCmd)(nil), flags)
 	MustRegisterCmd("getbalancesnapshot", (*GetBalanceSnapshotCmd)(nil), flags)
 	MustRegisterCmd("sendpayment", (*SendPaymentCmd)(nil), flags)
 	MustRegisterCmd("sendmany", (*SendManyCmd)(nil), flags)
-	MustRegisterCmd("sendtoaddress", (*SendToAddressCmd)(nil), flags)
 	MustRegisterCmd("setaccount", (*SetAccountCmd)(nil), flags)
 	MustRegisterCmd("settxfee", (*SetTxFeeCmd)(nil), flags)
 	MustRegisterCmd("signmessage", (*SignMessageCmd)(nil), flags)

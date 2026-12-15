@@ -1113,88 +1113,6 @@ func TestWalletSvrCmds(t *testing.T) {
 			},
 		},
 		{
-			name: "sendfrom",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("sendfrom", "from", "1Address", 0.5, 0.00001)
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewSendFromCmd("from", "1Address", 0.5, 0.00001, nil, nil, nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"sendfrom","params":["from","1Address",0.5,0.00001],"id":1}`,
-			unmarshalled: &btcjson.SendFromCmd{
-				FromAccount:  "from",
-				ToAddress:    "1Address",
-				Amount:       0.5,
-				FeeRatePerKb: 0.00001,
-				MinConf:      btcjson.Int(1),
-				Comment:      nil,
-				CommentTo:    nil,
-				Verbose:      btcjson.Bool(false),
-			},
-		},
-		{
-			name: "sendfrom optional1",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("sendfrom", "from", "1Address", 0.5, 0.00001, 6)
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewSendFromCmd("from", "1Address", 0.5, 0.00001, btcjson.Int(6), nil, nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"sendfrom","params":["from","1Address",0.5,0.00001,6],"id":1}`,
-			unmarshalled: &btcjson.SendFromCmd{
-				FromAccount:  "from",
-				ToAddress:    "1Address",
-				Amount:       0.5,
-				FeeRatePerKb: 0.00001,
-				MinConf:      btcjson.Int(6),
-				Comment:      nil,
-				CommentTo:    nil,
-				Verbose:      btcjson.Bool(false),
-			},
-		},
-		{
-			name: "sendfrom optional2",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("sendfrom", "from", "1Address", 0.5, 0.00001, 6, "comment")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewSendFromCmd("from", "1Address", 0.5, 0.00001, btcjson.Int(6),
-					btcjson.String("comment"), nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"sendfrom","params":["from","1Address",0.5,0.00001,6,"comment"],"id":1}`,
-			unmarshalled: &btcjson.SendFromCmd{
-				FromAccount:  "from",
-				ToAddress:    "1Address",
-				Amount:       0.5,
-				FeeRatePerKb: 0.00001,
-				MinConf:      btcjson.Int(6),
-				Comment:      btcjson.String("comment"),
-				CommentTo:    nil,
-				Verbose:      btcjson.Bool(false),
-			},
-		},
-		{
-			name: "sendfrom optional3",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("sendfrom", "from", "1Address", 0.5, 0.00001, 6, "comment", "commentto")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewSendFromCmd("from", "1Address", 0.5, 0.00001, btcjson.Int(6),
-					btcjson.String("comment"), btcjson.String("commentto"))
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"sendfrom","params":["from","1Address",0.5,0.00001,6,"comment","commentto"],"id":1}`,
-			unmarshalled: &btcjson.SendFromCmd{
-				FromAccount:  "from",
-				ToAddress:    "1Address",
-				Amount:       0.5,
-				FeeRatePerKb: 0.00001,
-				MinConf:      btcjson.Int(6),
-				Comment:      btcjson.String("comment"),
-				CommentTo:    btcjson.String("commentto"),
-				Verbose:      btcjson.Bool(false),
-			},
-		},
-		{
 			name: "sendmany",
 			newCmd: func() (interface{}, error) {
 				return btcjson.NewCmd("sendmany", "from", `{"1Address":0.5}`, 0.00001)
@@ -1252,64 +1170,6 @@ func TestWalletSvrCmds(t *testing.T) {
 			},
 		},
 		{
-			name: "sendtoaddress",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("sendtoaddress", "1Address", 0.5, 0.00001)
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewSendToAddressCmd("1Address", 0.5, 0.00001, nil, nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"sendtoaddress","params":["1Address",0.5,0.00001],"id":1}`,
-			unmarshalled: &btcjson.SendToAddressCmd{
-				Address:      "1Address",
-				Amount:       0.5,
-				FeeRatePerKb: 0.00001,
-				Comment:      nil,
-				CommentTo:    nil,
-				Verbose:      btcjson.Bool(false),
-			},
-		},
-		{
-			name: "sendtoaddress optional1",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("sendtoaddress", "1Address", 0.5, 0.00001, "comment", "commentto")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewSendToAddressCmd("1Address", 0.5, 0.00001, btcjson.String("comment"),
-					btcjson.String("commentto"))
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"sendtoaddress","params":["1Address",0.5,0.00001,"comment","commentto"],"id":1}`,
-			unmarshalled: &btcjson.SendToAddressCmd{
-				Address:      "1Address",
-				Amount:       0.5,
-				FeeRatePerKb: 0.00001,
-				Comment:      btcjson.String("comment"),
-				CommentTo:    btcjson.String("commentto"),
-				Verbose:      btcjson.Bool(false),
-			},
-		},
-		{
-			name: "sendfrom verbose",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("sendfrom", "from", "1Address", 0.5, 0.00001, (*int)(nil), (*string)(nil),
-					(*string)(nil), true)
-			},
-			staticCmd: func() interface{} {
-				cmd := btcjson.NewSendFromCmd("from", "1Address", 0.5, 0.00001, nil, nil, nil)
-				cmd.Verbose = btcjson.Bool(true)
-				return cmd
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"sendfrom",` +
-				`"params":["from","1Address",0.5,0.00001,null,null,null,true],"id":1}`,
-			unmarshalled: &btcjson.SendFromCmd{
-				FromAccount:  "from",
-				ToAddress:    "1Address",
-				Amount:       0.5,
-				FeeRatePerKb: 0.00001,
-				Verbose:      btcjson.Bool(true),
-			},
-		},
-		{
 			name: "sendmany verbose",
 			newCmd: func() (interface{}, error) {
 				return btcjson.NewCmd("sendmany", "from", `{"1Address":0.5}`, 0.00001, 6, (*string)(nil), true)
@@ -1328,25 +1188,6 @@ func TestWalletSvrCmds(t *testing.T) {
 				FeeRatePerKb: 0.00001,
 				MinConf:      btcjson.Int(6),
 				Verbose:      btcjson.Bool(true),
-			},
-		},
-		{
-			name: "sendtoaddress verbose",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("sendtoaddress", "1Address", 0.5, 0.00001, (*string)(nil), (*string)(nil), false)
-			},
-			staticCmd: func() interface{} {
-				cmd := btcjson.NewSendToAddressCmd("1Address", 0.5, 0.00001, nil, nil)
-				cmd.Verbose = btcjson.Bool(false)
-				return cmd
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"sendtoaddress",` +
-				`"params":["1Address",0.5,0.00001,null,null,false],"id":1}`,
-			unmarshalled: &btcjson.SendToAddressCmd{
-				Address:      "1Address",
-				Amount:       0.5,
-				FeeRatePerKb: 0.00001,
-				Verbose:      btcjson.Bool(false),
 			},
 		},
 		{

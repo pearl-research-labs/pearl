@@ -77,10 +77,8 @@ func newPostTestRequest() *jsonRequest {
 
 func TestWalletPaymentLostReply(t *testing.T) {
 	for _, method := range []string{
-		"sendfrom",
 		"sendmany",
 		"sendpayment",
-		"sendtoaddress",
 		"rebroadcasttransaction",
 		"removetransaction",
 	} {

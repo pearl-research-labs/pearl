@@ -210,6 +210,47 @@ func TestRemovedReceivedMethods(t *testing.T) {
 	})
 }
 
+// TestRemovedSendMethods checks that sendtoaddress and sendfrom answer what any unknown wallet method answers, with
+// or without their former parameters, and that help no longer lists them.
+func TestRemovedSendMethods(t *testing.T) {
+	removed := []struct {
+		method string
+		params []any
+	}{
+		{"sendtoaddress", nil},
+		{"sendtoaddress", []any{"addr", 1.5, 0.0001}},
+		{"sendfrom", nil},
+		{"sendfrom", []any{"default", "addr", 1.5, 0.0001}},
+	}
+
+	_, requestUsages := wantHelp(t)
+	usages := make(map[string]bool)
+	for line := range strings.SplitSeq(requestUsages, "\n") {
+		usages[strings.Fields(line)[0]] = true
+	}
+	require.True(t, usages["sendmany"])
+
+	w := newChainTestWallet(t, &chaincfg.SimNetParams, &chain.NeutrinoClient{})
+	for _, r := range removed {
+		t.Run(fmt.Sprintf("%s/%d params", r.method, len(r.params)), func(t *testing.T) {
+			require.NotContains(t, rpcHandlers, r.method)
+			require.False(t, usages[r.method])
+
+			resp, rpcErr := callHandler(t, w, r.method, r.params...)
+			require.Nil(t, resp)
+			require.Equal(t, btcjson.ErrRPCMethodNotFound, rpcErr)
+			require.Equal(t, btcjson.RPCErrorCode(-32601), rpcErr.Code)
+
+			resp, rpcErr = callHandler(t, w, "help", r.method)
+			require.Nil(t, resp)
+			require.Equal(t, &btcjson.RPCError{
+				Code:    btcjson.ErrRPCInvalidParameter,
+				Message: fmt.Sprintf("No help for method '%s'", r.method),
+			}, rpcErr)
+		})
+	}
+}
+
 // TestMain makes every wallet these tests create, or whose passphrase they change, derive its keys with the fast
 // scrypt parameters. The key generator is process state, so it is set once here: tests that run in parallel would
 // otherwise swap and restore it under each other.
@@ -348,9 +389,9 @@ func TestListSinceBlockWithAnyChainClient(t *testing.T) {
 	}
 }
 
-// TestSendFromWithAnyChainClient pins that sendfrom runs with every chain backend, and that without a chain client it
-// fails like sendmany.
-func TestSendFromWithAnyChainClient(t *testing.T) {
+// TestSendManyWithAnyChainClient pins that sendmany names an unknown account with every chain backend, and that
+// without a chain client it answers that sending is unavailable.
+func TestSendManyWithAnyChainClient(t *testing.T) {
 	backends := []struct {
 		name        string
 		chainClient func(t *testing.T) chain.Interface
@@ -363,35 +404,25 @@ func TestSendFromWithAnyChainClient(t *testing.T) {
 		t.Run(backend.name, func(t *testing.T) {
 			w := newChainTestWallet(t, &chaincfg.SimNetParams, backend.chainClient(t))
 
-			resp, rpcErr := callHandler(t, w, "sendfrom", "default", "addr", -1, 0)
-			require.Nil(t, resp)
-			require.Equal(t, jsonError(ErrNeedPositiveAmount), rpcErr)
-
-			resp, rpcErr = callHandler(t, w, "sendfrom", "nosuchaccount", "addr", 1, 0)
+			resp, rpcErr := callHandler(t, w, "sendmany", "nosuchaccount", map[string]float64{"addr": 1}, 0.00001)
 			require.Nil(t, resp)
 			require.Equal(t, btcjson.ErrRPCWallet, rpcErr.Code)
 			require.Contains(t, rpcErr.Message, "nosuchaccount")
 		})
 	}
 
-	t.Run("no chain client fails like sendmany", func(t *testing.T) {
+	t.Run("no chain client", func(t *testing.T) {
 		w := newChainTestWallet(t, &chaincfg.SimNetParams, nil)
 		_, pubKey := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
 		addr, err := createTaprootAddress(pubKey, &chaincfg.SimNetParams)
 		require.NoError(t, err)
 
-		want := &btcjson.RPCError{
+		resp, rpcErr := callHandler(t, w, "sendmany", "default", map[string]float64{addr.EncodeAddress(): 1}, 0.00001)
+		require.Nil(t, resp)
+		require.Equal(t, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCClientNotConnected,
 			Message: "sending unavailable: wallet is not connected to a chain backend",
-		}
-
-		resp, rpcErr := callHandler(t, w, "sendfrom", "default", addr.EncodeAddress(), 1, 0.00001)
-		require.Nil(t, resp)
-		require.Equal(t, want, rpcErr)
-
-		resp, rpcErr = callHandler(t, w, "sendmany", "default", map[string]float64{addr.EncodeAddress(): 1}, 0.00001)
-		require.Nil(t, resp)
-		require.Equal(t, want, rpcErr)
+		}, rpcErr)
 	})
 }
 
@@ -528,7 +559,8 @@ func (c *idleChainClient) SyncProgress() (*chain.SyncProgress, error) {
 }
 
 // TestSendManyTotalAboveSupply checks that sendmany answers a request whose amounts together exceed the money supply
-// as an invalid parameter, as it does a negative amount, and one whose amounts total the supply as insufficient funds.
+// as an invalid parameter, as it does a negative or zero amount, and one whose amounts total the supply as
+// insufficient funds.
 func TestSendManyTotalAboveSupply(t *testing.T) {
 	w := newChainTestWallet(t, &chaincfg.SimNetParams, &idleChainClient{ntfns: make(chan any)})
 	w.SetChainSynced(true)
@@ -557,4 +589,11 @@ func TestSendManyTotalAboveSupply(t *testing.T) {
 	require.Nil(t, resp)
 	require.NotNil(t, rpcErr)
 	require.Equal(t, btcjson.ErrRPCWalletInsufficientFunds, rpcErr.Code)
+
+	for prl, message := range map[float64]string{-1: "amount must be positive", 0: "transaction output is dust"} {
+		resp, rpcErr = callHandler(t, w, "sendmany", "default", amounts(prl), 0.00001)
+		require.Nil(t, resp, "amount %v", prl)
+		require.Equal(t, &btcjson.RPCError{Code: btcjson.ErrRPCInvalidParameter, Message: message}, rpcErr,
+			"amount %v", prl)
+	}
 }

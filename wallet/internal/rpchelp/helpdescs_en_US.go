@@ -237,23 +237,6 @@ var helpDescs = map[string]string{
 	"lockunspent-transactions": "Transaction outputs to lock or unlock",
 	"lockunspent--result0":     "The boolean 'true'",
 
-	// SendFromCmd help.
-	"sendfrom--synopsis": "DEPRECATED -- Authors, signs, and sends a transaction that outputs some amount to a payment address.\n" +
-		"A change output is automatically included to send extra output value back to the original account.",
-	"sendfrom-fromaccount":  "Account to pick unspent outputs from",
-	"sendfrom-toaddress":    "Address to pay",
-	"sendfrom-amount":       "Amount to send to the payment address valued in PRL",
-	"sendfrom-feerateperkb": "Fee rate in PRL per 1,000 virtual bytes (minimum 0.00001)",
-	"sendfrom-minconf":      "Minimum number of block confirmations required before a transaction output is eligible to be spent",
-	"sendfrom-comment":      "Unused",
-	"sendfrom-commentto":    "Unused",
-	"sendfrom-verbose": "Answer an object with the transaction ID and any relay warning instead of the " +
-		"transaction ID alone",
-	"sendfrom--condition0": "verbose=false",
-	"sendfrom--condition1": "verbose=true",
-	"sendfrom--result0": "The transaction hash of the recorded transaction. It does not tell whether a peer " +
-		"took the payment: use verbose to see the relay warning",
-
 	"getpaymentquote--synopsis": "Calculate an unsigned payment without reserving coins or " +
 		"unlocking the wallet. All amounts are in grains.",
 	"getpaymentquote-account":            "Account to spend from",
@@ -321,22 +304,6 @@ var helpDescs = map[string]string{
 	"sendmany--condition0": "verbose=false",
 	"sendmany--condition1": "verbose=true",
 	"sendmany--result0": "The transaction hash of the recorded transaction. It does not tell whether a peer " +
-		"took the payment: use verbose to see the relay warning",
-
-	// SendToAddressCmd help.
-	"sendtoaddress--synopsis": "Authors, signs, and sends a transaction that outputs some amount to a payment address.\n" +
-		"Unlike sendfrom, outputs are always chosen from the default account.\n" +
-		"A change output is automatically included to send extra output value back to the original account.",
-	"sendtoaddress-address":      "Address to pay",
-	"sendtoaddress-amount":       "Amount to send to the payment address valued in PRL",
-	"sendtoaddress-feerateperkb": "Fee rate in PRL per 1,000 virtual bytes (minimum 0.00001)",
-	"sendtoaddress-comment":      "Unused",
-	"sendtoaddress-commentto":    "Unused",
-	"sendtoaddress-verbose": "Answer an object with the transaction ID and any relay warning instead of the " +
-		"transaction ID alone",
-	"sendtoaddress--condition0": "verbose=false",
-	"sendtoaddress--condition1": "verbose=true",
-	"sendtoaddress--result0": "The transaction hash of the recorded transaction. It does not tell whether a peer " +
 		"took the payment: use verbose to see the relay warning",
 
 	// SignMessageCmd help.

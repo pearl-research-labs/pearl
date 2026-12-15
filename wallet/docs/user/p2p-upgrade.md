@@ -70,6 +70,8 @@ Keep `username`, `password`, `rpclisten` and the wallet server's TLS settings.
 the wallet RPC server. `prlctl --wallet` continues to call Oyster. Call pearld
 directly for node methods such as `getrawmempool`, `estimatefee` and
 `sendrawtransaction`. Oyster returns method not found for them.
+Oyster also removed the wallet methods `sendtoaddress` and `sendfrom`. Use
+`sendpayment` for one recipient, or `sendmany` with one entry.
 
 ## First synchronization
 

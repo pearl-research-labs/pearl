@@ -124,10 +124,8 @@ from a known common ancestor if the wallet reports `Block not found`.
 - `listlockunspent`
 - `listunspent`
 - `lockunspent`
-- `sendfrom`
 - `sendmany`
 - `sendpayment`
-- `sendtoaddress`
 
 #### Review and submit
 
@@ -183,16 +181,21 @@ Oyster submits only the new transaction and never retries automatically.
 
 #### Legacy sends
 
-`sendtoaddress`, `sendmany` and `sendfrom` record and announce a payment
-the same way, once. By default they return only the transaction ID string,
+`sendmany` is the one call that pays several recipients in one
+transaction, with amounts and the fee rate in PRL. It records and announces
+the payment once. By default it returns only the transaction ID string,
 which does not tell whether a peer took the payment. Oyster never
 rebroadcasts it automatically, and its inputs stay reserved until it
 confirms or you act. Pass `true` as the optional last argument, `verbose`,
 to get the `sendpayment` result instead: `txid` and an optional `warning`.
-`verbose` follows `comment` and `commentto` for `sendtoaddress` and
-`sendfrom`, and `comment` for `sendmany`. Pass `null` for the optional
+`verbose` follows `minconf` and `comment`. Pass `null` for the optional
 arguments you skip. Oyster also logs each warning of a legacy send with
 its transaction ID, whether or not the caller asked for it.
+
+Oyster no longer offers `sendtoaddress` and `sendfrom`. They return
+`Method not found` (-32601). To pay one recipient, use `sendpayment` with a
+reviewed quote, or `sendmany` with one entry and the account as its first
+argument.
 
 A `warning` means the payment is recorded but a peer rejected it, no peer
 requested it, or Oyster could not watch it until the next sync. After a
