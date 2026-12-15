@@ -470,14 +470,16 @@ install_default_configs() {
 			fi
 			obsolete=$(awk -F= 'NF >= 2 {
 				key = tolower($1)
-				gsub(/[[:space:]]/, "", key)
-				if (key ~ /^(usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls)$/) {
-					print key
-					exit
+				gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+				if (key ~ /^(usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls)$/ && !seen[key]++) {
+					printf "%s%s", sep, key
+					sep = ", "
 				}
 			}' "$dest")
 			if [ -n "$obsolete" ]; then
-				info "P2P-only Oyster rejects $obsolete. Remove obsolete settings and use connect=host:port for exclusive P2P."
+				info "Oyster will not start with these settings in oyster.conf: $obsolete"
+				info "Back up the file and remove those keys. Set connect=host:port for exclusive P2P."
+				info "Upgrade guide: $GITHUB_BASE/blob/master/wallet/docs/user/p2p-upgrade.md"
 			fi
 			continue
 		fi

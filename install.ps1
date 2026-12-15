@@ -309,11 +309,16 @@ Examples:
 			if (-not (Test-ConfigHasSecrets $name $dest)) {
 				Write-InstallLog 'check username and password in oyster.conf or supply wallet RPC credentials at launch'
 			}
-			foreach ($line in Get-Content -LiteralPath $dest) {
+			$obsolete = foreach ($line in Get-Content -LiteralPath $dest) {
 				if ($line -match '^\s*(usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls)\s*=') {
-					Write-InstallLog "P2P-only Oyster rejects $($Matches[1]). Remove obsolete settings and use connect=host:port for exclusive P2P."
-					break
+					$Matches[1].ToLowerInvariant()
 				}
+			}
+			if ($obsolete) {
+				$keys = ($obsolete | Select-Object -Unique) -join ', '
+				Write-InstallLog "Oyster will not start with these settings in oyster.conf: $keys"
+				Write-InstallLog 'Back up the file and remove those keys. Set connect=host:port for exclusive P2P.'
+				Write-InstallLog "Upgrade guide: https://github.com/$Repo/blob/master/wallet/docs/user/p2p-upgrade.md"
 			}
 			continue
 		}
