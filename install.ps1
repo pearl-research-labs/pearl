@@ -309,8 +309,10 @@ Examples:
 			if (-not (Test-ConfigHasSecrets $name $dest)) {
 				Write-InstallLog 'check username and password in oyster.conf or supply wallet RPC credentials at launch'
 			}
+			$removedKeys = 'usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls|' +
+				'proxy|proxyuser|proxypass|rpcmaxwebsockets|createtemp'
 			$obsolete = foreach ($line in Get-Content -LiteralPath $dest) {
-				if ($line -match '^\s*(usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls)\s*=') {
+				if ($line -match "^\s*($removedKeys)\s*=") {
 					$Matches[1].ToLowerInvariant()
 				}
 			}

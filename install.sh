@@ -471,7 +471,9 @@ install_default_configs() {
 			obsolete=$(awk -F= 'NF >= 2 {
 				key = tolower($1)
 				gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
-				if (key ~ /^(usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls)$/ && !seen[key]++) {
+				if (key !~ /^(usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls)$/ &&
+				    key !~ /^(proxy|proxyuser|proxypass|rpcmaxwebsockets|createtemp)$/) next
+				if (!seen[key]++) {
 					printf "%s%s", sep, key
 					sep = ", "
 				}

@@ -61,6 +61,9 @@ add them or supply them when starting Oyster.
 | `usespv` or `--usespv` | Delete the switch. P2P is always enabled. |
 | `rpcconnect` or `-c` | Choose `connect` for an exclusive peer, using its P2P port. Omit it for Automatic. |
 | `pearldusername`, `pearldpassword`, `cafile`, `noclienttls` | Remove these outgoing node RPC settings. |
+| `proxy`, `proxyuser`, `proxypass` | Oyster no longer proxies connections. Choose peers before reconnecting. |
+| `rpcmaxwebsockets` | Switch wallet RPC clients to HTTP POST. |
+| `createtemp` | Use `--create` or `--createfromfile` in a separate data directory for testing. |
 
 Keep `username`, `password`, `rpclisten` and the wallet server's TLS settings.
 `oystercli --connect` and `oystercli --cafile` still select and authenticate
