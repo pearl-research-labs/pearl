@@ -106,6 +106,17 @@ func TestQuoteRequiresRequestedAmount(t *testing.T) {
 	require.ErrorContains(t, err, "unexpected payment amount")
 }
 
+func TestQuoteRejectsUnconfirmedParents(t *testing.T) {
+	c, last := fakeRPCClient(t, func(rpcRequest) any {
+		return btcjson.GetPaymentQuoteResult{Amount: 100000, Ancestors: []string{strings.Repeat("a", 64)}}
+	})
+	q, err := c.quote("default", "recipient", 100000, 1000, false)
+	require.Error(t, err)
+	require.Nil(t, q)
+	require.Equal(t, "getpaymentquote", last.Method)
+	require.Equal(t, json.Number("1"), last.Params[4])
+}
+
 func TestSendMissingID(t *testing.T) {
 	c, _ := fakeRPCClient(t, func(rpcRequest) any { return nil })
 	_, err := c.send("default", "recipient", 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 100000000})

@@ -216,6 +216,11 @@ func (c *client) quote(account, address string,
 	if err := c.rawCall("getpaymentquote", &res, account, address, int64(amount), int64(rate), 1, maximum); err != nil {
 		return nil, err
 	}
+	// The CLI requests confirmed inputs. Never approve an unexpected
+	// dependency that the user did not see in the review.
+	if len(res.Ancestors) != 0 {
+		return nil, errors.New("wallet returned unconfirmed parents for a confirmed-only payment")
+	}
 	if res.Amount <= 0 || (!maximum && res.Amount != int64(amount)) {
 		return nil, errors.New("wallet returned an unexpected payment amount")
 	}

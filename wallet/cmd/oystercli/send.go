@@ -125,7 +125,7 @@ func sendScreen(c *client) error {
 	}))
 
 	confirmed, err := confirm("Broadcast this transaction?", "This cannot be undone once confirmed by the network.",
-		"Send", "Cancel", true)
+		"Send", "Cancel", false)
 	if err != nil {
 		return err
 	}
