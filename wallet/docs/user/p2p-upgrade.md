@@ -4,6 +4,12 @@ Upgrade Oyster and its clients together. Stop the wallet and back up the
 wallet directory, including `wallet.db`, before switching versions. Use the
 existing database. This update does not require a migration or seed restore.
 
+**Before launching**, [remove obsolete settings](#update-configuration-and-integrations)
+from `oyster.conf` and any startup scripts. Both installers keep your file
+unchanged and list obsolete key names. Old configurations created by an
+installer can prevent startup until you edit them. If you previously used
+a local node, configure `connect` before restarting to keep that restriction.
+
 ## Choose peers before the first launch
 
 **Automatic** is the default, even with an old configuration containing only
@@ -39,16 +45,16 @@ daemon option is `--connect=127.0.0.1:44108`. Use the node's **P2P port**.
   node RPC credentials nor a transaction index. Check `getsyncprogress`
   for peer counts, header and wallet progress, and why sending is unavailable.
 - Desktop stores the choice per network. If it finds a previous custom
-  peer, review it before connecting. In Only my node mode, Desktop disables
-  external fee estimates and in-app update checks. Use a manual fee rate
-  and check for software updates separately.
+  peer, review it before connecting. Desktop waits until you open a wallet
+  in Automatic mode before enabling external fee estimates and update
+  checks. In Only my node mode, choose a manual fee rate and check for
+  software updates separately.
 
 ## Update configuration and integrations
 
 Remove these obsolete settings from daemon launch scripts and `oyster.conf`.
-Unknown daemon settings stop startup. Both installers preserve an existing
-`oyster.conf`, including one without credentials. In that case, add the
-wallet RPC credentials or supply them when starting Oyster.
+Oyster rejects unknown settings. If the file has no wallet RPC credentials,
+add them or supply them when starting Oyster.
 
 | Remove from Oyster | What to do |
 | --- | --- |
@@ -62,6 +68,22 @@ the wallet RPC server. `prlctl --wallet` continues to call Oyster. Call pearld
 directly for node methods such as `getrawmempool`, `estimatefee` and
 `sendrawtransaction`. Oyster returns method not found for them.
 
+## First synchronization
+
+Oyster verifies header proofs, downloads compact filter headers and scans
+wallet history. On one testnet2 run at about 162,000 blocks, this took
+18 minutes for a new Desktop wallet and 28 minutes for a large restore.
+Time varies with hardware, peers and history. A normal restart resumes
+from the last committed checkpoint.
+
+Check `prlctl --wallet getsyncprogress`. A peer's advertised height is an
+estimate. Oyster needs a compatible peer to acknowledge the verified tip
+and a matching wallet checkpoint. A wallet can finish recovery with a
+peer that declines transaction relay. Check `send_unavailable` before
+sending. If the only configured peer is unavailable, Oyster keeps trying
+it without switching to public peers. For an incomplete header cache, see
+[Repairing the SPV cache](force_rescans.md#repairing-the-spv-cache).
+
 ## Payments and balances
 
 Oyster normally learns about incoming funds and spends made elsewhere when
@@ -72,8 +94,10 @@ lag the chain. Check synchronization before relying on them.
 - `minconf=0` still works for reads. Spending at zero depth can use verified
   wallet change after confirmed funds. Incoming unconfirmed payments are
   ineligible. Desktop requests zero depth. Oystercli defaults to one confirmation.
-- Review the amount, fee and pending parents before unlocking. A new payment
-  announces only itself. If peers lack a parent, the child may be delayed.
+- Review the amount, fee and pending parents before sending. Desktop
+  unlocks for the session. **Sign and send once** sends without a second
+  password prompt. In oystercli, pressing Enter at final review cancels.
+  Oyster announces only the new payment. A missing parent can delay it.
   You can wait or explicitly rebroadcast the reviewed chain.
 - Oyster saves the signed payment and reserves its inputs before announcing
   it once. Peer silence, rejection and a lost reply can all leave a payment
@@ -81,8 +105,16 @@ lag the chain. Check synchronization before relying on them.
   recovery and rollback never trigger rebroadcast.
 - **Rebroadcast** uses the original signed bytes, even when locked. Review
   pending parents first. Peers may already hold a transaction they do not
-  request. **Remove** forgets the payment and its reviewed descendants
-  locally. It cannot guarantee cancellation. Reusing funds can pay twice.
+  request. Allow about five seconds per transaction when peers are silent.
+  Rebroadcast leaves the original inputs reserved, even if a peer requests
+  the transaction. Confirmation consumes those inputs.
+- During submission or rebroadcast, change from the transaction temporarily
+  counts as `pending`. Available funds can drop until the call finishes.
+  Oyster checks whether the change is eligible again before spending it.
+- **Remove** forgets the payment and its reviewed descendants locally and
+  can release their inputs. It cannot guarantee cancellation. Reusing funds
+  can pay twice. If the reply is lost, check Activity or transaction history
+  before making another payment.
 - A confirmed competing spend removes the displaced payment and its
   descendants. If that block detaches, the competing spend may stay pending
   and reserve the inputs. Displaced payments return only if observed again.
@@ -98,6 +130,20 @@ For example, a count of three scans `default`, `account-1` and `account-2`
 from the beginning. Desktop displays the default account. Use oystercli
 to manage additional accounts. For historical omissions in an existing
 database, follow [Rebuilding transaction history](force_rescans.md).
+
+For each restored account, Oyster checks the next 250 valid addresses
+on each of the receiving and change branches. The window advances as it
+finds payments. These watches stay active while the wallet is locked, so a
+first payment mined after restore can be discovered too. The seed does
+not record how many unpaid addresses you gave out. A gap of 250 unused
+addresses can hide a later payment. Keep the original database if you
+issued many unused addresses. Repeating the same scan cannot widen the gap
+limit.
+
+For `--createfromfile`, omitting `Seed` **generates a new wallet**. A restore
+requires a nonempty seed. Supply one JSON object with the documented fields.
+Oyster rejects unknown fields, extra JSON and negative `Bday` values. Omit
+the birthday to restore from genesis if you are unsure.
 
 A seed reproduces ordinary BIP86 accounts. Keep the database for original
 account names, unpublished signed transactions and any legacy Taproot

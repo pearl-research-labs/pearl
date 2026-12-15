@@ -152,6 +152,18 @@ from a known common ancestor if the wallet reports `Block not found`.
    PRL amounts and rates and returns a transaction ID string.
    Use an integer-preserving JSON decoder for grain values.
 
+Handle these errors in the review flow.
+
+| Code | Client action |
+| --- | --- |
+| `-6` | The quote or send lacks eligible funds. Check fees, reservations and the confirmation requirement. |
+| `-8` | Check parameters. If the approved payment changed, quote again and ask for a new review. |
+| `-9` | Oyster refused to send before signing. Inspect `getsyncprogress` and let the user decide when to retry. |
+
+After recording a payment, Oyster returns its transaction ID even if relay
+is uncertain. Show any `warning` and keep the ID for follow-up. A lost
+HTTP response leaves the outcome unknown.
+
 The minimum new payment rate is 1,000 grains per 1,000 virtual bytes
 (0.00001 PRL). The reviewed `fee_limit` is an absolute amount in grains,
 including dust absorbed into the fee.
@@ -167,8 +179,7 @@ Oyster submits only the new transaction and never retries automatically.
 
 Disable automatic HTTP retries for wallet writes. The Go RPC client always
 attempts each individual payment, removal or rebroadcast once. Submit these
-calls separately. A lost reply
-can mean the payment was recorded. Check history before submitting again.
+calls separately. Check history before submitting again after a lost reply.
 `gettransaction` with `[txid, false, true]` includes pending `ancestors` and
 `descendants` when present. Show the affected IDs and get explicit approval.
 
@@ -183,6 +194,19 @@ can mean the payment was recorded. Check history before submitting again.
   and those pending descendants locally and releases their inputs. **This
   cannot guarantee cancellation.** Peers may still confirm the original.
   Creating another payment could pay the recipient twice.
+
+If a removal reply is lost, read `gettransaction` once. Positive
+confirmations mean it was mined. A record with zero confirmations and
+an empty `blockhash` is still pending locally. If a block is listed above
+the wallet checkpoint, wait for synchronization. Error `-5` means the
+local record is absent. If history cannot be read, report the outcome
+as unknown. Local absence cannot rule out confirmation
+on the network.
+
+Rebroadcast keeps inputs reserved. During relay, `getbalancesnapshot`
+counts change from the transaction as `pending` and excludes it from
+`available`, even with `minconf=0`. Eligibility is recalculated on the
+next read after relay finishes.
 
 Omitting a list approves an empty list. Both calls reject a changed set.
 A confirmed competing spend removes the displaced payment and descendants.
@@ -203,6 +227,11 @@ oyster v1.6.0 on a copy of the wallet directory, unlock the wallet with
 - `getbestblockhash`
 - `getblockcount`
 - `getsyncprogress`
+
+Use `prlctl --wallet chainsynced` and `prlctl --wallet walletislocked`
+over HTTP. `getinfo.connections` reports the peer count when available.
+For send readiness use `getsyncprogress`. Check `send_unavailable` even
+when `synced` is true because a peer may decline transaction relay.
 
 ### Messages and locking
 
