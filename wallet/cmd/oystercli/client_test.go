@@ -117,6 +117,34 @@ func TestQuoteRejectsUnconfirmedParents(t *testing.T) {
 	require.Equal(t, json.Number("1"), last.Params[4])
 }
 
+func TestMissingRemovalReply(t *testing.T) {
+	id := strings.Repeat("b", 64)
+	for _, tt := range []struct {
+		name  string
+		reply any
+		want  string
+	}{
+		{"absent", &btcjson.RPCError{Code: btcjson.ErrRPCNoTxInfo, Message: "absent"}, "absent locally"},
+		{"pending", btcjson.GetTransactionResult{TxID: id}, "still pending"},
+		{"mined", btcjson.GetTransactionResult{TxID: id, Confirmations: 1}, "confirmed"},
+		{"unknown", nil, "unknown"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			c, _ := fakeRPCClient(t, func(req rpcRequest) any {
+				calls = append(calls, req.Method)
+				if req.Method == "gettransaction" {
+					return tt.reply
+				}
+				return nil
+			})
+			_, err := c.removeTransaction(id, nil)
+			require.ErrorContains(t, err, tt.want)
+			require.Equal(t, []string{"removetransaction", "gettransaction"}, calls)
+		})
+	}
+}
+
 func TestSendMissingID(t *testing.T) {
 	c, _ := fakeRPCClient(t, func(rpcRequest) any { return nil })
 	_, err := c.send("default", "recipient", 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 100000000})

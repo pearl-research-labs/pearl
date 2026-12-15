@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
@@ -194,7 +195,25 @@ func (c *client) transaction(txid string) (*btcjson.GetTransactionResult, error)
 func (c *client) removeTransaction(txid string, descendants []string) ([]string, error) {
 	var res btcjson.RemoveTransactionResult
 	err := c.rawCall("removetransaction", &res, txid, descendants)
-	return res.Removed, err
+	if _, ok := errors.AsType[*btcjson.RPCError](err); ok {
+		return nil, err
+	}
+	if err == nil && slices.Contains(res.Removed, txid) {
+		return res.Removed, nil
+	}
+
+	// A missing reply may follow a successful commit. Only read back state.
+	tx, err := c.transaction(txid)
+	switch {
+	case isRPCErrorCode(err, btcjson.ErrRPCNoTxInfo):
+		return nil, errors.New("payment is absent locally but may still confirm on the network")
+	case err != nil || tx.TxID != txid:
+		return nil, errors.New("removal outcome unknown. Check Transactions before reusing the funds")
+	case tx.Confirmations > 0:
+		return nil, errors.New("payment has confirmed")
+	default:
+		return nil, errors.New("payment is still pending in this wallet")
+	}
 }
 
 func (c *client) rebroadcastTransaction(txid string, parents []string) (*btcjson.RebroadcastTransactionResult, error) {
