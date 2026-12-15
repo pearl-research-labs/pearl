@@ -16,6 +16,8 @@ directory names use hyphens; Python import packages use underscores.
   `mixed_gemm` and the B-side chain).
 - **`pearl-gateway`** is the node-to-miner bridge the miner submits proofs
   through; **`miner-utils`** holds the shared logging helpers.
+- **`pearl-stratum-proxy`** is a Stratum proxy for large fleets: many gateways,
+  one pool connection. See [`pearl-stratum-proxy/README.md`](pearl-stratum-proxy/README.md).
 
 `miner-base` holds the host-side protocol surface the GPU miners share
 (commitments, keys, prequantized planes, proof construction and submission);

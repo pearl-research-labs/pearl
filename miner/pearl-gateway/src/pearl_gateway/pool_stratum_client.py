@@ -4,21 +4,26 @@ import secrets
 from typing import Any
 
 from miner_utils import get_logger
-
-from pearl_gateway.blockchain_utils.blockchain_utils import bits_to_target
-from pearl_gateway.comm.dataclasses import BlockTemplate, StratumNotify, StratumSetDifficulty
-from pearl_gateway.comm.stratum import (
+from miner_utils.stratum import (
+    METHOD_NOTIFY,
+    METHOD_SET_DIFFICULTY,
+    METHOD_SUBSCRIBE,
     AsyncStratumConnection,
     JSONRPCError,
-    parse_extranonce2_size,
+    authorize,
+    bits_to_target,
+    parse_subscribe_result,
+    submit_share,
 )
+
+from pearl_gateway.comm.dataclasses import BlockTemplate, StratumNotify, StratumSetDifficulty
 from pearl_gateway.config import PoolConfig
 from pearl_gateway.work_cache import WorkCache
 
 logger = get_logger(__name__)
 
 # Notifications worth holding until the handshake finishes, in replay order.
-_DEFERRABLE = ("mining.set_difficulty", "mining.notify")
+_DEFERRABLE = (METHOD_SET_DIFFICULTY, METHOD_NOTIFY)
 
 
 class PoolStratumClient:
@@ -31,9 +36,9 @@ class PoolStratumClient:
     specifics: parsing templates into the WorkCache and submitting certificates.
     """
 
-    def __init__(self, config: PoolConfig, address: str, work_cache: WorkCache):
+    def __init__(self, config: PoolConfig, mining_address: str | None, work_cache: WorkCache):
         self.config = config
-        self.address = address
+        self.mining_address = mining_address
         self.work_cache = work_cache
 
         # Assigned by the pool during mining.subscribe
@@ -65,15 +70,14 @@ class PoolStratumClient:
 
     @property
     def stratum_user(self) -> str:
-        return f"{self.address}.{self.config.worker}"
+        # No wallet (behind a Stratum proxy): the worker name alone.
+        if not self.mining_address:
+            return self.config.worker
+        return f"{self.mining_address}.{self.config.worker}"
 
     @property
     def authorize_password(self) -> str:
-        """POOL_PASSWORD, with POOL_DIFFICULTY appended as ``d=N``: the start
-        difficulty convention Pearl pools read from the password."""
-        if self.config.difficulty is None:
-            return self.config.password
-        return ";".join(p for p in (self.config.password, f"d={self.config.difficulty}") if p)
+        return self.config.authorize_password
 
     async def start(self) -> None:
         await self._conn.start()
@@ -89,31 +93,10 @@ class PoolStratumClient:
         zkcert_hex: str,
         extranonce2_hex: str | None = None,
     ) -> bool:
-        """Send mining.submit with a ZKCertificate to the pool. Returns True if accepted.
-
-        ``extranonce2_hex``, when the pool advertised one, is the third param
-        (worker, job_id, extranonce2, ntime, zkcert_hex); omitted otherwise.
-        """
-        params: list[Any] = [self.stratum_user, job_id]
-        if extranonce2_hex is not None:
-            params.append(extranonce2_hex)
-        params.append(ntime_hex)
-        params.append(zkcert_hex)
-        try:
-            result = await self._conn.call("mining.submit", params)
-            return result is True
-        except JSONRPCError as e:
-            logger.warning(f"Pool rejected share: {e}")
-            return False
-        except (TimeoutError, ConnectionError, OSError):
-            # A pool that stops answering without closing the socket would otherwise
-            # keep us on a dead session; drop it so the connection loop reconnects.
-            logger.warning("Pool did not answer mining.submit; reconnecting")
-            self._conn.disconnect()
-            return False
-        except Exception:
-            logger.exception("Error submitting proof to pool")
-            return False
+        """Send mining.submit with a ZKCertificate to the pool. Returns True if accepted."""
+        return await submit_share(
+            self._conn, self.stratum_user, job_id, ntime_hex, zkcert_hex, extranonce2_hex
+        )
 
     async def _subscribe_and_authorize(self) -> None:
         """Run the Stratum subscribe + authorize handshake."""
@@ -121,20 +104,24 @@ class PoolStratumClient:
         self._deferred = {}
 
         # 1. mining.subscribe -> [[subscriptions...], extranonce1, extranonce2_size?]
-        result = await self._conn.call("mining.subscribe", ["pearl-gateway/1.0"])
-        self._extranonce = bytes.fromhex(result[1])
-        self._extranonce2_size = (
-            parse_extranonce2_size(result[2]) if len(result) > 2 and result[2] is not None else 0
+        result = await self._conn.call(METHOD_SUBSCRIBE, ["pearl-gateway/1.0"])
+        self._extranonce, self._extranonce2_size = parse_subscribe_result(result)
+        logger.info(
+            f"Subscribed: extranonce={self._extranonce.hex()} "
+            f"extranonce2_size={self._extranonce2_size}"
         )
-        logger.info(f"Subscribed: extranonce={result[1]} extranonce2_size={self._extranonce2_size}")
 
         # 2. mining.authorize
-        auth_result = await self._conn.call(
-            "mining.authorize", [self.stratum_user, self.authorize_password]
-        )
-        if auth_result is not True:
-            raise ConnectionError(f"Pool authorization failed: {auth_result}")
-        logger.info(f"Authorized as {self.stratum_user}")
+        try:
+            await authorize(self._conn, self.stratum_user, self.authorize_password)
+        except (ConnectionError, JSONRPCError) as e:
+            # Only a Stratum proxy accepts a bare worker name; a pool needs a wallet to pay.
+            if not self.mining_address:
+                raise ConnectionError(
+                    f"{e}. No POOL_MINING_ADDRESS is set, which only works behind a "
+                    "pearl-stratum-proxy: set it to your wallet address to mine on a pool"
+                ) from e
+            raise
 
         # Replay work the pool sent during the handshake, now that it can be built.
         # Difficulty first, so the replayed job carries the session's share target.
@@ -167,9 +154,9 @@ class PoolStratumClient:
         await self._dispatch(method, params)
 
     async def _dispatch(self, method: str, params: list[Any]) -> None:
-        if method == "mining.notify":
+        if method == METHOD_NOTIFY:
             await self._on_mining_notify(params)
-        elif method == "mining.set_difficulty":
+        elif method == METHOD_SET_DIFFICULTY:
             await self._on_set_difficulty(params)
         else:
             logger.debug(f"Ignoring unknown pool notification: {method}")

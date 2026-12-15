@@ -13,6 +13,7 @@ members = [
     "pearl",
     "pearl-gateway",
     "pearl-gemm",
+    "pearl-stratum-proxy",
     "py-pearl-mining",
     "vllm-miner",
 ]
@@ -1549,10 +1550,28 @@ version = "0.1.0"
 source = { editable = "miner/miner-utils" }
 dependencies = [
     { name = "loguru" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "loguru", specifier = ">=0.7.0" }]
+requires-dist = [
+    { name = "loguru", specifier = ">=0.7.0" },
+    { name = "pydantic", specifier = ">=2.12.5" },
+    { name = "pydantic-settings", specifier = ">=2.12.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.3.0" },
+    { name = "pytest-asyncio", specifier = ">=1.2.0" },
+]
 
 [[package]]
 name = "mistral-common"
@@ -2464,6 +2483,35 @@ dev = [
     { name = "pytest", specifier = ">=7.0.0" },
     { name = "pytest-xdist", specifier = ">=3.0.0" },
     { name = "ruff", specifier = ">=0.7.0" },
+]
+
+[[package]]
+name = "pearl-stratum-proxy"
+version = "0.1.0"
+source = { editable = "miner/pearl-stratum-proxy" }
+dependencies = [
+    { name = "miner-utils" },
+    { name = "prometheus-client" },
+    { name = "pydantic-settings" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "miner-utils", editable = "miner/miner-utils" },
+    { name = "prometheus-client", specifier = ">=0.23.1" },
+    { name = "pydantic-settings", specifier = ">=2.12.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.3.0" },
+    { name = "pytest-asyncio", specifier = ">=1.2.0" },
 ]
 
 [[package]]

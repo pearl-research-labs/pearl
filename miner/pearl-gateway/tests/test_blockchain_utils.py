@@ -1,8 +1,8 @@
 import pytest
 from bitcoinutils.bech32 import Encoding, bech32_encode, convertbits
 from bitcoinutils.transactions import Transaction
+from miner_utils.stratum import bits_to_target
 from pearl_gateway.blockchain_utils.blockchain_utils import (
-    bits_to_target,
     create_coinbase_transaction,
     target_to_bits,
 )
