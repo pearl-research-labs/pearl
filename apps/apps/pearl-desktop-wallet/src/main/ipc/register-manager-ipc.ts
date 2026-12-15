@@ -1,9 +1,12 @@
 import { ipcMain } from 'electron';
 import { ManagerService } from '../services/manager-service';
 
-function registerManagerIpc(ms: ManagerService) {
+function registerManagerIpc(ms: ManagerService, onOpen: () => void) {
   ipcMain.handle('get-wallets-stats', () => ms.getWalletsStats());
-  ipcMain.handle('select-wallet', (_, walletName) => ms.selectWallet(walletName));
+  ipcMain.handle('select-wallet', async (_, walletName) => {
+    await ms.selectWallet(walletName);
+    onOpen();
+  });
   ipcMain.handle('wallet-create', (_, options) => ms.create(options));
   ipcMain.handle('wallet-import', (_, options) => ms.import(options));
   ipcMain.handle('get-existing-wallets', () => ms.getExistingWallets());

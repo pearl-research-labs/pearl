@@ -235,3 +235,19 @@ test('setup returns the backup before startup and a failed launch never selects 
   await assert.rejects(manager.selectWallet('missing'), /does not exist/);
   assert.equal(starts, 1);
 });
+
+test('external requests stay suspended until the selected wallet has started', async () => {
+  let enabled = false;
+  const manager = createManager({
+    '../config/peer-settings': {applyPeerPolicy: () => { enabled = true; }},
+  });
+  const wallet = {
+    async start() {
+      assert.equal(enabled, false);
+      return {success: true};
+    },
+  };
+  manager.loadWallet = async () => (manager.walletProcess = wallet);
+  await manager.selectWallet('primary');
+  assert.equal(enabled, true);
+});

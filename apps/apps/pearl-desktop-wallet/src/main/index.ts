@@ -1,4 +1,4 @@
-import { applyPeerPolicy } from './config/peer-settings';
+import { getPeerSettings } from './config/peer-settings';
 import { app, BrowserWindow, dialog } from 'electron';
 import { electronApp, optimizer } from '@electron-toolkit/utils';
 import log from 'electron-log';
@@ -87,7 +87,8 @@ app.whenReady().then(() => {
   // Restore the last selected network before any window or service reads it.
   try {
     setCurrentNetwork(loadSavedNetwork());
-    applyPeerPolicy();
+    // Validate profiles now, keeping external requests suspended until a wallet opens.
+    getPeerSettings();
   } catch (error) {
     dialog.showErrorBox('Cannot load wallet settings',
       'Check network-settings.json and peer-settings.json in ~/.pearl-wallet/settings before restarting.\n' + String(error));
@@ -106,7 +107,7 @@ app.whenReady().then(() => {
   registerWindowIpc(windowAS);
 
   managerService = new ManagerService();
-  registerManagerIpc(managerService);
+  registerManagerIpc(managerService, () => updateService?.start());
 
   registerWalletIpc(managerService);
 
@@ -116,7 +117,6 @@ app.whenReady().then(() => {
     tagPrefix: UPDATE_RELEASE_TAG_PREFIX,
   });
   registerUpdateIpc(updateService);
-  updateService.start();
 
   // Run an update check when the user brings the wallet back to the
   // foreground. The service throttles internally to one attempt per

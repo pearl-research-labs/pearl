@@ -77,6 +77,13 @@ test('private and legacy settings prevent all external calls, changing policy ab
   const oldFetch = globalThis.fetch;
   globalThis.fetch = async () => { requests++; throw new Error('unexpected fetch'); };
   try {
+    // Startup and early window focus run before the user can select a peer.
+    updater.start();
+    updater.notifyWindowFocus();
+    await updater.checkForUpdates({force: true});
+    await assert.rejects(BlockbookClient.estimateFee(1));
+    assert.equal(requests, 0);
+
     settings.applyPeerPolicy();
     const signal = settings.externalSignal();
     assert.ok(signal);

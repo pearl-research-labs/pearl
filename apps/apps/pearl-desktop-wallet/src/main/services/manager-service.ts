@@ -163,6 +163,8 @@ class ManagerService implements ManagerApi {
     if (!result.success) {
       throw new Error(result.message);
     }
+    if (this.changingProfile || this.walletProcess !== wallet) throw new Error('Wallet settings changed');
+    applyPeerPolicy();
     this.currentWallet = { name: walletName };
   }
 
@@ -255,7 +257,9 @@ class ManagerService implements ManagerApi {
       save();
     } finally {
       this.changingProfile = false;
-      applyPeerPolicy();
+      // A failed stop can leave the old profile running. A new profile
+      // remains offline until the user opens a wallet on that network.
+      if (this.currentWallet) applyPeerPolicy();
     }
   }
 

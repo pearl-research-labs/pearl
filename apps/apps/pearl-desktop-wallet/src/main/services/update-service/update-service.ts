@@ -82,10 +82,10 @@ class UpdateService extends EventEmitter {
     return this.status;
   }
 
-  // Schedules a single delayed first check after process start. There is no
-  // periodic poll anymore: subsequent checks are driven by window focus via
-  // `notifyWindowFocus()`, subject to `minIntervalMs` throttling.
+  // Opening a wallet starts the first check. Window focus drives later checks.
   start(): void {
+    this.stop();
+    if (!externalSignal()) return;
     this.initialTimer = setTimeout(() => {
       void this.checkForUpdates().catch(() => {
         // already logged inside checkForUpdates
