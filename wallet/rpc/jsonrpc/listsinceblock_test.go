@@ -438,10 +438,12 @@ func TestV115ListSinceBlockAfterReorg(t *testing.T) {
 	client.ntfns <- chain.BlockDisconnected(block(*tip, 114))
 	prev, err := chainhash.NewHashFromStr(v115Hash113)
 	require.NoError(t, err)
+	// Installing live watches derives both branches of all three accounts.
+	// Under the race detector this can take several seconds before Rescan.
 	select {
 	case start := <-client.rescanned:
 		require.Equal(t, *prev, start)
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("no new scan after disconnect")
 	}
 	b114, b115 := block(branch114, 114), block(branch115, 115)
