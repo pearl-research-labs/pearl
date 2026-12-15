@@ -1625,9 +1625,15 @@ func TestHeaderProbeAfterInitialSync(t *testing.T) {
 	// disconnect is needed to prompt its first header exchange.
 	bm.NewPeer(source)
 	bm.NewPeer(relay.server)
-	bm.QueueHeaders(&wire.MsgHeaders{Headers: simnetChain(2)}, source)
-	require.Eventually(t, func() bool { return source.acknowledgedTip.Load() != nil }, 2*time.Second, time.Millisecond)
+	headers := simnetChain(2)
+	tip := headers[1].BlockHeader.BlockHash()
+	acknowledged := func(peer *ServerPeer) bool {
+		hash := peer.acknowledgedTip.Load()
+		return hash != nil && *hash == tip
+	}
+	bm.QueueHeaders(&wire.MsgHeaders{Headers: headers}, source)
+	require.Eventually(t, func() bool { return acknowledged(source) }, 2*time.Second, time.Millisecond)
 	require.Eventually(t, func() bool { return relay.headerQueries.Load() == 1 }, time.Second, time.Millisecond)
 	bm.QueueHeaders(&wire.MsgHeaders{}, relay.server)
-	require.Eventually(t, func() bool { return relay.server.acknowledgedTip.Load() != nil }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return acknowledged(relay.server) }, time.Second, time.Millisecond)
 }

@@ -513,22 +513,22 @@ func TestV115ReviewedPayment(t *testing.T) {
 	require.True(t, w.Locked())
 	require.Empty(t, service.sent)
 	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
-	send := func(fee int64) (any, *btcjson.RPCError) {
+	send := func(amount, fee int64) (any, *btcjson.RPCError) {
 		review := btcjson.PaymentReview{FeeLimit: fee, Ancestors: q.Ancestors}
-		return callHandler(t, w, "sendpayment", "", v115SecondAddr, q.Amount, 10_000, 0, review)
+		return callHandler(t, w, "sendpayment", "", v115SecondAddr, amount, 10_000, 0, review)
 	}
 	amount := before.Available + 1
-	_, quoteErr := callHandler(t, w, "getpaymentquote", "", v115SecondAddr, amount, 10000, 0, false)
-	_, sendErr := callHandler(t, w, "sendpayment", "", v115SecondAddr, amount, 10000, 0, btcjson.PaymentReview{FeeLimit: q.Fee})
+	_, quoteErr := callHandler(t, w, "getpaymentquote", "", v115SecondAddr, amount, 10_000, 0, false)
+	_, sendErr := send(amount, q.Fee)
 	for _, err := range []*btcjson.RPCError{quoteErr, sendErr} {
 		require.NotNil(t, err)
 		require.Equal(t, btcjson.ErrRPCWalletInsufficientFunds, err.Code)
 	}
-	_, rpcErr := send(q.Fee - 1)
+	_, rpcErr := send(q.Amount, q.Fee-1)
 	require.NotNil(t, rpcErr)
 	require.Equal(t, btcjson.ErrRPCInvalidParameter, rpcErr.Code)
 	require.Empty(t, service.sent)
-	resp, rpcErr := send(q.Fee)
+	resp, rpcErr := send(q.Amount, q.Fee)
 	require.Nil(t, rpcErr)
 	require.Len(t, service.sent, 1)
 	require.Equal(t, service.sent[0].String(), resp.(*btcjson.ReviewedSendResult).TxID)
