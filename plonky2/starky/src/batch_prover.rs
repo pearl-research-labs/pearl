@@ -17,6 +17,7 @@ use plonky2::field::packed::PackedField;
 use plonky2::field::polynomial::{PolynomialCoeffs, PolynomialValues};
 use plonky2::field::types::Field;
 use plonky2::field::zero_poly_coset::ZeroPolyOnCoset;
+use plonky2::fri::prover::proof_of_work;
 use plonky2::hash::hash_types::RichField;
 use plonky2::hash::merkle_tree::MerkleCap;
 use plonky2::iop::challenger::Challenger;
@@ -29,7 +30,7 @@ use plonky2_maybe_rayon::*;
 use crate::batch_proof::{BatchStarkProof, BatchStarkProofWithPublicInputs};
 use crate::batch_stark::{BatchOracle, BatchRole, BatchStark, BatchStarkLayout};
 use crate::batch_verifier::BatchKnownColumns;
-use crate::config::StarkConfig;
+use crate::config::{BatchStarkConfig, StarkConfig};
 use crate::constraint_consumer::ConstraintConsumer;
 use crate::cross_table_lookup::{
     cross_table_lookup_data, take_ctl_auxiliary_polys, CrossTableLookup, CtlCheckVars, CtlData,
@@ -175,7 +176,7 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>
 /// its size.
 pub fn batch_prove<F, C, const D: usize, const N: usize>(
     starks: &[&dyn BatchStark<F, D>; N],
-    config: &StarkConfig,
+    batch_config: &BatchStarkConfig,
     trace_poly_values: [Vec<PolynomialValues<F>>; N],
     public_inputs: &[Vec<F>; N],
     cross_table_lookups: &[CrossTableLookup<F>],
@@ -189,6 +190,7 @@ where
     F: RichField + Extendable<D>,
     C: GenericConfig<D, F = F>,
 {
+    let config = &batch_config.stark_config;
     let rate_bits = config.fri_config.rate_bits;
     let cap_height = config.fri_config.cap_height;
     ensure!(
@@ -411,13 +413,15 @@ where
     if let Some(known) = known_columns {
         known.observe(&mut challenger);
     }
-    config.observe(&mut challenger);
+    batch_config.observe(&mut challenger);
     for cap in &trace_caps {
         challenger.observe_cap(cap);
     }
 
     // Draw a single challenge set, shared by the lookups and CTLs of all tables.
     let has_aux = (0..N).any(|t| layout.num_aux_polys(t) > 0);
+    let ctl_pow_witness =
+        proof_of_work::<F, C, D>(&mut challenger, batch_config.ctl_proof_of_work_bits);
     let challenge_set =
         has_aux.then(|| get_grand_product_challenge_set(&mut challenger, config.num_challenges));
 
@@ -757,6 +761,8 @@ where
         }
     }
 
+    let ood_pow_witness =
+        proof_of_work::<F, C, D>(&mut challenger, batch_config.ood_proof_of_work_bits);
     let zeta = challenger.get_extension_challenge::<D>();
     // To avoid leaking witness data, we want to ensure that our opening locations, `zeta` and
     // `g * zeta`, are not in any table's subgroup. It suffices to check the largest subgroup,
@@ -856,6 +862,8 @@ where
         auxiliary_polys_caps,
         quotient_polys_caps,
         openings,
+        ctl_pow_witness,
+        ood_pow_witness,
         opening_proof,
         degree_bits,
     };
