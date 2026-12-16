@@ -216,7 +216,7 @@ def pearl_gemm_noisy(
         skip_reduction=False,  # skip_reduction
         skip_denoising=False,  # skip_denoising
     )
-    # ponytail: credited at launch, not completion; fine for a rate over seconds.
+    # Hashes are credited at launch, not completion; fine for a rate over seconds.
     get_async_manager().increment_inner_hashes(inner_hash_per_matmul(matmul_config, m, n, k))
 
     if submit_block:

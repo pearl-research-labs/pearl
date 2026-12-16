@@ -41,14 +41,15 @@ async def start_gateway(debug: bool = False):
     """Start the PearlGateway service."""
     logger.debug("Starting PearlGateway...")
 
-    gateway = PearlGateway(debug_mode=debug)
-    await gateway.start()
-
-    # Empty GATEWAY_METRICS_BIND disables the endpoint.
+    # Before the gateway starts, so a bad address or a port in use fails with
+    # nothing left running. Empty GATEWAY_METRICS_BIND disables the endpoint.
     metrics_bind = os.environ.get("GATEWAY_METRICS_BIND", "127.0.0.1:8339")
     if metrics_bind:
         start_metrics_server(metrics_bind)
         logger.info(f"Prometheus metrics at http://{metrics_bind}/metrics")
+
+    gateway = PearlGateway(debug_mode=debug)
+    await gateway.start()
 
     print("PearlGateway is running. Press Ctrl+C to stop.")
 
