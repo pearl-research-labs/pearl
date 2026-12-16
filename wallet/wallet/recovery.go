@@ -3,6 +3,7 @@ package wallet
 import (
 	"errors"
 	"fmt"
+	"maps"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/txscript"
@@ -34,14 +35,19 @@ type recoveryScan struct {
 	branches []*recoveryBranch
 	paths    map[string]recoveryPath
 	request  chain.FilterBlocksRequest
+	added    map[string]struct{} // scripts newly exposed by this batch
+
+	// Scripts with no earlier receipt through checkedThrough. This cache
+	// lasts only for one recovery pass on the same chain.
+	checked        map[string]struct{}
+	checkedThrough int32
 }
 
 func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 	scan := &recoveryScan{
 		paths: make(map[string]recoveryPath),
 		request: chain.FilterBlocksRequest{
-			Scripts:          make(map[string]struct{}),
-			WatchedOutPoints: make(map[wire.OutPoint][]byte),
+			Scripts: make(map[string]struct{}),
 		},
 	}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
@@ -51,9 +57,7 @@ func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 		if err != nil {
 			return err
 		}
-		for _, credit := range credits {
-			scan.request.WatchedOutPoints[credit.OutPoint] = credit.PkScript
-		}
+		scan.watchCredits(credits)
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		manager := w.Manager.ScopedKeyManager()
 		// Watch recorded outputs as they are. Only derive the lookahead
@@ -108,6 +112,9 @@ func (scan *recoveryScan) expand(w *Wallet) error {
 				key := string(script)
 				scan.paths[key] = recoveryPath{b, index}
 				scan.request.Scripts[key] = struct{}{}
+				if scan.added != nil {
+					scan.added[key] = struct{}{}
+				}
 			}
 		}
 		return nil
@@ -150,43 +157,140 @@ type recoveredTx struct {
 
 // filterBatch performs all network reads outside the wallet's write
 // transaction. The scan is discarded on any failure and rebuilt on retry.
-func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
-	var found []recoveredTx
-	for len(blocks) > 0 {
-		if w.ShuttingDown() {
-			return nil, ErrWalletShuttingDown
-		}
-		scan.request.Blocks = blocks
-		response, err := client.FilterBlocks(&scan.request)
-		if err != nil {
-			return nil, err
-		}
-		if response == nil {
-			break
-		}
-		meta := blocks[response.BatchIndex]
-		if err := scan.discover(w, response.Block); err != nil {
-			return nil, err
-		}
-		for _, tx := range response.Block.Transactions {
-			if !scan.request.Matches(tx) {
-				continue
+func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface,
+	blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
+
+	scan.added = make(map[string]struct{})
+	if len(blocks) == 0 {
+		return nil, nil
+	}
+	for {
+		var found []recoveredTx
+		retry := false
+		remaining := blocks
+		for len(remaining) > 0 {
+			if w.ShuttingDown() {
+				return nil, ErrWalletShuttingDown
 			}
-			rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, meta.Time)
+			scan.request.Blocks = remaining
+			response, err := client.FilterBlocks(&scan.request)
 			if err != nil {
 				return nil, err
 			}
-			for i, out := range tx.TxOut {
-				if _, ok := scan.request.Scripts[string(out.PkScript)]; ok {
-					op := wire.OutPoint{Hash: rec.Hash, Index: uint32(i)}
-					scan.request.WatchedOutPoints[op] = out.PkScript
-				}
+			if response == nil {
+				break
 			}
-			found = append(found, recoveredTx{rec, meta})
+			meta := remaining[response.BatchIndex]
+			before := len(scan.added)
+			if err := scan.discover(w, response.Block); err != nil {
+				return nil, err
+			}
+			// A later discovery can expose a receipt in a block that had
+			// no matches at all. Replay in order, including intervening spends.
+			if len(scan.added) > before && meta.Height > blocks[0].Height {
+				retry = true
+			}
+			for _, tx := range response.Block.Transactions {
+				if !scan.request.Matches(tx) {
+					continue
+				}
+				rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, meta.Time)
+				if err != nil {
+					return nil, err
+				}
+				for index, out := range tx.TxOut {
+					if _, ok := scan.request.Scripts[string(out.PkScript)]; ok {
+						op := wire.OutPoint{Hash: rec.Hash, Index: uint32(index)}
+						scan.request.WatchedOutPoints[op] = out.PkScript
+					}
+				}
+				found = append(found, recoveredTx{rec, meta})
+			}
+			remaining = remaining[response.BatchIndex+1:]
 		}
-		blocks = blocks[response.BatchIndex+1:]
+		if !retry {
+			return found, nil
+		}
 	}
-	return found, nil
+}
+
+// When a branch grows, check the next window of scripts together. This
+// avoids downloading the same historical filters for every new address.
+// The copies never extend the real lookahead or advance a stored index.
+func (scan *recoveryScan) prepareHistoryCheck(w *Wallet, first int32) error {
+	for script := range scan.added {
+		if _, ok := scan.checked[script]; ok {
+			continue
+		}
+		ahead := recoveryScan{paths: make(map[string]recoveryPath)}
+		ahead.request.Scripts = maps.Clone(scan.added)
+		for _, branch := range scan.branches {
+			if branch.next > branch.stored {
+				b := *branch
+				b.lookahead = nil
+				ahead.branches = append(ahead.branches, &b)
+			}
+		}
+		if err := ahead.expand(w); err != nil {
+			return err
+		}
+		scan.checked = ahead.request.Scripts
+		scan.checkedThrough = first - 1
+		break
+	}
+	return nil
+}
+
+// replayTarget finds the first receipt exposed in already committed blocks.
+// Its spend may also precede the current batch, so replay in order.
+func (scan *recoveryScan) replayTarget(w *Wallet, client chain.Interface,
+	birthday, through int32) (*waddrmgr.BlockStamp, error) {
+
+	first := max(1, birthday)
+	if len(scan.added) == 0 || through < first {
+		return nil, nil
+	}
+	if err := scan.prepareHistoryCheck(w, first); err != nil {
+		return nil, err
+	}
+	req := chain.FilterBlocksRequest{Scripts: scan.checked}
+	for h := scan.checkedThrough + 1; h <= through; h++ {
+		if w.ShuttingDown() {
+			return nil, ErrWalletShuttingDown
+		}
+		hash, err := client.GetBlockHash(int64(h))
+		if err != nil {
+			return nil, err
+		}
+		req.Blocks = append(req.Blocks, wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: h, Hash: *hash}})
+		if len(req.Blocks) < recoveryBatchSize && h < through {
+			continue
+		}
+		match, err := client.FilterBlocks(&req)
+		if err != nil {
+			return nil, err
+		}
+		if match != nil && scan.checked != nil {
+			// The hit may lie beyond the actual discovery window. Discard
+			// the cache and check this batch and the rest with exact scripts.
+			scan.checked = nil
+			req.Scripts = scan.added
+			match, err = client.FilterBlocks(&req)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if match != nil {
+			target, err := canonicalStampAt(client, req.Blocks[match.BatchIndex].Height-1)
+			return &target, err
+		}
+		req.Blocks = req.Blocks[:0]
+	}
+	scan.checkedThrough = through
+	for script := range scan.added {
+		delete(scan.checked, script)
+	}
+	return nil, nil
 }
 
 func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrmgr.BlockStamp) error {
@@ -219,17 +323,37 @@ func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrm
 	})
 }
 
+func (scan *recoveryScan) watchCredits(credits []wtxmgr.Credit) {
+	scan.request.WatchedOutPoints = make(map[wire.OutPoint][]byte, len(credits))
+	for _, credit := range credits {
+		scan.request.WatchedOutPoints[credit.OutPoint] = credit.PkScript
+	}
+}
+
 // recovery discovers payments through the backend's current tip. The live
 // rescan then starts at the last atomically committed batch.
 func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp) error {
-	_, best, err := client.GetBestBlock()
-	if err != nil {
-		return err
+	for {
+		_, best, err := client.GetBestBlock()
+		if err != nil {
+			return err
+		}
+		prev := w.Manager.SyncedTo()
+		switch {
+		case prev.Height == best:
+			return nil
+		case prev.Height > best:
+			return wtxmgr.ErrBlockReplaced
+		}
+		if err := w.recoverThrough(client, birthday.Height, prev, best); err != nil {
+			return err
+		}
 	}
-	prev := w.Manager.SyncedTo()
-	if prev.Height >= best {
-		return nil
-	}
+}
+
+// Fix the target before reading the account and address set. If the tip
+// advances during recovery, the next pass includes newly issued addresses.
+func (w *Wallet) recoverThrough(client chain.Interface, birthday int32, prev waddrmgr.BlockStamp, best int32) error {
 	scan, err := w.newRecoveryScan()
 	if err != nil {
 		return err
@@ -249,7 +373,7 @@ func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp)
 		}
 		prev = stamp
 		stamps = append(stamps, stamp)
-		if stamp.Height >= birthday.Height {
+		if stamp.Height >= birthday {
 			blocks = append(blocks, wtxmgr.BlockMeta{
 				Block: wtxmgr.Block{Hash: stamp.Hash, Height: stamp.Height}, Time: stamp.Timestamp,
 			})
@@ -261,13 +385,42 @@ func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp)
 		if err != nil {
 			return err
 		}
-		// A reorg while fetching filters invalidates the whole batch.
+		target, err := scan.replayTarget(w, client, birthday, stamps[0].Height-1)
+		if err != nil {
+			return err
+		}
+		// Validate the tip after resolving the rewind point so a reorg
+		// cannot splice an unchecked predecessor into our saved history.
 		hash, err := client.GetBlockHash(int64(stamp.Height))
 		if err != nil {
 			return err
 		}
 		if *hash != stamp.Hash {
 			return fmt.Errorf("%w: recovery tip at height %d", wtxmgr.ErrBlockReplaced, stamp.Height)
+		}
+		if target != nil {
+			recorded, err := w.recordedBlocks()
+			if err != nil {
+				return err
+			}
+			if err = w.rewindTo(client, w.Manager.SyncedTo(), *target, recorded, best); err != nil {
+				return err
+			}
+			// Keep the expanded scripts, but reload credits. A spend that
+			// was confirmed before this scan may now be pending again.
+			if err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+				credits, err := w.TxStore.OutputsToWatch(tx.ReadBucket(wtxmgrNamespaceKey))
+				if err != nil {
+					return err
+				}
+				scan.watchCredits(credits)
+				return nil
+			}); err != nil {
+				return err
+			}
+			prev = *target
+			stamps, blocks = stamps[:0], blocks[:0]
+			continue
 		}
 		if err := scan.commit(w, found, stamps); err != nil {
 			return err

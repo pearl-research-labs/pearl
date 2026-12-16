@@ -86,3 +86,125 @@ func recoverBlock(t *testing.T, w *Wallet, txs []*wire.MsgTx) {
 	require.NoError(t, w.recovery(c, testBirthdayStamp()))
 	require.Equal(t, c.tip, w.SyncedTo().Height)
 }
+
+func TestRecoveryFindsOutOfOrderReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		distance int32
+		index    uint32
+		received int64
+	}{
+		{1, 2, 200_000},
+		{recoveryBatchSize, 2, 200_000},
+		// Index four is only in the additional historical check. It
+		// must neither trigger a rewind nor extend the real gap limit.
+		{recoveryBatchSize, 4, 100_000},
+	} {
+		w := testWallet(t)
+		w.recoveryWindow = 2
+		var payments [2]*wire.MsgTx
+		require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+			for i, index := range []uint32{tc.index, 1} {
+				addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(
+					tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: index},
+				)
+				require.NoError(t, err)
+				payments[i] = recoveryTransaction(t, addr.Address())
+				payments[i].TxIn[0].PreviousOutPoint.Index = index
+			}
+			return nil
+		}))
+		start := w.SyncedTo()
+		first := start.Height + 1
+		c := &filterScriptChainClient{prev: start.Hash, tip: first + tc.distance}
+		c.filter = func(_ int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+			for i, b := range req.Blocks {
+				for j, h := range []int32{first, c.tip} {
+					if b.Height == h && req.Matches(payments[j]) {
+						return &chain.FilterBlocksResponse{
+							BatchIndex: uint32(i),
+							Block:      &wire.MsgBlock{Transactions: []*wire.MsgTx{payments[j]}},
+						}, nil
+					}
+				}
+			}
+			return nil, nil
+		}
+		require.NoError(t, w.recovery(c, &waddrmgr.BlockStamp{Height: first}))
+		balance, err := w.CalculateAccountBalance(0, 1)
+		require.NoError(t, err)
+		require.EqualValues(t, tc.received, balance, "index %d paid %d blocks earlier", tc.index, tc.distance)
+	}
+}
+
+func TestRecoveryRewindRestoresConfirmedSpenderWatch(t *testing.T) {
+	w := testWallet(t)
+	w.recoveryWindow = 2
+	var txs [4]*wire.MsgTx
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		for i, index := range map[int]uint32{0: 0, 1: 3, 3: 2} {
+			addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(
+				tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{Index: index},
+			)
+			require.NoError(t, err)
+			txs[i] = recoveryTransaction(t, addr.Address())
+			txs[i].TxIn[0].PreviousOutPoint.Index = index
+		}
+		return nil
+	}))
+	txs[2] = &wire.MsgTx{
+		TxIn:  []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Hash: txs[0].TxHash()}}},
+		TxOut: []*wire.TxOut{externalTaprootOutput(t, 99_000)},
+	}
+	start := w.SyncedTo()
+	first := start.Height + 1
+	c := &filterScriptChainClient{prev: start.Hash, tip: first + 2}
+	c.filter = func(_ int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+		for i, b := range req.Blocks {
+			tx := txs[b.Height-first]
+			if req.Matches(tx) {
+				return &chain.FilterBlocksResponse{
+					BatchIndex: uint32(i),
+					Block:      &wire.MsgBlock{Transactions: []*wire.MsgTx{tx}},
+				}, nil
+			}
+		}
+		return nil, nil
+	}
+	// The second sync starts with a fully spent credit. Discovering index
+	// two exposes index three and rewinds across the no-change spend.
+	for range 2 {
+		require.NoError(t, w.recovery(c, &waddrmgr.BlockStamp{Height: first}))
+		require.Equal(t, first+2, txDetails(t, w, txs[2].TxHash()).Block.Height)
+		c.tip++
+	}
+	require.NotNil(t, txDetails(t, w, txs[1].TxHash()))
+}
+
+func TestRecoveryAmortizesHistoricalChecks(t *testing.T) {
+	w := testWallet(t)
+	scan, err := w.newRecoveryScan()
+	require.NoError(t, err)
+	require.NoError(t, scan.expand(w))
+	branch := scan.branches[0]
+	var checked int
+	c := &filterScriptChainClient{}
+	c.filter = func(_ int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
+		checked += len(req.Blocks)
+		return nil, nil
+	}
+	// Discover one new address per batch. The earlier part of the chain
+	// need not be fetched again for every single address.
+	const batches = 100
+	for i := range int32(batches) {
+		branch.next++
+		branch.lookahead = branch.lookahead[1:]
+		scan.added = make(map[string]struct{})
+		require.NoError(t, scan.expand(w))
+		target, err := scan.replayTarget(w, c, 1, i*recoveryBatchSize)
+		require.NoError(t, err)
+		require.Nil(t, target)
+		branch.stored = branch.next
+	}
+	require.LessOrEqual(t, checked, batches*recoveryBatchSize)
+	t.Logf("checked %d historical filters", checked)
+}
