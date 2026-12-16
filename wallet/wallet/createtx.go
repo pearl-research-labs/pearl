@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"slices"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
@@ -46,6 +47,10 @@ func (v *spendView) inputCandidates(credits []*ownedOutput) iter.Seq[txauthor.In
 	}
 }
 
+func retryableFundingError(err error) bool {
+	return errors.Is(err, txauthor.ErrInsufficientFunds) || errors.Is(err, txauthor.ErrTxTooLarge)
+}
+
 // authorPayment tries confirmed funds first. With pending change, try
 // bounded alternatives for package and fee constraints. These attempts
 // only build unsigned transactions, never retry signing or publication.
@@ -60,14 +65,11 @@ func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut,
 		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
 		return txauthor.NewUnsignedTransaction(outputs, rate, inputs, template[:])
 	}
-	retryable := func(err error) bool {
-		return errors.Is(err, txauthor.ErrInsufficientFunds) || errors.Is(err, txauthor.ErrTxTooLarge)
-	}
 	best, err := author()
 	if len(coins) < 2 ||
 		coins[len(coins)-1].Height >= 0 ||
 		(err == nil && !maximum) ||
-		(err != nil && !retryable(err)) {
+		(err != nil && !retryableFundingError(err)) {
 		return best, err
 	}
 	// Try the most valuable coins at each depth before preferring
@@ -93,7 +95,7 @@ func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut,
 		slices.SortStableFunc(coins, order)
 		next, nextErr := author()
 		if nextErr != nil {
-			if retryable(nextErr) {
+			if retryableFundingError(nextErr) {
 				continue
 			}
 			return nil, nextErr
@@ -202,11 +204,35 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account *uint32, minconf int
 	return plan, nil
 }
 
-// selectPayment authors from the eligible coins of one account, or of the
-// whole wallet when account is nil. A payment from the whole wallet tries
-// each account alone in account order, so it joins coins of several
-// accounts, which links them on-chain, only when no single account can pay.
-// Max spends every eligible coin of the wallet.
+// singleAccountChoices tries confirmed funds across all accounts before
+// considering pending change. Within each pass the lowest account wins.
+func singleAccountChoices(eligible []*ownedOutput) [][]*ownedOutput {
+	byAccount := make(map[uint32][]*ownedOutput)
+	for _, out := range eligible {
+		id := out.InternalAccount()
+		byAccount[id] = append(byAccount[id], out)
+	}
+	if len(byAccount) < 2 {
+		return nil // The whole-wallet attempt already covers this case.
+	}
+
+	var confirmed, withChange [][]*ownedOutput
+	for _, id := range slices.Sorted(maps.Keys(byAccount)) {
+		coins := byAccount[id]
+		// candidates orders confirmed outputs before pending change.
+		if i := slices.IndexFunc(coins, func(out *ownedOutput) bool { return out.Height < 0 }); i >= 0 {
+			withChange = append(withChange, coins)
+			coins = coins[:i]
+		}
+		if len(coins) > 0 {
+			confirmed = append(confirmed, coins)
+		}
+	}
+	return append(confirmed, withChange...)
+}
+
+// Whole-wallet payments link accounts on chain only when no single account
+// can pay. Max considers all eligible coins together.
 func (w *Wallet) selectPayment(v *spendView, outputs []*wire.TxOut, account *uint32, minconf int32,
 	rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
 
@@ -215,19 +241,9 @@ func (w *Wallet) selectPayment(v *spendView, outputs []*wire.TxOut, account *uin
 		return nil, err
 	}
 	if account == nil && !maximum {
-		var accounts []uint32
-		for _, out := range eligible {
-			if !slices.Contains(accounts, out.InternalAccount()) {
-				accounts = append(accounts, out.InternalAccount())
-			}
-		}
-		slices.Sort(accounts)
-		for _, id := range accounts {
-			coins := slices.DeleteFunc(slices.Clone(eligible), func(out *ownedOutput) bool {
-				return out.InternalAccount() != id
-			})
+		for _, coins := range singleAccountChoices(eligible) {
 			a, err := v.authorPayment(coins, outputs, rate, false)
-			if !errors.Is(err, txauthor.ErrInsufficientFunds) {
+			if !retryableFundingError(err) {
 				return a, err
 			}
 		}

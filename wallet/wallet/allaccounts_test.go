@@ -158,6 +158,50 @@ func TestAllAccountsSelection(t *testing.T) {
 	}
 }
 
+func TestAllAccountsSkipsOversizedPayment(t *testing.T) {
+	w, _ := openV115Payer(t)
+	v, err := w.spendSnapshot()
+	require.NoError(t, err)
+	first, err := w.candidates(v, new(uint32(0)), 1)
+	require.NoError(t, err)
+	second, err := w.candidates(v, new(uint32(1)), 1)
+	require.NoError(t, err)
+
+	// Account zero hits the size limit before it reaches the amount.
+	v.outputs = map[wire.OutPoint]*ownedOutput{second[0].OutPoint: second[0]}
+	for i := range 1800 {
+		coin := *first[0]
+		coin.Index, coin.Amount = uint32(i), 1000
+		v.outputs[coin.OutPoint] = &coin
+	}
+	outputs := []*wire.TxOut{externalTaprootOutput(t, 3_000_000)}
+	_, err = w.selectPayment(v, outputs, new(uint32(0)), 1, 1000, false)
+	require.ErrorIs(t, err, txauthor.ErrTxTooLarge)
+	payment, err := w.selectPayment(v, outputs, nil, 1, 1000, false)
+	require.NoError(t, err)
+	require.Len(t, payment.Tx.TxIn, 1)
+	require.Equal(t, second[0].OutPoint, payment.Tx.TxIn[0].PreviousOutPoint)
+}
+
+func TestAllAccountsPrefersConfirmedFunds(t *testing.T) {
+	w, _ := openV115Payer(t)
+	out := externalTaprootOutput(t, 10_000)
+	_, _, err := w.SendPayment([]*wire.TxOut{out}, new(uint32(0)), 1, 1000, nil)
+	require.NoError(t, err)
+	lockCoins(t, w, func(out *ownedOutput) bool { return out.InternalAccount() == 0 && out.Height >= 0 })
+	change, err := quoteAccount(w, out, 0, 0)
+	require.NoError(t, err)
+	require.Len(t, change.Ancestors, 1)
+
+	quote, err := w.QuotePayment(out, 0, 1000, false)
+	require.NoError(t, err)
+	require.Empty(t, quote.Ancestors)
+	require.Equal(t, []uint32{1}, inputAccounts(t, eligibleByAccount(t, w, 0), quote.Inputs))
+	// Legacy sends cannot approve pending ancestors.
+	_, _, err = w.SendPayment([]*wire.TxOut{out}, nil, 0, 1000, nil)
+	require.NoError(t, err)
+}
+
 // TestAllAccountsErrors checks that a payment from all accounts fails as a payment from one account does: with
 // insufficient funds above the wallet's total, and with the first non-funding error.
 func TestAllAccountsErrors(t *testing.T) {
