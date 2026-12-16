@@ -197,6 +197,27 @@ func TestRollbackKeepsEarlierConfirmation(t *testing.T) {
 	require.Equal(t, dumpStore(t, want), dumpStore(t, s))
 }
 
+func TestRollbackKeepsEarlierParentAndChild(t *testing.T) {
+	funding, payment, _, child := replacementTxs(t)
+	first, parentBlock, childBlock := makeBlockMeta(99), makeBlockMeta(100), makeBlockMeta(101)
+	orphan := makeBlockMeta(102)
+	want := newScanTestStore(t)
+	s := newScanTestStore(t)
+	for _, store := range []*scanTestStore{want, s} {
+		store.insertAt(t, &first, funding)
+		store.insertAt(t, &parentBlock, payment)
+		store.insertAt(t, &childBlock, child)
+	}
+	s.insertAt(t, &orphan, payment, child)
+	rollback(t, s, orphan.Height)
+	require.Equal(t, dumpStore(t, want), dumpStore(t, s))
+
+	// The retained debit must still point to the earlier parent credit.
+	rollback(t, s, childBlock.Height)
+	rollback(t, want, childBlock.Height)
+	require.Equal(t, dumpStore(t, want), dumpStore(t, s))
+}
+
 func TestRollbackDuplicateReward(t *testing.T) {
 	original := makeBlockMeta(100)
 	replacement := replacementOf(&original)

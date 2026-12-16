@@ -454,12 +454,20 @@ func moveDebits(ns walletdb.ReadWriteBucket, rec *TxRecord, from, to Block) erro
 		if key == nil {
 			continue
 		}
-		amount, err := spendCredit(ns, credit, &spender)
+		// When the parent was duplicated too, the retained debit points
+		// to its original credit. The detached credit may already be gone.
+		retained, _, err := existsDebit(ns, &rec.Hash, spender.index, &to)
 		if err != nil {
 			return err
 		}
-		if err := putDebit(ns, &rec.Hash, spender.index, amount, &to, credit); err != nil {
-			return err
+		if retained == nil {
+			amount, err := spendCredit(ns, credit, &spender)
+			if err != nil {
+				return err
+			}
+			if err := putDebit(ns, &rec.Hash, spender.index, amount, &to, credit); err != nil {
+				return err
+			}
 		}
 		if err := deleteRawDebit(ns, key); err != nil {
 			return err
