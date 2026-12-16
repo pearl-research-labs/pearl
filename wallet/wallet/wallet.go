@@ -119,10 +119,6 @@ type Wallet struct {
 	lockState          chan bool
 	changePassphrase   chan changePassphraseRequest
 
-	// pendingLock carries a timed unlock's relock timeout from a stopped walletLocker to the next one, since the
-	// address manager stays unlocked across Stop and Start.
-	pendingLock <-chan time.Time
-
 	chainParams *chaincfg.Params
 	wg          sync.WaitGroup
 
@@ -1314,12 +1310,10 @@ func (w *Wallet) endRecovery() <-chan struct{} {
 
 // walletLocker manages the locked/unlocked state of a wallet.
 func (w *Wallet) walletLocker() {
-	// Resume the relock timeout a previous run left pending. Start runs this goroutine only after the previous one
-	// has exited.
-	timeout := w.pendingLock
+	defer w.wg.Done()
+	var timeout <-chan time.Time
 	holdChan := make(heldUnlock)
 	quit := w.quitChan()
-out:
 	for {
 		select {
 		case req := <-w.unlockRequests:
@@ -1375,8 +1369,9 @@ out:
 			continue
 
 		case <-quit:
-			w.pendingLock = timeout
-			break out
+			// A restart must never inherit an unlocked manager.
+			w.lockManager()
+			return
 
 		case <-w.lockRequests:
 		case <-timeout:
@@ -1390,14 +1385,14 @@ out:
 		<-w.endRecovery()
 
 		timeout = nil
-		err := w.Manager.Lock()
-		if err != nil && !waddrmgr.IsError(err, waddrmgr.ErrLocked) {
-			log.Errorf("Could not lock wallet: %v", err)
-		} else {
-			log.Info("The wallet has been locked")
-		}
+		w.lockManager()
 	}
-	w.wg.Done()
+}
+
+func (w *Wallet) lockManager() {
+	if err := w.Manager.Lock(); err != nil && !waddrmgr.IsError(err, waddrmgr.ErrLocked) {
+		log.Errorf("Could not lock wallet: %v", err)
+	}
 }
 
 // Unlock unlocks the wallet's address manager and relocks it after timeout has
