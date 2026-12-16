@@ -138,9 +138,9 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 	// crowd out a more valuable coin of the same depth.
 	mixed := []*ownedOutput{coin(13, 100_000), coin(12, 90_000), coin(12, 80_000), coin(12, 10_000)}
 	v.pending[mixed[1].Hash].AddTxOut(wire.NewTxOut(1, script))
-	// Here neither the largest nor the shallowest coin leaves room
-	// for both 12-parent chains.
-	deep := []*ownedOutput{coin(24, 100_000), coin(12, 90_000), coin(12, 80_000), coin(1, 10_000)}
+	// Taking the largest, shallowest or highest-value-per-slot coin
+	// leaves too little room for the two 12-parent chains.
+	deep := []*ownedOutput{coin(24, 100_000), coin(12, 90_000), coin(12, 80_000), coin(1, 18_000)}
 	for _, pool := range [][]*ownedOutput{mixed, deep} {
 		for _, amount := range []int64{0, 150_000} {
 			outputs := []*wire.TxOut{wire.NewTxOut(amount, script)}

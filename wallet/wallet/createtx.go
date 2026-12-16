@@ -57,60 +57,89 @@ func retryableFundingError(err error) bool {
 func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut,
 	rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
 
-	author := func() (*txauthor.AuthoredTx, error) {
-		inputs := v.inputCandidates(coins)
+	author := func(pool []*ownedOutput) (*txauthor.AuthoredTx, error) {
+		inputs := v.inputCandidates(pool)
 		if maximum {
 			return txauthor.NewMaxTransaction(outputs[0].PkScript, rate, inputs)
 		}
 		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
 		return txauthor.NewUnsignedTransaction(outputs, rate, inputs, template[:])
 	}
-	best, err := author()
+	best, err := author(coins)
 	if len(coins) < 2 ||
 		coins[len(coins)-1].Height >= 0 ||
 		(err == nil && !maximum) ||
 		(err != nil && !retryableFundingError(err)) {
 		return best, err
 	}
-	// Try the most valuable coins at each depth before preferring
-	// smaller packages. Either count or size can be the binding limit.
-	sizes := make(map[chainhash.Hash]int64)
-	for id, ids := range v.verified {
-		sizes[id] = v.ancestorSize(ids)
-	}
-	byCount := func(a, b *ownedOutput) int {
-		return cmp.Compare(len(v.verified[a.Hash]), len(v.verified[b.Hash]))
-	}
-	byPackage := func(a, b *ownedOutput) int {
-		return cmp.Or(byCount(a, b), cmp.Compare(sizes[a.Hash], sizes[b.Hash]))
-	}
-	byValue := func(a, b *ownedOutput) int { return cmp.Compare(b.Amount, a.Amount) }
-	// A small shallow payment and a large deep one can each displace
-	// two more valuable inputs. Try value per package slot as well.
-	valuePerSlot := func(out *ownedOutput) btcutil.Amount {
-		return out.Amount / btcutil.Amount(1+len(v.verified[out.Hash]))
-	}
-	bySlot := func(a, b *ownedOutput) int { return cmp.Compare(valuePerSlot(b), valuePerSlot(a)) }
-	for _, order := range []func(a, b *ownedOutput) int{byCount, byPackage, byValue, bySlot} {
-		if best != nil && !maximum {
-			break
-		}
-		if slices.IsSortedFunc(coins, order) {
-			continue
-		}
-		slices.SortStableFunc(coins, order)
-		next, nextErr := author()
+	for pool := range v.fundingAlternatives(coins) {
+		next, nextErr := author(pool)
 		if nextErr != nil {
 			if retryableFundingError(nextErr) {
 				continue
 			}
 			return nil, nextErr
 		}
+		if !maximum {
+			return next, nil
+		}
 		if best == nil || next.TotalInput-next.Fee > best.TotalInput-best.Fee {
 			best, err = next, nil
 		}
 	}
 	return best, err
+}
+
+// fundingAlternatives preserves candidate order within each subset.
+// Larger wallets use a bounded number of passes instead of a subset search.
+func (v *spendView) fundingAlternatives(coins []*ownedOutput) iter.Seq[[]*ownedOutput] {
+	return func(yield func([]*ownedOutput) bool) {
+		// At most 254 alternatives. The full set has already been tried.
+		if len(coins) <= 8 {
+			pool := make([]*ownedOutput, 0, len(coins))
+			for mask := (1 << len(coins)) - 2; mask > 0; mask-- {
+				pool = pool[:0]
+				for i, coin := range coins {
+					if mask&(1<<i) != 0 {
+						pool = append(pool, coin)
+					}
+				}
+				if !yield(pool) {
+					return
+				}
+			}
+			return
+		}
+
+		// Try the most valuable coins at each depth before preferring
+		// smaller packages. Either count or size can be the binding limit.
+		sizes := make(map[chainhash.Hash]int64)
+		for id, ids := range v.verified {
+			sizes[id] = v.ancestorSize(ids)
+		}
+		byCount := func(a, b *ownedOutput) int {
+			return cmp.Compare(len(v.verified[a.Hash]), len(v.verified[b.Hash]))
+		}
+		byPackage := func(a, b *ownedOutput) int {
+			return cmp.Or(byCount(a, b), cmp.Compare(sizes[a.Hash], sizes[b.Hash]))
+		}
+		byValue := func(a, b *ownedOutput) int { return cmp.Compare(b.Amount, a.Amount) }
+		// A small shallow payment and a large deep one can each displace
+		// two more valuable inputs. Try value per package slot as well.
+		valuePerSlot := func(out *ownedOutput) btcutil.Amount {
+			return out.Amount / btcutil.Amount(1+len(v.verified[out.Hash]))
+		}
+		bySlot := func(a, b *ownedOutput) int { return cmp.Compare(valuePerSlot(b), valuePerSlot(a)) }
+		for _, order := range []func(a, b *ownedOutput) int{byCount, byPackage, byValue, bySlot} {
+			if slices.IsSortedFunc(coins, order) {
+				continue
+			}
+			slices.SortStableFunc(coins, order)
+			if !yield(coins) {
+				return
+			}
+		}
+	}
 }
 
 // PaymentQuote reports the cost of a proposed payment in grains. Quoting

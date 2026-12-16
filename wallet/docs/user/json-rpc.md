@@ -81,7 +81,9 @@ For a whole-wallet payment, Oyster tries each account in numerical order
 using confirmed coins first. At `minconf=0` it then tries each account
 with eligible pending change. Only if no single account can pay does it
 combine coins across accounts, linking them on-chain. Max considers all
-eligible coins together. Whole-wallet change goes to account zero.
+eligible coins together. With many pending inputs, the search is bounded.
+A different combination may become spendable once a parent confirms.
+Whole-wallet change goes to account zero.
 Legacy sends cannot approve pending ancestors. With `sendmany` and `"*"`,
 Oyster considers only confirmed coins, even at `minconf=0`.
 
