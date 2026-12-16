@@ -298,9 +298,9 @@ func (w *Wallet) SetChainSynced(synced bool) {
 
 // activeData watches credits only for supported addresses. Historical
 // credits for imported keys remain in the store for transaction history.
-func (w *Wallet) activeData(dbtx walletdb.ReadWriteTx) ([]btcutil.Address, []wtxmgr.Credit, error) {
+func (w *Wallet) activeData(dbtx walletdb.ReadTx) ([]btcutil.Address, []wtxmgr.Credit, error) {
 	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
-	txmgrNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
+	txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
 
 	var addrs []btcutil.Address
 	err := w.Manager.ForEachRelevantActiveAddress(
@@ -444,7 +444,7 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		addrs   []btcutil.Address
 		unspent []wtxmgr.Credit
 	)
-	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
+	err = walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
 		addrs, unspent, err = w.activeData(dbtx)
 		return err
 	})
@@ -745,8 +745,7 @@ func (w *Wallet) recovery(chainClient chain.Interface, birthdayBlock *waddrmgr.B
 		scopedMgrs[scopedMgr.Scope()] = scopedMgr
 	}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		txMgrNS := tx.ReadBucket(wtxmgrNamespaceKey)
-		credits, err := w.TxStore.UnspentOutputs(txMgrNS)
+		_, credits, err := w.activeData(tx)
 		if err != nil {
 			return err
 		}

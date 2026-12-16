@@ -200,7 +200,7 @@ func TestImportedKeyCredits(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		_, watched, err := w.activeData(tx)
 		require.NoError(t, err)
 		require.Len(t, watched, 1)
