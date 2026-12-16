@@ -23,7 +23,7 @@ const consoleUnusableFlags = btcjson.UFWebsocketOnly | btcjson.UFNotification
 
 // consoleScreen is an interactive raw JSON-RPC prompt with method
 // autocompletion. Unknown methods are still sent verbatim: oyster forwards
-// anything it does not handle to pearld, so node RPCs work here too.
+// the node methods it does not handle to pearld, so node RPCs work here too.
 func consoleScreen(c *client) error {
 	methods := usableMethods()
 

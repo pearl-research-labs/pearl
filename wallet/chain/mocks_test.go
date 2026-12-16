@@ -9,12 +9,10 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil/gcs"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
-	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/spv/banman"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
-	"github.com/stretchr/testify/mock"
 )
 
 var (
@@ -174,56 +172,3 @@ func (m *mockChainService) BlockHeaderTipHeight() (int32, error) {
 func (m *mockChainService) FilterHeaderTipHeight() (int32, error) {
 	return 0, errNotImplemented
 }
-
-// mockRPCClient mocks the rpcClient interface.
-type mockRPCClient struct {
-	mock.Mock
-}
-
-// Compile time assert the implementation.
-var _ batchClient = (*mockRPCClient)(nil)
-
-func (m *mockRPCClient) GetRawMempoolAsync() rpcclient.
-	FutureGetRawMempoolResult {
-
-	args := m.Called()
-	return args.Get(0).(rpcclient.FutureGetRawMempoolResult)
-}
-
-func (m *mockRPCClient) GetRawTransactionAsync(
-	txHash *chainhash.Hash) rpcclient.FutureGetRawTransactionResult {
-
-	args := m.Called(txHash)
-
-	tx := args.Get(0)
-	if tx == nil {
-		return nil
-	}
-
-	return args.Get(0).(rpcclient.FutureGetRawTransactionResult)
-}
-
-func (m *mockRPCClient) Send() error {
-	args := m.Called()
-	return args.Error(0)
-}
-
-// mockGetRawTxReceiver mocks the getRawTxReceiver interface.
-type mockGetRawTxReceiver struct {
-	*rpcclient.FutureGetRawTransactionResult
-	mock.Mock
-}
-
-func (m *mockGetRawTxReceiver) Receive() (*btcutil.Tx, error) {
-	args := m.Called()
-
-	tx := args.Get(0)
-	if tx == nil {
-		return nil, args.Error(1)
-	}
-
-	return args.Get(0).(*btcutil.Tx), args.Error(1)
-}
-
-// Compile time assert the implementation.
-var _ getRawTxReceiver = (*mockGetRawTxReceiver)(nil)

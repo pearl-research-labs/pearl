@@ -28,7 +28,7 @@ func testCoin(n int, amount float64, address string, locked bool) coinRow {
 	return coinRow{
 		op:     op,
 		key:    op.String(),
-		meta:   coinMeta{amount: amount, address: address, spendable: true},
+		meta:   coinMeta{amount: amount, address: address},
 		known:  true,
 		confs:  10,
 		locked: locked,

@@ -345,17 +345,6 @@ func (c *client) changePassphrase(old, new string) error {
 	return err
 }
 
-func (c *client) importPrivKey(wif string, rescan bool) error {
-	decoded, err := btcutil.DecodeWIF(wif)
-	if err != nil {
-		return fmt.Errorf("invalid WIF key: %w", err)
-	}
-	_, err = traced(c, "importprivkey", func() (struct{}, error) {
-		return struct{}{}, c.rpc.ImportPrivKeyRescan(decoded, "imported", rescan)
-	})
-	return err
-}
-
 func (c *client) dumpPrivKey(addr string) (string, error) {
 	decoded, err := btcutil.DecodeAddress(addr, c.cfg.activeNet.Params)
 	if err != nil {

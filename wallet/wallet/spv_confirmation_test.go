@@ -81,8 +81,7 @@ func TestSPVMinedConflictRemovesRetainedDescendants(t *testing.T) {
 
 	// Sign an alternative spend while the funding output is available, but leave it unpublished until it arrives in
 	// a verified block notification.
-	conflict, err := w.CreateSimpleTx(nil, 0, []*wire.TxOut{externalTaprootOutput(t, 60_000)},
-		1, 1000, CoinSelectionLargest, false)
+	conflict, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 60_000)}, 0, 1, 1000)
 	require.NoError(t, err)
 	require.Equal(t, funding, conflict.Tx.TxIn[0].PreviousOutPoint)
 	require.NotEmpty(t, conflict.Tx.TxIn[0].DecodeWitness())
