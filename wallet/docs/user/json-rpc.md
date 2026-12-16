@@ -71,17 +71,18 @@ current parameters and result fields. `getinfo` reports wallet fields only.
 The default account is account zero even if it was renamed. In address
 requests and balances, an empty account string selects account zero. An
 explicit name always follows the named account.
-Legacy unreviewed sends still require a name or `"*"` when taking an account.
 
-`getbalancesnapshot`, `getpaymentquote` and `sendpayment` take no account
-argument. They always read and pay from the whole wallet. In `sendmany`, the
-account `"*"` pays from the whole wallet too, as `"*"` reads the whole
-wallet in `getbalance`. A whole-wallet payment still pays from the coins of
-one account when one can: the default account first, then the others in
-account order. A payment that no single account can fund joins coins of
-several accounts in one transaction, which links them on-chain. Max spends
-every eligible coin. Change goes to the default account. In `sendmany`, an
-empty string or a name pays from that account only and returns change to it.
+`getbalancesnapshot`, `getpaymentquote` and `sendpayment` always use the
+whole wallet. For `sendmany`, pass `"*"` for the whole wallet or the current
+account name to spend from that account and return change to it. An empty
+string does not select account zero in `sendmany`.
+
+For a whole-wallet payment, Oyster tries each account in numerical order
+using confirmed coins first. At `minconf=0` it then tries each account
+with eligible pending change. Only if no single account can pay does it
+combine coins across accounts, linking them on-chain. Max considers all
+eligible coins together. Whole-wallet change goes to account zero.
+Legacy sends cannot approve pending ancestors.
 
 Oyster no longer creates or renames accounts. `createnewaccount`,
 `renameaccount`, `getaccount` and `getaccountaddress` return

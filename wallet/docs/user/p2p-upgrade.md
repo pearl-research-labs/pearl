@@ -77,12 +77,15 @@ are removed too. Use `getnewaddress` for a fresh receiving address and
 `validateaddress` for the account of an address. Existing accounts keep
 working under their current names, and a new wallet has one account. To
 keep funds apart, use separate wallets.
-`getpaymentquote` and `sendpayment` take no account and always pay from the
-whole wallet, as `sendmany` does with the account `"*"`. Oyster pays from
-one account when one can, the default account first. A payment no single
-account can fund joins coins of several accounts in one transaction, which
-links them on-chain. Its change goes to the default account. In `sendmany`,
-an empty string and account names pay from that account only, as before.
+
+`getpaymentquote` and `sendpayment` use the whole wallet. For `sendmany`,
+pass `"*"` for the whole wallet or the current name of a single account.
+An empty string does not select the default account.
+
+Oyster tries to pay from one account using confirmed coins before it
+considers pending change. If no single account can pay, a whole-wallet
+payment can link accounts on-chain. Whole-wallet change goes to account
+zero. See [account selection](json-rpc.md#addresses-and-accounts).
 
 ## First synchronization
 
