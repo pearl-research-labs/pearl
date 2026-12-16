@@ -21,24 +21,46 @@ import (
 
 // activeData builds the common watch set for recovery and live rescans.
 // The store can also contain credits for unsupported historical addresses.
-func (w *Wallet) activeData(dbtx walletdb.ReadTx) ([]btcutil.Address, chain.FilterBlocksRequest, error) {
-	filter := chain.FilterBlocksRequest{Scripts: make(map[string]struct{})}
+func (scan *recoveryScan) activeData(w *Wallet, dbtx walletdb.ReadTx) ([]btcutil.Address, error) {
+	ns := dbtx.ReadBucket(waddrmgrNamespaceKey)
+	manager := w.Manager.ScopedKeyManager()
+	scan.request.Scripts = make(map[string]struct{})
 	var addrs []btcutil.Address
-	err := w.Manager.ForEachActiveAddress(dbtx.ReadBucket(waddrmgrNamespaceKey), func(addr btcutil.Address) error {
-		script, err := txscript.PayToAddrScript(addr)
+	err := manager.ForEachAccount(ns, func(account uint32) error {
+		props, err := manager.AccountProperties(ns, account)
 		if err != nil {
 			return err
 		}
-		filter.Scripts[string(script)] = struct{}{}
-		addrs = append(addrs, addr)
-		return nil
+		var branches [2]*recoveryBranch
+		for branch, count := range []uint32{props.ExternalKeyCount, props.InternalKeyCount} {
+			b := &recoveryBranch{
+				manager: manager, account: account, branch: uint32(branch),
+				stored: count, next: count, horizon: count,
+			}
+			branches[branch] = b
+			scan.branches = append(scan.branches, b)
+		}
+		return manager.ForEachAccountAddress(ns, account, func(ma waddrmgr.ManagedAddress) error {
+			script, err := txscript.PayToAddrScript(ma.Address())
+			if err != nil {
+				return err
+			}
+			scan.request.Scripts[string(script)] = struct{}{}
+			addrs = append(addrs, ma.Address())
+			if scan.unused != nil && !ma.Used(ns) {
+				branch := waddrmgr.ExternalBranch
+				if ma.Internal() {
+					branch = waddrmgr.InternalBranch
+				}
+				scan.unused[string(script)] = branches[branch]
+			}
+			return nil
+		})
 	})
 	if err != nil {
-		return nil, filter, err
+		return nil, err
 	}
-
-	err = w.watchCredits(dbtx, &filter)
-	return addrs, filter, err
+	return addrs, w.watchCredits(dbtx, &scan.request)
 }
 
 // Include reserved inputs so even a payment without change can be
@@ -125,22 +147,16 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp, detached *cha
 	// Finally, we'll trigger a wallet rescan and request notifications for
 	// transactions sending to all wallet addresses and spending all wallet
 	// UTXOs.
-	var (
-		addrs  []btcutil.Address
-		filter chain.FilterBlocksRequest
-	)
+	var addrs []btcutil.Address
+	var scan recoveryScan
 	err = walletdb.View(w.db, func(dbtx walletdb.ReadTx) error {
-		addrs, filter, err = w.activeData(dbtx)
+		addrs, err = scan.activeData(w, dbtx)
 		if err != nil || w.recoveryWindow == 0 {
 			return err
 		}
 		ns := dbtx.ReadBucket(waddrmgrNamespaceKey)
-		branches, err := w.recoveryBranches(ns)
-		if err != nil {
-			return err
-		}
 		w.liveLookahead = make(map[string]struct{})
-		return w.expandWindow(ns, branches, func(_ recoveryPath, addr btcutil.Address, script string) {
+		return w.expandWindow(ns, scan.branches, func(_ recoveryPath, addr btcutil.Address, script string) {
 			addrs = append(addrs, addr)
 			w.liveLookahead[script] = struct{}{}
 		})
@@ -149,7 +165,7 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp, detached *cha
 		return err
 	}
 
-	outpoints := filter.WatchedOutPoints
+	outpoints := scan.request.WatchedOutPoints
 	startStamp := w.Manager.SyncedTo()
 	log.Infof("Started rescan from block %v (height %d) for %d addrs, %d outpoints", startStamp.Hash,
 		startStamp.Height, len(addrs), len(outpoints))

@@ -184,16 +184,17 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
 
 	var owned []btcutil.Address
 	for i, output := range rec.MsgTx.TxOut {
-		// An address issued after the live filter was installed is already
-		// ours, but the filter still needs to advance past it.
-		if block != nil && watched == nil {
-			if _, match := w.liveLookahead[string(output.PkScript)]; match {
-				return nil, errDiscoverAddress
-			}
-		}
 		ma, err := w.scriptOwner(addrNs, output.PkScript)
 		if err != nil {
 			return nil, err
+		}
+		// NewAddress can register a script beyond the original lookahead.
+		// Its first receipt also needs a full block and a fresh window.
+		if block != nil && watched == nil && w.recoveryWindow > 0 {
+			_, match := w.liveLookahead[string(output.PkScript)]
+			if match || (ma != nil && !ma.Used(addrNs)) {
+				return nil, errDiscoverAddress
+			}
 		}
 		if ma == nil {
 			continue

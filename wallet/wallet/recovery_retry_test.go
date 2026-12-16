@@ -68,8 +68,13 @@ func TestRecoveryFollowsAdvancingTip(t *testing.T) {
 	client := &filterScriptChainClient{prev: tip.Hash, tip: tip.Height + 1}
 	client.filter = func(call int, req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
 		require.Len(t, req.Blocks, 1)
-		require.Equal(t, client.tip, req.Blocks[0].Height)
 		require.NotEmpty(t, req.Scripts)
+		if call == 2 {
+			// Check the earlier block for the new account's lookahead.
+			require.Equal(t, tip.Height+1, req.Blocks[0].Height)
+			return nil, nil
+		}
+		require.Equal(t, client.tip, req.Blocks[0].Height)
 		if call == 0 {
 			account, err := w.NextAccount("during recovery")
 			require.NoError(t, err)
@@ -81,7 +86,7 @@ func TestRecoveryFollowsAdvancingTip(t *testing.T) {
 		return recoveryPayment(t, req, issued), nil
 	}
 	require.NoError(t, w.recovery(client, &tip))
-	require.Equal(t, 2, client.calls)
+	require.Equal(t, 3, client.calls)
 	require.Equal(t, client.tip, w.SyncedTo().Height)
 	balance, err := w.CalculateAccountBalance(1, 1)
 	require.NoError(t, err)

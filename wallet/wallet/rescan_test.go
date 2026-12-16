@@ -496,19 +496,30 @@ func (c *liveRecoveryClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chai
 	return nil, nil
 }
 
-func TestLiveRecoveryWindow(t *testing.T) {
-	t.Run("restored", func(t *testing.T) { testLiveRecoveryWindow(t, false, false) })
-	t.Run("issued after sync", func(t *testing.T) { testLiveRecoveryWindow(t, true, false) })
-	t.Run("earlier receipt", func(t *testing.T) { testLiveRecoveryWindow(t, true, true) })
+type liveWindowCase struct {
+	name            string
+	issued          uint32
+	earlier, reopen bool
 }
 
-func testLiveRecoveryWindow(t *testing.T, issue, earlier bool) {
+func TestLiveRecoveryWindow(t *testing.T) {
+	for _, tc := range []liveWindowCase{
+		{name: "restored"},
+		{name: "issued after sync", issued: 1},
+		{name: "issued beyond window", issued: 3},
+		{name: "earlier receipt", issued: 1, earlier: true},
+		{name: "restart between blocks", issued: 1, earlier: true, reopen: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testLiveRecoveryWindow(t, tc) })
+	}
+}
+
+func testLiveRecoveryWindow(t *testing.T, tc liveWindowCase) {
 	w := newRescanTestWallet(t)
-	// Index zero is stored. Exercise both ends of the live window.
 	w.recoveryWindow = 2
-	index := w.recoveryWindow
-	if issue {
-		index = 1
+	index := tc.issued
+	if index == 0 {
+		index = w.recoveryWindow
 	}
 	w.Lock()
 	var first, next btcutil.Address
@@ -534,18 +545,20 @@ func testLiveRecoveryWindow(t *testing.T, issue, earlier bool) {
 	c.notify(t, chain.ClientConnected{})
 	c.barrier(t)
 	initial := receive(t, c.rescans, "initial live watches")
-	require.Contains(t, encodeAddrs(initial.addrs), first.EncodeAddress())
+	require.Equal(t, index <= w.recoveryWindow, slices.Contains(encodeAddrs(initial.addrs), first.EncodeAddress()))
 	require.NotContains(t, encodeAddrs(initial.addrs), next.EncodeAddress())
 	_, err := w.AddressInfo(first)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound))
-	if issue {
+	for i := range tc.issued {
 		fresh, err := w.NewAddress(0)
 		require.NoError(t, err)
-		require.Equal(t, first.EncodeAddress(), fresh.EncodeAddress())
+		if i+1 == tc.issued {
+			require.Equal(t, first.EncodeAddress(), fresh.EncodeAddress())
+		}
 	}
 	// The old filter matches only the payment to first. The other receipt
 	// can be in the same block or hidden in an already committed block.
-	if earlier {
+	if tc.earlier {
 		c.tip++
 		c.blocks[c.tip] = &wire.MsgBlock{Transactions: txs[1:]}
 		c.blocks[c.tip+1] = &wire.MsgBlock{Transactions: txs[:1]}
@@ -554,6 +567,19 @@ func testLiveRecoveryWindow(t *testing.T, issue, earlier bool) {
 		require.Equal(t, c.tip, w.SyncedTo().Height)
 	}
 	c.tip++
+	if tc.reopen {
+		reopened := reopenSnapshot(t, w.Wallet)
+		reopened.recoveryWindow = w.recoveryWindow
+		reopened.chainClient = c
+		c.rescanResults <- nil
+		birthday := rescanTestStamp(c.params, 0)
+		require.NoError(t, reopened.syncWithChain(&birthday, nil))
+		require.Equal(t, c.tip, reopened.SyncedTo().Height)
+		for _, tx := range txs {
+			require.True(t, hasStoredCredit(t, reopened, wire.OutPoint{Hash: tx.TxHash()}))
+		}
+		return
+	}
 	b := rescanTestStamp(c.params, c.tip)
 	rec, err := wtxmgr.NewTxRecordFromMsgTx(payment, b.Timestamp)
 	require.NoError(t, err)
@@ -570,7 +596,7 @@ func testLiveRecoveryWindow(t *testing.T, issue, earlier bool) {
 		require.Contains(t, updated.outpoints, op)
 		require.True(t, hasStoredCredit(t, w.Wallet, op))
 	}
-	if issue {
+	if tc.issued > 0 {
 		reopened := reopenSnapshot(t, w.Wallet)
 		for _, tx := range txs {
 			require.True(t, hasStoredCredit(t, reopened, wire.OutPoint{Hash: tx.TxHash()}))

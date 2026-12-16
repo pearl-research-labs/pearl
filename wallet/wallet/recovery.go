@@ -35,6 +35,7 @@ type recoveryPath struct {
 type recoveryScan struct {
 	branches []*recoveryBranch
 	paths    map[string]recoveryPath
+	unused   map[string]*recoveryBranch // issued but never paid, including before a restart
 	request  chain.FilterBlocksRequest
 	added    map[string]struct{} // scripts newly exposed by this batch
 
@@ -45,40 +46,15 @@ type recoveryScan struct {
 }
 
 func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
-	scan := &recoveryScan{paths: make(map[string]recoveryPath)}
+	scan := &recoveryScan{
+		paths:  make(map[string]recoveryPath),
+		unused: make(map[string]*recoveryBranch),
+	}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		var err error
-		_, scan.request, err = w.activeData(tx)
-		if err != nil {
-			return err
-		}
-		scan.branches, err = w.recoveryBranches(tx.ReadBucket(waddrmgrNamespaceKey))
+		_, err := scan.activeData(w, tx)
 		return err
 	})
 	return scan, err
-}
-
-func (w *Wallet) recoveryBranches(ns walletdb.ReadBucket) ([]*recoveryBranch, error) {
-	var branches []*recoveryBranch
-	manager := w.Manager.ScopedKeyManager()
-	err := manager.ForEachAccount(ns, func(account uint32) error {
-		props, err := manager.AccountProperties(ns, account)
-		if err != nil {
-			return err
-		}
-		for branch, count := range []uint32{props.ExternalKeyCount, props.InternalKeyCount} {
-			branches = append(branches, &recoveryBranch{
-				manager: manager,
-				account: account,
-				branch:  uint32(branch),
-				stored:  count,
-				next:    count,
-				horizon: count,
-			})
-		}
-		return nil
-	})
-	return branches, err
 }
 
 // expandWindow derives candidates without advancing the stored account indices.
@@ -134,7 +110,19 @@ func (scan *recoveryScan) discover(w *Wallet, block *wire.MsgBlock) error {
 		changed := false
 		for _, tx := range block.Transactions {
 			for _, out := range tx.TxOut {
-				path, ok := scan.paths[string(out.PkScript)]
+				script := string(out.PkScript)
+				// Issuance can advance a branch before the first payment
+				// arrives. Even after a restart, check its current window
+				// for earlier receipts missed by the old filter.
+				if branch := scan.unused[script]; branch != nil {
+					delete(scan.unused, script)
+					for key, path := range scan.paths {
+						if path.branch == branch && path.index >= branch.stored {
+							scan.added[key] = struct{}{}
+						}
+					}
+				}
+				path, ok := scan.paths[script]
 				if !ok || path.index < path.branch.next {
 					continue
 				}
@@ -165,21 +153,7 @@ type recoveredTx struct {
 func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface,
 	blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
 
-	if scan.added == nil {
-		scan.added = make(map[string]struct{})
-		// Issuing an address can move the stored index past the live
-		// filter. The first batch must also check earlier blocks for
-		// scripts that entered the window before this scan started.
-		if w.liveLookahead != nil {
-			for script := range scan.paths {
-				if _, watched := w.liveLookahead[script]; !watched {
-					scan.added[script] = struct{}{}
-				}
-			}
-		}
-	} else {
-		clear(scan.added)
-	}
+	scan.added = make(map[string]struct{})
 	if len(blocks) == 0 {
 		return nil, nil
 	}
