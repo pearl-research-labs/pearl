@@ -9,8 +9,10 @@ import type {
   WalletSendResult,
 } from '../../../types/app-bridge';
 
-// Account zero remains stable if another account takes the name 'default'.
-const PRIMARY_ACCOUNT = '';
+// The balance, quotes and payments cover every account; a payment prefers the coins of one account.
+const WHOLE_WALLET = '*';
+// New addresses come from account zero, which stays stable if another account takes the name 'default'.
+const RECEIVE_ACCOUNT = '';
 
 function positiveGrains(value: number) {
   return Number.isSafeInteger(value) && value > 0;
@@ -34,11 +36,11 @@ function validInputs(inputs: unknown): inputs is PaymentInput[] {
 class WalletRpcMethods {
   constructor(private readonly rpc: RpcClient) {}
 
-  getNewAddress(account: string = PRIMARY_ACCOUNT) {
+  getNewAddress(account: string = RECEIVE_ACCOUNT) {
     return this.rpc.call<string>('getnewaddress', [account]);
   }
 
-  getBalance(account: string = PRIMARY_ACCOUNT, minconf: number = 1) {
+  getBalance(account: string = WHOLE_WALLET, minconf: number = 1) {
     return this.rpc.call<number>('getbalance', [account, minconf]);
   }
 
@@ -68,7 +70,7 @@ class WalletRpcMethods {
   }
 
   async getBalanceSnapshot() {
-    const snapshot = await this.rpc.call<BalanceSnapshot>('getbalancesnapshot', [PRIMARY_ACCOUNT, 0]);
+    const snapshot = await this.rpc.call<BalanceSnapshot>('getbalancesnapshot', [WHOLE_WALLET, 0]);
     const {confirmed, verified_change, pending, immature, reserved, locked, available} = snapshot;
     const amounts = [confirmed, verified_change, pending, immature, reserved, locked, available];
     if (!amounts.every(Number.isSafeInteger) || !Number.isSafeInteger(confirmed + verified_change + pending)) {
@@ -80,7 +82,7 @@ class WalletRpcMethods {
   async quotePayment(address: string, amount: number, rate: number, max: boolean) {
     if (!positiveGrains(rate)) throw new Error('The fee rate cannot be represented exactly.');
     if (max ? amount !== 0 : !positiveGrains(amount)) throw new Error('Invalid payment amount.');
-    const quote = await this.rpc.call<PaymentQuote>('getpaymentquote', [PRIMARY_ACCOUNT, address, amount, rate, 0, max]);
+    const quote = await this.rpc.call<PaymentQuote>('getpaymentquote', [WHOLE_WALLET, address, amount, rate, 0, max]);
     if (!positiveGrains(quote.amount) || ![quote.fee, quote.change, quote.total_debit].every(Number.isSafeInteger)) {
       throw new Error('This payment exceeds the desktop wallet’s exact amount range.');
     }
@@ -91,13 +93,13 @@ class WalletRpcMethods {
     return quote;
   }
 
-  async sendFromDefaultAccount({address, quote, rate, max}: PaymentReview): Promise<WalletSendResult> {
+  async sendPayment({address, quote, rate, max}: PaymentReview): Promise<WalletSendResult> {
     if (!positiveGrains(quote.amount) || !positiveGrains(rate) || !positiveGrains(quote.fee)) {
       return {ok: false, error: 'The amount or fee rate cannot be represented exactly.'};
     }
     try {
       const payment = await this.rpc.call<{txid: string; warning?: string}>('sendpayment', [
-        PRIMARY_ACCOUNT,
+        WHOLE_WALLET,
         address,
         quote.amount,
         rate,

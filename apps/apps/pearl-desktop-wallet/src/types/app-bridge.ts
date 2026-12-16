@@ -85,7 +85,7 @@ interface WalletApi {
 
   getBalanceSnapshot: () => Promise<BalanceSnapshot>;
   quotePayment: (address: string, amount: number, rate: number, max: boolean) => Promise<PaymentQuote>;
-  sendFromDefaultAccount: (review: PaymentReview) => Promise<WalletSendResult>;
+  sendPayment: (review: PaymentReview) => Promise<WalletSendResult>;
   paymentDependencies: (txid: string) => Promise<PaymentDependencies>;
   removeTransaction: (txid: string, descendants: string[]) => Promise<string[]>;
   rebroadcastTransaction: (txid: string, ancestors: string[]) => Promise<{announced: string[]; warning?: string}>;

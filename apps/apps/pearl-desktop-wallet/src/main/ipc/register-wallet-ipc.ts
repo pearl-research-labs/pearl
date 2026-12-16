@@ -19,8 +19,8 @@ function registerWalletIpc(ms: ManagerService) {
   ipcMain.handle('wallet-payment-dependencies', (_event, txid: string) =>
     ms.ensureWalletService().paymentDependencies(txid)
   );
-  ipcMain.handle('wallet-send-from-default-account', (_event, review: PaymentReview) =>
-    ms.ensureWalletService().sendFromDefaultAccount(review)
+  ipcMain.handle('wallet-send-payment', (_event, review: PaymentReview) =>
+    ms.ensureWalletService().sendPayment(review)
   );
   ipcMain.handle('wallet-remove-transaction', (_event, txid: string, expected: string[]) =>
     ms.ensureWalletService().removeTransaction(txid, expected)

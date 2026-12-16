@@ -66,7 +66,7 @@ const review = {
 test('lost or incomplete replies leave the payment uncertain without a retry', async () => {
   for (const reply of [new Error('connection lost'), {result: {}}, {error: {message: 'invalid reply'}}]) {
     const {bridge, requests} = walletBridge(reply);
-    await assert.rejects(bridge.wallet.sendFromDefaultAccount(review));
+    await assert.rejects(bridge.wallet.sendPayment(review));
     assert.equal(requests.length, 1);
   }
 });
@@ -75,7 +75,7 @@ test('wallet rejections allow editing, including insufficient funds and offline 
   for (const code of [-32603, -6, -8, -9, -13]) {
     const message = code === -9 ? 'no connected peers' : 'payment rejected';
     const {bridge, requests} = walletBridge({error: {code, message}});
-    const result = await bridge.wallet.sendFromDefaultAccount(review);
+    const result = await bridge.wallet.sendPayment(review);
     assert.equal(result.ok, false);
     if (code === -9) assert.match(result.error, /Nothing was signed or broadcast. Your funds are untouched/);
     else if (code === -13) {
@@ -89,10 +89,10 @@ test('wallet rejections allow editing, including insufficient funds and offline 
 test('review preserves exact grains, approved ancestors and quoted inputs through IPC', async () => {
   const txid = 'aa'.repeat(32);
   const {bridge, requests} = walletBridge({result: {txid, warning: 'Pending'}, error: null});
-  assert.deepEqual(await bridge.wallet.sendFromDefaultAccount(review), {ok: true, txid, warning: 'Pending'});
+  assert.deepEqual(await bridge.wallet.sendPayment(review), {ok: true, txid, warning: 'Pending'});
   assert.equal(requests[0].method, 'sendpayment');
   assert.deepEqual(requests[0].params, [
-    '',
+    '*',
     'recipient',
     298221,
     1000,
@@ -128,7 +128,7 @@ test('a quote without valid inputs is refused before review', async () => {
 test('send large safe integer amounts without a PRL round trip', async () => {
   const {bridge, requests} = walletBridge({result: {txid: 'aa'.repeat(32)}});
   const amount = 2 ** 52 + 1;
-  const result = await bridge.wallet.sendFromDefaultAccount({...review, quote: {...review.quote, amount}});
+  const result = await bridge.wallet.sendPayment({...review, quote: {...review.quote, amount}});
   assert.equal(result.ok, true);
   assert.equal(requests[0].params[2], amount);
 });
@@ -137,8 +137,8 @@ test('reject inexact rates and amounts before submitting the reviewed payment', 
   const {bridge, requests} = walletBridge(null);
   for (const value of [1.5, Number.MAX_SAFE_INTEGER + 1]) {
     await assert.rejects(bridge.wallet.quotePayment('recipient', 0, value, true), /fee rate/);
-    const badRate = await bridge.wallet.sendFromDefaultAccount({...review, rate: value});
-    const badAmount = await bridge.wallet.sendFromDefaultAccount({...review, quote: {...review.quote, amount: value}});
+    const badRate = await bridge.wallet.sendPayment({...review, rate: value});
+    const badAmount = await bridge.wallet.sendPayment({...review, quote: {...review.quote, amount: value}});
     assert.equal(badRate.ok, false);
     assert.equal(badAmount.ok, false);
   }
@@ -149,7 +149,31 @@ test('Max requests a read-only wallet quote at zero depth', async () => {
   const {bridge, requests} = walletBridge({result: {...review.quote, change: 0, total_debit: 300000}, error: null});
   await bridge.wallet.quotePayment('recipient', 0, 1000, true);
   assert.equal(requests[0].method, 'getpaymentquote');
-  assert.deepEqual(requests[0].params, ['', 'recipient', 0, 1000, 0, true]);
+  assert.deepEqual(requests[0].params, ['*', 'recipient', 0, 1000, 0, true]);
+});
+
+test('balance and payments cover the whole wallet while new addresses come from account zero', async () => {
+  const base = {confirmed: 0, verified_change: 0, pending: 0, immature: 0, reserved: 0, locked: 0, available: 0};
+  const replies = {
+    getbalancesnapshot: base,
+    getpaymentquote: {...review.quote, change: 0, total_debit: 300000},
+    sendpayment: {txid: 'aa'.repeat(32)},
+    getnewaddress: 'address',
+  };
+  const {bridge, requests} = walletBridge(req => ({result: replies[req.method]}));
+  await bridge.wallet.getBalanceSnapshot();
+  await bridge.wallet.quotePayment('recipient', 298221, 1000, false);
+  await bridge.wallet.sendPayment(review);
+  await bridge.wallet.getNewAddress();
+  assert.deepEqual(
+    requests.map(r => [r.method, r.params[0]]),
+    [['getbalancesnapshot', '*'], ['getpaymentquote', '*'], ['sendpayment', '*'], ['getnewaddress', '']]
+  );
+});
+
+test('a wallet error on the quote reaches the send form', async () => {
+  const {bridge} = walletBridge({error: {code: -4, message: "account name '*' not found"}});
+  await assert.rejects(bridge.wallet.quotePayment('recipient', 0, 1000, true), /account name '\*' not found/);
 });
 
 test('desktop converts exact decimals without rounding a grain', () => {

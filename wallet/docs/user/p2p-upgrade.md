@@ -142,8 +142,10 @@ When restoring from seed, include the default account in the account count.
 For example, a count of three scans `default`, `account-1` and `account-2`
 from the beginning. A new wallet has one account. If you created more
 accounts with an older release, count all of them.
-Desktop displays the default account. Use oystercli to manage additional
-accounts. For historical omissions in an existing database, follow
+Desktop shows the balance of all accounts and pays from all of them,
+preferring the coins of one account. It receives to the default account.
+Use oystercli to see or rename individual accounts. For historical
+omissions in an existing database, follow
 [Rebuilding transaction history](force_rescans.md).
 
 For each restored account, Oyster checks the next 250 valid addresses

@@ -74,7 +74,7 @@ export default function SendTransaction() {
     setBusy(true);
     setError('');
     try {
-      const result = await window.appBridge.wallet.sendFromDefaultAccount(review);
+      const result = await window.appBridge.wallet.sendPayment(review);
       if (!result.ok) {
         submitting.current = false;
         setReview(undefined);
