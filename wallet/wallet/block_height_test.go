@@ -152,3 +152,13 @@ func TestListSinceBlockRevalidatesStartAfterReorg(t *testing.T) {
 	_, _, err := w.ListSinceBlock(&old.Hash, 1)
 	require.ErrorIs(t, err, ErrBlockNotFound)
 }
+
+func TestListSinceBlockRequiresKnownTip(t *testing.T) {
+	w, cleanup := testWallet(t)
+	t.Cleanup(cleanup)
+	w.chainClient = &chainReadClient{tip: 1}
+	release := setSyncedToHeld(t, w, waddrmgr.BlockStamp{Height: 1})
+	release()
+	_, _, err := w.ListSinceBlock(nil, 1)
+	require.ErrorIs(t, err, ErrBlockNotFound)
+}

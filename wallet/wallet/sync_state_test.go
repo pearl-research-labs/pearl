@@ -224,6 +224,9 @@ func TestReadersUseCommittedSyncHeight(t *testing.T) {
 		// The output mined at the old sync height has two confirmations once the new block is recorded.
 		a.received, err = w.TotalReceivedForAddr(addrs[0], 2)
 		require.NoError(t, err)
+		_, height, err := w.BalanceAndHeight(1)
+		require.NoError(t, err)
+		require.Equal(t, next.Height, height)
 		a.height, err = w.BlockHeight(&next.Hash)
 		require.NoError(t, err)
 		return a

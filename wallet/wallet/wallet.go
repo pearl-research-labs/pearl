@@ -1485,15 +1485,26 @@ func (w *Wallet) balancesByAccount(dbtx walletdb.ReadTx, minConf int32) (map[uin
 // CalculateBalance returns the total of the wallet's unspent outputs with at least confirms confirmations. A confirms
 // of 0 or less also counts unmined outputs.
 func (w *Wallet) CalculateBalance(confirms int32) (btcutil.Amount, error) {
+	balance, _, err := w.BalanceAndHeight(confirms)
+	return balance, err
+}
+
+// BalanceAndHeight reads the balance and its confirmation height together.
+func (w *Wallet) BalanceAndHeight(confirms int32) (btcutil.Amount, int32, error) {
 	var balance btcutil.Amount
+	var height int32
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		balances, err := w.balancesByAccount(tx, confirms)
+		if err != nil {
+			return err
+		}
 		for _, amount := range balances {
 			balance += amount
 		}
+		height, err = storedSyncHeight(tx)
 		return err
 	})
-	return balance, err
+	return balance, height, err
 }
 
 // CalculateAccountBalance returns the total of the unspent outputs of the given account with at least confirms
@@ -1860,8 +1871,11 @@ func (w *Wallet) ListSinceBlock(after *chainhash.Hash, target int64) ([]btcjson.
 		if err != nil {
 			return err
 		}
-		// A missing or historically zeroed hash needs the backend. Keep
-		// network calls outside the read transaction.
+		// Older disconnected wallets may have a height without a tip
+		// hash. No backend can prove it agrees with that history.
+		if tip.Height > 0 && tip.Hash == (chainhash.Hash{}) {
+			return ErrBlockNotFound
+		}
 		hashAt := func(height int32) (chainhash.Hash, error) {
 			switch height {
 			case 0:
@@ -1927,14 +1941,12 @@ func (w *Wallet) ListSinceBlock(after *chainhash.Hash, target int64) ([]btcjson.
 		}
 		cursor = *hash
 	}
-	if tip.Hash != (chainhash.Hash{}) {
-		hash, err := client.GetBlockHash(int64(tip.Height))
-		if err != nil {
-			return nil, cursor, err
-		}
-		if *hash != tip.Hash {
-			return nil, cursor, ErrBlockNotFound
-		}
+	hash, err := client.GetBlockHash(int64(tip.Height))
+	if err != nil {
+		return nil, cursor, err
+	}
+	if *hash != tip.Hash {
+		return nil, cursor, ErrBlockNotFound
 	}
 	return entries, cursor, nil
 }

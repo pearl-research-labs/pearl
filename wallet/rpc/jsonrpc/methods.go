@@ -431,17 +431,14 @@ func getInfo(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		if err != nil {
 			return nil, err
 		}
-	} else {
-		// pearld reports testnet only when it runs on the --testnet network.
-		info = &btcjson.InfoWalletResult{
-			Blocks:  w.Manager.SyncedTo().Height,
-			TestNet: w.ChainParams().Net == wire.TestNet,
-		}
 	}
 
-	bal, err := w.CalculateBalance(1)
+	bal, height, err := w.BalanceAndHeight(1)
 	if err != nil {
 		return nil, err
+	}
+	if info == nil {
+		info = &btcjson.InfoWalletResult{Blocks: height, TestNet: w.ChainParams().Net == wire.TestNet}
 	}
 
 	// TODO(davec): This should probably have a database version as opposed
@@ -639,15 +636,13 @@ func getTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		return nil, err
 	}
 
-	details, err := wallet.UnstableAPI(w).TxDetails(txHash)
+	details, height, err := wallet.UnstableAPI(w).TxDetailsAndHeight(txHash)
 	if err != nil {
 		return nil, err
 	}
 	if details == nil {
 		return nil, &ErrNoTransactionInfo
 	}
-
-	syncBlock := w.Manager.SyncedTo()
 
 	// TODO: The serialized transaction is already in the DB, so
 	// reserializing can be avoided here.
@@ -672,7 +667,7 @@ func getTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	if details.Block.Height != -1 {
 		ret.BlockHash = details.Block.Hash.String()
 		ret.BlockTime = details.Block.Time.Unix()
-		ret.Confirmations = int64(confirms(details.Block.Height, syncBlock.Height))
+		ret.Confirmations = int64(confirms(details.Block.Height, height))
 	}
 
 	var (
@@ -725,7 +720,7 @@ func getTransaction(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		ret.Fee = feeF64
 	}
 
-	credCat := wallet.RecvCategory(details, syncBlock.Height, w.ChainParams()).String()
+	credCat := wallet.RecvCategory(details, height, w.ChainParams()).String()
 	for _, cred := range details.Credits {
 		if wallet.IsChange(details, cred) {
 			continue
