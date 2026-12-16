@@ -65,7 +65,10 @@ optimistically and needs no configuration from you:
 2. Otherwise it reads the existing `~/.oyster/oyster.conf`
    (`username=`/`password=`, `noservertls=`, `rpclisten=`) and connects. An
    explicit `rpclisten=` is where the daemon actually listens, so oystercli
-   dials it — whatever the active network's default port would be.
+   dials it — whatever the active network's default port would be. The
+   credentials are used only for that address or for a loopback `--connect`
+   target (`localhost`, a 127.x.x.x address, `::1`), and `noservertls=` only
+   for a loopback target; see [Remote daemons](#remote-daemons).
 3. If there is no config at all, oystercli **writes a secure one itself**
    (see below) — you are never asked to make configuration choices.
 
@@ -128,10 +131,21 @@ oystercli -c wallet-host:44207 -u <user> -P <pass> --cafile <copied rpc.cert>
 - On the client: copy the daemon's `rpc.cert` and point `--cafile` at it —
   or skip both by tunnelling (`ssh -L 44207:127.0.0.1:44207 wallet-host`)
   and connecting to `localhost`, which every generated certificate covers.
-- Flag-free alternative: keep a dedicated client appdata dir
+- Flag-free alternative (the `oyster.conf` names the target, so its
+  credentials are used for it): keep a dedicated client appdata dir
   (`oystercli -A ~/.oyster-remote`) whose `oyster.conf` holds the remote
   daemon's credentials and `rpclisten=wallet-host:44207` (oystercli dials
   the listener address), with the copied `rpc.cert` beside it.
+
+When `--connect` names another machine (any host other than `localhost`, a
+127.x.x.x address or `::1`; host names are not resolved), oystercli does not
+use the credentials or the `noservertls=` setting of the local `oyster.conf`:
+they belong to the local daemon and would otherwise be sent to the remote
+host. Pass that daemon's credentials with `-u` and `-P`; oystercli refuses to
+start without both. TLS stays on unless you pass `--notls`, which sends the
+credentials and all RPC traffic in cleartext: use an SSH tunnel instead.
+A tunnel's local end is `localhost`, so pass `-u` and `-P` there too: without
+them oystercli sends the local `oyster.conf` credentials through the tunnel.
 
 With a remote target the local bootstrapping steps — config provisioning,
 wallet creation, starting or stopping-and-restarting the daemon from triage —

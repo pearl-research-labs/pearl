@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +21,6 @@ import (
 	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/wallet/internal/cfgutil"
 	"github.com/pearl-research-labs/pearl/wallet/netparams"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 )
 
@@ -49,8 +49,7 @@ type config struct {
 	ConfigFile      *cfgutil.ExplicitString `short:"C" long:"configfile" description:"Path to configuration file"`
 	ShowVersion     bool                    `short:"V" long:"version" description:"Display version information and exit"`
 	Create          bool                    `long:"create" description:"Create the wallet if it does not exist"`
-	CreateTemp      bool                    `long:"createtemp" description:"Create a temporary simulation wallet (pass=password) in the data directory indicated; must call with --datadir"`
-	CreateFromFile  string                  `long:"createfromfile" description:"Create a wallet from a JSON file with PrivatePassphrase, optional PublicPassphrase, Seed (hex), and Bday (unix seconds as string). Prints the seed to the console."`
+	CreateFromFile  string                  `long:"createfromfile" description:"Create a wallet from a JSON file with PrivatePassphrase, optional PublicPassphrase, Seed (mnemonic or hex), and Bday (Unix seconds as a string). Restores scan from genesis by default. Prints the seed to the console."`
 	AppDataDir      *cfgutil.ExplicitString `short:"A" long:"appdata" description:"Application data directory for wallet config, databases and logs"`
 	TestNet         bool                    `long:"testnet" description:"Use the test network (default mainnet)"`
 	TestNet2        bool                    `long:"testnet2" description:"Use the test network v2 (default mainnet)"`
@@ -62,7 +61,7 @@ type config struct {
 	DebugLevel      string                  `short:"d" long:"debuglevel" description:"Logging level {trace, debug, info, warn, error, critical}"`
 	LogDir          string                  `long:"logdir" description:"Directory to log output."`
 	LogSize         uint32                  `long:"logsize" description:"Maximum size in KB of the log file before it is rotated (default: 10240, ~10MB)"`
-	Profile         string                  `long:"profile" description:"Enable HTTP profiling on given port -- NOTE port must be between 1024 and 65536"`
+	Profile         string                  `long:"profile" description:"Enable HTTP profiling on given port -- NOTE port must be between 1024 and 65535"`
 	DBTimeout       time.Duration           `long:"dbtimeout" description:"The timeout value to use when opening the wallet database."`
 
 	// Wallet options
@@ -189,6 +188,18 @@ func parseAndSetDebugLevels(debugLevel string) error {
 	}
 
 	return nil
+}
+
+// isLoopbackHost reports whether host refers to the local machine only: "localhost" or a loopback IP address.  An empty
+// host or a wildcard address listens on every interface, and any other host name is not resolved, so neither counts.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 // loadConfig initializes and parses the config using a config file and command
@@ -372,12 +383,6 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	// Initialise key scopes to match the active network's coin type so that
-	// wallet creation (--createfromfile / --create) uses the correct BIP-86
-	// derivation path.  This must be done before any wallet is created or
-	// opened; walletMain also calls this for the normal (non-create) path.
-	waddrmgr.InitKeyScopes(activeNet.Params.HDCoinType)
-
 	// Append the network type to the log directory so it is "namespaced"
 	// per network.
 	cfg.LogDir = cleanAndExpandPath(cfg.LogDir)
@@ -398,6 +403,16 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
+	if cfg.Profile != "" {
+		profilePort, err := strconv.Atoi(cfg.Profile)
+		if err != nil || profilePort < 1024 || profilePort > 65535 {
+			err := fmt.Errorf("%s: the profile port must be between 1024 and 65535", funcName)
+			fmt.Fprintln(os.Stderr, err)
+			fmt.Fprintln(os.Stderr, usageMessage)
+			return nil, nil, err
+		}
+	}
+
 	// Initialize log rotation.  After log rotation has been initialized, the
 	// logger variables may be used.
 	initLogRotator(filepath.Join(cfg.LogDir, defaultLogFilename), int64(cfg.LogSize))
@@ -410,39 +425,12 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	// Exit if you try to use a simulation wallet with a standard
-	// data directory.
-	if !(cfg.AppDataDir.ExplicitlySet() || cfg.DataDir.ExplicitlySet()) && cfg.CreateTemp {
-		fmt.Fprintln(os.Stderr, "Tried to create a temporary simulation "+
-			"wallet, but failed to specify data directory!")
-		os.Exit(0)
-	}
-
-	// Exit if you try to use a simulation wallet on anything other than
-	// simnet.
-	if !cfg.SimNet && cfg.CreateTemp {
-		fmt.Fprintln(os.Stderr, "Tried to create a temporary simulation "+
-			"wallet for network other than simnet!")
-		os.Exit(0)
-	}
-
 	// Ensure the wallet exists or create it when the create flag is set.
 	netDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
 	dbPath := filepath.Join(netDir, wallet.WalletDBName)
 
-	createFlagsCount := 0
-	if cfg.Create {
-		createFlagsCount++
-	}
-	if cfg.CreateTemp {
-		createFlagsCount++
-	}
-	if cfg.CreateFromFile != "" {
-		createFlagsCount++
-	}
-	if createFlagsCount > 1 {
-		str := "%s: The create, createtemp, and createfromfile params can't be " +
-			"used together -- choose one of the three"
+	if cfg.Create && cfg.CreateFromFile != "" {
+		str := "%s: The create and createfromfile params can't be used together -- choose one"
 		err := fmt.Errorf(str, funcName)
 		fmt.Fprintln(os.Stderr, err)
 		parser.WriteHelp(os.Stderr)
@@ -455,30 +443,7 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	if cfg.CreateTemp { // nolint:gocritic
-		tempWalletExists := false
-
-		if dbFileExists {
-			str := fmt.Sprintf("The wallet already exists. Loading this " +
-				"wallet instead.")
-			fmt.Fprintln(os.Stdout, str)
-			tempWalletExists = true
-		}
-
-		// Ensure the data directory for the network exists.
-		if err := checkCreateDir(netDir); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
-
-		if !tempWalletExists {
-			// Perform the initial wallet creation wizard.
-			if err := createSimulationWallet(&cfg); err != nil {
-				fmt.Fprintln(os.Stderr, "Unable to create wallet:", err)
-				return nil, nil, err
-			}
-		}
-	} else if cfg.Create {
+	if cfg.Create {
 		// Error if the create flag is set and the wallet already
 		// exists.
 		if dbFileExists {
@@ -525,13 +490,13 @@ func loadConfig() (*config, []string, error) {
 			fmt.Fprintf(os.Stderr, "Unable to read wallet create file: %v\n", err)
 			return nil, nil, err
 		}
-		seedHex, err := createWalletFromJSON(&cfg, data)
+		seed, err := createWalletFromJSON(&cfg, data)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "Unable to create wallet:", err)
 			return nil, nil, err
 		}
 		// Print the seed so the operator can back it up.
-		fmt.Println(seedHex)
+		fmt.Println(seed)
 		os.Exit(0)
 	} else if !dbFileExists {
 		err := fmt.Errorf("the wallet does not exist, run with the --create option or --createfromfile to initialize and create it")
@@ -569,6 +534,14 @@ func loadConfig() (*config, []string, error) {
 		}
 
 		if cfg.DisableClientTLS {
+			if !isLoopbackHost(RPCHost) {
+				err := fmt.Errorf("%s: --noclienttls: pearld address %s (--rpcconnect) is not a loopback address; "+
+					"remove noclienttls and point --cafile at pearld's rpc.cert, or reach pearld through "+
+					"127.0.0.1 or ::1 (for example an SSH tunnel)", funcName, cfg.RPCConnect)
+				fmt.Fprintln(os.Stderr, err)
+				fmt.Fprintln(os.Stderr, usageMessage)
+				return nil, nil, err
+			}
 			if isMainnet(&cfg) {
 				fmt.Fprintln(os.Stderr, "Warning: Running on mainnet with --noclienttls is not recommended")
 			}
@@ -624,12 +597,8 @@ func loadConfig() (*config, []string, error) {
 	}
 
 	if cfg.DisableServerTLS {
-		if isMainnet(&cfg) {
-			fmt.Fprintln(os.Stderr, "Warning: Running on mainnet with --noservertls is not recommended")
-		}
-
 		for _, addr := range cfg.RPCListeners {
-			_, _, err := net.SplitHostPort(addr)
+			host, _, err := net.SplitHostPort(addr)
 			if err != nil {
 				str := "%s: RPC listen interface '%s' is " +
 					"invalid: %v"
@@ -638,6 +607,18 @@ func loadConfig() (*config, []string, error) {
 				fmt.Fprintln(os.Stderr, usageMessage)
 				return nil, nil, err
 			}
+			if !isLoopbackHost(host) {
+				err := fmt.Errorf("%s: --noservertls: RPC listener %s is not a loopback address; remove "+
+					"noservertls (oyster generates its own TLS certificate) or listen on 127.0.0.1 or ::1 only",
+					funcName, addr)
+				fmt.Fprintln(os.Stderr, err)
+				fmt.Fprintln(os.Stderr, usageMessage)
+				return nil, nil, err
+			}
+		}
+
+		if isMainnet(&cfg) {
+			fmt.Fprintln(os.Stderr, "Warning: Running on mainnet with --noservertls is not recommended")
 		}
 	}
 

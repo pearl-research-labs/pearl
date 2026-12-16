@@ -17,6 +17,7 @@ import {
 } from './setup-file';
 import { assertPathContained } from './wallet-paths';
 import { shutdownProcess } from './process-shutdown';
+import { findOrphanDaemons, terminateProcesses } from './orphan-daemon';
 
 // Oyster exits within moments of being asked to, unless the wallet is in the middle of a recovery batch.
 const STOP_TIMEOUT_MS = 10_000;
@@ -67,6 +68,8 @@ class WalletProcess {
   private startGeneration = 0;
   private startingPromise: Promise<StartResult> | null = null;
   private stoppingPromise: Promise<void> | null = null;
+  // The shutdown of a leftover daemon that start() began. stop() joins it for the daemon instead of starting a second.
+  private leftoverShutdown: Promise<void> | null = null;
 
   constructor(
     private readonly config: WalletProcessConfig,
@@ -85,14 +88,7 @@ class WalletProcess {
   }
 
   isStopping() {
-    return this.stoppingPromise !== null;
-  }
-
-  getStatus() {
-    return {
-      isRunning: this.isProcessRunning,
-      pid: this.process?.pid,
-    };
+    return this.stoppingPromise !== null || this.leftoverShutdown !== null;
   }
 
   getBinaryPath(): string {
@@ -161,20 +157,21 @@ class WalletProcess {
       const safeDataDir = this.assertDataDirContained();
       const networkConfig = getCurrentNetworkConfig();
       const networkDir = assertPathContained(safeDataDir, path.join(safeDataDir, networkConfig.dataSubdir));
-      if (fs.existsSync(networkDir)) {
-        fs.rmSync(networkDir, { recursive: true, force: true });
+      // Retrying setup must leave existing databases and sync data intact.
+      const legacyDb = assertPathContained(safeDataDir, path.join(safeDataDir, 'wallet.db'));
+      if (fs.existsSync(path.join(networkDir, 'wallet.db')) || fs.existsSync(legacyDb)) {
+        return { success: false, error: 'A wallet already exists in this directory' };
       }
 
-      const walletDbPath = assertPathContained(safeDataDir, path.join(safeDataDir, 'wallet.db'));
-      if (fs.existsSync(walletDbPath)) {
-        fs.unlinkSync(walletDbPath);
+      const isImport = seed !== undefined;
+      if (isImport && !seed.trim()) {
+        return { success: false, error: 'A seed phrase is required to import a wallet' };
       }
-
-      const isImport = !!seed;
       const walletConfig = {
         seed,
         privatepassphrase: passphrase,
-        bday: isImport ? '1724644369' : undefined,
+        // Older bundled daemons assume today if the birthday is omitted.
+        bday: isImport ? '0' : undefined,
       };
 
       const walletConfigFile = writeSetupFile(safeDataDir, JSON.stringify(walletConfig, null, 2));
@@ -212,18 +209,8 @@ class WalletProcess {
           let output = '';
           let errorOutput = '';
           let hasResolved = false;
-          let extractedSeed = '';
-
           childProcess.stdout?.on('data', data => {
-            const text = data.toString();
-            output += text;
-
-            if (!isImport) {
-              const seedMatch = text.match(/^([a-z]+(?: [a-z]+){11})$/m);
-              if (seedMatch) {
-                extractedSeed = seedMatch[1] ? seedMatch[1].trim() : seedMatch[0].trim();
-              }
-            }
+            if (!isImport) output += data.toString();
           });
 
           childProcess.stderr?.on('data', data => {
@@ -267,7 +254,11 @@ class WalletProcess {
               if (code === 0) {
                 if (isImport) {
                   resolve({ success: true, message: 'Wallet imported successfully' });
-                } else if (extractedSeed) {
+                  return;
+                }
+                // A pipe can split a word or the whole phrase across reads.
+                const extractedSeed = output.match(/^([a-z]+(?: [a-z]+){11})$/m)?.[1];
+                if (extractedSeed) {
                   resolve({
                     success: true,
                     seed: extractedSeed,
@@ -282,7 +273,7 @@ class WalletProcess {
               } else {
                 resolve({
                   success: false,
-                  error: `Wallet ${isImport ? 'import' : 'creation'} failed with code: ${code}. Output: ${errorOutput || output}`,
+                  error: `Wallet ${isImport ? 'import' : 'creation'} failed with code: ${code}. Output: ${errorOutput}`,
                 });
               }
             }
@@ -548,20 +539,8 @@ class WalletProcess {
 
       // Unready daemons still hold the wallet DB and RPC port, so stop by handle rather than isProcessRunning.
       const proc = this.process;
-      if (!proc) {
-        return;
-      }
-
-      const stopTimeoutMs = options.force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS;
-      const exited = await shutdownProcess(proc, {
-        requestStop: () => this.walletService.stopDaemon(stopTimeoutMs),
-        stopTimeoutMs,
-        signalTimeoutMs: SIGNAL_TIMEOUT_MS,
-        // A termination request would meet the same slow shutdown as the stop request.
-        skipTerminate: options.force,
-      });
-      if (!exited) {
-        console.warn(`Wallet process ${proc.pid} did not exit`);
+      if (proc) {
+        await (this.leftoverShutdown ?? this.shutdownDaemon(proc, options));
       }
     })().finally(() => {
       if (this.stoppingPromise === promise) {
@@ -573,48 +552,47 @@ class WalletProcess {
     return promise;
   }
 
-  async killExistingWalletProcesses() {
-    return new Promise<void>(resolve => {
-      const lsofProcess = spawn('lsof', ['-i', ':8335'], { stdio: 'pipe' });
-      let output = '';
-
-      lsofProcess.stdout?.on('data', data => {
-        output += data.toString();
-      });
-
-      lsofProcess.on('close', code => {
-        // The shipped daemon binary is named `oyster-<platform>-<arch>`, which
-        // lsof reports (truncated) as `oyster-...` in its COMMAND column. The
-        // previous match string ('pearlwall') never appears, so a wedged prior
-        // daemon holding the RPC port was never reaped. Match on 'oyster'.
-        if (code === 0 && output.includes('oyster')) {
-          const lines = output.split('\n');
-          const pids: string[] = [];
-
-          for (const line of lines) {
-            if (line.includes('oyster')) {
-              const parts = line.split(/\s+/);
-              if (parts.length > 1) {
-                pids.push(parts[1]);
-              }
-            }
-          }
-
-          if (pids.length > 0) {
-            for (const pid of pids) {
-              try {
-                spawn('kill', ['-9', pid]);
-              } catch {}
-            }
-          }
-        }
-        resolve();
-      });
-
-      lsofProcess.on('error', () => {
-        resolve();
-      });
+  private async shutdownDaemon(proc: ChildProcess, options: { force?: boolean }): Promise<void> {
+    const stopTimeoutMs = options.force ? FORCE_STOP_TIMEOUT_MS : STOP_TIMEOUT_MS;
+    const exited = await shutdownProcess(proc, {
+      requestStop: () => this.walletService.stopDaemon(stopTimeoutMs),
+      stopTimeoutMs,
+      signalTimeoutMs: SIGNAL_TIMEOUT_MS,
+      // A termination request would meet the same slow shutdown as the stop request.
+      skipTerminate: options.force,
     });
+    if (!exited) {
+      console.warn(`Wallet process ${proc.pid} did not exit`);
+    }
+  }
+
+  // start() gets here only while the wallet is neither running nor starting, so a daemon it still tracks is left from
+  // a start that never became ready. It is shut down as stop() does it. A stop() that arrives meanwhile joins this
+  // shutdown for the daemon and still stops the setup child itself; a stop already in flight is waited for.
+  private stopLeftoverDaemon(): Promise<void> {
+    if (this.stoppingPromise) {
+      return this.stoppingPromise.catch(() => {});
+    }
+    const proc = this.process;
+    if (proc && !this.leftoverShutdown) {
+      const promise = this.shutdownDaemon(proc, {}).finally(() => {
+        if (this.leftoverShutdown === promise) {
+          this.leftoverShutdown = null;
+        }
+      });
+      this.leftoverShutdown = promise;
+    }
+    return (this.leftoverShutdown ?? Promise.resolve()).catch(() => {});
+  }
+
+  // A daemon may hold the database lock before it binds an RPC port.
+  // Stop the tracked child through its handle and only signal other
+  // processes that match this binary and wallet data directory.
+  async killExistingWalletProcesses(): Promise<void> {
+    await this.stopLeftoverDaemon();
+    const ours = [this.process?.pid, this.setupChild?.pid].filter((pid): pid is number => pid !== undefined);
+    const pids = await findOrphanDaemons(this.getBinaryPath(), this.config.dataDir, ours);
+    await terminateProcesses(pids, { timeoutMs: SIGNAL_TIMEOUT_MS });
   }
 }
 

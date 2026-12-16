@@ -93,11 +93,16 @@ func listenRPC() (listenFunc, error) {
 	}, nil
 }
 
-func openRPCListeners() ([]net.Listener, error) {
-	listen, err := listenRPC()
-	if err != nil {
-		return nil, err
+// prepareRPC checks the RPC credentials and loads or generates the TLS key pair, and returns the function that binds
+// the RPC listeners.  It needs no wallet, so start-up runs it before opening the wallet.
+func prepareRPC() (listenFunc, error) {
+	if cfg.Username == "" || cfg.Password == "" {
+		return nil, errors.New("the RPC server requires a username and password")
 	}
+	return listenRPC()
+}
+
+func openRPCListeners(listen listenFunc) ([]net.Listener, error) {
 	listeners := makeListeners(cfg.RPCListeners, listen)
 	if len(listeners) == 0 {
 		return nil, errors.New("failed to create listeners for the RPC server")
@@ -105,25 +110,13 @@ func openRPCListeners() ([]net.Listener, error) {
 	return listeners, nil
 }
 
-func startRPCServer(walletLoader *wallet.Loader) (*jsonrpc.Server, error) {
-	if cfg.Username == "" || cfg.Password == "" {
-		return nil, errors.New("the RPC server requires a username and password")
-	}
-
-	listeners, err := openRPCListeners()
-	if err != nil {
-		return nil, err
-	}
-	return serveRPC(walletLoader, listeners), nil
-}
-
-func serveRPC(walletLoader *wallet.Loader, listeners []net.Listener) *jsonrpc.Server {
+func serveRPC(w *wallet.Wallet, listeners []net.Listener) *jsonrpc.Server {
 	opts := jsonrpc.Options{
 		Username:       cfg.Username,
 		Password:       cfg.Password,
 		MaxPOSTClients: cfg.RPCMaxClients,
 	}
-	server := jsonrpc.NewServer(&opts, walletLoader, listeners)
+	server := jsonrpc.NewServer(&opts, w, listeners)
 	server.Start()
 	return server
 }

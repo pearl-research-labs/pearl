@@ -101,8 +101,9 @@ func TestInsecureConfWarnings(t *testing.T) {
 	tests := []struct {
 		name    string
 		conf    string
-		wantSub string
+		wantSub string // empty when the conf is secure
 	}{
+		{"loopback listener is secure", "username=u\npassword=p\nrpclisten=127.0.0.1:44207\n", ""},
 		{"noservertls", "username=u\npassword=p\nnoservertls=1\n", "without TLS"},
 		{"wildcard listener", "username=u\npassword=p\nrpclisten=0.0.0.0:44207\n", "beyond localhost"},
 		{"empty host listener", "username=u\npassword=p\nrpclisten=:44207\n", "beyond localhost"},
@@ -113,18 +114,14 @@ func TestInsecureConfWarnings(t *testing.T) {
 			cfg.activeNet = mainNetForTest()
 			require.NoError(t, os.WriteFile(cfg.oysterConfPath(), []byte(tt.conf), 0o600))
 			warnings := insecureConfWarnings(cfg)
+			if tt.wantSub == "" {
+				assert.Empty(t, warnings)
+				return
+			}
 			require.NotEmpty(t, warnings)
 			assert.Contains(t, warnings[0], tt.wantSub)
 		})
 	}
-}
-
-func TestInsecureConfWarningsSecureConf(t *testing.T) {
-	cfg := &config{AppData: t.TempDir()}
-	cfg.activeNet = mainNetForTest()
-	require.NoError(t, os.WriteFile(cfg.oysterConfPath(),
-		[]byte("username=u\npassword=p\nrpclisten=127.0.0.1:44207\n"), 0o600))
-	assert.Empty(t, insecureConfWarnings(cfg))
 }
 
 func TestIsLoopbackListener(t *testing.T) {

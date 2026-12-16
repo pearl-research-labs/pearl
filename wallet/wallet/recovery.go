@@ -1,365 +1,279 @@
 package wallet
 
 import (
-	"time"
+	"errors"
+	"fmt"
 
-	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
-	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
-// RecoveryManager maintains the state required to recover previously used
-// addresses, and coordinates batched processing of the blocks to search.
-type RecoveryManager struct {
-	// recoveryWindow defines the key-derivation lookahead used when
-	// attempting to recover the set of used addresses.
-	recoveryWindow uint32
-
-	// started is true after the first block has been added to the batch.
-	started bool
-
-	// blockBatch contains a list of blocks that have not yet been searched
-	// for recovered addresses.
-	blockBatch []wtxmgr.BlockMeta
-
-	// state encapsulates the necessary recovery state for the internal and
-	// external branches of the default account.
-	state *RecoveryState
-
-	// chainParams are the parameters that describe the chain we're trying
-	// to recover funds on.
-	chainParams *chaincfg.Params
+// Each branch has an independent look-ahead of valid child indices. Its
+// manager identifies the key scope. No account or path information crosses
+// the chain interface.
+type recoveryBranch struct {
+	manager         *waddrmgr.ScopedKeyManager
+	account, branch uint32
+	stored          uint32   // number already derived in the database
+	next            uint32   // first index beyond the highest known or discovered address
+	horizon         uint32   // next derivation attempt
+	lookahead       []uint32 // valid indices at or above next
 }
 
-// NewRecoveryManager initializes a new RecoveryManager with a derivation
-// look-ahead of `recoveryWindow` child indexes, and pre-allocates a backing
-// array for `batchSize` blocks to scan at once.
-func NewRecoveryManager(recoveryWindow, batchSize uint32,
-	chainParams *chaincfg.Params) *RecoveryManager {
-
-	return &RecoveryManager{
-		recoveryWindow: recoveryWindow,
-		blockBatch:     make([]wtxmgr.BlockMeta, 0, batchSize),
-		chainParams:    chainParams,
-		state:          NewRecoveryState(recoveryWindow),
-	}
+type recoveryPath struct {
+	branch *recoveryBranch
+	index  uint32
 }
 
-// Resurrect restores all known addresses of the default account of the passed
-// scoped manager that can be found in the walletdb namespace, in addition to
-// restoring all outpoints that have been previously found. This method ensures
-// that the recovery state's horizons properly start from the last found
-// address of a prior recovery attempt.
-func (rm *RecoveryManager) Resurrect(ns walletdb.ReadBucket,
-	scopedMgr *waddrmgr.ScopedKeyManager, credits []wtxmgr.Credit) error {
+type recoveryScan struct {
+	branches []*recoveryBranch
+	paths    map[string]recoveryPath
+	request  chain.FilterBlocksRequest
+}
 
-	// First, rederive all of the addresses up to the last found address
-	// known to each branch.
-	//
-	// Load the current account properties, using the default account
-	// number.
-	// TODO(conner): rescan for all created accounts if we allow
-	// users to use non-default address
-	state := rm.state
-	acctProperties, err := scopedMgr.AccountProperties(
-		ns, waddrmgr.DefaultAccountNum,
-	)
-	if err != nil {
-		return err
+func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
+	scan := &recoveryScan{
+		paths: make(map[string]recoveryPath),
+		request: chain.FilterBlocksRequest{
+			Scripts:          make(map[string]struct{}),
+			WatchedOutPoints: make(map[wire.OutPoint][]byte),
+		},
 	}
-
-	// Fetch the external key count, which bounds the indexes we
-	// will need to rederive.
-	externalCount := acctProperties.ExternalKeyCount
-
-	// Walk through all indexes through the last external key,
-	// deriving each address and adding it to the external branch
-	// recovery state's set of addresses to look for.
-	for i := uint32(0); i < externalCount; i++ {
-		keyPath := externalKeyPath(i)
-		addr, err := scopedMgr.DeriveFromKeyPath(ns, keyPath)
-		if err != nil && err != hdkeychain.ErrInvalidChild {
-			return err
-		} else if err == hdkeychain.ErrInvalidChild {
-			state.ExternalBranch.MarkInvalidChild(i)
-			continue
-		}
-
-		state.ExternalBranch.AddAddr(i, addr.Address())
-	}
-
-	// Fetch the internal key count, which bounds the indexes we
-	// will need to rederive.
-	internalCount := acctProperties.InternalKeyCount
-
-	// Walk through all indexes through the last internal key,
-	// deriving each address and adding it to the internal branch
-	// recovery state's set of addresses to look for.
-	for i := uint32(0); i < internalCount; i++ {
-		keyPath := internalKeyPath(i)
-		addr, err := scopedMgr.DeriveFromKeyPath(ns, keyPath)
-		if err != nil && err != hdkeychain.ErrInvalidChild {
-			return err
-		} else if err == hdkeychain.ErrInvalidChild {
-			state.InternalBranch.MarkInvalidChild(i)
-			continue
-		}
-
-		state.InternalBranch.AddAddr(i, addr.Address())
-	}
-
-	// The key counts will point to the next key that can be
-	// derived, so we subtract one to point to last known key. If
-	// the key count is zero, then no addresses have been found.
-	if externalCount > 0 {
-		state.ExternalBranch.ReportFound(externalCount - 1)
-	}
-	if internalCount > 0 {
-		state.InternalBranch.ReportFound(internalCount - 1)
-	}
-
-	// In addition, we will re-add any outpoints that are known the wallet
-	// to our global set of watched outpoints, so that we can watch them for
-	// spends.
-	for _, credit := range credits {
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(
-			credit.PkScript, rm.chainParams,
-		)
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		// Include outputs reserved by pending payments. A payment that
+		// confirms offline may have no change output for us to recognize.
+		addresses, credits, err := w.activeData(tx)
 		if err != nil {
 			return err
 		}
-
-		rm.state.AddWatchedOutPoint(&credit.OutPoint, addrs[0])
-	}
-
-	return nil
+		for _, credit := range credits {
+			scan.request.WatchedOutPoints[credit.OutPoint] = credit.PkScript
+		}
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		manager := w.Manager.ScopedKeyManager()
+		// Watch recorded outputs as they are. Only derive the lookahead
+		// beyond each branch's stored addresses.
+		for _, addr := range addresses {
+			script, err := txscript.PayToAddrScript(addr)
+			if err != nil {
+				return err
+			}
+			scan.request.Scripts[string(script)] = struct{}{}
+		}
+		return manager.ForEachAccount(ns, func(account uint32) error {
+			props, err := manager.AccountProperties(ns, account)
+			if err != nil {
+				return err
+			}
+			for branch, count := range []uint32{props.ExternalKeyCount, props.InternalKeyCount} {
+				scan.branches = append(scan.branches, &recoveryBranch{
+					manager: manager, account: account, branch: uint32(branch), stored: count, next: count, horizon: count,
+				})
+			}
+			return nil
+		})
+	})
+	return scan, err
 }
 
-// AddToBlockBatch appends the block information, consisting of hash and height,
-// to the batch of blocks to be searched.
-func (rm *RecoveryManager) AddToBlockBatch(hash *chainhash.Hash, height int32,
-	timestamp time.Time) {
-
-	if !rm.started {
-		log.Infof("Seed birthday surpassed, starting recovery "+
-			"of wallet from height=%d hash=%v with "+
-			"recovery-window=%d", height, *hash, rm.recoveryWindow)
-		rm.started = true
-	}
-
-	block := wtxmgr.BlockMeta{
-		Block: wtxmgr.Block{
-			Hash:   *hash,
-			Height: height,
-		},
-		Time: timestamp,
-	}
-	rm.blockBatch = append(rm.blockBatch, block)
-}
-
-// BlockBatch returns a buffer of blocks that have not yet been searched.
-func (rm *RecoveryManager) BlockBatch() []wtxmgr.BlockMeta {
-	return rm.blockBatch
-}
-
-// ResetBlockBatch resets the internal block buffer to conserve memory.
-func (rm *RecoveryManager) ResetBlockBatch() {
-	rm.blockBatch = rm.blockBatch[:0]
-}
-
-// State returns the current RecoveryState.
-func (rm *RecoveryManager) State() *RecoveryState {
-	return rm.state
-}
-
-// RecoveryState holds the recovery state of the internal and external branches
-// of the default account of the BIP0086 key scope, and the set of outpoints
-// watched for spends.
-//
-// In order to ensure that all addresses are properly recovered, the window
-// should be sized as the sum of maximum possible inter-block and intra-block
-// gap between used addresses of a particular branch.
-//
-// These are defined as:
-//   - Inter-Block Gap: The maximum difference between the derived child indexes
-//     of the last addresses used in any block and the next address consumed
-//     by a later block.
-//   - Intra-Block Gap: The maximum difference between the derived child indexes
-//     of the first address used in any block and the last address used in the
-//     same block.
-type RecoveryState struct {
-	// ExternalBranch is the recovery state of addresses generated for
-	// external use, i.e. receiving addresses.
-	ExternalBranch *BranchRecoveryState
-
-	// InternalBranch is the recovery state of addresses generated for
-	// internal use, i.e. change addresses.
-	InternalBranch *BranchRecoveryState
-
-	// watchedOutPoints contains the set of all outpoints known to the
-	// wallet. This is updated iteratively as new outpoints are found during
-	// a rescan.
-	watchedOutPoints map[wire.OutPoint]btcutil.Address
-}
-
-// NewRecoveryState creates a new RecoveryState whose internal and external
-// branches both use the provided recoveryWindow.
-func NewRecoveryState(recoveryWindow uint32) *RecoveryState {
-	return &RecoveryState{
-		ExternalBranch:   NewBranchRecoveryState(recoveryWindow),
-		InternalBranch:   NewBranchRecoveryState(recoveryWindow),
-		watchedOutPoints: make(map[wire.OutPoint]btcutil.Address),
-	}
-}
-
-// WatchedOutPoints returns the global set of outpoints that are known to belong
-// to the wallet during recovery.
-func (rs *RecoveryState) WatchedOutPoints() map[wire.OutPoint]btcutil.Address {
-	return rs.watchedOutPoints
-}
-
-// AddWatchedOutPoint updates the recovery state's set of known outpoints that
-// we will monitor for spends during recovery.
-func (rs *RecoveryState) AddWatchedOutPoint(outPoint *wire.OutPoint,
-	addr btcutil.Address) {
-
-	rs.watchedOutPoints[*outPoint] = addr
-}
-
-// BranchRecoveryState maintains the required state in-order to properly
-// recover addresses derived from a particular account's internal or external
-// derivation branch.
-//
-// A branch recovery state supports operations for:
-//   - Expanding the look-ahead horizon based on which indexes have been found.
-//   - Registering derived addresses with indexes within the horizon.
-//   - Reporting an invalid child index that falls into the horizon.
-//   - Reporting that an address has been found.
-//   - Retrieving all currently derived addresses for the branch.
-//   - Looking up a particular address by its child index.
-type BranchRecoveryState struct {
-	// recoveryWindow defines the key-derivation lookahead used when
-	// attempting to recover the set of addresses on this branch.
-	recoveryWindow uint32
-
-	// horizion records the highest child index watched by this branch.
-	horizon uint32
-
-	// nextUnfound maintains the child index of the successor to the highest
-	// index that has been found during recovery of this branch.
-	nextUnfound uint32
-
-	// addresses is a map of child index to address for all actively watched
-	// addresses belonging to this branch.
-	addresses map[uint32]btcutil.Address
-
-	// invalidChildren records the set of child indexes that derive to
-	// invalid keys.
-	invalidChildren map[uint32]struct{}
-}
-
-// NewBranchRecoveryState creates a new BranchRecoveryState that can be used to
-// track either the external or internal branch of an account's derivation path.
-func NewBranchRecoveryState(recoveryWindow uint32) *BranchRecoveryState {
-	return &BranchRecoveryState{
-		recoveryWindow:  recoveryWindow,
-		addresses:       make(map[uint32]btcutil.Address),
-		invalidChildren: make(map[uint32]struct{}),
-	}
-}
-
-// ExtendHorizon returns the current horizon and the number of addresses that
-// must be derived in order to maintain the desired recovery window.
-func (brs *BranchRecoveryState) ExtendHorizon() (uint32, uint32) {
-
-	// Compute the new horizon, which should surpass our last found address
-	// by the recovery window.
-	curHorizon := brs.horizon
-
-	nInvalid := brs.NumInvalidInHorizon()
-	minValidHorizon := brs.nextUnfound + brs.recoveryWindow + nInvalid
-
-	// If the current horizon is sufficient, we will not have to derive any
-	// new keys.
-	if curHorizon >= minValidHorizon {
-		return curHorizon, 0
-	}
-
-	// Otherwise, the number of addresses we should derive corresponds to
-	// the delta of the two horizons, and we update our new horizon.
-	delta := minValidHorizon - curHorizon
-	brs.horizon = minValidHorizon
-
-	return curHorizon, delta
-}
-
-// AddAddr adds a freshly derived address from our lookahead into the map of
-// known addresses for this branch.
-func (brs *BranchRecoveryState) AddAddr(index uint32, addr btcutil.Address) {
-	brs.addresses[index] = addr
-}
-
-// GetAddr returns the address derived from a given child index.
-func (brs *BranchRecoveryState) GetAddr(index uint32) btcutil.Address {
-	return brs.addresses[index]
-}
-
-// ReportFound updates the last found index if the reported index exceeds the
-// current value.
-func (brs *BranchRecoveryState) ReportFound(index uint32) {
-	if index >= brs.nextUnfound {
-		brs.nextUnfound = index + 1
-
-		// Prune all invalid child indexes that fall below our last
-		// found index. We don't need to keep these entries any longer,
-		// since they will not affect our required look-ahead.
-		for childIndex := range brs.invalidChildren {
-			if childIndex < index {
-				delete(brs.invalidChildren, childIndex)
+func (scan *recoveryScan) expand(w *Wallet) error {
+	return walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		for _, b := range scan.branches {
+			for uint32(len(b.lookahead)) < w.recoveryWindow {
+				index := b.horizon
+				if index >= hdkeychain.HardenedKeyStart {
+					break
+				}
+				b.horizon++
+				addr, err := b.manager.DeriveFromKeyPath(ns, waddrmgr.DerivationPath{
+					InternalAccount: b.account, Account: b.account, Branch: b.branch, Index: index,
+				})
+				if errors.Is(err, hdkeychain.ErrInvalidChild) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				script, err := txscript.PayToAddrScript(addr.Address())
+				if err != nil {
+					return err
+				}
+				b.lookahead = append(b.lookahead, index)
+				key := string(script)
+				scan.paths[key] = recoveryPath{b, index}
+				scan.request.Scripts[key] = struct{}{}
 			}
 		}
-	}
+		return nil
+	})
 }
 
-// MarkInvalidChild records that a particular child index results in deriving an
-// invalid address. In addition, the branch's horizon is increment, as we expect
-// the caller to perform an additional derivation to replace the invalid child.
-// This is used to ensure that we are always have the proper lookahead when an
-// invalid child is encountered.
-func (brs *BranchRecoveryState) MarkInvalidChild(index uint32) {
-	brs.invalidChildren[index] = struct{}{}
-	brs.horizon++
-}
-
-// NextUnfound returns the child index of the successor to the highest found
-// child index.
-func (brs *BranchRecoveryState) NextUnfound() uint32 {
-	return brs.nextUnfound
-}
-
-// Addrs returns a map of all currently derived child indexes to the their
-// corresponding addresses.
-func (brs *BranchRecoveryState) Addrs() map[uint32]btcutil.Address {
-	return brs.addresses
-}
-
-// NumInvalidInHorizon computes the number of invalid child indexes that lie
-// between the last found and current horizon. This informs how many additional
-// indexes to derive in order to maintain the proper number of valid addresses
-// within our horizon.
-func (brs *BranchRecoveryState) NumInvalidInHorizon() uint32 {
-	var nInvalid uint32
-	for childIndex := range brs.invalidChildren {
-		if brs.nextUnfound <= childIndex && childIndex < brs.horizon {
-			nInvalid++
+// discover repeats the in-memory block scan until no branch needs more
+// addresses. Only then can we process transactions once, in block order,
+// including spends of outputs discovered earlier in the same block.
+func (scan *recoveryScan) discover(w *Wallet, block *wire.MsgBlock) error {
+	for {
+		changed := false
+		for _, tx := range block.Transactions {
+			for _, out := range tx.TxOut {
+				path, ok := scan.paths[string(out.PkScript)]
+				if !ok || path.index < path.branch.next {
+					continue
+				}
+				b := path.branch
+				b.next = path.index + 1
+				for len(b.lookahead) > 0 && b.lookahead[0] < b.next {
+					b.lookahead = b.lookahead[1:]
+				}
+				changed = true
+			}
+		}
+		if !changed {
+			return nil
+		}
+		if err := scan.expand(w); err != nil {
+			return err
 		}
 	}
+}
 
-	return nInvalid
+type recoveredTx struct {
+	rec   *wtxmgr.TxRecord
+	block wtxmgr.BlockMeta
+}
+
+// filterBatch performs all network reads outside the wallet's write
+// transaction. The scan is discarded on any failure and rebuilt on retry.
+func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface, blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
+	var found []recoveredTx
+	for len(blocks) > 0 {
+		if w.ShuttingDown() {
+			return nil, ErrWalletShuttingDown
+		}
+		scan.request.Blocks = blocks
+		response, err := client.FilterBlocks(&scan.request)
+		if err != nil {
+			return nil, err
+		}
+		if response == nil {
+			break
+		}
+		meta := blocks[response.BatchIndex]
+		if err := scan.discover(w, response.Block); err != nil {
+			return nil, err
+		}
+		for _, tx := range response.Block.Transactions {
+			if !scan.request.Matches(tx) {
+				continue
+			}
+			rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, meta.Time)
+			if err != nil {
+				return nil, err
+			}
+			for i, out := range tx.TxOut {
+				if _, ok := scan.request.Scripts[string(out.PkScript)]; ok {
+					op := wire.OutPoint{Hash: rec.Hash, Index: uint32(i)}
+					scan.request.WatchedOutPoints[op] = out.PkScript
+				}
+			}
+			found = append(found, recoveredTx{rec, meta})
+		}
+		blocks = blocks[response.BatchIndex+1:]
+	}
+	return found, nil
+}
+
+func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrmgr.BlockStamp) error {
+	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		for _, b := range scan.branches {
+			if b.next <= b.stored {
+				continue
+			}
+			extend := b.manager.ExtendExternalAddresses
+			if b.branch == waddrmgr.InternalBranch {
+				extend = b.manager.ExtendInternalAddresses
+			}
+			if err := extend(ns, b.account, b.next-1); err != nil {
+				return err
+			}
+			b.stored = b.next
+		}
+		for _, match := range found {
+			if _, err := w.addRelevantTx(tx, match.rec, &match.block); err != nil {
+				return err
+			}
+		}
+		for i := range stamps {
+			if err := w.Manager.SetSyncedTo(ns, &stamps[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// recovery discovers payments through the backend's current tip. The live
+// rescan then starts at the last atomically committed batch.
+func (w *Wallet) recovery(client chain.Interface, birthday *waddrmgr.BlockStamp) error {
+	_, best, err := client.GetBestBlock()
+	if err != nil {
+		return err
+	}
+	prev := w.Manager.SyncedTo()
+	if prev.Height >= best {
+		return nil
+	}
+	scan, err := w.newRecoveryScan()
+	if err != nil {
+		return err
+	}
+	if err := scan.expand(w); err != nil {
+		return err
+	}
+	stamps := make([]waddrmgr.BlockStamp, 0, recoveryBatchSize)
+	blocks := make([]wtxmgr.BlockMeta, 0, recoveryBatchSize)
+	for prev.Height < best {
+		if w.ShuttingDown() {
+			return ErrWalletShuttingDown
+		}
+		stamp, err := nextBlock(client, prev)
+		if err != nil {
+			return err
+		}
+		prev = stamp
+		stamps = append(stamps, stamp)
+		if stamp.Height >= birthday.Height {
+			blocks = append(blocks, wtxmgr.BlockMeta{
+				Block: wtxmgr.Block{Hash: stamp.Hash, Height: stamp.Height}, Time: stamp.Timestamp,
+			})
+		}
+		if len(stamps) < recoveryBatchSize && stamp.Height < best {
+			continue
+		}
+		found, err := scan.filterBatch(w, client, blocks)
+		if err != nil {
+			return err
+		}
+		// A reorg while fetching filters invalidates the whole batch.
+		hash, err := client.GetBlockHash(int64(stamp.Height))
+		if err != nil {
+			return err
+		}
+		if *hash != stamp.Hash {
+			return fmt.Errorf("%w: recovery tip at height %d", wtxmgr.ErrBlockReplaced, stamp.Height)
+		}
+		if err := scan.commit(w, found, stamps); err != nil {
+			return err
+		}
+		log.Infof("Recovered blocks %d-%d", stamps[0].Height, stamp.Height)
+		stamps, blocks = stamps[:0], blocks[:0]
+	}
+	return nil
 }

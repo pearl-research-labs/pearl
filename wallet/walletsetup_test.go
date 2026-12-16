@@ -6,7 +6,6 @@ package main
 
 import (
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,25 +30,24 @@ const (
 	testPrivPass = "private passphrase"
 )
 
-// useSimnet points the package-level network and key scopes at simnet for the duration of the test.
+// useSimnet points the package-level network at simnet for the duration of the test.
 func useSimnet(t *testing.T) {
 	t.Helper()
 	savedNet := activeNet
-	savedScope := waddrmgr.KeyScopeBIP0086
-	t.Cleanup(func() {
-		waddrmgr.KeyScopeBIP0086 = savedScope
-		activeNet = savedNet
-	})
+	t.Cleanup(func() { activeNet = savedNet })
 	activeNet = &netparams.SimNetParams
-	waddrmgr.InitKeyScopes(activeNet.Params.HDCoinType)
 }
 
-// createFromJSON runs createWalletFromJSON in a fresh data directory and returns what it returned and the path of
-// the wallet database it should have written.
+// createFromJSON runs createWalletFromJSON, with fast key derivation, in a fresh data directory and returns what it
+// returned and the path of the wallet database it should have written.
 func createFromJSON(t *testing.T, seed *string, bday string) (string, string, error) {
 	t.Helper()
+	useFastKeyGen(t)
 	appData := t.TempDir()
-	input := map[string]any{"PrivatePassphrase": testPrivPass, "Bday": bday}
+	input := map[string]any{"PrivatePassphrase": testPrivPass}
+	if bday != "" {
+		input["Bday"] = bday
+	}
 	if seed != nil {
 		input["Seed"] = *seed
 	}
@@ -61,16 +59,10 @@ func createFromJSON(t *testing.T, seed *string, bday string) (string, string, er
 	return got, filepath.Join(networkDir(appData, activeNet.Params), wallet.WalletDBName), err
 }
 
-// firstAddress returns the first external address and the birthday of the wallet at dbPath.  createWalletFromJSON
-// leaves its database open (the daemon exits right after it), so a copy is read instead.
+// firstAddress reopens the newly created database and checks its stored birthday.
 func firstAddress(t *testing.T, dbPath string) (string, time.Time) {
 	t.Helper()
-	data, err := os.ReadFile(dbPath)
-	require.NoError(t, err)
-	copyPath := filepath.Join(t.TempDir(), wallet.WalletDBName)
-	require.NoError(t, os.WriteFile(copyPath, data, 0o600))
-
-	db, err := walletdb.Open("bdb", copyPath, true, 10*time.Second, true)
+	db, err := walletdb.Open("bdb", dbPath, true, time.Second, true)
 	require.NoError(t, err)
 	defer db.Close()
 
@@ -135,23 +127,23 @@ func TestCreateWalletFromJSONSuppliedSeed(t *testing.T) {
 func TestCreateWalletFromJSONGeneratedSeed(t *testing.T) {
 	useSimnet(t)
 
-	// No Seed field and a blank one both mean "generate".
-	for _, seed := range []*string{nil, ptr(" \n ")} {
-		got, dbPath, err := createFromJSON(t, seed, "1700000000")
-		require.NoError(t, err)
+	before := time.Now().Truncate(time.Second)
+	got, dbPath, err := createFromJSON(t, nil, "")
+	require.NoError(t, err)
 
-		// oystercli and the desktop app take the phrase from this exact form of the output.
-		require.Len(t, strings.Split(got, " "), 12)
-		require.Equal(t, prompt.NormalizeMnemonic(got), got)
-		require.True(t, bip39.IsMnemonicValid(got))
+	// oystercli and the desktop app take the phrase from this exact form of the output.
+	require.Len(t, strings.Split(got, " "), 12)
+	require.Equal(t, prompt.NormalizeMnemonic(got), got)
+	require.True(t, bip39.IsMnemonicValid(got))
 
-		// The phrase handed back must restore the wallet just created.
-		addr, _ := firstAddress(t, dbPath)
-		_, restoredDB, err := createFromJSON(t, &got, "1700000000")
-		require.NoError(t, err)
-		restoredAddr, _ := firstAddress(t, restoredDB)
-		require.Equal(t, addr, restoredAddr)
-	}
+	// The phrase handed back must restore the wallet just created.
+	addr, created := firstAddress(t, dbPath)
+	require.False(t, created.Add(48*time.Hour).Before(before))
+	_, restoredDB, err := createFromJSON(t, &got, "")
+	require.NoError(t, err)
+	restoredAddr, birthday := firstAddress(t, restoredDB)
+	require.True(t, birthday.Add(48*time.Hour).Equal(activeNet.Params.GenesisBlock.BlockHeader().Timestamp))
+	require.Equal(t, addr, restoredAddr)
 }
 
 func TestCreateWalletFromJSONInvalidSeed(t *testing.T) {
@@ -159,6 +151,7 @@ func TestCreateWalletFromJSONInvalidSeed(t *testing.T) {
 
 	const wantErr = "invalid seed: must be a BIP39 mnemonic or hex string (128-512 bits)"
 	tests := []struct{ name, seed string }{
+		{"blank", " \t\n "},
 		{"bad checksum", strings.Replace(testMnemonic, "about", "abandon", 1)},
 		{"unknown word", strings.Replace(testMnemonic, "about", "aboutt", 1)},
 		{"eleven words", strings.TrimSuffix(testMnemonic, " about")},
@@ -174,5 +167,3 @@ func TestCreateWalletFromJSONInvalidSeed(t *testing.T) {
 		})
 	}
 }
-
-func ptr[T any](v T) *T { return &v }

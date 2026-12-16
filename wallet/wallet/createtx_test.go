@@ -5,7 +5,6 @@
 package wallet
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"testing"
@@ -23,6 +22,7 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,92 +46,29 @@ func syncToBlock(t *testing.T, w *Wallet, dbTx walletdb.ReadWriteTx, block *wtxm
 	require.NoError(t, w.Manager.SetSyncedTo(dbTx.ReadWriteBucket(waddrmgrNamespaceKey), &bs))
 }
 
-// addUtxo add the given transaction to the wallet's database marked as a
-// confirmed UTXO .
+// addUtxo records incomingTx in the wallet as mined at testBlockHeight, with every output a credit.
 func addUtxo(t *testing.T, w *Wallet, incomingTx *wire.MsgTx) {
-	var b bytes.Buffer
-	if err := incomingTx.Serialize(&b); err != nil {
-		t.Fatalf("unable to serialize tx: %v", err)
-	}
-	txBytes := b.Bytes()
+	t.Helper()
 
-	rec, err := wtxmgr.NewTxRecord(txBytes, time.Now())
-	if err != nil {
-		t.Fatalf("unable to create tx record: %v", err)
-	}
-
-	// The block meta will be inserted to tell the wallet this is a
-	// confirmed transaction.
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(incomingTx, time.Now())
+	require.NoError(t, err)
 	block := &wtxmgr.BlockMeta{
-		Block: wtxmgr.Block{
-			Hash:   *testBlockHash,
-			Height: testBlockHeight,
-		},
-		Time: time.Unix(1387737310, 0),
+		Block: wtxmgr.Block{Hash: *testBlockHash, Height: testBlockHeight},
+		Time:  time.Unix(1387737310, 0),
 	}
-
-	if err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+	require.NoError(t, walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
-		err = w.TxStore.InsertTx(ns, rec, block)
-		if err != nil {
+		if err := w.TxStore.InsertTx(ns, rec, block); err != nil {
 			return err
 		}
-		// Add all tx outputs as credits.
-		for i := 0; i < len(incomingTx.TxOut); i++ {
-			err = w.TxStore.AddCredit(
-				ns, rec, block, uint32(i), false,
-			)
-			if err != nil {
+		for i := range incomingTx.TxOut {
+			if err := w.TxStore.AddCredit(ns, rec, block, uint32(i), false); err != nil {
 				return err
 			}
 		}
 		syncToBlock(t, w, tx, block)
 		return nil
-	}); err != nil {
-		t.Fatalf("failed inserting tx: %v", err)
-	}
-}
-
-// addTxAndCredit adds the given transaction to the wallet's database marked as
-// a confirmed UTXO specified by the creditIndex.
-func addTxAndCredit(t *testing.T, w *Wallet, tx *wire.MsgTx,
-	creditIndex uint32) {
-
-	var b bytes.Buffer
-	require.NoError(t, tx.Serialize(&b), "unable to serialize tx")
-
-	txBytes := b.Bytes()
-
-	rec, err := wtxmgr.NewTxRecord(txBytes, time.Now())
-	require.NoError(t, err)
-
-	// The block meta will be inserted to tell the wallet this is a
-	// confirmed transaction.
-	block := &wtxmgr.BlockMeta{
-		Block: wtxmgr.Block{
-			Hash:   *testBlockHash,
-			Height: testBlockHeight,
-		},
-		Time: time.Unix(1387737310, 0),
-	}
-
-	err = walletdb.Update(w.db, func(dbTx walletdb.ReadWriteTx) error {
-		ns := dbTx.ReadWriteBucket(wtxmgrNamespaceKey)
-		err = w.TxStore.InsertTx(ns, rec, block)
-		if err != nil {
-			return err
-		}
-
-		// Add the specified output as credit.
-		err = w.TxStore.AddCredit(ns, rec, block, creditIndex, false)
-		if err != nil {
-			return err
-		}
-		syncToBlock(t, w, dbTx, block)
-
-		return nil
-	})
-	require.NoError(t, err, "failed inserting tx")
+	}))
 }
 
 // TestCreateTxSpendsLargestFirst checks that coin selection spends the largest eligible outputs first, so a send that
@@ -140,8 +77,7 @@ func addTxAndCredit(t *testing.T, w *Wallet, tx *wire.MsgTx,
 func TestCreateTxSpendsLargestFirst(t *testing.T) {
 	t.Parallel()
 
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	addr, err := w.CurrentAddress(0)
 	require.NoError(t, err)
@@ -180,6 +116,9 @@ func TestCreateTxSpendsLargestFirst(t *testing.T) {
 				inputs = append(inputs, txIn.PreviousOutPoint)
 			}
 			require.Equal(t, test.inputs, inputs)
+			total, err := txauthor.SumOutputValues(tx.Tx.TxOut)
+			require.NoError(t, err)
+			require.Equal(t, blockchain.GetTransactionVsize(btcutil.NewTx(tx.Tx)), int64(tx.TotalInput-total))
 
 			require.GreaterOrEqual(t, tx.ChangeIndex, 0)
 			_, changeAddrs, _, err := txscript.ExtractPkScriptAddrs(
@@ -192,7 +131,7 @@ func TestCreateTxSpendsLargestFirst(t *testing.T) {
 			require.True(t, changeInfo.Internal())
 			require.Equal(t, uint32(0), changeInfo.InternalAccount())
 			scope, _ := changeInfo.DerivationInfo()
-			require.Equal(t, waddrmgr.KeyScopeBIP0086, scope)
+			require.Equal(t, waddrmgr.TaprootScope(w.ChainParams()), scope)
 		})
 	}
 }
@@ -394,8 +333,7 @@ func createTxInputs(t *testing.T, w *Wallet, amount int64, minconf int32) ([]wir
 func requireInsufficientFunds(t *testing.T, err error) {
 	t.Helper()
 
-	var inputErr txauthor.InputSourceError
-	require.ErrorAs(t, err, &inputErr)
+	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
 }
 
 // TestCreateTxBackendAheadOfWallet covers a chain backend that is far ahead of the wallet, as an SPV chain service is
@@ -405,7 +343,7 @@ func requireInsufficientFunds(t *testing.T, err error) {
 func TestCreateTxBackendAheadOfWallet(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	const (
 		synced  = 1000
 		minconf = 6
@@ -442,7 +380,7 @@ func TestCreateTxBackendAheadOfWallet(t *testing.T) {
 func TestCreateTxBackendBehindWallet(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	const (
 		synced  = 1000
 		minconf = 6
@@ -494,7 +432,7 @@ func TestCreateTxConfirmationBoundaries(t *testing.T) {
 			t.Run(test.name+", "+backend, func(t *testing.T) {
 				t.Parallel()
 
-				w, _ := testWallet(t)
+				w := testWallet(t)
 				w.chainClient = &chainReadClient{tip: tip}
 				setSyncedTip(t, w, synced)
 				outPoint := addCredit(t, w, test.height, test.coinbase, 50_000)
@@ -519,12 +457,12 @@ func TestCreateTxConfirmationBoundaries(t *testing.T) {
 func TestCreateTxMakesNoChainBackendCalls(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	const synced = 1000
 	client := &chainReadClient{
 		tip: synced,
 		onChainRead: func(method string) {
-			t.Errorf("creating a transaction called the chain backend's %s", method)
+			assert.Fail(t, "creating a transaction called the chain backend", method)
 		},
 	}
 	client.backEnd = "pearld"
@@ -547,7 +485,7 @@ func TestCreateTxMakesNoChainBackendCalls(t *testing.T) {
 func TestCreateTxCountsFromCommittedSyncHeight(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	const (
 		synced  = 1000
 		minconf = 2
@@ -564,4 +502,16 @@ func TestCreateTxCountsFromCommittedSyncHeight(t *testing.T) {
 	require.Empty(t, eligibleOutPoints(t, w, minconf))
 	_, err := createTxInputs(t, w, 10_000, minconf)
 	requireInsufficientFunds(t, err)
+}
+
+func TestExactPaymentConsumesNoChangeAddress(t *testing.T) {
+	w := testWallet(t)
+	w.chainClient = &scriptedChainClient{backEnd: "pearld"}
+	fundWallet(t, w, 100_000)
+	before := internalKeyCount(t, w)
+	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 99_889)}, 0, 1, 1000, nil)
+	require.NoError(t, err)
+	require.Len(t, tx.Tx.TxOut, 1)
+	require.Equal(t, blockchain.GetTransactionVsize(btcutil.NewTx(tx.Tx)), int64(tx.TotalInput)-tx.Tx.TxOut[0].Value)
+	require.Equal(t, before, internalKeyCount(t, w))
 }

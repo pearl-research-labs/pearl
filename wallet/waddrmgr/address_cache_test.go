@@ -11,6 +11,7 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -38,24 +39,25 @@ func requireSameAddr(t *testing.T, ma ManagedAddress, account, branch, index uin
 	require.Equal(t, wantAcctAddr(t, account, branch, index).String(), ma.Address().String())
 	require.Equal(t, branch == InternalBranch, ma.Internal())
 	require.Equal(t, account, ma.InternalAccount())
-	require.True(t, wantAcctPubKey(t, account, branch, index).IsEqual(ma.PubKey()))
-	_, path := ma.DerivationInfo()
-	require.Equal(t, [3]uint32{account, branch, index}, [3]uint32{path.InternalAccount, path.Branch, path.Index})
+	require.True(t, wantAcctPubKey(t, account, branch, index).IsEqual(ma.(ManagedTaprootAddress).PubKey()))
+	scope, path := ma.DerivationInfo()
+	require.Equal(t, mainNetScope, scope)
+	require.Equal(t, DerivationPath{
+		InternalAccount: account, Account: hdkeychain.HardenedKeyStart + account,
+		Branch: branch, Index: index,
+	}, path)
 }
 
 // requireUnknown checks, in a read transaction of its own, that neither Address nor AddrAccount finds addr.
 func (e *branchTestEnv) requireUnknown(addr btcutil.Address) {
 	e.t.Helper()
 
-	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+	e.view(func(ns walletdb.ReadBucket) {
 		_, err := e.sm.Address(ns, addr)
 		require.True(e.t, IsError(err, ErrAddressNotFound), "Address(%v): %v", addr, err)
 		_, err = e.sm.AddrAccount(ns, addr)
 		require.True(e.t, IsError(err, ErrAddressNotFound), "AddrAccount(%v): %v", addr, err)
-		return nil
 	})
-	require.NoError(e.t, err)
 }
 
 // requireKnown checks, in a read transaction of its own, that Address and AddrAccount find the address of the account
@@ -63,8 +65,7 @@ func (e *branchTestEnv) requireUnknown(addr btcutil.Address) {
 func (e *branchTestEnv) requireKnown(account, branch, index uint32) {
 	e.t.Helper()
 
-	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+	e.view(func(ns walletdb.ReadBucket) {
 		addr := wantAcctAddr(e.t, account, branch, index)
 		ma, err := e.sm.Address(ns, addr)
 		require.NoError(e.t, err)
@@ -72,9 +73,7 @@ func (e *branchTestEnv) requireKnown(account, branch, index uint32) {
 		acct, err := e.sm.AddrAccount(ns, addr)
 		require.NoError(e.t, err)
 		require.Equal(e.t, account, acct)
-		return nil
 	})
-	require.NoError(e.t, err)
 }
 
 // requireCacheHasRows checks that every address in the address cache of the manager under test has a row in the
@@ -92,7 +91,7 @@ func (e *branchTestEnv) requireCacheHasRows() {
 	err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
 		for _, ma := range cached {
-			_, err := fetchAddress(ns, &KeyScopeBIP0086, ma.Address().ScriptAddress())
+			_, err := fetchAddress(ns, &mainNetScope, ma.Address().ScriptAddress())
 			require.NoError(e.t, err, "cached address %v has no row", ma.Address())
 		}
 		return nil
@@ -106,7 +105,7 @@ func (e *branchTestEnv) lookupTimes(ns walletdb.ReadBucket, account, branch, ind
 	e.t.Helper()
 
 	addr := wantAcctAddr(e.t, account, branch, index)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		ma, err := e.sm.Address(ns, addr)
 		require.NoError(e.t, err, "lookup %d of branch %d index %d", i, branch, index)
 		requireSameAddr(e.t, ma, account, branch, index)
@@ -359,7 +358,7 @@ func TestAddressCacheSecondAccount(t *testing.T) {
 
 	// A committed address of the account that is not cached is cached by its first lookup.
 	e.reopen()
-	for i := uint32(0); i < 4; i++ {
+	for i := range uint32(4) {
 		e.requireKnown(second, ExternalBranch, i)
 		require.True(t, e.isCached(wantAcctAddr(t, second, ExternalBranch, i)))
 	}
@@ -382,7 +381,7 @@ func TestAddressCacheNewAccountRolledBack(t *testing.T) {
 		for i, ma := range addrs {
 			requireSameAddr(t, ma, account, ExternalBranch, uint32(i))
 		}
-		for i := uint32(0); i < 2; i++ {
+		for i := range uint32(2) {
 			e.lookupTimes(ns, account, ExternalBranch, i)
 		}
 	}
@@ -393,7 +392,7 @@ func TestAddressCacheNewAccountRolledBack(t *testing.T) {
 	})
 	require.ErrorIs(t, err, errTestRollback)
 	require.Zero(t, e.cachedAddrs())
-	for i := uint32(0); i < 2; i++ {
+	for i := range uint32(2) {
 		e.requireUnknown(wantAcctAddr(t, 1, ExternalBranch, i))
 	}
 
@@ -401,7 +400,7 @@ func TestAddressCacheNewAccountRolledBack(t *testing.T) {
 		create(ns)
 		return nil
 	}))
-	for i := uint32(0); i < 2; i++ {
+	for i := range uint32(2) {
 		require.True(t, e.isCached(wantAcctAddr(t, 1, ExternalBranch, i)))
 		e.requireKnown(1, ExternalBranch, i)
 	}
@@ -419,12 +418,10 @@ func TestAddressCacheConcurrent(t *testing.T) {
 	e := newCacheTestEnv(t, true)
 
 	var wg sync.WaitGroup
-	for w := 0; w < writers; w++ {
-		wg.Add(1)
-		go func(seed int64) {
-			defer wg.Done()
-			rng := rand.New(rand.NewSource(seed))
-			for i := 0; i < txsPerWriter; i++ {
+	for w := range writers {
+		wg.Go(func() {
+			rng := rand.New(rand.NewSource(int64(300 + w)))
+			for i := range txsPerWriter {
 				rollback := i == txsPerWriter-1 || rng.Intn(3) == 0
 				internal := rng.Intn(2) == 0
 				err := e.update(func(ns walletdb.ReadWriteBucket) error {
@@ -448,16 +445,14 @@ func TestAddressCacheConcurrent(t *testing.T) {
 					assert.NoError(t, err)
 				}
 			}
-		}(int64(300 + w))
+		})
 	}
 
 	done := make(chan struct{})
 	var readerWG sync.WaitGroup
-	for r := 0; r < readers; r++ {
-		readerWG.Add(1)
-		go func(r uint32) {
-			defer readerWG.Done()
-			for i := r; ; i++ {
+	for r := range readers {
+		readerWG.Go(func() {
+			for i := uint32(r); ; i++ {
 				select {
 				case <-done:
 					return
@@ -475,7 +470,7 @@ func TestAddressCacheConcurrent(t *testing.T) {
 				})
 				assert.NoError(t, err)
 			}
-		}(uint32(r))
+		})
 	}
 
 	wg.Wait()

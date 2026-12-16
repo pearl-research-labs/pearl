@@ -24,8 +24,7 @@ type pendingChain struct {
 func newPendingChain(t *testing.T) *pendingChain {
 	t.Helper()
 
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	client := &scriptedChainClient{}
 	w.chainClient = client
 	funding := fundWallet(t, w, 100_000)
@@ -195,7 +194,7 @@ func TestRebroadcastTransactionBackendErrors(t *testing.T) {
 			reply: func(t *testing.T) error { return pearldSendError(t, pearldConfirmed) },
 		},
 		{
-			// The wallet used to read this assertion as already confirmed and count the transaction as announced.
+			// This assertion does not say the transaction is confirmed, so it is not announced.
 			name: "pearld database assertion", backEnd: "pearld",
 			reply: func(t *testing.T) error { return pearldSendError(t, pearldDatabaseAssertion) },
 		},
@@ -216,7 +215,7 @@ func TestRebroadcastTransactionBackendErrors(t *testing.T) {
 			},
 		},
 		{
-			// The wallet used to read this assertion as already confirmed and count the transaction as announced.
+			// This assertion does not say the transaction is confirmed, so it is not announced.
 			name: "spv database assertion", backEnd: "neutrino",
 			reply: func(t *testing.T) error {
 				return spvPeerReject(t, wire.RejectInvalid,

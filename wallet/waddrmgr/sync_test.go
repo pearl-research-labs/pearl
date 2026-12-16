@@ -15,7 +15,7 @@ import (
 )
 
 // requireStamp checks that got is the block stamp want, comparing the timestamps as instants.
-func requireStamp(t *testing.T, want, got BlockStamp, msgAndArgs ...interface{}) {
+func requireStamp(t *testing.T, want, got BlockStamp, msgAndArgs ...any) {
 	t.Helper()
 
 	require.Equal(t, want.Height, got.Height, msgAndArgs...)

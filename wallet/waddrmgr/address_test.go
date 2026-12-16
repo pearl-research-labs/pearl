@@ -16,30 +16,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ManagedAddress carries the key methods of every address the manager returns.
-var _ interface {
-	ManagedAddress
-	PubKey() *btcec.PublicKey
-	ExportPubKey() string
-	PrivKey() (*btcec.PrivateKey, error)
-	ExportPrivKey() (*btcutil.WIF, error)
-	DerivationInfo() (KeyScope, DerivationPath)
-} = ManagedAddress(nil)
-
 // requireAddrKeys checks the address hash and the keys of ma, the address of the account at the given branch and
 // index, against values derived from the root key without the manager. The private key and its WIF are checked when
 // unlocked is set, and must fail with ErrLocked otherwise.
-func requireAddrKeys(t *testing.T, ma ManagedAddress, account, branch, index uint32, unlocked bool) {
+func requireAddrKeys(t *testing.T, address ManagedAddress, account, branch, index uint32, unlocked bool) {
 	t.Helper()
 
+	ma := address.(ManagedTaprootAddress)
 	requireSameAddr(t, ma, account, branch, index)
-	require.Implements(t, (*ManagedAddress)(nil), ma)
 
 	// The address hash is the 32-byte witness program of the taproot address, which is also its script address.
 	wantAddr := wantAcctAddr(t, account, branch, index).(*btcutil.AddressTaproot)
-	require.Len(t, ma.AddrHash(), 32)
-	require.Equal(t, wantAddr.WitnessProgram(), ma.AddrHash())
-	require.Equal(t, ma.Address().ScriptAddress(), ma.AddrHash())
+	require.Len(t, ma.Address().ScriptAddress(), 32)
+	require.Equal(t, wantAddr.WitnessProgram(), ma.Address().ScriptAddress())
 
 	// The exported public key is the 33-byte compressed key in hex.
 	wantPubKey := wantAcctPubKey(t, account, branch, index)
@@ -99,7 +88,7 @@ func TestManagedAddressKeys(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			for i := uint32(0); i < 2; i++ {
+			for i := range uint32(2) {
 				created[[3]uint32{account, ExternalBranch, i}] = ext[i]
 				created[[3]uint32{account, InternalBranch, i}] = in[i]
 			}

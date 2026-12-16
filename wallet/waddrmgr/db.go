@@ -105,8 +105,9 @@ type dbAddressRow struct {
 // address in the database.
 type dbChainAddressRow struct {
 	dbAddressRow
-	branch uint32
-	index  uint32
+	branch                 uint32
+	index                  uint32
+	encryptedTapscriptRoot []byte
 }
 
 // Key names for various database fields.
@@ -1257,8 +1258,8 @@ func deserializeChainedAddress(row *dbAddressRow) (*dbChainAddressRow, error) {
 	//
 	// 4 bytes branch + 4 bytes address index
 	//
-	// Keep accepting longer rows: earlier releases appended an encrypted
-	// tapscript root, and rejecting those rows would break existing wallets.
+	// Some older Taproot addresses append an encrypted script root.
+	// It commits to the existing output and is required even for key spends.
 	if len(row.rawData) < 8 {
 		str := "malformed serialized chained address"
 		return nil, managerError(ErrDatabase, str, nil)
@@ -1270,6 +1271,9 @@ func deserializeChainedAddress(row *dbAddressRow) (*dbChainAddressRow, error) {
 
 	retRow.branch = binary.LittleEndian.Uint32(row.rawData[0:4])
 	retRow.index = binary.LittleEndian.Uint32(row.rawData[4:8])
+	if len(row.rawData) > 8 {
+		retRow.encryptedTapscriptRoot = row.rawData[8:]
+	}
 
 	return &retRow, nil
 }
@@ -2004,7 +2008,7 @@ func createScopedManagerNS(ns walletdb.ReadWriteBucket, scope *KeyScope) error {
 // the manager data.  This includes things such as all of the buckets as well
 // as the version and creation date. In addition to creating the key space for
 // the root address manager, we'll also create the BIP0086 scope.
-func createManagerNS(ns walletdb.ReadWriteBucket) error {
+func createManagerNS(ns walletdb.ReadWriteBucket, scope KeyScope) error {
 
 	// First, we'll create all the relevant buckets that stem off of the
 	// main bucket.
@@ -2034,7 +2038,6 @@ func createManagerNS(ns walletdb.ReadWriteBucket) error {
 
 	// Next, we'll create the namespace of the BIP0086 scope, after storing its
 	// address schema row.
-	scope := KeyScopeBIP0086
 	scopeKey := scopeToBytes(&scope)
 	err = scopeSchemas.Put(scopeKey[:], bip0086ScopeSchema)
 	if err != nil {

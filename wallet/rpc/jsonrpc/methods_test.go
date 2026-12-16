@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -275,6 +276,17 @@ func TestRemovedReceivedMethods(t *testing.T) {
 	})
 }
 
+// TestMain makes every wallet these tests create, or whose passphrase they change, derive its keys with the fast
+// scrypt parameters. The key generator is process state, so it is set once here: tests that run in parallel would
+// otherwise swap and restore it under each other.
+func TestMain(m *testing.M) {
+	waddrmgr.SetSecretKeyGen(func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
+		fast := waddrmgr.FastScryptOptions
+		return snacl.NewSecretKey(passphrase, fast.N, fast.R, fast.P)
+	})
+	os.Exit(m.Run())
+}
+
 // newChainTestWallet opens a new wallet on params, synced to height 7, with chainClient as its chain client (none when
 // nil).
 func newChainTestWallet(t *testing.T, params *chaincfg.Params, chainClient chain.Interface) *wallet.Wallet {
@@ -290,20 +302,13 @@ func newChainTestWalletDB(t *testing.T, params *chaincfg.Params, chainClient cha
 
 	t.Helper()
 
-	fastKeyGen := func(passphrase *[]byte, _ *waddrmgr.ScryptOptions) (*snacl.SecretKey, error) {
-		fast := waddrmgr.FastScryptOptions
-		return snacl.NewSecretKey(passphrase, fast.N, fast.R, fast.P)
-	}
-	oldKeyGen := waddrmgr.SetSecretKeyGen(fastKeyGen)
-	t.Cleanup(func() { waddrmgr.SetSecretKeyGen(oldKeyGen) })
-
 	db, err := walletdb.Create("bdb", filepath.Join(t.TempDir(), "wallet.db"), true, time.Minute, false)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 
 	pubPass := []byte("public")
 	require.NoError(t, wallet.Create(db, pubPass, []byte("private"), nil, params, time.Now()))
-	w, err := wallet.Open(db, pubPass, params, 0)
+	w, err := wallet.Open(db, pubPass, params)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		w.Stop()
@@ -326,7 +331,7 @@ func newChainTestWalletDB(t *testing.T, params *chaincfg.Params, chainClient cha
 // with rpcclient.ErrClientNotConnected.
 func unconnectedRPCClient(t *testing.T) *chain.RPCClient {
 	t.Helper()
-	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, "127.0.0.1:1", "user", "pass", nil, true, 0)
+	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, "127.0.0.1:1", "user", "pass", nil, true)
 	require.NoError(t, err)
 	return client
 }
@@ -346,7 +351,7 @@ func disconnectedRPCClient(t *testing.T) *chain.RPCClient {
 	}))
 
 	host := strings.TrimPrefix(server.URL, "http://")
-	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true, 1)
+	client, err := chain.NewRPCClient(&chaincfg.SimNetParams, host, "user", "pass", nil, true)
 	require.NoError(t, err)
 	require.NoError(t, client.Connect(1))
 	t.Cleanup(client.Stop)
@@ -534,7 +539,7 @@ func TestDisconnectedChainRPC(t *testing.T) {
 		case r := <-done:
 			return r.resp, r.rpcErr
 		case <-time.After(10 * time.Second):
-			t.Fatalf("%s is still waiting for pearld", method)
+			require.FailNowf(t, "no answer", "%s is still waiting for pearld", method)
 			return nil, nil
 		}
 	}

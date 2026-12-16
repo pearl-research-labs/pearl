@@ -56,7 +56,7 @@ func TestValidateAddressAndDumpPrivKey(t *testing.T) {
 		t.Helper()
 		ma, err := w.AddressInfo(addr)
 		require.NoError(t, err)
-		pubKey := ma.PubKey()
+		pubKey := ma.(waddrmgr.ManagedTaprootAddress).PubKey()
 		tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
 		require.Equal(t, schnorr.SerializePubKey(tapKey), addr.ScriptAddress())
 		return hex.EncodeToString(pubKey.SerializeCompressed())
@@ -127,4 +127,21 @@ func TestValidateAddressAndDumpPrivKey(t *testing.T) {
 		_, rpcErr := callHandler(t, w, "dumpprivkey", external.String())
 		require.Equal(t, &ErrWalletUnlockNeeded, rpcErr)
 	})
+}
+
+func TestAddressHistoryIncludesWitnessVersion(t *testing.T) {
+	w := openV115Wallet(t)
+	utxos, err := w.ListUnspent(1, 100000)
+	require.NoError(t, err)
+	require.NotEmpty(t, utxos)
+	tr, err := btcutil.DecodeAddress(utxos[0].Address, w.ChainParams())
+	require.NoError(t, err)
+	mr, err := btcutil.NewAddressMerkleRoot(tr.ScriptAddress(), w.ChainParams())
+	require.NoError(t, err)
+	valid, err := validateAddress(&btcjson.ValidateAddressCmd{Address: mr.EncodeAddress()}, w)
+	require.NoError(t, err)
+	r, err := listAddressTransactions(&btcjson.ListAddressTransactionsCmd{Addresses: []string{mr.EncodeAddress()}}, w)
+	require.NoError(t, err)
+	require.False(t, valid.(btcjson.ValidateAddressWalletResult).IsMine)
+	require.Empty(t, r)
 }

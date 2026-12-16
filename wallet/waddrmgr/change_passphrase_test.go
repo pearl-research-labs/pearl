@@ -18,12 +18,12 @@ var privPassphrase3 = []byte("a third private passphrase")
 
 // changePassphrase changes the private passphrase from old to new in a transaction of its own, which commits if commit
 // is set and rolls back otherwise, and returns the error of ChangePassphrase.
-func (e *branchTestEnv) changePassphrase(old, new []byte, commit bool) error {
+func (e *branchTestEnv) changePassphrase(oldPass, newPass []byte, commit bool) error {
 	e.t.Helper()
 
 	var changeErr error
 	err := e.update(func(ns walletdb.ReadWriteBucket) error {
-		changeErr = e.mgr.ChangePassphrase(ns, old, new, fastScrypt)
+		changeErr = e.mgr.ChangePassphrase(ns, oldPass, newPass, fastScrypt)
 		if !commit {
 			return errTestRollback
 		}
@@ -58,7 +58,7 @@ func (e *branchTestEnv) requireUnlockedWorks() {
 	e.view(func(ns walletdb.ReadBucket) {
 		ma, err := e.sm.Address(ns, e.wantAddr(ExternalBranch, 0))
 		require.NoError(e.t, err)
-		privKey, err := ma.PrivKey()
+		privKey, err := ma.(ManagedTaprootAddress).PrivKey()
 		require.NoError(e.t, err)
 		require.True(e.t, wantAcctPubKey(e.t, DefaultAccountNum, ExternalBranch, 0).IsEqual(privKey.PubKey()))
 	})

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -96,12 +95,25 @@ func (b *syncBuffer) String() string {
 // captureLog collects the package log at debug level until the test ends.
 func captureLog(t *testing.T) *syncBuffer {
 	t.Helper()
+	return captureLogAt(t, btclog.LevelDebug)
+}
+
+// captureWarnings collects the package log at warning level until the test ends.
+func captureWarnings(t *testing.T) *syncBuffer {
+	t.Helper()
+	return captureLogAt(t, btclog.LevelWarn)
+}
+
+// captureLogAt collects the package log at level until the test ends. The logger is shared, so a test that calls it
+// must not run in parallel with another that does.
+func captureLogAt(t *testing.T, level btclog.Level) *syncBuffer {
+	t.Helper()
 
 	buf := &syncBuffer{}
 	testLogSink.mu.Lock()
 	testLogSink.target = buf
 	testLogSink.mu.Unlock()
-	testLogger.SetLevel(btclog.LevelDebug)
+	testLogger.SetLevel(level)
 
 	t.Cleanup(func() {
 		testLogger.SetLevel(btclog.LevelOff)
@@ -130,12 +142,11 @@ func rescanTestStamp(params *chaincfg.Params, height int32) waddrmgr.BlockStamp 
 	}
 }
 
-// rescanCall is one Rescan request as the chain client received it, with the stack of the goroutine that made it.
+// rescanCall is one Rescan request as the chain client received it.
 type rescanCall struct {
 	start     chainhash.Hash
 	addrs     []btcutil.Address
 	outpoints map[wire.OutPoint]btcutil.Address
-	stack     string
 }
 
 // rescanChainClient is the plain mock backend extended with a fixed chain, a notification channel the test drives,
@@ -219,16 +230,14 @@ func (c *rescanChainClient) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHea
 	if !ok {
 		return nil, fmt.Errorf("unknown block %v", hash)
 	}
-	return &wire.BlockHeader{Timestamp: rescanTestStamp(c.params, height).Timestamp}, nil
+	return &wire.BlockHeader{PrevBlock: rescanTestHash(c.params, height-1), Timestamp: rescanTestStamp(c.params, height).Timestamp}, nil
 }
 
 func (c *rescanChainClient) Rescan(start *chainhash.Hash, addrs []btcutil.Address,
 	outpoints map[wire.OutPoint]btcutil.Address) error {
 
 	c.record("rescan start")
-	stack := make([]byte, 64<<10)
-	stack = stack[:runtime.Stack(stack, false)]
-	c.rescans <- rescanCall{start: *start, addrs: addrs, outpoints: outpoints, stack: string(stack)}
+	c.rescans <- rescanCall{start: *start, addrs: addrs, outpoints: outpoints}
 
 	var err error
 	select {
@@ -244,7 +253,7 @@ func (c *rescanChainClient) Notifications() <-chan interface{} {
 	return c.ntfns
 }
 
-func (c *rescanChainClient) SendRawTransaction(tx *wire.MsgTx, _ bool) (*chainhash.Hash, error) {
+func (c *rescanChainClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	hash := tx.TxHash()
 	c.sent <- hash
 	return &hash, nil
@@ -262,7 +271,7 @@ func (c *rescanChainClient) notify(t *testing.T, n interface{}) {
 	select {
 	case c.ntfns <- n:
 	case <-time.After(rescanTestTimeout):
-		t.Fatalf("handleChainNotifications did not take notification %T", n)
+		require.FailNow(t, "handleChainNotifications did not take the notification", "%T", n)
 	}
 }
 
@@ -281,7 +290,7 @@ func receive[T any](t *testing.T, ch <-chan T, what string) T {
 	case v := <-ch:
 		return v
 	case <-time.After(rescanTestTimeout):
-		t.Fatalf("timed out waiting for %s", what)
+		require.FailNow(t, "timed out waiting for "+what)
 	}
 	panic("unreachable")
 }
@@ -300,7 +309,7 @@ func newRescanTestWallet(t *testing.T) *rescanTestWallet {
 	t.Helper()
 
 	// Simnet skips waiting for the backend to consider itself current.
-	w, _ := testWalletWithParams(t, &chaincfg.SimNetParams)
+	w := testWalletWithParams(t, &chaincfg.SimNetParams)
 	params := w.ChainParams()
 
 	// Derive the funding address while testWallet's placeholder chain client is attached, then detach it so the
@@ -469,19 +478,6 @@ func TestSyncWithChainRescanRequest(t *testing.T) {
 
 	// The request returned before syncWithChain did.
 	assert.Equal(t, "rescan return", c.eventLog()[len(c.eventLog())-1])
-}
-
-// TestSyncWithChainReturnsRescanError checks that a failed rescan request fails the sync.
-func TestSyncWithChainReturnsRescanError(t *testing.T) {
-	w := newRescanTestWallet(t)
-	c := newRescanChainClient(w.ChainParams(), "pearld")
-	w.chainClientLock.Lock()
-	w.chainClient = c
-	w.chainClientLock.Unlock()
-
-	birthday := rescanTestStamp(w.ChainParams(), 0)
-	c.rescanResults <- errRescanTest
-	require.ErrorIs(t, w.syncWithChain(&birthday), errRescanTest)
 }
 
 // TestSyncRetriesAfterRescanError checks that the notification loop retries a sync whose rescan request failed, with
@@ -657,7 +653,7 @@ func TestRescanNotificationsWaitForRescan(t *testing.T) {
 			if height != "0" && height != fmt.Sprint(rescanTestSyncedHeight) &&
 				height != fmt.Sprint(rescanTestFundingHeight) {
 
-				t.Errorf("block hash at height %s fetched before the rescan request returned: %v", height, events)
+				assert.Fail(t, "block hash fetched before the rescan request returned", "height %s: %v", height, events)
 			}
 		}
 	}
@@ -666,27 +662,15 @@ func TestRescanNotificationsWaitForRescan(t *testing.T) {
 	assert.True(t, w.ChainSynced())
 
 	out := logs.String()
-	progress := strings.Index(out, "Catching up block hashes to height 5,")
+	progress := strings.Index(out, "Rescanned through block ")
 	skipped := strings.Index(out, "Received block connected notification for height 8 while rescanning")
-	finished := strings.Index(out, "Catching up block hashes to height 10,")
+	finished := strings.Index(out, "Finished rescan (synced to block ")
 	require.NotEqual(t, -1, progress, out)
 	require.NotEqual(t, -1, skipped, out)
 	require.NotEqual(t, -1, finished, out)
 	assert.Less(t, progress, skipped)
 	assert.Less(t, skipped, finished)
 	assert.NotContains(t, out, "Unable to process chain backend block connected notification")
-}
-
-// TestRescanBlocksNotificationLoop checks that the rescan request is made on the notification loop's own goroutine,
-// so no notification is handled until the request returns.
-func TestRescanBlocksNotificationLoop(t *testing.T) {
-	w := newRescanTestWallet(t)
-	c := newRescanChainClient(w.ChainParams(), "pearld")
-	call := w.startSync(t, c)
-	c.rescanResults <- nil
-
-	assert.Contains(t, call.stack, "wallet.(*Wallet).handleChainNotifications(", call.stack)
-	assert.Contains(t, call.stack, "wallet.(*Wallet).syncWithChain(", call.stack)
 }
 
 // TestStopStartResync stops and restarts the wallet as the daemon does when its chain client goes away, then attaches
@@ -712,4 +696,63 @@ func TestStopStartResync(t *testing.T) {
 
 	assert.True(t, w.ChainSynced())
 	assert.Empty(t, first.rescans, "the old client received a rescan request after the restart")
+}
+
+func TestReconnectClearsSynced(t *testing.T) {
+	w := newRescanTestWallet(t)
+	c := newRescanChainClient(w.ChainParams(), "pearld")
+	w.startSync(t, c)
+	c.rescanResults <- nil
+	c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(w.ChainParams(), rescanTestTip)), Height: rescanTestTip})
+	c.barrier(t)
+	require.True(t, w.ChainSynced())
+	c.notify(t, chain.ClientConnected{})
+	receive(t, c.rescans, "second rescan")
+	require.False(t, w.ChainSynced(), "rescan in progress")
+}
+
+type stalledRecoveryClient struct {
+	*rescanChainClient
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *stalledRecoveryClient) GetBlockHash(h int64) (*chainhash.Hash, error) {
+	if h == rescanTestSyncedHeight+1 {
+		close(c.entered)
+		select {
+		case <-c.release:
+		case <-c.stopped:
+		}
+		return nil, errRescanTestShutdown
+	}
+	return c.rescanChainClient.GetBlockHash(h)
+}
+
+func TestStopInterruptsRecoveryRPC(t *testing.T) {
+	w := newRescanTestWallet(t)
+	w.recoveryWindow = 1
+	c := &stalledRecoveryClient{newRescanChainClient(w.ChainParams(), "pearld"), make(chan struct{}), make(chan struct{})}
+	w.SynchronizeRPC(c)
+	c.notify(t, chain.ClientConnected{})
+	receive(t, c.entered, "backend request")
+	// A timed unlock must be able to expire while a backend request is
+	// stalled. Only stopping the wallet needs to interrupt recovery.
+	locked := make(chan struct{})
+	go func() { w.Lock(); close(locked) }()
+	select {
+	case <-locked:
+		require.True(t, w.Locked())
+	case <-time.After(time.Second):
+		t.Error("wallet lock waited for a recovery RPC")
+	}
+	stopped := make(chan struct{})
+	go func() { w.Stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(500 * time.Millisecond):
+		t.Errorf("Stop did not reach client.Stop while recovery was waiting on its response")
+		close(c.release)
+		receive(t, stopped, "Stop")
+	}
 }

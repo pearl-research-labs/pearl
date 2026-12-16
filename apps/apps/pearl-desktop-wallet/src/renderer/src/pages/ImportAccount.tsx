@@ -122,26 +122,30 @@ export default function ImportAccount() {
 
   const performWalletImport = async () => {
     clearWalletData();
+    const name = walletName.trim();
 
     try {
       await window.appBridge.manager.import({
-        name: walletName.trim(),
+        name,
         seed: normalizedSeed || seed.trim(),
         password: passphrase,
       });
-
-      try {
-        await window.appBridge.wallet.unlockWallet(passphrase, 3600);
-      } catch (unlockError) {
-        console.warn('⚠️ Could not unlock wallet after import:', unlockError);
-      }
-
-      navigate('/wallet');
     } catch (error) {
       console.error('Import error:', error);
       setError(getErrorMessage(error, 'An unexpected error occurred'));
       setIsImporting(false);
       setStep('passphrase-setup');
+      return;
+    }
+
+    try {
+      await window.appBridge.manager.selectWallet(name);
+      await window.appBridge.wallet.unlockWallet(passphrase, 3600);
+      navigate('/wallet');
+    } catch (error) {
+      navigate('/unlock', {
+        state: { defaultWallet: name, error: 'Wallet imported. Could not open it. ' + getErrorMessage(error) },
+      });
     }
   };
 

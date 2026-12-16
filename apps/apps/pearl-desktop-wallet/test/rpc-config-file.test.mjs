@@ -150,6 +150,18 @@ test('WalletProcess passes --configfile instead of --username/--password and wip
     wp.getBinaryPath = () => '/fake/oyster';
     wp.killExistingWalletProcesses = async () => {};
 
+    // Retrying an import with the same name cannot replace a database.
+    const networkDir = path.join(dataDir, 'mainnet');
+    fs.mkdirSync(networkDir);
+    const db = path.join(networkDir, 'wallet.db');
+    fs.writeFileSync(db, 'existing wallet');
+    const duplicate = await wp.importWalletFromSeed('test seed', 'pass');
+    assert.equal(duplicate.success, false);
+    assert.equal(fs.readFileSync(db, 'utf8'), 'existing wallet');
+    fs.unlinkSync(db);
+    assert.equal((await wp.importWalletFromSeed('  ', 'pass')).success, false);
+    assert.equal(spawned.length, 0);
+
     // 1. Setup child (createWalletAndGetSeed)
     const createPromise = wp.createWalletAndGetSeed('secret-pass');
     while (spawned.length < 1) {
@@ -163,10 +175,13 @@ test('WalletProcess passes --configfile instead of --username/--password and wip
     const setupConfPath = setupConfArg.slice('--configfile='.length);
     assert.equal(fs.readFileSync(setupConfPath, 'utf8'), `username=${rpcUser}\npassword=${rpcPassword}\n`);
 
-    spawned[0].child.stdout.emit('data', 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\n');
+    spawned[0].child.stdout.emit('data', 'alpha beta gamma del');
+    spawned[0].child.stdout.emit('data', 'ta epsilon zeta eta theta iota kappa lambda mu\n');
     spawned[0].child.finish(0);
     const createResult = await createPromise;
     assert.equal(createResult.success, true);
+    assert.equal(createResult.seed, 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu');
+    assert.equal(fs.existsSync(networkDir), true);
     assert.equal(fs.existsSync(setupConfPath), false);
     assert.equal(fs.existsSync(path.join(dataDir, 'wallet-setup.json')), false);
 

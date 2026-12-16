@@ -26,12 +26,19 @@ import (
 // The addresses of the imported account of testdata/imported_keys/wallet.db: one stored with its private key and one
 // stored with its public key only. Wallet.ImportPrivateKey and Wallet.ImportPublicKey wrote that wallet at commit
 // 045bed268, the last one that had them. The wallet is on testnet parameters with the key scope the tests use,
-// waddrmgr.KeyScopeBIP0086, whose coin type is the package default and not the testnet one. Its public passphrase is
+// the historical mainnet coin type. Its public passphrase is
 // "hello" and its private passphrase "world".
 const (
 	importedKeyAddr    = "tprl1p5e6v9v2j5wp3y6c79gaqdqltq7jdv45fswnnm7exmmp2020mqepsgyhqnq"
 	importedPubKeyAddr = "tprl1p6wsds2al4cnjx209fcangy80exryd6hsddakha72mnhwqkapg3lqdyc4xh"
 )
+
+// This fixture predates network-specific test scopes.
+func importedWalletParams() *chaincfg.Params {
+	params := chaincfg.TestNetParams
+	params.HDCoinType = chaincfg.MainNetParams.HDCoinType
+	return &params
+}
 
 // copyImportedKeyWallet copies testdata/imported_keys/wallet.db to a new directory and returns that directory.
 func copyImportedKeyWallet(t *testing.T) string {
@@ -49,7 +56,7 @@ func copyImportedKeyWallet(t *testing.T) string {
 func openImportedKeyWallet(t *testing.T, dir string, client *countingChainClient) *Wallet {
 	t.Helper()
 
-	loader := NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(importedWalletParams(), dir, defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte("hello"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
@@ -64,7 +71,7 @@ type countingChainClient struct {
 	sent []chainhash.Hash
 }
 
-func (c *countingChainClient) SendRawTransaction(tx *wire.MsgTx, _ bool) (*chainhash.Hash, error) {
+func (c *countingChainClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
 	hash := tx.TxHash()
 	c.sent = append(c.sent, hash)
 	return &hash, nil
@@ -99,7 +106,7 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 	t.Parallel()
 
 	dir := copyImportedKeyWallet(t)
-	loader := NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(importedWalletParams(), dir, defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte("hello"))
 	require.NoError(t, err)
 	w.chainClient = &mockChainClient{}
@@ -122,7 +129,7 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 	w.Lock()
 	require.NoError(t, loader.UnloadWallet())
 
-	loader = NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+	loader = NewLoader(importedWalletParams(), dir, defaultDBTimeout)
 	w, err = loader.OpenExistingWallet([]byte("hello"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
@@ -191,9 +198,13 @@ func TestImportedKeyCredits(t *testing.T) {
 		TxOut: []*wire.TxOut{wire.NewTxOut(int64(defaultCredit), defScript)},
 	})
 
-	// The transaction store holds all three coins.
+	// The transaction store holds all three coins unspent.
 	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		bal, err := w.TxStore.Balance(tx.ReadBucket(wtxmgrNamespaceKey), 0, syncedTo.Height)
+		unspent, err := w.TxStore.UnspentOutputs(tx.ReadBucket(wtxmgrNamespaceKey))
+		var bal btcutil.Amount
+		for _, c := range unspent {
+			bal += c.Amount
+		}
 		require.Equal(t, 100000+50000+defaultCredit, bal)
 		return err
 	})
@@ -237,8 +248,7 @@ func TestImportedKeyCredits(t *testing.T) {
 	_, err = w.SendOutputs(
 		[]*wire.TxOut{wire.NewTxOut(80000, defScript)}, waddrmgr.DefaultAccountNum, 0, 1000,
 	)
-	var inputErr txauthor.InputSourceError
-	require.ErrorAs(t, err, &inputErr)
+	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
 	require.Empty(t, client.sent)
 
 	// So does a send from the number of the imported account: none of its coins is eligible, so coin selection
@@ -246,7 +256,7 @@ func TestImportedKeyCredits(t *testing.T) {
 	_, err = w.SendOutputs(
 		[]*wire.TxOut{wire.NewTxOut(10000, defScript)}, waddrmgr.ImportedAddrAccount, 0, 1000,
 	)
-	require.ErrorAs(t, err, &inputErr)
+	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
 	require.Empty(t, client.sent)
 
 	// A send that fits spends the default coin only.

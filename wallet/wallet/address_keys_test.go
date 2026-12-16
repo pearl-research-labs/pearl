@@ -13,34 +13,16 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
-	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/require"
 )
 
-// getKey calls GetKey of the wallet's secretSource for addr in a read transaction of its own.
-func getKey(t *testing.T, w *Wallet, addr btcutil.Address) (*btcec.PrivateKey, bool, error) {
-	t.Helper()
-
-	var (
-		privKey    *btcec.PrivateKey
-		compressed bool
-		keyErr     error
-	)
-	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		source := secretSource{w.Manager, tx.ReadBucket(waddrmgrNamespaceKey)}
-		privKey, compressed, keyErr = source.GetKey(addr)
-		return nil
-	}))
-	return privKey, compressed, keyErr
-}
-
-// TestAddressPrivateKeys tests that secretSource.GetKey, PrivKeyForAddress and DumpWIFPrivateKey return the private
+// TestAddressPrivateKeys tests that TaprootKey and DumpWIFPrivateKey return the private
 // key of a wallet address, for a compressed public key, and fail for an address that is not the wallet's and while
 // the wallet is locked.
 func TestAddressPrivateKeys(t *testing.T) {
 	t.Parallel()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	external, err := w.NewAddress(waddrmgr.DefaultAccountNum)
 	require.NoError(t, err)
 	change, err := w.NewChangeAddress(waddrmgr.DefaultAccountNum)
@@ -54,22 +36,18 @@ func TestAddressPrivateKeys(t *testing.T) {
 
 	for name, addr := range map[string]btcutil.Address{"external": external, "change": change} {
 		t.Run(name, func(t *testing.T) {
-			ma, err := w.AddressInfo(addr)
+			ma, err := w.taprootAddress(addr)
 			require.NoError(t, err)
 			pubKey := ma.PubKey()
 
-			privKey, compressed, err := getKey(t, w, addr)
+			privKey, root, err := w.TaprootKey(addr)
 			require.NoError(t, err)
-			require.True(t, compressed)
+			require.Empty(t, root)
 			require.True(t, privKey.PubKey().IsEqual(pubKey))
 
 			// The private key is the one behind the address.
 			tapKey := txscript.ComputeTaprootKeyNoScript(privKey.PubKey())
 			require.Equal(t, schnorr.SerializePubKey(tapKey), addr.ScriptAddress())
-
-			got, err := w.PrivKeyForAddress(addr)
-			require.NoError(t, err)
-			require.Equal(t, privKey.Serialize(), got.Serialize())
 
 			wifStr, err := w.DumpWIFPrivateKey(addr)
 			require.NoError(t, err)
@@ -86,12 +64,7 @@ func TestAddressPrivateKeys(t *testing.T) {
 
 	// The lookup of an address that is not the wallet's fails before any key is read.
 	t.Run("foreign", func(t *testing.T) {
-		privKey, compressed, err := getKey(t, w, foreign)
-		requireAddrNotFound(t, err, foreign)
-		require.Nil(t, privKey)
-		require.False(t, compressed)
-
-		got, err := w.PrivKeyForAddress(foreign)
+		got, _, err := w.TaprootKey(foreign)
 		requireAddrNotFound(t, err, foreign)
 		require.Nil(t, got)
 
@@ -103,15 +76,8 @@ func TestAddressPrivateKeys(t *testing.T) {
 	t.Run("locked", func(t *testing.T) {
 		w.Lock()
 		for _, addr := range []btcutil.Address{external, change} {
-			privKey, compressed, err := getKey(t, w, addr)
+			_, _, err := w.TaprootKey(addr)
 			requireLocked(t, err)
-			require.Nil(t, privKey)
-			require.False(t, compressed)
-
-			got, err := w.PrivKeyForAddress(addr)
-			requireLocked(t, err)
-			require.Nil(t, got)
-
 			wifStr, err := w.DumpWIFPrivateKey(addr)
 			requireLocked(t, err)
 			require.Empty(t, wifStr)
