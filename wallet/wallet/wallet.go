@@ -437,6 +437,13 @@ func (w *Wallet) syncWithChain(birthdayStamp *waddrmgr.BlockStamp) error {
 		return err
 	}
 
+	// Neutrino replaces its entire watch set. Keep it in sync with
+	// address issuance without blocking issuance during a node RPC rescan.
+	if chainClient.BackEnd() == "neutrino" {
+		w.newAddrMtx.Lock()
+		defer w.newAddrMtx.Unlock()
+	}
+
 	// Finally, we'll trigger a wallet rescan and request notifications for
 	// transactions sending to all wallet addresses and spending all wallet
 	// UTXOs.
