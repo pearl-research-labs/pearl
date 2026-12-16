@@ -6,6 +6,7 @@
 package wtxmgr
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"time"
@@ -440,6 +441,47 @@ func (s *Store) AddCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 	return putUnspent(ns, &cred.outPoint, &block.Block)
 }
 
+// moveDebits keeps the funding credits spent when a legacy store recorded
+// a payment at two heights and only the higher copy is being detached.
+func moveDebits(ns walletdb.ReadWriteBucket, rec *TxRecord, from, to Block) error {
+	spender := indexedIncidence{incidence: incidence{txHash: rec.Hash, block: to}}
+	for i := range rec.MsgTx.TxIn {
+		spender.index = uint32(i)
+		key, credit, err := existsDebit(ns, &rec.Hash, spender.index, &from)
+		if err != nil {
+			return err
+		}
+		if key == nil {
+			continue
+		}
+		amount, err := spendCredit(ns, credit, &spender)
+		if err != nil {
+			return err
+		}
+		if err := putDebit(ns, &rec.Hash, spender.index, amount, &to, credit); err != nil {
+			return err
+		}
+		if err := deleteRawDebit(ns, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A transaction recorded twice shares one unspent index entry. Restore
+// the entry only if the retained credit exists and is still unspent.
+func restoreUnspent(ns walletdb.ReadWriteBucket, op wire.OutPoint, block Block) error {
+	_, value := existsCredit(ns, &op.Hash, op.Index, &block)
+	if value == nil {
+		return nil
+	}
+	credit, err := readRawCreditValue(value)
+	if err != nil || credit.Spent {
+		return err
+	}
+	return putUnspent(ns, &op, &block)
+}
+
 // Rollback removes all blocks at height onwards, moving any transactions within
 // each block to the unconfirmed pool.
 func (s *Store) Rollback(ns walletdb.ReadWriteBucket, height int32) error {
@@ -497,11 +539,23 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 				return err
 			}
 
-			// Handle coinbase transactions specially since they are
-			// not moved to the unconfirmed store.  A coinbase cannot
-			// contain any debits, but all credits should be removed
-			// and the mined balance decremented.
-			if blockchain.IsCoinBaseTx(&rec.MsgTx) {
+			// A reward cannot become pending. Neither can a payment
+			// that is still mined below the rollback boundary.
+			var kept Block
+			key, _ := ns.NestedReadBucket(bucketTxRecords).ReadCursor().Seek(txHash[:])
+			found := bytes.HasPrefix(key, txHash[:])
+			if found {
+				if err := readRawTxRecordBlock(key, &kept); err != nil {
+					return err
+				}
+			}
+			stillMined := found && kept.Height < height
+			if stillMined || blockchain.IsCoinBaseTx(&rec.MsgTx) {
+				if stillMined {
+					if err := moveDebits(ns, &rec, recBlock, kept); err != nil {
+						return err
+					}
+				}
 				op := wire.OutPoint{Hash: rec.Hash}
 				for i := range rec.MsgTx.TxOut {
 					k, v := existsCredit(ns, &rec.Hash,
@@ -511,8 +565,10 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 					}
 					op.Index = uint32(i)
 
-					hash, ok := replay[recBlock.Height]
-					replayedRewards[op] = replayedRewards[op] || (ok && hash == recBlock.Hash)
+					if !stillMined {
+						hash, ok := replay[recBlock.Height]
+						replayedRewards[op] = replayedRewards[op] || (ok && hash == recBlock.Hash)
+					}
 
 					// The balance counts each credit, but sibling records share
 					// a single unspent entry keyed only by outpoint.
@@ -523,6 +579,11 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 					if !credit.Spent {
 						minedBalance -= credit.Amount
 						if err := deleteRawUnspent(ns, canonicalOutPoint(&op.Hash, op.Index)); err != nil {
+							return err
+						}
+					}
+					if stillMined {
+						if err := restoreUnspent(ns, op, kept); err != nil {
 							return err
 						}
 					}

@@ -182,6 +182,21 @@ func TestRollbackTransactionMinedAtTwoHeights(t *testing.T) {
 	s.view(t, func(ns walletdb.ReadBucket) { requireStoredBalance(t, ns) })
 }
 
+func TestRollbackKeepsEarlierConfirmation(t *testing.T) {
+	funding, payment, _, _ := replacementTxs(t)
+	first, kept, orphan := makeBlockMeta(100), makeBlockMeta(101), makeBlockMeta(102)
+	s := newScanTestStore(t)
+	s.insertAt(t, &first, funding)
+	s.insertAt(t, &orphan, payment)
+	s.insertAt(t, &kept, payment)
+	rollback(t, s, orphan.Height)
+
+	want := newScanTestStore(t)
+	want.insertAt(t, &first, funding)
+	want.insertAt(t, &kept, payment)
+	require.Equal(t, dumpStore(t, want), dumpStore(t, s))
+}
+
 func TestRollbackDuplicateReward(t *testing.T) {
 	original := makeBlockMeta(100)
 	replacement := replacementOf(&original)
@@ -199,6 +214,11 @@ func TestRollbackDuplicateReward(t *testing.T) {
 			spend := creditAll(t, spendOutput(&reward.Hash, 0, 40e8))
 			s.insertAt(t, &original, reward)
 			s.insertUnderRecordedBlock(t, replacement, reward)
+			s.view(t, func(ns walletdb.ReadBucket) {
+				blocks, err := s.store.Blocks(ns)
+				require.NoError(t, err)
+				require.ElementsMatch(t, []Block{original.Block, replacement.Block}, blocks)
+			})
 			s.insertAt(t, nil, spend)
 
 			var replay map[int32]chainhash.Hash

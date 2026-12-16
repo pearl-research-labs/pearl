@@ -6,7 +6,11 @@
 package wtxmgr
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
@@ -359,14 +363,21 @@ func (s *Store) RangeTransactions(ns walletdb.ReadBucket, begin, end int32, f fu
 // Blocks returns every block the store has recorded transactions for, ordered
 // by ascending height.
 func (s *Store) Blocks(ns walletdb.ReadBucket) ([]Block, error) {
-	var blocks []Block
-	it := makeReadBlockIterator(ns, 0)
-	for it.next() {
-		blocks = append(blocks, it.elem.Block)
+	// A legacy height index may name only one of two competing blocks.
+	// The transaction keys preserve the actual block of every record.
+	seen := make(map[Block]struct{})
+	err := ns.NestedReadBucket(bucketTxRecords).ForEach(func(k, _ []byte) error {
+		var b Block
+		if err := readRawTxRecordBlock(k, &b); err != nil {
+			return err
+		}
+		seen[b] = struct{}{}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if it.err != nil {
-		return nil, it.err
-	}
-
-	return blocks, nil
+	return slices.SortedFunc(maps.Keys(seen), func(a, b Block) int {
+		return cmp.Or(cmp.Compare(a.Height, b.Height), bytes.Compare(a.Hash[:], b.Hash[:]))
+	}), nil
 }
