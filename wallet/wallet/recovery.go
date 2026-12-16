@@ -165,7 +165,21 @@ type recoveredTx struct {
 func (scan *recoveryScan) filterBatch(w *Wallet, client chain.Interface,
 	blocks []wtxmgr.BlockMeta) ([]recoveredTx, error) {
 
-	scan.added = make(map[string]struct{})
+	if scan.added == nil {
+		scan.added = make(map[string]struct{})
+		// Issuing an address can move the stored index past the live
+		// filter. The first batch must also check earlier blocks for
+		// scripts that entered the window before this scan started.
+		if w.liveLookahead != nil {
+			for script := range scan.paths {
+				if _, watched := w.liveLookahead[script]; !watched {
+					scan.added[script] = struct{}{}
+				}
+			}
+		}
+	} else {
+		clear(scan.added)
+	}
 	if len(blocks) == 0 {
 		return nil, nil
 	}

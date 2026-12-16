@@ -475,8 +475,8 @@ func TestSyncWithChainRescanRequest(t *testing.T) {
 
 type liveRecoveryClient struct {
 	*rescanChainClient
-	tip   int32
-	block *wire.MsgBlock
+	tip    int32
+	blocks map[int32]*wire.MsgBlock
 }
 
 func (c *liveRecoveryClient) GetBestBlock() (*chainhash.Hash, int32, error) {
@@ -489,19 +489,20 @@ func (c *liveRecoveryClient) SyncProgress() (*chain.SyncProgress, error) {
 
 func (c *liveRecoveryClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chain.FilterBlocksResponse, error) {
 	for i, b := range req.Blocks {
-		if b.Height == rescanTestSyncedHeight+1 && req.Matches(c.block.Transactions[0]) {
-			return &chain.FilterBlocksResponse{BatchIndex: uint32(i), Block: c.block}, nil
+		if block := c.blocks[b.Height]; block != nil && req.Matches(block.Transactions[0]) {
+			return &chain.FilterBlocksResponse{BatchIndex: uint32(i), Block: block}, nil
 		}
 	}
 	return nil, nil
 }
 
 func TestLiveRecoveryWindow(t *testing.T) {
-	t.Run("restored", func(t *testing.T) { testLiveRecoveryWindow(t, false) })
-	t.Run("issued after sync", func(t *testing.T) { testLiveRecoveryWindow(t, true) })
+	t.Run("restored", func(t *testing.T) { testLiveRecoveryWindow(t, false, false) })
+	t.Run("issued after sync", func(t *testing.T) { testLiveRecoveryWindow(t, true, false) })
+	t.Run("earlier receipt", func(t *testing.T) { testLiveRecoveryWindow(t, true, true) })
 }
 
-func testLiveRecoveryWindow(t *testing.T, issue bool) {
+func testLiveRecoveryWindow(t *testing.T, issue, earlier bool) {
 	w := newRescanTestWallet(t)
 	// Index zero is stored. Exercise both ends of the live window.
 	w.recoveryWindow = 2
@@ -525,8 +526,9 @@ func testLiveRecoveryWindow(t *testing.T, issue bool) {
 	payment := recoveryTransaction(t, first)
 	later := recoveryTransaction(t, next)
 	later.TxIn[0].PreviousOutPoint.Index++
+	txs := []*wire.MsgTx{payment, later}
 	c := &liveRecoveryClient{newRescanChainClient(w.ChainParams()), rescanTestSyncedHeight,
-		&wire.MsgBlock{Transactions: []*wire.MsgTx{payment, later}}}
+		map[int32]*wire.MsgBlock{rescanTestSyncedHeight + 1: {Transactions: txs}}}
 	w.Synchronize(c)
 	c.rescanResults <- nil
 	c.notify(t, chain.ClientConnected{})
@@ -541,28 +543,36 @@ func testLiveRecoveryWindow(t *testing.T, issue bool) {
 		require.NoError(t, err)
 		require.Equal(t, first.EncodeAddress(), fresh.EncodeAddress())
 	}
-	// Only the first payment matched the old filter. Discovery must fetch
-	// the whole block and find the second one before committing the tip.
+	// The old filter matches only the payment to first. The other receipt
+	// can be in the same block or hidden in an already committed block.
+	if earlier {
+		c.tip++
+		c.blocks[c.tip] = &wire.MsgBlock{Transactions: txs[1:]}
+		c.blocks[c.tip+1] = &wire.MsgBlock{Transactions: txs[:1]}
+		c.connect(t, c.tip)
+		c.barrier(t)
+		require.Equal(t, c.tip, w.SyncedTo().Height)
+	}
 	c.tip++
 	b := rescanTestStamp(c.params, c.tip)
 	rec, err := wtxmgr.NewTxRecordFromMsgTx(payment, b.Timestamp)
 	require.NoError(t, err)
 	c.rescanResults <- nil
-	c.notify(t, chain.FilteredBlockConnected{PrevHash: initial.start,
+	c.notify(t, chain.FilteredBlockConnected{PrevHash: rescanTestHash(c.params, c.tip-1),
 		Block:       &wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: b.Height, Hash: b.Hash}, Time: b.Timestamp},
 		RelevantTxs: []*wtxmgr.TxRecord{rec}})
 	c.barrier(t)
 	updated := receive(t, c.rescans, "expanded watches")
 	require.Equal(t, b.Hash, updated.start)
 	require.True(t, w.Locked())
-	for _, tx := range c.block.Transactions {
+	for _, tx := range txs {
 		op := wire.OutPoint{Hash: tx.TxHash()}
 		require.Contains(t, updated.outpoints, op)
 		require.True(t, hasStoredCredit(t, w.Wallet, op))
 	}
 	if issue {
 		reopened := reopenSnapshot(t, w.Wallet)
-		for _, tx := range c.block.Transactions {
+		for _, tx := range txs {
 			require.True(t, hasStoredCredit(t, reopened, wire.OutPoint{Hash: tx.TxHash()}))
 		}
 		return
