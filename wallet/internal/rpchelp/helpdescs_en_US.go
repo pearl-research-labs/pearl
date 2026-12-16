@@ -239,7 +239,8 @@ var helpDescs = map[string]string{
 
 	"getpaymentquote--synopsis": "Calculate an unsigned payment without reserving coins or " +
 		"unlocking the wallet. All amounts are in grains.",
-	"getpaymentquote-account":            "Account to spend from",
+	"getpaymentquote-account": "Account name, an empty string for the default account, or \"*\" to pay from " +
+		"the whole wallet, preferring the coins of one account",
 	"getpaymentquote-address":            "Recipient address",
 	"getpaymentquote-amount":             "Amount in grains, zero for Max",
 	"getpaymentquote-feerate":            "Grains per 1,000 virtual bytes (minimum 1,000)",
@@ -249,7 +250,7 @@ var helpDescs = map[string]string{
 	"getpaymentquoteresult-amount":       "Recipient amount in grains",
 	"getpaymentquoteresult-fee":          "Fee including dust retained as fees",
 	"getpaymentquoteresult-total_debit":  "Recipient amount plus fee",
-	"getpaymentquoteresult-change":       "Return to the spending account",
+	"getpaymentquoteresult-change":       "Return to the spending account, or to the default account for \"*\"",
 	"getpaymentquoteresult-input_count":  "Number of selected inputs",
 	"getpaymentquoteresult-vsize":        "Signed virtual size in bytes",
 	"getpaymentquoteresult-block_height": "Wallet checkpoint height",
@@ -274,7 +275,8 @@ var helpDescs = map[string]string{
 	"getbalancesnapshotresult-available": "Value of eligible inputs before fees and package limits",
 	"sendpayment--synopsis": "Sign, record and submit a reviewed payment once. Pending " +
 		"parents may be missing from peers. Only the new payment will be submitted.",
-	"sendpayment-account":        "Account name or an empty string for account zero",
+	"sendpayment-account": "Account name, an empty string for the default account, or \"*\" to pay from " +
+		"the whole wallet, preferring the coins of one account",
 	"sendpayment-address":        "Recipient address",
 	"sendpayment-amount":         "Quoted recipient amount in grains, including for Max",
 	"sendpayment-feerate":        "Fee rate in grains per 1,000 virtual bytes",
@@ -290,8 +292,10 @@ var helpDescs = map[string]string{
 
 	// SendManyCmd help.
 	"sendmany--synopsis": "Authors, signs, and sends a transaction that outputs to many payment addresses.\n" +
-		"A change output is automatically included to send extra output value back to the original account.",
-	"sendmany-fromaccount":    "DEPRECATED -- Account to pick unspent outputs from",
+		"A change output is automatically included to send extra output value back to the original account, or to " +
+		"the default account for \"*\".",
+	"sendmany-fromaccount": "DEPRECATED -- Account to pick unspent outputs from, or \"*\" to pay from " +
+		"the whole wallet, preferring the coins of one account",
 	"sendmany-amounts":        "Pairs of payment addresses and the output amount to pay each",
 	"sendmany-amounts--desc":  "JSON object using payment addresses as keys and output amounts valued in PRL to send to each address",
 	"sendmany-amounts--key":   "Address to pay",

@@ -38,7 +38,7 @@ func TestPaymentWriteFailure(t *testing.T) {
 	failure := errors.New("payment write failed")
 	w.db = rollbackDB{w.db, failure}
 	output := externalTaprootOutput(t, 99_600)
-	tx, warning, err := w.SendPayment([]*wire.TxOut{output}, 0, 1, 1000, nil)
+	tx, warning, err := w.SendPayment([]*wire.TxOut{output}, new(uint32(0)), 1, 1000, nil)
 	require.ErrorIs(t, err, failure)
 	require.Nil(t, tx)
 	require.Empty(t, warning)
@@ -53,7 +53,7 @@ func TestLocalProposalCannotReplacePendingChain(t *testing.T) {
 	w.chainClient = &scriptedChainClient{}
 	funding := fundWallet(t, w, 100_000)
 	outputs := []*wire.TxOut{externalTaprootOutput(t, 40_000)}
-	proposal, err := w.planPayment(outputs, 0, 1, 1000, false)
+	proposal, err := w.planPayment(outputs, new(uint32(0)), 1, 1000, false)
 	require.NoError(t, err)
 	require.NoError(t, w.signPayment(proposal))
 	parent := sendTo(t, w, 50_000, 1)
@@ -106,7 +106,7 @@ func TestParentRemovedDuringSigning(t *testing.T) {
 	w.chainClient = &scriptedChainClient{}
 	funding := fundWallet(t, w, 100_000)
 	parent := sendTo(t, w, 50_000, 1)
-	plan, err := w.planPayment([]*wire.TxOut{externalTaprootOutput(t, 10000)}, 0, 0, 1000, false)
+	plan, err := w.planPayment([]*wire.TxOut{externalTaprootOutput(t, 10000)}, new(uint32(0)), 0, 1000, false)
 	require.NoError(t, err)
 	require.NoError(t, w.signPayment(plan))
 	_, err = w.RemoveTransaction(parent.TxHash())

@@ -161,7 +161,7 @@ func TestPendingChangeRequiresRelayFee(t *testing.T) {
 		w := testWallet(t)
 		fundWallet(t, w, 100_000)
 		out := externalTaprootOutput(t, 50_000)
-		p, err := w.planPayment([]*wire.TxOut{out}, 0, 1, mempool.DefaultMinRelayTxFee, false)
+		p, err := w.planPayment([]*wire.TxOut{out}, new(uint32(0)), 1, mempool.DefaultMinRelayTxFee, false)
 		require.NoError(t, err)
 		// Mimic a signed payment retained from an older release.
 		out.Value += short
@@ -202,15 +202,15 @@ func TestSelectionAlternatives(t *testing.T) {
 				fundWallet(t, w, tc.confirmed)
 			}
 			dest := externalTaprootOutput(t, 0)
-			maximum, err := w.QuotePayment(dest, 0, 0, btcutil.Amount(tc.rate), true)
+			maximum, err := w.QuotePayment(dest, new(uint32(0)), 0, btcutil.Amount(tc.rate), true)
 			require.NoError(t, err)
 			require.EqualValues(t, tc.want, maximum.Amount)
 			dest.Value = tc.want
-			ordinary, err := w.QuotePayment(dest, 0, 0, btcutil.Amount(tc.rate), false)
+			ordinary, err := w.QuotePayment(dest, new(uint32(0)), 0, btcutil.Amount(tc.rate), false)
 			require.NoError(t, err)
 			require.Equal(t, maximum.Ancestors, ordinary.Ancestors)
 			review := &PaymentReview{Ancestors: ordinary.Ancestors, FeeLimit: ordinary.Fee, Inputs: ordinary.Inputs}
-			_, _, err = w.SendPayment([]*wire.TxOut{dest}, 0, 0, btcutil.Amount(tc.rate), review)
+			_, _, err = w.SendPayment([]*wire.TxOut{dest}, new(uint32(0)), 0, btcutil.Amount(tc.rate), review)
 			require.NoError(t, err)
 		})
 	}
@@ -222,7 +222,7 @@ func TestSelectionBeyondConfirmedSizeLimit(t *testing.T) {
 	sendTo(t, w, 10_000, 1)
 	v, err := w.spendSnapshot()
 	require.NoError(t, err)
-	pending, err := w.candidates(v, 0, 0)
+	pending, err := w.candidates(v, new(uint32(0)), 0)
 	require.NoError(t, err)
 	require.Len(t, pending, 1)
 	// 1,738 Taproot inputs fit only without change. Another input or a

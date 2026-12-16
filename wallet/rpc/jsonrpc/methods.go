@@ -870,6 +870,21 @@ func makeOutputs(pairs map[string]btcutil.Amount, chainParams *chaincfg.Params) 
 	return outputs, nil
 }
 
+// paymentAccount resolves the account of a payment with lookup. "*" pays
+// from all accounts and resolves to nil.
+func paymentAccount(w *wallet.Wallet, name string,
+	lookup func(*wallet.Wallet, string) (uint32, error)) (*uint32, error) {
+
+	if name == "*" {
+		return nil, nil
+	}
+	id, err := lookup(w, name)
+	if err != nil {
+		return nil, err
+	}
+	return &id, nil
+}
+
 func getBalanceSnapshot(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetBalanceSnapshotCmd)
 	var account *uint32
@@ -888,7 +903,7 @@ func getBalanceSnapshot(icmd any, w *wallet.Wallet) (any, error) {
 
 func getPaymentQuote(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetPaymentQuoteCmd)
-	id, err := accountID(w, cmd.Account)
+	id, err := paymentAccount(w, cmd.Account, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -922,7 +937,7 @@ func getPaymentQuote(icmd any, w *wallet.Wallet) (any, error) {
 
 func sendPayment(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.SendPaymentCmd)
-	id, err := accountID(w, cmd.Account)
+	id, err := paymentAccount(w, cmd.Account, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -936,7 +951,7 @@ func sendPayment(icmd any, w *wallet.Wallet) (any, error) {
 // sendPairs keeps the historical txid reply for calls without a review, unless verbose asks for the reply of a
 // reviewed send, which carries the relay warning. A send without a review also logs its warning, since the caller
 // may not have asked for it.
-func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account uint32, minconf int32,
+func sendPairs(w *wallet.Wallet, amounts map[string]btcutil.Amount, account *uint32, minconf int32,
 	feeRate btcutil.Amount, approval *btcjson.PaymentReview, verbose bool) (any, error) {
 
 	outputs, err := makeOutputs(amounts, w.ChainParams())
@@ -1012,7 +1027,7 @@ func sendMany(icmd any, w *wallet.Wallet) (any, error) {
 		}
 	}
 
-	account, err := w.AccountNumber(cmd.FromAccount)
+	account, err := paymentAccount(w, cmd.FromAccount, (*wallet.Wallet).AccountNumber)
 	if err != nil {
 		return nil, err
 	}

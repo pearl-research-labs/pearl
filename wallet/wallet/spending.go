@@ -272,13 +272,15 @@ func (w *Wallet) eligible(v *spendView, out *ownedOutput, minconf int32) bool {
 	return ids != nil && v.fits(ids, txauthor.MinimumPaymentVSize())
 }
 
-func (w *Wallet) candidates(v *spendView, account uint32, minconf int32) ([]*ownedOutput, error) {
+// candidates lists the eligible coins of one account, or of every account
+// when account is nil.
+func (w *Wallet) candidates(v *spendView, account *uint32, minconf int32) ([]*ownedOutput, error) {
 	if minconf < 0 {
 		return nil, errors.New("negative spend confirmation depth")
 	}
 	var eligible []*ownedOutput
 	for _, out := range v.outputs {
-		if out.InternalAccount() == account && w.eligible(v, out, minconf) {
+		if (account == nil || out.InternalAccount() == *account) && w.eligible(v, out, minconf) {
 			eligible = append(eligible, out)
 		}
 	}

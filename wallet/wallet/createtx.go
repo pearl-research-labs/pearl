@@ -121,13 +121,14 @@ type PaymentQuote struct {
 type paymentPlan struct {
 	PaymentQuote
 	authored *txauthor.AuthoredTx
-	account  uint32
+	account  *uint32 // nil pays from all accounts
 	minconf  int32
 	proofs   map[chainhash.Hash]chainhash.Hash
 }
 
-// QuotePayment accepts one output. For Max only its script is used.
-func (w *Wallet) QuotePayment(output *wire.TxOut, account uint32, minconf int32,
+// QuotePayment accepts one output. For Max only its script is used. A nil
+// account pays from all accounts.
+func (w *Wallet) QuotePayment(output *wire.TxOut, account *uint32, minconf int32,
 	rate btcutil.Amount, maximum bool) (*PaymentQuote, error) {
 
 	plan, err := w.planPayment([]*wire.TxOut{output}, account, minconf, rate, maximum)
@@ -140,7 +141,7 @@ func (w *Wallet) QuotePayment(output *wire.TxOut, account uint32, minconf int32,
 // ErrFeeRateTooLow is returned for rates below the local relay floor.
 var ErrFeeRateTooLow = errors.New("fee rate below the minimum relay rate")
 
-func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int32,
+func (w *Wallet) planPayment(outputs []*wire.TxOut, account *uint32, minconf int32,
 	rate btcutil.Amount, maximum bool) (*paymentPlan, error) {
 
 	if len(outputs) == 0 {
@@ -163,11 +164,7 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 	if err != nil {
 		return nil, err
 	}
-	eligible, err := w.candidates(v, account, minconf)
-	if err != nil {
-		return nil, err
-	}
-	a, err := v.authorPayment(eligible, outputs, rate, maximum)
+	a, err := w.selectPayment(v, outputs, account, minconf, rate, maximum)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +200,39 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account uint32, minconf int3
 		plan.proofs[id] = v.pending[id].WitnessHash()
 	}
 	return plan, nil
+}
+
+// selectPayment authors from the eligible coins of one account, or of the
+// whole wallet when account is nil. A payment from the whole wallet tries
+// each account alone in account order, so it joins coins of several
+// accounts, which links them on-chain, only when no single account can pay.
+// Max spends every eligible coin of the wallet.
+func (w *Wallet) selectPayment(v *spendView, outputs []*wire.TxOut, account *uint32, minconf int32,
+	rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
+
+	eligible, err := w.candidates(v, account, minconf)
+	if err != nil {
+		return nil, err
+	}
+	if account == nil && !maximum {
+		var accounts []uint32
+		for _, out := range eligible {
+			if !slices.Contains(accounts, out.InternalAccount()) {
+				accounts = append(accounts, out.InternalAccount())
+			}
+		}
+		slices.Sort(accounts)
+		for _, id := range accounts {
+			coins := slices.DeleteFunc(slices.Clone(eligible), func(out *ownedOutput) bool {
+				return out.InternalAccount() != id
+			})
+			a, err := v.authorPayment(coins, outputs, rate, false)
+			if !errors.Is(err, txauthor.ErrInsufficientFunds) {
+				return a, err
+			}
+		}
+	}
+	return v.authorPayment(eligible, outputs, rate, maximum)
 }
 
 // PaymentReview is the user's approval for this submission only.
@@ -250,7 +280,7 @@ func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *ch
 	for op, previous := range p.authored.PreviousOutputs {
 		current := v.outputs[op]
 		if !w.eligible(v, current, p.minconf) ||
-			current.InternalAccount() != p.account ||
+			(p.account != nil && current.InternalAccount() != *p.account) ||
 			int64(current.Amount) != previous.Value ||
 			!bytes.Equal(current.PkScript, previous.PkScript) {
 			return fmt.Errorf("%w: input %v is no longer available", ErrReviewRequired, op)
@@ -265,9 +295,13 @@ func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *ch
 func (w *Wallet) signPayment(plan *paymentPlan) error {
 	a := plan.authored
 	if a.ChangeIndex >= 0 {
+		account := uint32(waddrmgr.DefaultAccountNum)
+		if plan.account != nil {
+			account = *plan.account
+		}
 		w.newAddrMtx.Lock()
 		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			addr, err := w.newChangeAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), plan.account)
+			addr, err := w.newChangeAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), account)
 			if err != nil {
 				return err
 			}

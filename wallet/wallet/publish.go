@@ -23,13 +23,14 @@ import (
 func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
 	rate btcutil.Amount) (*wire.MsgTx, error) {
 
-	tx, _, err := w.SendPayment(outputs, account, minconf, rate, nil)
+	tx, _, err := w.SendPayment(outputs, &account, minconf, rate, nil)
 	return tx, err
 }
 
 // SendPayment records one reviewed payment before its only announcement.
 // Once recorded, an uncertain relay is a warning, never a send failure.
-func (w *Wallet) SendPayment(outputs []*wire.TxOut, account uint32, minconf int32,
+// A nil account pays from all accounts.
+func (w *Wallet) SendPayment(outputs []*wire.TxOut, account *uint32, minconf int32,
 	rate btcutil.Amount, review *PaymentReview) (*wire.MsgTx, string, error) {
 
 	if len(outputs) == 0 {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -567,6 +568,124 @@ func TestV115ReviewedPaymentSendsOnce(t *testing.T) {
 	require.Len(t, service.sent, 1)
 	require.Equal(t, history, answer(t, w, "listalltransactions"))
 	require.Equal(t, snapshot, answer(t, w, "getbalancesnapshot", "", 1))
+}
+
+// openV115Sender opens the v1.1.5 simnet wallet unlocked, synced and connected to a service that records sends.
+func openV115Sender(t *testing.T) (*wallet.Wallet, *sendingChainService) {
+	t.Helper()
+	w := openV115Wallet(t)
+	service := &sendingChainService{}
+	w.Synchronize(sendingClient{&chain.NeutrinoClient{CS: service}})
+	w.SetChainSynced(true)
+	require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
+	return w, service
+}
+
+// quoteInputAccounts quotes a payment from the account selector and returns the quote with the sorted, distinct names
+// of the accounts of its inputs.
+func quoteInputAccounts(t *testing.T, w *wallet.Wallet, account string,
+	amount int64) (btcjson.GetPaymentQuoteResult, []string) {
+
+	t.Helper()
+	var unspent []btcjson.ListUnspentResult
+	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "listunspent", 1)), &unspent))
+	owner := make(map[btcjson.TransactionInput]string, len(unspent))
+	for _, u := range unspent {
+		owner[btcjson.TransactionInput{Txid: u.TxID, Vout: u.Vout}] = u.Account
+	}
+	var q btcjson.GetPaymentQuoteResult
+	require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getpaymentquote", account, v115SecondAddr, amount,
+		10_000, 1, false)), &q))
+	var names []string
+	for _, in := range q.Inputs {
+		name, ok := owner[in]
+		require.True(t, ok, "input %v", in)
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return q, names
+}
+
+// TestV115AllAccountsPayment checks that "*" quotes and sends a payment from the whole wallet that no single account
+// can pay, that a review obtained with "*" is accepted with another selector only when that selector plans the same
+// inputs, and that "" and account names keep paying from one account.
+func TestV115AllAccountsPayment(t *testing.T) {
+	snapshot := func(w *wallet.Wallet, account string) btcjson.GetBalanceSnapshotResult {
+		var b btcjson.GetBalanceSnapshotResult
+		require.NoError(t, json.Unmarshal([]byte(answer(t, w, "getbalancesnapshot", account, 1)), &b))
+		return b
+	}
+	review := func(q btcjson.GetPaymentQuoteResult) btcjson.PaymentReview {
+		return btcjson.PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors, Inputs: q.Inputs}
+	}
+	requireCode := func(rpcErr *btcjson.RPCError, code btcjson.RPCErrorCode) {
+		t.Helper()
+		require.NotNil(t, rpcErr)
+		require.Equal(t, code, rpcErr.Code, rpcErr.Message)
+	}
+
+	t.Run("no single account can pay", func(t *testing.T) {
+		w, service := openV115Sender(t)
+		before := snapshot(w, "*")
+		amount := snapshot(w, "").Available + 100_000_000
+		q, names := quoteInputAccounts(t, w, "*", amount)
+		require.Equal(t, []string{"default", "renamed", "second"}, names)
+		for _, account := range []string{"", "default", "second"} {
+			_, rpcErr := callHandler(t, w, "getpaymentquote", account, v115SecondAddr, amount, 10_000, 1, false)
+			requireCode(rpcErr, btcjson.ErrRPCWalletInsufficientFunds)
+			_, rpcErr = callHandler(t, w, "sendpayment", account, v115SecondAddr, amount, 10_000, 1, review(q))
+			requireCode(rpcErr, btcjson.ErrRPCWalletInsufficientFunds)
+		}
+		require.Empty(t, service.sent)
+
+		resp, rpcErr := callHandler(t, w, "sendpayment", "*", v115SecondAddr, amount, 10_000, 1, review(q))
+		require.Nil(t, rpcErr)
+		require.Len(t, service.sent, 1)
+		require.Equal(t, service.sent[0].String(), resp.(*btcjson.ReviewedSendResult).TxID)
+		after := snapshot(w, "*")
+		require.Equal(t, before.Available-q.TotalDebit-q.Change, after.Available)
+		require.Equal(t, q.Change, snapshot(w, "").VerifiedChange, "change goes to the default account")
+	})
+
+	t.Run("a review used with another selector", func(t *testing.T) {
+		w, service := openV115Sender(t)
+		q, names := quoteInputAccounts(t, w, "*", 50_000_000)
+		require.Equal(t, []string{"default"}, names)
+		single, _ := quoteInputAccounts(t, w, "", 50_000_000)
+		require.Equal(t, single.Inputs, q.Inputs)
+		_, rpcErr := callHandler(t, w, "sendpayment", "second", v115SecondAddr, q.Amount, 10_000, 1, review(q))
+		requireCode(rpcErr, btcjson.ErrRPCInvalidParameter)
+		require.Contains(t, rpcErr.Message, "review a new quote")
+		require.Empty(t, service.sent)
+		_, rpcErr = callHandler(t, w, "sendpayment", "", v115SecondAddr, q.Amount, 10_000, 1, review(q))
+		require.Nil(t, rpcErr)
+		require.Len(t, service.sent, 1)
+
+		q, names = quoteInputAccounts(t, w, "second", 50_000_000)
+		require.Equal(t, []string{"second"}, names)
+		_, rpcErr = callHandler(t, w, "sendpayment", "*", v115SecondAddr, q.Amount, 10_000, 1, review(q))
+		requireCode(rpcErr, btcjson.ErrRPCInvalidParameter)
+		require.Len(t, service.sent, 1)
+	})
+
+	t.Run("sendmany", func(t *testing.T) {
+		w, service := openV115Sender(t)
+		available := btcutil.Amount(snapshot(w, "").Available)
+		amounts := map[string]float64{v115SecondAddr: available.ToPRL(), v115RenamedAddr: 1}
+		for _, account := range []string{"", "default"} {
+			_, rpcErr := callHandler(t, w, "sendmany", account, amounts, 0.0001)
+			require.NotNil(t, rpcErr, "account %q", account)
+		}
+		require.Empty(t, service.sent)
+		resp, rpcErr := callHandler(t, w, "sendmany", "*", amounts, 0.0001)
+		require.Nil(t, rpcErr)
+		require.Len(t, service.sent, 1)
+		require.Equal(t, service.sent[0].String(), resp)
+		require.Zero(t, snapshot(w, "").Available)
+		require.Less(t, snapshot(w, "second").Available, int64(199997870))
+	})
 }
 
 func TestReviewedPaymentInputEntries(t *testing.T) {

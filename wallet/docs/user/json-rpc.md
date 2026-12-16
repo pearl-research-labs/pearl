@@ -71,7 +71,18 @@ current parameters and result fields. `getinfo` reports wallet fields only.
 The default account is account zero even after a rename. In address
 requests, balances, quotes and reviewed sends, an empty account string
 selects account zero. An explicit name always follows the named account.
-Legacy unreviewed sends still require a name when taking an account.
+Legacy unreviewed sends still require a name or `"*"` when taking an account.
+
+In `getpaymentquote`, `sendpayment` and `sendmany`, the account `"*"` pays
+from the whole wallet, as `"*"` reads the whole wallet in `getbalance` and
+`getbalancesnapshot`. Oyster still pays from the coins of one account when
+one can: the default account first, then the others in account order. A
+payment that no single account can fund joins coins of several accounts in
+one transaction, which links them on-chain. Change of a `"*"` payment goes
+to the default account. An empty string or a name pays from that account
+only and returns change to it, as before. Submit a review with the account
+argument of its quote. Another argument is accepted only when it selects
+the same inputs.
 
 Oyster no longer creates accounts. `createnewaccount` returns
 `Method not found` (-32601). A new wallet has one account, `default`.

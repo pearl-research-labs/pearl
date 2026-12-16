@@ -18,6 +18,9 @@ import (
 // The local default follows the relay floor in grains per 1,000 vB.
 const minRelayFeeRate = mempool.DefaultMinRelayTxFee
 
+// allAccounts is the account selector that pays from the whole wallet. No account can be named "*".
+const allAccounts = "*"
+
 // sendScreen walks through paying a single recipient: pick the source account, enter and validate the destination and
 // amount, review a summary, then sign and broadcast (unlocking on demand).
 func sendScreen(c *client) error {
@@ -32,7 +35,18 @@ func sendScreen(c *client) error {
 		fromAccount = names[0]
 	}
 
-	accountOpts := make([]huh.Option[string], 0, len(names))
+	accountOpts := make([]huh.Option[string], 0, len(names)+1)
+	// With several accounts, the wallet prefers the coins of one account and joins accounts only when it must.
+	if len(names) > 1 {
+		var total btcutil.Amount
+		for _, name := range names {
+			total += accounts[name]
+		}
+		accountOpts = append(accountOpts, huh.NewOption(fmt.Sprintf("%-16s %s", "All accounts", fmtPRL(total)),
+			allAccounts))
+		accounts[allAccounts] = total
+		fromAccount = allAccounts
+	}
 	for _, name := range names {
 		label := fmt.Sprintf("%-16s %s", name, fmtPRL(accounts[name]))
 		accountOpts = append(accountOpts, huh.NewOption(label, name))
@@ -112,8 +126,12 @@ func sendScreen(c *client) error {
 		return err
 	}
 	amount = btcutil.Amount(quote.Amount)
+	fromLabel := fromAccount
+	if fromAccount == allAccounts {
+		fromLabel = "All accounts"
+	}
 	printBox(kvLines([][2]string{
-		{"From account", fromAccount},
+		{"From account", fromLabel},
 		{"To", address},
 		{"Amount", fmtPRL(amount)},
 		{"Fee rate", feeLabel},

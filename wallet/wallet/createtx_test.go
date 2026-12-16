@@ -252,7 +252,7 @@ func eligibleOutputs(t *testing.T, w *Wallet, account uint32, minconf int32) []*
 	t.Helper()
 	view, err := w.spendSnapshot()
 	require.NoError(t, err)
-	outputs, err := w.candidates(view, account, minconf)
+	outputs, err := w.candidates(view, &account, minconf)
 	require.NoError(t, err)
 	return outputs
 }
@@ -393,7 +393,7 @@ func TestExactPaymentConsumesNoChangeAddress(t *testing.T) {
 func (w *Wallet) createTx(output *wire.TxOut, minconf int32) (*txauthor.AuthoredTx, error) {
 	var tx *txauthor.AuthoredTx
 	err := w.withUnlocked(func() error {
-		plan, err := w.planPayment([]*wire.TxOut{output}, 0, minconf, 1000, false)
+		plan, err := w.planPayment([]*wire.TxOut{output}, new(uint32(0)), minconf, 1000, false)
 		if err != nil {
 			return err
 		}
