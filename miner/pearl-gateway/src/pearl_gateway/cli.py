@@ -10,6 +10,7 @@ import os
 
 from miner_utils import get_logger
 
+from pearl_gateway.metrics import start_metrics_server
 from pearl_gateway.pearl_gateway import PearlGateway
 
 logger = get_logger(__name__)
@@ -40,6 +41,13 @@ async def start_gateway(debug: bool = False):
     """Start the PearlGateway service."""
     logger.debug("Starting PearlGateway...")
 
+    # Before the gateway starts, so a bad address or a port in use fails with
+    # nothing left running. Empty GATEWAY_METRICS_BIND disables the endpoint.
+    metrics_bind = os.environ.get("GATEWAY_METRICS_BIND", "127.0.0.1:8339")
+    if metrics_bind:
+        start_metrics_server(metrics_bind)
+        logger.info(f"Prometheus metrics at http://{metrics_bind}/metrics")
+
     gateway = PearlGateway(debug_mode=debug)
     await gateway.start()
 
@@ -69,7 +77,7 @@ def show_status():
     # For now, just print instructions
     print("To check PearlGateway status, use:")
     print("  - For a system service: sudo systemctl status pearlgw")
-    print("  - For metrics: curl http://127.0.0.1:9109/metrics")
+    print("  - For metrics: curl http://127.0.0.1:8339/metrics")
 
 
 def show_version():
