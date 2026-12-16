@@ -441,35 +441,64 @@ func (s *Store) AddCredit(ns walletdb.ReadWriteBucket, rec *TxRecord, block *Blo
 	return putUnspent(ns, &cred.outPoint, &block.Block)
 }
 
-// moveDebits keeps the funding credits spent when a legacy store recorded
-// a payment at two heights and only the higher copy is being detached.
-func moveDebits(ns walletdb.ReadWriteBucket, rec *TxRecord, from, to Block) error {
+// firstMinedBlock finds the oldest copy in a legacy store that recorded a
+// transaction under more than one block. Keys are ordered by hash, then height.
+func firstMinedBlock(ns walletdb.ReadBucket, hash *chainhash.Hash) (Block, bool, error) {
+	key, _ := ns.NestedReadBucket(bucketTxRecords).ReadCursor().Seek(hash[:])
+	if !bytes.HasPrefix(key, hash[:]) {
+		return Block{}, false, nil
+	}
+	var block Block
+	if err := readRawTxRecordBlock(key, &block); err != nil {
+		return Block{}, false, err
+	}
+	return block, true, nil
+}
+
+// moveDebits keeps a duplicate payment confirmed against its surviving
+// parent. The discarded child may have spent the discarded parent's credit
+// before the wallet saw the canonical child, leaving that child no debit.
+func moveDebits(ns walletdb.ReadWriteBucket, rec *TxRecord, from, to Block, balance *btcutil.Amount) error {
 	spender := indexedIncidence{incidence: incidence{txHash: rec.Hash, block: to}}
-	for i := range rec.MsgTx.TxIn {
+	for i, input := range rec.MsgTx.TxIn {
 		spender.index = uint32(i)
-		key, credit, err := existsDebit(ns, &rec.Hash, spender.index, &from)
+		key, _, err := existsDebit(ns, &rec.Hash, spender.index, &from)
 		if err != nil {
 			return err
 		}
 		if key == nil {
 			continue
 		}
-		// When the parent was duplicated too, the retained debit points
-		// to its original credit. The detached credit may already be gone.
-		retained, _, err := existsDebit(ns, &rec.Hash, spender.index, &to)
+		if err := deleteRawDebit(ns, key); err != nil {
+			return err
+		}
+		prev := input.PreviousOutPoint
+		parent, found, err := firstMinedBlock(ns, &prev.Hash)
 		if err != nil {
 			return err
 		}
-		if retained == nil {
-			amount, err := spendCredit(ns, credit, &spender)
-			if err != nil {
-				return err
-			}
-			if err := putDebit(ns, &rec.Hash, spender.index, amount, &to, credit); err != nil {
+		if !found || parent.Height > to.Height {
+			continue
+		}
+		credit, value := existsCredit(ns, &prev.Hash, prev.Index, &parent)
+		if value == nil {
+			continue
+		}
+		before, err := readRawCreditValue(value)
+		if err != nil {
+			return err
+		}
+		amount, err := spendCredit(ns, credit, &spender)
+		if err != nil {
+			return err
+		}
+		if !before.Spent {
+			*balance -= amount
+			if err := deleteRawUnspent(ns, canonicalOutPoint(&prev.Hash, prev.Index)); err != nil {
 				return err
 			}
 		}
-		if err := deleteRawDebit(ns, key); err != nil {
+		if err := putDebit(ns, &rec.Hash, spender.index, amount, &to, credit); err != nil {
 			return err
 		}
 	}
@@ -549,18 +578,14 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 
 			// A reward cannot become pending. Neither can a payment
 			// that is still mined below the rollback boundary.
-			var kept Block
-			key, _ := ns.NestedReadBucket(bucketTxRecords).ReadCursor().Seek(txHash[:])
-			found := bytes.HasPrefix(key, txHash[:])
-			if found {
-				if err := readRawTxRecordBlock(key, &kept); err != nil {
-					return err
-				}
+			kept, found, err := firstMinedBlock(ns, txHash)
+			if err != nil {
+				return err
 			}
 			stillMined := found && kept.Height < height
 			if stillMined || blockchain.IsCoinBaseTx(&rec.MsgTx) {
 				if stillMined {
-					if err := moveDebits(ns, &rec, recBlock, kept); err != nil {
+					if err := moveDebits(ns, &rec, recBlock, kept, &minedBalance); err != nil {
 						return err
 					}
 				}

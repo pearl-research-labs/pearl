@@ -198,24 +198,46 @@ func TestRollbackKeepsEarlierConfirmation(t *testing.T) {
 }
 
 func TestRollbackKeepsEarlierParentAndChild(t *testing.T) {
-	funding, payment, _, child := replacementTxs(t)
-	first, parentBlock, childBlock := makeBlockMeta(99), makeBlockMeta(100), makeBlockMeta(101)
-	orphan := makeBlockMeta(102)
-	want := newScanTestStore(t)
-	s := newScanTestStore(t)
-	for _, store := range []*scanTestStore{want, s} {
-		store.insertAt(t, &first, funding)
-		store.insertAt(t, &parentBlock, payment)
-		store.insertAt(t, &childBlock, child)
-	}
-	s.insertAt(t, &orphan, payment, child)
-	rollback(t, s, orphan.Height)
-	require.Equal(t, dumpStore(t, want), dumpStore(t, s))
+	for _, tc := range []struct {
+		name              string
+		childFirst        bool
+		orphanChildHeight int32
+	}{
+		{"canonical first", true, 102},
+		{"orphan first in one block", false, 102},
+		{"orphan first in two blocks", false, 103},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			funding, payment, _, child := replacementTxs(t)
+			first, parentBlock, childBlock := makeBlockMeta(99), makeBlockMeta(100), makeBlockMeta(101)
+			orphan, orphanChild := makeBlockMeta(102), makeBlockMeta(tc.orphanChildHeight)
+			if tc.orphanChildHeight == orphan.Height {
+				orphanChild = orphan
+			}
+			want := newScanTestStore(t)
+			s := newScanTestStore(t)
+			for _, store := range []*scanTestStore{want, s} {
+				store.insertAt(t, &first, funding)
+				store.insertAt(t, &parentBlock, payment)
+			}
+			want.insertAt(t, &childBlock, child)
+			if tc.childFirst {
+				s.insertAt(t, &childBlock, child)
+			}
+			s.insertAt(t, &orphan, payment)
+			s.insertAt(t, &orphanChild, child)
+			if !tc.childFirst {
+				s.insertAt(t, &childBlock, child)
+			}
+			rollback(t, s, orphan.Height)
+			require.Equal(t, dumpStore(t, want), dumpStore(t, s))
 
-	// The retained debit must still point to the earlier parent credit.
-	rollback(t, s, childBlock.Height)
-	rollback(t, want, childBlock.Height)
-	require.Equal(t, dumpStore(t, want), dumpStore(t, s))
+			// The retained debit must still point to the earlier parent credit.
+			rollback(t, s, childBlock.Height)
+			rollback(t, want, childBlock.Height)
+			require.Equal(t, dumpStore(t, want), dumpStore(t, s))
+		})
+	}
 }
 
 func TestRollbackDuplicateReward(t *testing.T) {
