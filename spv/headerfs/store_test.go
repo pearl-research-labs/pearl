@@ -247,8 +247,8 @@ func createTestFilterHeaderStore() (func(), walletdb.DB, string, FilterHeaderSto
 	}
 
 	cleanUp := func() {
-		os.RemoveAll(tempDir)
 		db.Close()
+		os.RemoveAll(tempDir)
 	}
 
 	return cleanUp, db, tempDir, hStore, nil
@@ -585,6 +585,13 @@ func TestFilterHeaderStateAssertion(t *testing.T) {
 			t.Fatalf("unable to write filter headers: %v", err)
 		}
 
+		// Model a restart. The initial handle must be closed before the
+		// reopened store can replace the filter file on Windows.
+		if err := fhs.(*filterHeaderStore).file.Close(); err != nil {
+			cleanUp()
+			t.Fatalf("unable to close initial filter file: %v", err)
+		}
+
 		return cleanUp, tempDir, db
 	}
 
@@ -638,6 +645,7 @@ func TestFilterHeaderStateAssertion(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unable to make new fhs: %v", err)
 			}
+			defer fhs.(*filterHeaderStore).file.Close()
 
 			// If the assertion failed, we should expect the tip of
 			// the chain to no longer exist as the state should've
