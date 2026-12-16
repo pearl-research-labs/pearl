@@ -109,6 +109,12 @@ func TestResendRequestsAfterReconnect(t *testing.T) {
 	})
 
 	require.NoError(t, client.NotifyBlocks())
+	// Simulate a submission interrupted between registration and writing.
+	delayed := &jsonRequest{
+		id: client.NextID(), method: "sendrawtransaction", responseChan: make(chan *Response, 1),
+	}
+	sender, err := client.addRequest(delayed)
+	require.NoError(t, err)
 	rescan := client.RescanAsync(&chainhash.Hash{}, nil, nil) // nolint:staticcheck
 	payment := client.SendRawTransactionAsync(nil, false)
 	blockCount := client.GetBlockCountAsync()
@@ -118,6 +124,8 @@ func TestResendRequestsAfterReconnect(t *testing.T) {
 	case <-time.After(resendTestTimeout):
 		t.Fatal("client did not restore notifications")
 	}
+	require.ErrorIs(t, receiveResponse(t, delayed.responseChan, "delayed payment").err, ErrRequestNotResent)
+	require.NotEqual(t, sender.queue, client.sender.queue)
 	fresh := client.SendRawTransactionAsync(nil, false)
 	require.NoError(t, receiveResponse(t, fresh, "fresh payment").err)
 

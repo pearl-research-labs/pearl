@@ -180,10 +180,9 @@ type Client struct {
 	ntfnState     *notificationState
 
 	// Networking infrastructure.
-	sendChan        chan []byte
+	sender          wsSender
 	sendPostChan    chan *jsonRequest
 	connEstablished chan struct{}
-	disconnect      chan struct{}
 	shutdown        chan struct{}
 	wg              sync.WaitGroup
 
@@ -204,15 +203,15 @@ func (c *Client) NextID() uint64 {
 	return atomic.AddUint64(&c.id, 1)
 }
 
-// addRequest associates the passed jsonRequest with its id.  This allows the
-// response from the remote server to be unmarshalled to the appropriate type
-// and sent to the specified channel when it is received.
+// addRequest registers the request and returns the socket it belongs to.
+// Take both steps under requestLock so a reconnect cannot classify a request
+// as unanswered and then receive its original write on the new socket.
 //
 // If the client has already begun shutting down, ErrClientShutdown is returned
 // and the request is not added.
 //
 // This function is safe for concurrent access.
-func (c *Client) addRequest(jReq *jsonRequest) error {
+func (c *Client) addRequest(jReq *jsonRequest) (wsSender, error) {
 	c.requestLock.Lock()
 	defer c.requestLock.Unlock()
 
@@ -224,7 +223,7 @@ func (c *Client) addRequest(jReq *jsonRequest) error {
 	// ErrClientShutdown).
 	select {
 	case <-c.shutdown:
-		return ErrClientShutdown
+		return wsSender{}, ErrClientShutdown
 	default:
 	}
 
@@ -238,7 +237,7 @@ func (c *Client) addRequest(jReq *jsonRequest) error {
 
 		c.requestMap[jReq.id] = element
 	}
-	return nil
+	return c.sender, nil
 }
 
 // removeRequest returns and removes the jsonRequest which contains the response
@@ -514,61 +513,39 @@ out:
 	log.Tracef("RPC client input handler done for %s", c.config.Host)
 }
 
-// disconnectChan returns a copy of the current disconnect channel.  The channel
-// is read protected by the client mutex, and is safe to call while the channel
-// is being reassigned during a reconnect.
-func (c *Client) disconnectChan() <-chan struct{} {
-	c.mtx.Lock()
-	ch := c.disconnect
-	c.mtx.Unlock()
-	return ch
+// A queue belongs to exactly one connection. A delayed writer may still
+// enqueue on a disconnected socket, but its queue is never reused.
+type wsSender struct {
+	queue      chan []byte
+	disconnect chan struct{}
 }
 
-// wsOutHandler handles all outgoing messages for the websocket connection.  It
-// uses a buffered channel to serialize output messages while allowing the
-// sender to continue running asynchronously.  It must be run as a goroutine.
-func (c *Client) wsOutHandler() {
-out:
-	for {
-		// Send any messages ready for send until the client is
-		// disconnected closed.
-		select {
-		case msg := <-c.sendChan:
-			err := c.wsConn.WriteMessage(websocket.TextMessage, msg)
-			if err != nil {
-				c.Disconnect()
-				break out
-			}
-
-		case <-c.disconnectChan():
-			break out
-		}
-	}
-
-	// Drain any channels before exiting so nothing is left waiting around
-	// to send.
-cleanup:
-	for {
-		select {
-		case <-c.sendChan:
-		default:
-			break cleanup
-		}
-	}
-	c.connHandlers.Done()
-	c.wg.Done()
-	log.Tracef("RPC client output handler done for %s", c.config.Host)
+func newWSSender() wsSender {
+	return wsSender{queue: make(chan []byte, sendBufferSize), disconnect: make(chan struct{})}
 }
 
-// sendMessage sends the passed JSON to the connected server using the
-// websocket connection.  It is backed by a buffered channel, so it will not
-// block until the send channel is full.
-func (c *Client) sendMessage(marshalledJSON []byte) {
-	// Don't send the message if disconnected.
+func (s wsSender) sendMessage(msg []byte) {
 	select {
-	case c.sendChan <- marshalledJSON:
-	case <-c.disconnectChan():
-		return
+	case s.queue <- msg:
+	case <-s.disconnect:
+	}
+}
+
+// wsOutHandler serializes writes until this socket disconnects.
+func (c *Client) wsOutHandler() {
+	defer c.wg.Done()
+	defer c.connHandlers.Done()
+	defer log.Tracef("RPC client output handler done for %s", c.config.Host)
+	for {
+		select {
+		case msg := <-c.sender.queue:
+			if err := c.wsConn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				c.Disconnect()
+				return
+			}
+		case <-c.sender.disconnect:
+			return
+		}
 	}
 }
 
@@ -672,7 +649,7 @@ func (c *Client) requestsToReplay() []*jsonRequest {
 	return resendReqs
 }
 
-func (c *Client) resendRequests(resendReqs []*jsonRequest) {
+func (c *Client) resendRequests(sender wsSender, resendReqs []*jsonRequest) {
 	// Set the notification state back up.  If anything goes wrong,
 	// disconnect the client.
 	if err := c.reregisterNtfns(); err != nil {
@@ -684,13 +661,15 @@ func (c *Client) resendRequests(resendReqs []*jsonRequest) {
 	for _, jReq := range resendReqs {
 		// Stop resending commands if the client disconnected again
 		// since the next reconnect will handle them.
-		if c.Disconnected() {
+		select {
+		case <-sender.disconnect:
 			return
+		default:
 		}
 
 		log.Tracef("Sending command [%s] with id %d", jReq.method,
 			jReq.id)
-		c.sendMessage(jReq.marshalledJSON)
+		sender.sendMessage(jReq.marshalledJSON)
 	}
 }
 
@@ -706,7 +685,7 @@ func (c *Client) wsReconnectHandler() {
 out:
 	for {
 		select {
-		case <-c.disconnect:
+		case <-c.sender.disconnect:
 			// On disconnect, fallthrough to reestablish the
 			// connection.
 
@@ -764,7 +743,7 @@ out:
 			c.wsConn = wsConn
 			c.retryCount = 0
 
-			c.disconnect = make(chan struct{})
+			c.sender = newWSSender()
 			c.disconnected = false
 			c.mtx.Unlock()
 			c.requestLock.Unlock()
@@ -775,7 +754,7 @@ out:
 
 			// Reissue pending requests in another goroutine since
 			// the send can block.
-			go c.resendRequests(replay)
+			go c.resendRequests(c.sender, replay)
 
 			// Break out of the reconnect loop back to wait for
 			// disconnect again.
@@ -984,7 +963,7 @@ func (c *Client) sendRequest(jReq *jsonRequest) {
 	// the command is issued via the asynchronous websocket channels.
 	if c.config.HTTPPostMode {
 		if c.batch {
-			if err := c.addRequest(jReq); err != nil {
+			if _, err := c.addRequest(jReq); err != nil {
 				log.Warn(err)
 			}
 		} else {
@@ -1006,12 +985,13 @@ func (c *Client) sendRequest(jReq *jsonRequest) {
 	// remote server can be properly detected and routed to the response
 	// channel.  Then send the marshalled request via the websocket
 	// connection.
-	if err := c.addRequest(jReq); err != nil {
+	sender, err := c.addRequest(jReq)
+	if err != nil {
 		jReq.responseChan <- &Response{err: err}
 		return
 	}
 	log.Tracef("Sending command [%s] with id %d", jReq.method, jReq.id)
-	c.sendMessage(jReq.marshalledJSON)
+	sender.sendMessage(jReq.marshalledJSON)
 }
 
 // SendCmd sends the passed command to the associated server and returns a
@@ -1093,7 +1073,7 @@ func (c *Client) doDisconnect() bool {
 	}
 
 	log.Tracef("Disconnecting RPC client %s", c.config.Host)
-	close(c.disconnect)
+	close(c.sender.disconnect)
 	if c.wsConn != nil {
 		c.wsConn.Close()
 	}
@@ -1563,10 +1543,9 @@ func New(config *ConnConfig, ntfnHandlers *NotificationHandlers) (*Client, error
 		batchList:       list.New(),
 		ntfnHandlers:    ntfnHandlers,
 		ntfnState:       newNotificationState(),
-		sendChan:        make(chan []byte, sendBufferSize),
+		sender:          newWSSender(),
 		sendPostChan:    make(chan *jsonRequest, sendPostBufferSize),
 		connEstablished: connEstablished,
-		disconnect:      make(chan struct{}),
 		shutdown:        make(chan struct{}),
 	}
 
