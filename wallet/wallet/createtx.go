@@ -85,7 +85,13 @@ func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut,
 		return cmp.Or(byCount(a, b), cmp.Compare(sizes[a.Hash], sizes[b.Hash]))
 	}
 	byValue := func(a, b *ownedOutput) int { return cmp.Compare(b.Amount, a.Amount) }
-	for _, order := range []func(a, b *ownedOutput) int{byCount, byPackage, byValue} {
+	// A small shallow payment and a large deep one can each displace
+	// two more valuable inputs. Try value per package slot as well.
+	valuePerSlot := func(out *ownedOutput) btcutil.Amount {
+		return out.Amount / btcutil.Amount(1+len(v.verified[out.Hash]))
+	}
+	bySlot := func(a, b *ownedOutput) int { return cmp.Compare(valuePerSlot(b), valuePerSlot(a)) }
+	for _, order := range []func(a, b *ownedOutput) int{byCount, byPackage, byValue, bySlot} {
 		if best != nil && !maximum {
 			break
 		}

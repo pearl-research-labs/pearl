@@ -134,15 +134,20 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 		require.Len(t, v.ancestors(a.Tx.TxIn), 14)
 	}
 
-	// When count is binding, a slightly larger parent should not
+	// With the count limit, a slightly larger parent should not
 	// crowd out a more valuable coin of the same depth.
 	mixed := []*ownedOutput{coin(13, 100_000), coin(12, 90_000), coin(12, 80_000), coin(12, 10_000)}
 	v.pending[mixed[1].Hash].AddTxOut(wire.NewTxOut(1, script))
-	for _, amount := range []int64{0, 150_000} {
-		outputs := []*wire.TxOut{wire.NewTxOut(amount, script)}
-		selected, err := v.authorPayment(slices.Clone(mixed), outputs, 1000, amount == 0)
-		require.NoError(t, err)
-		require.EqualValues(t, 170_000, selected.TotalInput)
+	// Here neither the largest nor the shallowest coin leaves room
+	// for both 12-parent chains.
+	deep := []*ownedOutput{coin(24, 100_000), coin(12, 90_000), coin(12, 80_000), coin(1, 10_000)}
+	for _, pool := range [][]*ownedOutput{mixed, deep} {
+		for _, amount := range []int64{0, 150_000} {
+			outputs := []*wire.TxOut{wire.NewTxOut(amount, script)}
+			selected, err := v.authorPayment(slices.Clone(pool), outputs, 1000, amount == 0)
+			require.NoError(t, err)
+			require.EqualValues(t, 170_000, selected.TotalInput)
+		}
 	}
 
 	// Three single parents, only the smaller two fit together by size.
