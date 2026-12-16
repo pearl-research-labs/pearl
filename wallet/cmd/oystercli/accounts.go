@@ -12,8 +12,8 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// accountsScreen shows the wallet's accounts: list, rename, and address
-// inspection. Oyster no longer creates accounts.
+// accountsScreen lists the wallet's accounts and shows the addresses of
+// one. Oyster no longer creates or renames accounts.
 func accountsScreen(c *client) error {
 	var names []string
 	listAccounts := func() (string, error) {
@@ -32,20 +32,8 @@ func accountsScreen(c *client) error {
 		return "", nil
 	}
 	return runSubmenu("Accounts", listAccounts,
-		submenuItem{"Rename an account", func() error { return renameAccountFlow(c, names) }},
 		submenuItem{"Show addresses of an account", func() error { return showAccountAddresses(c, names) }},
 	)
-}
-
-func validateAccountName(s string) error {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return fmt.Errorf("name is required")
-	}
-	if s == "*" || strings.EqualFold(s, "imported") {
-		return fmt.Errorf("%q is a reserved account name", s)
-	}
-	return nil
 }
 
 // accountOptions lists the accounts as select options, labelled by name.
@@ -55,29 +43,6 @@ func accountOptions(names []string) []huh.Option[string] {
 		opts = append(opts, huh.NewOption(name, name))
 	}
 	return opts
-}
-
-func renameAccountFlow(c *client, names []string) error {
-	var oldName, newName string
-	ok, err := runForm(newForm(huh.NewGroup(
-		huh.NewSelect[string]().
-			Title("Rename which account?").
-			Options(accountOptions(names)...).
-			Value(&oldName),
-		huh.NewInput().
-			Title("New name").
-			Validate(validateAccountName).
-			Value(&newName),
-	)))
-	if err != nil || !ok {
-		return err
-	}
-	newName = strings.TrimSpace(newName)
-	if err := withAutoUnlock(c, func() error { return c.renameAccount(oldName, newName) }); err != nil {
-		return err
-	}
-	printSuccess(fmt.Sprintf("Renamed %q to %q.", oldName, newName))
-	return nil
 }
 
 func showAccountAddresses(c *client, names []string) error {

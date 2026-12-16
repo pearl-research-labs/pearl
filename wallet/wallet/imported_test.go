@@ -119,8 +119,8 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 		require.NoError(t, err)
 		_, err = w.DumpWIFPrivateKey(addr)
 		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "DumpWIFPrivateKey %s: %v", s, err)
-		_, err = w.AccountOfAddress(addr)
-		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "AccountOfAddress %s: %v", s, err)
+		_, err = w.AddressInfo(addr)
+		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "AddressInfo %s: %v", s, err)
 	}
 	_, err = w.AccountNumber(waddrmgr.ImportedAddrAccountName)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound), "AccountNumber: %v", err)
@@ -191,7 +191,7 @@ func TestImportedKeyCredits(t *testing.T) {
 
 	// A mined credit on an address of the default account.
 	const defaultCredit = btcutil.Amount(70000)
-	defAddr, err := w.CurrentAddress(waddrmgr.DefaultAccountNum)
+	defAddr, err := receiveAddress(w, waddrmgr.DefaultAccountNum)
 	require.NoError(t, err)
 	defScript, err := txscript.PayToAddrScript(defAddr)
 	require.NoError(t, err)

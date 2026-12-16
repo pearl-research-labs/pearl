@@ -280,32 +280,6 @@ func TestWalletSvrCmds(t *testing.T) {
 			},
 		},
 		{
-			name: "getaccount",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("getaccount", "1Address")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewGetAccountCmd("1Address")
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"getaccount","params":["1Address"],"id":1}`,
-			unmarshalled: &btcjson.GetAccountCmd{
-				Address: "1Address",
-			},
-		},
-		{
-			name: "getaccountaddress",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("getaccountaddress", "acct")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewGetAccountAddressCmd("acct")
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"getaccountaddress","params":["acct"],"id":1}`,
-			unmarshalled: &btcjson.GetAccountAddressCmd{
-				Account: "acct",
-			},
-		},
-		{
 			name: "getaddressesbyaccount",
 			newCmd: func() (interface{}, error) {
 				return btcjson.NewCmd("getaddressesbyaccount", "acct")

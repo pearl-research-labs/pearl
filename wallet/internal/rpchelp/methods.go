@@ -31,8 +31,6 @@ var Methods = []struct {
 	ResultTypes []any
 }{
 	{"dumpprivkey", returnsString},
-	{"getaccount", returnsString},
-	{"getaccountaddress", returnsString},
 	{"getaddressesbyaccount", returnsStringArray},
 	{"getbalance", append(returnsNumber, returnsNumber[0])},
 	{"getbestblockhash", returnsString},
@@ -62,7 +60,6 @@ var Methods = []struct {
 	{"getbestblock", []any{(*btcjson.GetBestBlockResult)(nil)}},
 	{"listaddresstransactions", returnsLTRArray},
 	{"listalltransactions", returnsLTRArray},
-	{"renameaccount", nil},
 	{"walletislocked", returnsBool},
 	{"chainsynced", returnsBool},
 	{"getsyncprogress", []any{(*btcjson.GetSyncProgressResult)(nil)}},

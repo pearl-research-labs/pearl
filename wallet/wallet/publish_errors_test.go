@@ -128,7 +128,7 @@ func TestConcurrentSendsDoNotDoubleSpend(t *testing.T) {
 	w := testWallet(t)
 	w.chainClient = &scriptedChainClient{}
 
-	addr, err := w.CurrentAddress(0)
+	addr, err := receiveAddress(w, 0)
 	require.NoError(t, err)
 	pkScript, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)

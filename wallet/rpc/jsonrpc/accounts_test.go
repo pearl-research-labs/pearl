@@ -5,7 +5,6 @@
 package jsonrpc
 
 import (
-	"bytes"
 	"encoding/json"
 	"math"
 	"os"
@@ -14,11 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/stretchr/testify/require"
 )
@@ -56,22 +53,13 @@ func openWalletIn(t *testing.T, dir string) *wallet.Wallet {
 }
 
 // TestV115AccountRequests pins the JSON results and errors of the account requests on a copy of the v1.1.5 simnet
-// wallet: listings and balances by account, account lookups by address, unknown accounts, the wallet's balance as the
-// sum of its accounts' balances, and account renaming with reserved, duplicate and empty names.
+// wallet: listings and balances by account, unknown accounts, and the wallet's balance as the sum of its accounts'
+// balances.
 func TestV115AccountRequests(t *testing.T) {
 	const secondAddr = "rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3"
 	w := openV115Wallet(t)
 
-	_, pubKey := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
-	foreign, err := createTaprootAddress(pubKey, &chaincfg.SimNetParams)
-	require.NoError(t, err)
-
-	walletErr := func(msg string) *btcjson.RPCError {
-		return &btcjson.RPCError{Code: btcjson.ErrRPCWallet, Message: msg}
-	}
-	notFound := walletErr("account name 'nosuch' not found")
-	duplicate := walletErr("account with the same name already exists")
-	emptyName := walletErr("accounts may not be named the empty string")
+	notFound := &btcjson.RPCError{Code: btcjson.ErrRPCWallet, Message: "account name 'nosuch' not found"}
 
 	type request struct {
 		method  string
@@ -109,14 +97,8 @@ func TestV115AccountRequests(t *testing.T) {
 					`"rprl1plsdx3rnq5e4c8nswkkyn6tmfy527exst670pem8rzlhy9ey8ug9q5htgvs"]`,
 			},
 			{method: "getaddressesbyaccount", params: []any{"nosuch"}, wantErr: notFound},
-			{method: "getaccountaddress", params: []any{"nosuch"}, wantErr: notFound},
 			{method: "getnewaddress", params: []any{"nosuch"}, wantErr: notFound},
 			{method: "getrawchangeaddress", params: []any{"nosuch"}, wantErr: notFound},
-			{
-				method: "getaccount", params: []any{secondAddr},
-				want: `"second"`,
-			},
-			{method: "getaccount", params: []any{foreign.EncodeAddress()}, wantErr: &ErrAddressNotInWallet},
 			{
 				method: "validateaddress",
 				params: []any{secondAddr},
@@ -212,24 +194,6 @@ func TestV115AccountRequests(t *testing.T) {
 		}
 	})
 
-	t.Run("rename", func(t *testing.T) {
-		run(t, []request{
-			{method: "renameaccount", params: []any{"renamed", "*"}, wantErr: &ErrReservedAccountName},
-			{method: "renameaccount", params: []any{"nosuch", "x"}, wantErr: notFound},
-			{method: "renameaccount", params: []any{"second", "default"}, wantErr: duplicate},
-			{
-				method: "renameaccount", params: []any{"second", waddrmgr.ImportedAddrAccountName},
-				wantErr: walletErr("reserved account name"),
-			},
-			{method: "renameaccount", params: []any{"second", ""}, wantErr: emptyName},
-			{method: "renameaccount", params: []any{"renamed", "third"}, want: `null`},
-			{
-				method: "getbalance", params: []any{"renamed"},
-				wantErr: walletErr("account name 'renamed' not found"),
-			},
-			{method: "listaccounts", want: `{"default":48440.57698065,"second":1.9999787,"third":0.9999845}`},
-		})
-	})
 }
 
 // TestV115GetReceivedByAddress pins the totals getreceivedbyaddress returns on a copy of the v1.1.5 simnet wallet,

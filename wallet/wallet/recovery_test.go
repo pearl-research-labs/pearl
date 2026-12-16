@@ -37,7 +37,7 @@ func TestRecoveryAcrossAccountsAndWindow(t *testing.T) {
 	w.recoveryWindow = 3
 	second, err := w.NextAccount("second")
 	require.NoError(t, err)
-	a, err := w.CurrentAddress(second)
+	a, err := receiveAddress(w, second)
 	require.NoError(t, err)
 	// The second account and the default account can both have index zero.
 	// Put the output outside the initial window before the one expanding it.

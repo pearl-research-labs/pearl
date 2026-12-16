@@ -72,8 +72,11 @@ directly for node methods such as `getrawmempool`, `estimatefee` and
 `sendrawtransaction`. Oyster returns method not found for them.
 Oyster also removed the wallet methods `sendtoaddress` and `sendfrom`. Use
 `sendpayment` for one recipient, or `sendmany` with one entry.
-`createnewaccount` is removed too. Existing accounts keep working, and a new
-wallet has one account. To keep funds apart, use separate wallets.
+`createnewaccount`, `renameaccount`, `getaccount` and `getaccountaddress`
+are removed too. Use `getnewaddress` for a fresh receiving address and
+`validateaddress` for the account of an address. Existing accounts keep
+working under their current names, and a new wallet has one account. To
+keep funds apart, use separate wallets.
 To pay from every account, pass `"*"` as the account to `getpaymentquote`,
 `sendpayment` or `sendmany`. Oyster pays from one account when one can,
 the default account first. A payment no single account can fund joins
@@ -147,7 +150,7 @@ above it. If you are unsure, use a higher number. Accounts that were never
 used stay empty. To find missed funds, restore again with a higher count.
 Desktop shows the balance of all accounts and pays from all of them,
 preferring the coins of one account. It receives to the default account.
-Use oystercli to see or rename individual accounts. For historical
+Use oystercli to see individual accounts. For historical
 omissions in an existing database, follow
 [Rebuilding transaction history](force_rescans.md).
 

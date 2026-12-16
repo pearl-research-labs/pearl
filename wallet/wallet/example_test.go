@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/snacl"
@@ -52,6 +53,29 @@ func testWalletWithParams(t *testing.T, params *chaincfg.Params) *Wallet {
 	w.SetChainSynced(true)
 	require.NoError(t, w.Unlock(privPass, 10*time.Minute))
 	return w
+}
+
+// receiveAddress returns the last external address of the account while it is unused, and a new watched address
+// otherwise, so helpers that fund the wallet more than once pay the same address.
+func receiveAddress(w *Wallet, account uint32) (btcutil.Address, error) {
+	var addr btcutil.Address
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		last, err := w.Manager.ScopedKeyManager().LastExternalAddress(ns, account)
+		switch {
+		case waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound):
+			return nil
+		case err != nil:
+			return err
+		case !last.Used(ns):
+			addr = last.Address()
+		}
+		return nil
+	})
+	if err != nil || addr != nil {
+		return addr, err
+	}
+	return w.NewAddress(account)
 }
 
 // setBoltNoSync turns off fsync on the bbolt database behind db.

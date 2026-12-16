@@ -269,7 +269,7 @@ func TestRemovedCreateNewAccount(t *testing.T) {
 	for line := range strings.SplitSeq(requestUsages, "\n") {
 		usages[strings.Fields(line)[0]] = true
 	}
-	require.True(t, usages["renameaccount"])
+	require.True(t, usages["listaccounts"])
 	require.False(t, usages["createnewaccount"])
 	require.NotContains(t, rpcHandlers, "createnewaccount")
 
@@ -289,6 +289,51 @@ func TestRemovedCreateNewAccount(t *testing.T) {
 		Code:    btcjson.ErrRPCInvalidParameter,
 		Message: "No help for method 'createnewaccount'",
 	}, rpcErr)
+}
+
+// TestRemovedAccountMethods checks that renameaccount, getaccount and getaccountaddress answer what any unknown wallet
+// method answers, with or without their former parameters, and that help no longer lists them. listaccounts and
+// getaddressesbyaccount stay.
+func TestRemovedAccountMethods(t *testing.T) {
+	removed := []struct {
+		method string
+		params []any
+	}{
+		{"renameaccount", nil},
+		{"renameaccount", []any{"default", "main"}},
+		{"getaccount", nil},
+		{"getaccount", []any{"rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3"}},
+		{"getaccountaddress", nil},
+		{"getaccountaddress", []any{"default"}},
+	}
+
+	_, requestUsages := wantHelp(t)
+	usages := make(map[string]bool)
+	for line := range strings.SplitSeq(requestUsages, "\n") {
+		usages[strings.Fields(line)[0]] = true
+	}
+	require.True(t, usages["listaccounts"])
+	require.True(t, usages["getaddressesbyaccount"])
+
+	w := newChainTestWallet(t, &chaincfg.SimNetParams, &chain.NeutrinoClient{})
+	for _, r := range removed {
+		t.Run(fmt.Sprintf("%s/%d params", r.method, len(r.params)), func(t *testing.T) {
+			require.NotContains(t, rpcHandlers, r.method)
+			require.False(t, usages[r.method])
+
+			resp, rpcErr := callHandler(t, w, r.method, r.params...)
+			require.Nil(t, resp)
+			require.Equal(t, btcjson.ErrRPCMethodNotFound, rpcErr)
+			require.Equal(t, btcjson.RPCErrorCode(-32601), rpcErr.Code)
+
+			resp, rpcErr = callHandler(t, w, "help", r.method)
+			require.Nil(t, resp)
+			require.Equal(t, &btcjson.RPCError{
+				Code:    btcjson.ErrRPCInvalidParameter,
+				Message: fmt.Sprintf("No help for method '%s'", r.method),
+			}, rpcErr)
+		})
+	}
 }
 
 // TestMain makes every wallet these tests create, or whose passphrase they change, derive its keys with the fast

@@ -14,7 +14,7 @@ import (
 
 func TestMaxQuoteLocked(t *testing.T) {
 	w := testWallet(t)
-	addr, err := w.CurrentAddress(0)
+	addr, err := receiveAddress(w, 0)
 	require.NoError(t, err)
 	tx := recoveryTransaction(t, addr)
 	script := tx.TxOut[0].PkScript

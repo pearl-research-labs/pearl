@@ -184,8 +184,8 @@ func testMainMenuEOF(t *testing.T) {
 		wantOut     string
 	}{
 		{"no input opens no screen", "", true, 0, ""},
-		{"Receive answered in full runs once", "3\n1\n1\n", true, 1, mainAddr},
-		{"Receive cut short runs nothing", "3\n1\n", true, 0, ""},
+		{"Receive answered in full runs once", "3\n1\n", true, 1, mainAddr},
+		{"Receive cut short runs nothing", "3\n", true, 0, ""},
 		{"Quit still says goodbye", "10\n", false, 0, "Goodbye."},
 	}
 	for _, tt := range tests {
@@ -199,7 +199,8 @@ func testMainMenuEOF(t *testing.T) {
 				require.NoError(t, err)
 			}
 			calls := wallet.called()
-			assert.Equal(t, tt.wantAddress, callsOf(calls, "getnewaddress")+callsOf(calls, "getaccountaddress"))
+			assert.Equal(t, tt.wantAddress, callsOf(calls, "getnewaddress"))
+			assert.Zero(t, callsOf(calls, "getaccountaddress"))
 			assert.Contains(t, out, tt.wantOut)
 			assert.NotContains(t, out, "input ended", "the end of input is reported once, by main")
 		})
@@ -309,19 +310,19 @@ func testScreensEOF(t *testing.T) {
 			require.ErrorIs(t, err, io.EOF)
 			for _, call := range wallet.called() {
 				method, _, _ := strings.Cut(call, "[")
-				assert.NotContains(t, []string{"walletlock", "stop", "renameaccount"}, method,
+				assert.NotContains(t, []string{"walletlock", "stop"}, method,
 					"no action runs at the end of input")
 			}
 		})
 	}
 }
 
-// The accounts submenu with a script that renames an account and then ends: the account is renamed once.
+// The accounts submenu with a script that shows an account's addresses and then ends: the addresses are fetched once.
 func testAccountsScript(t *testing.T) {
 	wallet := newFakeWallet(map[string]float64{"default": 1})
-	_, err := runScreen(t, wallet, "1\n1\nspare\n", accountsScreen)
+	_, err := runScreen(t, wallet, "1\n1\n", accountsScreen)
 	require.ErrorIs(t, err, io.EOF)
-	assert.Equal(t, []string{"listaccounts[0]", "renameaccount[default spare]", "listaccounts[0]"}, wallet.called())
+	assert.Equal(t, []string{"listaccounts[0]", "getaddressesbyaccount[default]", "listaccounts[0]"}, wallet.called())
 }
 
 // lineInput hands out one line per Read whatever the buffer size, ends an unterminated last line, and keeps reporting

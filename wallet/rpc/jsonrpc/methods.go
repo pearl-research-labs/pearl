@@ -46,8 +46,6 @@ type requestHandler func(any, *wallet.Wallet) (any, error)
 var rpcHandlers = map[string]requestHandler{
 	// Reference implementation wallet methods
 	"dumpprivkey":            dumpPrivKey,
-	"getaccount":             getAccount,
-	"getaccountaddress":      getAccountAddress,
 	"getaddressesbyaccount":  getAddressesByAccount,
 	"getpaymentquote":        getPaymentQuote,
 	"getbalancesnapshot":     getBalanceSnapshot,
@@ -83,7 +81,6 @@ var rpcHandlers = map[string]requestHandler{
 	"getbestblock":            getBestBlock,
 	"listaddresstransactions": listAddressTransactions,
 	"listalltransactions":     listAllTransactions,
-	"renameaccount":           renameAccount,
 	"walletislocked":          walletIsLocked,
 }
 
@@ -484,65 +481,6 @@ func decodeAddress(s string, params *chaincfg.Params) (btcutil.Address, error) {
 		}
 	}
 	return addr, nil
-}
-
-// getAccount handles a getaccount request by returning the account name
-// associated with a single address.
-func getAccount(icmd any, w *wallet.Wallet) (any, error) {
-	cmd := icmd.(*btcjson.GetAccountCmd)
-
-	addr, err := decodeAddress(cmd.Address, w.ChainParams())
-	if err != nil {
-		return nil, err
-	}
-
-	// Fetch the associated account
-	account, err := w.AccountOfAddress(addr)
-	if err != nil {
-		return nil, &ErrAddressNotInWallet
-	}
-
-	acctName, err := w.AccountName(account)
-	if err != nil {
-		return nil, &ErrAccountNameNotFound
-	}
-	return acctName, nil
-}
-
-// getAccountAddress reuses the latest external address until the wallet
-// records a payment to it. SPV does not monitor the mempool.
-func getAccountAddress(icmd any, w *wallet.Wallet) (any, error) {
-	cmd := icmd.(*btcjson.GetAccountAddressCmd)
-
-	account, err := accountID(w, cmd.Account)
-	if err != nil {
-		return nil, err
-	}
-	addr, err := w.CurrentAddress(account)
-	if err != nil {
-		return nil, err
-	}
-
-	return addr.EncodeAddress(), err
-}
-
-// renameAccount handles a renameaccount request by renaming an account.
-// If the account does not exist an appropriate error will be returned.
-func renameAccount(icmd any, w *wallet.Wallet) (any, error) {
-	cmd := icmd.(*btcjson.RenameAccountCmd)
-
-	// The wildcard * is reserved by the rpc server with the special meaning
-	// of "all accounts", so disallow naming accounts to this string.
-	if cmd.NewAccount == "*" {
-		return nil, &ErrReservedAccountName
-	}
-
-	// Check that given account exists
-	account, err := w.AccountNumber(cmd.OldAccount)
-	if err != nil {
-		return nil, err
-	}
-	return nil, w.RenameAccount(account, cmd.NewAccount)
 }
 
 // getNewAddress handles a getnewaddress request by returning a new

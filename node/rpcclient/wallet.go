@@ -1026,89 +1026,6 @@ func (c *Client) AddWitnessAddress(address string) (btcutil.Address, error) {
 	return c.AddWitnessAddressAsync(address).Receive()
 }
 
-// FutureGetAccountAddressResult is a future promise to deliver the result of a
-// GetAccountAddressAsync RPC invocation (or an applicable error).
-type FutureGetAccountAddressResult struct {
-	responseChannel chan *Response
-	network         *chaincfg.Params
-}
-
-// Receive waits for the Response promised by the future and returns the current
-// address for receiving payments to the specified account.
-func (r FutureGetAccountAddressResult) Receive() (btcutil.Address, error) {
-	res, err := ReceiveFuture(r.responseChannel)
-	if err != nil {
-		return nil, err
-	}
-
-	// Unmarshal result as a string.
-	var addr string
-	err = json.Unmarshal(res, &addr)
-	if err != nil {
-		return nil, err
-	}
-
-	return btcutil.DecodeAddress(addr, r.network)
-}
-
-// GetAccountAddressAsync returns an instance of a type that can be used to get
-// the result of the RPC at some future time by invoking the Receive function on
-// the returned instance.
-//
-// See GetAccountAddress for the blocking version and more details.
-func (c *Client) GetAccountAddressAsync(account string) FutureGetAccountAddressResult {
-	cmd := btcjson.NewGetAccountAddressCmd(account)
-	result := FutureGetAccountAddressResult{
-		network:         c.chainParams,
-		responseChannel: c.SendCmd(cmd),
-	}
-	return result
-}
-
-// GetAccountAddress returns the current address for receiving payments
-// to the specified account.
-func (c *Client) GetAccountAddress(account string) (btcutil.Address, error) {
-	return c.GetAccountAddressAsync(account).Receive()
-}
-
-// FutureGetAccountResult is a future promise to deliver the result of a
-// GetAccountAsync RPC invocation (or an applicable error).
-type FutureGetAccountResult chan *Response
-
-// Receive waits for the Response promised by the future and returns the account
-// associated with the passed address.
-func (r FutureGetAccountResult) Receive() (string, error) {
-	res, err := ReceiveFuture(r)
-	if err != nil {
-		return "", err
-	}
-
-	// Unmarshal result as a string.
-	var account string
-	err = json.Unmarshal(res, &account)
-	if err != nil {
-		return "", err
-	}
-
-	return account, nil
-}
-
-// GetAccountAsync returns an instance of a type that can be used to get the
-// result of the RPC at some future time by invoking the Receive function on the
-// returned instance.
-//
-// See GetAccount for the blocking version and more details.
-func (c *Client) GetAccountAsync(address btcutil.Address) FutureGetAccountResult {
-	addr := address.EncodeAddress()
-	cmd := btcjson.NewGetAccountCmd(addr)
-	return c.SendCmd(cmd)
-}
-
-// GetAccount returns the account associated with the passed address.
-func (c *Client) GetAccount(address btcutil.Address) (string, error) {
-	return c.GetAccountAsync(address).Receive()
-}
-
 // FutureGetAddressesByAccountResult is a future promise to deliver the result
 // of a GetAddressesByAccountAsync RPC invocation (or an applicable error).
 type FutureGetAddressesByAccountResult struct {
@@ -1160,32 +1077,6 @@ func (c *Client) GetAddressesByAccountAsync(account string) FutureGetAddressesBy
 // passed account.
 func (c *Client) GetAddressesByAccount(account string) ([]btcutil.Address, error) {
 	return c.GetAddressesByAccountAsync(account).Receive()
-}
-
-// FutureRenameAccountResult is a future promise to deliver the result of a
-// RenameAccountAsync RPC invocation (or an applicable error).
-type FutureRenameAccountResult chan *Response
-
-// Receive waits for the Response promised by the future and returns the
-// result of creating new account.
-func (r FutureRenameAccountResult) Receive() error {
-	_, err := ReceiveFuture(r)
-	return err
-}
-
-// RenameAccountAsync returns an instance of a type that can be used to get the
-// result of the RPC at some future time by invoking the Receive function on the
-// returned instance.
-//
-// See RenameAccount for the blocking version and more details.
-func (c *Client) RenameAccountAsync(oldAccount, newAccount string) FutureRenameAccountResult {
-	cmd := btcjson.NewRenameAccountCmd(oldAccount, newAccount)
-	return c.SendCmd(cmd)
-}
-
-// RenameAccount creates a new wallet account.
-func (c *Client) RenameAccount(oldAccount, newAccount string) error {
-	return c.RenameAccountAsync(oldAccount, newAccount).Receive()
 }
 
 // FutureValidateAddressResult is a future promise to deliver the result of a

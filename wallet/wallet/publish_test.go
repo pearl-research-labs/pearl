@@ -132,7 +132,7 @@ func spvInvalid(t *testing.T) error {
 func fundWallet(t *testing.T, w *Wallet, value int64) wire.OutPoint {
 	t.Helper()
 
-	addr, err := w.CurrentAddress(0)
+	addr, err := receiveAddress(w, 0)
 	require.NoError(t, err)
 	pkScript, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)

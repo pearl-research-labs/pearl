@@ -65,21 +65,6 @@ func NewImportWalletCmd(filename string) *ImportWalletCmd {
 	}
 }
 
-// RenameAccountCmd defines the renameaccount JSON-RPC command.
-type RenameAccountCmd struct {
-	OldAccount string
-	NewAccount string
-}
-
-// NewRenameAccountCmd returns a new instance which can be used to issue a
-// renameaccount JSON-RPC command.
-func NewRenameAccountCmd(oldAccount, newAccount string) *RenameAccountCmd {
-	return &RenameAccountCmd{
-		OldAccount: oldAccount,
-		NewAccount: newAccount,
-	}
-}
-
 func init() {
 	// The commands in this file are only usable with a wallet server.
 	flags := UFWalletOnly
@@ -88,5 +73,4 @@ func init() {
 	MustRegisterCmd("importaddress", (*ImportAddressCmd)(nil), flags)
 	MustRegisterCmd("importpubkey", (*ImportPubKeyCmd)(nil), flags)
 	MustRegisterCmd("importwallet", (*ImportWalletCmd)(nil), flags)
-	MustRegisterCmd("renameaccount", (*RenameAccountCmd)(nil), flags)
 }

@@ -112,20 +112,6 @@ func TestBtcWalletExtCmds(t *testing.T) {
 				Filename: "filename",
 			},
 		},
-		{
-			name: "renameaccount",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("renameaccount", "oldacct", "newacct")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewRenameAccountCmd("oldacct", "newacct")
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"renameaccount","params":["oldacct","newacct"],"id":1}`,
-			unmarshalled: &btcjson.RenameAccountCmd{
-				OldAccount: "oldacct",
-				NewAccount: "newacct",
-			},
-		},
 	}
 
 	t.Logf("Running %d tests", len(tests))

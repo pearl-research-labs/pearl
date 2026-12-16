@@ -183,7 +183,7 @@ func TestV115SimnetWallet(t *testing.T) {
 	w.ResetLockedOutpoints()
 
 	// The next receive address must match the scan's BIP86 lookahead.
-	addr, err := w.CurrentAddress(0)
+	addr, err := receiveAddress(w, 0)
 	require.NoError(t, err)
 	require.Equal(t, deriveV115Addr(t, scope, 0, waddrmgr.ExternalBranch, 4).String(), addr.String())
 	script, err := txscript.PayToAddrScript(addr)

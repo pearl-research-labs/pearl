@@ -161,32 +161,6 @@ func NewEstimatePriorityCmd(numBlocks int64) *EstimatePriorityCmd {
 	}
 }
 
-// GetAccountCmd defines the getaccount JSON-RPC command.
-type GetAccountCmd struct {
-	Address string
-}
-
-// NewGetAccountCmd returns a new instance which can be used to issue a
-// getaccount JSON-RPC command.
-func NewGetAccountCmd(address string) *GetAccountCmd {
-	return &GetAccountCmd{
-		Address: address,
-	}
-}
-
-// GetAccountAddressCmd defines the getaccountaddress JSON-RPC command.
-type GetAccountAddressCmd struct {
-	Account string
-}
-
-// NewGetAccountAddressCmd returns a new instance which can be used to issue a
-// getaccountaddress JSON-RPC command.
-func NewGetAccountAddressCmd(account string) *GetAccountAddressCmd {
-	return &GetAccountAddressCmd{
-		Account: account,
-	}
-}
-
 // GetAddressesByAccountCmd defines the getaddressesbyaccount JSON-RPC command.
 type GetAddressesByAccountCmd struct {
 	Account string
@@ -1073,8 +1047,6 @@ func init() {
 	MustRegisterCmd("estimatesmartfee", (*EstimateSmartFeeCmd)(nil), flags)
 	MustRegisterCmd("estimatefee", (*EstimateFeeCmd)(nil), flags)
 	MustRegisterCmd("estimatepriority", (*EstimatePriorityCmd)(nil), flags)
-	MustRegisterCmd("getaccount", (*GetAccountCmd)(nil), flags)
-	MustRegisterCmd("getaccountaddress", (*GetAccountAddressCmd)(nil), flags)
 	MustRegisterCmd("getaddressesbyaccount", (*GetAddressesByAccountCmd)(nil), flags)
 	MustRegisterCmd("getaddressinfo", (*GetAddressInfoCmd)(nil), flags)
 	MustRegisterCmd("getbalance", (*GetBalanceCmd)(nil), flags)

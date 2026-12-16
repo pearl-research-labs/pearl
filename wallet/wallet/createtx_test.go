@@ -78,7 +78,7 @@ func TestCreateTxSpendsLargestFirst(t *testing.T) {
 
 	w := testWallet(t)
 
-	addr, err := w.CurrentAddress(0)
+	addr, err := receiveAddress(w, 0)
 	require.NoError(t, err)
 	pkScript, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)
@@ -203,7 +203,7 @@ const unmined = -1
 func addCredit(t *testing.T, w *Wallet, height int32, coinbase bool, value int64) wire.OutPoint {
 	t.Helper()
 
-	addr, err := w.CurrentAddress(0)
+	addr, err := receiveAddress(w, 0)
 	require.NoError(t, err)
 	pkScript, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)

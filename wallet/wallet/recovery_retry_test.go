@@ -73,7 +73,7 @@ func TestRecoveryFollowsAdvancingTip(t *testing.T) {
 		if call == 0 {
 			account, err := w.NextAccount("during recovery")
 			require.NoError(t, err)
-			issued, err = w.CurrentAddress(account)
+			issued, err = receiveAddress(w, account)
 			require.NoError(t, err)
 			client.tip++
 			return nil, nil

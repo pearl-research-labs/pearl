@@ -144,13 +144,6 @@ func (c *client) accountNames() ([]string, error) {
 	return sortedKeys(accounts), nil
 }
 
-func (c *client) renameAccount(oldName, newName string) error {
-	_, err := traced(c, "renameaccount", func() (struct{}, error) {
-		return struct{}{}, c.rpc.RenameAccount(oldName, newName)
-	})
-	return err
-}
-
 func (c *client) addressesByAccount(account string) ([]btcutil.Address, error) {
 	return traced(c, "getaddressesbyaccount", func() ([]btcutil.Address, error) {
 		return c.rpc.GetAddressesByAccount(account)
@@ -162,12 +155,6 @@ func (c *client) addressesByAccount(account string) ([]btcutil.Address, error) {
 func (c *client) newAddress(account string) (btcutil.Address, error) {
 	return traced(c, "getnewaddress", func() (btcutil.Address, error) {
 		return c.rpc.GetNewAddress(account)
-	})
-}
-
-func (c *client) currentAddress(account string) (btcutil.Address, error) {
-	return traced(c, "getaccountaddress", func() (btcutil.Address, error) {
-		return c.rpc.GetAccountAddress(account)
 	})
 }
 

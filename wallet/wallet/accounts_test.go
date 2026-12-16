@@ -12,7 +12,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
-	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -116,19 +115,16 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 		require.Equal(t, want, encodeAddrs(addrs), "account %d", account)
 	}
 
-	// Each last external address has a used legacy commitment. Advance
-	// once, watch the new address, and return it again while unused.
+	// Each last external address has a used legacy commitment. A new address follows it and is watched.
 	var watched []string
-	for _, current := range []struct {
+	for _, next := range []struct {
 		account, index uint32
 	}{{0, 4}, {1, 2}, {2, 1}} {
-		want := deriveV115Addr(t, scope, current.account, waddrmgr.ExternalBranch, current.index).String()
+		want := deriveV115Addr(t, scope, next.account, waddrmgr.ExternalBranch, next.index).String()
 		watched = append(watched, want)
-		for range 2 {
-			addr, err := w.CurrentAddress(current.account)
-			require.NoError(t, err)
-			require.Equal(t, want, addr.String(), "account %d", current.account)
-		}
+		addr, err := w.NewAddress(next.account)
+		require.NoError(t, err)
+		require.Equal(t, want, addr.String(), "account %d", next.account)
 	}
 	require.Equal(t, watched, encodeAddrs(client.notified))
 	client.notified = nil
@@ -137,8 +133,6 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	_, err = w.AccountNumber("nosuch")
 	requireManagerError(t, err, waddrmgr.ErrAccountNotFound, "account name 'nosuch' not found")
 	_, err = w.AccountName(9)
-	requireManagerError(t, err, waddrmgr.ErrAccountNotFound, "account 9 not found")
-	_, err = w.CurrentAddress(9)
 	requireManagerError(t, err, waddrmgr.ErrAccountNotFound, "account 9 not found")
 	_, err = w.NewAddress(9)
 	requireManagerError(t, err, waddrmgr.ErrAccountNotFound, "account 9 not found")
@@ -163,14 +157,12 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "fourth", gotName)
 
-	// The new account has no addresses: its current address is its first external address, which the chain client
-	// is asked to watch once.
+	// The new account has no addresses: its new address is its first external address, which the chain client is
+	// asked to watch.
 	first := deriveV115Addr(t, scope, 3, waddrmgr.ExternalBranch, 0).String()
-	for range 2 {
-		addr, err := w.CurrentAddress(3)
-		require.NoError(t, err)
-		require.Equal(t, first, addr.String())
-	}
+	addr, err := w.NewAddress(3)
+	require.NoError(t, err)
+	require.Equal(t, first, addr.String())
 	require.Equal(t, []string{first}, encodeAddrs(client.notified))
 	balances3, err := w.AccountBalances(0)
 	require.NoError(t, err)
@@ -242,67 +234,6 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	}
 }
 
-// TestCurrentAddressAfterUseAndReopen tests that CurrentAddress creates the first external address of an account,
-// returns it again while it is unused, creates the next one once it is used, and returns the same address after the
-// wallet is reopened.
-func TestCurrentAddressAfterUseAndReopen(t *testing.T) {
-	t.Parallel()
-
-	dir := t.TempDir()
-	open := func(create bool) (*Wallet, *Loader, *notifyRecordingChainClient) {
-		t.Helper()
-		loader := NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
-		var (
-			w   *Wallet
-			err error
-		)
-		if create {
-			w, err = loader.CreateNewWallet([]byte(InsecurePubPassphrase), passphrase, make([]byte, 32), time.Now())
-		} else {
-			w, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
-		}
-		require.NoError(t, err)
-		client := &notifyRecordingChainClient{}
-		w.chainClient = client
-		return w, loader, client
-	}
-
-	// current checks that CurrentAddress returns the external address at the given index of the default account.
-	current := func(w *Wallet, index uint32) btcutil.Address {
-		t.Helper()
-		addr, err := w.CurrentAddress(waddrmgr.DefaultAccountNum)
-		require.NoError(t, err)
-		info, err := w.AddressInfo(addr)
-		require.NoError(t, err)
-		require.False(t, info.Internal())
-		_, path := info.DerivationInfo()
-		require.Equal(t, [3]uint32{waddrmgr.DefaultAccountNum, waddrmgr.ExternalBranch, index},
-			[3]uint32{path.InternalAccount, path.Branch, path.Index})
-		return addr
-	}
-
-	w, loader, client := open(true)
-	first := current(w, 0)
-	require.Equal(t, []string{first.String()}, encodeAddrs(client.notified))
-	require.Equal(t, first.String(), current(w, 0).String())
-	require.Len(t, client.notified, 1)
-
-	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		return w.Manager.MarkUsed(tx.ReadWriteBucket(waddrmgrNamespaceKey), first)
-	})
-	require.NoError(t, err)
-	second := current(w, 1)
-	require.NotEqual(t, first.String(), second.String())
-	require.ElementsMatch(t, []string{first.String(), second.String()}, encodeAddrs(client.notified))
-	require.Equal(t, second.String(), current(w, 1).String())
-
-	require.NoError(t, loader.UnloadWallet())
-	w, loader, client = open(false)
-	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
-	require.Equal(t, second.String(), current(w, 1).String())
-	require.Empty(t, client.notified)
-}
-
 func TestRetryReceiveWatch(t *testing.T) {
 	w := testWallet(t)
 	var first btcutil.Address
@@ -316,12 +247,11 @@ func TestRetryReceiveWatch(t *testing.T) {
 		require.Equal(t, first, addrs[0])
 		return nil
 	}}
-	_, err := w.CurrentAddress(0)
+	_, err := w.NewAddress(0)
 	require.Error(t, err)
-	for range 2 {
-		a, err := w.CurrentAddress(0)
-		require.NoError(t, err)
-		require.Equal(t, first.String(), a.String())
-	}
+	// The next request watches the address whose watch failed instead of issuing another.
+	a, err := w.NewAddress(0)
+	require.NoError(t, err)
+	require.Equal(t, first.String(), a.String())
 	require.Equal(t, 2, calls)
 }

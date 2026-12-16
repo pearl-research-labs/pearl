@@ -68,7 +68,7 @@ current parameters and result fields. `getinfo` reports wallet fields only.
 
 ### Addresses and accounts
 
-The default account is account zero even after a rename. In address
+The default account is account zero even if it was renamed. In address
 requests, balances, quotes and reviewed sends, an empty account string
 selects account zero. An explicit name always follows the named account.
 Legacy unreviewed sends still require a name or `"*"` when taking an account.
@@ -84,19 +84,19 @@ only and returns change to it, as before. Submit a review with the account
 argument of its quote. Another argument is accepted only when it selects
 the same inputs.
 
-Oyster no longer creates accounts. `createnewaccount` returns
+Oyster no longer creates or renames accounts. `createnewaccount`,
+`renameaccount`, `getaccount` and `getaccountaddress` return
 `Method not found` (-32601). A new wallet has one account, `default`.
-Existing accounts keep working: Oyster lists them, shows their balances and
-addresses, receives and pays from them, and renames them. To keep funds
+Existing accounts keep working: Oyster lists them under their current
+names, shows their balances and addresses, and receives and pays from them.
+`getnewaddress` returns a fresh address on every call, and
+`validateaddress` reports the account of a wallet address. To keep funds
 apart, use separate wallets.
 
 - `dumpprivkey`
-- `getaccount`
-- `getaccountaddress`
 - `getaddressesbyaccount`
 - `getnewaddress`
 - `getrawchangeaddress`
-- `renameaccount`
 - `validateaddress`
 
 ### Balances and history
@@ -306,7 +306,6 @@ policy below.
 - `listalltransactions`
 - `rebroadcasttransaction`
 - `removetransaction`
-- `renameaccount`
 - `walletislocked`
 
 ### Process

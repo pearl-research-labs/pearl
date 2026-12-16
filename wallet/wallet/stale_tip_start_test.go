@@ -82,7 +82,7 @@ func TestSyncFindsPaymentInReplacedTip(t *testing.T) {
 		w := testWalletWithParams(t, &chaincfg.SimNetParams)
 		w.recoveryWindow = window
 
-		addr, err := w.CurrentAddress(0)
+		addr, err := receiveAddress(w, 0)
 		require.NoError(t, err)
 		pkScript, err := txscript.PayToAddrScript(addr)
 		require.NoError(t, err)
@@ -163,7 +163,7 @@ func (c *changingTipClient) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHea
 func TestRecoveryBranchChange(t *testing.T) {
 	w := testWalletWithParams(t, &chaincfg.SimNetParams)
 	w.recoveryWindow = recoveryWindow
-	addr, err := w.CurrentAddress(0)
+	addr, err := receiveAddress(w, 0)
 	require.NoError(t, err)
 	pk, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)

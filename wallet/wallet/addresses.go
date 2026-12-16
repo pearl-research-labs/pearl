@@ -26,60 +26,6 @@ func (w *Wallet) AccountAddresses(account uint32) (addrs []btcutil.Address, err 
 	return
 }
 
-// CurrentAddress reuses the last external address if it is an unused
-// BIP86 address. Otherwise it issues and watches a new address.
-func (w *Wallet) CurrentAddress(account uint32) (btcutil.Address, error) {
-	chainClient, err := w.requireChainClient()
-	if err != nil {
-		return nil, err
-	}
-
-	manager := w.Manager.ScopedKeyManager()
-
-	w.newAddrMtx.Lock()
-	defer w.newAddrMtx.Unlock()
-
-	var (
-		addr    btcutil.Address
-		created bool
-	)
-	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-		create := func() error {
-			created = true
-			var err error
-			addr, err = w.newAddress(addrmgrNs, account)
-			return err
-		}
-
-		maddr, err := manager.LastExternalAddress(addrmgrNs, account)
-		if err != nil {
-			if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
-				return create()
-			}
-			return err
-		}
-
-		// Get next chained address if the last one has already been
-		// used.
-		if maddr.Used(addrmgrNs) {
-			return create()
-		}
-
-		addr = maddr.Address()
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	if created || w.failedWatches[account] != nil {
-		return w.watchReceive(chainClient, account, addr)
-	}
-	return addr, nil
-}
-
 // watchReceive keeps a failed registration retryable under newAddrMtx.
 // On reopen the rescan registers all persisted addresses.
 func (w *Wallet) watchReceive(client chain.Interface, account uint32, addr btcutil.Address) (btcutil.Address, error) {
@@ -123,18 +69,6 @@ func (w *Wallet) TaprootKey(a btcutil.Address) (*btcec.PrivateKey, []byte, error
 	return key, addr.TapscriptRoot(), nil
 }
 
-// AccountOfAddress finds the account that an address is associated with.
-func (w *Wallet) AccountOfAddress(a btcutil.Address) (uint32, error) {
-	var account uint32
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-		var err error
-		_, account, err = w.Manager.AddrAccount(addrmgrNs, a)
-		return err
-	})
-	return account, err
-}
-
 // AddressInfo returns detailed information regarding a wallet address.
 func (w *Wallet) AddressInfo(a btcutil.Address) (waddrmgr.ManagedAddress, error) {
 	var managedAddress waddrmgr.ManagedAddress
@@ -175,7 +109,8 @@ func (w *Wallet) AccountName(accountNumber uint32) (string, error) {
 	return accountName, err
 }
 
-// RenameAccount sets the name for an account number to newName.
+// RenameAccount sets the name for an account number to newName. Oyster no longer renames accounts on request; tests
+// use it to build wallets whose accounts an older release renamed.
 func (w *Wallet) RenameAccount(account uint32, newName string) error {
 	manager := w.Manager.ScopedKeyManager()
 

@@ -30,14 +30,14 @@ for its exact location — point them at the built `oyster`, or pass
   to 0.00001 PRL per 1,000 virtual bytes. See the
   [compatibility notes](../../docs/user/json-rpc.md#coins-and-sending) for
   unsupported imported keys.
-- **Receive** — fresh or current addresses, rendered with a scannable QR code.
+- **Receive** — a fresh address each time, rendered with a scannable QR code.
 - **Transactions** — paged history browser, newest first, with page filtering
   and a full detail view. Pages are sized to the terminal, so the **Older** and
   **Newer** rows always sit right under the list; `/` filters the current page.
   A transaction with more entries than a page has rows lists what fits and ends
   with a row that opens its detail view. A pending send's detail view offers
   **Rebroadcast** and **Remove** (see below).
-- **Accounts** — list, rename, and inspect addresses.
+- **Accounts** — list accounts and inspect their addresses.
 - **Coins** — UTXO listing plus lock/unlock coin control. A wallet with more
   than 500 outputs is searched first (address, txid, amount, or `locked`) and
   lists what matches, since the list redraws every row on each key press.

@@ -293,7 +293,7 @@ func newRescanTestWallet(t *testing.T) *rescanTestWallet {
 
 	// Derive the funding address while testWallet's placeholder chain client is attached, then detach it so the
 	// test can hand its own client to Synchronize.
-	addr, err := w.CurrentAddress(0)
+	addr, err := receiveAddress(w, 0)
 	require.NoError(t, err)
 	w.chainClientLock.Lock()
 	w.chainClient = nil

@@ -55,17 +55,13 @@ func (w *fakeWallet) respond(req rpcRequest) any {
 	switch req.Method {
 	case "listaccounts":
 		return w.accounts
-	case "renameaccount":
-		old, name := req.Params[0].(string), req.Params[1].(string)
-		w.accounts[name] = w.accounts[old]
-		delete(w.accounts, old)
 	case "getaddressesbyaccount":
 		return []string{mainAddr, mainAddr2}
 	case "walletislocked":
 		return w.locked
 	case "walletlock":
 		w.locked = true
-	case "getaccountaddress", "getnewaddress":
+	case "getnewaddress":
 		return mainAddr
 	}
 	return nil
@@ -92,40 +88,40 @@ func runScreen(t *testing.T, wallet *fakeWallet, input string, screen func(*clie
 }
 
 func TestAccountsScreen(t *testing.T) {
-	wallet := newFakeWallet(map[string]float64{"default": 1.5, "savings": 20})
-	// Show savings addresses, then rename savings. The screen offers no way to create an account.
-	out, err := runScreen(t, wallet, "2\n2\n1\n2\n  vault  \n3\n", accountsScreen)
+	wallet := newFakeWallet(map[string]float64{"default": 1.5, "savings": 20, "renamed": 3})
+	// Show the addresses of savings, then go back. The screen lists accounts, renamed ones included, and offers no way
+	// to create or rename one.
+	out, err := runScreen(t, wallet, "1\n3\n2\n", accountsScreen)
 	require.NoError(t, err)
 	assert.Equal(t, []string{
-		"listaccounts[0]", "getaddressesbyaccount[savings]",
-		"listaccounts[0]", "renameaccount[savings vault]", "listaccounts[0]",
+		"listaccounts[0]", "getaddressesbyaccount[savings]", "listaccounts[0]",
 	}, wallet.called())
 	assert.NotContains(t, out, "Create")
+	assert.NotContains(t, out, "Rename")
 	assert.Contains(t, out, mainAddr)
 	assert.Contains(t, out, mainAddr2)
 	assert.Contains(t, out, "20.00 PRL")
-	assert.Contains(t, out, "vault")
+	assert.Contains(t, out, "renamed")
 }
 
-// A wallet with only the default account lists it and still offers renaming it and showing its addresses.
+// A wallet with only the default account lists it, and a failed address listing returns to the menu.
 func TestFailedAccountActionReturnsToMenu(t *testing.T) {
 	wallet := newFakeWallet(map[string]float64{"default": 1})
-	wallet.fail = map[string]int{"renameaccount": 1}
-	out, err := runScreen(t, wallet, "1\n1\nspare\n2\n1\n3\n", accountsScreen)
+	wallet.fail = map[string]int{"getaddressesbyaccount": 1}
+	out, err := runScreen(t, wallet, "1\n1\n1\n1\n2\n", accountsScreen)
 	require.NoError(t, err)
 	assert.Contains(t, out, "default")
 	assert.Contains(t, out, errFakeRPC.Message)
 	assert.Contains(t, out, mainAddr)
-	assert.Equal(t, 1, callsOf(wallet.called(), "renameaccount"))
-	assert.Contains(t, wallet.called(), "getaddressesbyaccount[default]")
+	assert.Equal(t, 2, callsOf(wallet.called(), "getaddressesbyaccount"))
 }
 
 func TestAccountRefreshFailure(t *testing.T) {
 	wallet := newFakeWallet(map[string]float64{"default": 1})
 	wallet.fail = map[string]int{"listaccounts": 2}
-	_, err := runScreen(t, wallet, "1\n1\nspare\n", accountsScreen)
+	_, err := runScreen(t, wallet, "1\n1\n", accountsScreen)
 	require.True(t, isRPCErrorCode(err, errFakeRPC.Code), "%v", err)
-	assert.Equal(t, 1, callsOf(wallet.called(), "renameaccount"))
+	assert.Equal(t, 1, callsOf(wallet.called(), "getaddressesbyaccount"))
 }
 
 func TestSecurityScreen(t *testing.T) {
@@ -149,20 +145,34 @@ func TestTroubleshootScreen(t *testing.T) {
 	assert.Empty(t, wallet.called())
 }
 
-func TestReceiveScreenRPCFailure(t *testing.T) {
-	for _, tc := range []struct {
-		method, input, account string
+// TestReceiveScreen checks that Receive asks only for the account and always issues a fresh address with
+// getnewaddress. It never reuses an address through getaccountaddress, which Oyster no longer serves.
+func TestReceiveScreen(t *testing.T) {
+	tests := []struct {
+		input, account string
 	}{
-		{"getaccountaddress", "2\n2\n", "savings"},
-		{"getnewaddress", "1\n1\n", "default"},
-	} {
-		t.Run(tc.method, func(t *testing.T) {
+		{"1\n", "default"},
+		{"2\n", "savings"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.account, func(t *testing.T) {
 			wallet := newFakeWallet(map[string]float64{"default": 1.5, "savings": 20})
-			wallet.fail = map[string]int{tc.method: 1}
-			_, err := runScreen(t, wallet, tc.input, receiveScreen)
-			require.True(t, isRPCErrorCode(err, errFakeRPC.Code), "%v", err)
-			// A failed reuse must not silently allocate another address.
-			assert.Equal(t, []string{"listaccounts[0]", tc.method + "[" + tc.account + "]"}, wallet.called())
+			out, err := runScreen(t, wallet, tt.input, receiveScreen)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"listaccounts[0]", "getnewaddress[" + tt.account + "]"}, wallet.called())
+			assert.Zero(t, callsOf(wallet.called(), "getaccountaddress"))
+			assert.Contains(t, out, "Receive to "+tt.account)
+			assert.Contains(t, out, mainAddr)
+			assert.NotContains(t, out, "Reuse")
 		})
 	}
+}
+
+func TestReceiveScreenRPCFailure(t *testing.T) {
+	wallet := newFakeWallet(map[string]float64{"default": 1.5, "savings": 20})
+	wallet.fail = map[string]int{"getnewaddress": 1}
+	_, err := runScreen(t, wallet, "2\n", receiveScreen)
+	require.True(t, isRPCErrorCode(err, errFakeRPC.Code), "%v", err)
+	// A failed request is not retried and allocates no other address.
+	assert.Equal(t, []string{"listaccounts[0]", "getnewaddress[savings]"}, wallet.called())
 }
