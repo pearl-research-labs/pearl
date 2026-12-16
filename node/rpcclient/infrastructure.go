@@ -648,23 +648,9 @@ var ignoreResends = map[string]struct{}{
 	"rescan": {},
 }
 
-// resendRequests resends any requests that had not completed when the client
-// disconnected.  It is intended to be called once the client has reconnected as
-// a separate goroutine.
-func (c *Client) resendRequests() {
-	// Set the notification state back up.  If anything goes wrong,
-	// disconnect the client.
-	if err := c.reregisterNtfns(); err != nil {
-		log.Warnf("Unable to re-establish notification state: %v", err)
-		c.Disconnect()
-		return
-	}
-
-	// Since it's possible to block on send and more requests might be
-	// added by the caller while resending, make a copy of all of the
-	// requests that need to be resent now and work from the copy.  This
-	// also allows the lock to be released quickly.
-	c.requestLock.Lock()
+// requestsToReplay snapshots the old connection's requests. The caller
+// holds requestLock through the switch to the new connection.
+func (c *Client) requestsToReplay() []*jsonRequest {
 	resendReqs := make([]*jsonRequest, 0, c.requestList.Len())
 	var nextElem *list.Element
 	for e := c.requestList.Front(); e != nil; e = nextElem {
@@ -683,7 +669,17 @@ func (c *Client) resendRequests() {
 			resendReqs = append(resendReqs, jReq)
 		}
 	}
-	c.requestLock.Unlock()
+	return resendReqs
+}
+
+func (c *Client) resendRequests(resendReqs []*jsonRequest) {
+	// Set the notification state back up.  If anything goes wrong,
+	// disconnect the client.
+	if err := c.reregisterNtfns(); err != nil {
+		log.Warnf("Unable to re-establish notification state: %v", err)
+		c.Disconnect()
+		return
+	}
 
 	for _, jReq := range resendReqs {
 		// Stop resending commands if the client disconnected again
@@ -760,8 +756,10 @@ out:
 			c.backendVersion = nil
 			c.backendVersionMu.Unlock()
 
-			// Reset the connection state and signal the reconnect
-			// has happened.
+			// A request made during notification registration belongs to
+			// the new connection and must keep its own response.
+			c.requestLock.Lock()
+			replay := c.requestsToReplay()
 			c.mtx.Lock()
 			c.wsConn = wsConn
 			c.retryCount = 0
@@ -769,6 +767,7 @@ out:
 			c.disconnect = make(chan struct{})
 			c.disconnected = false
 			c.mtx.Unlock()
+			c.requestLock.Unlock()
 
 			// Start processing input and output for the
 			// new connection.
@@ -776,7 +775,7 @@ out:
 
 			// Reissue pending requests in another goroutine since
 			// the send can block.
-			go c.resendRequests()
+			go c.resendRequests(replay)
 
 			// Break out of the reconnect loop back to wait for
 			// disconnect again.

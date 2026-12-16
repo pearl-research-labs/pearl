@@ -34,6 +34,7 @@ func receiveResponse(t *testing.T, future chan *Response, what string) *Response
 func TestResendRequestsAfterReconnect(t *testing.T) {
 	t.Parallel()
 
+	registering := make(chan struct{})
 	var (
 		mu      sync.Mutex
 		conns   int
@@ -61,9 +62,23 @@ func TestResendRequestsAfterReconnect(t *testing.T) {
 			seen := len(methods[connNo])
 			mu.Unlock()
 
-			// The first connection drops once all requests are in flight, without answering either.
-			if connNo == 1 {
-				if seen == 3 {
+			// On reconnect, let the caller send a fresh transaction
+			// while the client is restoring its notification state.
+			if connNo == 2 && request.Method == "notifyblocks" {
+				close(registering)
+				id := request.ID
+				if err := conn.ReadJSON(&request); err != nil {
+					return
+				}
+				mu.Lock()
+				methods[2] = append(methods[2], request.Method)
+				mu.Unlock()
+				if err := conn.WriteJSON(btcjson.Response{ID: &id, Result: json.RawMessage("null")}); err != nil {
+					return
+				}
+			}
+			if connNo == 1 && request.Method != "notifyblocks" {
+				if seen == 4 {
 					return
 				}
 				continue
@@ -93,9 +108,18 @@ func TestResendRequestsAfterReconnect(t *testing.T) {
 		client.WaitForShutdown()
 	})
 
+	require.NoError(t, client.NotifyBlocks())
 	rescan := client.RescanAsync(&chainhash.Hash{}, nil, nil) // nolint:staticcheck
 	payment := client.SendRawTransactionAsync(nil, false)
 	blockCount := client.GetBlockCountAsync()
+
+	select {
+	case <-registering:
+	case <-time.After(resendTestTimeout):
+		t.Fatal("client did not restore notifications")
+	}
+	fresh := client.SendRawTransactionAsync(nil, false)
+	require.NoError(t, receiveResponse(t, fresh, "fresh payment").err)
 
 	r := receiveResponse(t, blockCount, "getblockcount")
 	require.NoError(t, r.err)
@@ -108,6 +132,6 @@ func TestResendRequestsAfterReconnect(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	require.Equal(t, []string{"rescan", "sendrawtransaction", "getblockcount"}, methods[1])
-	require.Equal(t, []string{"getblockcount"}, methods[2], "only getblockcount is sent again")
+	require.Equal(t, []string{"notifyblocks", "rescan", "sendrawtransaction", "getblockcount"}, methods[1])
+	require.Equal(t, []string{"notifyblocks", "sendrawtransaction", "getblockcount"}, methods[2])
 }
