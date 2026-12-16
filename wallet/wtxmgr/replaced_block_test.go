@@ -203,6 +203,7 @@ func TestRollbackKeepsEarlierParentAndChild(t *testing.T) {
 		childFirst        bool
 		orphanChildHeight int32
 	}{
+		{"duplicate parent only", false, 0},
 		{"canonical first", true, 102},
 		{"orphan first in one block", false, 102},
 		{"orphan first in two blocks", false, 103},
@@ -225,7 +226,9 @@ func TestRollbackKeepsEarlierParentAndChild(t *testing.T) {
 				s.insertAt(t, &childBlock, child)
 			}
 			s.insertAt(t, &orphan, payment)
-			s.insertAt(t, &orphanChild, child)
+			if tc.orphanChildHeight != 0 {
+				s.insertAt(t, &orphanChild, child)
+			}
 			if !tc.childFirst {
 				s.insertAt(t, &childBlock, child)
 			}

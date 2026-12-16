@@ -480,29 +480,37 @@ func moveDebits(ns walletdb.ReadWriteBucket, rec *TxRecord, from, to Block, bala
 		if !found || parent.Height > to.Height {
 			continue
 		}
-		credit, value := existsCredit(ns, &prev.Hash, prev.Index, &parent)
-		if value == nil {
-			continue
-		}
-		before, err := readRawCreditValue(value)
-		if err != nil {
-			return err
-		}
-		amount, err := spendCredit(ns, credit, &spender)
-		if err != nil {
-			return err
-		}
-		if !before.Spent {
-			*balance -= amount
-			if err := deleteRawUnspent(ns, canonicalOutPoint(&prev.Hash, prev.Index)); err != nil {
-				return err
-			}
-		}
-		if err := putDebit(ns, &rec.Hash, spender.index, amount, &to, credit); err != nil {
+		if err := bindDebit(ns, prev, parent, spender, balance); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// bindDebit makes both sides of a retained spend refer to the same credit.
+// A duplicated parent may still count that credit in the mined balance.
+func bindDebit(ns walletdb.ReadWriteBucket, prev wire.OutPoint, parent Block,
+	spender indexedIncidence, balance *btcutil.Amount) error {
+
+	credit, value := existsCredit(ns, &prev.Hash, prev.Index, &parent)
+	if value == nil {
+		return nil
+	}
+	before, err := readRawCreditValue(value)
+	if err != nil {
+		return err
+	}
+	amount, err := spendCredit(ns, credit, &spender)
+	if err != nil {
+		return err
+	}
+	if !before.Spent {
+		*balance -= amount
+		if err := deleteRawUnspent(ns, canonicalOutPoint(&prev.Hash, prev.Index)); err != nil {
+			return err
+		}
+	}
+	return putDebit(ns, &spender.txHash, spender.index, amount, &spender.block, credit)
 }
 
 // A transaction recorded twice shares one unspent index entry. Restore
@@ -613,6 +621,19 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 						minedBalance -= credit.Amount
 						if err := deleteRawUnspent(ns, canonicalOutPoint(&op.Hash, op.Index)); err != nil {
 							return err
+						}
+					}
+					if stillMined && credit.Spent {
+						// Only the parent may be duplicated. In that case the
+						// retained child never passes through moveDebits.
+						spender, err := readCreditSpender(v)
+						if err != nil {
+							return err
+						}
+						if spender.block.Height < height {
+							if err := bindDebit(ns, op, kept, spender, &minedBalance); err != nil {
+								return err
+							}
 						}
 					}
 					if stillMined {

@@ -561,6 +561,19 @@ func readRawCreditValue(v []byte) (CreditRecord, error) {
 	}, nil
 }
 
+// readCreditSpender decodes the input recorded by spendCredit.
+func readCreditSpender(v []byte) (indexedIncidence, error) {
+	var spender indexedIncidence
+	if len(v) < 81 {
+		return spender, storeError(ErrData, "short spent credit", nil)
+	}
+	copy(spender.txHash[:], v[9:41])
+	spender.block.Height = int32(byteOrder.Uint32(v[41:45]))
+	copy(spender.block.Hash[:], v[45:77])
+	spender.index = byteOrder.Uint32(v[77:81])
+	return spender, nil
+}
+
 // fetchRawCreditUnspentValue returns the unspent value for a raw credit key.
 // This may be used to mark a credit as unspent.
 func fetchRawCreditUnspentValue(k []byte) ([]byte, error) {
