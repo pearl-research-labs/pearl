@@ -7,7 +7,6 @@ package wallet
 import (
 	"github.com/btcsuite/btclog"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
-	"github.com/pearl-research-labs/pearl/wallet/walletdb/migration"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
@@ -33,18 +32,8 @@ func DisableLog() {
 func UseLogger(logger btclog.Logger) {
 	log = logger
 
-	migration.UseLogger(logger)
 	waddrmgr.UseLogger(logger)
 	wtxmgr.UseLogger(logger)
-}
-
-// pickNoun returns the singular or plural form of a noun depending
-// on the count n.
-func pickNoun(n int, singular, plural string) string {
-	if n == 1 {
-		return singular
-	}
-	return plural
 }
 
 // LogClosure is a closure that can be printed with %v to be used to

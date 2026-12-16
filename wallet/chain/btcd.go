@@ -7,7 +7,6 @@ package chain
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
@@ -19,7 +18,6 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	"github.com/pearl-research-labs/pearl/node/wire"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
@@ -27,13 +25,11 @@ import (
 // for information regarding the current best block chain.
 type RPCClient struct {
 	*rpcclient.Client
-	connConfig        *rpcclient.ConnConfig // Work around unexported field
 	chainParams       *chaincfg.Params
 	reconnectAttempts int
 
 	enqueueNotification chan interface{}
 	dequeueNotification chan interface{}
-	currentBlock        chan *waddrmgr.BlockStamp
 
 	quit    chan struct{}
 	wg      sync.WaitGroup
@@ -58,22 +54,21 @@ func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, cert
 		return nil, errors.New("reconnectAttempts must be positive")
 	}
 
+	connConfig := &rpcclient.ConnConfig{
+		Host:                 connect,
+		Endpoint:             "ws",
+		User:                 user,
+		Pass:                 pass,
+		Certificates:         certs,
+		DisableAutoReconnect: false,
+		DisableConnectOnNew:  true,
+		DisableTLS:           disableTLS,
+	}
 	client := &RPCClient{
-		connConfig: &rpcclient.ConnConfig{
-			Host:                 connect,
-			Endpoint:             "ws",
-			User:                 user,
-			Pass:                 pass,
-			Certificates:         certs,
-			DisableAutoReconnect: false,
-			DisableConnectOnNew:  true,
-			DisableTLS:           disableTLS,
-		},
 		chainParams:         chainParams,
 		reconnectAttempts:   reconnectAttempts,
 		enqueueNotification: make(chan interface{}),
 		dequeueNotification: make(chan interface{}),
-		currentBlock:        make(chan *waddrmgr.BlockStamp),
 		quit:                make(chan struct{}),
 	}
 	ntfnCallbacks := &rpcclient.NotificationHandlers{
@@ -85,7 +80,7 @@ func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, cert
 		OnRescanFinished:    client.onRescanFinished,
 		OnRescanProgress:    client.onRescanProgress,
 	}
-	rpcClient, err := rpcclient.New(client.connConfig, ntfnCallbacks)
+	rpcClient, err := rpcclient.New(connConfig, ntfnCallbacks)
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +91,16 @@ func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, cert
 // BackEnd returns the name of the driver.
 func (c *RPCClient) BackEnd() string {
 	return "pearld"
+}
+
+// GetBlockHeight returns the height of the block with the given hash in pearld's best chain. pearld answers with an
+// error for a block it does not know or that is not in its best chain.
+func (c *RPCClient) GetBlockHeight(blockHash *chainhash.Hash) (int32, error) {
+	header, err := c.GetBlockHeaderVerbose(blockHash)
+	if err != nil {
+		return 0, err
+	}
+	return header.Height, nil
 }
 
 // SyncProgress is only available in SPV mode.
@@ -198,102 +203,28 @@ func (c *RPCClient) Notifications() <-chan interface{} {
 	return c.dequeueNotification
 }
 
-// BlockStamp returns the latest block notified by the client, or an error
-// if the client has been shut down.
-func (c *RPCClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
-	select {
-	case bs := <-c.currentBlock:
-		return bs, nil
-	case <-c.quit:
-		return nil, errors.New("disconnected")
-	}
-}
-
-// FilterBlocks scans the blocks contained in the FilterBlocksRequest for any
-// addresses of interest. For each requested block, the corresponding compact
-// filter will first be checked for matches, skipping those that do not report
-// anything. If the filter returns a positive match, the full block will be
-// fetched and filtered. This method returns a FilterBlocksResponse for the first
-// block containing a matching address. If no matches are found in the range of
-// blocks requested, the returned response will be nil.
+// FilterBlocks scans the requested blocks for addresses and outpoints of interest, using pearld's compact filters and
+// blocks. See filterBlocks for the matching rules and the response.
 func (c *RPCClient) FilterBlocks(
 	req *FilterBlocksRequest) (*FilterBlocksResponse, error) {
 
-	blockFilterer := NewBlockFilterer(c.chainParams, req)
-
-	// Construct the watchlist using the addresses and outpoints contained
-	// in the filter blocks request.
-	watchList, err := buildFilterBlocksWatchList(req)
-	if err != nil {
-		return nil, err
+	fetchFilter := func(hash *chainhash.Hash) (*gcs.Filter, error) {
+		rawFilter, err := c.GetCFilter(hash, wire.GCSFilterRegular)
+		if err != nil {
+			return nil, err
+		}
+		return filterFromNBytes(rawFilter.Data)
 	}
+	return filterBlocks(c.chainParams, req, fetchFilter, c.GetBlock)
+}
 
-	// Iterate over the requested blocks, fetching the compact filter for
-	// each one, and matching it against the watchlist generated above. If
-	// the filter returns a positive match, the full block is then requested
-	// and scanned for addresses using the block filterer.
-	for i, blk := range req.Blocks {
-		rawFilter, err := c.GetCFilter(&blk.Hash, wire.GCSFilterRegular)
-		if err != nil {
-			return nil, err
-		}
-
-		// Ensure the filter is large enough to be deserialized.
-		if len(rawFilter.Data) < 4 {
-			continue
-		}
-
-		filter, err := gcs.FromNBytes(
-			builder.DefaultP, builder.DefaultM, rawFilter.Data,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		// Skip any empty filters.
-		if filter.N() == 0 {
-			continue
-		}
-
-		key := builder.DeriveKey(&blk.Hash)
-		matched, err := filter.MatchAny(key, watchList)
-		if err != nil {
-			return nil, err
-		} else if !matched {
-			continue
-		}
-
-		log.Infof("Fetching block height=%d hash=%v",
-			blk.Height, blk.Hash)
-
-		rawBlock, err := c.GetBlock(&blk.Hash)
-		if err != nil {
-			return nil, err
-		}
-
-		if !blockFilterer.FilterBlock(rawBlock) {
-			continue
-		}
-
-		// If any external or internal addresses were detected in this
-		// block, we return them to the caller so that the rescan
-		// windows can widened with subsequent addresses. The
-		// `BatchIndex` is returned so that the caller can compute the
-		// *next* block from which to begin again.
-		resp := &FilterBlocksResponse{
-			BatchIndex:         uint32(i),
-			BlockMeta:          blk,
-			FoundExternalAddrs: blockFilterer.FoundExternal,
-			FoundInternalAddrs: blockFilterer.FoundInternal,
-			FoundOutPoints:     blockFilterer.FoundOutPoints,
-			RelevantTxns:       blockFilterer.RelevantTxns,
-		}
-
-		return resp, nil
+// filterFromNBytes deserializes a regular compact filter as pearld serves it. Data too short to hold a filter yields
+// a nil filter and no error, so the block is skipped.
+func filterFromNBytes(data []byte) (*gcs.Filter, error) {
+	if len(data) < 4 {
+		return nil, nil
 	}
-
-	// No addresses were found for this range.
-	return nil, nil
+	return gcs.FromNBytes(builder.DefaultP, builder.DefaultM, data)
 }
 
 // parseBlock parses a btcws definition of the block a tx is mined it to the
@@ -390,19 +321,8 @@ func (c *RPCClient) onRescanFinished(hash *chainhash.Hash, height int32, blkTime
 
 }
 
-// handler maintains a queue of notifications and the current state (best
-// block) of the chain.
+// handler maintains a queue of notifications.
 func (c *RPCClient) handler() {
-	hash, height, err := c.GetBestBlock()
-	if err != nil {
-		log.Errorf("Failed to receive best block from chain server: %v", err)
-		c.Stop()
-		c.wg.Done()
-		return
-	}
-
-	bs := &waddrmgr.BlockStamp{Hash: *hash, Height: height}
-
 	// TODO: Rather than leaving this as an unbounded queue for all types of
 	// notifications, try dropping ones where a later enqueued notification
 	// can fully invalidate one waiting to be processed.  For example,
@@ -435,13 +355,6 @@ out:
 			notifications = append(notifications, n)
 
 		case dequeue <- next:
-			if n, ok := next.(BlockConnected); ok {
-				bs = &waddrmgr.BlockStamp{
-					Height: n.Height,
-					Hash:   n.Hash,
-				}
-			}
-
 			notifications[0] = nil
 			notifications = notifications[1:]
 			if len(notifications) != 0 {
@@ -455,8 +368,6 @@ out:
 				dequeue = nil
 			}
 
-		case c.currentBlock <- bs:
-
 		case <-c.quit:
 			break out
 		}
@@ -467,67 +378,14 @@ out:
 	c.wg.Done()
 }
 
-// POSTClient creates the equivalent HTTP POST rpcclient.Client.
-func (c *RPCClient) POSTClient() (*rpcclient.Client, error) {
-	configCopy := *c.connConfig
-	configCopy.HTTPPostMode = true
-	return rpcclient.New(&configCopy, nil)
-}
-
-// MapRPCErr takes an error returned from calling RPC methods from various
-// chain backends and maps it to an defined error here. It uses the
-// `PearldErrMap`, whose keys are pearld error strings and values are errors made
-// from compatible fork error strings.
-func (c *RPCClient) MapRPCErr(rpcErr error) error {
-	// Iterate the map and find the matching error.
-	for pearldErr, matchedErr := range PearldErrMap {
-		// Match it against pearld's error.
-		if matchErrStr(rpcErr, pearldErr) {
-			return matchedErr
-		}
-	}
-
-	// If no matching error is found, we try to match it to an older
-	// version of `pearld`.
-	//
-	// Get the backend's version.
-	backend, bErr := c.BackendVersion()
-	if bErr != nil {
-		// If there's an error getting the backend version, we return
-		// the original error and the backend error.
-		return fmt.Errorf("%w: %v, failed to get backend version %v",
-			ErrUndefined, rpcErr, bErr)
-	}
-
-	// If this version doesn't support `testmempoolaccept`, it must be
-	// below v0.24.2. In this case, we will match the errors defined in
-	// pre-v0.24.2.
-	//
-	// NOTE: `testmempoolaccept` is implemented in v0.24.1, but this
-	// version was never tagged, which means it must be v0.24.2 when it's
-	// supported.
-	if !backend.SupportTestMempoolAccept() {
-		// If the backend is older than v0.24.2, we will try to match
-		// the error to the older version of `pearld`.
-		for pearldErr, matchedErr := range PearldErrMapPre2402 {
-			// Match it against pearld's error.
-			if matchErrStr(rpcErr, pearldErr) {
-				return matchedErr
-			}
-		}
-	}
-
-	// If not matched, return the original error wrapped.
-	return fmt.Errorf("%w: %v", ErrUndefined, rpcErr)
-}
-
-// SendRawTransaction sends a raw transaction via pearld.
+// SendRawTransaction sends a raw transaction via pearld. A rejection pearld reports as a duplicate wraps
+// ErrTxAlreadyInMempool or ErrTxAlreadyConfirmed; any other error is pearld's own.
 func (c *RPCClient) SendRawTransaction(tx *wire.MsgTx,
 	allowHighFees bool) (*chainhash.Hash, error) {
 
 	txid, err := c.Client.SendRawTransaction(tx, allowHighFees)
 	if err != nil {
-		return nil, c.MapRPCErr(err)
+		return nil, mapPearldError(err)
 	}
 
 	return txid, nil

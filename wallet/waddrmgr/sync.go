@@ -20,27 +20,6 @@ type BlockStamp struct {
 	Timestamp time.Time
 }
 
-// syncState houses the sync state of the manager.  It consists of the recently
-// seen blocks as height, as well as the start and current sync block stamps.
-type syncState struct {
-	// startBlock is the first block that can be safely used to start a
-	// rescan.
-	startBlock BlockStamp
-
-	// syncedTo is the current block the addresses in the manager are known
-	// to be synced against.
-	syncedTo BlockStamp
-}
-
-// newSyncState returns a new sync state with the provided parameters.
-func newSyncState(startBlock, syncedTo *BlockStamp) *syncState {
-
-	return &syncState{
-		startBlock: *startBlock,
-		syncedTo:   *syncedTo,
-	}
-}
-
 // SetSyncedTo marks the address manager to be in sync with the recently-seen
 // block described by the blockstamp.  When the provided blockstamp is nil, the
 // start block of the manager is used.  This effectively allows the manager to be
@@ -53,7 +32,7 @@ func (m *Manager) SetSyncedTo(ns walletdb.ReadWriteBucket, bs *BlockStamp) error
 	// Use the stored start blockstamp and reset recent hashes and height
 	// when the provided blockstamp is nil.
 	if bs == nil {
-		bs = &m.syncState.startBlock
+		bs = &m.startBlock
 	}
 
 	// Update the database.
@@ -62,8 +41,7 @@ func (m *Manager) SetSyncedTo(ns walletdb.ReadWriteBucket, bs *BlockStamp) error
 		return err
 	}
 
-	// Update memory now that the database is updated.
-	m.syncState.syncedTo = *bs
+	m.setSyncedToOnCommit(ns, *bs)
 	return nil
 }
 
@@ -93,11 +71,29 @@ func (m *Manager) Rollback(ns walletdb.ReadWriteBucket, bs *BlockStamp) error {
 		return err
 	}
 
-	// Assigned last so that a failure above, which rolls back the caller's
-	// transaction, cannot leave this ahead of what the database holds.
-	m.syncState.syncedTo = *bs
+	m.setSyncedToOnCommit(ns, *bs)
 
 	return nil
+}
+
+// setSyncedToOnCommit sets the block the manager is synced to in memory to bs once the transaction of ns commits, so
+// that it never holds a block the database does not. Until then SyncedTo returns the last committed block, and the
+// transaction reads the block it wrote with FetchSyncedTo. The caller holds syncStateMtx.
+func (m *Manager) setSyncedToOnCommit(ns walletdb.ReadWriteBucket, bs BlockStamp) {
+	// Write transactions run one at a time, so the order of these calls is the order of the writes the database
+	// keeps. The callbacks of a transaction run after the database lets the next transaction start, so they can run
+	// after those of a later transaction; the sequence number keeps the stamp of the latest write either way.
+	m.syncedToSeq++
+	seq := m.syncedToSeq
+	ns.Tx().OnCommit(func() {
+		m.syncStateMtx.Lock()
+		defer m.syncStateMtx.Unlock()
+
+		if seq > m.syncedToCommittedSeq {
+			m.syncedTo = bs
+			m.syncedToCommittedSeq = seq
+		}
+	})
 }
 
 // rollbackBirthday moves a birthday block that is no longer part of the chain
@@ -121,12 +117,13 @@ func (m *Manager) rollbackBirthday(ns walletdb.ReadWriteBucket, bs *BlockStamp) 
 // SyncedTo returns details about the block height and hash that the address
 // manager is synced through at the very least.  The intention is that callers
 // can use this information for intelligently initiating rescans to sync back to
-// the best chain from the last known good block.
+// the best chain from the last known good block. It is the block set by the last
+// committed transaction; a transaction that sets one reads it with FetchSyncedTo.
 func (m *Manager) SyncedTo() BlockStamp {
 	m.syncStateMtx.RLock()
 	defer m.syncStateMtx.RUnlock()
 
-	return m.syncState.syncedTo
+	return m.syncedTo
 }
 
 // BlockHash returns the block hash at a particular block height. This

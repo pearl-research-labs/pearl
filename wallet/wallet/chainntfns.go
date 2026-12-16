@@ -37,7 +37,7 @@ func (w *Wallet) handleChainNotifications() {
 		height int32) error {
 		// TODO(aakselrod): There's a race condition here, which
 		// happens when a reorg occurs between the
-		// rescanProgress notification and the last GetBlockHash
+		// RescanProgress notification and the last GetBlockHash
 		// call. The solution when using pearld is to make pearld
 		// send blockconnected notifications with each block
 		// the way Neutrino does, and get rid of the loop. The
@@ -185,25 +185,20 @@ func (w *Wallet) handleChainNotifications() {
 				}
 				notificationName = "filtered block connected"
 
-			// The following require some database maintenance, but also
-			// need to be reported to the wallet's rescan goroutine.
 			case *chain.RescanProgress:
 				err = catchUpHashes(w, chainClient, n.Height)
 				notificationName = "rescan progress"
-				select {
-				case w.rescanNotifications <- n:
-				case <-w.quitChan():
-					return
-				}
+				log.Infof("Rescanned through block %v (height %d)", n.Hash, n.Height)
 			case *chain.RescanFinished:
 				err = catchUpHashes(w, chainClient, n.Height)
 				notificationName = "rescan finished"
-				w.SetChainSynced(true)
-				select {
-				case w.rescanNotifications <- n:
-				case <-w.quitChan():
-					return
+				// The wallet is synced only if the hashes up to the rescanned height were recorded.
+				if err == nil {
+					w.SetChainSynced(true)
+					log.Infof("Finished rescan (synced to block %s, height %d)", n.Hash, n.Height)
 				}
+
+				go w.resendUnminedTxsAfterRescan()
 			}
 			if err != nil {
 				// If we received a block connected notification
@@ -273,7 +268,7 @@ func (w *Wallet) disconnectBlock(dbtx walletdb.ReadWriteTx, b wtxmgr.BlockMeta) 
 			if err != nil {
 				return err
 			}
-			b.Hash = *hash
+			bs.Hash = *hash
 
 			client := w.ChainClient()
 			header, err := client.GetBlockHeader(hash)
@@ -347,23 +342,6 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord, 
 			// Other errors should be propagated.
 			case err != nil:
 				return err
-			}
-
-			// Prevent addresses from non-default scopes to be
-			// detected here. We don't watch funds sent to
-			// non-default scopes in other places either, so
-			// detecting them here would mean we'd also not properly
-			// detect them as spent later.
-			scopedManager, _, err := w.Manager.AddrAccount(
-				addrmgrNs, addr,
-			)
-			if err != nil {
-				return err
-			}
-			if !waddrmgr.IsDefaultScope(scopedManager.Scope()) {
-				log.Debugf("Skipping non-default scope address %v", addr)
-
-				continue
 			}
 
 			// TODO: Credits should be added with the
@@ -473,9 +451,9 @@ func (s *walletBirthdayStore) SetBirthdayBlock(block waddrmgr.BlockStamp) error 
 // birthdaySanityCheck is a helper function that ensures a birthday block
 // correctly reflects the birthday timestamp within a reasonable timestamp
 // delta. It's intended to be run after the wallet establishes its connection
-// with the backend, but before it begins syncing. This is done as the second
-// part to the wallet's address manager migration where we populate the birthday
-// block to ensure we do not miss any relevant events throughout rescans.
+// with the backend, but before it begins syncing. This is done to populate the
+// birthday block to ensure we do not miss any relevant events throughout
+// rescans.
 // waddrmgr.ErrBirthdayBlockNotSet is returned if the birthday block has not
 // been set yet.
 func birthdaySanityCheck(chainConn chainConn, birthdayStore birthdayStore) (*waddrmgr.BlockStamp, error) {

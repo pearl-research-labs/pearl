@@ -45,9 +45,8 @@ const (
 	// set to the underlying error returned from the database.
 	ErrDatabase ErrorCode = iota
 
-	// ErrUpgrade indicates the manager needs to be upgraded.  This should
-	// not happen in practice unless the version number has been increased
-	// and there is not yet any code written to upgrade.
+	// ErrUpgrade indicates the stored manager version is not LatestMgrVersion. An older version would need an upgrade
+	// that this software cannot perform, and a newer one was written by software that this one does not understand.
 	ErrUpgrade
 
 	// ErrKeyChain indicates an error with the key chain typically either
@@ -128,7 +127,7 @@ const (
 	ErrUnsupportedAccountType
 
 	// ErrUnsupportedAddressType indicates that the database holds an address of a type this address manager
-	// does not support.
+	// does not support, or records an address schema for the BIP0086 scope other than the one it writes.
 	ErrUnsupportedAddressType
 )
 

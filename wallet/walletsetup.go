@@ -6,7 +6,6 @@ package main
 
 import (
 	"bufio"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -112,11 +111,11 @@ func createSimulationWallet(cfg *config) error {
 //	{
 //	  PrivatePassphrase: string (required)
 //	  PublicPassphrase: string (optional)
-//	  Seed: string (hex, optional)
+//	  Seed: string (BIP39 mnemonic or hex, optional)
 //	  Bday: string (unix seconds, optional)
 //	}
 //
-// and creates a wallet accordingly. Returns the hex-encoded seed used.
+// and creates a wallet accordingly. Returns the seed used: the generated mnemonic, or the given seed normalised.
 func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 	var input struct {
 		PrivatePassphrase string  `json:"PrivatePassphrase"`
@@ -145,10 +144,11 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 		pubPass = []byte(*input.PublicPassphrase)
 	}
 
-	// Decode optional seed (mnemonic or hex) if provided.
+	// Decode optional seed (mnemonic or hex) if provided.  The normalised form is also what is returned, so a phrase
+	// is echoed back in the form that restores this wallet.
 	var seedStr string
 	if input.Seed != nil {
-		seedStr = strings.TrimSpace(*input.Seed)
+		seedStr = prompt.NormalizeMnemonic(*input.Seed)
 	}
 	var seed []byte
 	if seedStr == "" {
@@ -164,17 +164,11 @@ func createWalletFromJSON(cfg *config, data []byte) (string, error) {
 		}
 		seedStr = mnemonic
 		seed = bip39.NewSeed(mnemonic, "")
-	} else if bip39.IsMnemonicValid(seedStr) {
-		// Input is a BIP39 mnemonic phrase — derive the 64-byte BIP32 seed via PBKDF2.
-		// This matches the standard BIP39 derivation.
-		seed = bip39.NewSeed(seedStr, "")
 	} else {
-		// Fall back to hex for backward compatibility.
-		dec, err := hex.DecodeString(strings.ToLower(seedStr))
-		if err != nil || len(dec) < hdkeychain.MinSeedBytes || len(dec) > hdkeychain.MaxSeedBytes {
-			return "", fmt.Errorf("invalid seed: must be a BIP39 mnemonic or hex string (%d-%d bits)", hdkeychain.MinSeedBytes*8, hdkeychain.MaxSeedBytes*8)
+		var err error
+		if seed, err = prompt.ParseSeed(seedStr); err != nil {
+			return "", err
 		}
-		seed = dec
 	}
 
 	// Parse optional birthday (unix seconds) if provided; default now.

@@ -67,35 +67,25 @@ func (s secretSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool, err
 		return nil, false, err
 	}
 
-	mpka, ok := ma.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		e := fmt.Errorf("managed address type for %v is `%T` but "+
-			"want waddrmgr.ManagedPubKeyAddress", addr, ma)
-		return nil, false, e
-	}
-	privKey, err := mpka.PrivKey()
+	privKey, err := ma.PrivKey()
 	if err != nil {
 		return nil, false, err
 	}
-	return privKey, ma.Compressed(), nil
+
+	// Every address of the wallet is a taproot address, whose public key is compressed.
+	return privKey, true, nil
 }
 
 // txToOutputs creates a signed transaction which includes each output from outputs. Previous outputs to redeem are
 // chosen largest first from the BIP0086 UTXOs of the passed account that meet the minconf policy. An additional output
 // may be added to return change to a new BIP0086 internal address of the same account. A fee is included at
-// feeSatPerKb. The change address is committed to the database before returning. The wallet must be unlocked to create
-// the transaction.
+// feeSatPerKb. The change address is committed to the database before returning, and the caller registers it with the
+// chain backend when it records the transaction. The wallet must be unlocked to create the transaction.
 func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
 	feeSatPerKb btcutil.Amount) (*txauthor.AuthoredTx, error) {
 
-	chainClient, err := w.requireChainClient()
-	if err != nil {
-		return nil, err
-	}
-
-	// Get current block's height and hash.
-	bs, err := chainClient.BlockStamp()
-	if err != nil {
+	// A wallet without a chain client cannot send the transaction, so refuse before a change address is committed.
+	if _, err := w.requireChainClient(); err != nil {
 		return nil, err
 	}
 
@@ -112,13 +102,13 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 	defer w.newAddrMtx.Unlock()
 
 	var tx *txauthor.AuthoredTx
-	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
+	err := walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
 		addrmgrNs, changeSource, err := w.addrMgrWithChangeSource(dbtx, account)
 		if err != nil {
 			return err
 		}
 
-		eligible, err := w.findEligibleOutputs(dbtx, account, minconf, bs)
+		eligible, err := w.findEligibleOutputs(dbtx, account, minconf)
 		if err != nil {
 			return err
 		}
@@ -147,28 +137,7 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 			return err
 		}
 
-		err = validateMsgTx(tx.Tx, tx.PrevScripts, tx.PrevInputValues)
-		if err != nil {
-			return err
-		}
-
-		// Finally, we'll request the backend to notify us of the
-		// transaction that pays to the change address, if there is one,
-		// when it confirms.
-		if tx.ChangeIndex >= 0 {
-			changePkScript := tx.Tx.TxOut[tx.ChangeIndex].PkScript
-			_, addrs, _, err := txscript.ExtractPkScriptAddrs(
-				changePkScript, w.chainParams,
-			)
-			if err != nil {
-				return err
-			}
-			if err := chainClient.NotifyReceived(addrs); err != nil {
-				return err
-			}
-		}
-
-		return nil
+		return validateMsgTx(tx.Tx, tx.PrevScripts, tx.PrevInputValues)
 	})
 	if err != nil {
 		return nil, err
@@ -177,67 +146,18 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 	return tx, nil
 }
 
-// findEligibleOutputs returns the unspent, unlocked outputs of the BIP0086 scope of the given account that meet the
-// minconf policy and, for coinbase outputs, coinbase maturity.
-func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32,
-	bs *waddrmgr.BlockStamp) ([]wtxmgr.Credit, error) {
-
-	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
-	txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
-
-	unspent, err := w.TxStore.UnspentOutputs(txmgrNs)
+// findEligibleOutputs returns the unspent, unlocked outputs of the given account with at least minconf
+// confirmations, which are the outputs listunspent lists for that account.
+func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32) ([]wtxmgr.Credit, error) {
+	owned, err := w.ownedUnspent(dbtx)
 	if err != nil {
 		return nil, err
 	}
-
-	// TODO: Eventually all of these filters (except perhaps output locking)
-	// should be handled by the call to UnspentOutputs (or similar).
-	// Because one of these filters requires matching the output script to
-	// the desired account, this change depends on making wtxmgr a waddrmgr
-	// dependency and requesting unspent outputs for a single account.
-	eligible := make([]wtxmgr.Credit, 0, len(unspent))
-	for i := range unspent {
-		output := &unspent[i]
-
-		// Only include this output if it meets the required number of
-		// confirmations. Coinbase transactions must have reached
-		// maturity before their outputs may be spent.
-		if !hasMinConfs(minconf, output.Height, bs.Height) {
-			continue
+	eligible := make([]wtxmgr.Credit, 0, len(owned))
+	for _, output := range owned {
+		if output.Account == account && output.Confs >= minconf && !w.LockedOutpoint(output.OutPoint) {
+			eligible = append(eligible, output.Credit)
 		}
-		if output.FromCoinBase {
-			target := int32(w.chainParams.CoinbaseMaturity)
-			if !hasMinConfs(target, output.Height, bs.Height) {
-				continue
-			}
-		}
-
-		// Locked unspent outputs are skipped.
-		if w.LockedOutpoint(output.OutPoint) {
-			continue
-		}
-
-		// Only include the output if it is associated with the passed
-		// account.
-		//
-		// TODO: Handle multisig outputs by determining if enough of the
-		// addresses are controlled.
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(
-			output.PkScript, w.chainParams)
-		if err != nil || len(addrs) != 1 {
-			continue
-		}
-		scopedMgr, addrAcct, err := w.Manager.AddrAccount(addrmgrNs, addrs[0])
-		if err != nil {
-			continue
-		}
-		if scopedMgr.Scope() != waddrmgr.KeyScopeBIP0086 {
-			continue
-		}
-		if addrAcct != account {
-			continue
-		}
-		eligible = append(eligible, *output)
 	}
 	return eligible, nil
 }
@@ -247,18 +167,11 @@ func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minco
 func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx, account uint32) (
 	walletdb.ReadWriteBucket, *txauthor.ChangeSource, error) {
 
-	// Determine the address type for change addresses of the given
-	// account.
-	addrType := waddrmgr.ScopeAddrMap[waddrmgr.KeyScopeBIP0086].InternalAddrType
-	if addrType != waddrmgr.TaprootPubKey {
-		return nil, nil, fmt.Errorf("unsupported address type: %v", addrType)
-	}
-
 	addrmgrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
 
 	newChangeScript := func() ([]byte, error) {
 		// Derive the change output script.
-		changeAddr, err := w.newChangeAddress(addrmgrNs, account, waddrmgr.KeyScopeBIP0086)
+		changeAddr, err := w.newChangeAddress(addrmgrNs, account)
 		if err != nil {
 			return nil, err
 		}

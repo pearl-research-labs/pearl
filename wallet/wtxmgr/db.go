@@ -84,6 +84,10 @@ var (
 	rootMinedBalance = []byte("bal")
 )
 
+// latestVersion is the version of the transaction store that createStore writes and that openStore requires. Every
+// release has written version 1, and older releases refuse any other version, so it is never raised.
+const latestVersion uint32 = 1
+
 // The root bucket's mined balance k/v pair records the total balance for all
 // unspent credits from mined transactions.  This includes immature outputs, and
 // outputs spent by mempool transactions, which must be considered when
@@ -1272,7 +1276,6 @@ func openStore(ns walletdb.ReadBucket) error {
 		return err
 	}
 
-	latestVersion := getLatestVersion()
 	if version < latestVersion {
 		str := fmt.Sprintf("a database upgrade is required to upgrade "+
 			"wtxmgr from recorded version %d to the latest version %d",
@@ -1300,7 +1303,7 @@ func createStore(ns walletdb.ReadWriteBucket) error {
 	}
 
 	// Write the latest store version.
-	if err := putVersion(ns, getLatestVersion()); err != nil {
+	if err := putVersion(ns, latestVersion); err != nil {
 		return err
 	}
 

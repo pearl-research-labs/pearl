@@ -3,13 +3,11 @@ package wallet
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 )
 
 type mockChainClient struct {
@@ -49,6 +47,10 @@ func (m *mockChainClient) GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader,
 	return m.getBlockHeader, nil
 }
 
+func (m *mockChainClient) GetBlockHeight(*chainhash.Hash) (int32, error) {
+	return 0, errors.New("not implemented")
+}
+
 func (m *mockChainClient) IsCurrent() bool {
 	return false
 }
@@ -56,14 +58,6 @@ func (m *mockChainClient) IsCurrent() bool {
 func (m *mockChainClient) FilterBlocks(*chain.FilterBlocksRequest) (
 	*chain.FilterBlocksResponse, error) {
 	return nil, nil
-}
-
-func (m *mockChainClient) BlockStamp() (*waddrmgr.BlockStamp, error) {
-	return &waddrmgr.BlockStamp{
-		Height:    500000,
-		Hash:      chainhash.Hash{},
-		Timestamp: time.Unix(1234, 0),
-	}, nil
 }
 
 func (m *mockChainClient) SendRawTransaction(*wire.MsgTx, bool) (
