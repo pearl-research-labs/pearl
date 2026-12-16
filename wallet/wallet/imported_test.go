@@ -200,6 +200,14 @@ func TestImportedKeyCredits(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	require.NoError(t, walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		_, watched, err := w.activeData(tx)
+		require.NoError(t, err)
+		require.Len(t, watched, 1)
+		require.Equal(t, defScript, watched[0].PkScript)
+		return nil
+	}))
+
 	// Every balance view counts the default coin only.
 	for _, minConf := range []int32{0, 1} {
 		total, err := w.CalculateBalance(minConf)

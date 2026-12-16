@@ -296,9 +296,8 @@ func (w *Wallet) SetChainSynced(synced bool) {
 	w.chainClientSyncMtx.Unlock()
 }
 
-// activeData returns the currently-active receiving addresses and all unspent
-// outputs.  This is primarely intended to provide the parameters for a
-// rescan request.
+// activeData watches credits only for supported addresses. Historical
+// credits for imported keys remain in the store for transaction history.
 func (w *Wallet) activeData(dbtx walletdb.ReadWriteTx) ([]btcutil.Address, []wtxmgr.Credit, error) {
 	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
 	txmgrNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
@@ -314,8 +313,23 @@ func (w *Wallet) activeData(dbtx walletdb.ReadWriteTx) ([]btcutil.Address, []wtx
 		return nil, nil, err
 	}
 
+	scripts := make(map[string]struct{}, len(addrs))
+	for _, addr := range addrs {
+		script, err := txscript.PayToAddrScript(addr)
+		if err != nil {
+			return nil, nil, err
+		}
+		scripts[string(script)] = struct{}{}
+	}
 	unspent, err := w.TxStore.OutputsToWatch(txmgrNs)
-	return addrs, unspent, err
+	if err != nil {
+		return nil, nil, err
+	}
+	unspent = slices.DeleteFunc(unspent, func(c wtxmgr.Credit) bool {
+		_, known := scripts[string(c.PkScript)]
+		return !known
+	})
+	return addrs, unspent, nil
 }
 
 // syncWithChain brings the wallet up to date with the current chain server
