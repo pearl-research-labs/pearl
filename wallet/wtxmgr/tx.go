@@ -750,6 +750,10 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 	// Iterate over mined unspent credits (bucketUnspent).
 	unspentBucket := ns.NestedReadBucket(bucketUnspent)
 	if unspentBucket != nil {
+		// The cursor groups outputs by transaction hash. Decode each transaction
+		// once, keeping only its most recent block record within this read.
+		var rec *TxRecord
+		var lastBlock Block
 		err := unspentBucket.ForEach(func(k, v []byte) error {
 			var op wire.OutPoint
 			err := readCanonicalOutPoint(k, &op)
@@ -764,22 +768,17 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 				}
 			}
 
-			// Fetch the transaction record to get PkScript and
-			// potentially other details.
 			var block Block
-			err = readUnspentBlock(v, &block)
-			if err != nil {
+			if err := readUnspentBlock(v, &block); err != nil {
 				return err
 			}
-
-			// TODO(jrick): reading the entire transaction should
-			// be avoidable. Creating the credit only requires the
-			// output amount and pkScript.
-			rec, err := fetchTxRecord(ns, &op.Hash, &block)
-			if err != nil {
-				// Wrap the error for context.
-				return fmt.Errorf("unable to retrieve tx %v "+
-					"for mined credit: %w", op.Hash, err)
+			if rec == nil || rec.Hash != op.Hash || lastBlock != block {
+				var err error
+				rec, err = fetchTxRecord(ns, &op.Hash, &block)
+				if err != nil {
+					return fmt.Errorf("unable to retrieve tx %v for mined credit: %w", op.Hash, err)
+				}
+				lastBlock = block
 			}
 
 			txOut := rec.MsgTx.TxOut[op.Index]
@@ -829,6 +828,7 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 	// Iterate over unmined credits (bucketUnminedCredits).
 	unminedCreditsBucket := ns.NestedReadBucket(bucketUnminedCredits)
 	if unminedCreditsBucket != nil {
+		var rec *TxRecord
 		err := unminedCreditsBucket.ForEach(func(k, v []byte) error {
 			var op wire.OutPoint
 			if err := readCanonicalOutPoint(k, &op); err != nil {
@@ -842,28 +842,16 @@ func (s *Store) fetchCredits(ns walletdb.ReadBucket, includeSpentByUnmined bool,
 				}
 			}
 
-			// Fetch the transaction record to get PkScript and
-			// potentially other details.
-			recVal := existsRawUnmined(ns, op.Hash[:])
-
-			// existsRawUnmined should always return a value for a
-			// key in bucketUnminedCredits, but check defensively.
-			if recVal == nil {
-				log.Warnf("Unmined credit %v points to "+
-					"non-existent unmined tx record %v", op,
-					op.Hash)
-
-				// Skip this credit as its tx record is missing.
-				return nil
-			}
-
-			var rec TxRecord
-			err := readRawTxRecord(&op.Hash, recVal, &rec)
-			if err != nil {
-				// Wrap the error for context.
-				return fmt.Errorf("unable to retrieve raw tx "+
-					"%v for unmined credit: %w", op.Hash,
-					err)
+			if rec == nil || rec.Hash != op.Hash {
+				raw := existsRawUnmined(ns, op.Hash[:])
+				if raw == nil {
+					log.Warnf("Unmined credit %v points to non-existent unmined tx record %v", op, op.Hash)
+					return nil
+				}
+				rec = new(TxRecord)
+				if err := readRawTxRecord(&op.Hash, raw, rec); err != nil {
+					return fmt.Errorf("unable to retrieve raw tx %v for unmined credit: %w", op.Hash, err)
+				}
 			}
 
 			txOut := rec.MsgTx.TxOut[op.Index]

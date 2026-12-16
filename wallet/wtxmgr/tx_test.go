@@ -19,6 +19,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
+	"github.com/stretchr/testify/require"
 )
 
 // Received transaction output for mainnet outpoint
@@ -2338,4 +2339,40 @@ func TestInsertMempoolTxAndConfirm(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBatchedCredits(t *testing.T) {
+	store, db, err := testStore(t)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	want := make(map[wire.OutPoint]int64)
+	require.NoError(t, walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(namespaceKey)
+		for i := range 4 {
+			var block *BlockMeta
+			if i < 2 {
+				block = &BlockMeta{Block: Block{Height: 1}, Time: time.Unix(1, 0)}
+			}
+			msg := spendOutput(&chainhash.Hash{byte(i)}, 0, 10+int64(i), 20+int64(i))
+			rec, err := NewTxRecordFromMsgTx(msg, time.Unix(1, 0))
+			require.NoError(t, err)
+			require.NoError(t, store.InsertTx(ns, rec, block))
+			for j, out := range msg.TxOut {
+				require.NoError(t, store.AddCredit(ns, rec, block, uint32(j), false))
+				want[wire.OutPoint{Hash: rec.Hash, Index: uint32(j)}] = out.Value
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, walletdb.View(db, func(tx walletdb.ReadTx) error {
+		credits, err := store.UnspentOutputs(tx.ReadBucket(namespaceKey))
+		require.NoError(t, err)
+		require.Len(t, credits, len(want))
+		for _, credit := range credits {
+			require.Equal(t, want[credit.OutPoint], int64(credit.Amount))
+			delete(want, credit.OutPoint)
+		}
+		return nil
+	}))
 }
