@@ -211,6 +211,10 @@ func TestHashJsonMarshal(t *testing.T) {
 		t.Errorf("Marshal json error:%v, hash:%v", err, hashBytes)
 	}
 
+	if want := `"` + hashStr + `"`; string(hashBytes) != want {
+		t.Fatalf("got %s, want %s", hashBytes, want)
+	}
+
 	var newHash Hash
 	err = json.Unmarshal(hashBytes, &newHash)
 	if err != nil {
@@ -228,5 +232,21 @@ func TestHashJsonMarshal(t *testing.T) {
 
 	if !hash.IsEqual(&newHash) {
 		t.Errorf("String: wrong hash string - got %v, want %v", newHash.String(), hashStr)
+	}
+}
+
+func BenchmarkHashString(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = mainNetGenesisHash.String()
+	}
+}
+
+func BenchmarkHashMarshalJSON(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := mainNetGenesisHash.MarshalJSON(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
