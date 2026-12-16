@@ -193,12 +193,7 @@ func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient ch
 }
 
 // isWalletOnlyMethod reports whether btcjson registers the method as one that only a wallet RPC server answers.
-// estimatefee is the exception: btcjson registers it that way, but the consensus RPC server answers it, so it is
-// forwarded like any other chain method.
 func isWalletOnlyMethod(method string) bool {
-	if method == "estimatefee" {
-		return false
-	}
 	flags, err := btcjson.MethodUsageFlags(method)
 	return err == nil && flags&btcjson.UFWalletOnly != 0
 }

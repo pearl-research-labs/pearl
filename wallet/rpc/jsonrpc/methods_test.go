@@ -150,7 +150,6 @@ func TestLazyApplyHandlerUnhandledMethod(t *testing.T) {
 		{name: "settxfee", method: "settxfee", walletOnly: true},
 		{name: "signrawtransaction", method: "signrawtransaction", walletOnly: true},
 		{name: "chain method", method: "getblockhash"},
-		// btcjson registers estimatefee as a wallet method, but pearld answers it.
 		{name: "fee estimate method", method: "estimatefee"},
 		{name: "unregistered method", method: "nosuchmethod"},
 	}
