@@ -39,6 +39,11 @@ func (w *Wallet) SendPayment(outputs []*wire.TxOut, account *uint32, minconf int
 	if err := w.requireReady(); err != nil {
 		return nil, "", err
 	}
+	// A legacy whole-wallet send cannot approve pending parents. Let
+	// confirmed coins from several accounts fund it when necessary.
+	if review == nil && account == nil && minconf == 0 {
+		minconf = 1
+	}
 	var client chain.Interface
 	var tx *wire.MsgTx
 	var addrs []btcutil.Address

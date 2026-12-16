@@ -197,9 +197,17 @@ func TestAllAccountsPrefersConfirmedFunds(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, quote.Ancestors)
 	require.Equal(t, []uint32{1}, inputAccounts(t, eligibleByAccount(t, w, 0), quote.Inputs))
-	// Legacy sends cannot approve pending ancestors.
-	_, _, err = w.SendPayment([]*wire.TxOut{out}, nil, 0, 1000, nil)
+	// Legacy sends cannot approve pending ancestors. Even when a single
+	// account has enough change, use confirmed coins from other accounts.
+	out.Value = 250_000_000
+	accounts := eligibleByAccount(t, w, 1)
+	payment, _, err := w.SendPayment([]*wire.TxOut{out}, nil, 0, 1000, nil)
 	require.NoError(t, err)
+	var inputs []wire.OutPoint
+	for _, in := range payment.TxIn {
+		inputs = append(inputs, in.PreviousOutPoint)
+	}
+	require.Equal(t, []uint32{1, 2}, inputAccounts(t, accounts, inputs))
 }
 
 // TestAllAccountsErrors checks that a payment from all accounts fails as a payment from one account does: with

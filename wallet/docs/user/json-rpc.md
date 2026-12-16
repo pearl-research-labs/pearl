@@ -82,7 +82,8 @@ using confirmed coins first. At `minconf=0` it then tries each account
 with eligible pending change. Only if no single account can pay does it
 combine coins across accounts, linking them on-chain. Max considers all
 eligible coins together. Whole-wallet change goes to account zero.
-Legacy sends cannot approve pending ancestors.
+Legacy sends cannot approve pending ancestors. With `sendmany` and `"*"`,
+Oyster considers only confirmed coins, even at `minconf=0`.
 
 Oyster no longer creates or renames accounts. `createnewaccount`,
 `renameaccount`, `getaccount` and `getaccountaddress` return
