@@ -9,6 +9,7 @@ from miner_utils.stratum import (
     METHOD_SET_DIFFICULTY,
     METHOD_SUBSCRIBE,
     AsyncStratumConnection,
+    AuthorizationError,
     JSONRPCError,
     authorize,
     bits_to_target,
@@ -114,7 +115,8 @@ class PoolStratumClient:
         # 2. mining.authorize
         try:
             await authorize(self._conn, self.stratum_user, self.authorize_password)
-        except (ConnectionError, JSONRPCError) as e:
+        # Only the pool's refusal: a dropped connection keeps its own error.
+        except (AuthorizationError, JSONRPCError) as e:
             # Only a Stratum proxy accepts a bare worker name; a pool needs a wallet to pay.
             if not self.mining_address:
                 raise ConnectionError(

@@ -22,4 +22,6 @@ class ProxyConfig(BaseSettings):
     max_invalid_submits: int = Field(default=50, ge=0)
     # 0 disables the /metrics endpoint.
     metrics_port: int = 8340
+    # Loopback by default: /metrics is unauthenticated and names every worker.
+    metrics_bind_host: str = "127.0.0.1"
     auth_timeout_seconds: float = Field(default=15, gt=0)

@@ -40,18 +40,26 @@ logger = get_logger(__name__)
 _NO_REPLY = object()
 
 
+def _safe_worker(name: str) -> str:
+    """A lone-surrogate label would break every later /metrics scrape."""
+    return name.encode("utf-8", "replace").decode()
+
+
 class StratumProxy:
     def __init__(self, cfg: ProxyConfig, pool: ProxyPoolConfig) -> None:
         self.cfg = cfg
         self.sessions: set[Session] = set()
-        # Pool session state; extranonce1 is empty until the pool first subscribes.
-        self.extranonce1 = ""
+        # Pool session state; extranonce1 is None until the pool first subscribes
+        # (an empty extranonce1 is valid).
+        self.extranonce1: str | None = None
         self.extranonce2_size = 0
         # The pool keeps one live job; shares for any other are stale.
         self.job_id: str | None = None
         self.notify_line: bytes | None = None
         self.difficulty_line: bytes | None = None
         self.difficulty = 0.0
+        # Kept as an int, not summed over sessions: the metrics thread reads it.
+        self.authorized_count = 0
         self.upstream = Upstream(
             pool,
             on_subscribed=self._on_pool_subscribed,
@@ -59,10 +67,6 @@ class StratumProxy:
             on_disconnect=self._on_pool_disconnect,
         )
         self._server: asyncio.Server | None = None
-
-    @property
-    def authorized_count(self) -> int:
-        return sum(s.authorized for s in self.sessions)
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(
@@ -83,7 +87,11 @@ class StratumProxy:
     # --- pool side ---
 
     async def _on_pool_subscribed(self, extranonce1: str, extranonce2_size: int) -> None:
-        changed = (extranonce1, extranonce2_size) != (self.extranonce1, self.extranonce2_size)
+        # The first pool session changes nothing gateways hold; later ones may.
+        changed = self.extranonce1 is not None and (extranonce1, extranonce2_size) != (
+            self.extranonce1,
+            self.extranonce2_size,
+        )
         self.extranonce1, self.extranonce2_size = extranonce1, extranonce2_size
         if changed:
             # Every job the fleet holds is now invalid: make it resubscribe.
@@ -130,6 +138,7 @@ class StratumProxy:
         finally:
             self.sessions.discard(session)
             if session.authorized:
+                self.authorized_count -= 1
                 metrics.WORKER_CONNECTED.labels(session.worker).dec()
             session.close()
 
@@ -176,7 +185,7 @@ class StratumProxy:
             self._reject_malformed(session, msg_id, f"unknown method {method}")
 
     def _handle_subscribe(self, session: Session, msg_id: Any) -> None:
-        if not self.extranonce1:
+        if self.extranonce1 is None:
             # No pool session yet; the gateway retries.
             session.reply(msg_id, error=ERR_UPSTREAM_NOT_READY)
             session.close()
@@ -195,9 +204,10 @@ class StratumProxy:
         if not session.authorized:
             # Keep the first identity so the per-worker gauge stays balanced.
             if params and isinstance(params[0], str) and params[0]:
-                session.worker = params[0]
+                session.worker = _safe_worker(params[0])
             metrics.WORKER_CONNECTED.labels(session.worker).inc()
             session.authorized = True
+            self.authorized_count += 1
         session.reply(msg_id, True)
         logger.info(f"Gateway {session.peer} authorized as {session.worker}")
         # Difficulty before the job, or the gateway falls back to network difficulty.
@@ -223,8 +233,10 @@ class StratumProxy:
             self._reject_malformed(session, msg_id, "malformed submit params")
             return
 
-        # Per-share series use the worker name on the submit itself.
-        worker, job_id, extranonce2, ntime, zkcert = params
+        # Label by the authorized identity: a submit's own worker field is
+        # unchecked and would let one gateway mint unbounded metric series.
+        worker = session.worker
+        _, job_id, extranonce2, ntime, zkcert = params
         metrics.WORKER_LAST_SHARE.labels(worker).set_to_current_time()
         if job_id != self.job_id:
             # Racing a job change is normal: answer locally, no quarantine strike.

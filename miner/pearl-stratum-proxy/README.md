@@ -42,7 +42,8 @@ Or with Docker, from the repository root:
 docker build -f miner/pearl-stratum-proxy/Dockerfile -t pearl-stratum-proxy .
 docker run -p 3333:3333 -p 8340:8340 \
   -e POOL_STRATUM_URL="stratum+ssl://pool.example.com:3443" \
-  -e POOL_MINING_ADDRESS="prl1p..." -e POOL_WORKER="proxy-01" pearl-stratum-proxy
+  -e POOL_MINING_ADDRESS="prl1p..." -e POOL_WORKER="proxy-01" \
+  -e PROXY_METRICS_BIND_HOST=0.0.0.0 pearl-stratum-proxy
 ```
 
 Then point each gateway at it, in plaintext, with its own worker name (the
@@ -73,9 +74,10 @@ The gateway side uses `PROXY_*`:
 
 | Variable | Default | Description |
 |---|---|---|
-| `PROXY_BIND_HOST` | `0.0.0.0` | Listen address for gateways (and metrics). |
+| `PROXY_BIND_HOST` | `0.0.0.0` | Listen address for gateways. |
 | `PROXY_BIND_PORT` | `3333` | Listen port for gateways. Plaintext: keep it on the fleet's private network. |
 | `PROXY_PASSWORD` | | When set, gateways must use it as `POOL_PASSWORD` (their `d=N` part is ignored). |
 | `PROXY_MAX_INVALID_SUBMITS` | `50` | Drop a gateway after this many malformed messages. `0` disables. |
 | `PROXY_AUTH_TIMEOUT_SECONDS` | `15` | Drop a connection that has not authorized in time. |
 | `PROXY_METRICS_PORT` | `8340` | Prometheus `/metrics` port (`pearl_stratum_proxy_*`, per worker). `0` disables. |
+| `PROXY_METRICS_BIND_HOST` | `127.0.0.1` | Listen address for `/metrics`. It is unauthenticated: widen it only on a trusted network. |
