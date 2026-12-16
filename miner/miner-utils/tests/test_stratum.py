@@ -1,4 +1,4 @@
-"""Tests for the pool-mode Stratum transport (comm/stratum.py): URL dialect,
+"""Tests for the pool-mode Stratum transport (miner_utils.stratum): URL dialect,
 extranonce2 size validation, the JSON-RPC multiplexer, and the connection
 lifecycle over real sockets."""
 
@@ -6,7 +6,7 @@ import asyncio
 import json
 
 import pytest
-from pearl_gateway.comm.stratum import (
+from miner_utils.stratum import (
     AsyncJSONRPCClient,
     AsyncStratumConnection,
     JSONRPCError,
@@ -14,6 +14,8 @@ from pearl_gateway.comm.stratum import (
     stratum_host,
     stratum_port,
     stratum_uses_tls,
+    strip_difficulty,
+    with_difficulty,
 )
 
 
@@ -393,3 +395,12 @@ class TestAsyncStratumConnection:
         finally:
             await conn.stop()
             await server.stop()
+
+
+@pytest.mark.parametrize(
+    ("password", "difficulty", "expected"),
+    [("x", None, "x"), ("x", 128, "x;d=128"), ("", 128, "d=128")],
+)
+def test_with_difficulty_round_trips(password, difficulty, expected):
+    assert with_difficulty(password, difficulty) == expected
+    assert strip_difficulty(expected) == password

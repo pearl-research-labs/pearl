@@ -18,6 +18,7 @@ jobs:
     outputs:
       pearl_gateway: ${{ steps.filter.outputs.common == 'true' || steps.filter.outputs.pearl_gateway_src == 'true' }}
       miner_base: ${{ steps.filter.outputs.common == 'true' || steps.filter.outputs.pearl_gateway_src == 'true' || steps.filter.outputs.miner_base_src == 'true' }}
+      pearl_stratum_proxy: ${{ steps.filter.outputs.common == 'true' || steps.filter.outputs.pearl_stratum_proxy_src == 'true' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -39,6 +40,8 @@ jobs:
               - 'miner/pearl-gateway/**'
             miner_base_src:
               - 'miner/miner-base/**'
+            pearl_stratum_proxy_src:
+              - 'miner/pearl-stratum-proxy/**'
 
   formatting:
     name: Formatting
@@ -89,6 +92,22 @@ jobs:
       - name: Test with pytest
         run: uv run pytest -n auto -m "not integration and not performance and not slow" miner/pearl-gateway
 
+  pearl_stratum_proxy:
+    name: Pearl Stratum Proxy
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.pearl_stratum_proxy == 'true' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - name: Install dependencies
+        run: uv sync --package pearl-stratum-proxy --no-editable
+      # --noconftest: miner/conftest.py needs torch and pearl_mining, which this package does not.
+      - name: Test with pytest
+        run: uv run pytest --noconftest miner/pearl-stratum-proxy miner/miner-utils
+
   miner_base:
     name: Miner Base
     runs-on: ubuntu-latest
@@ -108,7 +127,7 @@ jobs:
   ci_status:
     name: Miner CI Status
     runs-on: ubuntu-latest
-    needs: [formatting, pearl_gateway, miner_base]
+    needs: [formatting, pearl_gateway, pearl_stratum_proxy, miner_base]
     if: always()
     steps:
       - run: |

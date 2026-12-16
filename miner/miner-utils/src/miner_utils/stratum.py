@@ -1,4 +1,4 @@
-"""Stratum v1 client transport for the gateway's pool mode.
+"""Stratum v1 client side shared by pearl-gateway (pool mode) and pearl-stratum-proxy.
 
 - URL dialect: stratum+ssl:// and stratum+tls:// mean TLS, stratum+tcp:// and
   stratum:// mean plaintext; the port defaults to 3333.
@@ -16,11 +16,36 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlsplit
 
-from miner_utils import get_logger
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from miner_utils.logging_config import get_logger
 
 logger = get_logger(__name__)
 
 DEFAULT_STRATUM_PORT = 3333
+
+METHOD_SUBSCRIBE = "mining.subscribe"
+METHOD_AUTHORIZE = "mining.authorize"
+METHOD_SUBMIT = "mining.submit"
+METHOD_NOTIFY = "mining.notify"
+METHOD_SET_DIFFICULTY = "mining.set_difficulty"
+
+# Pearl pools read a start share difficulty from the authorize password as a
+# ";"-separated "d=N" part.
+_DIFFICULTY_PREFIX = "d="
+
+
+def with_difficulty(password: str, difficulty: int | None) -> str:
+    """Append ``d=N`` to a Stratum password; unchanged when difficulty is None."""
+    if difficulty is None:
+        return password
+    return ";".join(p for p in (password, f"{_DIFFICULTY_PREFIX}{difficulty}") if p)
+
+
+def strip_difficulty(password: str) -> str:
+    """The password without its ``d=N`` part."""
+    return ";".join(p for p in password.split(";") if not p.startswith(_DIFFICULTY_PREFIX))
 
 
 def stratum_host(url: str) -> str | None:
@@ -34,6 +59,70 @@ def stratum_port(url: str) -> int:
 
 def stratum_uses_tls(url: str) -> bool:
     return urlsplit(url).scheme.endswith(("ssl", "tls"))
+
+
+def bits_to_target(bits: int) -> int:
+    """Decode compact nbits: target = mantissa * 2**(8*(exponent-3))."""
+    exponent = (bits >> 24) & 0xFF
+    mantissa = bits & 0xFFFFFF
+    if exponent < 3:
+        return mantissa >> (8 * (3 - exponent))
+    return mantissa * (1 << (8 * (exponent - 3)))
+
+
+class PoolConfig(BaseSettings):
+    """Pool Stratum connection configuration (pool mode).
+
+    Setting POOL_STRATUM_URL switches the gateway from solo to pool mode.
+
+    Environment variables override defaults:
+    - POOL_STRATUM_URL (e.g. stratum+ssl://host:3443)
+    - POOL_MINING_ADDRESS (the address the pool pays; the gateway falls back to PEARLD_MINING_ADDRESS)
+    - POOL_WORKER (required)
+    - POOL_PASSWORD
+    - POOL_RECONNECT_DELAY_SECONDS
+    - POOL_MAX_RECONNECT_DELAY_SECONDS
+    - POOL_DIFFICULTY
+    """
+
+    model_config = SettingsConfigDict(env_prefix="POOL_")
+
+    stratum_url: str
+    mining_address: str | None = None
+    # Names this rig on the pool and in proxy metrics; no default, so rigs never collide.
+    worker: str
+    password: str = "x"
+    reconnect_delay_seconds: int = Field(default=1, gt=0)
+    max_reconnect_delay_seconds: int = Field(default=60, gt=0)
+    # Start share difficulty, a whole number in the pool's unit, sent as d=N in the password.
+    difficulty: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def validate_stratum_url(self) -> "PoolConfig":
+        if stratum_host(self.stratum_url) is None:
+            raise ValueError("POOL_STRATUM_URL must include a host, e.g. stratum+ssl://host:3333")
+        if self.max_reconnect_delay_seconds < self.reconnect_delay_seconds:
+            raise ValueError(
+                "POOL_MAX_RECONNECT_DELAY_SECONDS must be >= POOL_RECONNECT_DELAY_SECONDS"
+            )
+        return self
+
+    @property
+    def authorize_password(self) -> str:
+        """POOL_PASSWORD, with POOL_DIFFICULTY appended as ``d=N``."""
+        return with_difficulty(self.password, self.difficulty)
+
+    @property
+    def stratum_host(self) -> str:
+        return stratum_host(self.stratum_url)  # type: ignore[return-value]
+
+    @property
+    def stratum_port(self) -> int:
+        return stratum_port(self.stratum_url)
+
+    @property
+    def stratum_tls(self) -> bool:
+        return stratum_uses_tls(self.stratum_url)
 
 
 # The extranonce lives in the coinbase scriptSig (≤100 bytes alongside the
@@ -57,6 +146,13 @@ def parse_extranonce2_size(value: Any) -> int:
         )
         return 0
     return value
+
+
+def parse_subscribe_result(result: Any) -> tuple[bytes, int]:
+    """[[subscriptions...], extranonce1, extranonce2_size?] -> (extranonce1, extranonce2_size)."""
+    extranonce1 = bytes.fromhex(result[1])
+    size = parse_extranonce2_size(result[2]) if len(result) > 2 and result[2] is not None else 0
+    return extranonce1, size
 
 
 def build_request(request_id: int, method: str, params: Any) -> dict[str, Any]:
@@ -330,3 +426,45 @@ class AsyncStratumConnection:
             # A bad message would otherwise drop the connection, and the pool
             # replays it on every reconnect: log it and keep reading.
             logger.exception(f"Ignoring pool notification that failed to handle: {line!r}")
+
+
+class AuthorizationError(ConnectionError):
+    """The pool answered mining.authorize with something other than true."""
+
+
+async def authorize(conn: AsyncStratumConnection, user: str, password: str) -> None:
+    """mining.authorize; raises unless the pool answers true."""
+    result = await conn.call(METHOD_AUTHORIZE, [user, password])
+    if result is not True:
+        raise AuthorizationError(f"Pool authorization failed: {result}")
+    logger.info(f"Authorized as {user}")
+
+
+async def submit_share(
+    conn: AsyncStratumConnection,
+    user: str,
+    job_id: str,
+    ntime_hex: str,
+    zkcert_hex: str,
+    extranonce2_hex: str | None = None,
+) -> bool:
+    """mining.submit [user, job_id, extranonce2?, ntime, zkcert]; extranonce2 only
+    when the pool advertised one. True only if the pool accepts the share."""
+    params = [user, job_id]
+    if extranonce2_hex is not None:
+        params.append(extranonce2_hex)
+    params += [ntime_hex, zkcert_hex]
+    try:
+        return await conn.call(METHOD_SUBMIT, params) is True
+    except JSONRPCError as e:
+        logger.warning(f"Pool rejected share: {e}")
+        return False
+    except (TimeoutError, ConnectionError, OSError):
+        # A pool that stops answering without closing the socket would otherwise
+        # keep us on a dead session; drop it so the connection loop reconnects.
+        logger.warning("Pool did not answer mining.submit; reconnecting")
+        conn.disconnect()
+        return False
+    except Exception:
+        logger.exception("Error submitting proof to pool")
+        return False

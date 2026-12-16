@@ -4,8 +4,8 @@ from typing import Annotated, Any, ClassVar
 
 import torch
 from bitcoinutils.transactions import Transaction
+from miner_utils.stratum import bits_to_target
 from pearl_gateway.blockchain_utils.blockchain_utils import (
-    bits_to_target,
     calculate_merkle_root,
     create_coinbase_transaction,
     double_sha256,

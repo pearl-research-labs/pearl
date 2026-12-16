@@ -324,7 +324,7 @@ class TestBitsToTarget:
         ("bits", "target"), [(0x02FFFFFF, 0xFFFF), (0x01FFFFFF, 0xFF), (0x00123456, 0)]
     )
     def test_bits_to_target_small_exponent(self, bits, target):
-        from pearl_gateway.blockchain_utils.blockchain_utils import bits_to_target
+        from miner_utils.stratum import bits_to_target
 
         assert bits_to_target(bits) == target
 

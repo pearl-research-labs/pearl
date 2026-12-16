@@ -23,6 +23,7 @@ override-dependencies = [
 miner-utils = {workspace = true}
 miner-base = {workspace = true}
 pearl-gateway = {workspace = true}
+pearl-stratum-proxy = {workspace = true}
 py-pearl-mining = {workspace = true}
 vllm-miner = {workspace = true}
 pearl-gemm-build-utils = {workspace = true}
@@ -62,6 +63,7 @@ members = [
   "miner/miner-utils",
   "miner/miner-base",
   "miner/pearl-gateway",
+  "miner/pearl-stratum-proxy",
   "py-pearl-mining",
   "miner/vllm-miner",
   "miner/pearl-gemm-build-utils",
