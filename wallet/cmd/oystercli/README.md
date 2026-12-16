@@ -90,8 +90,9 @@ When no daemon is reachable, oystercli provisions and manages one for you:
   (the desktop wallet's mechanism), with a seed backup ceremony for new
   wallets. Restores recover funds by rescanning from the wallet birthday you
   enter, or from the chain's genesis when you leave it empty. Include the
-  default account in the restore count. The seed recovers accounts by index,
-  so additional accounts get new names.
+  default account in the restore count, and enter a higher number if unsure:
+  unused accounts stay empty. The seed recovers accounts by index, so
+  additional accounts get new names.
 - **Start oyster now** — spawns the daemon detached (it keeps running after
   oystercli exits; the PID and log path are printed), waits for its RPC, and
   connects.

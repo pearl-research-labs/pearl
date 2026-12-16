@@ -70,7 +70,7 @@ func createWallet(cfg *config) error {
 
 	count := uint32(1)
 	if restored {
-		fmt.Print("Accounts to recover, including default [1] — ")
+		fmt.Print("Accounts to recover, including default; if unsure enter a higher number [1] — ")
 		line, err := reader.ReadString('\n')
 		if err != nil && err != io.EOF {
 			return err

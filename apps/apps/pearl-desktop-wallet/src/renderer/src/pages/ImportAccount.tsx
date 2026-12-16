@@ -228,8 +228,8 @@ export default function ImportAccount() {
                   onChange={event => setAccountCount(event.target.value)}
                 />
                 <p className="mt-1 text-xs text-gray-600">
-                  Include the default account. Additional accounts are named account-1, account-2 and so on. Use
-                  oystercli to manage them.
+                  Include the default account. Most wallets have one. If you created more with an older release and
+                  are not sure how many, enter a higher number: unused accounts stay empty.
                 </p>
               </div>
 

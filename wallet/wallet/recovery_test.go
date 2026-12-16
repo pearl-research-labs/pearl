@@ -161,6 +161,14 @@ func TestRestoreFindsEveryAccount(t *testing.T) {
 			{AccountNumber: 1, AccountName: "account-1", AccountBalance: amounts[1]},
 			{AccountNumber: 2, AccountName: "account-2", AccountBalance: amounts[2]},
 		}},
+		// A count above the number of used accounts finds the same funds and leaves the extra accounts empty.
+		{"more accounts than used", 5, []AccountBalanceResult{
+			{AccountNumber: 0, AccountName: "default", AccountBalance: amounts[0]},
+			{AccountNumber: 1, AccountName: "account-1", AccountBalance: amounts[1]},
+			{AccountNumber: 2, AccountName: "account-2", AccountBalance: amounts[2]},
+			{AccountNumber: 3, AccountName: "account-3"},
+			{AccountNumber: 4, AccountName: "account-4"},
+		}},
 		{"default account only", 1, []AccountBalanceResult{
 			{AccountNumber: 0, AccountName: "default", AccountBalance: amounts[0]},
 		}},

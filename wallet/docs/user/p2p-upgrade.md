@@ -141,7 +141,10 @@ sum history must count the fee only once. Only the first send row carries it.
 When restoring from seed, include the default account in the account count.
 For example, a count of three scans `default`, `account-1` and `account-2`
 from the beginning. A new wallet has one account. If you created more
-accounts with an older release, count all of them.
+accounts with an older release, count all of them. A restore cannot search
+for accounts: with too low a count it misses the funds of the accounts
+above it. If you are unsure, use a higher number. Accounts that were never
+used stay empty. To find missed funds, restore again with a higher count.
 Desktop shows the balance of all accounts and pays from all of them,
 preferring the coins of one account. It receives to the default account.
 Use oystercli to see or rename individual accounts. For historical

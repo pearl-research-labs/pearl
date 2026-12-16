@@ -78,9 +78,10 @@ wallet, compare a known receive address and the balance after syncing.
 - With `--createfromfile`, omit `Seed` to generate a new wallet. An empty
   or null seed now fails so an incomplete restore cannot generate new keys.
 - Set `AccountCount` in `--createfromfile` or enter the account count when
-  restoring. Include the default account. The default count is one. Additional
-  accounts are recreated as `account-1`, `account-2` and so on before the first
-  scan. A seed cannot recover account names or unpublished transactions.
+  restoring. Include the default account. The default count is one. If unsure,
+  use a higher number: a restore cannot search for accounts, and unused ones
+  stay empty. Additional accounts are recreated as `account-1`, `account-2`
+  and so on before the first scan. A seed cannot recover account names or unpublished transactions.
   Oyster scans from genesis unless you supply `Bday` in `--createfromfile`.
   Set it no later than the first use of the wallet. Discovery checks 250
   unused addresses ahead on each branch of each account. For an incomplete
