@@ -50,7 +50,7 @@ func runMenu(c *client) error {
 					huh.NewOption("Send                pay to an address", actSend),
 					huh.NewOption("Receive             get a fresh address", actReceive),
 					huh.NewOption("Transactions        browse history", actTransactions),
-					huh.NewOption("Accounts            manage wallet accounts", actAccounts),
+					huh.NewOption("Accounts            accounts and their addresses", actAccounts),
 					huh.NewOption("Coins               UTXOs and coin control", actCoins),
 					huh.NewOption("Security            lock, keys, and passphrases", actSecurity),
 					huh.NewOption("Node & sync         daemon and chain status", actNodeStatus),
