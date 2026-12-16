@@ -480,8 +480,7 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 			// twice. Detach the record such a store holds at this height, and skip an entry that has none left.
 			recBlock := b.Block
 			recVal := existsRawTxRecord(ns, keyTxRecord(txHash, &recBlock))
-			displaced := recVal == nil
-			if displaced {
+			if recVal == nil {
 				recBlock, recVal = txRecordAtHeight(ns, txHash, b.Height)
 				if recVal == nil {
 					continue
@@ -538,7 +537,7 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 
 			// A transaction listed twice has become unmined with its first record: it and its inputs are
 			// recorded as unmined once.
-			alreadyUnmined := displaced && existsRawUnmined(ns, txHash[:]) != nil
+			alreadyUnmined := existsRawUnmined(ns, txHash[:]) != nil
 			if !alreadyUnmined {
 				err = putRawUnmined(ns, txHash[:], recVal)
 				if err != nil {
@@ -605,7 +604,7 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 			// mined balance is decremented.
 			//
 			// TODO: use a credit iterator
-			for i, output := range rec.MsgTx.TxOut {
+			for i := range rec.MsgTx.TxOut {
 				k, v := existsCredit(ns, &rec.Hash, uint32(i),
 					&recBlock)
 				if v == nil {
@@ -628,18 +627,13 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 					return err
 				}
 
-				switch {
-				case existsRawUnspent(ns, outPointKey) != nil:
-					minedBalance -= btcutil.Amount(output.Value)
-					err = deleteRawUnspent(ns, outPointKey)
-					if err != nil {
+				// A missed disconnect can leave a credit at two heights.
+				// Each counted toward the balance, but they share an outpoint.
+				if !cred.Spent {
+					minedBalance -= cred.Amount
+					if err := deleteRawUnspent(ns, outPointKey); err != nil {
 						return err
 					}
-
-				// The balance counted an unspent output once for each block it was recorded under, and the
-				// record under the block of the block record has already taken its unspent entry.
-				case displaced && !cred.Spent:
-					minedBalance -= btcutil.Amount(output.Value)
 				}
 			}
 		}

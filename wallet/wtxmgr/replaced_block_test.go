@@ -165,6 +165,23 @@ func TestRollbackDetachesDisplacedRecords(t *testing.T) {
 	}
 }
 
+func TestRollbackTransactionMinedAtTwoHeights(t *testing.T) {
+	funding, payment, _, _ := replacementTxs(t)
+	first, old, replacement := makeBlockMeta(100), makeBlockMeta(101), makeBlockMeta(102)
+	s := newScanTestStore(t)
+	s.insertAt(t, &first, funding)
+	s.insertAt(t, &old, payment)
+	s.insertAt(t, &replacement, payment)
+	rollback(t, s, old.Height)
+	s.view(t, func(ns walletdb.ReadBucket) {
+		key := canonicalOutPoint(&funding.Hash, 0)
+		require.Equal(t, []chainhash.Hash{payment.Hash}, fetchUnminedInputSpendTxHashes(ns, key))
+		requireStoredBalance(t, ns)
+	})
+	s.insertAt(t, &replacement, payment)
+	s.view(t, func(ns walletdb.ReadBucket) { requireStoredBalance(t, ns) })
+}
+
 func TestRollbackDuplicateReward(t *testing.T) {
 	original := makeBlockMeta(100)
 	replacement := replacementOf(&original)
