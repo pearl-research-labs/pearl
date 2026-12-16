@@ -42,11 +42,26 @@ where
     F: RichField + Extendable<D>,
     C: GenericConfig<D, F = F>,
 {
+    // One SIMD lane group per hasher call (AVX2: 4, AVX-512: 8 rows); other builds hash one row at a time.
+    let lanes = <F as Packable>::Packing::WIDTH;
     let height = rows.values.len() / rows.width;
     let bits = log2_strict(height);
-    (0..height)
+    let leaf_rows = (0..height)
         .into_par_iter()
-        .map(|index| C::Hasher::hash_no_pad(rows.row(reverse_bits(index, bits))).to_vec())
+        .map(|index| rows.row(reverse_bits(index, bits)));
+    if lanes == 1 {
+        let digests = leaf_rows.map(|row| C::Hasher::hash_no_pad(row).to_vec());
+        return digests.collect();
+    }
+    let rows_in_leaf_order: Vec<_> = leaf_rows.collect();
+    rows_in_leaf_order
+        // Split rows into groups of `lanes` rows each, e.g. lanes = 4: [[r1, r2, r3, r4], [r5, r6, r7, r8], ...].
+        .par_chunks(lanes)
+        // For each such group [r1, r2, r3, r4], do a batch hash, then "ungroup" into one result:
+        // [H(r1), H(r2), H(r3), H(r4), H(r5), ...].
+        .flat_map_iter(|group| C::Hasher::hash_no_pad_batch(group))
+        // Turn each H(r_i) into the expected Vec<F> representation.
+        .map(|digest| digest.to_vec())
         .collect()
 }
 
