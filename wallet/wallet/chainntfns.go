@@ -24,7 +24,7 @@ const (
 	birthdayBlockDelta = 2 * time.Hour
 )
 
-var errDiscoverAddress = errors.New("live block pays a previously unissued address")
+var errDiscoverAddress = errors.New("live block matches the recovery window")
 
 func (w *Wallet) handleChainNotifications() {
 	defer w.wg.Done()
@@ -184,16 +184,18 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
 
 	var owned []btcutil.Address
 	for i, output := range rec.MsgTx.TxOut {
+		// An address issued after the live filter was installed is already
+		// ours, but the filter still needs to advance past it.
+		if block != nil && watched == nil {
+			if _, match := w.liveLookahead[string(output.PkScript)]; match {
+				return nil, errDiscoverAddress
+			}
+		}
 		ma, err := w.scriptOwner(addrNs, output.PkScript)
 		if err != nil {
 			return nil, err
 		}
 		if ma == nil {
-			if block != nil && watched == nil {
-				if _, match := w.liveLookahead[string(output.PkScript)]; match {
-					return nil, errDiscoverAddress
-				}
-			}
 			continue
 		}
 		// If concurrent issuance made another output ours, restart

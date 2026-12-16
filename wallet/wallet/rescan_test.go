@@ -496,16 +496,24 @@ func (c *liveRecoveryClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chai
 	return nil, nil
 }
 
-// A restored wallet knows about a paid address at index 0. Indices 1 and 2
-// were issued before the restore but have not received a payment yet.
 func TestLiveRecoveryWindow(t *testing.T) {
+	t.Run("restored", func(t *testing.T) { testLiveRecoveryWindow(t, false) })
+	t.Run("issued after sync", func(t *testing.T) { testLiveRecoveryWindow(t, true) })
+}
+
+func testLiveRecoveryWindow(t *testing.T, issue bool) {
 	w := newRescanTestWallet(t)
+	// Index zero is stored. Exercise both ends of the live window.
 	w.recoveryWindow = 2
+	index := w.recoveryWindow
+	if issue {
+		index = 1
+	}
 	w.Lock()
 	var first, next btcutil.Address
 	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		for i, to := range map[uint32]*btcutil.Address{2: &first, 4: &next} {
+		for i, to := range map[uint32]*btcutil.Address{index: &first, index + w.recoveryWindow: &next} {
 			addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(ns, waddrmgr.DerivationPath{Index: i})
 			if err != nil {
 				return err
@@ -528,6 +536,11 @@ func TestLiveRecoveryWindow(t *testing.T) {
 	require.NotContains(t, encodeAddrs(initial.addrs), next.EncodeAddress())
 	_, err := w.AddressInfo(first)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound))
+	if issue {
+		fresh, err := w.NewAddress(0)
+		require.NoError(t, err)
+		require.Equal(t, first.EncodeAddress(), fresh.EncodeAddress())
+	}
 	// Only the first payment matched the old filter. Discovery must fetch
 	// the whole block and find the second one before committing the tip.
 	c.tip++
@@ -547,6 +560,14 @@ func TestLiveRecoveryWindow(t *testing.T) {
 		require.Contains(t, updated.outpoints, op)
 		require.True(t, hasStoredCredit(t, w.Wallet, op))
 	}
+	if issue {
+		reopened := reopenSnapshot(t, w.Wallet)
+		for _, tx := range c.block.Transactions {
+			require.True(t, hasStoredCredit(t, reopened, wire.OutPoint{Hash: tx.TxHash()}))
+		}
+		return
+	}
+
 	// Detach the discovery block. The wallet retains the derived addresses,
 	// so reattaching the block can use the ordinary live credit path.
 	c.tip--
