@@ -164,3 +164,43 @@ func TestRollbackDetachesDisplacedRecords(t *testing.T) {
 		})
 	}
 }
+
+func TestRollbackDuplicateReward(t *testing.T) {
+	original := makeBlockMeta(100)
+	replacement := replacementOf(&original)
+	for _, tc := range []struct {
+		name string
+		kept *BlockMeta
+	}{
+		{"original wins", &original},
+		{"replacement wins", replacement},
+		{"neither replayed", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newScanTestStore(t)
+			reward := creditAll(t, newCoinBase(50e8))
+			spend := creditAll(t, spendOutput(&reward.Hash, 0, 40e8))
+			s.insertAt(t, &original, reward)
+			s.insertUnderRecordedBlock(t, replacement, reward)
+			s.insertAt(t, nil, spend)
+
+			var replay map[int32]chainhash.Hash
+			if tc.kept != nil {
+				replay = map[int32]chainhash.Hash{original.Height: tc.kept.Hash}
+			}
+			s.update(t, func(ns walletdb.ReadWriteBucket) {
+				require.NoError(t, s.store.RollbackForRescan(ns, original.Height, replay))
+				balance, err := fetchMinedBalance(ns)
+				require.NoError(t, err)
+				require.Zero(t, balance)
+			})
+			if tc.kept == nil {
+				s.checkFunds(t, nil)
+				return
+			}
+
+			s.insertAt(t, tc.kept, reward)
+			s.checkFunds(t, []wire.OutPoint{spend.out(0)}, spend.Hash)
+		})
+	}
+}

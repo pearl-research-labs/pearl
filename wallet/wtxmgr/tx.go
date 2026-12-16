@@ -455,8 +455,9 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 		return err
 	}
 
-	// Prune spenders only for coinbase credits that actually left the chain.
-	var coinBaseCredits []wire.OutPoint
+	// A legacy store may list the same reward under two competing blocks.
+	// Its spenders survive if either copy will be replayed.
+	replayedRewards := make(map[wire.OutPoint]bool)
 	var heightsToRemove []int32
 
 	it := makeReadReverseBlockIterator(ns)
@@ -503,7 +504,7 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 			// and the mined balance decremented.
 			if blockchain.IsCoinBaseTx(&rec.MsgTx) {
 				op := wire.OutPoint{Hash: rec.Hash}
-				for i, output := range rec.MsgTx.TxOut {
+				for i := range rec.MsgTx.TxOut {
 					k, v := existsCredit(ns, &rec.Hash,
 						uint32(i), &recBlock)
 					if v == nil {
@@ -511,15 +512,18 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 					}
 					op.Index = uint32(i)
 
-					if hash, ok := replay[recBlock.Height]; !ok || hash != recBlock.Hash {
-						coinBaseCredits = append(coinBaseCredits, op)
-					}
+					hash, ok := replay[recBlock.Height]
+					replayedRewards[op] = replayedRewards[op] || (ok && hash == recBlock.Hash)
 
-					unspentKey, credKey := existsUnspent(ns, &op)
-					if credKey != nil {
-						minedBalance -= btcutil.Amount(output.Value)
-						err = deleteRawUnspent(ns, unspentKey)
-						if err != nil {
+					// The balance counts each credit, but sibling records share
+					// a single unspent entry keyed only by outpoint.
+					credit, err := readRawCreditValue(v)
+					if err != nil {
+						return err
+					}
+					if !credit.Spent {
+						minedBalance -= credit.Amount
+						if err := deleteRawUnspent(ns, canonicalOutPoint(&op.Hash, op.Index)); err != nil {
 							return err
 						}
 					}
@@ -653,7 +657,10 @@ func (s *Store) RollbackForRescan(ns walletdb.ReadWriteBucket, height int32, rep
 		}
 	}
 
-	for _, op := range coinBaseCredits {
+	for op, replayed := range replayedRewards {
+		if replayed {
+			continue
+		}
 		opKey := canonicalOutPoint(&op.Hash, op.Index)
 		err = s.removeUnminedSpenders(ns, opKey, op.Hash, "Transaction %v spends a removed coinbase "+
 			"output -- removing as well")
