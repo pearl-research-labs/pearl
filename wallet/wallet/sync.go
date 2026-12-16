@@ -47,12 +47,15 @@ func (scan *recoveryScan) activeData(w *Wallet, dbtx walletdb.ReadTx) ([]btcutil
 			}
 			scan.request.Scripts[string(script)] = struct{}{}
 			addrs = append(addrs, ma.Address())
-			if scan.unused != nil && !ma.Used(ns) {
+			if scan.paths != nil && !ma.Used(ns) {
 				branch := waddrmgr.ExternalBranch
 				if ma.Internal() {
 					branch = waddrmgr.InternalBranch
 				}
-				scan.unused[string(script)] = branches[branch]
+				_, path := ma.DerivationInfo()
+				b := branches[branch]
+				b.checkHistory = true
+				scan.paths[string(script)] = recoveryPath{b, path.Index}
 			}
 			return nil
 		})

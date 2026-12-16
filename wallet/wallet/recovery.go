@@ -25,6 +25,7 @@ type recoveryBranch struct {
 	next            uint32   // first index beyond the highest known or discovered address
 	horizon         uint32   // next derivation attempt
 	lookahead       []uint32 // valid indices at or above next
+	checkHistory    bool     // issuance may have moved the window since the last scan
 }
 
 type recoveryPath struct {
@@ -35,7 +36,6 @@ type recoveryPath struct {
 type recoveryScan struct {
 	branches []*recoveryBranch
 	paths    map[string]recoveryPath
-	unused   map[string]*recoveryBranch // issued but never paid, including before a restart
 	request  chain.FilterBlocksRequest
 	added    map[string]struct{} // scripts newly exposed by this batch
 
@@ -47,8 +47,7 @@ type recoveryScan struct {
 
 func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 	scan := &recoveryScan{
-		paths:  make(map[string]recoveryPath),
-		unused: make(map[string]*recoveryBranch),
+		paths: make(map[string]recoveryPath),
 	}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		_, err := scan.activeData(w, tx)
@@ -110,23 +109,25 @@ func (scan *recoveryScan) discover(w *Wallet, block *wire.MsgBlock) error {
 		changed := false
 		for _, tx := range block.Transactions {
 			for _, out := range tx.TxOut {
-				script := string(out.PkScript)
-				// Issuance can advance a branch before the first payment
-				// arrives. Even after a restart, check its current window
-				// for earlier receipts missed by the old filter.
-				if branch := scan.unused[script]; branch != nil {
-					delete(scan.unused, script)
-					for key, path := range scan.paths {
-						if path.branch == branch && path.index >= branch.stored {
+				path, ok := scan.paths[string(out.PkScript)]
+				if !ok {
+					continue
+				}
+				b := path.branch
+				// Issuance can move the window past a receipt missed by the
+				// previous filter. The first match anywhere on that branch
+				// must cover both unpaid issued addresses and the new window.
+				if b.checkHistory {
+					b.checkHistory = false
+					for key, candidate := range scan.paths {
+						if candidate.branch == b {
 							scan.added[key] = struct{}{}
 						}
 					}
 				}
-				path, ok := scan.paths[script]
-				if !ok || path.index < path.branch.next {
+				if path.index < b.next {
 					continue
 				}
-				b := path.branch
 				b.next = path.index + 1
 				for len(b.lookahead) > 0 && b.lookahead[0] < b.next {
 					b.lookahead = b.lookahead[1:]

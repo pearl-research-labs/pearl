@@ -497,9 +497,9 @@ func (c *liveRecoveryClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chai
 }
 
 type liveWindowCase struct {
-	name            string
-	issued          uint32
-	earlier, reopen bool
+	name                 string
+	issued, first, other uint32
+	earlier, reopen      bool
 }
 
 func TestLiveRecoveryWindow(t *testing.T) {
@@ -508,6 +508,8 @@ func TestLiveRecoveryWindow(t *testing.T) {
 		{name: "issued after sync", issued: 1},
 		{name: "issued beyond window", issued: 3},
 		{name: "earlier receipt", issued: 1, earlier: true},
+		{name: "unissued match after issuance", issued: 1, first: 2, other: 3, earlier: true},
+		{name: "unissued match after restart", issued: 1, first: 2, other: 3, earlier: true, reopen: true},
 		{name: "restart between blocks", issued: 1, earlier: true, reopen: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) { testLiveRecoveryWindow(t, tc) })
@@ -517,15 +519,19 @@ func TestLiveRecoveryWindow(t *testing.T) {
 func testLiveRecoveryWindow(t *testing.T, tc liveWindowCase) {
 	w := newRescanTestWallet(t)
 	w.recoveryWindow = 2
-	index := tc.issued
+	index := max(tc.first, tc.issued)
 	if index == 0 {
 		index = w.recoveryWindow
+	}
+	nextIndex := tc.other
+	if nextIndex == 0 {
+		nextIndex = index + w.recoveryWindow
 	}
 	w.Lock()
 	var first, next btcutil.Address
 	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		for i, to := range map[uint32]*btcutil.Address{index: &first, index + w.recoveryWindow: &next} {
+		for i, to := range map[uint32]*btcutil.Address{index: &first, nextIndex: &next} {
 			addr, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(ns, waddrmgr.DerivationPath{Index: i})
 			if err != nil {
 				return err
@@ -552,7 +558,7 @@ func testLiveRecoveryWindow(t *testing.T, tc liveWindowCase) {
 	for i := range tc.issued {
 		fresh, err := w.NewAddress(0)
 		require.NoError(t, err)
-		if i+1 == tc.issued {
+		if i+1 == index {
 			require.Equal(t, first.EncodeAddress(), fresh.EncodeAddress())
 		}
 	}

@@ -190,7 +190,7 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
 		}
 		// NewAddress can register a script beyond the original lookahead.
 		// Its first receipt also needs a full block and a fresh window.
-		if block != nil && watched == nil && w.recoveryWindow > 0 {
+		if block != nil && watched == nil && w.liveLookahead != nil {
 			_, match := w.liveLookahead[string(output.PkScript)]
 			if match || (ma != nil && !ma.Used(addrNs)) {
 				return nil, errDiscoverAddress
