@@ -675,6 +675,11 @@ func TestNotificationRegistrationFailure(t *testing.T) {
 	w.chainClient = &scriptedChainClient{
 		backEnd: "pearld",
 		notify: func([]btcutil.Address) error {
+			pending, _ := walletTxState(t, w)
+			require.Len(t, pending, 1)
+			hash := pending[0].TxHash()
+			_, err := UnstableAPI(w).TxDetails(&hash)
+			require.ErrorIs(t, err, errSubmitting)
 			w.resendUnminedTxsAfterRescan()
 			return notifyErr
 		},

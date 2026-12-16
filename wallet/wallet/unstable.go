@@ -30,6 +30,13 @@ func (u unstableAPI) TxDetails(txHash *chainhash.Hash) (*wtxmgr.TxDetails, error
 
 // TxDetailsAndHeight pairs the transaction with its confirmation height.
 func (u unstableAPI) TxDetailsAndHeight(txHash *chainhash.Hash) (*wtxmgr.TxDetails, int32, error) {
+	// Keep the signed bytes private while failed watch registration
+	// can still cancel the reservation.
+	u.w.pendingMu.Lock()
+	defer u.w.pendingMu.Unlock()
+	if u.w.submitting[*txHash] {
+		return nil, 0, errSubmitting
+	}
 	var height int32
 	var details *wtxmgr.TxDetails
 	err := walletdb.View(u.w.db, func(dbtx walletdb.ReadTx) error {
