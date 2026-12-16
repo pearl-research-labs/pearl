@@ -55,14 +55,14 @@ func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, cert
 	}
 
 	connConfig := &rpcclient.ConnConfig{
-		Host:                 connect,
-		Endpoint:             "ws",
-		User:                 user,
-		Pass:                 pass,
-		Certificates:         certs,
-		DisableAutoReconnect: false,
-		DisableConnectOnNew:  true,
-		DisableTLS:           disableTLS,
+		Host:                     connect,
+		Endpoint:                 "ws",
+		User:                     user,
+		Pass:                     pass,
+		Certificates:             certs,
+		DisableTransactionReplay: true,
+		DisableConnectOnNew:      true,
+		DisableTLS:               disableTLS,
 	}
 	client := &RPCClient{
 		chainParams:         chainParams,

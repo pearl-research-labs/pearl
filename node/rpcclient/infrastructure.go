@@ -76,6 +76,11 @@ var (
 
 	// ErrEmptyBatch is an error to describe that there is nothing to send.
 	ErrEmptyBatch = errors.New("batch is empty")
+
+	// ErrRequestNotResent is the error a long running request (see ignoreResends) returns when the websocket
+	// connection dropped before it was answered. The client does not send such a request again on reconnect, so the
+	// caller has to issue it again if it still needs it.
+	ErrRequestNotResent = errors.New("the connection to the RPC server was lost and the request was not resent")
 )
 
 const (
@@ -666,10 +671,12 @@ func (c *Client) resendRequests() {
 		nextElem = e.Next()
 
 		jReq := e.Value.(*jsonRequest)
-		if _, ok := ignoreResends[jReq.method]; ok {
-			// If a request is not sent on reconnect, remove it
-			// from the request structures, since no reply is
-			// expected.
+		_, skip := ignoreResends[jReq.method]
+		if skip || (c.config.DisableTransactionReplay && jReq.method == "sendrawtransaction") {
+			// If a request is not sent on reconnect, no reply will
+			// come: answer it with an error so its caller returns,
+			// and remove it from the request structures.
+			jReq.responseChan <- &Response{err: ErrRequestNotResent}
 			delete(c.requestMap, jReq.id)
 			c.requestList.Remove(e)
 		} else {
@@ -1277,6 +1284,10 @@ type ConnConfig struct {
 	// DisableAutoReconnect specifies the client should not automatically
 	// try to reconnect to the server when it has been disconnected.
 	DisableAutoReconnect bool
+
+	// DisableTransactionReplay lets a wallet keep an unanswered payment
+	// pending without submitting it again when the connection returns.
+	DisableTransactionReplay bool
 
 	// DisableConnectOnNew specifies that a websocket client connection
 	// should not be tried when creating the client with New.  Instead, the
