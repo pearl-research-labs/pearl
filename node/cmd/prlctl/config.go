@@ -81,7 +81,7 @@ func listCommands() {
 	categoryTitles := make([]string, numCategories)
 	categoryTitles[categoryChain] = "Chain Server Commands:"
 	categoryTitles[categoryWallet] = "Registered wallet RPC commands (--wallet)\n" +
-		"Run prlctl --wallet help for the methods supported by Oyster."
+		"See wallet/docs/user/json-rpc.md for the methods supported by Oyster."
 	for category := uint8(0); category < numCategories; category++ {
 		fmt.Println(categoryTitles[category])
 		for _, usage := range categorized[category] {
