@@ -15,6 +15,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
+	"github.com/pearl-research-labs/pearl/wallet/internal/rpchelp"
 )
 
 // consoleUnusableFlags marks commands that cannot work over the HTTP POST
@@ -135,14 +136,20 @@ func printJSONResult(result json.RawMessage) {
 	}
 }
 
-// usableMethods returns all registered RPC methods usable over this
-// transport, sorted for the completion list.
+// Oyster forwards node calls, but only implements the wallet methods in its help.
 func usableMethods() []string {
+	supported := make(map[string]bool, len(rpchelp.Methods))
+	for _, method := range rpchelp.Methods {
+		supported[method.Method] = true
+	}
 	all := btcjson.RegisteredCmdMethods()
 	usable := make([]string, 0, len(all))
 	for _, m := range all {
 		flags, err := btcjson.MethodUsageFlags(m)
 		if err != nil || flags&consoleUnusableFlags != 0 {
+			continue
+		}
+		if flags&btcjson.UFWalletOnly != 0 && !supported[m] {
 			continue
 		}
 		usable = append(usable, m)

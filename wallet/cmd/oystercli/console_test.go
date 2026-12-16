@@ -25,6 +25,10 @@ func TestUsableMethods(t *testing.T) {
 	assert.Contains(t, set, "listunspent")
 	assert.Contains(t, set, "getblockcount")
 
+	for _, retired := range []string{"importprivkey", "keypoolrefill", "settxfee", "signrawtransaction"} {
+		assert.NotContains(t, set, retired)
+	}
+
 	// Websocket-only and notification methods must be filtered out.
 	for m := range set {
 		flags, err := btcjson.MethodUsageFlags(m)
