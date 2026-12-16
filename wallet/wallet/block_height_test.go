@@ -162,3 +162,26 @@ func TestListSinceBlockRequiresKnownTip(t *testing.T) {
 	_, _, err := w.ListSinceBlock(nil, 1)
 	require.ErrorIs(t, err, ErrBlockNotFound)
 }
+
+type changingCursorClient struct {
+	chainReadClient
+	switched bool
+}
+
+func (c *changingCursorClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	hash := blockHashAt(int32(height))
+	if !c.switched {
+		hash[8] = 0xff
+		c.switched = true
+	}
+	return &hash, nil
+}
+
+func TestListSinceBlockChecksTipBeforeMissingCursor(t *testing.T) {
+	w, cleanup := testWallet(t)
+	t.Cleanup(cleanup)
+	setSyncedTip(t, w, 7)
+	w.chainClient = &changingCursorClient{}
+	_, _, err := w.ListSinceBlock(nil, 2)
+	require.ErrorIs(t, err, ErrBlockNotFound)
+}

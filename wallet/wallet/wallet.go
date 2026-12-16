@@ -1928,6 +1928,19 @@ func (w *Wallet) ListSinceBlock(after *chainhash.Hash, target int64) ([]btcjson.
 	if err != nil {
 		return nil, cursor, err
 	}
+	checkTip := func() error {
+		hash, err := client.GetBlockHash(int64(tip.Height))
+		if err != nil {
+			return err
+		}
+		if *hash != tip.Hash {
+			return ErrBlockNotFound
+		}
+		return nil
+	}
+	if err := checkTip(); err != nil {
+		return nil, cursor, err
+	}
 	if checkStart {
 		hash, err := client.GetBlockHash(int64(start - 1))
 		if err != nil || *hash != *after {
@@ -1941,12 +1954,8 @@ func (w *Wallet) ListSinceBlock(after *chainhash.Hash, target int64) ([]btcjson.
 		}
 		cursor = *hash
 	}
-	hash, err := client.GetBlockHash(int64(tip.Height))
-	if err != nil {
+	if err := checkTip(); err != nil {
 		return nil, cursor, err
-	}
-	if *hash != tip.Hash {
-		return nil, cursor, ErrBlockNotFound
 	}
 	return entries, cursor, nil
 }
