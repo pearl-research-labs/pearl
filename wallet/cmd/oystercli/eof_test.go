@@ -210,7 +210,7 @@ func testMainMenuEOF(t *testing.T) {
 // Only explicit confirmation may send a payment. Enter and EOF both leave the wallet untouched.
 func testSendEOF(t *testing.T) {
 	const txid = "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
-	form := "1\n" + mainAddr + "\n1\n\n"
+	form := mainAddr + "\n1\n\n"
 	tests := []struct {
 		name     string
 		input    string
@@ -218,7 +218,7 @@ func testSendEOF(t *testing.T) {
 		wantSent int
 	}{
 		{"the end of input at the confirm sends nothing", form, true, 0},
-		{"the end of input inside the form sends nothing", "1\n" + mainAddr + "\n", true, 0},
+		{"the end of input inside the form sends nothing", mainAddr + "\n", true, 0},
 		{"a confirmed send then the end of input sends once", form + "y\n", false, 1},
 		{"Enter accepts Cancel and sends nothing", form + "\n", false, 0},
 		{"a cancelled send then the end of input sends nothing", form + "n\n", false, 0},
@@ -227,6 +227,9 @@ func testSendEOF(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			wallet := newFakeWallet(map[string]float64{"default": 5})
 			c, _ := fakeRPCClient(t, func(req rpcRequest) any {
+				if req.Method == "getbalancesnapshot" {
+					return map[string]any{"available": 500000000}
+				}
 				if req.Method == "getpaymentquote" {
 					return map[string]any{"amount": 100000000, "fee": 154}
 				}

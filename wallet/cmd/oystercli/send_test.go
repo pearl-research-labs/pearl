@@ -61,52 +61,66 @@ func TestValidateFeeRate(t *testing.T) {
 	assert.Error(t, validateFeeRate("0.000009"), "below relay floor")
 }
 
-// TestSendAccountPicker checks the Send from picker: one account is offered alone, and with several accounts "All
-// accounts" comes first, is preselected and quotes and sends with "*", while each account can still be picked.
-func TestSendAccountPicker(t *testing.T) {
+// TestSendWholeWallet checks that Send offers no account choice: it reads the wallet's spendable balance, refuses an
+// amount above it, and quotes and sends from the whole wallet with the address as the first argument.
+func TestSendWholeWallet(t *testing.T) {
 	const txid = "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
 	tests := []struct {
-		name     string
-		accounts map[string]float64
-		pick     string
-		want     string
-		allShown bool
+		name   string
+		amount string
+		want   []string
 	}{
-		{"one account", map[string]float64{"default": 5}, "1", "default", false},
-		{"one account, Enter", map[string]float64{"default": 5}, "", "default", false},
-		{"several accounts, first choice", map[string]float64{"default": 0.5, "savings": 0.75}, "1", "*", true},
-		{"several accounts, Enter", map[string]float64{"default": 0.5, "savings": 0.75}, "", "*", true},
-		{"several accounts, one picked", map[string]float64{"default": 5, "savings": 2}, "3", "savings", true},
+		{"amount", "1", []string{
+			"getbalancesnapshot[1]",
+			"getpaymentquote[" + mainAddr + " 100000000 1000 1 false]",
+			"sendpayment[" + mainAddr + " 100000000 1000 1 map[ancestors:[] fee_limit:154 inputs:[] max:false]]",
+		}},
+		{"Max", "max", []string{
+			"getbalancesnapshot[1]",
+			"getpaymentquote[" + mainAddr + " 0 1000 1 true]",
+			"sendpayment[" + mainAddr + " 100000000 1000 1 map[ancestors:[] fee_limit:154 inputs:[] max:true]]",
+		}},
+		// The first amount exceeds the spendable balance and is asked again.
+		{"above the spendable balance", "2.5\n1", []string{
+			"getbalancesnapshot[1]",
+			"getpaymentquote[" + mainAddr + " 100000000 1000 1 false]",
+			"sendpayment[" + mainAddr + " 100000000 1000 1 map[ancestors:[] fee_limit:154 inputs:[] max:false]]",
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			wallet := newFakeWallet(tt.accounts)
+			wallet := newFakeWallet(map[string]float64{"default": 0.5, "savings": 0.75})
 			c, _ := fakeRPCClient(t, func(req rpcRequest) any {
 				switch req.Method {
+				case "getbalancesnapshot":
+					wallet.respond(req)
+					return map[string]any{"available": 200000000}
 				case "getpaymentquote":
 					wallet.respond(req)
-					return map[string]any{"amount": 100000000, "fee": 154}
+					return map[string]any{"amount": 100000000, "fee": 154, "ancestors": []string{},
+						"inputs": []any{}}
 				case "sendpayment":
 					wallet.respond(req)
 					return map[string]any{"txid": txid}
 				}
 				return wallet.respond(req)
 			})
-			printed := endOfInput(t, tt.pick+"\n"+mainAddr+"\n1\n\ny\n")
+			printed := endOfInput(t, mainAddr+"\n"+tt.amount+"\n\ny\n")
 
 			err := sendScreen(c)
 			out := printed()
 
 			require.NoError(t, err)
-			var account []string
+			var calls []string
 			for _, call := range wallet.called() {
-				method, params, _ := strings.Cut(call, "[")
-				if method == "getpaymentquote" || method == "sendpayment" {
-					account = append(account, method+" "+strings.Fields(params)[0])
+				if !strings.HasPrefix(call, "walletislocked") {
+					calls = append(calls, call)
 				}
 			}
-			assert.Equal(t, []string{"getpaymentquote " + tt.want, "sendpayment " + tt.want}, account)
-			assert.Equal(t, tt.allShown, strings.Contains(out, "All accounts"))
+			assert.Equal(t, tt.want, calls)
+			assert.Equal(t, strings.Contains(tt.amount, "2.5"),
+				strings.Contains(out, "exceeds spendable balance (2.00 PRL)"))
+			assert.NotContains(t, out, "account")
 		})
 	}
 }

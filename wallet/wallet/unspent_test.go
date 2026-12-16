@@ -112,7 +112,7 @@ func newUnspentFixture(t *testing.T) *unspentFixture {
 
 func TestBalanceSnapshot(t *testing.T) {
 	f := newUnspentFixture(t)
-	s, err := f.w.BalanceSnapshot(nil, 0)
+	s, err := f.w.BalanceSnapshot(0)
 	require.NoError(t, err)
 	const available = tipValue + twoConfValue + tenConfValue + matureValue + oldValue
 	assert.Equal(t, int64(available+lockedValue), s.Confirmed)
@@ -123,12 +123,12 @@ func TestBalanceSnapshot(t *testing.T) {
 	assert.Zero(t, s.VerifiedChange)
 	assert.Equal(t, int64(reservedValue), s.Reserved)
 
-	second := uint32(1)
-	s, err = f.w.BalanceSnapshot(&second, 3)
+	// The snapshot covers both accounts. Minconf narrows only the available inputs.
+	deeper, err := f.w.BalanceSnapshot(3)
 	require.NoError(t, err)
-	assert.Equal(t, int64(twoConfValue+lockedValue+oldValue), s.Confirmed)
-	assert.Equal(t, int64(oldValue), s.Available)
-	assert.Zero(t, s.Reserved)
+	assert.Equal(t, s.Confirmed, deeper.Confirmed)
+	assert.Equal(t, int64(tenConfValue+matureValue+oldValue), deeper.Available)
+	assert.Equal(t, s.Reserved, deeper.Reserved)
 }
 
 func TestOwnedUnspentEntryPoints(t *testing.T) {

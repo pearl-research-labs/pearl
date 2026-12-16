@@ -342,3 +342,16 @@ func TestV115ConfirmationCountsOutOfRange(t *testing.T) {
 		}
 	}
 }
+
+// TestEmptyAccountSelectsAccountZero checks that an empty account string keeps selecting account zero in a wallet
+// where an older release renamed that account and another account took the name "default".
+func TestEmptyAccountSelectsAccountZero(t *testing.T) {
+	w := openV115Wallet(t)
+	require.NoError(t, w.RenameAccount(0, "primary"))
+	second, err := w.AccountNumber("second")
+	require.NoError(t, err)
+	require.NoError(t, w.RenameAccount(second, "default"))
+
+	require.Equal(t, answer(t, w, "getbalance", "primary"), answer(t, w, "getbalance", ""))
+	require.NotEqual(t, answer(t, w, "getbalance", "default"), answer(t, w, "getbalance", ""))
+}

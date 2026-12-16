@@ -225,10 +225,8 @@ var helpDescs = map[string]string{
 	"lockunspent-transactions": "Transaction outputs to lock or unlock",
 	"lockunspent--result0":     "The boolean 'true'",
 
-	"getpaymentquote--synopsis": "Calculate an unsigned payment without reserving coins or " +
-		"unlocking the wallet. All amounts are in grains.",
-	"getpaymentquote-account": "Account name, an empty string for the default account, or \"*\" to pay from " +
-		"the whole wallet, preferring the coins of one account",
+	"getpaymentquote--synopsis": "Calculate an unsigned payment from the whole wallet without reserving coins or " +
+		"unlocking the wallet. It prefers the coins of one account. All amounts are in grains.",
 	"getpaymentquote-address":            "Recipient address",
 	"getpaymentquote-amount":             "Amount in grains, zero for Max",
 	"getpaymentquote-feerate":            "Grains per 1,000 virtual bytes (minimum 1,000)",
@@ -238,7 +236,7 @@ var helpDescs = map[string]string{
 	"getpaymentquoteresult-amount":       "Recipient amount in grains",
 	"getpaymentquoteresult-fee":          "Fee including dust retained as fees",
 	"getpaymentquoteresult-total_debit":  "Recipient amount plus fee",
-	"getpaymentquoteresult-change":       "Return to the spending account, or to the default account for \"*\"",
+	"getpaymentquoteresult-change":       "Returned to the default account",
 	"getpaymentquoteresult-input_count":  "Number of selected inputs",
 	"getpaymentquoteresult-vsize":        "Signed virtual size in bytes",
 	"getpaymentquoteresult-block_height": "Wallet checkpoint height",
@@ -246,8 +244,7 @@ var helpDescs = map[string]string{
 	"getpaymentquoteresult-ancestors":    "Pending parents that may need separate manual rebroadcast",
 	"getpaymentquoteresult-inputs":       "Selected inputs in transaction order",
 	"getbalancesnapshot--synopsis": "Read balances in grains, input eligibility and " +
-		"connectivity at one wallet checkpoint. A disconnected wallet can show stale balances.",
-	"getbalancesnapshot-account": "Account name or * for all accounts",
+		"connectivity of the whole wallet at one checkpoint. A disconnected wallet can show stale balances.",
 	"getbalancesnapshot-minconf": "Minimum confirmations for available inputs. Zero allows " +
 		"verified pending change.",
 	"getbalancesnapshot--result0":              "",
@@ -261,10 +258,8 @@ var helpDescs = map[string]string{
 	"getbalancesnapshotresult-reserved": "Confirmed funds already reserved by pending payments, " +
 		"excluded from confirmed balance",
 	"getbalancesnapshotresult-available": "Value of eligible inputs before fees and package limits",
-	"sendpayment--synopsis": "Sign, record and submit a reviewed payment once. Pending " +
+	"sendpayment--synopsis": "Sign, record and submit a reviewed payment from the whole wallet once. Pending " +
 		"parents may be missing from peers. Only the new payment will be submitted.",
-	"sendpayment-account": "Account name, an empty string for the default account, or \"*\" to pay from " +
-		"the whole wallet, preferring the coins of one account",
 	"sendpayment-address":        "Recipient address",
 	"sendpayment-amount":         "Quoted recipient amount in grains, including for Max",
 	"sendpayment-feerate":        "Fee rate in grains per 1,000 virtual bytes",

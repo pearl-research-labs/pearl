@@ -825,26 +825,14 @@ func paymentAccount(w *wallet.Wallet, name string,
 
 func getBalanceSnapshot(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetBalanceSnapshotCmd)
-	var account *uint32
-	if cmd.Account != "*" {
-		id, err := accountID(w, cmd.Account)
-		if err != nil {
-			return nil, err
-		}
-		account = &id
-	}
 	if *cmd.MinConf < 0 {
 		return nil, ErrNeedPositiveMinconf
 	}
-	return w.BalanceSnapshot(account, confirmations(*cmd.MinConf))
+	return w.BalanceSnapshot(confirmations(*cmd.MinConf))
 }
 
 func getPaymentQuote(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.GetPaymentQuoteCmd)
-	id, err := paymentAccount(w, cmd.Account, accountID)
-	if err != nil {
-		return nil, err
-	}
 	if *cmd.MinConf < 0 {
 		return nil, ErrNeedPositiveMinconf
 	}
@@ -855,7 +843,7 @@ func getPaymentQuote(icmd any, w *wallet.Wallet) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	q, err := w.QuotePayment(outputs[0], id, confirmations(*cmd.MinConf), btcutil.Amount(cmd.FeeRate), *cmd.Max)
+	q, err := w.QuotePayment(outputs[0], confirmations(*cmd.MinConf), btcutil.Amount(cmd.FeeRate), *cmd.Max)
 	if err != nil {
 		return nil, paymentError(err)
 	}
@@ -875,15 +863,12 @@ func getPaymentQuote(icmd any, w *wallet.Wallet) (any, error) {
 
 func sendPayment(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.SendPaymentCmd)
-	id, err := paymentAccount(w, cmd.Account, accountID)
-	if err != nil {
-		return nil, err
-	}
 	if cmd.MinConf < 0 {
 		return nil, ErrNeedPositiveMinconf
 	}
+	// A nil account pays from the whole wallet.
 	return sendPairs(w, map[string]btcutil.Amount{cmd.Address: btcutil.Amount(cmd.Amount)},
-		id, confirmations(cmd.MinConf), btcutil.Amount(cmd.FeeRate), &cmd.Review, true)
+		nil, confirmations(cmd.MinConf), btcutil.Amount(cmd.FeeRate), &cmd.Review, true)
 }
 
 // sendPairs keeps the historical txid reply for calls without a review, unless verbose asks for the reply of a

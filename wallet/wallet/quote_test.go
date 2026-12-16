@@ -27,7 +27,7 @@ func TestMaxQuoteLocked(t *testing.T) {
 	w.Lock()
 	dest := externalTaprootOutput(t, 0)
 	before := dumpAddrMgrNamespace(t, w)
-	q, err := w.QuotePayment(dest, new(uint32(0)), 1, 1000, true)
+	q, err := w.QuotePayment(dest, 1, 1000, true)
 	require.NoError(t, err)
 	require.Equal(t, btcutil.Amount(298221), q.Amount)
 	require.Equal(t, int64(1779), q.VSize)
@@ -36,7 +36,7 @@ func TestMaxQuoteLocked(t *testing.T) {
 	require.Zero(t, q.Change)
 	require.Zero(t, dest.Value)
 	dest.Value = 10000
-	regular, err := w.QuotePayment(dest, new(uint32(0)), 1, 1000, false)
+	regular, err := w.QuotePayment(dest, 1, 1000, false)
 	require.NoError(t, err)
 	require.Positive(t, regular.Change)
 	require.Equal(t, before, dumpAddrMgrNamespace(t, w))
@@ -55,12 +55,12 @@ func TestMaxQuoteLocked(t *testing.T) {
 func TestQuoteDustAndAncestors(t *testing.T) {
 	pc := newPendingChain(t)
 	pc.w.Lock()
-	q, err := pc.w.QuotePayment(externalTaprootOutput(t, 10000), new(uint32(0)), 0, 1000, false)
+	q, err := pc.w.QuotePayment(externalTaprootOutput(t, 10000), 0, 1000, false)
 	require.NoError(t, err)
 	require.Equal(t, []chainhash.Hash{pc.parent.TxHash(), pc.child.TxHash()}, q.Ancestors)
 	w := testWallet(t)
 	fundWallet(t, w, 100000)
-	q, err = w.QuotePayment(externalTaprootOutput(t, 99600), new(uint32(0)), 1, 1000, false)
+	q, err = w.QuotePayment(externalTaprootOutput(t, 99600), 1, 1000, false)
 	require.NoError(t, err)
 	require.Equal(t, btcutil.Amount(400), q.Fee)
 	require.Zero(t, q.Change)
@@ -71,7 +71,7 @@ func TestPaymentRequiresReviewedParents(t *testing.T) {
 	w := pc.w
 	out := externalTaprootOutput(t, 10000)
 	outputs := []*wire.TxOut{out}
-	q, err := w.QuotePayment(out, new(uint32(0)), 0, 1000, false)
+	q, err := w.QuotePayment(out, 0, 1000, false)
 	require.NoError(t, err)
 	before := internalKeyCount(t, w)
 	var sent []chainhash.Hash
@@ -129,7 +129,7 @@ func TestMaxMustStillMatchReview(t *testing.T) {
 	w := testWallet(t)
 	fundWallet(t, w, 100000)
 	out := externalTaprootOutput(t, 0)
-	q, err := w.QuotePayment(out, new(uint32(0)), 1, 1000, true)
+	q, err := w.QuotePayment(out, 1, 1000, true)
 	require.NoError(t, err)
 	out.Value = int64(q.Amount)
 	fundWallet(t, w, 50000)
@@ -152,7 +152,7 @@ func TestReviewedPaymentSendsOnce(t *testing.T) {
 	fundWallet(t, w, 100_000)
 	larger := fundWallet(t, w, 100_001)
 	out := externalTaprootOutput(t, 50_000)
-	q, err := w.QuotePayment(out, new(uint32(0)), 1, 1000, false)
+	q, err := w.QuotePayment(out, 1, 1000, false)
 	require.NoError(t, err)
 	require.Equal(t, []wire.OutPoint{larger}, q.Inputs)
 	review := &PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors, Inputs: q.Inputs}
@@ -162,7 +162,7 @@ func TestReviewedPaymentSendsOnce(t *testing.T) {
 	require.Equal(t, larger, first.TxIn[0].PreviousOutPoint)
 	keys := internalKeyCount(t, w)
 	pending, unspent := walletTxState(t, w)
-	balance, err := w.BalanceSnapshot(nil, 1)
+	balance, err := w.BalanceSnapshot(1)
 	require.NoError(t, err)
 
 	_, _, err = w.SendPayment([]*wire.TxOut{out}, new(uint32(0)), 1, 1000, review)
@@ -173,14 +173,14 @@ func TestReviewedPaymentSendsOnce(t *testing.T) {
 	require.Len(t, again, 1)
 	require.Equal(t, pending, again)
 	require.Equal(t, unspent, unspentAgain)
-	balanceAgain, err := w.BalanceSnapshot(nil, 1)
+	balanceAgain, err := w.BalanceSnapshot(1)
 	require.NoError(t, err)
 	require.Equal(t, balance, balanceAgain)
 
 	// Removing the payment releases its input, so a fresh quote and review can spend it.
 	_, err = w.RemoveTransaction(first.TxHash())
 	require.NoError(t, err)
-	q, err = w.QuotePayment(out, new(uint32(0)), 1, 1000, false)
+	q, err = w.QuotePayment(out, 1, 1000, false)
 	require.NoError(t, err)
 	require.Equal(t, []wire.OutPoint{larger}, q.Inputs)
 	review = &PaymentReview{FeeLimit: q.Fee, Ancestors: q.Ancestors, Inputs: q.Inputs}
@@ -201,7 +201,7 @@ func TestReviewMustRepeatQuotedInputs(t *testing.T) {
 	fundWallet(t, w, 100_000)
 	fundWallet(t, w, 100_001)
 	out := externalTaprootOutput(t, 150_000)
-	q, err := w.QuotePayment(out, new(uint32(0)), 1, 1000, false)
+	q, err := w.QuotePayment(out, 1, 1000, false)
 	require.NoError(t, err)
 	require.Len(t, q.Inputs, 2)
 	changed := slices.Clone(q.Inputs)
@@ -244,7 +244,7 @@ func TestMaxQuoteListsInputs(t *testing.T) {
 	first := fundWallet(t, w, 100_000)
 	second := fundWallet(t, w, 50_000)
 	out := externalTaprootOutput(t, 0)
-	q, err := w.QuotePayment(out, new(uint32(0)), 1, 1000, true)
+	q, err := w.QuotePayment(out, 1, 1000, true)
 	require.NoError(t, err)
 	require.Equal(t, []wire.OutPoint{first, second}, q.Inputs)
 	out.Value = int64(q.Amount)

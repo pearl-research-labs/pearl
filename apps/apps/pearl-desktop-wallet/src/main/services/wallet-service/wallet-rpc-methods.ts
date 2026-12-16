@@ -9,7 +9,8 @@ import type {
   WalletSendResult,
 } from '../../../types/app-bridge';
 
-// The balance, quotes and payments cover every account; a payment prefers the coins of one account.
+// getbalance reads every account with '*'. The balance snapshot, quotes and payments always cover the whole wallet;
+// a payment prefers the coins of one account.
 const WHOLE_WALLET = '*';
 // New addresses come from account zero, which stays stable if another account takes the name 'default'.
 const RECEIVE_ACCOUNT = '';
@@ -70,7 +71,7 @@ class WalletRpcMethods {
   }
 
   async getBalanceSnapshot() {
-    const snapshot = await this.rpc.call<BalanceSnapshot>('getbalancesnapshot', [WHOLE_WALLET, 0]);
+    const snapshot = await this.rpc.call<BalanceSnapshot>('getbalancesnapshot', [0]);
     const {confirmed, verified_change, pending, immature, reserved, locked, available} = snapshot;
     const amounts = [confirmed, verified_change, pending, immature, reserved, locked, available];
     if (!amounts.every(Number.isSafeInteger) || !Number.isSafeInteger(confirmed + verified_change + pending)) {
@@ -82,7 +83,7 @@ class WalletRpcMethods {
   async quotePayment(address: string, amount: number, rate: number, max: boolean) {
     if (!positiveGrains(rate)) throw new Error('The fee rate cannot be represented exactly.');
     if (max ? amount !== 0 : !positiveGrains(amount)) throw new Error('Invalid payment amount.');
-    const quote = await this.rpc.call<PaymentQuote>('getpaymentquote', [WHOLE_WALLET, address, amount, rate, 0, max]);
+    const quote = await this.rpc.call<PaymentQuote>('getpaymentquote', [address, amount, rate, 0, max]);
     if (!positiveGrains(quote.amount) || ![quote.fee, quote.change, quote.total_debit].every(Number.isSafeInteger)) {
       throw new Error('This payment exceeds the desktop wallet’s exact amount range.');
     }
@@ -99,7 +100,6 @@ class WalletRpcMethods {
     }
     try {
       const payment = await this.rpc.call<{txid: string; warning?: string}>('sendpayment', [
-        WHOLE_WALLET,
         address,
         quote.amount,
         rate,

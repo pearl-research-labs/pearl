@@ -18,39 +18,14 @@ import (
 // The local default follows the relay floor in grains per 1,000 vB.
 const minRelayFeeRate = mempool.DefaultMinRelayTxFee
 
-// allAccounts is the account selector that pays from the whole wallet. No account can be named "*".
-const allAccounts = "*"
-
-// sendScreen walks through paying a single recipient: pick the source account, enter and validate the destination and
+// sendScreen walks through paying a single recipient from the whole wallet: enter and validate the destination and
 // amount, review a summary, then sign and broadcast (unlocking on demand).
 func sendScreen(c *client) error {
-	accounts, err := c.listAccounts(1)
+	snapshot, err := c.snapshot()
 	if err != nil {
 		return err
 	}
-
-	names := sortedKeys(accounts)
-	fromAccount := "default"
-	if len(names) > 0 {
-		fromAccount = names[0]
-	}
-
-	accountOpts := make([]huh.Option[string], 0, len(names)+1)
-	// With several accounts, the wallet prefers the coins of one account and joins accounts only when it must.
-	if len(names) > 1 {
-		var total btcutil.Amount
-		for _, name := range names {
-			total += accounts[name]
-		}
-		accountOpts = append(accountOpts, huh.NewOption(fmt.Sprintf("%-16s %s", "All accounts", fmtPRL(total)),
-			allAccounts))
-		accounts[allAccounts] = total
-		fromAccount = allAccounts
-	}
-	for _, name := range names {
-		label := fmt.Sprintf("%-16s %s", name, fmtPRL(accounts[name]))
-		accountOpts = append(accountOpts, huh.NewOption(label, name))
-	}
+	spendable := btcutil.Amount(snapshot.Available)
 
 	var (
 		address    string
@@ -60,11 +35,6 @@ func sendScreen(c *client) error {
 
 	form := newForm(
 		huh.NewGroup(
-			huh.NewSelect[string]().
-				Title("Send from").
-				Description("Account to spend from.").
-				Options(accountOpts...).
-				Value(&fromAccount),
 			huh.NewInput().
 				Title("Recipient address").
 				Placeholder(c.cfg.activeNet.Params.Name+" address").
@@ -74,10 +44,8 @@ func sendScreen(c *client) error {
 				Value(&address),
 			huh.NewInput().
 				Title("Amount").
-				DescriptionFunc(func() string {
-					return "Confirmed balance " + fmtPRL(accounts[fromAccount]) +
-						". Enter Max to spend available funds after fees."
-				}, &fromAccount).
+				Description("Spendable balance "+fmtPRL(spendable)+
+					". Enter Max to spend available funds after fees.").
 				Placeholder("0.00 PRL").
 				Validate(func(s string) error {
 					if strings.EqualFold(strings.TrimSpace(s), "max") {
@@ -87,9 +55,8 @@ func sendScreen(c *client) error {
 					if err != nil {
 						return err
 					}
-					if amt > accounts[fromAccount] {
-						return fmt.Errorf("exceeds spendable balance (%s)",
-							fmtPRL(accounts[fromAccount]))
+					if amt > spendable {
+						return fmt.Errorf("exceeds spendable balance (%s)", fmtPRL(spendable))
 					}
 					return nil
 				}).
@@ -121,17 +88,12 @@ func sendScreen(c *client) error {
 		return err
 	}
 
-	quote, err := c.quote(fromAccount, address, amount, rate, maximum)
+	quote, err := c.quote(address, amount, rate, maximum)
 	if err != nil {
 		return err
 	}
 	amount = btcutil.Amount(quote.Amount)
-	fromLabel := fromAccount
-	if fromAccount == allAccounts {
-		fromLabel = "All accounts"
-	}
 	printBox(kvLines([][2]string{
-		{"From account", fromLabel},
 		{"To", address},
 		{"Amount", fmtPRL(amount)},
 		{"Fee rate", feeLabel},
@@ -165,7 +127,7 @@ func sendScreen(c *client) error {
 	var result *btcjson.ReviewedSendResult
 	err = withSpinner("Signing and announcing once...", func() error {
 		var err error
-		result, err = c.send(fromAccount, address, rate, maximum, quote)
+		result, err = c.send(address, rate, maximum, quote)
 		return err
 	})
 	if err != nil {

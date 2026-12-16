@@ -170,7 +170,7 @@ func TestPendingChangeRequiresRelayFee(t *testing.T) {
 		_, err = w.recordTransaction(p, readyAt(testBlockHeight, *testBlockHash))
 		require.NoError(t, err)
 		w.finishSubmission(p.authored.Tx.TxHash())
-		b, err := w.BalanceSnapshot(nil, 0)
+		b, err := w.BalanceSnapshot(0)
 		require.NoError(t, err)
 		require.EqualValues(t, 100_000, b.Reserved)
 		require.NotNil(t, txDetails(t, w, p.authored.Tx.TxHash()))
@@ -202,11 +202,11 @@ func TestSelectionAlternatives(t *testing.T) {
 				fundWallet(t, w, tc.confirmed)
 			}
 			dest := externalTaprootOutput(t, 0)
-			maximum, err := w.QuotePayment(dest, new(uint32(0)), 0, btcutil.Amount(tc.rate), true)
+			maximum, err := w.QuotePayment(dest, 0, btcutil.Amount(tc.rate), true)
 			require.NoError(t, err)
 			require.EqualValues(t, tc.want, maximum.Amount)
 			dest.Value = tc.want
-			ordinary, err := w.QuotePayment(dest, new(uint32(0)), 0, btcutil.Amount(tc.rate), false)
+			ordinary, err := w.QuotePayment(dest, 0, btcutil.Amount(tc.rate), false)
 			require.NoError(t, err)
 			require.Equal(t, maximum.Ancestors, ordinary.Ancestors)
 			review := &PaymentReview{Ancestors: ordinary.Ancestors, FeeLimit: ordinary.Fee, Inputs: ordinary.Inputs}

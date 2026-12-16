@@ -263,9 +263,9 @@ func TestImportedKeyCredits(t *testing.T) {
 	require.Empty(t, client.sent)
 
 	// A payment from all accounts cannot select them either, and the all-accounts snapshot leaves them out.
-	_, err = w.QuotePayment(wire.NewTxOut(80000, defScript), nil, 0, 1000, false)
+	_, err = w.QuotePayment(wire.NewTxOut(80000, defScript), 0, 1000, false)
 	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
-	snapshot, err := w.BalanceSnapshot(nil, 0)
+	snapshot, err := w.BalanceSnapshot(0)
 	require.NoError(t, err)
 	require.Equal(t, int64(defaultCredit), snapshot.Available)
 

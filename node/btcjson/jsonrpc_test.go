@@ -173,7 +173,7 @@ func TestRPCError(t *testing.T) {
 }
 
 func TestRequestPreservesIntegerGrains(t *testing.T) {
-	const body = `{"method":"getpaymentquote","params":["","address",10000000000000001,1000]}`
+	const body = `{"method":"getpaymentquote","params":["address",10000000000000001,1000]}`
 	var request btcjson.Request
 	require.NoError(t, json.Unmarshal([]byte(body), &request))
 	cmd, err := btcjson.UnmarshalCmd(&request)
@@ -183,7 +183,7 @@ func TestRequestPreservesIntegerGrains(t *testing.T) {
 }
 
 func TestReviewedPaymentGrains(t *testing.T) {
-	const body = `{"method":"sendpayment","params":["","address",9007199254740993,1000,1,` +
+	const body = `{"method":"sendpayment","params":["address",9007199254740993,1000,1,` +
 		`{"fee_limit":10000000000000001,"ancestors":[]}]}`
 	var request btcjson.Request
 	require.NoError(t, json.Unmarshal([]byte(body), &request))
@@ -203,7 +203,7 @@ func TestPaymentReviewInputs(t *testing.T) {
 		Inputs:    []btcjson.TransactionInput{{Txid: txid, Vout: 3}, {Txid: txid, Vout: 0}},
 	}
 	marshalled, err := btcjson.MarshalCmd(btcjson.RpcVersion1, 1,
-		&btcjson.SendPaymentCmd{Account: "", Address: "address", Amount: 1, FeeRate: 1000, MinConf: 1, Review: review})
+		&btcjson.SendPaymentCmd{Address: "address", Amount: 1, FeeRate: 1000, MinConf: 1, Review: review})
 	require.NoError(t, err)
 	require.Contains(t, string(marshalled),
 		`"inputs":[{"txid":"`+txid+`","vout":3},{"txid":"`+txid+`","vout":0}]`)
@@ -218,6 +218,89 @@ func TestPaymentReviewArguments(t *testing.T) {
 	usage, err := btcjson.MethodUsageText("sendpayment")
 	require.NoError(t, err)
 	require.Contains(t, usage, `"fee_limit":n`)
-	_, err = btcjson.NewCmd("sendpayment", "default", "recipient", 10000, 1000, 1, "null")
+	_, err = btcjson.NewCmd("sendpayment", "recipient", 10000, 1000, 1, "null")
 	require.Error(t, err, "accepted null payment review")
+}
+
+// TestWholeWalletPaymentParams checks that getpaymentquote, getbalancesnapshot and sendpayment decode their positional
+// arguments without an account, and that a request in the earlier form, with an account string first, is rejected
+// rather than read with every argument shifted by one.
+func TestWholeWalletPaymentParams(t *testing.T) {
+	const review = `{"fee_limit":154,"max":false,"ancestors":[],"inputs":[]}`
+	one, no := 1, false
+	for _, tc := range []struct {
+		name    string
+		method  string
+		params  string
+		want    any
+		errCode btcjson.ErrorCode
+		errText string
+	}{
+		{
+			name: "quote", method: "getpaymentquote", params: `["address",100000,1000,0,true]`,
+			want: &btcjson.GetPaymentQuoteCmd{Address: "address", Amount: 100000, FeeRate: 1000, MinConf: new(0),
+				Max: new(true)},
+		},
+		{
+			name: "quote defaults", method: "getpaymentquote", params: `["address",100000,1000]`,
+			want: &btcjson.GetPaymentQuoteCmd{Address: "address", Amount: 100000, FeeRate: 1000, MinConf: &one,
+				Max: &no},
+		},
+		{
+			name: "snapshot", method: "getbalancesnapshot", params: `[0]`,
+			want: &btcjson.GetBalanceSnapshotCmd{MinConf: new(0)},
+		},
+		{
+			name: "snapshot defaults", method: "getbalancesnapshot", params: `[]`,
+			want: &btcjson.GetBalanceSnapshotCmd{MinConf: &one},
+		},
+		{
+			name: "send", method: "sendpayment", params: `["address",100000,1000,1,` + review + `]`,
+			want: &btcjson.SendPaymentCmd{Address: "address", Amount: 100000, FeeRate: 1000, MinConf: 1,
+				Review: btcjson.PaymentReview{
+					FeeLimit: 154, Ancestors: []string{}, Inputs: []btcjson.TransactionInput{},
+				}},
+		},
+		{
+			name: "old quote", method: "getpaymentquote", params: `["*","address",100000,1000]`,
+			errCode: btcjson.ErrInvalidType, errText: "parameter #2 'amount' must be type int64 (got string)",
+		},
+		{
+			name: "old quote with minconf", method: "getpaymentquote", params: `["","address",100000,1000,1]`,
+			errCode: btcjson.ErrInvalidType, errText: "parameter #2 'amount' must be type int64 (got string)",
+		},
+		{
+			name: "old quote with max", method: "getpaymentquote", params: `["default","address",0,1000,1,true]`,
+			errCode: btcjson.ErrNumParams, errText: "wrong number of params (expected between 3 and 5, received 6)",
+		},
+		{
+			name: "old snapshot", method: "getbalancesnapshot", params: `["*",1]`,
+			errCode: btcjson.ErrNumParams, errText: "wrong number of params (expected between 0 and 1, received 2)",
+		},
+		{
+			name: "old snapshot without minconf", method: "getbalancesnapshot", params: `["*"]`,
+			errCode: btcjson.ErrInvalidType, errText: "parameter #1 'minconf' must be type int (got string)",
+		},
+		{
+			name: "old send", method: "sendpayment", params: `["*","address",100000,1000,1,` + review + `]`,
+			errCode: btcjson.ErrNumParams, errText: "wrong number of params (expected 5, received 6)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var request btcjson.Request
+			body := `{"jsonrpc":"1.0","id":1,"method":"` + tc.method + `","params":` + tc.params + `}`
+			require.NoError(t, json.Unmarshal([]byte(body), &request))
+			cmd, err := btcjson.UnmarshalCmd(&request)
+			if tc.want != nil {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, cmd)
+				return
+			}
+			require.Nil(t, cmd)
+			var jerr btcjson.Error
+			require.ErrorAs(t, err, &jerr)
+			require.Equal(t, tc.errCode, jerr.ErrorCode)
+			require.Equal(t, tc.errText, jerr.Description)
+		})
+	}
 }

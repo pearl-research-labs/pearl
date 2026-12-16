@@ -330,7 +330,8 @@ func calcConf(txHeight, curHeight int32) int32 {
 // BalanceSnapshot separates read-only totals from input eligibility.
 // Confirmed includes locked coins and excludes reservations. Report only
 // confirmed reservations so chained payments never count their inputs twice.
-func (w *Wallet) BalanceSnapshot(account *uint32, minconf int32) (*btcjson.GetBalanceSnapshotResult, error) {
+// It covers every account of the wallet.
+func (w *Wallet) BalanceSnapshot(minconf int32) (*btcjson.GetBalanceSnapshotResult, error) {
 	if minconf < 0 {
 		return nil, fmt.Errorf("negative spend confirmation depth")
 	}
@@ -349,9 +350,6 @@ func (w *Wallet) BalanceSnapshot(account *uint32, minconf int32) (*btcjson.GetBa
 		Status:    *syncStatus(progress, v.tip, w.ChainSynced()),
 	}
 	for op, out := range v.outputs {
-		if account != nil && out.InternalAccount() != *account {
-			continue
-		}
 		value := int64(out.Amount)
 		if len(v.reserved[op]) != 0 {
 			if out.Confs > 0 {

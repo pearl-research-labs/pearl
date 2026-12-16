@@ -102,7 +102,7 @@ func TestPendingTxCalls(t *testing.T) {
 
 func TestQuoteRequiresRequestedAmount(t *testing.T) {
 	c, _ := fakeRPCClient(t, func(rpcRequest) any { return btcjson.GetPaymentQuoteResult{Amount: 10001} })
-	_, err := c.quote("default", "recipient", 10000, 1000, false)
+	_, err := c.quote("recipient", 10000, 1000, false)
 	require.ErrorContains(t, err, "unexpected payment amount")
 }
 
@@ -110,11 +110,12 @@ func TestQuoteRejectsUnconfirmedParents(t *testing.T) {
 	c, last := fakeRPCClient(t, func(rpcRequest) any {
 		return btcjson.GetPaymentQuoteResult{Amount: 100000, Ancestors: []string{strings.Repeat("a", 64)}}
 	})
-	q, err := c.quote("default", "recipient", 100000, 1000, false)
+	q, err := c.quote("recipient", 100000, 1000, false)
 	require.Error(t, err)
 	require.Nil(t, q)
 	require.Equal(t, "getpaymentquote", last.Method)
-	require.Equal(t, json.Number("1"), last.Params[4])
+	require.Equal(t, []any{"recipient", json.Number("100000"), json.Number("1000"), json.Number("1"), false},
+		last.Params)
 }
 
 func TestMissingRemovalReply(t *testing.T) {
@@ -148,7 +149,7 @@ func TestMissingRemovalReply(t *testing.T) {
 
 func TestSendMissingID(t *testing.T) {
 	c, _ := fakeRPCClient(t, func(rpcRequest) any { return nil })
-	_, err := c.send("default", "recipient", 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 100000000})
+	_, err := c.send("recipient", 1000, false, &btcjson.GetPaymentQuoteResult{Amount: 100000000})
 	require.ErrorContains(t, err, "missing payment ID")
 }
 
@@ -176,13 +177,13 @@ func TestSendUsesIntegerGrains(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			quote := &btcjson.GetPaymentQuoteResult{Amount: amount, Fee: 154, Ancestors: tc.ancestors, Inputs: inputs}
-			result, err := c.send("default", addr, 1000, tc.maximum, quote)
+			result, err := c.send(addr, 1000, tc.maximum, quote)
 			require.NoError(t, err)
 			assert.Equal(t, txid, result.TxID)
 			assert.Equal(t, "sendpayment", last.Method)
-			require.Len(t, last.Params, 6)
+			require.Len(t, last.Params, 5)
 			assert.Equal(t, []any{
-				"default", addr, json.Number("9007199254740993"), json.Number("1000"), json.Number("1"),
+				addr, json.Number("9007199254740993"), json.Number("1000"), json.Number("1"),
 				map[string]any{
 					"fee_limit": json.Number("154"), "max": tc.maximum, "ancestors": tc.want, "inputs": wantInputs,
 				},

@@ -77,12 +77,12 @@ are removed too. Use `getnewaddress` for a fresh receiving address and
 `validateaddress` for the account of an address. Existing accounts keep
 working under their current names, and a new wallet has one account. To
 keep funds apart, use separate wallets.
-To pay from every account, pass `"*"` as the account to `getpaymentquote`,
-`sendpayment` or `sendmany`. Oyster pays from one account when one can,
-the default account first. A payment no single account can fund joins
-coins of several accounts in one transaction, which links them on-chain.
-Its change goes to the default account. An empty string and account names
-pay from that account only, as before.
+`getpaymentquote` and `sendpayment` take no account and always pay from the
+whole wallet, as `sendmany` does with the account `"*"`. Oyster pays from
+one account when one can, the default account first. A payment no single
+account can fund joins coins of several accounts in one transaction, which
+links them on-chain. Its change goes to the default account. In `sendmany`,
+an empty string and account names pay from that account only, as before.
 
 ## First synchronization
 

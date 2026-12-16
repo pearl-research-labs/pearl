@@ -70,6 +70,15 @@ func inputAccounts(t *testing.T, accounts map[wire.OutPoint]uint32, inputs []wir
 	return ids
 }
 
+// quoteAccount quotes a payment from one account only, as sendmany pays from a named account.
+func quoteAccount(w *Wallet, out *wire.TxOut, account uint32, minconf int32) (*PaymentQuote, error) {
+	plan, err := w.planPayment([]*wire.TxOut{out}, &account, minconf, 1000, false)
+	if err != nil {
+		return nil, err
+	}
+	return &plan.PaymentQuote, nil
+}
+
 // lockCoins locks every eligible output that matches.
 func lockCoins(t *testing.T, w *Wallet, match func(*ownedOutput) bool) {
 	t.Helper()
@@ -130,11 +139,11 @@ func TestAllAccountsSelection(t *testing.T) {
 			})
 			accounts := eligibleByAccount(t, w, 1)
 			out := externalTaprootOutput(t, int64(tc.amount))
-			q, err := w.QuotePayment(out, nil, 1, 1000, false)
+			q, err := w.QuotePayment(out, 1, 1000, false)
 			require.NoError(t, err)
 			require.Equal(t, tc.accounts, inputAccounts(t, accounts, q.Inputs))
 			if len(tc.accounts) == 1 {
-				single, err := w.QuotePayment(out, new(tc.accounts[0]), 1, 1000, false)
+				single, err := quoteAccount(w, out, tc.accounts[0], 1)
 				require.NoError(t, err)
 				require.Equal(t, single.Inputs, q.Inputs)
 			}
@@ -153,7 +162,7 @@ func TestAllAccountsSelection(t *testing.T) {
 // insufficient funds above the wallet's total, and with the first non-funding error.
 func TestAllAccountsErrors(t *testing.T) {
 	w, client := openV115Payer(t)
-	snapshot, err := w.BalanceSnapshot(nil, 1)
+	snapshot, err := w.BalanceSnapshot(1)
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		name   string
@@ -165,9 +174,9 @@ func TestAllAccountsErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := externalTaprootOutput(t, tc.amount)
-			_, allErr := w.QuotePayment(out, nil, 1, 1000, false)
+			_, allErr := w.QuotePayment(out, 1, 1000, false)
 			require.ErrorIs(t, allErr, tc.want)
-			_, singleErr := w.QuotePayment(out, new(uint32(0)), 1, 1000, false)
+			_, singleErr := quoteAccount(w, out, 0, 1)
 			require.Equal(t, singleErr, allErr)
 			_, _, err := w.SendPayment([]*wire.TxOut{out}, nil, 1, 1000, nil)
 			require.ErrorIs(t, err, tc.want)
@@ -181,13 +190,13 @@ func TestAllAccountsErrors(t *testing.T) {
 func TestAllAccountsMax(t *testing.T) {
 	for _, minconf := range []int32{0, 1} {
 		w, client := openV115Payer(t)
-		snapshot, err := w.BalanceSnapshot(nil, minconf)
+		snapshot, err := w.BalanceSnapshot(minconf)
 		require.NoError(t, err)
 		accounts := eligibleByAccount(t, w, minconf)
 		require.Equal(t, []uint32{0, 1, 2}, slices.Compact(slices.Sorted(maps.Values(accounts))), "minconf %d", minconf)
 
 		out := externalTaprootOutput(t, 0)
-		q, err := w.QuotePayment(out, nil, minconf, 1000, true)
+		q, err := w.QuotePayment(out, minconf, 1000, true)
 		require.NoError(t, err)
 		require.ElementsMatch(t, slices.Collect(maps.Keys(accounts)), q.Inputs, "minconf %d", minconf)
 		require.Equal(t, snapshot.Available, int64(q.Amount+q.Fee), "minconf %d", minconf)
@@ -198,7 +207,7 @@ func TestAllAccountsMax(t *testing.T) {
 		_, _, err = w.SendPayment([]*wire.TxOut{out}, nil, minconf, 1000, review)
 		require.NoError(t, err)
 		require.Len(t, client.sent, 1)
-		after, err := w.BalanceSnapshot(nil, minconf)
+		after, err := w.BalanceSnapshot(minconf)
 		require.NoError(t, err)
 		require.Zero(t, after.Available, "minconf %d", minconf)
 	}
@@ -210,14 +219,14 @@ func TestOneAccountPayment(t *testing.T) {
 	w, _ := openV115Payer(t)
 	second := uint32(1)
 	out := externalTaprootOutput(t, 250_000_000)
-	_, err := w.QuotePayment(out, &second, 1, 1000, false)
+	_, err := quoteAccount(w, out, second, 1)
 	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
-	_, err = w.QuotePayment(out, nil, 1, 1000, false)
+	_, err = w.QuotePayment(out, 1, 1000, false)
 	require.NoError(t, err, "the wallet can pay it")
 
 	accounts := eligibleByAccount(t, w, 1)
 	out = externalTaprootOutput(t, 150_000_000)
-	q, err := w.QuotePayment(out, &second, 1, 1000, false)
+	q, err := quoteAccount(w, out, second, 1)
 	require.NoError(t, err)
 	require.Equal(t, []uint32{second}, inputAccounts(t, accounts, q.Inputs))
 	tx, _, err := w.SendPayment([]*wire.TxOut{out}, &second, 1, 1000, &PaymentReview{FeeLimit: q.Fee, Inputs: q.Inputs})

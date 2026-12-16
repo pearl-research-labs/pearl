@@ -497,8 +497,8 @@ func NewLockUnspentCmd(unlock bool, transactions []TransactionInput) *LockUnspen
 }
 
 // GetPaymentQuoteCmd uses grains and grains per 1,000 virtual bytes.
+// It always pays from the whole wallet.
 type GetPaymentQuoteCmd struct {
-	Account string
 	Address string
 	Amount  int64
 	FeeRate int64
@@ -506,16 +506,14 @@ type GetPaymentQuoteCmd struct {
 	Max     *bool `jsonrpcdefault:"false"`
 }
 
-// GetBalanceSnapshotCmd accepts an account name or "*" for all accounts.
+// GetBalanceSnapshotCmd reads the balances of the whole wallet.
 type GetBalanceSnapshotCmd struct {
-	Account string
 	MinConf *int `jsonrpcdefault:"1"`
 }
 
 // SendPaymentCmd submits a reviewed quote in the same integer units.
-// Amount is the reviewed recipient amount, including for Max.
+// Amount is the reviewed recipient amount, including for Max. It always pays from the whole wallet.
 type SendPaymentCmd struct {
-	Account string
 	Address string
 	Amount  int64
 	FeeRate int64

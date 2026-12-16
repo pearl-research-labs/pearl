@@ -126,12 +126,12 @@ type paymentPlan struct {
 	proofs   map[chainhash.Hash]chainhash.Hash
 }
 
-// QuotePayment accepts one output. For Max only its script is used. A nil
-// account pays from all accounts.
-func (w *Wallet) QuotePayment(output *wire.TxOut, account *uint32, minconf int32,
+// QuotePayment accepts one output. For Max only its script is used. It pays
+// from all accounts, as SendPayment does with a nil account.
+func (w *Wallet) QuotePayment(output *wire.TxOut, minconf int32,
 	rate btcutil.Amount, maximum bool) (*PaymentQuote, error) {
 
-	plan, err := w.planPayment([]*wire.TxOut{output}, account, minconf, rate, maximum)
+	plan, err := w.planPayment([]*wire.TxOut{output}, nil, minconf, rate, maximum)
 	if err != nil {
 		return nil, err
 	}

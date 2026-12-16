@@ -92,7 +92,6 @@ test('review preserves exact grains, approved ancestors and quoted inputs throug
   assert.deepEqual(await bridge.wallet.sendPayment(review), {ok: true, txid, warning: 'Pending'});
   assert.equal(requests[0].method, 'sendpayment');
   assert.deepEqual(requests[0].params, [
-    '*',
     'recipient',
     298221,
     1000,
@@ -130,7 +129,7 @@ test('send large safe integer amounts without a PRL round trip', async () => {
   const amount = 2 ** 52 + 1;
   const result = await bridge.wallet.sendPayment({...review, quote: {...review.quote, amount}});
   assert.equal(result.ok, true);
-  assert.equal(requests[0].params[2], amount);
+  assert.equal(requests[0].params[1], amount);
 });
 
 test('reject inexact rates and amounts before submitting the reviewed payment', async () => {
@@ -149,10 +148,10 @@ test('Max requests a read-only wallet quote at zero depth', async () => {
   const {bridge, requests} = walletBridge({result: {...review.quote, change: 0, total_debit: 300000}, error: null});
   await bridge.wallet.quotePayment('recipient', 0, 1000, true);
   assert.equal(requests[0].method, 'getpaymentquote');
-  assert.deepEqual(requests[0].params, ['*', 'recipient', 0, 1000, 0, true]);
+  assert.deepEqual(requests[0].params, ['recipient', 0, 1000, 0, true]);
 });
 
-test('balance and payments cover the whole wallet while new addresses come from account zero', async () => {
+test('balance and payments take no account while new addresses come from account zero', async () => {
   const base = {confirmed: 0, verified_change: 0, pending: 0, immature: 0, reserved: 0, locked: 0, available: 0};
   const replies = {
     getbalancesnapshot: base,
@@ -166,8 +165,13 @@ test('balance and payments cover the whole wallet while new addresses come from 
   await bridge.wallet.sendPayment(review);
   await bridge.wallet.getNewAddress();
   assert.deepEqual(
-    requests.map(r => [r.method, r.params[0]]),
-    [['getbalancesnapshot', '*'], ['getpaymentquote', '*'], ['sendpayment', '*'], ['getnewaddress', '']]
+    requests.map(r => [r.method, r.params.slice(0, 2)]),
+    [
+      ['getbalancesnapshot', [0]],
+      ['getpaymentquote', ['recipient', 298221]],
+      ['sendpayment', ['recipient', 298221]],
+      ['getnewaddress', ['']],
+    ]
   );
 });
 

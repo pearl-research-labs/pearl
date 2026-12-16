@@ -69,20 +69,19 @@ current parameters and result fields. `getinfo` reports wallet fields only.
 ### Addresses and accounts
 
 The default account is account zero even if it was renamed. In address
-requests, balances, quotes and reviewed sends, an empty account string
-selects account zero. An explicit name always follows the named account.
+requests and balances, an empty account string selects account zero. An
+explicit name always follows the named account.
 Legacy unreviewed sends still require a name or `"*"` when taking an account.
 
-In `getpaymentquote`, `sendpayment` and `sendmany`, the account `"*"` pays
-from the whole wallet, as `"*"` reads the whole wallet in `getbalance` and
-`getbalancesnapshot`. Oyster still pays from the coins of one account when
-one can: the default account first, then the others in account order. A
-payment that no single account can fund joins coins of several accounts in
-one transaction, which links them on-chain. Change of a `"*"` payment goes
-to the default account. An empty string or a name pays from that account
-only and returns change to it, as before. Submit a review with the account
-argument of its quote. Another argument is accepted only when it selects
-the same inputs.
+`getbalancesnapshot`, `getpaymentquote` and `sendpayment` take no account
+argument. They always read and pay from the whole wallet. In `sendmany`, the
+account `"*"` pays from the whole wallet too, as `"*"` reads the whole
+wallet in `getbalance`. A whole-wallet payment still pays from the coins of
+one account when one can: the default account first, then the others in
+account order. A payment that no single account can fund joins coins of
+several accounts in one transaction, which links them on-chain. Max spends
+every eligible coin. Change goes to the default account. In `sendmany`, an
+empty string or a name pays from that account only and returns change to it.
 
 Oyster no longer creates or renames accounts. `createnewaccount`,
 `renameaccount`, `getaccount` and `getaccountaddress` return
@@ -145,20 +144,20 @@ from a known common ancestor if the wallet reports `Block not found`.
 
 #### Review and submit
 
-1. Call `getbalancesnapshot` with an account name or `"*"` and the spending
-   depth. It returns integer grains and the verified wallet tip. Confirmed
-   funds include locked coins and exclude the confirmed inputs shown under
-   `reserved`. Verified change, tentative receipts and immature coinbase
-   credits are separate. `available` counts eligible inputs before fees.
-   Balances can be stale offline. Check `status.send_unavailable`.
+1. Call `getbalancesnapshot` with the spending depth. It returns integer
+   grains and the verified wallet tip. Confirmed funds include locked coins
+   and exclude the confirmed inputs shown under `reserved`. Verified change,
+   tentative receipts and immature coinbase credits are separate.
+   `available` counts eligible inputs before fees. Balances can be stale
+   offline. Check `status.send_unavailable`.
 2. Call `getpaymentquote` with positional arguments
-   `[account, address, amountGrains, grainsPer1000vB, minconf, max]`.
+   `[address, amountGrains, grainsPer1000vB, minconf, max]`.
    Set amount to zero for Max. A locked wallet can quote. Review `amount`,
    `fee`, `total_debit`, `change`, `input_count`, `vsize` and `ancestors`.
    `inputs` lists the selected inputs in transaction order as
    `{"txid":"...","vout":n}` objects. No input is reserved yet.
 3. Call `sendpayment` with
-   `[account, address, amountGrains, grainsPer1000vB, minconf, review]`.
+   `[address, amountGrains, grainsPer1000vB, minconf, review]`.
    Pass the quoted recipient amount even for Max. For example, the review
    `{"fee_limit":154,"max":false,"ancestors":[],"inputs":[{"txid":"...","vout":0}]}`
    authorizes a total fee of at most 154 grains, no pending parents and

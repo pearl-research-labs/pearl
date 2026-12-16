@@ -126,7 +126,7 @@ func (c *client) walletLocked() (bool, error) {
 
 func (c *client) snapshot() (*btcjson.GetBalanceSnapshotResult, error) {
 	var result btcjson.GetBalanceSnapshotResult
-	err := c.rawCall("getbalancesnapshot", &result, "*", 1)
+	err := c.rawCall("getbalancesnapshot", &result, 1)
 	return &result, err
 }
 
@@ -210,11 +210,12 @@ func (c *client) rebroadcastTransaction(txid string, parents []string) (*btcjson
 	return &res, nil
 }
 
-func (c *client) quote(account, address string,
+// quote asks for a payment from the whole wallet.
+func (c *client) quote(address string,
 	amount, rate btcutil.Amount, maximum bool) (*btcjson.GetPaymentQuoteResult, error) {
 
 	var res btcjson.GetPaymentQuoteResult
-	if err := c.rawCall("getpaymentquote", &res, account, address, int64(amount), int64(rate), 1, maximum); err != nil {
+	if err := c.rawCall("getpaymentquote", &res, address, int64(amount), int64(rate), 1, maximum); err != nil {
 		return nil, err
 	}
 	// The CLI requests confirmed inputs. Never approve an unexpected
@@ -228,12 +229,12 @@ func (c *client) quote(account, address string,
 	return &res, nil
 }
 
-func (c *client) send(account, address string, rate btcutil.Amount,
+func (c *client) send(address string, rate btcutil.Amount,
 	maximum bool, q *btcjson.GetPaymentQuoteResult) (*btcjson.ReviewedSendResult, error) {
 
 	review := btcjson.PaymentReview{FeeLimit: q.Fee, Max: maximum, Ancestors: q.Ancestors, Inputs: q.Inputs}
 	var res btcjson.ReviewedSendResult
-	err := c.rawCall("sendpayment", &res, account, address, q.Amount, int64(rate), 1, review)
+	err := c.rawCall("sendpayment", &res, address, q.Amount, int64(rate), 1, review)
 	if err == nil && res.TxID == "" {
 		return nil, errors.New("missing payment ID in the wallet reply")
 	}
