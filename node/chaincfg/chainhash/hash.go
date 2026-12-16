@@ -73,10 +73,17 @@ type Hash [HashSize]byte
 // String returns the Hash as the hexadecimal string of the byte-reversed
 // hash.
 func (hash Hash) String() string {
+	var buf [MaxHashStringSize]byte
+	hash.encodeHex(buf[:])
+	return string(buf[:])
+}
+
+// encodeHex writes the display form into a MaxHashStringSize-byte buffer.
+func (hash Hash) encodeHex(dst []byte) {
 	for i := 0; i < HashSize/2; i++ {
 		hash[i], hash[HashSize-1-i] = hash[HashSize-1-i], hash[i]
 	}
-	return hex.EncodeToString(hash[:])
+	hex.Encode(dst, hash[:])
 }
 
 // CloneBytes returns a copy of the bytes which represent the hash as a byte
@@ -117,7 +124,11 @@ func (hash *Hash) IsEqual(target *Hash) bool {
 
 // MarshalJSON serialises the hash as a JSON appropriate string value.
 func (hash Hash) MarshalJSON() ([]byte, error) {
-	return json.Marshal(hash.String())
+	// Hex digits need no JSON escaping.
+	buf := make([]byte, MaxHashStringSize+2)
+	buf[0], buf[len(buf)-1] = '"', '"'
+	hash.encodeHex(buf[1 : len(buf)-1])
+	return buf, nil
 }
 
 // UnmarshalJSON parses the hash with JSON appropriate string value.
