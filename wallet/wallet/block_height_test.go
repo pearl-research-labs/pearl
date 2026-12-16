@@ -26,7 +26,7 @@ func (c *heightCountingChainClient) GetBlockHeight(*chainhash.Hash) (int32, erro
 }
 
 // TestV115BlockHeight pins that the v1.1.5 simnet wallet stores the hash of every block from the genesis block to its
-// sync height, and that BlockHeight and BlockHashAt answer from those hashes. Since the stored hashes reach the
+// sync height, and that BlockHeight and ListSinceBlock answer from those hashes. Since the stored hashes reach the
 // genesis block, a hash the wallet does not store is not found without asking the chain backend. It does not run in
 // parallel, since it sets the package-level key scopes.
 func TestV115BlockHeight(t *testing.T) {
@@ -62,9 +62,9 @@ func TestV115BlockHeight(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, int32(height), got)
 
-		gotHash, err := w.BlockHashAt(int32(height))
+		_, gotHash, err := w.ListSinceBlock(nil, int64(v115SyncedHeight+1-height))
 		require.NoError(t, err)
-		require.Equal(t, hash, *gotHash)
+		require.Equal(t, hash, gotHash)
 	}
 
 	_, err = w.BlockHeight(&chainhash.Hash{1})
@@ -85,11 +85,10 @@ func TestV115ListSinceBlockSyncBlock(t *testing.T) {
 
 	committed := w.Manager.SyncedTo()
 	require.Equal(t, int32(v115SyncedHeight), committed.Height)
-	before, syncBlock, err := w.ListSinceBlock(0, -1)
+	before, syncBlock, err := w.ListSinceBlock(nil, 1)
 	require.NoError(t, err)
 	require.NotEmpty(t, before)
-	require.Equal(t, committed.Height, syncBlock.Height)
-	require.Equal(t, committed.Hash, syncBlock.Hash)
+	require.Equal(t, committed.Hash, syncBlock)
 
 	next := waddrmgr.BlockStamp{Height: v115SyncedHeight + 1, Hash: chainhash.Hash{0xcc}, Timestamp: committed.Timestamp}
 	held := &heldCommitTx{}
@@ -101,20 +100,18 @@ func TestV115ListSinceBlockSyncBlock(t *testing.T) {
 		}
 		require.Equal(t, committed.Height, w.Manager.SyncedTo().Height)
 
-		during, syncBlock, err := w.ListSinceBlock(0, -1)
+		during, syncBlock, err := w.ListSinceBlock(nil, 1)
 		require.NoError(t, err)
-		require.Equal(t, committed.Height, syncBlock.Height)
-		require.Equal(t, committed.Hash, syncBlock.Hash)
+		require.Equal(t, committed.Hash, syncBlock)
 		require.Equal(t, before, during)
 		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, committed.Height, w.Manager.SyncedTo().Height)
 
-	after, syncBlock, err := w.ListSinceBlock(0, -1)
+	after, syncBlock, err := w.ListSinceBlock(nil, 1)
 	require.NoError(t, err)
-	require.Equal(t, next.Height, syncBlock.Height)
-	require.Equal(t, next.Hash, syncBlock.Hash)
+	require.Equal(t, next.Hash, syncBlock)
 	require.Len(t, after, len(before))
 	for i := range after {
 		require.Equal(t, before[i].Confirmations+1, after[i].Confirmations)
@@ -124,4 +121,34 @@ func TestV115ListSinceBlockSyncBlock(t *testing.T) {
 		f()
 	}
 	require.Equal(t, next.Height, w.Manager.SyncedTo().Height)
+}
+
+type afterViewDB struct {
+	walletdb.DB
+	after func()
+}
+
+func (db *afterViewDB) View(f func(walletdb.ReadTx) error, reset func()) error {
+	err := db.DB.View(f, reset)
+	if db.after != nil {
+		hook := db.after
+		db.after = nil
+		hook()
+	}
+	return err
+}
+
+func TestListSinceBlockRevalidatesStartAfterReorg(t *testing.T) {
+	w, _ := testWallet(t)
+	t.Cleanup(w.Stop)
+	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight)
+	setBirthdayBlock(t, w)
+	old := w.Manager.SyncedTo()
+	w.db = &afterViewDB{DB: w.db, after: func() {
+		require.NoError(t, walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+			return w.connectBlock(tx, blockMeta(canonicalBranch, forkHeight))
+		}))
+	}}
+	_, _, err := w.ListSinceBlock(&old.Hash, 1)
+	require.ErrorIs(t, err, ErrBlockNotFound)
 }

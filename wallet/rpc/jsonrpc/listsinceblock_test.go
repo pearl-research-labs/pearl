@@ -213,7 +213,7 @@ func TestListSinceBlockOlderBlocks(t *testing.T) {
 	older, stale, above, unknown := chainhash.Hash{3}, chainhash.Hash{0x77}, chainhash.Hash{8}, chainhash.Hash{9}
 	service := &olderBlocksChainService{
 		heights: map[chainhash.Hash]int32{older: 3, stale: 7, above: 8, tip: 7},
-		hashes:  map[int64]chainhash.Hash{3: older, 5: {5}},
+		hashes:  map[int64]chainhash.Hash{3: older, 5: {5}, 7: tip},
 	}
 
 	t.Run("spv", func(t *testing.T) {
@@ -329,12 +329,14 @@ func TestV115ListSinceBlockZeroHash(t *testing.T) {
 	})
 
 	t.Run("spv", func(t *testing.T) {
+		hash114, err := chainhash.NewHashFromStr(v115Hash114)
+		require.NoError(t, err)
 		hash113, err := chainhash.NewHashFromStr(v115Hash113)
 		require.NoError(t, err)
 		contradicting := chainhash.Hash{0x77}
 		service := &olderBlocksChainService{
 			heights: map[chainhash.Hash]int32{*hash113: 113, contradicting: 112},
-			hashes:  map[int64]chainhash.Hash{113: *hash113},
+			hashes:  map[int64]chainhash.Hash{113: *hash113, 114: *hash114},
 		}
 		w := openV115WalletWithZeroHash(t)
 		w.SynchronizeRPC(&chain.NeutrinoClient{CS: service})
@@ -415,8 +417,8 @@ func TestV115ListSinceBlockAfterReorg(t *testing.T) {
 	client.ntfns <- chain.BlockDisconnected(block(*tip, 114))
 	client.ntfns <- chain.BlockConnected(block(branch114, 114))
 	client.ntfns <- chain.BlockConnected(block(branch115, 115))
-	// The manager's sync state changes before the database transaction that stores the hash commits, so wait for
-	// listsinceblock itself to answer with the new tip.
+	// The notifications are handled on another goroutine, so wait for listsinceblock itself to answer with the new
+	// tip.
 	require.Eventually(t, func() bool {
 		resp, rpcErr := callHandler(t, w, "listsinceblock")
 		return rpcErr == nil && resp.(btcjson.ListSinceBlockResult).LastBlock == branch115.String()

@@ -4,8 +4,12 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcjson"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
+	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -177,4 +181,69 @@ func TestRescanCatchUpFailure(t *testing.T) {
 		w.connectTestBlock(t, c.rescanChainClient)
 		w.requireSyncedHeight(t, rescanTestTip+1, "after the next block")
 	})
+}
+
+// TestReadersUseCommittedSyncHeight checks that the listings, TotalReceivedForAddr and BlockHeight take the wallet's
+// sync height from the database transaction they read, as the balance paths do. The manager's in-memory height moves
+// only once a write has committed, so for a moment it is one block behind the rows. A reader that counted from it
+// would show one confirmation too few and would not find the newest block.
+func TestReadersUseCommittedSyncHeight(t *testing.T) {
+	t.Parallel()
+
+	f := newUnspentFixture(t)
+	w := f.w
+	const nextHeight = unspentFixtureSynced + 1
+	next := waddrmgr.BlockStamp{Height: nextHeight, Hash: blockHashAt(nextHeight), Timestamp: time.Unix(1387737310, 0)}
+	var tip *fixtureOutput
+	for _, out := range f.outputs {
+		if out.label == "tip" {
+			tip = out
+		}
+	}
+	require.NotNil(t, tip)
+	_, addrs, _, err := txscript.ExtractPkScriptAddrs(tip.script, w.chainParams)
+	require.NoError(t, err)
+	require.Len(t, addrs, 1)
+
+	type answers struct {
+		all, page, byAddr []btcjson.ListTransactionsResult
+		received          btcutil.Amount
+		height            int32
+	}
+	read := func(t *testing.T) answers {
+		t.Helper()
+
+		var a answers
+		var err error
+		a.all, err = w.ListAllTransactions()
+		require.NoError(t, err)
+		a.page, err = w.ListTransactions(0, 100)
+		require.NoError(t, err)
+		a.byAddr, err = w.ListAddressTransactions(map[string]struct{}{string(addrs[0].ScriptAddress()): {}})
+		require.NoError(t, err)
+		// The output mined at the old sync height has two confirmations once the new block is recorded.
+		a.received, err = w.TotalReceivedForAddr(addrs[0], 2)
+		require.NoError(t, err)
+		a.height, err = w.BlockHeight(&next.Hash)
+		require.NoError(t, err)
+		return a
+	}
+
+	// What each reader answers once memory and the database agree on the new block.
+	setSyncedTip(t, w, next.Height)
+	want := read(t)
+	require.Equal(t, tip.amount, want.received)
+	require.Equal(t, next.Height, want.height)
+	require.NotEmpty(t, want.byAddr)
+
+	// Back to the old block, then the new block again with the commit callbacks held: the database has it and memory
+	// does not yet.
+	setSyncedTip(t, w, unspentFixtureSynced)
+	release := setSyncedToHeld(t, w, next)
+	require.Equal(t, int32(unspentFixtureSynced), w.Manager.SyncedTo().Height, "memory is behind the database")
+	require.Equal(t, want, read(t))
+
+	release()
+	require.Equal(t, next.Height, w.Manager.SyncedTo().Height)
+	require.Equal(t, want, read(t))
 }
