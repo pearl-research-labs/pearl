@@ -177,6 +177,18 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
 
 	addrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
 	txNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
+	live := block != nil && watched == nil && w.liveLookahead != nil
+	if live {
+		// A pending payment can mark newly issued change used before its
+		// first confirmation. Check before insertion consumes that record.
+		pending, err := w.TxStore.UniqueTxDetails(txNs, &rec.Hash, nil)
+		if err != nil {
+			return nil, err
+		}
+		if pending != nil && len(pending.Credits) != 0 {
+			return nil, errDiscoverAddress
+		}
+	}
 	_, err := w.TxStore.InsertTxCheckIfExists(txNs, rec, block)
 	if err != nil {
 		return nil, err
@@ -190,7 +202,7 @@ func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
 		}
 		// NewAddress can register a script beyond the original lookahead.
 		// Its first receipt also needs a full block and a fresh window.
-		if block != nil && watched == nil && w.liveLookahead != nil {
+		if live {
 			_, match := w.liveLookahead[string(output.PkScript)]
 			if match || (ma != nil && !ma.Used(addrNs)) {
 				return nil, errDiscoverAddress

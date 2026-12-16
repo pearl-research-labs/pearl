@@ -25,6 +25,20 @@ func (scan *recoveryScan) activeData(w *Wallet, dbtx walletdb.ReadTx) ([]btcutil
 	ns := dbtx.ReadBucket(waddrmgrNamespaceKey)
 	manager := w.Manager.ScopedKeyManager()
 	scan.request.Scripts = make(map[string]struct{})
+	// Change and self-payments mark an address used at signing. Its first
+	// confirmation must still check the history exposed by issuance.
+	pending := make(map[string]bool)
+	if scan.paths != nil {
+		txs, err := w.TxStore.UnminedTxs(dbtx.ReadBucket(wtxmgrNamespaceKey))
+		if err != nil {
+			return nil, err
+		}
+		for _, tx := range txs {
+			for _, out := range tx.TxOut {
+				pending[string(out.PkScript)] = true
+			}
+		}
+	}
 	var addrs []btcutil.Address
 	err := manager.ForEachAccount(ns, func(account uint32) error {
 		props, err := manager.AccountProperties(ns, account)
@@ -47,7 +61,7 @@ func (scan *recoveryScan) activeData(w *Wallet, dbtx walletdb.ReadTx) ([]btcutil
 			}
 			scan.request.Scripts[string(script)] = struct{}{}
 			addrs = append(addrs, ma.Address())
-			if scan.paths != nil && !ma.Used(ns) {
+			if scan.paths != nil && (pending[string(script)] || !ma.Used(ns)) {
 				branch := waddrmgr.ExternalBranch
 				if ma.Internal() {
 					branch = waddrmgr.InternalBranch

@@ -497,9 +497,9 @@ func (c *liveRecoveryClient) FilterBlocks(req *chain.FilterBlocksRequest) (*chai
 }
 
 type liveWindowCase struct {
-	name                 string
-	issued, first, other uint32
-	earlier, reopen      bool
+	name                     string
+	issued, first, other     uint32
+	earlier, reopen, pending bool
 }
 
 func TestLiveRecoveryWindow(t *testing.T) {
@@ -510,6 +510,9 @@ func TestLiveRecoveryWindow(t *testing.T) {
 		{name: "earlier receipt", issued: 1, earlier: true},
 		{name: "unissued match after issuance", issued: 1, first: 2, other: 3, earlier: true},
 		{name: "unissued match after restart", issued: 1, first: 2, other: 3, earlier: true, reopen: true},
+		{name: "pending payment", issued: 1, earlier: true, pending: true},
+		{name: "pending after restart", issued: 1, earlier: true, reopen: true, pending: true},
+		{name: "pending beyond window", issued: 3, earlier: true, pending: true},
 		{name: "restart between blocks", issued: 1, earlier: true, reopen: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) { testLiveRecoveryWindow(t, tc) })
@@ -572,6 +575,16 @@ func testLiveRecoveryWindow(t *testing.T, tc liveWindowCase) {
 		c.barrier(t)
 		require.Equal(t, c.tip, w.SyncedTo().Height)
 	}
+	if tc.pending {
+		// Local change and self-payments mark an address used before
+		// confirmation. Its first block can still expose an earlier receipt.
+		rec, err := wtxmgr.NewTxRecordFromMsgTx(payment, time.Now())
+		require.NoError(t, err)
+		require.NoError(t, walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+			_, err := w.addRelevantTx(tx, rec, nil, nil)
+			return err
+		}))
+	}
 	c.tip++
 	if tc.reopen {
 		reopened := reopenSnapshot(t, w.Wallet)
@@ -610,8 +623,8 @@ func testLiveRecoveryWindow(t *testing.T, tc liveWindowCase) {
 		return
 	}
 
-	// Detach the discovery block. The wallet retains the derived addresses,
-	// so reattaching the block can use the ordinary live credit path.
+	// Detached receipts become pending. On reattachment, recheck their
+	// history just as for a pending self-payment, without relaying them.
 	c.tip--
 	c.rescanResults <- nil
 	meta := wtxmgr.BlockMeta{Block: wtxmgr.Block{Height: b.Height, Hash: b.Hash}, Time: b.Timestamp}
@@ -621,11 +634,14 @@ func testLiveRecoveryWindow(t *testing.T, tc liveWindowCase) {
 	require.Equal(t, initial.start, back.start)
 	require.Contains(t, encodeAddrs(back.addrs), next.EncodeAddress())
 	c.tip++
+	c.rescanResults <- nil
 	second, err := wtxmgr.NewTxRecordFromMsgTx(later, b.Timestamp)
 	require.NoError(t, err)
 	c.notify(t, chain.FilteredBlockConnected{PrevHash: initial.start, Block: &meta,
 		RelevantTxs: []*wtxmgr.TxRecord{rec, second}})
 	c.barrier(t)
+	reattached := receive(t, c.rescans, "watches after reattachment")
+	require.Equal(t, b.Hash, reattached.start)
 	require.Equal(t, b.Hash, w.SyncedTo().Hash)
 	require.Equal(t, b.Height, txDetails(t, w.Wallet, second.Hash).Block.Height)
 	require.Empty(t, c.rescans)
