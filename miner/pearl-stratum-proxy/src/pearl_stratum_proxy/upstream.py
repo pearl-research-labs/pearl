@@ -2,7 +2,6 @@
 
 from collections.abc import Awaitable, Callable
 
-from miner_utils import get_logger
 from miner_utils.stratum import (
     METHOD_SUBSCRIBE,
     AsyncStratumConnection,
@@ -15,8 +14,6 @@ from miner_utils.stratum import (
 from pearl_stratum_proxy import metrics
 from pearl_stratum_proxy.config import ProxyPoolConfig
 from pearl_stratum_proxy.protocol import SUBSCRIBE_AGENT
-
-logger = get_logger(__name__)
 
 
 class Upstream:
@@ -63,8 +60,13 @@ class Upstream:
     async def _handshake(self) -> None:
         result = await self._conn.call(METHOD_SUBSCRIBE, [SUBSCRIBE_AGENT])
         extranonce1, extranonce2_size = parse_subscribe_result(result)
-        if extranonce2_size < 1:
-            raise ConnectionError("Pool advertised no extranonce2; nothing to relay")
+        if extranonce2_size < 4:
+            # Each gateway draws one random extranonce2 per job; a smaller space
+            # makes fleet gateways collide on the same coinbase.
+            raise ConnectionError(
+                f"Pool advertised extranonce2_size={extranonce2_size}; "
+                "a fleet needs at least 4 bytes to avoid coinbase collisions"
+            )
         metrics.UPSTREAM_HANDSHAKES.inc()
         await self._on_subscribed(extranonce1.hex(), extranonce2_size)
         await authorize(self._conn, self.user, self.pool.authorize_password)

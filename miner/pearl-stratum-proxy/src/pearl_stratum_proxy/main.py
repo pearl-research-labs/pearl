@@ -19,7 +19,7 @@ async def run() -> None:
             lambda: proxy.authorized_count,
             lambda: proxy.upstream.is_connected,
         )
-        start_http_server(proxy.cfg.metrics_port, proxy.cfg.bind_host)
+        start_http_server(proxy.cfg.metrics_port, proxy.cfg.metrics_bind_host)
     await proxy.start()
 
     stop = asyncio.Event()

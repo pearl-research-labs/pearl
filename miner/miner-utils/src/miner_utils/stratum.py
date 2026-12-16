@@ -77,7 +77,7 @@ class PoolConfig(BaseSettings):
 
     Environment variables override defaults:
     - POOL_STRATUM_URL (e.g. stratum+ssl://host:3443)
-    - POOL_MINING_ADDRESS (the address the pool pays; defaults to PEARLD_MINING_ADDRESS)
+    - POOL_MINING_ADDRESS (the address the pool pays; the gateway falls back to PEARLD_MINING_ADDRESS)
     - POOL_WORKER (required)
     - POOL_PASSWORD
     - POOL_RECONNECT_DELAY_SECONDS
@@ -428,11 +428,15 @@ class AsyncStratumConnection:
             logger.exception(f"Ignoring pool notification that failed to handle: {line!r}")
 
 
+class AuthorizationError(ConnectionError):
+    """The pool answered mining.authorize with something other than true."""
+
+
 async def authorize(conn: AsyncStratumConnection, user: str, password: str) -> None:
     """mining.authorize; raises unless the pool answers true."""
     result = await conn.call(METHOD_AUTHORIZE, [user, password])
     if result is not True:
-        raise ConnectionError(f"Pool authorization failed: {result}")
+        raise AuthorizationError(f"Pool authorization failed: {result}")
     logger.info(f"Authorized as {user}")
 
 

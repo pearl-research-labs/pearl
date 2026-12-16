@@ -26,7 +26,7 @@ POOL_DIFF_MAX_BITS = 0x1B00FFFF
 # A difficulty-1 share is ~2**48 attempts.
 HASHES_PER_DIFFICULTY = 1 << 48
 
-_HEX = re.compile(r"(?:[0-9a-fA-F]{2})*")
+_HEX = re.compile(r"[0-9a-fA-F]*")
 
 
 def encode_line(msg: dict[str, Any]) -> bytes:
@@ -43,6 +43,7 @@ def valid_submit(params: list[Any], extranonce2_size: int) -> bool:
         and len(extranonce2) == 2 * extranonce2_size
         and len(ntime) == NTIME_HEX_LEN
         and 0 < len(zkcert) <= MAX_ZKCERT_HEX_LEN
+        and len(zkcert) % 2 == 0
         and all(_HEX.fullmatch(h) for h in (extranonce2, ntime, zkcert))
     )
 

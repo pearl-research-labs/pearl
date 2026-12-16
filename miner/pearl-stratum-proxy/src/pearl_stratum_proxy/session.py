@@ -42,4 +42,6 @@ class Session:
         if reason:
             logger.warning(f"Dropping gateway {self.peer} ({self.worker}): {reason}")
             metrics.SESSIONS_DROPPED.inc(self.worker, reason)
+        if self.writer.transport.get_write_buffer_size():
+            self.writer.transport.abort()  # A wedged peer never drains; don't wait for it.
         self.writer.close()

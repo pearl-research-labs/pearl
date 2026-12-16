@@ -144,8 +144,15 @@ class TestPoolStratumClient:
         await stop_listener(listen_task)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "authorize_response",
+        [
+            {"result": None, "error": [24, "Unauthorized worker", None]},
+            {"result": False, "error": None},
+        ],
+    )
     async def test_pool_rejecting_a_walletless_gateway_names_the_missing_wallet(
-        self, pool_config: PoolConfig, work_cache: WorkCache
+        self, pool_config: PoolConfig, work_cache: WorkCache, authorize_response
     ):
         """A gateway with no wallet pointed at a pool, not a proxy, says what to set."""
         client, reader, writer = make_connected_client(pool_config, work_cache, None)
@@ -157,11 +164,31 @@ class TestPoolStratumClient:
         await wait_for_write_count(writer, 2)
         authorize_req = latest_request(writer)
         assert authorize_req["params"][0] == "gateway"
-        reader.feed_line(
-            {"id": authorize_req["id"], "result": None, "error": [24, "Unauthorized worker", None]}
-        )
+        reader.feed_line({"id": authorize_req["id"], **authorize_response})
 
         with pytest.raises(ConnectionError, match="POOL_MINING_ADDRESS"):
+            await handshake
+
+        await stop_listener(listen_task)
+
+    @pytest.mark.asyncio
+    async def test_walletless_gateway_keeps_a_dropped_connections_own_error(
+        self, pool_config: PoolConfig, work_cache: WorkCache, monkeypatch
+    ):
+        """Only the pool's refusal is blamed on the missing wallet, not a lost connection."""
+
+        async def dropped(*_):
+            raise ConnectionError("connection reset")
+
+        monkeypatch.setattr("pearl_gateway.pool_stratum_client.authorize", dropped)
+        client, reader, writer = make_connected_client(pool_config, work_cache, None)
+        listen_task = start_listener(client)
+
+        handshake = asyncio.create_task(client._subscribe_and_authorize())
+        await wait_for_write_count(writer, 1)
+        reader.feed_line({"id": latest_request(writer)["id"], "result": [[], "deadbeef", 4]})
+
+        with pytest.raises(ConnectionError, match="^connection reset$"):
             await handshake
 
         await stop_listener(listen_task)
