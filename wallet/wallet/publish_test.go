@@ -11,10 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/btcsuite/btclog"
 	"github.com/btcsuite/websocket"
@@ -587,56 +584,32 @@ func TestSPVPendingPaymentSurvivesReopen(t *testing.T) {
 	assert.False(t, hasOutPoint(unspent, funding))
 }
 
-func TestSPVRebroadcastDuringInitialSend(t *testing.T) {
+func TestSPVSubmissionReservesInputs(t *testing.T) {
 	w, cleanup := testWallet(t)
 	t.Cleanup(cleanup)
 	funding := fundWallet(t, w, 100_000)
-	initialTx := make(chan *wire.MsgTx, 1)
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	finishInitial := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(finishInitial)
-	var broadcasts atomic.Int32
-	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(tx *wire.MsgTx) error {
-		if broadcasts.Add(1) == 1 {
-			initialTx <- tx.Copy()
-			<-release
+	w.chainClient = &scriptedChainClient{
+		backEnd: "neutrino",
+		notify: func([]btcutil.Address) error {
+			pending, _ := walletTxState(t, w)
+			require.Len(t, pending, 1)
+			_, err := w.RemoveTransaction(pending[0].TxHash())
+			require.ErrorIs(t, err, errSubmitting)
+			return nil
+		},
+		send: func(tx *wire.MsgTx) error {
+			_, err := w.RebroadcastTransaction(tx.TxHash())
+			require.ErrorIs(t, err, errSubmitting)
 			return chain.ErrTxNotRelayed
-		}
-		return nil
-	}}
-	output := externalTaprootOutput(t, 50_000)
-	sendResult := make(chan error, 1)
-	go func() {
-		_, err := w.SendOutputs([]*wire.TxOut{output}, 0, 1, 1000)
-		sendResult <- err
-	}()
-	var tx *wire.MsgTx
-	select {
-	case tx = <-initialTx:
-	case <-time.After(5 * time.Second):
-		t.Fatal("initial send did not reach backend")
+		},
 	}
-	rebroadcastResult := make(chan error, 1)
-	go func() {
-		_, err := w.RebroadcastTransaction(tx.TxHash())
-		rebroadcastResult <- err
-	}()
-	// A concurrent rebroadcast hands the bytes to a peer before the initial attempt reports no relay. Neither
-	// attempt can erase the payment.
-	select {
-	case err := <-rebroadcastResult:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("rebroadcast did not finish")
-	}
-	finishInitial()
-	require.NoError(t, <-sendResult)
-	assert.EqualValues(t, 2, broadcasts.Load())
-	unmined, unspent := walletTxState(t, w)
-	require.Len(t, unmined, 1)
-	assert.Equal(t, tx.TxHash(), unmined[0].TxHash())
-	assert.False(t, hasOutPoint(unspent, funding))
+	tx := sendTo(t, w, 50_000, 1)
+	pending, unspent := walletTxState(t, w)
+	require.Len(t, pending, 1)
+	require.Equal(t, tx.TxHash(), pending[0].TxHash())
+	require.False(t, hasOutPoint(unspent, funding))
+	_, err := w.RemoveTransaction(tx.TxHash())
+	require.NoError(t, err)
 }
 
 // The signed payment is committed to the transaction store before the backend is asked to relay it, so a relay

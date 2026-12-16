@@ -90,7 +90,7 @@ type Wallet struct {
 
 	newAddrMtx sync.Mutex
 
-	// A newly created pearld payment reserves inputs immediately but can still
+	// A newly created payment reserves inputs immediately but can still
 	// fail before acceptance. Protect its first attempt from competing relay,
 	// removal and child spends. Never hold pendingMu across backend calls.
 	pendingMu  sync.Mutex
@@ -2561,19 +2561,17 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 
 	// Reserve the selected inputs before another send can select them.
 	var ourAddrs []btcutil.Address
-	var firstAttempt bool
 	created, err := w.createTx(outputs, account, minconf, satPerKb, func(tx *txauthor.AuthoredTx) error {
 		if chainClient, err = w.requireConnectedChainClient(); err != nil {
 			return err
 		}
-		firstAttempt = chainClient.BackEnd() != "neutrino"
-		ourAddrs, err = w.recordTransaction(tx.Tx, firstAttempt)
+		ourAddrs, err = w.recordTransaction(tx.Tx, true)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := w.publishPayment(chainClient, created.Tx, ourAddrs, firstAttempt); err != nil {
+	if err := w.publishPayment(chainClient, created.Tx, ourAddrs, true); err != nil {
 		return nil, err
 	}
 	return created.Tx, nil
@@ -2613,7 +2611,7 @@ func (w *Wallet) recordTransaction(tx *wire.MsgTx, firstAttempt bool) ([]btcutil
 	var addrs []btcutil.Address
 	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
 		ns := dbtx.ReadBucket(wtxmgrNamespaceKey)
-		if err := w.TxStore.CheckLocalSpend(ns, rec); err != nil {
+		if err := w.TxStore.CheckLocalSpend(ns, rec, firstAttempt); err != nil {
 			return err
 		}
 		addrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
@@ -2672,7 +2670,7 @@ func (w *Wallet) publishPayment(client chain.Interface, tx *wire.MsgTx, addrs []
 		}()
 	}
 	if err := client.NotifyReceived(addrs); err != nil {
-		if firstAttempt {
+		if firstAttempt && client.BackEnd() != "neutrino" {
 			return w.cancelSubmission(id, err)
 		}
 		log.Warnf("Unable to watch pending transaction %v: %v", id, err)

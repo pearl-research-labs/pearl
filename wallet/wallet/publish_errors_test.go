@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,6 +45,24 @@ func TestFullNodeFirstAttemptIsPrivate(t *testing.T) {
 	}
 	_, err := w.SendOutputs([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000)
 	require.ErrorIs(t, err, pearldDoubleSpend)
+	pending, spendable := walletTxState(t, w)
+	require.Empty(t, pending)
+	require.True(t, hasOutPoint(spendable, funding))
+}
+
+func TestParentRemovedDuringSigning(t *testing.T) {
+	w, cleanup := testWallet(t)
+	t.Cleanup(cleanup)
+	w.chainClient = &scriptedChainClient{backEnd: "pearld"}
+	funding := fundWallet(t, w, 100_000)
+	parent := sendTo(t, w, 50_000, 1)
+	_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 0, 1000, func(tx *txauthor.AuthoredTx) error {
+		_, err := w.RemoveTransaction(parent.TxHash())
+		require.NoError(t, err)
+		_, err = w.recordTransaction(tx.Tx, true)
+		return err
+	})
+	require.ErrorContains(t, err, "no longer available")
 	pending, spendable := walletTxState(t, w)
 	require.Empty(t, pending)
 	require.True(t, hasOutPoint(spendable, funding))
