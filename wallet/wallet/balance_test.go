@@ -26,8 +26,8 @@ import (
 // Wallet.CalculateBalance returns the total of the transaction store's unspent outputs with enough confirmations,
 // leaving out immature coinbase outputs. Each case fills a transaction store with random mined, coinbase and unmined
 // credits, credits spent by mined and by unmined transactions, and blocks above the synced height, then compares both
-// for several confirmation targets and synced heights. TestStoredMinedBalanceRandom in wtxmgr checks that the balance
-// released binaries compute from the stored mined balance gives the same total.
+// for several confirmation targets and synced heights. The store separately checks
+// that the mined total used by released binaries agrees with the credit index.
 func TestBalanceMatchesUnspentOutputs(t *testing.T) {
 	const tipHeight = 1000
 
@@ -37,7 +37,7 @@ func TestBalanceMatchesUnspentOutputs(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
 
 			var scripts [][]byte
-			for i := 0; i < 4; i++ {
+			for range 4 {
 				addr, err := w.NewAddress(waddrmgr.DefaultAccountNum)
 				require.NoError(t, err)
 				script, err := txscript.PayToAddrScript(addr)
@@ -140,7 +140,7 @@ func TestBalanceMatchesUnspentOutputs(t *testing.T) {
 			}
 
 			// Unmined transactions: some pay the wallet from outside, some spend mined or unmined credits.
-			for i := 0; i < 10; i++ {
+			for range 10 {
 				if rng.Intn(2) == 0 {
 					insert(newTx(false, nil), -1)
 				} else {

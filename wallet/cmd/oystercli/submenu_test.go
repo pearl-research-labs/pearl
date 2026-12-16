@@ -5,111 +5,18 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
-	"os"
 	"regexp"
-	"strings"
 	"sync"
 	"testing"
-	"time"
 
-	"charm.land/lipgloss/v2"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// promptStep answers the next prompt: once after has been printed, send is typed as one line.
-type promptStep struct {
-	after, send string
-}
-
-// pickPrompt is what an accessible select prints when it waits for a choice.
-const pickPrompt = "Enter a number between"
-
-// scriptedSession runs the next accessible prompts against steps. It returns printed, which restores the terminal
-// once the prompts are done and reports what they printed, and sofar, which reports what has been printed up to now.
-// Each answer is written only once its prompt is on screen. Stdin stays open while a prompt still waits: at EOF the
-// screen would end with errInputEnded instead of going back. Like endOfInput it swaps the process's standard streams,
-// which t.Setenv keeps from running in parallel with another test.
-func scriptedSession(t *testing.T, steps ...promptStep) (printed, sofar func() string) {
-	t.Helper()
-	t.Setenv("ACCESSIBLE", "1")
-
-	in, inW, err := os.Pipe()
-	require.NoError(t, err)
-	out, outW, err := os.Pipe()
-	require.NoError(t, err)
-
-	var (
-		mu       sync.Mutex
-		buf      bytes.Buffer
-		answered int
-		writeErr error
-	)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		chunk := make([]byte, 4096)
-		offset := 0
-		for {
-			n, err := out.Read(chunk)
-			mu.Lock()
-			buf.Write(chunk[:n])
-			for answered < len(steps) {
-				step := steps[answered]
-				i := strings.Index(buf.String()[offset:], step.after)
-				if i < 0 {
-					break
-				}
-				offset += i + len(step.after)
-				answered++
-				if _, werr := inW.WriteString(step.send + "\n"); werr != nil && writeErr == nil {
-					writeErr = werr
-				}
-			}
-			mu.Unlock()
-			if err != nil {
-				return
-			}
-		}
-	}()
-
-	oldIn, oldOut, oldWriter := os.Stdin, os.Stdout, lipgloss.Writer.Forward
-	os.Stdin, os.Stdout = in, outW
-	lipgloss.Writer.Forward = outW
-	restore := func() {
-		os.Stdin, os.Stdout = oldIn, oldOut
-		lipgloss.Writer.Forward = oldWriter
-	}
-	t.Cleanup(restore)
-
-	printed = func() string {
-		t.Helper()
-		restore()
-		require.NoError(t, outW.Close())
-		<-done
-		require.NoError(t, inW.Close())
-		require.NoError(t, in.Close())
-		mu.Lock()
-		defer mu.Unlock()
-		require.NoError(t, writeErr)
-		assert.Equal(t, len(steps), answered, "every scripted answer was used")
-		return stripANSI(buf.String())
-	}
-	sofar = func() string {
-		mu.Lock()
-		defer mu.Unlock()
-		return stripANSI(buf.String())
-	}
-	return printed, sofar
-}
-
 var ansiEscape = regexp.MustCompile("\x1b\\[[0-9;:?]*[A-Za-z]")
 
-// stripANSI drops the styling so the golden texts below stay readable. The styles come from the same calls before
-// and after any refactor of the screens, so the text is what can change.
 func stripANSI(s string) string {
 	return ansiEscape.ReplaceAllString(s, "")
 }
@@ -123,7 +30,6 @@ type fakeWallet struct {
 	fail   map[string]int
 	count  map[string]int
 	locked bool
-	addrs  []string
 }
 
 // Mainnet addresses, the network fakeRPCClient dials.
@@ -134,7 +40,7 @@ const (
 
 var errFakeRPC = &btcjson.RPCError{Code: btcjson.ErrRPCInternal.Code, Message: "fake failure"}
 
-func (w *fakeWallet) respond(req rpcRequest) interface{} {
+func (w *fakeWallet) respond(req rpcRequest) any {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	call := req.Method
@@ -149,19 +55,13 @@ func (w *fakeWallet) respond(req rpcRequest) interface{} {
 	switch req.Method {
 	case "listaccounts":
 		return w.accounts
-	case "createnewaccount":
-		w.accounts[req.Params[0].(string)] = 0
-	case "renameaccount":
-		old, name := req.Params[0].(string), req.Params[1].(string)
-		w.accounts[name] = w.accounts[old]
-		delete(w.accounts, old)
 	case "getaddressesbyaccount":
-		return w.addrs
+		return []string{mainAddr, mainAddr2}
 	case "walletislocked":
 		return w.locked
 	case "walletlock":
 		w.locked = true
-	case "getaccountaddress", "getnewaddress":
+	case "getnewaddress":
 		return mainAddr
 	}
 	return nil
@@ -177,403 +77,102 @@ func newFakeWallet(accounts map[string]float64) *fakeWallet {
 	return &fakeWallet{accounts: accounts, count: map[string]int{}}
 }
 
-func pick(n string) promptStep { return promptStep{pickPrompt, n} }
-
-// screen joins printed lines, each ended by a newline. Prompts end in a space, which a raw string would hide.
-func screen(lines ...string) string {
-	return strings.Join(lines, "\n") + "\n"
-}
-
-// The menus as accessible mode prints them, prompt included.
-var (
-	accountsMenu = screen(
-		"Accounts ",
-		"1. Create a new account",
-		"2. Rename an account",
-		"3. Show addresses of an account",
-		"4. Back",
-		"Enter a number between 1 and 4: ",
-	)
-	securityMenu = screen(
-		"Security ",
-		"1. Unlock wallet",
-		"2. Lock wallet",
-		"3. Change passphrase",
-		"4. Reveal private key (dangerous)",
-		"5. Sign a message",
-		"6. Verify a message",
-		"7. Back",
-		"Enter a number between 1 and 7: ",
-	)
-	troubleshootMenu = screen(
-		"Troubleshoot ",
-		"1. RPC console         run any wallet or node RPC",
-		"2. Doctor              full connectivity and state checkup",
-		"3. Logs                inspect the oyster log file",
-		"4. Back",
-		"Enter a number between 1 and 4: ",
-	)
-	logsMenu = screen(
-		"Logs ",
-		"1. Show the last 40 lines",
-		"2. Show the last 200 lines",
-		"3. Follow live (enter stops)",
-		"4. Use a different log file",
-		"5. Back",
-		"Enter a number between 1 and 5: ",
-	)
-)
-
-// screenTimeout bounds a scripted visit, so a screen waiting on a prompt the script does not answer fails the test
-// instead of hanging it.
-const screenTimeout = 10 * time.Second
-
-// screenCase is one scripted visit of a screen against a fake wallet.
-type screenCase struct {
-	name      string
-	accounts  map[string]float64
-	fail      map[string]int
-	locked    bool
-	addrs     []string
-	steps     []promptStep
-	wantErr   string
-	want      string
-	wantCalls []string
-}
-
-func runScreenCases(t *testing.T, run func(*client) error, tests []screenCase) {
+// Drive the same line reader used by piped CLI sessions. Assert the RPC
+// effects and important output independently of prompt layout and styling.
+func runScreen(t *testing.T, wallet *fakeWallet, input string, screen func(*client) error) (string, error) {
 	t.Helper()
+	c, _ := fakeRPCClient(t, wallet.respond)
+	printed := endOfInput(t, input)
+	err := screen(c)
+	return printed(), err
+}
+
+func TestAccountsScreen(t *testing.T) {
+	wallet := newFakeWallet(map[string]float64{"default": 1.5, "savings": 20, "renamed": 3})
+	// Show the addresses of savings, then go back. The screen lists accounts, renamed ones included, and offers no way
+	// to create or rename one.
+	out, err := runScreen(t, wallet, "1\n3\n2\n", accountsScreen)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"listaccounts[0]", "getaddressesbyaccount[savings]", "listaccounts[0]",
+	}, wallet.called())
+	assert.NotContains(t, out, "Create")
+	assert.NotContains(t, out, "Rename")
+	assert.Contains(t, out, mainAddr)
+	assert.Contains(t, out, mainAddr2)
+	assert.Contains(t, out, "20.00 PRL")
+	assert.Contains(t, out, "renamed")
+}
+
+// A wallet with only the default account lists it, and a failed address listing returns to the menu.
+func TestFailedAccountActionReturnsToMenu(t *testing.T) {
+	wallet := newFakeWallet(map[string]float64{"default": 1})
+	wallet.fail = map[string]int{"getaddressesbyaccount": 1}
+	out, err := runScreen(t, wallet, "1\n1\n1\n1\n2\n", accountsScreen)
+	require.NoError(t, err)
+	assert.Contains(t, out, "default")
+	assert.Contains(t, out, errFakeRPC.Message)
+	assert.Contains(t, out, mainAddr)
+	assert.Equal(t, 2, callsOf(wallet.called(), "getaddressesbyaccount"))
+}
+
+func TestAccountRefreshFailure(t *testing.T) {
+	wallet := newFakeWallet(map[string]float64{"default": 1})
+	wallet.fail = map[string]int{"listaccounts": 2}
+	_, err := runScreen(t, wallet, "1\n1\n", accountsScreen)
+	require.True(t, isRPCErrorCode(err, errFakeRPC.Code), "%v", err)
+	assert.Equal(t, 1, callsOf(wallet.called(), "getaddressesbyaccount"))
+}
+
+func TestSecurityScreen(t *testing.T) {
+	wallet := newFakeWallet(nil)
+	wallet.fail = map[string]int{"walletislocked": 1, "walletlock": 2}
+	out, err := runScreen(t, wallet, "2\n2\n7\n", securityScreen)
+	require.NoError(t, err)
+	assert.Contains(t, out, "unknown")
+	assert.Contains(t, out, "currently locked")
+	assert.Contains(t, out, errFakeRPC.Message)
+	assert.Equal(t, []string{
+		"walletislocked", "walletlock", "walletislocked", "walletlock", "walletislocked",
+	}, wallet.called())
+}
+
+func TestTroubleshootScreen(t *testing.T) {
+	wallet := newFakeWallet(nil)
+	// Visit logs and return through both menus.
+	_, err := runScreen(t, wallet, "3\n1\n5\n4\n", troubleshootScreen)
+	require.NoError(t, err)
+	assert.Empty(t, wallet.called())
+}
+
+// TestReceiveScreen checks that Receive asks only for the account and always issues a fresh address with
+// getnewaddress. It never reuses an address through getaccountaddress, which Oyster no longer serves.
+func TestReceiveScreen(t *testing.T) {
+	tests := []struct {
+		input, account string
+	}{
+		{"1\n", "default"},
+		{"2\n", "savings"},
+	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			wallet := newFakeWallet(tt.accounts)
-			wallet.locked = tt.locked
-			wallet.addrs = tt.addrs
-			wallet.fail = tt.fail
-			c, _ := fakeRPCClient(t, wallet.respond)
-			printed, sofar := scriptedSession(t, tt.steps...)
-
-			result := make(chan error, 1)
-			go func() { result <- run(c) }()
-			var err error
-			select {
-			case err = <-result:
-			case <-time.After(screenTimeout):
-				// The screen is left blocked on a prompt nobody answers, rather than looping at EOF.
-				require.FailNowf(t, "the screen still waits for input after the script", "printed so far:\n%s", sofar())
-			}
-
-			out := printed()
-			if tt.wantErr != "" {
-				require.EqualError(t, err, tt.wantErr)
-			} else {
-				require.NoError(t, err)
-			}
-			assert.Equal(t, tt.want, out)
-			assert.Equal(t, tt.wantCalls, wallet.called())
+		t.Run(tt.account, func(t *testing.T) {
+			wallet := newFakeWallet(map[string]float64{"default": 1.5, "savings": 20})
+			out, err := runScreen(t, wallet, tt.input, receiveScreen)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"listaccounts[0]", "getnewaddress[" + tt.account + "]"}, wallet.called())
+			assert.Zero(t, callsOf(wallet.called(), "getaccountaddress"))
+			assert.Contains(t, out, "Receive to "+tt.account)
+			assert.Contains(t, out, mainAddr)
+			assert.NotContains(t, out, "Reuse")
 		})
 	}
 }
 
-// The account panels the Accounts screen prints above its menu, as the fake wallets below hold them.
-var (
-	defaultPanel = screen(
-		"",
-		"Accounts",
-		"╭─────────────────────╮",
-		"│  default  1.50 PRL  │",
-		"╰─────────────────────╯",
-	)
-	severalPanel = screen(
-		"",
-		"Accounts",
-		"╭───────────────────────╮",
-		"│  default   1.50 PRL   │",
-		"│  imported  0.00 PRL   │",
-		"│  savings   20.00 PRL  │",
-		"╰───────────────────────╯",
-	)
-	withSparePanel = screen(
-		"",
-		"Accounts",
-		"╭───────────────────────╮",
-		"│  default   1.50 PRL   │",
-		"│  imported  0.00 PRL   │",
-		"│  savings   20.00 PRL  │",
-		"│  spare     0.00 PRL   │",
-		"╰───────────────────────╯",
-	)
-)
-
-func TestAccountsScreen(t *testing.T) {
-	several := func() map[string]float64 { return map[string]float64{"default": 1.5, "savings": 20, "imported": 0} }
-	runScreenCases(t, accountsScreen, []screenCase{
-		{
-			name: "Enter takes the first item",
-			want: defaultPanel +
-				accountsMenu +
-				screen(
-					"New account name ",
-					"✓ Account \"spare\" created.",
-					"",
-					"Accounts",
-					"╭─────────────────────╮",
-					"│  default  1.50 PRL  │",
-					"│  spare    0.00 PRL  │",
-					"╰─────────────────────╯",
-				) +
-				accountsMenu,
-			wantCalls: []string{"listaccounts[0]", "createnewaccount[spare]", "listaccounts[0]"},
-			accounts:  map[string]float64{"default": 1.5},
-			steps:     []promptStep{pick(""), {"New account name", "spare"}, pick("4")},
-		},
-		{
-			name: "only the default account, rename offers the one account",
-			want: defaultPanel +
-				accountsMenu +
-				screen(
-					"Rename which account? ",
-					"1. default",
-					"There is only one option available; enter the number 1:",
-					"New name ",
-					"✓ Renamed \"default\" to \"main\".",
-					"",
-					"Accounts",
-					"╭──────────────────╮",
-					"│  main  1.50 PRL  │",
-					"╰──────────────────╯",
-				) +
-				accountsMenu,
-			wantCalls: []string{"listaccounts[0]", "renameaccount[default main]", "listaccounts[0]"},
-			accounts:  map[string]float64{"default": 1.5},
-			steps: []promptStep{pick("2"), {"enter the number 1:", "1"}, {"New name", "main"},
-				pick("4")},
-		},
-		{
-			name: "several accounts: create, show addresses, rename, Back",
-			want: severalPanel +
-				accountsMenu +
-				screen(
-					"New account name ",
-					"✓ Account \"spare\" created.",
-				) +
-				withSparePanel +
-				accountsMenu +
-				screen(
-					"Account ",
-					"1. default",
-					"2. imported",
-					"3. savings",
-					"4. spare",
-					"Enter a number between 1 and 4: ",
-					"",
-					"Addresses in \"savings\" (2)",
-					"╭───────────────────────────────────────────────────────────────────╮",
-					"│  prl1ptt05u0gzvrhtzxjygk0tnzy29pmgylr6nccsl349verhcs5hzqqs26rg9s  │",
-					"│  prl1paardr2nczq0rx5rqpfwnvpzm497zvux64y0f7wjgcs7xuuuh2nnqksluzv  │",
-					"╰───────────────────────────────────────────────────────────────────╯",
-				) +
-				withSparePanel +
-				accountsMenu +
-				screen(
-					"Rename which account? ",
-					"1. default",
-					"2. imported",
-					"3. savings",
-					"4. spare",
-					"Enter a number between 1 and 4: ",
-					"New name ",
-					"✓ Renamed \"spare\" to \"vault\".",
-					"",
-					"Accounts",
-					"╭───────────────────────╮",
-					"│  default   1.50 PRL   │",
-					"│  imported  0.00 PRL   │",
-					"│  savings   20.00 PRL  │",
-					"│  vault     0.00 PRL   │",
-					"╰───────────────────────╯",
-				) +
-				accountsMenu,
-			wantCalls: []string{
-				"listaccounts[0]",
-				"createnewaccount[spare]",
-				"listaccounts[0]",
-				"getaddressesbyaccount[savings]",
-				"listaccounts[0]",
-				"renameaccount[spare vault]",
-				"listaccounts[0]",
-			},
-			accounts: several(),
-			addrs:    []string{mainAddr, mainAddr2},
-			steps: []promptStep{
-				pick("1"), {"New account name", "  spare  "},
-				pick("3"), pick("3"),
-				pick("2"), pick("4"), {"New name", "vault"},
-				pick("4"),
-			},
-		},
-		{
-			name: "a failed action is printed and the menu comes back",
-			want: severalPanel +
-				accountsMenu +
-				screen(
-					"New account name ",
-					"✗ fake failure",
-					"  RPC error -32603: fake failure",
-				) +
-				severalPanel +
-				accountsMenu +
-				screen(
-					"Account ",
-					"1. default",
-					"2. imported",
-					"3. savings",
-					"Enter a number between 1 and 3: ",
-					"✗ fake failure",
-					"  RPC error -32603: fake failure",
-				) +
-				severalPanel +
-				accountsMenu,
-			wantCalls: []string{
-				"listaccounts[0]",
-				"createnewaccount[spare]",
-				"listaccounts[0]",
-				"getaddressesbyaccount[default]",
-				"listaccounts[0]",
-			},
-			accounts: several(),
-			fail:     map[string]int{"createnewaccount": 1, "getaddressesbyaccount": 1},
-			steps:    []promptStep{pick("1"), {"New account name", "spare"}, pick("3"), pick("1"), pick("4")},
-		},
-		{
-			name: "an account without addresses",
-			want: defaultPanel +
-				accountsMenu +
-				screen(
-					"Account ",
-					"1. default",
-					"There is only one option available; enter the number 1:",
-					"",
-					"Addresses in \"default\" (0)",
-					"No addresses yet; use Receive to generate one.",
-				) +
-				defaultPanel +
-				accountsMenu,
-			wantCalls: []string{"listaccounts[0]", "getaddressesbyaccount[default]", "listaccounts[0]"},
-			accounts:  map[string]float64{"default": 1.5},
-			steps:     []promptStep{pick("3"), {"enter the number 1:", "1"}, pick("4")},
-		},
-		{
-			name:      "listing the accounts fails",
-			want:      "",
-			wantErr:   "-32603: fake failure",
-			wantCalls: []string{"listaccounts[0]"},
-			accounts:  several(),
-			fail:      map[string]int{"listaccounts": 1},
-		},
-		{
-			name: "listing the accounts fails after an action",
-			want: severalPanel +
-				accountsMenu +
-				screen(
-					"New account name ",
-					"✓ Account \"spare\" created.",
-				),
-			wantErr:   "-32603: fake failure",
-			wantCalls: []string{"listaccounts[0]", "createnewaccount[spare]", "listaccounts[0]"},
-			accounts:  several(),
-			fail:      map[string]int{"listaccounts": 2},
-			steps:     []promptStep{pick("1"), {"New account name", "spare"}},
-		},
-	})
-}
-
-func TestSecurityScreen(t *testing.T) {
-	runScreenCases(t, securityScreen, []screenCase{
-		{
-			name: "the lock state is unknown, lock, a failed lock, then Back",
-			want: screen("Wallet is currently unknown.") + securityMenu +
-				screen(
-					"✓ Wallet locked.",
-					"Wallet is currently locked.",
-				) +
-				securityMenu +
-				screen(
-					"✗ fake failure",
-					"  RPC error -32603: fake failure",
-					"Wallet is currently locked.",
-				) +
-				securityMenu,
-			wantCalls: []string{"walletislocked", "walletlock", "walletislocked", "walletlock", "walletislocked"},
-			fail:      map[string]int{"walletlock": 2, "walletislocked": 1},
-			steps:     []promptStep{pick("2"), pick("2"), pick("7")},
-		},
-	})
-}
-
-func TestTroubleshootScreen(t *testing.T) {
-	runScreenCases(t, troubleshootScreen, []screenCase{
-		{
-			name: "logs, a missing log file, Back twice",
-			want: troubleshootMenu +
-				screen("logs/mainnet/oyster.log") + logsMenu +
-				screen(
-					"✗ open logs/mainnet/oyster.log: no such file or directory",
-					"logs/mainnet/oyster.log",
-				) +
-				logsMenu +
-				troubleshootMenu,
-			wantCalls: nil,
-			steps:     []promptStep{pick("3"), pick("1"), pick("5"), pick("4")},
-		},
-	})
-}
-
-func TestReceiveScreen(t *testing.T) {
-	several := func() map[string]float64 { return map[string]float64{"default": 1.5, "savings": 20, "imported": 0} }
-	runScreenCases(t, receiveScreen, []screenCase{
-		{
-			name: "several accounts, reuse the current address of savings, which fails",
-			want: screen(
-				"Receive into account ",
-				"1. default",
-				"2. imported",
-				"3. savings",
-				"Enter a number between 1 and 3: ",
-				"Address ",
-				"1. Generate a fresh address (recommended)",
-				"2. Reuse the current unused address",
-				"Enter a number between 1 and 2: ",
-			),
-			wantErr:   "-32603: fake failure",
-			wantCalls: []string{"listaccounts[0]", "getaccountaddress[savings]"},
-			accounts:  several(),
-			fail:      map[string]int{"getaccountaddress": 1},
-			steps:     []promptStep{pick("3"), pick("2")},
-		},
-		{
-			name: "only the default account, fresh address fails",
-			want: screen(
-				"Receive into account ",
-				"1. default",
-				"There is only one option available; enter the number 1:",
-				"Address ",
-				"1. Generate a fresh address (recommended)",
-				"2. Reuse the current unused address",
-				"Enter a number between 1 and 2: ",
-			),
-			wantErr:   "-32603: fake failure",
-			wantCalls: []string{"listaccounts[0]", "getnewaddress[default]"},
-			accounts:  map[string]float64{"default": 1.5},
-			fail:      map[string]int{"getnewaddress": 1},
-			steps:     []promptStep{{"enter the number 1:", "1"}, pick("1")},
-		},
-		{
-			name:      "listing the accounts fails",
-			want:      "",
-			wantErr:   "-32603: fake failure",
-			wantCalls: []string{"listaccounts[0]"},
-			accounts:  several(),
-			fail:      map[string]int{"listaccounts": 1},
-		},
-	})
+func TestReceiveScreenRPCFailure(t *testing.T) {
+	wallet := newFakeWallet(map[string]float64{"default": 1.5, "savings": 20})
+	wallet.fail = map[string]int{"getnewaddress": 1}
+	_, err := runScreen(t, wallet, "2\n", receiveScreen)
+	require.True(t, isRPCErrorCode(err, errFakeRPC.Code), "%v", err)
+	// A failed request is not retried and allocates no other address.
+	assert.Equal(t, []string{"listaccounts[0]", "getnewaddress[savings]"}, wallet.called())
 }

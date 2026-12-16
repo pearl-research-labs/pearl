@@ -152,9 +152,9 @@ func startTestServer(t *testing.T) (*Server, string) {
 	return srv, lis.Addr().String()
 }
 
-// basicAuth returns the value of an HTTP Basic Authorization header for user and pass.
-func basicAuth(user, pass string) string {
-	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
+// basicAuth builds the Authorization header for the test server's user.
+func basicAuth(pass string) string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte("user:"+pass))
 }
 
 // TestWebsocketHandshakeNotUpgraded sends a websocket handshake to /ws.  The server has no websocket endpoint, so
@@ -195,7 +195,7 @@ func TestWebsocketHandshakeNotUpgraded(t *testing.T) {
 	}
 
 	t.Run("valid credentials", func(t *testing.T) {
-		resp, body := handshake(t, basicAuth("user", "pass"))
+		resp, body := handshake(t, basicAuth("pass"))
 		require.NotEqual(t, http.StatusSwitchingProtocols, resp.StatusCode)
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 		assert.Empty(t, resp.Header.Get("Upgrade"))
@@ -211,7 +211,7 @@ func TestWebsocketHandshakeNotUpgraded(t *testing.T) {
 		auth string
 	}{
 		{"no credentials", ""},
-		{"wrong password", basicAuth("user", "wrong")},
+		{"wrong password", basicAuth("wrong")},
 	}
 	for _, tc := range unauthorized {
 		t.Run(tc.name, func(t *testing.T) {
@@ -241,29 +241,29 @@ func TestPostRequests(t *testing.T) {
 		{
 			// The wallet answers its methods from the first request.
 			name:   "wallet method",
-			auth:   basicAuth("user", "pass"),
+			auth:   basicAuth("pass"),
 			body:   `{"jsonrpc":"1.0","id":1,"method":"getbalance","params":[]}`,
 			status: http.StatusOK,
 			reply:  `{"jsonrpc":"1.0","result":0,"error":null,"id":1}`,
 		},
 		{
-			// No chain client is configured, so a method passed through to pearld reports that.
-			name:   "passthrough method",
-			auth:   basicAuth("user", "pass"),
+			// Wallet RPC never forwards node methods.
+			name:   "node method",
+			auth:   basicAuth("pass"),
 			body:   `{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[0]}`,
 			status: http.StatusOK,
-			reply:  `{"jsonrpc":"1.0","result":null,"error":{"code":-1,"message":"Chain RPC is inactive"},"id":1}`,
+			reply:  `{"jsonrpc":"1.0","result":null,"error":{"code":-32601,"message":"Method not found"},"id":1}`,
 		},
 		{
 			// authenticate is dropped: the handler writes nothing.
 			name:   "authenticate",
-			auth:   basicAuth("user", "pass"),
+			auth:   basicAuth("pass"),
 			body:   `{"jsonrpc":"1.0","id":2,"method":"authenticate","params":["user","pass"]}`,
 			status: http.StatusOK,
 		},
 		{
 			name:     "stop",
-			auth:     basicAuth("user", "pass"),
+			auth:     basicAuth("pass"),
 			body:     `{"jsonrpc":"1.0","id":3,"method":"stop","params":[]}`,
 			status:   http.StatusOK,
 			reply:    `{"jsonrpc":"1.0","result":"oyster stopping","error":null,"id":3}`,
@@ -271,14 +271,14 @@ func TestPostRequests(t *testing.T) {
 		},
 		{
 			name:   "malformed body",
-			auth:   basicAuth("user", "pass"),
+			auth:   basicAuth("pass"),
 			body:   `{"jsonrpc":"1.0","id":4,`,
 			status: http.StatusOK,
 			reply:  `{"jsonrpc":"1.0","result":null,"error":{"code":-32600,"message":"Invalid request"},"id":null}`,
 		},
 		{
 			name:   "wrong credentials",
-			auth:   basicAuth("user", "wrong"),
+			auth:   basicAuth("wrong"),
 			body:   `{"jsonrpc":"1.0","id":5,"method":"stop","params":[]}`,
 			status: http.StatusUnauthorized,
 			text:   "401 Unauthorized.\n",
@@ -369,7 +369,7 @@ func TestThrottle(t *testing.T) {
 // handler in the package-level table, so it does not run in parallel.
 func TestStopAfterHandlerPanic(t *testing.T) {
 	saved := rpcHandlers["getbalance"]
-	rpcHandlers["getbalance"] = func(interface{}, *wallet.Wallet) (interface{}, error) {
+	rpcHandlers["getbalance"] = func(any, *wallet.Wallet) (any, error) {
 		panic("handler panic")
 	}
 	t.Cleanup(func() { rpcHandlers["getbalance"] = saved })
@@ -385,8 +385,11 @@ func TestStopAfterHandlerPanic(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, "http://"+lis.Addr().String()+"/",
 		strings.NewReader(`{"jsonrpc":"1.0","id":1,"method":"getbalance","params":[]}`))
 	require.NoError(t, err)
-	req.Header.Set("Authorization", basicAuth("user", "pass"))
-	_, err = (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	req.Header.Set("Authorization", basicAuth("pass"))
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if resp != nil {
+		defer resp.Body.Close()
+	}
 	require.ErrorIs(t, err, io.EOF, "the panicking request drops the connection")
 
 	stopped := make(chan struct{})

@@ -29,6 +29,9 @@ var (
 )
 
 var (
+	// ErrMissingTip means a header file has data but the index has no tip for it.
+	ErrMissingTip = errors.New("missing header index tip")
+
 	// ErrHeightNotFound is returned when a specified height isn't found in
 	// a target index.
 	ErrHeightNotFound = fmt.Errorf("target height not found in index")
@@ -300,10 +303,7 @@ func (h *headerIndex) chainTipWithTx(tx walletdb.ReadTx) (*chainhash.Hash,
 	// that corresponds to that hash.
 	tipHashBytes := rootBucket.Get(tipKey)
 	if tipHashBytes == nil {
-		return nil, 0, fmt.Errorf(
-			"the key %s does not exist in bucket %s",
-			tipKey, indexBucket,
-		)
+		return nil, 0, fmt.Errorf("%w for %s", ErrMissingTip, tipKey)
 	}
 	tipHeight, err := getHeaderEntry(rootBucket, tipHashBytes)
 	if err != nil {

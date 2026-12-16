@@ -9,6 +9,7 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
@@ -186,6 +187,53 @@ func TestDuplicateAddressDerivation(t *testing.T) {
 	}
 }
 
+func TestGetTransaction(t *testing.T) {
+	w := testWallet(t)
+	setSyncedTip(t, w, 60)
+	mined := addCredit(t, w, 50, false, 1_000)
+	pending := addCredit(t, w, unmined, false, 2_000)
+
+	receive, err := w.GetTransaction(&mined.Hash)
+	require.NoError(t, err)
+	require.NotNil(t, receive)
+	assert.Equal(t, mined.Hash.String(), receive.TxID)
+	assert.EqualValues(t, 1_000, receive.AmountGrains)
+	assert.EqualValues(t, 11, receive.Confirmations)
+	assert.Equal(t, blockHashAt(50).String(), receive.BlockHash)
+	assert.EqualValues(t, 1387737310, receive.BlockTime)
+
+	receive, err = w.GetTransaction(&pending.Hash)
+	require.NoError(t, err)
+	require.NotNil(t, receive)
+	assert.Equal(t, pending.Hash.String(), receive.TxID)
+	assert.EqualValues(t, 2_000, receive.AmountGrains)
+	assert.Zero(t, receive.Confirmations)
+	assert.Empty(t, receive.BlockHash)
+	assert.Zero(t, receive.BlockTime)
+
+	unknown, err := w.GetTransaction(&chainhash.Hash{})
+	require.NoError(t, err)
+	require.Nil(t, unknown)
+}
+
+func TestLargePaymentHistoryInGrains(t *testing.T) {
+	const amount int64 = 7_010_000_000_000_005
+	w := testWallet(t)
+	fundWallet(t, w, amount+10_000)
+	id := sendTo(t, w, amount, 1).TxHash()
+	result, err := w.GetTransaction(&id)
+	require.NoError(t, err)
+	require.Equal(t, -amount, result.AmountGrains)
+	require.EqualValues(t, -154, result.FeeGrains)
+	require.Len(t, result.Details, 1)
+	require.Equal(t, -amount, result.Details[0].AmountGrains)
+	list, err := w.ListAllTransactions()
+	require.NoError(t, err)
+	require.NotEmpty(t, list)
+	require.Equal(t, -amount, list[0].AmountGrains)
+	require.Equal(t, result.FeeGrains, list[0].FeeGrains)
+}
+
 // TestListTransactions pins the listing rules and paging. Callers page by the transactions they were shown, so a
 // transaction listing several entries or none must not shift what from and count select.
 func TestListTransactions(t *testing.T) {
@@ -208,7 +256,7 @@ func TestListTransactions(t *testing.T) {
 		Time:  time.Unix(1387737310, 0),
 	}
 	require.NoError(t, walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
-		_, err := w.addRelevantTx(dbtx, rec, block)
+		_, err := w.addRelevantTx(dbtx, rec, block, nil)
 		return err
 	}))
 
@@ -225,21 +273,36 @@ func TestListTransactions(t *testing.T) {
 	all, err := w.ListTransactions(0, 100)
 	require.NoError(t, err)
 	txids := listedTxids(all)
-	require.Len(t, txids, 6)
-	assert.ElementsMatch(t, []string{twoOutputs.TxHash().String(), oneOutput.TxHash().String()}, txids[:2],
+	require.Len(t, txids, 7)
+	assert.ElementsMatch(t, []string{
+		twoOutputs.TxHash().String(), oneOutput.TxHash().String(), consolidation.TxHash().String(),
+	}, txids[:3],
 		"unmined first")
-	assert.Equal(t, []string{changePayment.TxHash().String(), receives[2], receives[1], receives[0]}, txids[2:],
+	assert.Equal(t, []string{changePayment.TxHash().String(), receives[2], receives[1], receives[0]}, txids[3:],
 		"then mined, newest first")
 
 	t.Run("entries", func(t *testing.T) {
 		categories := make(map[string][]string)
+		feeRows := 0
 		for _, entry := range all {
 			categories[entry.TxID] = append(categories[entry.TxID], entry.Category)
+			if entry.TxID == twoOutputs.TxHash().String() && entry.Fee != nil {
+				assert.Negative(t, *entry.Fee)
+				feeRows++
+			}
 		}
+		assert.Equal(t, 1, feeRows, "charge a shared fee only once")
 		assert.Equal(t, []string{"receive"}, categories[changePayment.TxHash().String()])
 		assert.Equal(t, []string{"send", "send"}, categories[twoOutputs.TxHash().String()])
 		assert.Equal(t, []string{"send"}, categories[oneOutput.TxHash().String()])
-		assert.NotContains(t, categories, consolidation.TxHash().String())
+		assert.Equal(t, []string{"send"}, categories[consolidation.TxHash().String()])
+		id := consolidation.TxHash()
+		details, err := w.TransactionDetails(&id, true)
+		require.NoError(t, err)
+		require.Len(t, details.Details, 1)
+		require.Zero(t, details.Details[0].Amount)
+		require.Negative(t, details.Fee)
+		require.Equal(t, details.Fee, *details.Details[0].Fee)
 		for _, txid := range receives {
 			assert.Equal(t, []string{"receive"}, categories[txid], "spent receive %s", txid)
 		}

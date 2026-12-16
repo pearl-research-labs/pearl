@@ -226,13 +226,12 @@ func (s *secSource) add(privKey *btcec.PrivateKey) (btcutil.Address, error) {
 	return addr, nil
 }
 
-func (s *secSource) key(addr btcutil.Address) (*btcec.PrivateKey, []byte, error) {
+func (s *secSource) key(addr btcutil.Address) (*btcec.PrivateKey, error) {
 	key, ok := s.keys[addr.String()]
 	if !ok {
-		return nil, nil, fmt.Errorf("no key for address %s", addr)
+		return nil, fmt.Errorf("no key for address %s", addr)
 	}
-	copy := *key
-	return &copy, nil, nil
+	return new(*key), nil
 }
 
 // GetScript returns the pkScript of an address created by add.
@@ -443,10 +442,16 @@ func testStartRescan(harness *neutrinoHarness, t *testing.T) {
 	inputs := func(tx *wire.MsgTx) []txauthor.Input {
 		for i, out := range tx.TxOut {
 			if bytes.Equal(out.PkScript, script1) || bytes.Equal(out.PkScript, script2) {
+				addr := addr1
+				if bytes.Equal(out.PkScript, script2) {
+					addr = addr2
+				}
 				return []txauthor.Input{{
 					OutPoint: wire.OutPoint{Hash: tx.TxHash(), Index: uint32(i)},
 					Previous: *out,
-					Signer:   txauthor.TaprootSigner{Params: secSrc.params, Key: secSrc.key},
+					Signer: txauthor.TaprootSigner{
+						Key: func() (*btcec.PrivateKey, error) { return secSrc.key(addr) },
+					},
 				}}
 			}
 		}
@@ -504,15 +509,13 @@ func testStartRescan(harness *neutrinoHarness, t *testing.T) {
 		// Fee rate is grains per kilobyte
 		1024000,
 		slices.Values(inputs(tx1)),
-		txauthor.ChangeSource{
-			NewScript: func() ([]byte, error) {
-				return script3, nil
-			},
-			Template: script3,
-		},
+		script3,
 	)
 	if err != nil {
 		t.Fatalf("Couldn't create unsigned transaction: %s", err)
+	}
+	if authTx1.ChangeIndex >= 0 {
+		require.NoError(t, authTx1.SetChange(script3))
 	}
 	err = authTx1.Sign()
 	if err != nil {
@@ -552,15 +555,13 @@ func testStartRescan(harness *neutrinoHarness, t *testing.T) {
 		// Fee rate is grains per kilobyte
 		1024000,
 		slices.Values(inputs(tx2)),
-		txauthor.ChangeSource{
-			NewScript: func() ([]byte, error) {
-				return script3, nil
-			},
-			Template: script3,
-		},
+		script3,
 	)
 	if err != nil {
 		t.Fatalf("Couldn't create unsigned transaction: %s", err)
+	}
+	if authTx2.ChangeIndex >= 0 {
+		require.NoError(t, authTx2.SetChange(script3))
 	}
 	err = authTx2.Sign()
 	if err != nil {

@@ -5,41 +5,27 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"charm.land/huh/v2"
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
-	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
+	"github.com/pearl-research-labs/pearl/node/mempool"
 )
 
-// minRelayFeeRate is the network's minimum relay fee rate in PRL/kB
-// (1000 grain/kB, mempool.DefaultMinRelayTxFee). oyster's send RPCs treat the
-// fee rate as a literal value with no daemon-side default — passing 0 builds
-// a zero-fee transaction that every mempool rejects — so this floor is what
-// an empty fee field selects.
-const minRelayFeeRate = 1e-5
+// The local default follows the relay floor in grains per 1,000 vB.
+const minRelayFeeRate = mempool.DefaultMinRelayTxFee
 
-// sendScreen walks through paying a single recipient: pick the source account, enter and validate the destination and
+// sendScreen walks through paying a single recipient from the whole wallet: enter and validate the destination and
 // amount, review a summary, then sign and broadcast (unlocking on demand).
 func sendScreen(c *client) error {
-	accounts, err := c.listAccounts(1)
+	snapshot, err := c.snapshot()
 	if err != nil {
 		return err
 	}
-
-	names := sortedKeys(accounts)
-	fromAccount := "default"
-	if len(names) > 0 {
-		fromAccount = names[0]
-	}
-
-	accountOpts := make([]huh.Option[string], 0, len(names))
-	for _, name := range names {
-		label := fmt.Sprintf("%-16s %s", name, fmtPRL(accounts[name]))
-		accountOpts = append(accountOpts, huh.NewOption(label, name))
-	}
+	spendable := btcutil.Amount(snapshot.Available)
 
 	var (
 		address    string
@@ -49,11 +35,6 @@ func sendScreen(c *client) error {
 
 	form := newForm(
 		huh.NewGroup(
-			huh.NewSelect[string]().
-				Title("Send from").
-				Description("Account to spend from.").
-				Options(accountOpts...).
-				Value(&fromAccount),
 			huh.NewInput().
 				Title("Recipient address").
 				Placeholder(c.cfg.activeNet.Params.Name+" address").
@@ -63,25 +44,26 @@ func sendScreen(c *client) error {
 				Value(&address),
 			huh.NewInput().
 				Title("Amount").
-				DescriptionFunc(func() string {
-					return "Available: " + fmtPRL(accounts[fromAccount])
-				}, &fromAccount).
+				Description("Spendable balance "+fmtPRL(spendable)+
+					". Enter Max to spend available funds after fees.").
 				Placeholder("0.00 PRL").
 				Validate(func(s string) error {
+					if strings.EqualFold(strings.TrimSpace(s), "max") {
+						return nil
+					}
 					amt, err := parsePRL(s)
 					if err != nil {
 						return err
 					}
-					if amt > accounts[fromAccount] {
-						return fmt.Errorf("exceeds spendable balance (%s)",
-							fmtPRL(accounts[fromAccount]))
+					if amt > spendable {
+						return fmt.Errorf("exceeds spendable balance (%s)", fmtPRL(spendable))
 					}
 					return nil
 				}).
 				Value(&amountStr),
 			huh.NewInput().
 				Title("Fee rate (optional)").
-				Description("PRL per kB; leave empty for the network minimum (0.00001).").
+				Description("PRL per 1,000 vB. Leave empty for the local default of 0.00001.").
 				Placeholder("0.00001").
 				Validate(validateFeeRate).
 				Value(&feeRateStr),
@@ -93,28 +75,37 @@ func sendScreen(c *client) error {
 	}
 
 	address = strings.TrimSpace(address)
-	amount, err := parsePRL(amountStr)
-	if err != nil {
-		return err
+	maximum := strings.EqualFold(strings.TrimSpace(amountStr), "max")
+	var amount btcutil.Amount
+	if !maximum {
+		amount, err = parsePRL(amountStr)
+		if err != nil {
+			return err
+		}
 	}
-	feeRate, feeLabel, err := parseFeeRate(feeRateStr)
+	rate, feeLabel, err := parseFeeRate(feeRateStr)
 	if err != nil {
 		return err
 	}
 
+	quote, err := c.quote(address, amount, rate, maximum)
+	if err != nil {
+		return err
+	}
+	amount = btcutil.Amount(quote.Amount)
 	printBox(kvLines([][2]string{
-		{"From account", fromAccount},
 		{"To", address},
 		{"Amount", fmtPRL(amount)},
 		{"Fee rate", feeLabel},
+		{"Fee", fmtPRL(btcutil.Amount(quote.Fee))},
+		{"Total debit", fmtPRL(btcutil.Amount(quote.TotalDebit))},
+		{"Change", fmtPRL(btcutil.Amount(quote.Change))},
+		{"Size", fmt.Sprintf("%d vB", quote.VSize)},
 		{"Network", c.cfg.activeNet.Params.Name},
 	}))
 
-	// Default to Send: this confirm is the final step of a transaction the user just built and reviewed, so Enter
-	// should commit it (matching the Enter-to-advance rhythm of the fields above). When the wallet is locked, the
-	// passphrase prompt in withAutoUnlock is the real gate.
 	confirmed, err := confirm("Broadcast this transaction?", "This cannot be undone once confirmed by the network.",
-		"Send", "Cancel", true)
+		"Send", "Cancel", false)
 	if err != nil {
 		return err
 	}
@@ -123,31 +114,38 @@ func sendScreen(c *client) error {
 		return nil
 	}
 
-	var txid *chainhash.Hash
-	for {
-		err = withAutoUnlock(c, func() error {
-			return withSpinner("Signing and broadcasting...", func() error {
-				var sendErr error
-				txid, sendErr = c.send(fromAccount, address, amount, feeRate, 1)
-				return sendErr
-			})
-		})
-		if err == nil {
-			break
+	locked, err := c.walletLocked()
+	if err != nil {
+		return err
+	}
+	if locked {
+		unlocked, err := promptUnlock(c)
+		if err != nil || !unlocked {
+			return err
 		}
-
-		retry, askErr := retryNotRelayedSend(err)
-		if askErr != nil {
-			return askErr
+	}
+	var result *btcjson.ReviewedSendResult
+	err = withSpinner("Signing and announcing once...", func() error {
+		var err error
+		result, err = c.send(address, rate, maximum, quote)
+		return err
+	})
+	if err != nil {
+		var rpcErr *btcjson.RPCError
+		switch {
+		case !errors.As(err, &rpcErr):
+			printWarn("Check Transactions before submitting another payment. Oyster may already have recorded it.")
+		case rpcErr.Code == btcjson.ErrRPCClientNotConnected:
+			printWarn("Nothing was signed or broadcast. Your funds are untouched.")
 		}
-		if !retry {
-			printWarn(sendCancelledMessage)
-			return nil
-		}
+		return err
+	}
+	if result.Warning != "" {
+		printWarn(result.Warning)
 	}
 	printSuccess("Payment created and pending.")
 	printBox(kvLines([][2]string{
-		{"Txid", txid.String()},
+		{"Txid", result.TxID},
 		{"Amount", fmtPRL(amount)},
 		{"To", address},
 	}))
@@ -157,18 +155,6 @@ func sendScreen(c *client) error {
 }
 
 const sendCancelledMessage = "Send cancelled. Nothing was broadcast."
-
-const sendNotRelayedMessage = "No peers are connected. Nothing was signed or sent and your funds are untouched. " +
-	"Check your connection and try again."
-
-func retryNotRelayedSend(err error) (bool, error) {
-	if !isNotRelayedError(err) {
-		return false, err
-	}
-	printWarn(sendNotRelayedMessage)
-	printWarn(rawErrorDetail(err))
-	return confirm("Try again?", "Uses the same amount, address, and fee rate.", "Retry", "Cancel", true)
-}
 
 // validateRecipient checks the address decodes and belongs to the active
 // network. Validation is local so it can run on every submit attempt without
@@ -185,33 +171,21 @@ func validateRecipient(c *client, s string) error {
 	return nil
 }
 
-// validateFeeRate accepts an empty value (network minimum) or a rate at or
-// above the relay floor; anything lower is guaranteed to be rejected at
-// broadcast, so it is refused here instead.
 func validateFeeRate(s string) error {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil {
-		return fmt.Errorf("must be a number")
-	}
-	if v < minRelayFeeRate {
-		return fmt.Errorf("below the network minimum relay fee (%.5f PRL/kB)", minRelayFeeRate)
-	}
-	return nil
+	_, _, err := parseFeeRate(s)
+	return err
 }
 
-// parseFeeRate converts optional fee input to the RPC value, defaulting to
-// the minimum relay fee when left empty.
-func parseFeeRate(s string) (float64, string, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return minRelayFeeRate, fmtPRLFloat(minRelayFeeRate) + "/kB (network minimum)", nil
+func parseFeeRate(s string) (btcutil.Amount, string, error) {
+	if strings.TrimSpace(s) == "" {
+		return minRelayFeeRate, fmtPRL(minRelayFeeRate) + "/1,000 vB (local default)", nil
 	}
-	v, err := strconv.ParseFloat(s, 64)
+	rate, err := parsePRL(s)
 	if err != nil {
-		return 0, "", fmt.Errorf("invalid fee rate")
+		return 0, "", err
 	}
-	return v, fmtPRLFloat(v) + "/kB", nil
+	if rate < minRelayFeeRate {
+		return 0, "", fmt.Errorf("below the minimum relay fee (%s/1,000 vB)", fmtPRL(minRelayFeeRate))
+	}
+	return rate, fmtPRL(rate) + "/1,000 vB", nil
 }

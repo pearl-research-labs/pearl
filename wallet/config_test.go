@@ -27,7 +27,6 @@ func runLoadConfig(t *testing.T, confText string, extraArgs ...string) (*config,
 		"--appdata=" + appDataDir,
 		"--logdir=" + logDir,
 		"--simnet",
-		"--noclienttls",
 		"--rpclisten=127.0.0.1:0",
 	}, extraArgs...)...)
 }
@@ -115,6 +114,16 @@ func TestLoadConfigRejectsCreateWithCreateFromFile(t *testing.T) {
 	cfg, err := runLoadConfig(t, conf, "--create", "--createfromfile=wallet.json")
 	require.EqualError(t, err, "loadConfig: The create and createfromfile params can't be used together -- choose one")
 	assert.Nil(t, cfg)
+}
+
+func TestLoadConfigRefusesToOverwriteWallet(t *testing.T) {
+	for _, arg := range []string{"--create", "--createfromfile=wallet.json"} {
+		t.Run(arg, func(t *testing.T) {
+			cfg, err := runLoadConfig(t, "", arg)
+			require.ErrorContains(t, err, "already exists")
+			require.Nil(t, cfg)
+		})
+	}
 }
 
 func TestLoadConfigRejectsCreateTemp(t *testing.T) {
@@ -213,7 +222,7 @@ func TestLoadConfigNoServerTLS(t *testing.T) {
 	t.Run("accepts default listeners", func(t *testing.T) {
 		confPath, appDataDir, logDir := tempWalletDirs(t, conf, "simnet")
 		cfg, err := loadConfigArgs(t, "--configfile="+confPath, "--appdata="+appDataDir, "--logdir="+logDir,
-			"--simnet", "--noclienttls", "--noservertls")
+			"--simnet", "--noservertls")
 		require.NoError(t, err)
 		require.NotEmpty(t, cfg.RPCListeners)
 		for _, addr := range cfg.RPCListeners {
@@ -240,7 +249,7 @@ func TestLoadConfigDesktopWalletArgs(t *testing.T) {
 	} {
 		t.Run(tc.netName, func(t *testing.T) {
 			confPath, appDataDir, logDir := tempWalletDirs(t, conf, tc.netName)
-			args := append([]string{"--usespv"}, tc.netFlag...)
+			args := tc.netFlag
 			args = append(args,
 				"--appdata="+appDataDir,
 				"--configfile="+confPath,
@@ -257,60 +266,31 @@ func TestLoadConfigDesktopWalletArgs(t *testing.T) {
 	}
 }
 
-// TestLoadConfigNoClientTLS checks that --noclienttls is accepted only when the pearld address is a loopback address,
-// and that SPV mode, which does not connect to pearld, does not check it.
-func TestLoadConfigNoClientTLS(t *testing.T) {
-	const conf = "[Application Options]\nusername=rpcuser\npassword=rpcpass\n"
-
-	accepted := []struct {
-		name    string
-		connect string
-		want    string
-	}{
-		{"ipv4 loopback", "127.0.0.1:18556", "127.0.0.1:18556"},
-		{"ipv6 loopback", "[::1]:18556", "[::1]:18556"},
-		{"localhost", "localhost", "localhost:18556"},
-		{"other 127 address", "127.4.5.6:18556", "127.4.5.6:18556"},
+func TestPeerConfiguration(t *testing.T) {
+	const conf = "[Application Options]\nusername=user\npassword=pass\n"
+	cfg, err := runLoadConfig(t, conf)
+	require.NoError(t, err)
+	require.Empty(t, cfg.ConnectPeers)
+	cfg, err = runLoadConfig(t, conf, "--connect=node.example:44108", "--connect=::1")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"node.example:44108", "::1"}, cfg.ConnectPeers)
+	for _, key := range []string{"usespv", "rpcconnect", "pearldusername", "pearldpassword", "cafile", "noclienttls"} {
+		_, err := runLoadConfig(t, conf+key+"=private-value\n")
+		require.ErrorContains(t, err, key)
+		require.NotContains(t, err.Error(), "private-value")
+		_, err = runLoadConfig(t, conf, "--"+key+"=private-value")
+		require.ErrorContains(t, err, key)
+		require.NotContains(t, err.Error(), "private-value")
 	}
-	for _, tc := range accepted {
-		t.Run("accepts "+tc.name, func(t *testing.T) {
-			cfg, err := runLoadConfig(t, conf, "--rpcconnect="+tc.connect)
-			require.NoError(t, err)
-			assert.True(t, cfg.DisableClientTLS)
-			assert.Equal(t, tc.want, cfg.RPCConnect)
-		})
+	for _, args := range [][]string{
+		{"-c", "127.0.0.1"},
+		{"--connect="},
+		{"--connect=bad:0"},
+		{"--connect=other", "--addpeer=host"},
+	} {
+		_, err := runLoadConfig(t, conf, args...)
+		require.Error(t, err, args)
 	}
-
-	t.Run("accepts default address", func(t *testing.T) {
-		cfg, err := runLoadConfig(t, conf)
-		require.NoError(t, err)
-		assert.Equal(t, "localhost:18556", cfg.RPCConnect)
-	})
-
-	rejected := []struct {
-		name    string
-		connect string
-		want    string
-	}{
-		{"ipv4 wildcard", "0.0.0.0:18556", "0.0.0.0:18556"},
-		{"public address", "203.0.113.5:44107", "203.0.113.5:44107"},
-		{"ipv6 address", "[2001:db8::1]:18556", "[2001:db8::1]:18556"},
-		{"host name", "node.example.com", "node.example.com:18556"},
-	}
-	for _, tc := range rejected {
-		t.Run("rejects "+tc.name, func(t *testing.T) {
-			cfg, err := runLoadConfig(t, conf, "--rpcconnect="+tc.connect)
-			require.EqualError(t, err, "loadConfig: --noclienttls: pearld address "+tc.want+" (--rpcconnect) is "+
-				"not a loopback address; remove noclienttls and point --cafile at pearld's rpc.cert, or reach "+
-				"pearld through 127.0.0.1 or ::1 (for example an SSH tunnel)")
-			assert.Nil(t, cfg)
-		})
-
-		t.Run("accepts "+tc.name+" in SPV mode", func(t *testing.T) {
-			cfg, err := runLoadConfig(t, conf, "--usespv", "--rpcconnect="+tc.connect)
-			require.NoError(t, err)
-			assert.True(t, cfg.UseSPV)
-			assert.True(t, cfg.DisableClientTLS)
-		})
-	}
+	_, err = runLoadConfig(t, conf+"connect=\n")
+	require.Error(t, err)
 }

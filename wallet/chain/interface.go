@@ -1,7 +1,6 @@
 package chain
 
 import (
-	"context"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
@@ -10,59 +9,44 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
-// isCurrentDelta is the delta duration we'll use from the present time to
-// determine if a backend is considered "current", i.e. synced to the tip of
-// the chain.
-const isCurrentDelta = 2 * time.Hour
-
 // SyncProgress contains SPV chain backend sync state.
 type SyncProgress struct {
+	Exclusive          bool
 	HeaderHeight       int32
 	FilterHeaderHeight int32
 	BestPeerHeight     int32
 	Connections        int32
+	RelayPeers         int32
+	Incompatible       bool
+	BanReason          string
+	Current            bool
+	TipHash            chainhash.Hash
 }
 
-// Interface allows more than one backing blockchain source, such as a
-// pearld RPC chain server, or an SPV library, as long as we write a driver for
-// it.
+// Interface is the chain access required by a wallet.
 type Interface interface {
-	Start(ctx context.Context) error
 	Stop()
 	WaitForShutdown()
 	GetBestBlock() (*chainhash.Hash, int32, error)
-	GetBlock(*chainhash.Hash) (*wire.MsgBlock, error)
 	GetBlockHash(int64) (*chainhash.Hash, error)
 	GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader, error)
 	GetBlockHeight(*chainhash.Hash) (int32, error)
-	IsCurrent() bool
 	FilterBlocks(*FilterBlocksRequest) (*FilterBlocksResponse, error)
 	SendRawTransaction(*wire.MsgTx) (*chainhash.Hash, error)
-	Rescan(*chainhash.Hash, []btcutil.Address, map[wire.OutPoint]btcutil.Address) error
+	Rescan(*chainhash.Hash, []btcutil.Address, map[wire.OutPoint][]byte) error
 	NotifyReceived([]btcutil.Address) error
-	NotifyBlocks() error
 	Notifications() <-chan interface{}
-	BackEnd() string
 	SyncProgress() (*SyncProgress, error)
 }
 
-// Notification types.  These are defined here and processed from from reading
-// a notificationChan to avoid handling these notifications directly in
-// rpcclient callbacks, which isn't very Go-like and doesn't allow
-// blocking client calls.
+// The wallet applies notifications from its SPV client in order.
 type (
-	// ClientConnected is a notification for when a client connection is
-	// opened or reestablished to the chain server.
+	// ClientConnected starts wallet synchronization after service startup.
 	ClientConnected struct{}
 
-	// BlockConnected is a notification for a newly-attached block to the
-	// best chain.
-	BlockConnected wtxmgr.BlockMeta
-
-	// FilteredBlockConnected is an alternate notification that contains
-	// both block and relevant transaction information in one struct, which
-	// allows atomic updates.
+	// FilteredBlockConnected carries every block, including empty matches.
 	FilteredBlockConnected struct {
+		PrevHash    chainhash.Hash
 		Block       *wtxmgr.BlockMeta
 		RelevantTxs []*wtxmgr.TxRecord
 	}
@@ -82,24 +66,9 @@ type (
 		Block      *wire.MsgBlock
 	}
 
-	// BlockDisconnected is a notifcation that the block described by the
+	// BlockDisconnected is a notification that the block described by the
 	// BlockStamp was reorganized out of the best chain.
 	BlockDisconnected wtxmgr.BlockMeta
-
-	// RelevantTx is a notification for a transaction which spends wallet
-	// inputs or pays to a watched address.
-	RelevantTx struct {
-		TxRecord *wtxmgr.TxRecord
-		Block    *wtxmgr.BlockMeta // nil if unmined
-	}
-
-	// RescanProgress is a notification describing the current status
-	// of an in-progress rescan.
-	RescanProgress struct {
-		Hash   chainhash.Hash
-		Height int32
-		Time   time.Time
-	}
 
 	// RescanFinished is a notification that a previous rescan request
 	// has finished.

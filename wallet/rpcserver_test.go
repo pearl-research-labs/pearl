@@ -7,6 +7,7 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -88,7 +89,7 @@ func openTestWallet(t *testing.T) (*wallet.Loader, *wallet.Wallet) {
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		err := loader.UnloadWallet()
-		if err != wallet.ErrNotLoaded {
+		if !errors.Is(err, wallet.ErrNotLoaded) {
 			require.NoError(t, err)
 		}
 	})

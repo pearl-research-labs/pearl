@@ -105,10 +105,11 @@ type rescanOptions struct {
 
 	endBlock *headerfs.BlockStamp
 
-	watchAddrs  []btcutil.Address
-	watchInputs []InputWithScript
-	watchList   [][]byte
-	txIdx       uint32
+	watchAddrs     []btcutil.Address
+	receiveScripts map[string]struct{}
+	watchInputs    []InputWithScript
+	watchList      [][]byte
+	txIdx          uint32
 
 	update <-chan *updateOptions
 	quit   <-chan struct{}
@@ -343,14 +344,11 @@ func newRescanState(chain ChainSource, options ...RescanOption) (*rescanState,
 
 	// If we have something to watch, create a watch list. The watch list
 	// can be composed of a set of scripts, outpoints, and txids.
-	for _, addr := range ro.watchAddrs {
-		script, err := txscript.PayToAddrScript(addr)
-		if err != nil {
-			return nil, err
-		}
-
-		ro.watchList = append(ro.watchList, script)
+	ro.receiveScripts = make(map[string]struct{}, len(ro.watchAddrs))
+	if err := ro.addAddresses(ro.watchAddrs); err != nil {
+		return nil, err
 	}
+	ro.watchAddrs = nil
 	for _, input := range ro.watchInputs {
 		ro.watchList = append(ro.watchList, input.PkScript)
 	}
@@ -1092,12 +1090,7 @@ func extractBlockMatches(chain ChainSource, ro *rescanOptions,
 		// and there might not be a notification callback, we need to
 		// call paysWatchedAddr anyway as it updates the rescan
 		// options.
-		pays, err := ro.paysWatchedAddr(tx)
-		if err != nil {
-			return nil, err
-		}
-
-		if pays {
+		if ro.paysWatchedAddr(tx) {
 			relevant = true
 			if ro.ntfn.OnRecvTx != nil { // nolint:staticcheck
 				ro.ntfn.OnRecvTx(tx, &txDetails) // nolint:staticcheck
@@ -1250,17 +1243,10 @@ func blockFilterMatches(chain ChainSource, ro *rescanOptions,
 func (ro *rescanOptions) updateFilter(chain ChainSource, update *updateOptions,
 	curStamp *headerfs.BlockStamp, curHeader *wire.BlockHeader) (bool, error) {
 
-	ro.watchAddrs = append(ro.watchAddrs, update.addrs...)
-	ro.watchInputs = append(ro.watchInputs, update.inputs...)
-
-	for _, addr := range update.addrs {
-		script, err := txscript.PayToAddrScript(addr)
-		if err != nil {
-			return false, err
-		}
-
-		ro.watchList = append(ro.watchList, script)
+	if err := ro.addAddresses(update.addrs); err != nil {
+		return false, err
 	}
+	ro.watchInputs = append(ro.watchInputs, update.inputs...)
 	for _, input := range update.inputs {
 		ro.watchList = append(ro.watchList, input.PkScript)
 	}
@@ -1347,53 +1333,38 @@ func (ro *rescanOptions) spendsWatchedInput(tx *btcutil.Tx) bool {
 	return false
 }
 
-// paysWatchedAddr returns whether the transaction matches the filter by having
-// an output paying to a watched address. If that is the case, this also
-// updates the filter to watch the newly created output going forward.
-func (ro *rescanOptions) paysWatchedAddr(tx *btcutil.Tx) (bool, error) {
-	anyMatchingOutputs := false
-
-txOutLoop:
-	for outIdx, out := range tx.MsgTx().TxOut {
-		pkScript := out.PkScript
-
-		for _, addr := range ro.watchAddrs {
-			// We'll convert the address into its matching pkScript
-			// to in order to check for a match.
-			addrScript, err := txscript.PayToAddrScript(addr)
-			if err != nil {
-				return false, err
-			}
-
-			// If the script doesn't match, we'll move onto the
-			// next one.
-			if !bytes.Equal(pkScript, addrScript) {
-				continue
-			}
-
-			// At this state, we have a matching output so we'll
-			// mark this transaction as matching.
-			anyMatchingOutputs = true
-
-			// Update the filter by also watching this created
-			// outpoint for the event in the future that it's
-			// spent.
-			hash := tx.Hash()
-			outPoint := wire.OutPoint{
-				Hash:  *hash,
-				Index: uint32(outIdx),
-			}
-			ro.watchInputs = append(ro.watchInputs, InputWithScript{
-				PkScript: pkScript,
-				OutPoint: outPoint,
-			})
-			ro.watchList = append(ro.watchList, pkScript)
-
-			continue txOutLoop
+// Index the complete scripts once, including the witness version. Only
+// address watches should recognize new receipts, not input-only watches.
+func (ro *rescanOptions) addAddresses(addrs []btcutil.Address) error {
+	for _, addr := range addrs {
+		script, err := txscript.PayToAddrScript(addr)
+		if err != nil {
+			return err
 		}
+		if _, ok := ro.receiveScripts[string(script)]; ok {
+			continue
+		}
+		ro.receiveScripts[string(script)] = struct{}{}
+		ro.watchList = append(ro.watchList, script)
 	}
+	return nil
+}
 
-	return anyMatchingOutputs, nil
+// Remember each matching outpoint for subsequent spends. Its script is
+// already in the compact filter watch list, even for a same-block spend.
+func (ro *rescanOptions) paysWatchedAddr(tx *btcutil.Tx) bool {
+	matched := false
+	for i, out := range tx.MsgTx().TxOut {
+		if _, ok := ro.receiveScripts[string(out.PkScript)]; !ok {
+			continue
+		}
+		matched = true
+		ro.watchInputs = append(ro.watchInputs, InputWithScript{
+			PkScript: out.PkScript,
+			OutPoint: wire.OutPoint{Hash: *tx.Hash(), Index: uint32(i)},
+		})
+	}
+	return matched
 }
 
 // Rescan is an object that represents a long-running rescan/notification

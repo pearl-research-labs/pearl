@@ -13,6 +13,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
@@ -97,6 +98,10 @@ func (c *reorgChainConn) GetBlockHash(height int64) (*chainhash.Hash, error) {
 func (c *reorgChainConn) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHeader, error) {
 	height := int32(hash[1])<<24 | int32(hash[2])<<16 |
 		int32(hash[3])<<8 | int32(hash[4])
+	// The genesis hash is the network's and does not encode a height.
+	if *hash == branchHash(c.branch, 0) {
+		height = 0
+	}
 
 	return &wire.BlockHeader{
 		PrevBlock: branchHash(c.branch, height-1),
@@ -344,7 +349,7 @@ func TestRollbackToChainOrphanedCoinbase(t *testing.T) {
 	require.True(t, hasStoredCredit(t, w, orphan))
 
 	conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
-	require.NoError(t, w.rollbackToChain(conn))
+	require.NoError(t, w.rollbackToChain(conn, nil))
 
 	assert.False(t, hasStoredCredit(t, w, orphan))
 	assert.Nil(t, txDetails(t, w, orphan.Hash))
@@ -371,7 +376,7 @@ func TestRollbackToChainSpentOnlyBlock(t *testing.T) {
 	require.False(t, hasStoredCredit(t, w, spendable))
 
 	conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
-	require.NoError(t, w.rollbackToChain(conn))
+	require.NoError(t, w.rollbackToChain(conn, nil))
 
 	assert.True(t, hasStoredCredit(t, w, spendable))
 
@@ -391,7 +396,7 @@ func TestRollbackToChainDeepStaleBlock(t *testing.T) {
 	setBirthdayBlock(t, w)
 
 	conn := &reorgChainConn{branch: canonicalBranch, tip: tip}
-	require.NoError(t, w.rollbackToChain(conn))
+	require.NoError(t, w.rollbackToChain(conn, nil))
 
 	assert.False(t, hasStoredCredit(t, w, orphan))
 	assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
@@ -407,7 +412,7 @@ func TestRollbackToChainCanonicalStore(t *testing.T) {
 	setBirthdayBlock(t, w)
 
 	conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
-	require.NoError(t, w.rollbackToChain(conn))
+	require.NoError(t, w.rollbackToChain(conn, nil))
 
 	assert.True(t, hasStoredCredit(t, w, coinbase))
 	assert.Equal(t, tipHeight, w.Manager.SyncedTo().Height)
@@ -422,46 +427,20 @@ func TestRollbackToChainStaleManager(t *testing.T) {
 	setBirthdayBlock(t, w)
 
 	conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
-	require.NoError(t, w.rollbackToChain(conn))
+	require.NoError(t, w.rollbackToChain(conn, nil))
 
 	assert.False(t, hasStoredCredit(t, w, coinbase))
 	assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
 }
 
-// TestDisconnectBlockNotChainSynced checks that the live disconnect path changes nothing while the wallet is not chain
-// synced: the block's credits stay and the sync height does not move.
-func TestDisconnectBlockNotChainSynced(t *testing.T) {
-	w := testWallet(t)
-
-	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
-	syncManagerTo(t, w, orphanedBranch, forkHeight, forkHeight)
-	w.SetChainSynced(false)
-
-	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight))
-	})
-	require.NoError(t, err)
-
-	assert.True(t, hasStoredCredit(t, w, orphan))
-	assert.Equal(t, forkHeight, w.Manager.SyncedTo().Height)
-}
-
-// TestDisconnectBlockKeepsForkPointHash pins that disconnecting the wallet's tip rolls the wallet back to the block
-// below it with that block's stored hash: the stored hashes at and below the new tip are unchanged, SyncedTo has the
-// hash, height and header time of the new tip, the hash recorded at the disconnected height stays until a block
-// replaces it, and the transactions of the disconnected block are rolled back.
-func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
+func TestRollbackToShorterChainKeepsForkPointHash(t *testing.T) {
 	w := testWallet(t)
 
 	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight+1)
 	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight+1)
 	setBirthdayBlock(t, w)
-	w.chainClient.(*mockChainClient).getBlockHeader = &wire.BlockHeader{Timestamp: branchTime(forkHeight)}
-	w.SetChainSynced(true)
-
-	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight+1))
-	})
+	detached := chain.BlockDisconnected(blockMeta(orphanedBranch, forkHeight+1))
+	err := w.rollbackToChain(&reorgChainConn{branch: orphanedBranch, tip: forkHeight}, &detached)
 	require.NoError(t, err)
 
 	assert.Equal(t, waddrmgr.BlockStamp{
@@ -471,7 +450,9 @@ func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
 	}, w.Manager.SyncedTo())
 	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		for height := forkHeight - 2; height <= forkHeight+1; height++ {
+		_, err := w.Manager.BlockHash(ns, forkHeight+1)
+		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound))
+		for height := forkHeight - 2; height <= forkHeight; height++ {
 			hash, err := w.Manager.BlockHash(ns, height)
 			require.NoError(t, err)
 			assert.Equal(t, branchHash(orphanedBranch, height), *hash, "height %d", height)
@@ -481,32 +462,6 @@ func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, hasStoredCredit(t, w, orphan))
-}
-
-// TestDisconnectBlockAfterStop delivers a disconnected tip after Wallet.Stop has cleared the chain client, as a
-// notification handled during shutdown does. The disconnect is ignored because the wallet is no longer synced, so the
-// next start finds the stale tip and rolls it back.
-func TestDisconnectBlockAfterStop(t *testing.T) {
-	w := testWallet(t)
-
-	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight+1)
-	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight+1)
-	setBirthdayBlock(t, w)
-	w.SetChainSynced(true)
-	w.Stop()
-	require.Nil(t, w.ChainClient())
-
-	var err error
-	require.NotPanics(t, func() {
-		err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight+1))
-		})
-	})
-	require.NoError(t, err)
-	require.False(t, w.ChainSynced())
-
-	assert.True(t, hasStoredCredit(t, w, orphan))
-	assert.Equal(t, forkHeight+1, w.Manager.SyncedTo().Height)
 }
 
 func TestLaggingCachePreservesPendingCoinbaseSpend(t *testing.T) {
@@ -520,10 +475,10 @@ func TestLaggingCachePreservesPendingCoinbaseSpend(t *testing.T) {
 	signed := sendTo(t, w, 50_000, 1)
 	require.Equal(t, op, signed.TxIn[0].PreviousOutPoint)
 	client.tip = forkHeight - 1
-	require.Error(t, w.rollbackToChain(client))
+	require.Error(t, w.rollbackToChain(client, nil))
 	require.Equal(t, tipHeight, w.SyncedTo().Height)
 	client.tip = tipHeight
-	require.NoError(t, w.rollbackToChain(client))
+	require.NoError(t, w.rollbackToChain(client, nil))
 	rec := txDetails(t, w, signed.TxHash())
 	require.NotNil(t, rec)
 	require.Equal(t, signed.WitnessHash(), rec.MsgTx.WitnessHash())
@@ -543,7 +498,7 @@ func TestRepairPreservesPendingCoinbaseSpend(t *testing.T) {
 	reward := addCredit(t, w, forkHeight+10, true, 100_000)
 	signed := sendTo(t, w, 50_000, 1)
 	require.Equal(t, reward, signed.TxIn[0].PreviousOutPoint)
-	require.NoError(t, w.rollbackToChain(client))
+	require.NoError(t, w.rollbackToChain(client, nil))
 	require.Nil(t, txDetails(t, w, orphan.Hash))
 	require.Equal(t, forkHeight-1, w.SyncedTo().Height)
 	rec := txDetails(t, w, signed.TxHash())

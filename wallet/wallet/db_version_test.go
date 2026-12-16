@@ -6,7 +6,6 @@ package wallet
 
 import (
 	"bytes"
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,14 +24,6 @@ var (
 	addrMgrVersion1 = []byte{1, 0, 0, 0}
 	txStoreVersion1 = []byte{0, 0, 0, 1}
 )
-
-// txStoreError is an expected transaction store error: errors.Is matches kind, and the text is text.
-type txStoreError struct {
-	kind error
-	text string
-}
-
-func (e txStoreError) Error() string { return e.text }
 
 // storedVersions returns the raw version values of the address manager and the transaction store in the wallet
 // database at dbPath, nil for a value that is not stored.
@@ -85,7 +76,6 @@ func setStoredVersions(t *testing.T, dbPath string, addrVer, txVer []byte) {
 // older or newer, is refused by the store that holds it, the address manager being checked first. Opening, refused
 // or not, leaves the database file as it was.
 func TestOpenStoredVersions(t *testing.T) {
-	t.Cleanup(useFastScrypt())
 
 	// Create the wallet once and give every case its own copy of the database file.
 	dir := t.TempDir()
@@ -102,10 +92,11 @@ func TestOpenStoredVersions(t *testing.T) {
 	require.Equal(t, txStoreVersion1, txVer, "transaction store version written on create")
 
 	tests := []struct {
-		name    string
-		addrVer []byte
-		txVer   []byte
-		wantErr error
+		name        string
+		addrVer     []byte
+		txVer       []byte
+		managerCode *waddrmgr.ErrorCode
+		storeErr    error
 	}{
 		{
 			name:    "both version 1",
@@ -113,62 +104,44 @@ func TestOpenStoredVersions(t *testing.T) {
 			txVer:   txStoreVersion1,
 		},
 		{
-			name:  "address manager version missing",
-			txVer: txStoreVersion1,
-			wantErr: waddrmgr.ManagerError{
-				ErrorCode:   waddrmgr.ErrDatabase,
-				Description: "failed to fetch version for update",
-				Err: waddrmgr.ManagerError{
-					ErrorCode:   waddrmgr.ErrDatabase,
-					Description: "required version number not stored in database",
-				},
-			},
+			name:        "address manager version missing",
+			txVer:       txStoreVersion1,
+			managerCode: new(waddrmgr.ErrDatabase),
 		},
 		{
-			name:    "address manager version 0",
-			addrVer: []byte{0, 0, 0, 0},
-			txVer:   txStoreVersion1,
-			wantErr: waddrmgr.ManagerError{
-				ErrorCode:   waddrmgr.ErrUpgrade,
-				Description: "database upgrade required",
-			},
+			name:        "address manager version 0",
+			addrVer:     []byte{0, 0, 0, 0},
+			txVer:       txStoreVersion1,
+			managerCode: new(waddrmgr.ErrUpgrade),
 		},
 		{
-			name:    "address manager version 2",
-			addrVer: []byte{2, 0, 0, 0},
-			txVer:   txStoreVersion1,
-			wantErr: waddrmgr.ManagerError{
-				ErrorCode:   waddrmgr.ErrUpgrade,
-				Description: "database version is greater than latest understood version",
-			},
+			name:        "address manager version 2",
+			addrVer:     []byte{2, 0, 0, 0},
+			txVer:       txStoreVersion1,
+			managerCode: new(waddrmgr.ErrUpgrade),
 		},
 		{
-			name:    "transaction store version missing",
-			addrVer: addrMgrVersion1,
-			wantErr: txStoreError{wtxmgr.ErrNoExists, "no transaction store exists in namespace"},
+			name:     "transaction store version missing",
+			addrVer:  addrMgrVersion1,
+			storeErr: wtxmgr.ErrNoExists,
 		},
 		{
-			name:    "transaction store version 0",
-			addrVer: addrMgrVersion1,
-			txVer:   []byte{0, 0, 0, 0},
-			wantErr: txStoreError{wtxmgr.ErrNeedsUpgrade, "a database upgrade is required to upgrade wtxmgr from " +
-				"recorded version 0 to the latest version 1"},
+			name:     "transaction store version 0",
+			addrVer:  addrMgrVersion1,
+			txVer:    []byte{0, 0, 0, 0},
+			storeErr: wtxmgr.ErrNeedsUpgrade,
 		},
 		{
-			name:    "transaction store version 2",
-			addrVer: addrMgrVersion1,
-			txVer:   []byte{0, 0, 0, 2},
-			wantErr: txStoreError{wtxmgr.ErrUnknownVersion, "version recorded version 2 is newer that latest " +
-				"understood version 1"},
+			name:     "transaction store version 2",
+			addrVer:  addrMgrVersion1,
+			txVer:    []byte{0, 0, 0, 2},
+			storeErr: wtxmgr.ErrUnknownVersion,
 		},
 		{
-			name:    "both version 2",
-			addrVer: []byte{2, 0, 0, 0},
-			txVer:   []byte{0, 0, 0, 2},
-			wantErr: waddrmgr.ManagerError{
-				ErrorCode:   waddrmgr.ErrUpgrade,
-				Description: "database version is greater than latest understood version",
-			},
+			name:        "both version 2",
+			addrVer:     []byte{2, 0, 0, 0},
+			txVer:       []byte{0, 0, 0, 2},
+			managerCode: new(waddrmgr.ErrUpgrade),
 		},
 	}
 
@@ -184,21 +157,16 @@ func TestOpenStoredVersions(t *testing.T) {
 			loader := NewLoader(&chaincfg.TestNetParams, caseDir, defaultDBTimeout)
 			_, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 
-			switch want := tc.wantErr.(type) {
-			case nil:
+			switch {
+			case tc.managerCode != nil:
+				var got waddrmgr.ManagerError
+				require.ErrorAs(t, err, &got)
+				require.Equal(t, *tc.managerCode, got.ErrorCode)
+			case tc.storeErr != nil:
+				require.ErrorIs(t, err, tc.storeErr)
+			default:
 				require.NoError(t, err)
 				require.NoError(t, loader.UnloadWallet())
-
-			case waddrmgr.ManagerError:
-				var got waddrmgr.ManagerError
-				require.True(t, errors.As(err, &got), "%T: %v", err, err)
-				require.True(t, waddrmgr.IsError(err, want.ErrorCode), "%v", err)
-				require.Equal(t, want, got)
-				require.Equal(t, want.Error(), err.Error())
-
-			case txStoreError:
-				require.ErrorIs(t, err, want.kind)
-				require.EqualError(t, err, want.text)
 			}
 
 			addrVer, txVer := storedVersions(t, dbPath)

@@ -11,6 +11,7 @@ import (
 )
 
 type mockChainClient struct {
+	progress           *chain.SyncProgress
 	getBestBlockHeight int32
 	getBlockHashFunc   func() (*chainhash.Hash, error)
 	getBlockHeader     *wire.BlockHeader
@@ -51,10 +52,6 @@ func (m *mockChainClient) GetBlockHeight(*chainhash.Hash) (int32, error) {
 	return 0, errors.New("not implemented")
 }
 
-func (m *mockChainClient) IsCurrent() bool {
-	return false
-}
-
 func (m *mockChainClient) FilterBlocks(*chain.FilterBlocksRequest) (
 	*chain.FilterBlocksResponse, error) {
 	return nil, nil
@@ -66,7 +63,7 @@ func (m *mockChainClient) SendRawTransaction(*wire.MsgTx) (
 }
 
 func (m *mockChainClient) Rescan(*chainhash.Hash, []btcutil.Address,
-	map[wire.OutPoint]btcutil.Address) error {
+	map[wire.OutPoint][]byte) error {
 	return nil
 }
 
@@ -82,10 +79,21 @@ func (m *mockChainClient) Notifications() <-chan interface{} {
 	return nil
 }
 
-func (m *mockChainClient) BackEnd() string {
-	return "mock"
+func (m *mockChainClient) SyncProgress() (*chain.SyncProgress, error) {
+	if m.progress != nil {
+		return m.progress, nil
+	}
+	return readyAt(testBlockHeight, *testBlockHash), nil
 }
 
-func (m *mockChainClient) SyncProgress() (*chain.SyncProgress, error) {
-	return nil, errors.New("not supported")
+func readyAt(height int32, hash chainhash.Hash) *chain.SyncProgress {
+	return &chain.SyncProgress{
+		HeaderHeight:       height,
+		FilterHeaderHeight: height,
+		BestPeerHeight:     height,
+		TipHash:            hash,
+		Connections:        1,
+		RelayPeers:         1,
+		Current:            true,
+	}
 }

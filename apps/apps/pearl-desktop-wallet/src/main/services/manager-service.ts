@@ -1,9 +1,6 @@
 import * as os from 'os';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Socket } from 'net';
-import { promisify } from 'util';
-import dns from 'dns';
 import { ManagerApi } from '../../types/app-bridge.ts';
 import { WalletService } from './wallet-service/wallet-service.ts';
 import { WalletProcess } from './wallet-process.ts';
@@ -12,7 +9,7 @@ import { fsToDisplay, isValidFilename } from '../../utils/filename-utils.ts';
 import { assertPathContained, resolveWalletDataDir } from './wallet-paths.ts';
 import { getCurrentNetworkConfig, getCurrentNetwork, setCurrentNetwork, getAllNetworks, type Network } from '../config/network-config';
 import { saveSelectedNetwork } from '../config/network-settings';
-import { getCustomPeer, getPeerSettings as getConfigPeerSettings, setCustomPeer, resetToDefaultPeer } from '../config/peer-settings';
+import { applyPeerPolicy, suspendExternalRequests, getCustomPeer, getPeerSettings as getConfigPeerSettings, preparePeerChange } from '../config/peer-settings';
 import { randomBytes } from 'crypto';
 
 
@@ -28,7 +25,6 @@ function getSessionRpcCreds() {
 }
 
 
-const dnsLookup = promisify(dns.lookup);
 interface WalletData {
   name: string;
 }
@@ -89,6 +85,7 @@ class ManagerService implements ManagerApi {
     if (mode === 'create' && exists) throw new Error('Wallet already exists');
 
     await this.stopWalletProcess();
+    if (this.changingProfile) throw new Error('Switching wallet settings');
     this.currentWallet = null;
     this.walletProcess = null;
     this.walletService = null;
@@ -116,31 +113,17 @@ class ManagerService implements ManagerApi {
     }
 
     const promise = (async () => {
-      let lockError: unknown;
-      try {
-        // Skip walletlock when the daemon is not running or is already stopping so a concurrent quit is not poked on a
-        // closing RPC port.
-        if (this.walletService && this.walletProcess?.isRunning() && !this.walletProcess.isStopping()) {
+      // An exited daemon has released the keys even if walletlock lost
+      // its reply. Keep the selected wallet until exit is confirmed.
+      if (this.walletService && this.walletProcess?.isRunning() && !this.walletProcess.isStopping()) {
+        try {
           await this.walletService.lockWallet(LOCK_RPC_TIMEOUT_MS);
+        } catch {
+          console.warn('Could not confirm wallet lock. Stopping Oyster.');
         }
-      } catch (error) {
-        lockError = error;
       }
-
-      try {
-        await this.stopWalletProcess();
-      } catch (stopError) {
-        // Preserve an earlier walletlock error rather than masking it with a teardown failure.
-        if (lockError === undefined) {
-          throw stopError;
-        }
-      } finally {
-        this.currentWallet = null;
-      }
-
-      if (lockError !== undefined) {
-        throw lockError;
-      }
+      await this.stopWalletProcess();
+      this.currentWallet = null;
     })().finally(() => {
       if (this.lockingPromise === promise) {
         this.lockingPromise = null;
@@ -154,11 +137,8 @@ class ManagerService implements ManagerApi {
   // During recovery, stop the daemon directly so a busy RPC connection
   // cannot hold up the Lock button.
   async forceLockWallet() {
-    try {
-      await this.stopWalletProcess({ force: true });
-    } finally {
-      this.currentWallet = null;
-    }
+    await this.stopWalletProcess({ force: true });
+    this.currentWallet = null;
   }
 
   ensureWalletService() {
@@ -178,31 +158,13 @@ class ManagerService implements ManagerApi {
   async selectWallet(walletName: string) {
     this.resolveWalletDir(walletName);
 
-    // Validate custom peer before starting wallet (if one is configured).
-    // When no custom peer is set the daemon falls back to DNS seeding, so
-    // there is nothing to pre-validate here. If a custom peer is set but
-    // unreachable, we warn and continue — the daemon still discovers peers
-    // via DNS seeding.
-    const customPeer = getCustomPeer();
-
-    if (customPeer) {
-      console.log(`[ManagerService] Validating custom peer before starting wallet: ${customPeer.address}:${customPeer.port}`);
-      const validation = await this.validatePeerAddress(customPeer.address, customPeer.port);
-
-      if (!validation.valid) {
-        console.warn(`[ManagerService] ⚠️ Custom peer unreachable: ${validation.error}. Falling back to DNS seeders.`);
-      } else {
-        console.log(`[ManagerService] ✅ Peer validation passed, starting wallet...`);
-      }
-    } else {
-      console.log(`[ManagerService] No custom peer configured — relying on DNS seeders for peer discovery`);
-    }
-
     const wallet = await this.loadWallet(walletName, 'open');
     const result = await wallet.start();
     if (!result.success) {
       throw new Error(result.message);
     }
+    if (this.changingProfile || this.walletProcess !== wallet) throw new Error('Wallet settings changed');
+    applyPeerPolicy();
     this.currentWallet = { name: walletName };
   }
 
@@ -220,12 +182,12 @@ class ManagerService implements ManagerApi {
     return { seed: result.seed };
   }
 
-  async import({ name, seed, password }: { name: string; seed: string; password?: string }) {
+  async import({ name, seed, password, accountCount = 1 }: Parameters<ManagerApi['import']>[0]) {
     if (!seed?.trim()) {
       throw new Error('Seed phrase is required');
     }
     const wallet = await this.loadWallet(name, 'create');
-    const result = await wallet.importWalletFromSeed(seed, password);
+    const result = await wallet.importWalletFromSeed(seed, password, accountCount);
     if (!result.success) {
       throw new Error(result.error);
     }
@@ -274,98 +236,44 @@ class ManagerService implements ManagerApi {
       throw new Error(`Invalid network: ${network}`);
     }
 
-    // Stop wallet if running
-    await this.stopWalletProcess();
-
-    // Update network
-    setCurrentNetwork(network as Network);
-    saveSelectedNetwork(network as Network);
-
+    await this.changeProfile(() => {
+      saveSelectedNetwork(network as Network);
+      setCurrentNetwork(network as Network);
+    });
     return { success: true, network };
   }
 
-  // Peer settings management
+  private changingProfile = false;
+
+  private async changeProfile(save: () => void) {
+    if (this.changingProfile) throw new Error('Already switching wallet settings');
+    this.changingProfile = true;
+    suspendExternalRequests();
+    try {
+      await this.stopWalletProcess();
+      this.currentWallet = null;
+      this.walletService = null;
+      this.walletProcess = null;
+      save();
+    } finally {
+      this.changingProfile = false;
+      // A failed stop can leave the old profile running. A new profile
+      // remains offline until the user opens a wallet on that network.
+      if (this.currentWallet) applyPeerPolicy();
+    }
+  }
+
   async getPeerSettings() {
     return getConfigPeerSettings();
   }
 
-  async validatePeerAddress(address: string, port: number): Promise<{ valid: boolean; error?: string }> {
-    try {
-      // Step 1: Check if host resolves via DNS
-      console.log(`[ManagerService] Validating peer: ${address}:${port}`);
-
-      try {
-        await dnsLookup(address);
-        console.log(`[ManagerService] ✅ DNS lookup successful for ${address}`);
-      } catch (dnsError) {
-        console.error(`[ManagerService] ❌ DNS lookup failed for ${address}:`, dnsError);
-        return {
-          valid: false,
-          error: `Please make sure your internet connection is stable and that ${address} is responsive`
-        };
-      }
-
-      // Step 2: Try to connect to the port
-      return new Promise((resolve) => {
-        const socket = new Socket();
-        const timeout = 5000; // 5 second timeout
-
-        const cleanup = () => {
-          socket.destroy();
-        };
-
-        socket.setTimeout(timeout);
-
-        socket.on('connect', () => {
-          console.log(`[ManagerService] ✅ Successfully connected to ${address}:${port}`);
-          cleanup();
-          resolve({ valid: true });
-        });
-
-        socket.on('timeout', () => {
-          console.error(`[ManagerService] ❌ Connection timeout for ${address}:${port}`);
-          cleanup();
-          resolve({
-            valid: false,
-            error: `Connection timeout: ${address}:${port} is not responding. Please verify the address and port.`
-          });
-        });
-
-        socket.on('error', (err) => {
-          console.error(`[ManagerService] ❌ Connection error for ${address}:${port}:`, err.message);
-          cleanup();
-          resolve({
-            valid: false,
-            error: `Cannot connect to ${address}:${port}. Error: ${err.message}`
-          });
-        });
-
-        socket.connect(port, address);
-      });
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      console.error(`[ManagerService] ❌ Peer validation failed:`, errorMessage);
-      return { valid: false, error: `Validation failed: ${errorMessage}` };
-    }
-  }
-
   async setCustomPeerAddress(address: string, port: number) {
-    // Stop wallet if running
-    await this.stopWalletProcess();
-
-    // Update peer settings (don't validate here - validate when unlocking)
-    setCustomPeer(address, port);
-
+    await this.changeProfile(preparePeerChange({ address, port }));
     return { success: true };
   }
 
   async resetPeerToDefault() {
-    // Stop wallet if running
-    await this.stopWalletProcess();
-
-    // Reset to default
-    resetToDefaultPeer();
-
+    await this.changeProfile(preparePeerChange(null));
     return { success: true };
   }
 }

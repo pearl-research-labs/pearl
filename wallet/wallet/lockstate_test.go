@@ -186,6 +186,13 @@ func TestLockCancelsTimeout(t *testing.T) {
 	require.Never(t, w.Locked, quietPeriod, tick)
 }
 
+// Simulate a transaction creation while allowing wallet cleanup even if a check fails.
+func duringCreation(w *Wallet, check func()) {
+	w.lockStateMu.Lock()
+	defer w.lockStateMu.Unlock()
+	check()
+}
+
 // TestExpiredTimeoutWaitsForTxCreation checks that a timeout that expires during a transaction creation locks the
 // wallet only once the creation has finished, and then at once. The test holds lockStateMu itself, as createTx does
 // for a whole creation.
@@ -197,9 +204,9 @@ func TestExpiredTimeoutWaitsForTxCreation(t *testing.T) {
 		w := testWallet(t)
 		require.NoError(t, w.Unlock(passphrase, shortTimeout/2))
 
-		w.lockStateMu.Lock()
-		require.Never(t, w.Locked, quietPeriod, tick, "the wallet locked during a transaction creation")
-		w.lockStateMu.Unlock()
+		duringCreation(w, func() {
+			require.Never(t, w.Locked, quietPeriod, tick, "the wallet locked during a transaction creation")
+		})
 
 		require.Eventually(t, w.Locked, time.Second, time.Millisecond)
 	})
@@ -210,16 +217,17 @@ func TestExpiredTimeoutWaitsForTxCreation(t *testing.T) {
 		t.Parallel()
 		w := testWallet(t)
 		fundWallet(t, w, 100_000)
+		output := externalTaprootOutput(t, 50_000)
 		require.NoError(t, w.Unlock(passphrase, shortTimeout/2))
 
-		w.lockStateMu.Lock()
 		result := make(chan error, 1)
-		go func() {
-			_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
-			result <- err
-		}()
-		<-time.After(shortTimeout)
-		w.lockStateMu.Unlock()
+		duringCreation(w, func() {
+			go func() {
+				_, err := w.createTx(output, 1)
+				result <- err
+			}()
+			<-time.After(shortTimeout)
+		})
 
 		err := <-result
 		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "createTx: %v", err)
@@ -234,9 +242,9 @@ func TestCreateTxLockedWallet(t *testing.T) {
 	fundWallet(t, w, 100_000)
 	w.Lock()
 
-	tx, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
+	tx, err := w.createTx(externalTaprootOutput(t, 50_000), 1)
 	require.Nil(t, tx)
-	require.Equal(t, waddrmgr.ManagerError{ErrorCode: waddrmgr.ErrLocked, Description: "address manager is locked"}, err)
+	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "createTx: %v", err)
 }
 
 // TestLockStateWaitsForTxCreation checks that creations are serialized and that Lock, Unlock,
@@ -249,52 +257,52 @@ func TestLockStateWaitsForTxCreation(t *testing.T) {
 	fundWallet(t, w, 100_000)
 	require.NoError(t, w.Unlock(passphrase, 0))
 
-	w.lockStateMu.Lock()
-	var (
-		wg   sync.WaitGroup
-		mu   sync.Mutex
-		done []string
-	)
-	run := func(name string, f func()) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			f()
-			mu.Lock()
-			done = append(done, name)
-			mu.Unlock()
-		}()
+	output := externalTaprootOutput(t, 50_000)
+	var wg sync.WaitGroup
+	done := make(chan string, 3)
+	run := func(name string, f func() error) {
+		wg.Go(func() {
+			assert.NoError(t, f(), name)
+			done <- name
+		})
 	}
-	run("createTx", func() {
-		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
-		assert.NoError(t, err)
-	})
-	run("Unlock", func() { assert.NoError(t, w.Unlock(passphrase, 0)) })
-	run("ChangePrivatePassphrase", func() { assert.NoError(t, w.ChangePrivatePassphrase(passphrase, passphrase)) })
+	duringCreation(w, func() {
+		run("createTx", func() error {
+			_, err := w.createTx(output, 1)
+			return err
+		})
+		run("Unlock", func() error { return w.Unlock(passphrase, 0) })
+		run("ChangePrivatePassphrase", func() error {
+			return w.ChangePrivatePassphrase(passphrase, passphrase)
+		})
 
-	require.Never(t, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(done) > 0
-	}, quietPeriod/2, tick, "a call did not wait for the transaction creation")
-	require.True(t, returnsWithin(time.Second, func() { assert.False(t, w.Locked()) }),
-		"Locked waited for the transaction creation")
-	w.lockStateMu.Unlock()
+		select {
+		case name := <-done:
+			assert.Fail(t, name+" did not wait for the transaction creation")
+		case <-time.After(quietPeriod / 2):
+		}
+		assert.True(t, returnsWithin(time.Second, func() { assert.False(t, w.Locked()) }),
+			"Locked waited for the transaction creation")
+	})
 	wg.Wait()
 	require.False(t, w.Locked())
 
 	// Lock and Stop wait too, and lock the wallet once the creation has finished.
 	for _, lock := range []func(){w.Lock, w.Stop} {
 		require.NoError(t, w.Unlock(passphrase, 0))
-		w.lockStateMu.Lock()
 		locked := make(chan struct{})
-		go func() {
-			defer close(locked)
-			lock()
-		}()
-		require.False(t, returnsWithin(quietPeriod/2, func() { <-locked }), "lock did not wait for the creation")
-		require.False(t, w.Locked())
-		w.lockStateMu.Unlock()
+		duringCreation(w, func() {
+			go func() {
+				defer close(locked)
+				lock()
+			}()
+			select {
+			case <-locked:
+				assert.Fail(t, "lock did not wait for the creation")
+			case <-time.After(quietPeriod / 2):
+			}
+			assert.False(t, w.Locked())
+		})
 		<-locked
 		require.True(t, w.Locked())
 	}
@@ -310,18 +318,20 @@ func TestLockStateConcurrency(t *testing.T) {
 		fundWallet(t, w, 100_000)
 	}
 
+	var outputs [4]*wire.TxOut
+	for i := range outputs {
+		outputs[i] = externalTaprootOutput(t, 10_000)
+	}
 	var wg sync.WaitGroup
-	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for _, output := range outputs {
+		wg.Go(func() {
 			for range 10 {
-				_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 10_000)}, 0, 1, 1000, nil)
+				_, err := w.createTx(output, 1)
 				if !waddrmgr.IsError(err, waddrmgr.ErrLocked) {
 					assert.NoError(t, err, "createTx")
 				}
 			}
-		}()
+		})
 	}
 	changes := []func(i int){
 		func(int) { w.Lock() },
@@ -334,13 +344,11 @@ func TestLockStateConcurrency(t *testing.T) {
 		},
 	}
 	for _, change := range changes {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range 20 {
 				change(i)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -387,18 +395,13 @@ func TestUnlockRacingStop(t *testing.T) {
 	w := testWallet(t)
 	for range 20 {
 		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			err := w.Unlock(passphrase, 0)
 			if !errors.Is(err, ErrWalletShuttingDown) {
 				assert.NoError(t, err, "Unlock")
 			}
-		}()
-		go func() {
-			defer wg.Done()
-			w.Stop()
-		}()
+		})
+		wg.Go(w.Stop)
 		wg.Wait()
 		require.True(t, w.Locked())
 
@@ -416,6 +419,7 @@ func TestLockStateOnStoppedWallet(t *testing.T) {
 	w := testWallet(t)
 	fundWallet(t, w, 100_000)
 	stopWallet(w)
+	output := externalTaprootOutput(t, 50_000)
 
 	require.True(t, returnsWithin(eventualWait, func() {
 		assert.ErrorIs(t, w.Unlock(passphrase, 0), ErrWalletShuttingDown)
@@ -423,7 +427,7 @@ func TestLockStateOnStoppedWallet(t *testing.T) {
 		assert.NoError(t, w.ChangePrivatePassphrase(passphrase, []byte("new")))
 		assert.True(t, w.Locked())
 		w.Lock()
-		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
+		_, err := w.createTx(output, 1)
 		assert.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "createTx: %v", err)
 	}))
 }
@@ -431,7 +435,6 @@ func TestLockStateOnStoppedWallet(t *testing.T) {
 // newLoaderWallet creates a started wallet through a loader, so that the test can unload it.
 func newLoaderWallet(t *testing.T) (*Wallet, *Loader) {
 	t.Helper()
-	t.Cleanup(useFastScrypt())
 
 	loader := NewLoader(&chaincfg.TestNetParams, t.TempDir(), defaultDBTimeout)
 	w, err := loader.CreateNewWallet([]byte("hello"), passphrase, make([]byte, 32), time.Now())
@@ -457,7 +460,7 @@ func TestLockStateAfterClose(t *testing.T) {
 		require.ErrorIs(t, w.ChangePrivatePassphrase(passphrase, []byte("new")), walletdb.ErrDbNotOpen)
 		w.Lock()
 		require.True(t, w.Locked())
-		_, err := w.createTx([]*wire.TxOut{externalTaprootOutput(t, 50_000)}, 0, 1, 1000, nil)
+		_, err := w.createTx(externalTaprootOutput(t, 50_000), 1)
 		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "createTx: %v", err)
 	})
 
@@ -535,16 +538,16 @@ func TestCreateTxCountsFromTipAfterWaiting(t *testing.T) {
 	funding := addCredit(t, w, synced, false, 100_000)
 
 	output := externalTaprootOutput(t, 50_000)
-	w.lockStateMu.Lock()
 	created := make(chan error, 1)
 	var tx *txauthor.AuthoredTx
-	go func() {
-		var err error
-		tx, err = w.createTx([]*wire.TxOut{output}, 0, 2, 1000, nil)
-		created <- err
-	}()
-	setSyncedTip(t, w, synced+1)
-	w.lockStateMu.Unlock()
+	duringCreation(w, func() {
+		go func() {
+			var err error
+			tx, err = w.createTx(output, 2)
+			created <- err
+		}()
+		setSyncedTip(t, w, synced+1)
+	})
 
 	require.NoError(t, <-created)
 	require.Len(t, tx.Tx.TxIn, 1)

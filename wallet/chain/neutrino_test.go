@@ -8,6 +8,7 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	neutrino "github.com/pearl-research-labs/pearl/spv"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/spv/pushtx"
 	"github.com/stretchr/testify/assert"
@@ -75,7 +76,7 @@ func TestNeutrinoClientSendRawTransactionVerdicts(t *testing.T) {
 
 			hash, err := nc.SendRawTransaction(wire.NewMsgTx(wire.TxVersion))
 			assert.Nil(t, hash)
-			assert.EqualError(t, err, tt.wantMsg)
+			require.EqualError(t, err, tt.wantMsg)
 			if tt.wantErr == nil {
 				assert.Same(t, tt.verdict, err)
 				return
@@ -124,6 +125,7 @@ type syncChainService struct {
 	*mockChainService
 
 	headerHeight, filterHeight, peerHeight, connections int32
+	headerReply                                         bool
 	current                                             bool
 	bestBlockErr, headerErr, filterErr                  error
 }
@@ -149,11 +151,14 @@ func (m *syncChainService) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHead
 	return &wire.BlockHeader{Version: m.headerHeight}, nil
 }
 
-func (m *syncChainService) BlockHeaderTipHeight() (int32, error)  { return m.headerHeight, m.headerErr }
+func (m *syncChainService) BlockHeaderTip() (headerfs.BlockStamp, error) {
+	return headerfs.BlockStamp{Height: m.headerHeight, Hash: chainhash.Hash{byte(m.headerHeight)}}, m.headerErr
+}
 func (m *syncChainService) FilterHeaderTipHeight() (int32, error) { return m.filterHeight, m.filterErr }
-func (m *syncChainService) BestPeerHeight() int32                 { return m.peerHeight }
-func (m *syncChainService) ConnectedCount() int32                 { return m.connections }
-func (m *syncChainService) IsCurrent() bool                       { return m.current }
+func (m *syncChainService) PeerStatus(headerfs.BlockStamp) neutrino.PeerStatus {
+	return neutrino.PeerStatus{Connections: m.connections, BestHeight: m.peerHeight, HeaderReply: m.headerReply}
+}
+func (m *syncChainService) IsCurrent() bool { return m.current }
 
 // TestNeutrinoClientChainQueries pins that the SPV client's tip, sync, hash, header and currency queries answer with
 // the chain service's values, and with its error where the service fails.
@@ -195,9 +200,18 @@ func TestNeutrinoClientChainQueries(t *testing.T) {
 		require.Equal(t, int32(9), header.Version)
 		_, err = nc.GetBlockHeader(&chainhash.Hash{10})
 		require.ErrorIs(t, err, errNotImplemented)
+	})
 
-		require.True(t, nc.IsCurrent())
-		require.False(t, newClient(&syncChainService{}).IsCurrent())
+	t.Run("cached height waits for the first header reply", func(t *testing.T) {
+		cs := &syncChainService{headerHeight: 9, filterHeight: 9, peerHeight: 9, connections: 1, current: true}
+		client := newClient(cs)
+		p, err := client.SyncProgress()
+		require.NoError(t, err)
+		require.False(t, p.Current)
+		cs.headerReply = true
+		p, err = client.SyncProgress()
+		require.NoError(t, err)
+		require.True(t, p.Current)
 	})
 
 	t.Run("errors", func(t *testing.T) {
@@ -251,18 +265,24 @@ func TestNeutrinoClientSequentialStartStop(t *testing.T) {
 	}
 }
 
-// TestNeutrinoClientNotifyReceived verifies that a call to NotifyReceived sets
-// the client into the scanning state and that subsequent calls while scanning
-// will call Update on the client's Rescanner.
+// Pre-sync registrations cannot start a partial scan. A replacement
+// must also discard any blocks queued under the previous watch set.
 func TestNeutrinoClientNotifyReceived(t *testing.T) {
-	const calls = 50
 	nc := newMockNeutrinoClient()
 	require.NoError(t, nc.Start(t.Context()))
-
-	for range calls {
-		require.NoError(t, nc.NotifyReceived(nil))
-	}
-	require.Equal(t, calls-1, nc.rescan.(*mockRescanner).updateArgs.Len())
+	t.Cleanup(nc.Stop)
+	require.IsType(t, ClientConnected{}, nextNotification(t, nc))
+	require.NoError(t, nc.NotifyReceived(nil))
+	require.Nil(t, nc.rescan)
+	start := new(wire.BlockHeader).BlockHash()
+	require.NoError(t, nc.Rescan(&start, nil, nil))
+	require.IsType(t, &RescanFinished{}, nextNotification(t, nc))
+	require.NoError(t, nc.NotifyReceived(nil))
+	require.Equal(t, 1, nc.rescan.(*mockRescanner).updateArgs.Len())
+	nc.enqueueNotification <- FilteredBlockConnected{}
+	nc.enqueueNotification <- BlockDisconnected{}
+	require.NoError(t, nc.Rescan(&start, nil, nil))
+	require.IsType(t, &RescanFinished{}, nextNotification(t, nc))
 	quit := nc.rescanQuit
 	nc.Stop()
 	nc.WaitForShutdown()
@@ -276,7 +296,7 @@ func TestNeutrinoClientNotifyReceived(t *testing.T) {
 }
 
 // TestNeutrinoClientNotifyReceivedRescan verifies concurrent calls to
-// NotifyBlocks, NotifyReceived and Rescan do not result in a data race
+// NotifyReceived and Rescan do not result in a data race
 // and that there is no panic on replacing the rescan goroutine single instance.
 func TestNeutrinoClientNotifyReceivedRescan(t *testing.T) {
 	nc := newMockNeutrinoClient()
@@ -290,18 +310,14 @@ func TestNeutrinoClientNotifyReceivedRescan(t *testing.T) {
 	startHash := new(wire.BlockHeader).BlockHash()
 	calls := map[string]func() error{
 		"rescan":          func() error { return nc.Rescan(&startHash, nil, nil) },
-		"notify blocks":   nc.NotifyBlocks,
 		"notify received": func() error { return nc.NotifyReceived(nil) },
 	}
 
 	var wg sync.WaitGroup
 	for i := range 100 {
 		name := "notify received"
-		switch {
-		case i%3 == 0:
+		if i%3 == 0 {
 			name = "rescan"
-		case i%10 == 0:
-			name = "notify blocks"
 		}
 		wg.Go(func() { assert.NoError(t, calls[name](), name) })
 	}
@@ -345,9 +361,11 @@ func TestNeutrinoClientRescanFailsBeforeStart(t *testing.T) {
 		require.False(t, scanning())
 	}
 
-	// With no rescan running, watching an address starts one.
 	require.NoError(t, nc.NotifyReceived(nil))
-	require.True(t, scanning())
+	require.False(t, scanning())
+	cs.bestBlockErr = nil
+	require.NoError(t, nc.Rescan(&startHash, nil, nil))
+	cs.bestBlockErr = errNotImplemented
 
 	// A failed restart of a running rescan is recovered from in the same way.
 	require.ErrorIs(t, nc.Rescan(&startHash, nil, nil), errNotImplemented)

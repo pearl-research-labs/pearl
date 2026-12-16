@@ -120,16 +120,15 @@ class WalletProcess {
   getWalletArgs(configFilePath: string): string[] {
     const networkConfig = getCurrentNetworkConfig();
     const args = [
-      '--usespv',
       `--appdata=${this.config.dataDir}`,
       `--configfile=${configFilePath}`,
       `--rpclisten=127.0.0.1:${networkConfig.rpcPort}`,
       '--noservertls',
     ];
 
-    // Only pass --addpeer when the user has configured a custom peer; otherwise the daemon uses DNS seeding.
     if (this.config.peerAddress && this.config.peerPort) {
-      args.push(`--addpeer=${this.config.peerAddress}:${this.config.peerPort}`);
+      const host = this.config.peerAddress;
+      args.push('--connect=' + (host.includes(':') ? '[' + host + ']' : host) + ':' + this.config.peerPort);
     }
 
     if (networkConfig.walletFlag) {
@@ -143,13 +142,14 @@ class WalletProcess {
     return this.runSetupProcess(passphrase);
   }
 
-  importWalletFromSeed(seed: string, passphrase?: string) {
-    return this.runSetupProcess(passphrase, seed);
+  importWalletFromSeed(seed: string, passphrase?: string, accountCount = 1) {
+    return this.runSetupProcess(passphrase, seed, accountCount);
   }
 
   private async runSetupProcess(
     passphrase: string = 'walletpass',
-    seed?: string
+    seed?: string,
+    accountCount = 1
   ): Promise<{ success: true; message: string; seed?: string } | { success: false; error: string }> {
     const binaryPath = this.getBinaryPath();
 
@@ -167,8 +167,12 @@ class WalletProcess {
       if (isImport && !seed.trim()) {
         return { success: false, error: 'A seed phrase is required to import a wallet' };
       }
+      if (!Number.isSafeInteger(accountCount) || accountCount < 1 || accountCount > 2147483647) {
+        return { success: false, error: 'Enter a positive account count including the default account' };
+      }
       const walletConfig = {
         seed,
+        AccountCount: isImport ? accountCount : undefined,
         privatepassphrase: passphrase,
         // Older bundled daemons assume today if the birthday is omitted.
         bday: isImport ? '0' : undefined,
@@ -323,10 +327,8 @@ class WalletProcess {
     const promise = (async (): Promise<StartResult> => {
       const binaryPath = this.getBinaryPath();
 
-      try {
-        await this.killExistingWalletProcesses();
-        await new Promise(resolve => setTimeout(resolve, STARTUP_SETTLE_MS));
-      } catch {}
+      await this.killExistingWalletProcesses();
+      await new Promise(resolve => setTimeout(resolve, STARTUP_SETTLE_MS));
 
       if (generation !== this.startGeneration) {
         return { success: false, message: 'Wallet start cancelled' };
@@ -431,14 +433,15 @@ class WalletProcess {
         }, STARTUP_HARD_TIMEOUT_MS);
 
         proc.on('error', error => {
+          // A failed kill also emits error. Keep a live child's handle
+          // and credentials until exit is confirmed.
+          if (proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) return;
           if (this.process === proc) {
             this.isProcessRunning = false;
             this.process = null;
           }
-          if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) {
-            cleanupRpcConfig();
-          }
-          settleReject(new Error(`Failed to start wallet: ${error.message}`));
+          cleanupRpcConfig();
+          settleReject(new Error('Failed to start wallet. ' + error.message));
         });
 
         proc.on('exit', () => {
@@ -450,7 +453,11 @@ class WalletProcess {
           if (generation !== this.startGeneration) {
             settleResolve({ success: false, message: 'Wallet start cancelled' });
           } else {
-            settleReject(new Error('Wallet process exited before it was ready'));
+            const port = getCurrentNetworkConfig().rpcPort;
+            settleReject(new Error(
+              'Oyster exited before startup completed. Check the wallet log and make sure ' +
+              'no other process is using local RPC port ' + port + '.'
+            ));
           }
         });
 
@@ -562,7 +569,7 @@ class WalletProcess {
       skipTerminate: options.force,
     });
     if (!exited) {
-      console.warn(`Wallet process ${proc.pid} did not exit`);
+      throw new Error('The previous wallet is still running. Wait for it to stop and try again.');
     }
   }
 
@@ -571,7 +578,7 @@ class WalletProcess {
   // shutdown for the daemon and still stops the setup child itself; a stop already in flight is waited for.
   private stopLeftoverDaemon(): Promise<void> {
     if (this.stoppingPromise) {
-      return this.stoppingPromise.catch(() => {});
+      return this.stoppingPromise;
     }
     const proc = this.process;
     if (proc && !this.leftoverShutdown) {
@@ -582,7 +589,7 @@ class WalletProcess {
       });
       this.leftoverShutdown = promise;
     }
-    return (this.leftoverShutdown ?? Promise.resolve()).catch(() => {});
+    return this.leftoverShutdown ?? Promise.resolve();
   }
 
   // A daemon may hold the database lock before it binds an RPC port.

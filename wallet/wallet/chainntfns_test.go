@@ -8,7 +8,9 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
+	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -130,13 +132,14 @@ func (s *mockBirthdayStore) BirthdayBlock() (waddrmgr.BlockStamp, bool, error) {
 	return *s.birthdayBlock, s.birthdayBlockVerified, nil
 }
 
-// SetBirthdayBlock updates the birthday block of the wallet to the given block.
-// The boolean can be used to signal whether this block should be sanity checked
-// the next time the wallet starts.
+// SetBirthdayBlock stores the given block as the verified birthday block and
+// moves the synced tip up to it if the tip is below it.
 func (s *mockBirthdayStore) SetBirthdayBlock(block waddrmgr.BlockStamp) error {
 	s.birthdayBlock = &block
 	s.birthdayBlockVerified = true
-	s.syncedTo = block
+	if block.Height > s.syncedTo.Height {
+		s.syncedTo = block
+	}
 	return nil
 }
 
@@ -180,8 +183,7 @@ func TestBirthdaySanityCheckVerifiedBirthdayBlock(t *testing.T) {
 }
 
 // TestBirthdaySanityCheckEstimate ensures that a better birthday block candidate is found when the stored estimate
-// is too far back or too far ahead in the chain, and that the synced height moves to it, so the wallet does not miss
-// any events from that block on.
+// is too far back or too far ahead in the chain, and that a wallet already synced past it keeps its synced height.
 func TestBirthdaySanityCheckEstimate(t *testing.T) {
 	t.Parallel()
 
@@ -218,7 +220,212 @@ func TestBirthdaySanityCheckEstimate(t *testing.T) {
 			birthdayBlock, err := birthdaySanityCheck(chainConn, birthdayStore)
 			require.NoError(t, err)
 			assert.Less(t, birthday.Sub(birthdayBlock.Timestamp), birthdayBlockDelta)
-			assert.Equal(t, *birthdayBlock, birthdayStore.syncedTo)
+			assert.Equal(t, int32(5000), birthdayStore.syncedTo.Height)
 		})
 	}
+}
+
+// fixedBirthdayStore is the wallet's birthday store with its birthday timestamp replaced. Release v1.1.5's
+// importprivkey moved the birthday to the genesis time when it stored an unverified birthday block at genesis.
+type fixedBirthdayStore struct {
+	walletBirthdayStore
+	birthday time.Time
+}
+
+func (s *fixedBirthdayStore) Birthday() time.Time {
+	return s.birthday
+}
+
+// setUnverifiedGenesisBirthday stores the genesis block as an unverified birthday block, as v1.1.5's importprivkey
+// did.
+func setUnverifiedGenesisBirthday(t *testing.T, w *Wallet) {
+	t.Helper()
+	require.NoError(t, walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		genesis := waddrmgr.BlockStamp{Hash: branchHash(canonicalBranch, 0), Height: 0, Timestamp: branchTime(0)}
+		return w.Manager.SetBirthdayBlock(tx.ReadWriteBucket(waddrmgrNamespaceKey), genesis, false)
+	}))
+}
+
+// requireSyncState checks the stored birthday block and the synced tip, in memory and in the database.
+func requireSyncState(t *testing.T, w *Wallet, birthday waddrmgr.BlockStamp, verified bool, tip waddrmgr.BlockStamp) {
+	t.Helper()
+	require.Equal(t, tip, w.Manager.SyncedTo())
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(waddrmgrNamespaceKey)
+		gotBirthday, gotVerified, err := w.Manager.BirthdayBlock(ns)
+		require.NoError(t, err)
+		require.Equal(t, birthday, gotBirthday)
+		require.Equal(t, verified, gotVerified)
+		gotTip, err := waddrmgr.FetchSyncedTo(ns)
+		require.NoError(t, err)
+		require.Equal(t, tip, *gotTip)
+		hash, err := w.Manager.BlockHash(ns, tip.Height)
+		require.NoError(t, err)
+		require.Equal(t, tip.Hash, *hash)
+		return nil
+	}))
+}
+
+func canonicalStamp(height int32) waddrmgr.BlockStamp {
+	return waddrmgr.BlockStamp{Hash: branchHash(canonicalBranch, height), Height: height, Timestamp: branchTime(height)}
+}
+
+// TestBirthdaySanityCheckKeepsSyncedTip checks a wallet synced well past an unverified birthday block whose early
+// block hashes are pruned. The check stores the located block as the verified birthday block and leaves the synced
+// tip alone, and a second check does nothing.
+func TestBirthdaySanityCheckKeepsSyncedTip(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		birthday time.Time
+		located  int32
+	}{
+		{
+			// Blocks are a minute apart, so the search stops at the first block within two hours of genesis.
+			name:     "above genesis",
+			birthday: branchTime(0),
+			located:  62,
+		},
+		{
+			// No block is within two hours of the birthday, so the search ends at genesis, the stored block.
+			name:     "at genesis",
+			birthday: branchTime(0).Add(-3 * time.Hour),
+			located:  0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			w := testWallet(t)
+			syncManagerTo(t, w, canonicalBranch, tipHeight-10, tipHeight)
+			setUnverifiedGenesisBirthday(t, w)
+			store := &fixedBirthdayStore{walletBirthdayStore{db: w.db, manager: w.Manager}, tt.birthday}
+			conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
+			want := canonicalStamp(tt.located)
+
+			got, err := birthdaySanityCheck(conn, store)
+			require.NoError(t, err)
+			require.Equal(t, want, *got)
+			requireSyncState(t, w, want, true, canonicalStamp(tipHeight))
+
+			calls := conn.blockHashCalls
+			got, err = birthdaySanityCheck(conn, store)
+			require.NoError(t, err)
+			require.Equal(t, want, *got)
+			require.Equal(t, calls, conn.blockHashCalls, "the second check searched the chain again")
+			requireSyncState(t, w, want, true, canonicalStamp(tipHeight))
+		})
+	}
+}
+
+// TestBirthdaySanityCheckMovesTipUpToBirthday checks a wallet whose synced tip is below the located birthday block:
+// the tip moves up to it although the hash below it is not stored, and the rollback check that follows at start-up
+// finds the new tip on the chain.
+func TestBirthdaySanityCheckMovesTipUpToBirthday(t *testing.T) {
+	t.Parallel()
+
+	w := testWallet(t)
+	syncManagerTo(t, w, canonicalBranch, 1, 20)
+	setUnverifiedGenesisBirthday(t, w)
+	store := &fixedBirthdayStore{walletBirthdayStore{db: w.db, manager: w.Manager}, branchTime(0)}
+	conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
+	want := canonicalStamp(62)
+
+	got, err := birthdaySanityCheck(conn, store)
+	require.NoError(t, err)
+	require.Equal(t, want, *got)
+	requireSyncState(t, w, want, true, want)
+
+	require.NoError(t, w.rollbackToChain(conn, nil))
+	require.Equal(t, want, w.Manager.SyncedTo())
+}
+
+// TestBirthdaySanityCheckFailedWrite checks that a failed write of the located birthday block leaves the birthday
+// block and the synced tip as they were, whether or not the tip had to move.
+func TestBirthdaySanityCheckFailedWrite(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		from, to int32
+	}{
+		{name: "tip above birthday", from: tipHeight - 10, to: tipHeight},
+		{name: "tip below birthday", from: 1, to: 20},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			w := testWallet(t)
+			syncManagerTo(t, w, canonicalBranch, tt.from, tt.to)
+			setUnverifiedGenesisBirthday(t, w)
+			db := &failBlockWrite{DB: w.db, fail: true}
+			store := &fixedBirthdayStore{walletBirthdayStore{db: db, manager: w.Manager}, branchTime(0)}
+			conn := &reorgChainConn{branch: canonicalBranch, tip: tipHeight}
+
+			_, err := birthdaySanityCheck(conn, store)
+			require.ErrorContains(t, err, "injected block commit failure")
+			requireSyncState(t, w, canonicalStamp(0), false, canonicalStamp(tt.to))
+			require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+				_, err := w.Manager.BlockHash(tx.ReadBucket(waddrmgrNamespaceKey), 62)
+				require.True(t, waddrmgr.IsError(err, waddrmgr.ErrBlockNotFound), "want ErrBlockNotFound, got %v", err)
+				return nil
+			}))
+		})
+	}
+}
+
+// TestStartWithUnverifiedBirthdaySyncs starts the sync of a wallet synced to the chain tip, with an unverified
+// birthday block at genesis and only its two newest block hashes stored. The sanity check locates a birthday block
+// whose predecessor hash is not stored; the wallet must still make its rescan request from its tip and finish syncing.
+func TestStartWithUnverifiedBirthdaySyncs(t *testing.T) {
+	w := testWalletWithParams(t, &chaincfg.SimNetParams)
+	t.Cleanup(func() {
+		w.Stop()
+		waitForShutdown(t, w)
+	})
+	w.chainClientLock.Lock()
+	w.chainClient = nil
+	w.chainClientLock.Unlock()
+	w.recoveryWindow = 0
+	params := w.ChainParams()
+
+	// The tip is written before the birthday block, as the manager checks for the hash below a new tip only once a
+	// birthday block is set.
+	require.NoError(t, walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		for h := int32(rescanTestTip - 1); h <= rescanTestTip; h++ {
+			stamp := rescanTestStamp(params, h)
+			if err := w.Manager.SetSyncedTo(ns, &stamp); err != nil {
+				return err
+			}
+		}
+		return w.Manager.SetBirthdayBlock(ns, rescanTestStamp(params, 0), false)
+	}))
+
+	c := newRescanChainClient(params)
+	located, err := locateBirthdayBlock(c, w.Manager.Birthday())
+	require.NoError(t, err)
+	require.Greater(t, located.Height, int32(1))
+	require.Less(t, located.Height, int32(rescanTestTip))
+
+	w.Synchronize(c)
+	c.notify(t, chain.ClientConnected{})
+	call := receive(t, c.rescans, "the rescan request")
+	require.Equal(t, rescanTestHash(params, rescanTestTip), call.start)
+	c.rescanResults <- nil
+	c.notify(t, &chain.RescanFinished{Hash: new(rescanTestHash(params, rescanTestTip)), Height: rescanTestTip})
+	c.barrier(t)
+
+	require.True(t, w.ChainSynced())
+	require.Equal(t, rescanTestStamp(params, rescanTestTip), w.Manager.SyncedTo())
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		birthday, verified, err := w.Manager.BirthdayBlock(tx.ReadBucket(waddrmgrNamespaceKey))
+		require.NoError(t, err)
+		require.True(t, verified)
+		require.Equal(t, *located, birthday)
+		return nil
+	}))
 }

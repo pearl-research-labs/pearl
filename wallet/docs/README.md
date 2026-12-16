@@ -4,6 +4,10 @@ This directory contains all documentation for `Oyster`, organized by audience an
 
 ## 📖 User Documentation
 
+- [Upgrade to P2P-only Oyster](user/p2p-upgrade.md)
+- [Rebuild wallet history](user/force_rescans.md)
+- [Wallet JSON-RPC](user/json-rpc.md)
+
 Guides and tutorials for end-users and operators of `Oyster`. This section covers topics like wallet setup, usage, and recovery.
 
 **[➡️ Go to User Guides](./user/)**

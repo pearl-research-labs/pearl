@@ -77,6 +77,9 @@ var (
 //
 // TODO: Make more query options that override global options.
 type queryOptions struct {
+	// relayOnly omits peers that opted out of transaction announcements.
+	relayOnly bool
+
 	// maxBatchSize is the maximum items that the query should return in the
 	// case the optimisticBatch option is used. It saves bandwidth in the case
 	// the caller has a limited amount of items to fetch but still wants to use
@@ -315,11 +318,14 @@ func (s *ChainService) queryAllPeers(
 
 	// Now we start a goroutine for each peer which manages the peer's
 	// message subscription.
-	peerQuits := make(map[string]chan struct{})
+	peerQuits := make(map[*ServerPeer]chan struct{})
 	for _, sp := range peers {
+		if qo.relayOnly && sp.relayDisabled.Load() {
+			continue
+		}
 		sp.subscribeRecvMsg(subscription)
 		wg.Add(1)
-		peerQuits[sp.Addr()] = make(chan struct{})
+		peerQuits[sp] = make(chan struct{})
 		go func(sp *ServerPeer, peerQuit <-chan struct{}) {
 			defer wg.Done()
 
@@ -332,6 +338,9 @@ func (s *ChainService) queryAllPeers(
 				select {
 				case <-queryQuit:
 					return
+				case <-s.networkDone:
+					// Stop joins the block manager before closing s.quit.
+					return
 				case <-s.quit:
 					return
 				case <-peerQuit:
@@ -339,7 +348,7 @@ func (s *ChainService) queryAllPeers(
 				case <-timeout:
 				}
 			}
-		}(sp, peerQuits[sp.Addr()])
+		}(sp, peerQuits[sp])
 	}
 
 	// This goroutine will wait until all of the peer-query goroutines have
@@ -380,10 +389,10 @@ checkResponses:
 			// stuck. This is a caveat for callers that should be
 			// fixed before exposing this function for public use.
 			select {
-			case <-peerQuits[sm.sp.Addr()]:
+			case <-peerQuits[sm.sp]:
 			default:
 				checkResponse(sm.sp, sm.msg, queryQuit,
-					peerQuits[sm.sp.Addr()])
+					peerQuits[sm.sp])
 			}
 		}
 	}
@@ -959,7 +968,7 @@ func newTransactionInv(tx *wire.MsgTx) *wire.MsgInv {
 	return inv
 }
 
-// sendTransaction sends a transaction to all peers. It reports rejections from peers that requested the transaction, or
+// sendTransaction reports rejections from relay peers that requested the transaction, or
 // pushtx.NotRelayed if none requested it. Peer verdicts are advisory: an error cannot prove that a transaction sent to
 // a peer will never confirm, and nil does not prove mempool acceptance.
 //
@@ -970,7 +979,7 @@ func newTransactionInv(tx *wire.MsgTx) *wire.MsgInv {
 // circular dependencies.
 func (s *ChainService) sendTransaction(tx *wire.MsgTx, options ...QueryOption) error {
 	// Starting with the set of default options, we'll apply any specified functional options to the query so we
-	// know which encoding to serve the transaction with. We broadcast an inv to all peers and respond to any
+	// know which encoding to serve the transaction with. We broadcast an inv to relay peers and respond to any
 	// getdata messages for the transaction.
 	qo := defaultQueryOptions()
 	qo.applyQueryOptions(options...)
@@ -1046,7 +1055,7 @@ func (s *ChainService) sendTransaction(tx *wire.MsgTx, options ...QueryOption) e
 			// further messages.
 			closer.closeNow()
 		}
-	}, append([]QueryOption{Timeout(s.broadcastTimeout)}, options...)...)
+	}, append([]QueryOption{Timeout(s.broadcastTimeout), func(q *queryOptions) { q.relayOnly = true }}, options...)...)
 
 	// Nothing re-announces the transaction later, so a silent network must surface as NotRelayed, not as success.
 	if len(replies) == 0 {

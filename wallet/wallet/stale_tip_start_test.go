@@ -14,6 +14,8 @@ import (
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
+	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,6 +30,10 @@ type staleTipChainClient struct {
 	payment *wire.MsgTx
 
 	rescanStart chainhash.Hash
+}
+
+func (c *staleTipChainClient) SyncProgress() (*chain.SyncProgress, error) {
+	return readyAt(c.tip, branchHash(canonicalBranch, c.tip)), nil
 }
 
 func (c *staleTipChainClient) GetBestBlock() (*chainhash.Hash, int32, error) {
@@ -61,7 +67,7 @@ func (c *staleTipChainClient) FilterBlocks(req *chain.FilterBlocksRequest) (*cha
 }
 
 func (c *staleTipChainClient) Rescan(start *chainhash.Hash, _ []btcutil.Address,
-	_ map[wire.OutPoint]btcutil.Address) error {
+	_ map[wire.OutPoint][]byte) error {
 
 	c.rescanStart = *start
 	return nil
@@ -76,7 +82,7 @@ func TestSyncFindsPaymentInReplacedTip(t *testing.T) {
 		w := testWalletWithParams(t, &chaincfg.SimNetParams)
 		w.recoveryWindow = window
 
-		addr, err := w.CurrentAddress(0)
+		addr, err := receiveAddress(w, 0)
 		require.NoError(t, err)
 		pkScript, err := txscript.PayToAddrScript(addr)
 		require.NoError(t, err)
@@ -91,7 +97,7 @@ func TestSyncFindsPaymentInReplacedTip(t *testing.T) {
 
 		client := &staleTipChainClient{tip: forkHeight + 1, payment: payment}
 		w.chainClient = client
-		require.NoError(t, w.syncWithChain(testBirthdayStamp()))
+		require.NoError(t, w.syncWithChain(testBirthdayStamp(), nil))
 
 		rescanHeight := int32(-1)
 		for h := forkHeight - 2; h <= forkHeight+1; h++ {
@@ -126,10 +132,10 @@ func TestRollbackFromHigherWalletTip(t *testing.T) {
 	setBirthdayBlock(t, w)
 	mineCoinbase(t, w, orphanedBranch, forkHeight)
 	c := &boundedReorgChain{reorgChainConn{branch: canonicalBranch, tip: forkHeight - 1}}
-	require.ErrorIs(t, w.rollbackToChain(c), wtxmgr.ErrBlockReplaced)
+	require.ErrorIs(t, w.rollbackToChain(c, nil), wtxmgr.ErrBlockReplaced)
 	require.Equal(t, forkHeight, w.SyncedTo().Height)
 	c.tip = forkHeight
-	require.NoError(t, w.rollbackToChain(c))
+	require.NoError(t, w.rollbackToChain(c, nil))
 	require.Equal(t, forkHeight-1, w.SyncedTo().Height)
 }
 
@@ -157,17 +163,56 @@ func (c *changingTipClient) GetBlockHeader(hash *chainhash.Hash) (*wire.BlockHea
 func TestRecoveryBranchChange(t *testing.T) {
 	w := testWalletWithParams(t, &chaincfg.SimNetParams)
 	w.recoveryWindow = recoveryWindow
-	addr, err := w.CurrentAddress(0)
+	addr, err := receiveAddress(w, 0)
 	require.NoError(t, err)
 	pk, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)
-	payment := &wire.MsgTx{TxIn: []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Index: 7}}}, TxOut: []*wire.TxOut{wire.NewTxOut(100000, pk)}}
+	payment := &wire.MsgTx{
+		TxIn:  []*wire.TxIn{{PreviousOutPoint: wire.OutPoint{Index: 7}}},
+		TxOut: []*wire.TxOut{wire.NewTxOut(100000, pk)},
+	}
 	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight)
 	setBirthdayBlock(t, w)
 	c := &changingTipClient{staleTipChainClient{tip: forkHeight + 1, payment: payment}, true}
 	w.chainClient = c
-	require.ErrorIs(t, w.syncWithChain(testBirthdayStamp()), wtxmgr.ErrBlockReplaced)
+	require.ErrorIs(t, w.syncWithChain(testBirthdayStamp(), nil), wtxmgr.ErrBlockReplaced)
 	require.Equal(t, forkHeight, w.SyncedTo().Height)
-	require.NoError(t, w.syncWithChain(testBirthdayStamp()))
+	require.NoError(t, w.syncWithChain(testBirthdayStamp(), nil))
 	require.NotNil(t, txDetails(t, w, payment.TxHash()))
+}
+
+type delayedPeer struct {
+	staleTipChainClient
+	polls int
+}
+
+func (c *delayedPeer) SyncProgress() (*chain.SyncProgress, error) {
+	c.polls++
+	p := readyAt(c.tip, branchHash(canonicalBranch, c.tip))
+	p.RelayPeers = 0 // A blocks-only peer is enough for discovery.
+	if c.polls == 1 {
+		p.Connections = 0
+		c.tip++
+	}
+	return p, nil
+}
+
+func TestRecoveryWaitsForPeer(t *testing.T) {
+	w := testWallet(t)
+	syncManagerTo(t, w, canonicalBranch, forkHeight-2, forkHeight-1)
+	setBirthdayBlock(t, w)
+	var payment *wire.MsgTx
+	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		a, err := w.Manager.ScopedKeyManager().DeriveFromKeyPath(
+			tx.ReadBucket(waddrmgrNamespaceKey), waddrmgr.DerivationPath{},
+		)
+		require.NoError(t, err)
+		payment = recoveryTransaction(t, a.Address())
+		return nil
+	}))
+	c := &delayedPeer{staleTipChainClient: staleTipChainClient{tip: forkHeight - 1, payment: payment}}
+	w.chainClient = c
+	require.NoError(t, w.syncWithChain(testBirthdayStamp(), nil))
+	require.NotNil(t, txDetails(t, w, payment.TxHash()))
+	require.Equal(t, forkHeight, w.SyncedTo().Height)
 }

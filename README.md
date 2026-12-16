@@ -62,9 +62,10 @@ Windows:
 irm https://raw.githubusercontent.com/pearl-research-labs/pearl/master/install.ps1 | iex
 ```
 
-Installs `pearld`, `prlctl`, `oyster`, and `oystercli` with localhost-only mainnet defaults and
-shared RPC credentials (oyster uses SPV by default). Binaries go to
-`${XDG_BIN_HOME:-$HOME/.local/bin}` on macOS/Linux, or `%LOCALAPPDATA%\Pearl\bin`
+Installs `pearld`, `prlctl`, `oyster`, and `oystercli` with loopback RPC listeners and
+shared RPC credentials. Oyster uses outbound P2P discovery on mainnet by default.
+See the [Oyster upgrade guide](wallet/docs/user/p2p-upgrade.md) to use only your own node.
+Binaries go to `${XDG_BIN_HOME:-$HOME/.local/bin}` on macOS/Linux, or `%LOCALAPPDATA%\Pearl\bin`
 on Windows.
 
 | Tool | Linux | macOS | Windows |

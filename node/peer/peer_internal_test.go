@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -127,4 +128,16 @@ func TestStallWriterChunks(t *testing.T) {
 	require.Equal(t, 2*stallWriteChunk+1, n)
 	require.Equal(t, []int{stallWriteChunk, stallWriteChunk, 1}, c.writes)
 	require.Equal(t, 3, c.deadlines)
+}
+
+func TestHeaderResponseDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var p Peer
+		deadlines := make(map[string]time.Time)
+		p.maybeAddDeadline(deadlines, wire.CmdGetHeaders)
+		require.Equal(t, 3*stallResponseTimeout, time.Until(deadlines[wire.CmdHeaders]))
+		p.cfg.HeaderResponseTimeout = 30 * time.Second
+		p.maybeAddDeadline(deadlines, wire.CmdGetHeaders)
+		require.Equal(t, 30*time.Second, time.Until(deadlines[wire.CmdHeaders]))
+	})
 }

@@ -1,30 +1,19 @@
 package chain
 
+// discardScan drops callbacks from a stopped scan before its replacement
+// starts. Rescan runs on the sole consumer of this queue.
+type discardScan struct{}
+
 // runNotificationQueue moves notifications from enqueue to dequeue in the order they arrive, holding the ones the
 // reader has not taken yet without bound, so a sender never waits on the reader. It returns when quit is closed,
 // dropping the notifications still held, or once enqueue is closed and every held notification was delivered.
-// rescanErr, when not nil, is the neutrino client's: it is called before each wait, and an error from the channel it
-// returns is logged.
-func runNotificationQueue(enqueue <-chan interface{}, dequeue chan<- interface{}, quit <-chan struct{},
-	rescanErr func() <-chan error) {
-
-	// TODO: Rather than leaving this as an unbounded queue for all types of
-	// notifications, try dropping ones where a later enqueued notification
-	// can fully invalidate one waiting to be processed.  For example,
-	// blockconnected notifications for greater block heights can remove the
-	// need to process earlier blockconnected notifications still waiting
-	// here.
-
+func runNotificationQueue(enqueue <-chan any, dequeue chan<- any, quit <-chan struct{}) {
 	var (
-		notifications []interface{}
-		out           chan<- interface{}
-		next          interface{}
+		notifications []any
+		out           chan<- any
+		next          any
 	)
 	for {
-		var errs <-chan error
-		if rescanErr != nil {
-			errs = rescanErr()
-		}
 		select {
 		case n, ok := <-enqueue:
 			if !ok {
@@ -35,6 +24,10 @@ func runNotificationQueue(enqueue <-chan interface{}, dequeue chan<- interface{}
 				}
 				// nil channel so no more reads can occur.
 				enqueue = nil
+				continue
+			}
+			if _, discard := n.(discardScan); discard {
+				notifications, out, next = nil, nil, nil
 				continue
 			}
 			if len(notifications) == 0 {
@@ -55,11 +48,6 @@ func runNotificationQueue(enqueue <-chan interface{}, dequeue chan<- interface{}
 					return
 				}
 				out = nil
-			}
-
-		case err := <-errs:
-			if err != nil {
-				log.Errorf("Neutrino rescan ended with error: %s", err)
 			}
 
 		case <-quit:

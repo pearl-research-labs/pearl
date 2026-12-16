@@ -14,7 +14,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 )
 
-// receiveScreen hands out receiving addresses, rendered large with a
+// receiveScreen hands out a fresh receiving address, rendered large with a
 // scannable QR code.
 func receiveScreen(c *client) error {
 	names, err := c.accountNames()
@@ -27,19 +27,11 @@ func receiveScreen(c *client) error {
 		account = names[0]
 	}
 
-	fresh := true
 	form := newForm(huh.NewGroup(
 		huh.NewSelect[string]().
 			Title("Receive into account").
 			Options(accountOptions(names)...).
 			Value(&account),
-		huh.NewSelect[bool]().
-			Title("Address").
-			Options(
-				huh.NewOption("Generate a fresh address (recommended)", true),
-				huh.NewOption("Reuse the current unused address", false),
-			).
-			Value(&fresh),
 	))
 	submitted, err := runForm(form)
 	if err != nil || !submitted {
@@ -49,11 +41,7 @@ func receiveScreen(c *client) error {
 	var addr btcutil.Address
 	err = withAutoUnlock(c, func() error {
 		var addrErr error
-		if fresh {
-			addr, addrErr = c.newAddress(account)
-		} else {
-			addr, addrErr = c.currentAddress(account)
-		}
+		addr, addrErr = c.newAddress(account)
 		return addrErr
 	})
 	if err != nil {

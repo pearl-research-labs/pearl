@@ -84,7 +84,7 @@ func TestOpenWalletAndRPC(t *testing.T) {
 	}{
 		{
 			name:   "wallet exists",
-			setup:  func(t *testing.T) string { return createTestWallet(t) },
+			setup:  createTestWallet,
 			opened: true,
 		},
 		{
@@ -225,10 +225,10 @@ type recordingChainClient struct {
 
 	rec   *shutdownRecorder
 	w     *wallet.Wallet
-	ntfns chan interface{}
+	ntfns chan any
 }
 
-func (c *recordingChainClient) Notifications() <-chan interface{} { return c.ntfns }
+func (c *recordingChainClient) Notifications() <-chan any { return c.ntfns }
 
 func (c *recordingChainClient) Stop() {
 	c.rec.add(fmt.Sprintf("chain client stop, wallet stopping %v", c.w.ShuttingDown()))
@@ -254,9 +254,6 @@ func (l *recordingListener) Close() error {
 	return l.Listener.Close()
 }
 
-// TestShutdownOrder pins the order in which shutdown stops the process components: the wallet stops (and with it its
-// chain client), the server stops the chain client again, the RPC listener closes, the chain client is waited for,
-// and only then is the wallet unloaded and its database closed.
 func TestShutdownOrder(t *testing.T) {
 	useTestConfig(t)
 	cfg.DisableServerTLS = true
@@ -270,19 +267,29 @@ func TestShutdownOrder(t *testing.T) {
 	require.NoError(t, err)
 	rpcServer := serveRPC(w, []net.Listener{&recordingListener{Listener: lis, rec: rec, loader: loader}})
 
-	// Associate a chain client the way rpcClientConnectLoop does.
-	chainClient := &recordingChainClient{rec: rec, w: w, ntfns: make(chan interface{})}
-	w.SynchronizeRPC(chainClient)
-	rpcServer.SetChainServer(chainClient)
+	chainClient := &recordingChainClient{rec: rec, w: w, ntfns: make(chan any)}
+	w.Synchronize(chainClient)
 
 	shutdown(rpcServer, loader)
 
 	assert.Equal(t, []string{
 		"chain client stop, wallet stopping true",
-		"chain client stop, wallet stopping true",
-		"listener close, wallet loaded true",
 		"chain client wait",
+		"listener close, wallet loaded true",
 	}, rec.list())
 	requireDBClosed(t, loader, dir)
 	requireNotBound(t, lis.Addr().String())
+}
+
+// TestProfileListenAddrBindsLoopback checks that the profiling server listens on a loopback address.
+func TestProfileListenAddrBindsLoopback(t *testing.T) {
+	assert.Equal(t, "127.0.0.1:6062", profileListenAddr("6062"))
+
+	ln, err := net.Listen("tcp", profileListenAddr("0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	require.True(t, ok, "listener address type %T", ln.Addr())
+	assert.True(t, tcpAddr.IP.IsLoopback(), "bound %v, want loopback", tcpAddr.IP)
 }

@@ -24,7 +24,8 @@ import (
 const (
 	// testMnemonic and testMnemonicSeedHex are the BIP39 reference vector for an all-zero 128-bit entropy and an empty
 	// passphrase.
-	testMnemonic        = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+	testMnemonic = "abandon abandon abandon abandon abandon abandon " +
+		"abandon abandon abandon abandon abandon about"
 	testMnemonicSeedHex = "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc1" +
 		"9a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4"
 	testPrivPass = "private passphrase"
@@ -166,4 +167,50 @@ func TestCreateWalletFromJSONInvalidSeed(t *testing.T) {
 			require.NoFileExists(t, dbPath)
 		})
 	}
+}
+
+func TestCreateWalletRejectsAmbiguousInput(t *testing.T) {
+	useSimnet(t)
+	useFastKeyGen(t)
+	for name, data := range map[string]string{
+		"misspelled seed":   `{"PrivatePassphrase":"pass","Sead":"` + testMnemonic + `"}`,
+		"negative birthday": `{"PrivatePassphrase":"pass","Seed":"` + testMnemonic + `","Bday":"-1"}`,
+		"second object":     `{"PrivatePassphrase":"pass"} {"Seed":"` + testMnemonic + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config{AppDataDir: cfgutil.NewExplicitString(t.TempDir()), DBTimeout: time.Second}
+			seed, err := createWalletFromJSON(cfg, []byte(data))
+			require.Error(t, err)
+			require.Empty(t, seed)
+			dbDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
+			require.NoFileExists(t, filepath.Join(dbDir, wallet.WalletDBName))
+		})
+	}
+}
+
+func TestRestoreAccountCount(t *testing.T) {
+	useSimnet(t)
+	useFastKeyGen(t)
+	cfg := &config{AppDataDir: cfgutil.NewExplicitString(t.TempDir()), DBTimeout: time.Second}
+	input := map[string]any{"PrivatePassphrase": testPrivPass, "Seed": testMnemonic}
+	for _, count := range []any{nil, 0, -1, 1.5, "2", 2147483648} {
+		input["AccountCount"] = count
+		data, err := json.Marshal(input)
+		require.NoError(t, err)
+		_, err = createWalletFromJSON(cfg, data)
+		require.Error(t, err)
+		require.NoFileExists(t, filepath.Join(networkDir(cfg.AppDataDir.Value, activeNet.Params), wallet.WalletDBName))
+	}
+	input["AccountCount"] = 2
+	data, err := json.Marshal(input)
+	require.NoError(t, err)
+	_, err = createWalletFromJSON(cfg, data)
+	require.NoError(t, err)
+	loader := wallet.NewLoader(activeNet.Params, networkDir(cfg.AppDataDir.Value, activeNet.Params), time.Second)
+	w, err := loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, loader.UnloadWallet()) }()
+	id, err := w.AccountNumber("account-1")
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), id)
 }

@@ -87,7 +87,11 @@ func TestV115ListSinceBlockSyncBlock(t *testing.T) {
 	require.NotEmpty(t, before)
 	require.Equal(t, committed.Hash, syncBlock)
 
-	next := waddrmgr.BlockStamp{Height: v115SyncedHeight + 1, Hash: chainhash.Hash{0xcc}, Timestamp: committed.Timestamp}
+	next := waddrmgr.BlockStamp{
+		Height:    v115SyncedHeight + 1,
+		Hash:      chainhash.Hash{0xcc},
+		Timestamp: committed.Timestamp,
+	}
 	held := &heldCommitTx{}
 	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		held.ReadWriteTx = tx

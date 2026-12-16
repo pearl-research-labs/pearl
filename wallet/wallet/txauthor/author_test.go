@@ -65,10 +65,7 @@ func TestSumOutputValues(t *testing.T) {
 
 func TestInputSelection(t *testing.T) {
 	input := Input{Previous: *p2trOutputs(100_000)[0], Signer: TaprootSigner{}}
-	change := ChangeSource{Template: input.Previous.PkScript, NewScript: func() ([]byte, error) {
-		t.Fatal("unexpected change derivation")
-		return nil, nil
-	}}
+	change := input.Previous.PkScript
 	for _, test := range []struct {
 		name    string
 		outputs []*wire.TxOut
@@ -94,6 +91,55 @@ func TestInputSelection(t *testing.T) {
 	}
 }
 
+func TestOrdinaryPaymentSkipsUneconomicInput(t *testing.T) {
+	script := p2trOutputs(0)[0].PkScript
+	inputs := []Input{
+		{Previous: *p2trOutputs(400)[0], Signer: TaprootSigner{}},
+		{Previous: *p2trOutputs(100_000)[0], OutPoint: wire.OutPoint{Index: 1}, Signer: TaprootSigner{}},
+	}
+	maximum, err := NewMaxTransaction(script, 10_000, slices.Values(inputs))
+	require.NoError(t, err)
+	require.EqualValues(t, 98_890, maximum.Tx.TxOut[0].Value)
+	ordinary, err := NewUnsignedTransaction(p2trOutputs(98_800), 10_000, slices.Values(inputs), script)
+	require.NoError(t, err)
+	require.Len(t, ordinary.Tx.TxIn, 1)
+	require.Equal(t, inputs[1].OutPoint, ordinary.Tx.TxIn[0].PreviousOutPoint)
+}
+
+func TestSelectionRoundsWitnessSizeAcrossInputs(t *testing.T) {
+	script := p2trOutputs(0)[0].PkScript
+	var inputs []Input
+	for i, value := range []btcutil.Amount{100_000, 578, 578} {
+		inputs = append(inputs, Input{
+			Previous: *p2trOutputs(value)[0],
+			OutPoint: wire.OutPoint{Index: uint32(i)},
+			Signer:   TaprootSigner{},
+		})
+	}
+	// The second input costs 580 grains on its own. The second and
+	// third together cost 1,150 grains, less than their combined value.
+	for n, want := range map[int]int64{1: 98_890, 2: 98_890, 3: 98_896} {
+		maximum, err := NewMaxTransaction(script, 10_000, slices.Values(inputs[:n]))
+		require.NoError(t, err)
+		require.Equal(t, want, maximum.Tx.TxOut[0].Value)
+	}
+	ordinary, err := NewUnsignedTransaction(p2trOutputs(98_895), 10_000, slices.Values(inputs), script)
+	require.NoError(t, err)
+	require.Len(t, ordinary.Tx.TxIn, 3)
+	require.EqualValues(t, 2261, ordinary.Fee)
+}
+
+func TestSigningRequiresFinalChange(t *testing.T) {
+	input := Input{Previous: *p2trOutputs(100_000)[0], Signer: TaprootSigner{}}
+	tx, err := NewUnsignedTransaction(p2trOutputs(50_000), 1000, slices.Values([]Input{input}), input.Previous.PkScript)
+	require.NoError(t, err)
+	require.ErrorContains(t, tx.Sign(), "change script")
+	require.Error(t, tx.SetChange([]byte{0}))
+	require.ErrorContains(t, tx.Sign(), "change script")
+	require.NoError(t, tx.SetChange(input.Previous.PkScript))
+	require.Error(t, tx.SetChange(input.Previous.PkScript))
+}
+
 // The change output and last selected input can each widen a compact-size count.
 func TestFeeAtCompactSizeBoundary(t *testing.T) {
 	for _, n := range []int{1, 2, 253} {
@@ -101,14 +147,17 @@ func TestFeeAtCompactSizeBoundary(t *testing.T) {
 		outputs := make([]*wire.TxOut, 252)
 		script := p2trOutputs(0)[0].PkScript
 		for i := range inputs {
-			inputs[i] = Input{OutPoint: wire.OutPoint{Index: uint32(i)}, Previous: wire.TxOut{Value: 100000, PkScript: script}, Signer: TaprootSigner{}}
+			inputs[i] = Input{
+				OutPoint: wire.OutPoint{Index: uint32(i)},
+				Previous: wire.TxOut{Value: 100000, PkScript: script},
+				Signer:   TaprootSigner{},
+			}
 		}
 		for i := range outputs {
 			outputs[i] = wire.NewTxOut(0, script)
 		}
 		outputs[0].Value = int64(n*100000 - 50000)
-		change := ChangeSource{Template: script, NewScript: func() ([]byte, error) { return script, nil }}
-		tx, err := NewUnsignedTransaction(outputs, 1000, slices.Values(inputs), change)
+		tx, err := NewUnsignedTransaction(outputs, 1000, slices.Values(inputs), script)
 		require.NoError(t, err)
 		require.Len(t, tx.Tx.TxIn, n)
 		require.Len(t, tx.Tx.TxOut, 253)

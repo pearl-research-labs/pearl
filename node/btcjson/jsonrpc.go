@@ -100,54 +100,24 @@ type Request struct {
 	ID      interface{}       `json:"id"`
 }
 
-// UnmarshalJSON is a custom unmarshal func for the Request struct. The param
-// field defaults to an empty json.RawMessage array it is omitted by the request
-// or nil if the supplied value is invalid.
+// UnmarshalJSON keeps params as raw JSON until the command supplies their
+// types. Decoding through interface{} would round large integers to float64.
 func (request *Request) UnmarshalJSON(b []byte) error {
-	// Step 1: Create a type alias of the original struct.
-	type Alias Request
-
-	// Step 2: Create an anonymous struct with raw replacements for the special
-	// fields.
-	aux := &struct {
-		Jsonrpc string        `json:"jsonrpc"`
-		Params  []interface{} `json:"params"`
-		*Alias
-	}{
-		Alias: (*Alias)(request),
-	}
-
-	// Step 3: Unmarshal the data into the anonymous struct.
-	err := json.Unmarshal(b, &aux)
-	if err != nil {
+	type rawRequest Request
+	var raw *rawRequest
+	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
-
-	if aux == nil {
+	if raw == nil {
 		return makeError(ErrInvalidType, "request must be a JSON object, got null")
 	}
-
-	// Step 4: Convert the raw fields to the desired types
-
-	version := RPCVersion(aux.Jsonrpc)
-	if version.IsValid() {
-		request.Jsonrpc = version
+	if !raw.Jsonrpc.IsValid() {
+		raw.Jsonrpc = ""
 	}
-
-	rawParams := make([]json.RawMessage, 0)
-
-	for _, param := range aux.Params {
-		marshalledParam, err := json.Marshal(param)
-		if err != nil {
-			return err
-		}
-
-		rawMessage := json.RawMessage(marshalledParam)
-		rawParams = append(rawParams, rawMessage)
+	if raw.Params == nil {
+		raw.Params = []json.RawMessage{}
 	}
-
-	request.Params = rawParams
-
+	*request = Request(*raw)
 	return nil
 }
 

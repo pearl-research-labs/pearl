@@ -160,6 +160,7 @@ test('WalletProcess passes --configfile instead of --username/--password and wip
     assert.equal(fs.readFileSync(db, 'utf8'), 'existing wallet');
     fs.unlinkSync(db);
     assert.equal((await wp.importWalletFromSeed('  ', 'pass')).success, false);
+    assert.equal((await wp.importWalletFromSeed('test seed', 'pass', 0)).success, false);
     assert.equal(spawned.length, 0);
 
     // 1. Setup child (createWalletAndGetSeed)
@@ -203,6 +204,18 @@ test('WalletProcess passes --configfile instead of --username/--password and wip
 
     await wp.stop();
     assert.equal(fs.existsSync(daemonConfPath), false);
+
+    const restore = wp.importWalletFromSeed('test seed', 'pass', 3);
+    while (spawned.length < 3) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    const file = spawned[2].args.find(a => a.startsWith('--createfromfile=')).split('=')[1];
+    const input = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(input.AccountCount, 3);
+    assert.equal(input.bday, '0');
+    spawned[2].child.finish(0);
+    assert.equal((await restore).success, true);
+    assert.equal(fs.existsSync(file), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

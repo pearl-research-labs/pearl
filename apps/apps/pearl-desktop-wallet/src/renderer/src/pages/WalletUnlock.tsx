@@ -255,7 +255,8 @@ export default function WalletUnlock() {
           {/* Help Text */}
           <div className="text-center">
             <p className="text-sm text-gray-600">
-              This is the same password you use to create transactions and access your wallet.
+              This unlocks your wallet for the session. You’ll review each payment before sending it
+              without another password prompt.
             </p>
           </div>
 
