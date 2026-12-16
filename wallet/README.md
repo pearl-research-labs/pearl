@@ -1,27 +1,30 @@
 # Oyster
 
-[![Build Status](https://github.com/pearl-research-labs/pearl/workflows/Build%20and%20Test/badge.svg)](https://github.com/pearl-research-labs/pearl/actions)
+[![Blockchain / Build and Test](https://github.com/pearl-research-labs/pearl/actions/workflows/blockchain_ci.yml/badge.svg)](https://github.com/pearl-research-labs/pearl/actions/workflows/blockchain_ci.yml)
 [![ISC License](https://img.shields.io/badge/license-ISC-blue.svg)](http://copyfree.org)
 
-Oyster is the Pearl wallet daemon. It handles wallet functionality for a single
-user, acting as both an RPC client to pearld and an RPC server for wallet
-clients.
+Oyster is the Pearl wallet daemon. It syncs over outbound P2P connections
+and serves an authenticated JSON-RPC interface for wallet clients.
+Read the [upgrade guide](docs/user/p2p-upgrade.md) before replacing an
+earlier version, especially if you only want to connect to your own node.
 
 Public and private keys are derived using the hierarchical deterministic format
 described by [BIP0032](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki).
 Unencrypted private keys are not supported and are never written to disk. Oyster
-uses the `m/44'/<coin type>'/<account>'/<branch>/<address index>` HD path for
-all derived addresses, as described by
-[BIP0044](https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki).
+uses the `m/86'/<coin type>'/<account>'/<branch>/<address index>` HD path for
+new addresses, as described by
+[BIP0086](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki). Every
+address is a pay-to-taproot (P2TR) address.
 
-Due to the sensitive nature of public data in a BIP0032 wallet, Oyster provides
-the option of encrypting not just private keys, but public data as well. This is
-intended to thwart privacy risks where a wallet file is compromised without
-exposing all current and future addresses (public keys) managed by the wallet.
-
-Oyster connects to a pearld instance for blockchain queries and notifications
-over websockets. An SPV mode is also available via the
-[Pearl light client](https://github.com/pearl-research-labs/pearl/tree/master/spv).
+Public data of the address manager, such as extended public keys, is encrypted
+in the wallet database as well, with a key protected by a separate public
+passphrase. By default that passphrase is a well-known constant, which protects
+nothing. A wallet created with its own public passphrase (`--create` offers to
+set one, and `--walletpass` supplies it on later starts) does not reveal its
+extended public keys, and with them its future addresses, to someone who obtains
+the wallet file. The public passphrase cannot be changed after the wallet is
+created. Transaction history is stored unencrypted, so addresses that have
+already received funds are visible either way.
 
 Wallet clients use the JSON-RPC server, which is enabled by default.
 The interface is documented in [JSON-RPC](docs/user/json-rpc.md).
@@ -47,25 +50,45 @@ This builds Oyster (along with pearld, prlctl, and oystercli) into `bin/`.
 
 ## Getting Started
 
-1. Start pearld:
+Run `oystercli` for guided setup, or set `username` and `password` in
+`oyster.conf` for the wallet RPC server. For a new wallet, run `oyster --create`
+and back up the seed before starting Oyster.
 
-```bash
-pearld -u rpcuser -P rpcpass
+```sh
+oyster                            # Automatic peer discovery
 ```
 
-2. Create a wallet:
-
-```bash
-oyster -u rpcuser -P rpcpass --create
-```
-
-3. Start Oyster:
-
-```bash
-oyster -u rpcuser -P rpcpass
-```
+To connect exclusively to your local mainnet node, start Oyster with
+`oyster --connect=127.0.0.1:44108` instead. Put `connect=127.0.0.1:44108`
+in `oyster.conf` to make that choice persist across launches.
 
 See [sample-oyster.conf](sample-oyster.conf) for the full list of options.
+
+## Backups and restores
+
+Stop Oyster before copying the wallet directory. Back up the database and
+seed separately and keep the passphrases safe. Before retiring an older
+wallet, compare a known receive address and the balance after syncing.
+
+- Seed recovery derives standard BIP86 addresses. It skips the experimental
+  `pq=true` addresses offered by earlier releases. An existing `wallet.db`
+  retains recorded addresses, named accounts and pending payments.
+- See the [instructions for imported keys](docs/user/json-rpc.md#coins-and-sending)
+  if you used `importprivkey`.
+- With `--createfromfile`, omit `Seed` to generate a new wallet. An empty
+  or null seed now fails so an incomplete restore cannot generate new keys.
+- Set `AccountCount` in `--createfromfile` or enter the account count when
+  restoring. Include the default account. The default count is one. If unsure,
+  use a higher number: a restore cannot search for accounts, and unused ones
+  stay empty. Additional accounts are recreated as `account-1`, `account-2`
+  and so on before the first scan. A seed cannot recover account names or unpublished transactions.
+  Oyster scans from genesis unless you supply `Bday` in `--createfromfile`.
+  Set it no later than the first use of the wallet. Discovery checks 250
+  unused addresses ahead on each branch of each account. For an incomplete
+  earlier scan, see [rebuilding history](docs/user/force_rescans.md).
+- Oyster normalizes English mnemonic words to lowercase and single spaces.
+  An older release may have derived keys from the exact whitespace you
+  entered. Keep the original database if the addresses differ.
 
 ## Issue Tracker
 

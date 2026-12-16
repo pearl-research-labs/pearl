@@ -1,12 +1,14 @@
 package neutrino
 
 import (
+	"container/list"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/rand"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -272,6 +274,64 @@ func generateResponses(msgs []wire.Message,
 	}
 
 	return responses, nil
+}
+
+// advancingFilterStore moves the block tip during the first checkpoint batch.
+type advancingFilterStore struct {
+	headerfs.FilterHeaderStore
+	advance func()
+}
+
+func (s *advancingFilterStore) ChainTip() (*chainhash.Hash, uint32, error) {
+	s.advance()
+	return s.FilterHeaderStore.ChainTip()
+}
+
+func TestFilterSyncMovingTip(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		height uint32
+		query  wire.Message
+	}{
+		{"live", 2, &wire.MsgGetCFHeaders{}},
+		{"another checkpoint", wire.CFCheckptInterval, &wire.MsgGetCFCheckpt{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bm, _, filters, err := setupBlockManager(t)
+			require.NoError(t, err)
+			setTip := func(height uint32) {
+				header := &wire.BlockHeader{Timestamp: time.Now(), MerkleRoot: chainhash.Hash{byte(height)}}
+				store := headerfs.NewMockBlockHeaderStore()
+				store.On("ChainTip").Return(header, height, nil)
+				bm.cfg.BlockHeaders = store
+				bm.newHeadersMtx.Lock()
+				bm.headerTip, bm.headerTipHash = height, header.BlockHash()
+				bm.newHeadersMtx.Unlock()
+			}
+			setTip(1)
+			bm.cfg.RegFilterHeaders = &advancingFilterStore{
+				FilterHeaderStore: filters,
+				advance:           sync.OnceFunc(func() { setTip(tc.height) }),
+			}
+
+			queries := make(chan wire.Message)
+			bm.cfg.queryAllPeers = func(msg wire.Message,
+				_ func(*ServerPeer, wire.Message, chan<- struct{}, chan<- struct{}), _ ...QueryOption) {
+				select {
+				case queries <- msg:
+				case <-bm.quit:
+				}
+			}
+			bm.wg.Go(bm.cfHandler)
+			t.Cleanup(func() { require.NoError(t, bm.Stop()) })
+			select {
+			case msg := <-queries:
+				require.IsType(t, tc.query, msg)
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "filter sync did not follow the new block tip")
+			}
+		})
+	}
 }
 
 // TestBlockManagerInitialInterval tests that the block manager is able to
@@ -1457,4 +1517,123 @@ func TestHandleHeadersSanityFailureKeepsStoreInSync(t *testing.T) {
 
 	handleHeaders(t, bm, honest, chain[2:])
 	requireHeaderTip(t, bm, hdrStore, 4, chain[3].BlockHeader.BlockHash())
+}
+
+func TestHeaderUpdatesOtherAnnouncingPeers(t *testing.T) {
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	newPeer := func(host string) *ServerPeer {
+		p, err := peer.NewOutboundPeer(&peer.Config{}, host+":123")
+		require.NoError(t, err)
+		return &ServerPeer{Peer: p}
+	}
+	source, relay, other := newPeer("source"), newPeer("relay"), newPeer("other")
+	source.relayDisabled.Store(true)
+	chain := simnetChain(3)
+	handleHeaders(t, bm, source, chain[:2])
+	s := &ChainService{peerHeightsUpdate: make(chan updatePeerHeightsMsg, 1)}
+	bm.cfg.updatePeerHeights = s.UpdatePeerHeights
+	state := &peerState{outboundPeers: map[int32]*ServerPeer{1: source, 2: relay, 3: other}}
+	tip := chain[2].BlockHeader.BlockHash()
+	inv := wire.NewMsgInv()
+	require.NoError(t, inv.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, &tip)))
+	bm.handleInvMsg(&invMsg{inv: inv, peer: source})
+	bm.handleInvMsg(&invMsg{inv: inv, peer: relay})
+	require.Less(t, relay.LastBlock(), int32(3))
+	handleHeaders(t, bm, source, chain[2:])
+	bm.wg.Wait()
+	select {
+	case update := <-s.peerHeightsUpdate:
+		s.handleUpdatePeerHeights(state, update)
+	default:
+		t.Fatal("missing height notification")
+	}
+	require.Equal(t, int32(3), source.LastBlock())
+	require.Equal(t, int32(3), relay.LastBlock())
+	require.Less(t, other.LastBlock(), int32(3))
+}
+
+func TestEmptyHeadersAtCachedTip(t *testing.T) {
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	p, err := peer.NewOutboundPeer(&peer.Config{}, "source:123")
+	require.NoError(t, err)
+	sp := &ServerPeer{Peer: p}
+	require.Nil(t, sp.acknowledgedTip.Load())
+	handleHeaders(t, bm, sp, nil)
+	require.Equal(t, bm.headerList.Back().Header.BlockHash(), *sp.acknowledgedTip.Load())
+	// The peer now has a shorter chain than it previously advertised.
+	sp.UpdateLastBlockHeight(bm.headerList.Back().Height + 1)
+	bm.handleHeadersMsg(&headersMsg{headers: &wire.MsgHeaders{}, peer: sp})
+	require.True(t, peerDisconnected(sp.Peer))
+}
+
+func TestHeaderFailoverAtCachedTip(t *testing.T) {
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	lagging, err := peer.NewOutboundPeer(&peer.Config{}, "lagging:123")
+	require.NoError(t, err)
+	bm.syncPeer = &ServerPeer{Peer: lagging}
+	s := &ChainService{query: make(chan any), blockManager: bm}
+	source := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 2}).server
+	source.relayDisabled.Store(true)
+	chain := simnetChain(2)
+	bm.handleHeadersMsg(&headersMsg{headers: &wire.MsgHeaders{Headers: chain}, peer: source})
+	require.True(t, source.Connected())
+
+	// A relay joining at the same height must be asked about its tip,
+	// even while the original sync peer is still connected.
+	relay := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 2})
+	bm.handleNewPeerMsg(list.New(), relay.server)
+	require.Eventually(t, func() bool { return relay.headerQueries.Load() == 1 }, time.Second, time.Millisecond)
+	status := func(peers ...*ServerPeer) PeerStatus {
+		go func() { (<-s.query).(getPeersMsg).reply <- peers }()
+		return s.PeerStatus(headerfs.BlockStamp{Height: 2, Hash: chain[1].BlockHeader.BlockHash()})
+	}
+	require.Zero(t, status(source, relay.server).RelayPeers)
+	// A concurrent response can duplicate the tip. This peer must still
+	// enable recovery and relay after the original supplier leaves.
+	bm.handleHeadersMsg(&headersMsg{headers: &wire.MsgHeaders{Headers: chain[1:]}, peer: relay.server})
+	require.True(t, relay.server.Connected())
+	p := status(relay.server)
+	require.True(t, p.HeaderReply)
+	require.EqualValues(t, 1, p.RelayPeers)
+	higher := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 1002}).server
+	for _, peers := range [][]*ServerPeer{{relay.server, higher}, {higher, relay.server}} {
+		got := status(peers...)
+		require.True(t, got.HeaderReply)
+		require.EqualValues(t, 1, got.RelayPeers)
+		require.EqualValues(t, 2, got.BestHeight)
+	}
+	relay.server.acknowledgedTip.Store(new(chain[0].BlockHeader.BlockHash()))
+	stale := status(relay.server, higher)
+	require.False(t, stale.HeaderReply)
+	require.Zero(t, stale.RelayPeers)
+}
+
+func TestHeaderProbeAfterInitialSync(t *testing.T) {
+	bm, _, _, err := setupBlockManager(t)
+	require.NoError(t, err)
+	s := &ChainService{}
+	source := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 2}).server
+	source.relayDisabled.Store(true)
+	relay := newBroadcastTestPeer(t, s, broadcastPeerBehavior{height: 2})
+	bm.Start()
+	t.Cleanup(func() { require.NoError(t, bm.Stop()) })
+
+	// The relay joined during initial sync. No block announcement or
+	// disconnect is needed to prompt its first header exchange.
+	bm.NewPeer(source)
+	bm.NewPeer(relay.server)
+	headers := simnetChain(2)
+	tip := headers[1].BlockHeader.BlockHash()
+	acknowledged := func(peer *ServerPeer) bool {
+		hash := peer.acknowledgedTip.Load()
+		return hash != nil && *hash == tip
+	}
+	bm.QueueHeaders(&wire.MsgHeaders{Headers: headers}, source)
+	require.Eventually(t, func() bool { return acknowledged(source) }, 2*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return relay.headerQueries.Load() == 1 }, time.Second, time.Millisecond)
+	bm.QueueHeaders(&wire.MsgHeaders{}, relay.server)
+	require.Eventually(t, func() bool { return acknowledged(relay.server) }, time.Second, time.Millisecond)
 }

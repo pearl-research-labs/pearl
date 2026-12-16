@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,6 +31,19 @@ func TestFmtPRLFloat(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, fmtPRLFloat(tt.v))
 		})
+	}
+}
+
+func TestExactGrainReview(t *testing.T) {
+	amount, err := parsePRL("100000000.00000001")
+	require.NoError(t, err)
+	require.EqualValues(t, 10_000_000_000_000_001, amount)
+	require.Equal(t, "100000000.00000001 PRL", fmtPRL(amount))
+	require.Equal(t, "100000000.00000002 PRL", fmtPRL(amount+1))
+	require.Equal(t, "-0.00000001 PRL", fmtPRL(-1))
+	for _, s := range []string{"1.000000001", "1.2.3", "1e3", "NaN", "21000000000.00000001"} {
+		_, err := parsePRL(s)
+		require.Error(t, err, s)
 	}
 }
 
@@ -94,13 +108,19 @@ func TestFmtPeerCount(t *testing.T) {
 }
 
 func TestSyncPercent(t *testing.T) {
-	assert.Equal(t, "50.0% (50/100)", syncPercent(&syncInfo{height: 50, peerHeight: 100}))
-	// Nearly-but-not-fully synced must not round up to 100.0%.
-	assert.Equal(t, "99.9% (86840/86864)", syncPercent(&syncInfo{height: 86840, peerHeight: 86864}))
-	// Genuinely at the tip shows 100.0%; ahead of the peer is capped.
-	assert.Equal(t, "100.0% (100/100)", syncPercent(&syncInfo{height: 100, peerHeight: 100}))
-	assert.Equal(t, "100.0% (120/100)", syncPercent(&syncInfo{height: 120, peerHeight: 100}))
-	assert.Equal(t, "height 42", syncPercent(&syncInfo{height: 42}))
+	for _, tc := range []struct {
+		height, peer int32
+		want         string
+	}{
+		{50, 100, "50.0% (50/100)"},
+		{86840, 86864, "99.9% (86840/86864)"}, // Only a wallet at or ahead of the tip can show 100%.
+		{100, 100, "100.0% (100/100)"},
+		{120, 100, "100.0% (120/100)"},
+		{42, 0, "height 42"},
+	} {
+		progress := &btcjson.GetSyncProgressResult{BlockHeight: tc.height, BestPeerHeight: tc.peer}
+		assert.Equal(t, tc.want, syncPercent(progress))
+	}
 }
 
 func TestFmtUnixTime(t *testing.T) {

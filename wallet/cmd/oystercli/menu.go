@@ -11,6 +11,7 @@ import (
 
 	"charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 )
 
 // errQuit is returned by a screen to request a clean exit of the whole CLI
@@ -35,7 +36,7 @@ const (
 
 // runMenu drives the top level navigation loop. Every screen returns to the
 // menu; Esc anywhere backs out one level, and Esc (or Quit) on the main menu
-// exits.
+// exits. The end of input in accessible mode returns its error from anywhere.
 func runMenu(c *client) error {
 	for {
 		lipgloss.Println("\n" + statusHeader(c))
@@ -49,7 +50,7 @@ func runMenu(c *client) error {
 					huh.NewOption("Send                pay to an address", actSend),
 					huh.NewOption("Receive             get a fresh address", actReceive),
 					huh.NewOption("Transactions        browse history", actTransactions),
-					huh.NewOption("Accounts            manage wallet accounts", actAccounts),
+					huh.NewOption("Accounts            accounts and their addresses", actAccounts),
 					huh.NewOption("Coins               UTXOs and coin control", actCoins),
 					huh.NewOption("Security            lock, keys, and passphrases", actSecurity),
 					huh.NewOption("Node & sync         daemon and chain status", actNodeStatus),
@@ -96,8 +97,61 @@ func runMenu(c *client) error {
 			lipgloss.Println(th.subtle.Render("\nGoodbye.\n"))
 			return nil
 		}
+		if errors.Is(screenErr, errInputEnded) {
+			return screenErr
+		}
 		if screenErr != nil {
 			printError(screenErr)
+		}
+	}
+}
+
+// submenuItem is one entry of a submenu: its label and what choosing it does.
+type submenuItem struct {
+	label string
+	run   func() error
+}
+
+// runSubmenu shows a submenu of items followed by Back, with the first item preselected, until the user picks Back or
+// backs out. Each pass first calls prepare, when set, which may print a panel above the menu and returns the menu's
+// description. An error from prepare or from the prompt itself leaves the submenu with that error, as does the end of
+// input in an item; any other error from an item is printed and the menu shows again.
+func runSubmenu(title string, prepare func() (string, error), items ...submenuItem) error {
+	for {
+		description := ""
+		if prepare != nil {
+			var err error
+			if description, err = prepare(); err != nil {
+				return err
+			}
+		}
+
+		back := len(items)
+		opts := make([]huh.Option[int], 0, len(items)+1)
+		for i, item := range items {
+			opts = append(opts, huh.NewOption(item.label, i))
+		}
+		opts = append(opts, huh.NewOption("Back", back))
+
+		choice := 0
+		printAccessibleDescription(description)
+		submitted, err := runForm(newForm(huh.NewGroup(
+			huh.NewSelect[int]().
+				Title(title).
+				Description(description).
+				Options(opts...).
+				Value(&choice),
+		)))
+		if err != nil {
+			return err
+		}
+		if !submitted || choice == back {
+			return nil
+		}
+		if err := items[choice].run(); errors.Is(err, errInputEnded) {
+			return err
+		} else if err != nil {
+			printError(err)
 		}
 	}
 }
@@ -107,20 +161,18 @@ func statusHeader(c *client) string {
 	network := th.accent.Render("● " + c.cfg.activeNet.Params.Name)
 
 	syncPart := th.subtle.Render("sync unknown")
-	if si, err := c.fetchSyncInfo(); err == nil {
+	balPart := th.subtle.Render("balance unavailable")
+	if snapshot, err := c.snapshot(); err == nil {
+		si := &snapshot.Status
+		balPart = th.value.Render(fmtPRL(btcutil.Amount(snapshot.Available)))
 		switch {
-		case si.synced && si.height > 0:
-			syncPart = th.good.Render(fmt.Sprintf("synced · height %d", si.height))
-		case si.synced:
+		case si.Synced && si.BlockHeight > 0:
+			syncPart = th.good.Render(fmt.Sprintf("synced · height %d", si.BlockHeight))
+		case si.Synced:
 			syncPart = th.good.Render("synced")
 		default:
 			syncPart = th.warn.Render("syncing " + syncPercent(si))
 		}
-	}
-
-	balPart := th.subtle.Render("balance unavailable")
-	if bal, err := c.balance(1); err == nil {
-		balPart = th.value.Render(fmtPRL(bal))
 	}
 
 	lockPart := th.subtle.Render("lock unknown")

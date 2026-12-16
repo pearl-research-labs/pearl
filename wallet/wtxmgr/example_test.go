@@ -7,6 +7,7 @@ package wtxmgr
 import (
 	"fmt"
 
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -40,79 +41,6 @@ func init() {
 }
 
 var exampleBlock100 = makeBlockMeta(100)
-
-// This example demonstrates reporting the Store balance given an unmined and
-// mined transaction given 0, 1, and 6 block confirmations.
-func ExampleStore_Balance() {
-	s, db, cleanup, err := exampleStore()
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	defer cleanup()
-
-	// Prints balances for 0 block confirmations, 1 confirmation, and 6
-	// confirmations.
-	printBalances := func(syncHeight int32) {
-		dbtx, err := db.BeginReadTx()
-		if err != nil {
-			fmt.Println(err)
-			return
-		}
-		defer dbtx.Rollback()
-		ns := dbtx.ReadBucket(namespaceKey)
-		zeroConfBal, err := s.Balance(ns, 0, syncHeight)
-		if err != nil {
-			fmt.Println(err)
-			return
-		}
-		oneConfBal, err := s.Balance(ns, 1, syncHeight)
-		if err != nil {
-			fmt.Println(err)
-			return
-		}
-		sixConfBal, err := s.Balance(ns, 6, syncHeight)
-		if err != nil {
-			fmt.Println(err)
-			return
-		}
-		fmt.Printf("%v, %v, %v\n", zeroConfBal, oneConfBal, sixConfBal)
-	}
-
-	// Insert a transaction which outputs 10 PRL unmined and mark the output
-	// as a credit.
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(namespaceKey)
-		err := s.InsertTx(ns, exampleTxRecordA, nil)
-		if err != nil {
-			return err
-		}
-		return s.AddCredit(ns, exampleTxRecordA, nil, 0, false)
-	})
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	printBalances(100)
-
-	// Mine the transaction in block 100 and print balances again with a
-	// sync height of 100 and 105 blocks.
-	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
-		ns := tx.ReadWriteBucket(namespaceKey)
-		return s.InsertTx(ns, exampleTxRecordA, &exampleBlock100)
-	})
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	printBalances(100)
-	printBalances(105)
-
-	// Output:
-	// 10 PRL, 0 PRL, 0 PRL
-	// 10 PRL, 10 PRL, 0 PRL
-	// 10 PRL, 10 PRL, 10 PRL
-}
 
 func ExampleStore_Rollback() {
 	s, db, cleanup, err := exampleStore()
@@ -231,19 +159,17 @@ func Example_basicUsage() {
 		return
 	}
 
-	// Print the one confirmation balance.
-	bal, err := s.Balance(b, 1, 100)
-	if err != nil {
-		fmt.Println(err)
-		return
-	}
-	fmt.Println(bal)
-
-	// Fetch unspent outputs.
+	// Fetch unspent outputs and print their total.
 	utxos, err := s.UnspentOutputs(b)
 	if err != nil {
 		fmt.Println(err)
 	}
+	var bal btcutil.Amount
+	for _, utxo := range utxos {
+		bal += utxo.Amount
+	}
+	fmt.Println(bal)
+
 	expectedOutPoint := wire.OutPoint{Hash: exampleTxRecordB.Hash, Index: 1}
 	for _, utxo := range utxos {
 		fmt.Println(utxo.OutPoint == expectedOutPoint)

@@ -160,8 +160,28 @@ func (h *headerFile) truncateHeaders(numHeaders uint32,
 
 	// Finally, we'll use both of these values to calculate the new size of
 	// the file and truncate it accordingly.
-	newSize := fileSize - truncateLength
+	return h.truncate(fileSize - truncateLength)
+}
 
+// alignedSize discards an interrupted append before the store compares
+// tips. Otherwise the next O_APPEND write straddles two header records.
+func (h *headerFile) alignedSize(recordSize int64) (int64, error) {
+	info, err := h.file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	size := info.Size()
+	if partial := size % recordSize; partial != 0 {
+		size -= partial
+		if err := h.truncate(size); err != nil {
+			return 0, err
+		}
+	}
+	return size, nil
+}
+
+func (h *headerFile) truncate(newSize int64) error {
+	var err error
 	// On Windows, we need to close, truncate, and reopen the file.
 	if runtime.GOOS == "windows" {
 		fileName := h.file.Name()
@@ -265,7 +285,7 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 
 	// With the header store created, we'll fetch the file size to see if
 	// we need to initialize it with the first header or not.
-	fileInfo, err := hStore.file.Stat()
+	size, err := hStore.alignedSize(BlockHeaderSize)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +296,7 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 
 	// If the size of the file is zero, then this means that we haven't yet
 	// written the initial genesis header to disk, so we'll do so now.
-	if fileInfo.Size() == 0 {
+	if size == 0 {
 		genesisHeader := BlockHeader{
 			BlockHeader: netParams.GenesisBlock.BlockHeader(),
 			Height:      0,
@@ -285,6 +305,11 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 			return nil, err
 		}
 
+		// The file may have lost even its genesis record while the
+		// index still knows later blocks.
+		if err := bhs.truncateAbove(netParams.GenesisHash, 0); err != nil {
+			return nil, err
+		}
 		return bhs, nil
 	}
 
@@ -298,7 +323,7 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 
 	// First, we'll compute the size of the current file so we can
 	// calculate the latest header written to disk.
-	fileHeight := uint32(fileInfo.Size()/BlockHeaderSize) - 1
+	fileHeight := uint32(size/BlockHeaderSize) - 1
 
 	// Using the file's current height, fetch the latest on-disk header.
 	latestFileHeader, err := bhs.readHeader(fileHeight)
@@ -313,9 +338,24 @@ func NewBlockHeaderStore(filePath string, db walletdb.DB,
 		return bhs, nil
 	}
 
-	// TODO(roasbeef): below assumes index can never get ahead?
-	//  * we always update files _then_ indexes
-	//  * need to dual pointer walk back for max safety
+	// Headers are written to the file first and to the index second, and removed in the opposite order, so an
+	// interrupted update leaves the file ahead. A store written before the rollback followed that order, or a
+	// write the operating system lost, can leave the index ahead instead: bring it back to the file's tip.
+	if tipHeight > fileHeight {
+		indexedHeight, err := bhs.heightFromHash(&latestBlockHash)
+		if err != nil {
+			return nil, err
+		}
+		if indexedHeight != fileHeight {
+			return nil, fmt.Errorf("header at file height %d indexed at %d", fileHeight, indexedHeight)
+		}
+		err = bhs.truncateAbove(&latestBlockHash, fileHeight)
+		if err != nil {
+			return nil, err
+		}
+
+		return bhs, nil
+	}
 
 	// Otherwise, we'll need to truncate the file until it matches the
 	// current index tip.
@@ -459,12 +499,14 @@ func (h *blockHeaderStore) RollbackBlockHeaders(n uint32) (*BlockStamp, error) {
 		headersToTruncate[i] = &blkHash
 	}
 
-	if err := h.truncateHeaders(n, h.indexType); err != nil {
+	// The index goes first: if the file is not truncated after it, the file is ahead of the index, which the
+	// store repairs when it is next opened.
+	err = h.truncateIndices(&prevHeaderHash, headersToTruncate, true)
+	if err != nil {
 		return nil, err
 	}
 
-	err = h.truncateIndices(&prevHeaderHash, headersToTruncate, true)
-	if err != nil {
+	if err := h.truncateHeaders(n, h.indexType); err != nil {
 		return nil, err
 	}
 
@@ -805,7 +847,7 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 
 	// With the header store created, we'll fetch the fiie size to see if
 	// we need to initialize it with the first header or not.
-	fileInfo, err := fStore.file.Stat()
+	size, err := fStore.alignedSize(RegularFilterHeaderSize)
 	if err != nil {
 		return nil, err
 	}
@@ -819,7 +861,7 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 
 	// If the size of the file is zero, then this means that we haven't yet
 	// written the initial genesis header to disk, so we'll do so now.
-	if fileInfo.Size() == 0 {
+	if size == 0 {
 		var genesisFilterHash chainhash.Hash
 		switch filterType {
 		case RegularFilter:
@@ -882,7 +924,7 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 
 	// First, we'll compute the size of the current file so we can
 	// calculate the latest header written to disk.
-	fileHeight := uint32(fileInfo.Size()/32) - 1
+	fileHeight := uint32(size/RegularFilterHeaderSize) - 1
 
 	// Using the file's current height, fetch the latest on-disk header.
 	latestFileHeader, err := fhs.readHeader(fileHeight)
@@ -894,6 +936,20 @@ func NewFilterHeaderStore(filePath string, db walletdb.DB,
 	// doing here.
 	if tipHash.IsEqual(latestFileHeader) {
 		return fhs, nil
+	}
+
+	// The index is ahead of the file, as a store written before the rollback updated the index first, or a write
+	// the operating system lost, can leave it. The file does not say which block its last header belongs to, so
+	// the tip cannot be set from it: start the filter headers again from the genesis block.
+	if tipHeight > fileHeight {
+		if err := fhs.file.Close(); err != nil {
+			return nil, err
+		}
+		if err := os.Remove(fhs.file.Name()); err != nil {
+			return nil, err
+		}
+
+		return NewFilterHeaderStore(filePath, db, filterType, netParams, nil)
 	}
 
 	// Otherwise, we'll need to truncate the file until it matches the
@@ -1151,13 +1207,14 @@ func (f *filterHeaderStore) RollbackLastBlock(
 	}
 
 	// Now that we have the information we need to return from this
-	// function, we can now truncate both the header file and the index.
-	if err := f.truncateHeaders(1, f.indexType); err != nil {
+	// function, we can now truncate both the index and the header file. The index goes first: if the file is not
+	// truncated after it, the file is ahead of the index, which the store repairs when it is next opened.
+	err = f.truncateIndices(newTip, []*chainhash.Hash{}, false)
+	if err != nil {
 		return nil, err
 	}
 
-	err = f.truncateIndices(newTip, []*chainhash.Hash{}, false)
-	if err != nil {
+	if err := f.truncateHeaders(1, f.indexType); err != nil {
 		return nil, err
 	}
 

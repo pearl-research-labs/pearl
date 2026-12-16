@@ -47,11 +47,6 @@ var (
 		errors.New("minconf must be positive"),
 	}
 
-	ErrAddressNotInWallet = btcjson.RPCError{
-		Code:    btcjson.ErrRPCWallet,
-		Message: "address not found in wallet",
-	}
-
 	ErrAddressTypeUnknown = btcjson.RPCError{
 		Code:    btcjson.ErrRPCWalletInvalidAddressType,
 		Message: "unknown address type",
@@ -62,28 +57,13 @@ var (
 		Message: "account name not found",
 	}
 
-	ErrUnloadedWallet = btcjson.RPCError{
-		Code:    btcjson.ErrRPCWallet,
-		Message: "Request requires a wallet but wallet has not loaded yet",
-	}
-
 	ErrWalletUnlockNeeded = btcjson.RPCError{
 		Code:    btcjson.ErrRPCWalletUnlockNeeded,
 		Message: "Enter the wallet passphrase with walletpassphrase first",
 	}
 
-	ErrNotImportedAccount = btcjson.RPCError{
-		Code:    btcjson.ErrRPCWallet,
-		Message: "imported addresses must belong to the imported account",
-	}
-
 	ErrNoTransactionInfo = btcjson.RPCError{
 		Code:    btcjson.ErrRPCNoTxInfo,
 		Message: "No information for transaction",
-	}
-
-	ErrReservedAccountName = btcjson.RPCError{
-		Code:    btcjson.ErrRPCInvalidParameter,
-		Message: "Account name is reserved by RPC server",
 	}
 )

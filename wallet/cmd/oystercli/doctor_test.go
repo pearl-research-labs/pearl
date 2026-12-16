@@ -5,6 +5,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -59,4 +60,16 @@ func TestExportDoctorReportRedactsSecrets(t *testing.T) {
 	assert.Contains(t, report, "mainnet")
 	assert.NotContains(t, report, "topsecretuser")
 	assert.NotContains(t, report, "topsecretpass")
+}
+
+func TestDoctorChecksRelay(t *testing.T) {
+	c, _ := fakeRPCClient(t, func(req rpcRequest) any {
+		if req.Method == "walletislocked" {
+			return true
+		}
+		require.Equal(t, "getsyncprogress", req.Method)
+		return map[string]any{"connections": 1, "synced": true, "send_unavailable": "relay disabled"}
+	})
+	results := checkRPC(c.cfg, c)
+	require.Contains(t, fmt.Sprint(results), "relay disabled")
 }

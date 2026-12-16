@@ -139,8 +139,6 @@ test('ManagerService rejects path traversal and symlinked wallet directories bef
     '../config/peer-settings': {
       getCustomPeer: () => null,
       getPeerSettings: () => ({}),
-      setCustomPeer: () => {},
-      resetToDefaultPeer: () => {},
     },
   })('src/main/services/manager-service.ts');
 
