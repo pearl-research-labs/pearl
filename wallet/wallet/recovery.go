@@ -409,7 +409,7 @@ func (w *Wallet) recoverThrough(client chain.Interface, birthday int32, prev wad
 			// Keep the expanded scripts, but reload credits. A spend that
 			// was confirmed before this scan may now be pending again.
 			if err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-				credits, err := w.TxStore.OutputsToWatch(tx.ReadBucket(wtxmgrNamespaceKey))
+				_, credits, err := w.activeData(tx)
 				if err != nil {
 					return err
 				}
