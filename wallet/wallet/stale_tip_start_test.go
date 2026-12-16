@@ -126,6 +126,9 @@ func TestRollbackFromHigherWalletTip(t *testing.T) {
 	setBirthdayBlock(t, w)
 	mineCoinbase(t, w, orphanedBranch, forkHeight)
 	c := &boundedReorgChain{reorgChainConn{branch: canonicalBranch, tip: forkHeight - 1}}
+	require.ErrorIs(t, w.rollbackToChain(c), wtxmgr.ErrBlockReplaced)
+	require.Equal(t, forkHeight, w.SyncedTo().Height)
+	c.tip = forkHeight
 	require.NoError(t, w.rollbackToChain(c))
 	require.Equal(t, forkHeight-1, w.SyncedTo().Height)
 }

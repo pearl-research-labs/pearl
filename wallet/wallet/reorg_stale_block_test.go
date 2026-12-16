@@ -508,3 +508,50 @@ func TestDisconnectBlockAfterStop(t *testing.T) {
 	assert.True(t, hasStoredCredit(t, w, orphan))
 	assert.Equal(t, forkHeight+1, w.Manager.SyncedTo().Height)
 }
+
+func TestLaggingCachePreservesPendingCoinbaseSpend(t *testing.T) {
+	w := testWallet(t)
+	client := &chainReadClient{tip: tipHeight}
+	w.chainClient = client
+	setSyncedTip(t, w, forkHeight-1)
+	setSyncedTip(t, w, tipHeight)
+	setBirthdayBlock(t, w)
+	op := addCredit(t, w, forkHeight, true, 100_000)
+	signed := sendTo(t, w, 50_000, 1)
+	require.Equal(t, op, signed.TxIn[0].PreviousOutPoint)
+	client.tip = forkHeight - 1
+	require.Error(t, w.rollbackToChain(client))
+	require.Equal(t, tipHeight, w.SyncedTo().Height)
+	client.tip = tipHeight
+	require.NoError(t, w.rollbackToChain(client))
+	rec := txDetails(t, w, signed.TxHash())
+	require.NotNil(t, rec)
+	require.Equal(t, signed.WitnessHash(), rec.MsgTx.WitnessHash())
+	require.Empty(t, eligibleOutputs(t, w, 0, 1))
+}
+
+// Older wallets can have an orphan below a canonical reward. Repair must
+// replay that reward without forgetting a still valid signed spend.
+func TestRepairPreservesPendingCoinbaseSpend(t *testing.T) {
+	w := testWallet(t)
+	client := &chainReadClient{tip: tipHeight}
+	w.chainClient = client
+	setSyncedTip(t, w, forkHeight-1)
+	setSyncedTip(t, w, tipHeight)
+	setBirthdayBlock(t, w)
+	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
+	reward := addCredit(t, w, forkHeight+10, true, 100_000)
+	signed := sendTo(t, w, 50_000, 1)
+	require.Equal(t, reward, signed.TxIn[0].PreviousOutPoint)
+	require.NoError(t, w.rollbackToChain(client))
+	require.Nil(t, txDetails(t, w, orphan.Hash))
+	require.Equal(t, forkHeight-1, w.SyncedTo().Height)
+	rec := txDetails(t, w, signed.TxHash())
+	require.NotNil(t, rec)
+	require.Equal(t, signed.WitnessHash(), rec.MsgTx.WitnessHash())
+	require.Equal(t, reward, addCredit(t, w, forkHeight+10, true, 100_000))
+	for h := forkHeight; h <= tipHeight; h++ {
+		setSyncedTip(t, w, h)
+	}
+	require.Empty(t, eligibleOutputs(t, w, 0, 1))
+}

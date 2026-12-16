@@ -521,13 +521,7 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 	// The address manager's hash history is overwritten with canonical
 	// hashes as blocks are connected, so a reorg the wallet never applied
 	// survives only in the transaction store.
-	var blocks []wtxmgr.Block
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		var err error
-		blocks, err = w.TxStore.Blocks(tx.ReadBucket(wtxmgrNamespaceKey))
-
-		return err
-	})
+	blocks, err := w.recordedBlocks()
 	if err != nil {
 		return fmt.Errorf("unable to read the wallet's recorded blocks: %w", err)
 	}
@@ -545,30 +539,79 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 
 	syncedTo := w.Manager.SyncedTo()
 
-	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		txmgrNs := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+	var target waddrmgr.BlockStamp
+	err = walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		target, err = w.forkPoint(tx.ReadBucket(waddrmgrNamespaceKey), chainClient, min(syncedTo.Height, bestHeight))
+		return err
+	})
+	if err != nil {
+		return err
+	}
 
-		target, err := w.forkPoint(addrmgrNs, chainClient, min(syncedTo.Height, bestHeight))
+	// A shorter matching prefix can just be a lagging peer or cache.
+	// Detaching a coinbase deletes its pending spenders, so wait for a
+	// divergent header before rolling back.
+	if bestHeight < syncedTo.Height && target.Height == bestHeight {
+		return fmt.Errorf("%w: waiting for headers beyond height %d", wtxmgr.ErrBlockReplaced, bestHeight)
+	}
+
+	// A stale block at or below the fork point has to be detached
+	// as well, so rewind under it and let the rescan replay those
+	// heights from the canonical chain.
+	if staleHeight > 0 && staleHeight <= target.Height {
+		target, err = canonicalStampAt(chainClient, staleHeight-1)
+		if err != nil {
+			return fmt.Errorf("unable to fetch the parent of stale block at height %d: %w", staleHeight, err)
+		}
+	}
+
+	// Nothing diverged, so there is nothing to detach.
+	if target.Height == syncedTo.Height && staleHeight == 0 {
+		return nil
+	}
+
+	return w.rewindTo(chainClient, syncedTo, target, blocks, bestHeight)
+}
+
+func (w *Wallet) recordedBlocks() ([]wtxmgr.Block, error) {
+	var blocks []wtxmgr.Block
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		blocks, err = w.TxStore.Blocks(tx.ReadBucket(wtxmgrNamespaceKey))
+		return err
+	})
+	return blocks, err
+}
+
+func (w *Wallet) rewindTo(chainClient chainConn, syncedTo, target waddrmgr.BlockStamp,
+	blocks []wtxmgr.Block, bestHeight int32) error {
+
+	// Repair can rewind below a reward that is still canonical. Replaying
+	// that reward must not discard its signed spenders. Resolve these hashes
+	// before opening the write transaction, only when a rewind is needed.
+	replay := make(map[int32]chainhash.Hash)
+	for _, block := range blocks {
+		if block.Height <= target.Height || block.Height > bestHeight {
+			continue
+		}
+		hash, err := chainClient.GetBlockHash(int64(block.Height))
 		if err != nil {
 			return err
 		}
+		replay[block.Height] = *hash
+	}
 
-		// A stale block at or below the fork point has to be detached
-		// as well, so rewind under it and let the rescan replay those
-		// heights from the canonical chain.
-		if staleHeight > 0 && staleHeight <= target.Height {
-			target, err = canonicalStampAt(chainClient, staleHeight-1)
-			if err != nil {
-				return fmt.Errorf("unable to fetch the parent of stale block at height %d: %w", staleHeight, err)
-			}
+	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
+		txmgrNs := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+		current, err := waddrmgr.FetchSyncedTo(addrmgrNs)
+		if err != nil {
+			return err
 		}
-
-		// Nothing diverged, so there is nothing to detach.
-		if target.Height == syncedTo.Height && staleHeight == 0 {
-			return nil
+		if current.Hash != syncedTo.Hash {
+			return wtxmgr.ErrBlockReplaced
 		}
-
 		if err := w.Manager.Rollback(addrmgrNs, &target); err != nil {
 			return fmt.Errorf("unable to roll back the address manager to height %d: %w", target.Height, err)
 		}
@@ -576,7 +619,7 @@ func (w *Wallet) rollbackToChain(chainClient chainConn) error {
 		// Rollback unconfirms transactions at and beyond the height it
 		// is given, so start one above the wallet's new tip to leave
 		// that block's transactions confirmed.
-		if err := w.TxStore.Rollback(txmgrNs, target.Height+1); err != nil {
+		if err := w.TxStore.RollbackForRescan(txmgrNs, target.Height+1, replay); err != nil {
 			return fmt.Errorf("unable to roll back the transaction store to height %d: %w", target.Height+1, err)
 		}
 
