@@ -16,6 +16,8 @@ import (
 // pending transaction is asked of one that is already mined.
 var ErrTxConfirmed = errors.New("transaction is already confirmed")
 
+var errSubmitting = errors.New("transaction is still being submitted")
+
 // pendingTxDetails loads txHash and rejects anything that is not a pending transaction of this wallet.
 func (w *Wallet) pendingTxDetails(ns walletdb.ReadBucket, txHash chainhash.Hash) (*wtxmgr.TxDetails, error) {
 	details, err := w.TxStore.TxDetails(ns, &txHash)
@@ -38,6 +40,11 @@ func (w *Wallet) pendingTxDetails(ns walletdb.ReadBucket, txHash chainhash.Hash)
 // The network is not consulted: a peer that already holds the transaction may still mine it, in which case spending the
 // freed inputs again is a double-spend attempt. Callers must have warned the user before calling.
 func (w *Wallet) RemoveTransaction(txHash chainhash.Hash) ([]chainhash.Hash, error) {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	if w.submitting[txHash] {
+		return nil, errSubmitting
+	}
 	removed := []chainhash.Hash{txHash}
 	err := walletdb.Update(w.db, func(dbTx walletdb.ReadWriteTx) error {
 		txmgrNs := dbTx.ReadWriteBucket(wtxmgrNamespaceKey)
@@ -66,6 +73,10 @@ func (w *Wallet) RemoveTransaction(txHash chainhash.Hash) ([]chainhash.Hash, err
 		}
 		for _, hash := range before {
 			if _, ok := kept[*hash]; !ok && *hash != txHash {
+				// Roll back the removal if it also removed an in-flight child.
+				if w.submitting[*hash] {
+					return errSubmitting
+				}
 				removed = append(removed, *hash)
 			}
 		}
@@ -91,32 +102,16 @@ func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash) ([]chainhash.Hash
 		return nil, err
 	}
 
-	var toAnnounce []*wire.MsgTx
-	err = walletdb.View(w.db, func(dbTx walletdb.ReadTx) error {
-		txmgrNs := dbTx.ReadBucket(wtxmgrNamespaceKey)
-
-		if _, err := w.pendingTxDetails(txmgrNs, txHash); err != nil {
-			return err
-		}
-
-		unmined, err := w.TxStore.UnminedTxs(txmgrNs)
-		if err != nil {
-			return err
-		}
-		toAnnounce = unminedAncestry(txHash, unmined)
-
-		return nil
-	})
+	toAnnounce, err := w.paymentsToRelay(&txHash)
 	if err != nil {
 		return nil, err
 	}
 
 	announced := make([]chainhash.Hash, 0, len(toAnnounce))
 	for i, tx := range toAnnounce {
-		_, err := chainClient.SendRawTransaction(tx, false)
+		err := relayTransaction(chainClient, tx)
 		switch {
-		case err == nil, errors.Is(err, chain.ErrTxAlreadyInMempool), errors.Is(err, chain.ErrTxAlreadyConfirmed):
-
+		case err == nil:
 			announced = append(announced, tx.TxHash())
 
 		case !errors.Is(err, chain.ErrTxNotRelayed) || i == len(toAnnounce)-1:
@@ -125,6 +120,39 @@ func (w *Wallet) RebroadcastTransaction(txHash chainhash.Hash) ([]chainhash.Hash
 	}
 
 	return announced, nil
+}
+
+// paymentsToRelay selects a pending payment and its ancestors, or all
+// payments for a rescan. The snapshot excludes unfinished pearld sends.
+func (w *Wallet) paymentsToRelay(id *chainhash.Hash) ([]*wire.MsgTx, error) {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	var txs []*wire.MsgTx
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		ns := tx.ReadBucket(wtxmgrNamespaceKey)
+		if id != nil {
+			if _, err := w.pendingTxDetails(ns, *id); err != nil {
+				return err
+			}
+		}
+		var err error
+		txs, err = w.TxStore.UnminedTxs(ns)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if id != nil {
+		txs = unminedAncestry(*id, txs)
+		for _, tx := range txs {
+			if w.submitting[tx.TxHash()] {
+				return nil, errSubmitting
+			}
+		}
+	} else {
+		txs = slices.DeleteFunc(txs, func(tx *wire.MsgTx) bool { return w.submitting[tx.TxHash()] })
+	}
+	return txs, nil
 }
 
 // unminedAncestry returns the transaction txHash preceded by every transaction in unmined that it spends from, directly

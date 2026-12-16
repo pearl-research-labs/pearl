@@ -6,7 +6,6 @@
 package wallet
 
 import (
-	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,7 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/davecgh/go-spew/spew"
 	"github.com/pearl-research-labs/pearl/node/blockchain"
 	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
@@ -91,6 +89,12 @@ type Wallet struct {
 	chainClientSyncMtx sync.Mutex
 
 	newAddrMtx sync.Mutex
+
+	// A newly created pearld payment reserves inputs immediately but can still
+	// fail before acceptance. Protect its first attempt from competing relay,
+	// removal and child spends. Never hold pendingMu across backend calls.
+	pendingMu  sync.Mutex
+	submitting map[chainhash.Hash]bool
 
 	lockedOutpoints    map[wire.OutPoint]struct{}
 	lockedOutpointsMtx sync.Mutex
@@ -2323,38 +2327,18 @@ func (w *Wallet) resendUnminedTxsAfterRescan() {
 		return
 	}
 
-	w.resendUnminedTxs()
-}
-
-// resendUnminedTxs iterates through all transactions that spend from wallet credits that are not known to have been
-// mined into a block, and attempts to send each to the chain server for relay.
-func (w *Wallet) resendUnminedTxs() {
-	var txs []*wire.MsgTx
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
-		var err error
-		txs, err = w.TxStore.UnminedTxs(txmgrNs)
-		return err
-	})
+	txs, err := w.paymentsToRelay(nil)
 	if err != nil {
 		log.Errorf("Unable to retrieve unconfirmed transactions to resend: %v", err)
 		return
 	}
 
-	chainClient, err := w.requireChainClient()
-	if err != nil {
-		log.Infof("Unable to rebroadcast unconfirmed transactions: %v", err)
-		return
-	}
-
+	// A resend cannot undo a previous publication. Only a chain event or
+	// explicit removal can free the inputs of an exposed transaction.
 	for _, tx := range txs {
-		txHash, err := w.publishTransaction(tx, chainClient)
-		if err != nil {
-			log.Debugf("Unable to rebroadcast transaction %v: %v", tx.TxHash(), err)
-			continue
+		if err := relayTransaction(chainClient, tx); err != nil {
+			log.Warnf("Retaining pending transaction %v after resend: %v", tx.TxHash(), err)
 		}
-
-		log.Debugf("Successfully rebroadcast unconfirmed transaction %v", txHash)
 	}
 }
 
@@ -2545,6 +2529,10 @@ func (w *Wallet) TotalReceivedForAddr(addr btcutil.Address, minConf int32) (btcu
 func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int32,
 	satPerKb btcutil.Amount) (*wire.MsgTx, error) {
 
+	if len(outputs) == 0 {
+		return nil, errors.New("at least one recipient is required")
+	}
+
 	// Ensure the outputs to be created adhere to the network's consensus rules.
 	for _, output := range outputs {
 		err := txrules.CheckOutput(output, txrules.DefaultRelayFeePerKb)
@@ -2571,221 +2559,157 @@ func (w *Wallet) SendOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 		}
 	}
 
-	// Record the transaction before the next creation can start, so that it does not select the same outputs. A
-	// wallet that was stopped while the transaction was created has no chain client, and records nothing.
+	// Reserve the selected inputs before another send can select them.
 	var ourAddrs []btcutil.Address
-	createdTx, err := w.createTx(outputs, account, minconf, satPerKb, func(tx *txauthor.AuthoredTx) error {
-		var err error
-		if chainClient, err = w.requireChainClient(); err != nil {
+	var firstAttempt bool
+	created, err := w.createTx(outputs, account, minconf, satPerKb, func(tx *txauthor.AuthoredTx) error {
+		if chainClient, err = w.requireConnectedChainClient(); err != nil {
 			return err
 		}
-		ourAddrs, err = w.recordTransaction(tx.Tx)
+		firstAttempt = chainClient.BackEnd() != "neutrino"
+		ourAddrs, err = w.recordTransaction(tx.Tx, firstAttempt)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	if err := w.watchTransaction(createdTx.Tx, ourAddrs, chainClient); err != nil {
-		// Nothing has been broadcast. Remove the recorded transaction rather than report a failed send and later
-		// rebroadcast its payment.
-		w.removeUnminedTx(createdTx.Tx)
+	if err := w.publishPayment(chainClient, created.Tx, ourAddrs, firstAttempt); err != nil {
 		return nil, err
 	}
-	txHash, err := w.publishTransaction(createdTx.Tx, chainClient)
-	if err != nil {
-		return nil, err
-	}
-
-	// Sanity check on the returned tx hash.
-	if *txHash != createdTx.Tx.TxHash() {
-		return nil, errors.New("tx hash mismatch")
-	}
-
-	return createdTx.Tx, nil
+	return created.Tx, nil
 }
 
-// PublishTransaction sends the transaction to the consensus RPC server so it can be propagated to other nodes and
-// eventually mined. Under SPV, peer rejection or silence leaves a relevant transaction pending and returns nil. Only
-// verified chain data establishes confirmation or conflict.
-//
-// This function is unstable and will be removed once syncing code is moved out of the wallet.
+// PublishTransaction records and relays a signed transaction supplied by a
+// caller. Its bytes may already have been broadcast elsewhere.
 func (w *Wallet) PublishTransaction(tx *wire.MsgTx) error {
-	// The caller already has the signed bytes and may have published them elsewhere. A no-peer response cannot
-	// prove they never escaped.
-	_, err := w.reliablyPublishTransaction(tx)
-	return err
+	client, err := w.requireConnectedChainClient()
+	if err != nil {
+		return err
+	}
+	addrs, err := w.recordTransaction(tx, false)
+	if err != nil {
+		return err
+	}
+	return w.publishPayment(client, tx, addrs, false)
 }
 
-// reliablyPublishTransaction records a transaction before publishing it.
-func (w *Wallet) reliablyPublishTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
-	chainClient, err := w.requireChainClient()
+// recordTransaction stores a local payment. Unlike a transaction received
+// from the backend, a local proposal cannot replace another pending spend.
+func (w *Wallet) recordTransaction(tx *wire.MsgTx, firstAttempt bool) ([]btcutil.Address, error) {
+	rec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
 	if err != nil {
 		return nil, err
 	}
-
-	ourAddrs, err := w.recordTransaction(tx)
-	if err != nil {
-		return nil, err
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	if w.submitting[rec.Hash] {
+		return nil, errSubmitting
 	}
-	if err := w.watchTransaction(tx, ourAddrs, chainClient); err != nil {
-		return nil, err
+	for _, in := range tx.TxIn {
+		if w.submitting[in.PreviousOutPoint.Hash] {
+			return nil, errSubmitting
+		}
 	}
-
-	// Use the same backend after committing, even if the wallet disconnects or replaces its client while this
-	// publication is in progress.
-	return w.publishTransaction(tx, chainClient)
-}
-
-// recordTransaction stores tx as an unmined transaction and returns the wallet's addresses among its outputs.
-func (w *Wallet) recordTransaction(tx *wire.MsgTx) ([]btcutil.Address, error) {
-	// Keep the signed transaction and its input reservations across restarts. SPV peer responses are relay
-	// observations, not authoritative wallet state.
-	txRec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
-	if err != nil {
-		return nil, err
-	}
-
-	// Along the way, we'll extract our relevant destination addresses from the transaction.
-	var ourAddrs []btcutil.Address
-	err = walletdb.Update(w.db, func(dbTx walletdb.ReadWriteTx) error {
-		addrmgrNs := dbTx.ReadWriteBucket(waddrmgrNamespaceKey)
-		for _, txOut := range tx.TxOut {
-			_, addrs, _, err := txscript.ExtractPkScriptAddrs(txOut.PkScript, w.chainParams)
+	var addrs []btcutil.Address
+	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
+		ns := dbtx.ReadBucket(wtxmgrNamespaceKey)
+		if err := w.TxStore.CheckLocalSpend(ns, rec); err != nil {
+			return err
+		}
+		addrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
+		for _, out := range tx.TxOut {
+			_, destinations, _, err := txscript.ExtractPkScriptAddrs(out.PkScript, w.chainParams)
 			if err != nil {
-				// Non-standard outputs can safely be skipped because they're not supported by the
-				// wallet.
-				log.Warnf("Non-standard pkScript=%x in tx=%v", txOut.PkScript, tx.TxHash())
-
 				continue
 			}
-			for _, addr := range addrs {
-				// Skip any addresses which are not relevant to us.
-				_, err := w.Manager.Address(addrmgrNs, addr)
+			for _, addr := range destinations {
+				_, err := w.Manager.Address(addrNs, addr)
 				if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
 					continue
 				}
 				if err != nil {
 					return err
 				}
-				ourAddrs = append(ourAddrs, addr)
+				addrs = append(addrs, addr)
 			}
 		}
-
-		return w.addRelevantTx(dbTx, txRec, nil)
+		return w.addRelevantTx(dbtx, rec, nil)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return ourAddrs, nil
+	if firstAttempt {
+		if w.submitting == nil {
+			w.submitting = make(map[chainhash.Hash]bool)
+		}
+		w.submitting[rec.Hash] = true
+	}
+	return addrs, nil
 }
 
-// watchTransaction asks the backend to notify the wallet of tx once it confirms on-chain. This is done outside of the
-// database transaction that records tx to prevent backend interaction within it. Under SPV a failure is only logged.
-func (w *Wallet) watchTransaction(tx *wire.MsgTx, ourAddrs []btcutil.Address, chainClient chain.Interface) error {
-	if err := chainClient.NotifyReceived(ourAddrs); err != nil {
-		if chainClient.BackEnd() != "neutrino" {
-			return err
-		}
-		// The record is committed. Keep returning the pending payment's txid even if registration fails, so
-		// callers do not create another payment.
-		log.Warnf("Unable to watch pending SPV transaction %v: %v", tx.TxHash(), err)
+// relayTransaction normalizes duplicate replies without touching the store.
+// Even an "already confirmed" response lacks the block needed to move the
+// transaction to mined history and preserve spends of its change.
+func relayTransaction(client chain.Interface, tx *wire.MsgTx) error {
+	_, err := client.SendRawTransaction(tx, false)
+	if duplicateReply(err) {
+		return nil
 	}
+	return err
+}
+
+func duplicateReply(err error) bool {
+	return errors.Is(err, chain.ErrTxAlreadyInMempool) || errors.Is(err, chain.ErrTxAlreadyConfirmed)
+}
+
+func (w *Wallet) publishPayment(client chain.Interface, tx *wire.MsgTx, addrs []btcutil.Address, firstAttempt bool) error {
+	id := tx.TxHash()
+	if firstAttempt {
+		defer func() {
+			w.pendingMu.Lock()
+			delete(w.submitting, id)
+			w.pendingMu.Unlock()
+		}()
+	}
+	if err := client.NotifyReceived(addrs); err != nil {
+		if firstAttempt {
+			return w.cancelSubmission(id, err)
+		}
+		log.Warnf("Unable to watch pending transaction %v: %v", id, err)
+	}
+	_, err := client.SendRawTransaction(tx, false)
+	if err == nil || (client.BackEnd() != "neutrino" && duplicateReply(err)) {
+		return nil
+	}
+	// Only a definite rejection of our first pearld attempt establishes
+	// failure. SPV relay results and lost replies leave the payment pending.
+	var nodeErr *btcjson.RPCError
+	if client.BackEnd() != "neutrino" && errors.As(err, &nodeErr) {
+		if firstAttempt {
+			return w.cancelSubmission(id, err)
+		}
+		return err
+	}
+	log.Warnf("Retaining pending transaction %v after broadcast: %q", id, err)
 	return nil
 }
 
-// removeUnminedTx removes tx, which has not been broadcast, from the unmined transactions of the store.
-func (w *Wallet) removeUnminedTx(tx *wire.MsgTx) {
-	err := walletdb.Update(w.db, func(dbTx walletdb.ReadWriteTx) error {
-		txmgrNs := dbTx.ReadWriteBucket(wtxmgrNamespaceKey)
-		txRec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
+// Report a failed send only after its reservation is gone. A concurrent
+// confirmation or a failed database update must not invite a second payment.
+func (w *Wallet) cancelSubmission(id chainhash.Hash, cause error) error {
+	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		ns := tx.ReadWriteBucket(wtxmgrNamespaceKey)
+		details, err := w.pendingTxDetails(ns, id)
 		if err != nil {
 			return err
 		}
-		return w.TxStore.RemoveUnminedTx(txmgrNs, txRec)
+		return w.TxStore.RemoveUnminedTx(ns, &details.TxRecord)
 	})
-	if err != nil {
-		log.Warnf("Unable to remove unpublished transaction %v: %v", tx.TxHash(), err)
+	if err != nil && !errors.Is(err, ErrNoTx) {
+		log.Warnf("Retaining transaction %v after %v: %v", id, cause, err)
+		return nil
 	}
-}
-
-// publishTransaction republishes an existing transaction. SPV relay results never remove stored payments; the pearld
-// backend keeps its existing RPC error handling.
-func (w *Wallet) publishTransaction(tx *wire.MsgTx, chainClient chain.Interface) (*chainhash.Hash, error) {
-	txid := tx.TxHash()
-	_, rpcErr := chainClient.SendRawTransaction(tx, false)
-	if rpcErr == nil {
-		return &txid, nil
-	}
-
-	if chainClient.BackEnd() == "neutrino" {
-		// Even unanimous rejects (including claims of confirmation) cannot establish that a signed transaction
-		// will never confirm. Preserve the payment and return its txid so callers do not retry by signing a
-		// different transaction. Users can rebroadcast or explicitly remove it using the existing
-		// pending-transaction controls.
-		log.Warnf("Retaining pending transaction %v after SPV broadcast result: %q", txid, rpcErr)
-		return &txid, nil
-	}
-
-	switch {
-	case errors.Is(rpcErr, chain.ErrTxAlreadyInMempool):
-		log.Infof("%v: tx already in mempool", txid)
-		return &txid, nil
-
-	case errors.Is(rpcErr, chain.ErrTxAlreadyConfirmed):
-		dbErr := walletdb.Update(w.db, func(dbTx walletdb.ReadWriteTx) error {
-			txmgrNs := dbTx.ReadWriteBucket(wtxmgrNamespaceKey)
-			txRec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
-			if err != nil {
-				return err
-			}
-			return w.TxStore.RemoveUnminedTx(txmgrNs, txRec)
-		})
-		if dbErr != nil {
-			log.Warnf("Unable to remove confirmed transaction %v from unconfirmed store: %v",
-				tx.TxHash(), dbErr)
-		}
-
-		log.Infof("%v: tx already confirmed", txid)
-
-		return &txid, nil
-
-	}
-
-	// Log the causing error, even if we know how to handle it.
-	log.Infof("%v: broadcast failed because of: %v", txid, rpcErr)
-
-	// If the transaction was rejected for whatever other reason, then we'll remove it from the transaction store,
-	// as otherwise, we'll attempt to continually re-broadcast it, and the UTXO state of the wallet won't be
-	// accurate.
-	dbErr := walletdb.Update(w.db, func(dbTx walletdb.ReadWriteTx) error {
-		txmgrNs := dbTx.ReadWriteBucket(wtxmgrNamespaceKey)
-		txRec, err := wtxmgr.NewTxRecordFromMsgTx(tx, time.Now())
-		if err != nil {
-			return err
-		}
-		return w.TxStore.RemoveUnminedTx(txmgrNs, txRec)
-	})
-	if dbErr != nil {
-		log.Warnf("Unable to remove invalid transaction %v: %v", tx.TxHash(), dbErr)
-	} else {
-		log.Infof("Removed invalid transaction: %v", tx.TxHash())
-
-		// The serialized transaction is for logging only, don't fail on the error.
-		var txRaw bytes.Buffer
-		_ = tx.Serialize(&txRaw)
-
-		// Optionally log the tx in debug when the size is manageable.
-		if txRaw.Len() < 1_000_000 {
-			log.Debugf("Removed invalid transaction: %v \n hex=%x", newLogClosure(func() string {
-				return spew.Sdump(tx)
-			}), txRaw.Bytes())
-		} else {
-			log.Debug("Removed invalid transaction due to size too large")
-		}
-	}
-
-	return nil, rpcErr
+	return cause
 }
 
 // ChainParams returns the network parameters for the blockchain the wallet

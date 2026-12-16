@@ -500,9 +500,7 @@ func TestFullNodeSendRejection(t *testing.T) {
 	assert.True(t, hasOutPoint(unspent, funding))
 }
 
-// TestFullNodePublishOutcomes pins what a send does with each kind of pearld answer, as the pearld backend returns
-// it: a duplicate in the mempool succeeds and stays pending, a duplicate in the chain succeeds and leaves the unmined
-// store, and any other rejection fails with pearld's message and leaves the unmined store.
+// Duplicate replies are not proof of mining. Keep inputs reserved until sync.
 func TestFullNodePublishOutcomes(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -511,7 +509,7 @@ func TestFullNodePublishOutcomes(t *testing.T) {
 		wantPending bool
 	}{
 		{name: "in mempool", reply: pearldInMempool, wantPending: true},
-		{name: "already confirmed", reply: pearldConfirmed},
+		{name: "already confirmed", reply: pearldConfirmed, wantPending: true},
 		{
 			// The wallet used to read this assertion as already confirmed: it removed the record the same way but
 			// reported success. It is now an ordinary rejection.
@@ -703,7 +701,10 @@ func TestNotificationRegistrationFailure(t *testing.T) {
 	notifyErr := errors.New("registration failed")
 	w.chainClient = &scriptedChainClient{
 		backEnd: "pearld",
-		notify:  func([]btcutil.Address) error { return notifyErr },
+		notify: func([]btcutil.Address) error {
+			w.resendUnminedTxsAfterRescan()
+			return notifyErr
+		},
 		send: func(*wire.MsgTx) error {
 			t.Error("a failed registration must not reach broadcast")
 			return nil
