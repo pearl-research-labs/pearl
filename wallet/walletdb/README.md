@@ -19,10 +19,8 @@ management, voting pools, and colored coin metadata in their own namespace
 without having to worry about conflicts with other packages even though they are
 sharing the same database that is managed by the wallet.
 
-A suite of tests is provided to ensure proper functionality.  See
-`test_coverage.txt` for the gocov coverage report.  Alternatively, if you are
-running a POSIX OS, you can run the `cov_report.sh` script for a real-time
-report.  Package walletdb is licensed under the copyfree ISC license.
+A suite of tests is provided to ensure proper functionality.  Package walletdb
+is licensed under the copyfree ISC license.
 
 This interfaces provided by this package were heavily inspired by the excellent
 boltdb project at https://github.com/boltdb/bolt by Ben B. Johnson.

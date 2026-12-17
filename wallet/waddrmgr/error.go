@@ -32,7 +32,7 @@ var (
 
 	// errWatchingOnly is the common error description used for the
 	// ErrWatchingOnly error code.
-	errWatchingOnly = "address manager is watching-only"
+	errWatchingOnly = "watching-only wallets are not supported"
 )
 
 // ErrorCode identifies a kind of error.
@@ -63,10 +63,6 @@ const (
 	// error.
 	ErrCrypto
 
-	// ErrInvalidKeyType indicates an error where an invalid crypto
-	// key type has been selected.
-	ErrInvalidKeyType
-
 	// ErrNoExist indicates that the specified database does not exist.
 	ErrNoExist
 
@@ -86,9 +82,7 @@ const (
 	// manager to be unlocked, was requested on a locked account manager.
 	ErrLocked
 
-	// ErrWatchingOnly indicates that an operation, which requires the
-	// account manager to have access to private data, was requested on
-	// a watching-only account manager.
+	// ErrWatchingOnly indicates that the database holds a watching-only address manager, which cannot be loaded.
 	ErrWatchingOnly
 
 	// ErrInvalidAccount indicates that the requested account is not valid.
@@ -102,9 +96,6 @@ const (
 	// the account manager.
 	ErrAccountNotFound
 
-	// ErrDuplicateAddress indicates an address already exists.
-	ErrDuplicateAddress
-
 	// ErrDuplicateAccount indicates an account already exists.
 	ErrDuplicateAccount
 
@@ -115,14 +106,6 @@ const (
 	// ErrWrongPassphrase indicates that the specified passphrase is incorrect.
 	// This could be for either public or private master keys.
 	ErrWrongPassphrase
-
-	// ErrWrongNet indicates that the private key to be imported is not for the
-	// the same network the account manager is configured for.
-	ErrWrongNet
-
-	// ErrCallBackBreak is used to break from a callback function passed
-	// down to the manager.
-	ErrCallBackBreak
 
 	// ErrEmptyPassphrase indicates that the private passphrase was refused
 	// due to being empty.
@@ -140,36 +123,37 @@ const (
 	// a block that we do not know of.
 	ErrBlockNotFound
 
-	// ErrAccountNotCached is returned when we attempt to perform an
-	// operation that relies on an account begin cached but it isn't.
-	ErrAccountNotCached
+	// ErrUnsupportedAccountType indicates that the database holds an account of a type this address manager
+	// does not support.
+	ErrUnsupportedAccountType
+
+	// ErrUnsupportedAddressType indicates that the database holds an address of a type this address manager
+	// does not support.
+	ErrUnsupportedAddressType
 )
 
 // Map of ErrorCode values back to their constant names for pretty printing.
 var errorCodeStrings = map[ErrorCode]string{
-	ErrDatabase:          "ErrDatabase",
-	ErrUpgrade:           "ErrUpgrade",
-	ErrKeyChain:          "ErrKeyChain",
-	ErrCrypto:            "ErrCrypto",
-	ErrInvalidKeyType:    "ErrInvalidKeyType",
-	ErrNoExist:           "ErrNoExist",
-	ErrAlreadyExists:     "ErrAlreadyExists",
-	ErrCoinTypeTooHigh:   "ErrCoinTypeTooHigh",
-	ErrAccountNumTooHigh: "ErrAccountNumTooHigh",
-	ErrLocked:            "ErrLocked",
-	ErrWatchingOnly:      "ErrWatchingOnly",
-	ErrInvalidAccount:    "ErrInvalidAccount",
-	ErrAddressNotFound:   "ErrAddressNotFound",
-	ErrAccountNotFound:   "ErrAccountNotFound",
-	ErrDuplicateAddress:  "ErrDuplicateAddress",
-	ErrDuplicateAccount:  "ErrDuplicateAccount",
-	ErrTooManyAddresses:  "ErrTooManyAddresses",
-	ErrWrongPassphrase:   "ErrWrongPassphrase",
-	ErrWrongNet:          "ErrWrongNet",
-	ErrCallBackBreak:     "ErrCallBackBreak",
-	ErrEmptyPassphrase:   "ErrEmptyPassphrase",
-	ErrScopeNotFound:     "ErrScopeNotFound",
-	ErrAccountNotCached:  "ErrAccountNotCached",
+	ErrDatabase:               "ErrDatabase",
+	ErrUpgrade:                "ErrUpgrade",
+	ErrKeyChain:               "ErrKeyChain",
+	ErrCrypto:                 "ErrCrypto",
+	ErrNoExist:                "ErrNoExist",
+	ErrAlreadyExists:          "ErrAlreadyExists",
+	ErrCoinTypeTooHigh:        "ErrCoinTypeTooHigh",
+	ErrAccountNumTooHigh:      "ErrAccountNumTooHigh",
+	ErrLocked:                 "ErrLocked",
+	ErrWatchingOnly:           "ErrWatchingOnly",
+	ErrInvalidAccount:         "ErrInvalidAccount",
+	ErrAddressNotFound:        "ErrAddressNotFound",
+	ErrAccountNotFound:        "ErrAccountNotFound",
+	ErrDuplicateAccount:       "ErrDuplicateAccount",
+	ErrTooManyAddresses:       "ErrTooManyAddresses",
+	ErrWrongPassphrase:        "ErrWrongPassphrase",
+	ErrEmptyPassphrase:        "ErrEmptyPassphrase",
+	ErrScopeNotFound:          "ErrScopeNotFound",
+	ErrUnsupportedAccountType: "ErrUnsupportedAccountType",
+	ErrUnsupportedAddressType: "ErrUnsupportedAddressType",
 }
 
 // String returns the ErrorCode as a human-readable name.
@@ -216,10 +200,6 @@ func (e ManagerError) Unwrap() error {
 func managerError(c ErrorCode, desc string, err error) ManagerError {
 	return ManagerError{ErrorCode: c, Description: desc, Err: err}
 }
-
-// Break is a global err used to signal a break from the callback
-// function by returning an error with the code ErrCallBackBreak
-var Break = managerError(ErrCallBackBreak, "callback break", nil)
 
 // IsError returns whether the error is a ManagerError with a matching error
 // code.

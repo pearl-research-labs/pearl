@@ -217,7 +217,6 @@ var rpcAskWallet = map[string]struct{}{
 	"getaddressesbyaccount":  {},
 	"getbalance":             {},
 	"getnewaddress":          {},
-	"getrawchangeaddress":    {},
 	"getreceivedbyaccount":   {},
 	"getreceivedbyaddress":   {},
 	"gettransaction":         {},

@@ -30,19 +30,6 @@ func TestBtcWalletExtCmds(t *testing.T) {
 		unmarshalled interface{}
 	}{
 		{
-			name: "createnewaccount",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("createnewaccount", "acct")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewCreateNewAccountCmd("acct")
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"createnewaccount","params":["acct"],"id":1}`,
-			unmarshalled: &btcjson.CreateNewAccountCmd{
-				Account: "acct",
-			},
-		},
-		{
 			name: "dumpwallet",
 			newCmd: func() (interface{}, error) {
 				return btcjson.NewCmd("dumpwallet", "filename")
@@ -123,20 +110,6 @@ func TestBtcWalletExtCmds(t *testing.T) {
 			marshalled: `{"jsonrpc":"1.0","method":"importwallet","params":["filename"],"id":1}`,
 			unmarshalled: &btcjson.ImportWalletCmd{
 				Filename: "filename",
-			},
-		},
-		{
-			name: "renameaccount",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("renameaccount", "oldacct", "newacct")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewRenameAccountCmd("oldacct", "newacct")
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"renameaccount","params":["oldacct","newacct"],"id":1}`,
-			unmarshalled: &btcjson.RenameAccountCmd{
-				OldAccount: "oldacct",
-				NewAccount: "newacct",
 			},
 		},
 	}

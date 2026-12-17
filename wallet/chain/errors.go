@@ -5,20 +5,9 @@ import (
 	"strings"
 )
 
-var (
-	// ErrBackendVersion is returned when the connected backend does not
-	// support a required RPC.
-	ErrBackendVersion = errors.New("backend version too low")
-
-	// ErrInvalidParam is returned when the caller provides an invalid
-	// parameter to an RPC method.
-	ErrInvalidParam = errors.New("invalid param")
-
-	// ErrUndefined is used when an error returned is not recognized. We
-	// should gradually increase our error types to avoid returning this
-	// error.
-	ErrUndefined = errors.New("undefined")
-)
+// ErrUndefined is used when an error returned is not recognized. We should gradually increase our error types to
+// avoid returning this error.
+var ErrUndefined = errors.New("undefined")
 
 // RPCErr represents an error returned by a compatible fork's RPC server.
 type RPCErr uint32
@@ -341,13 +330,6 @@ func (r RPCErr) Error() string {
 	}
 
 	return "unknown error"
-}
-
-// Compat28ErrMap contains error messages from compatible forks (Bitcoin Core-based,
-// v28.0+) that differ from earlier versions in `testmempoolaccept` responses.
-var Compat28ErrMap = map[string]error{
-	// https://github.com/bitcoin/bitcoin/pull/30212
-	"transaction outputs already in utxo set": ErrTxAlreadyConfirmed,
 }
 
 // PearldErrMap takes the errors returned from pearld's `testmempoolaccept` and

@@ -1,6 +1,6 @@
 # Oyster
 
-[![Build Status](https://github.com/pearl-research-labs/pearl/workflows/Build%20and%20Test/badge.svg)](https://github.com/pearl-research-labs/pearl/actions)
+[![Blockchain / Build and Test](https://github.com/pearl-research-labs/pearl/actions/workflows/blockchain_ci.yml/badge.svg)](https://github.com/pearl-research-labs/pearl/actions/workflows/blockchain_ci.yml)
 [![ISC License](https://img.shields.io/badge/license-ISC-blue.svg)](http://copyfree.org)
 
 Oyster is the Pearl wallet daemon. It handles wallet functionality for a single
@@ -10,14 +10,20 @@ clients.
 Public and private keys are derived using the hierarchical deterministic format
 described by [BIP0032](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki).
 Unencrypted private keys are not supported and are never written to disk. Oyster
-uses the `m/44'/<coin type>'/<account>'/<branch>/<address index>` HD path for
+uses the `m/86'/<coin type>'/<account>'/<branch>/<address index>` HD path for
 all derived addresses, as described by
-[BIP0044](https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki).
+[BIP0086](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki). Every
+address is a pay-to-taproot (P2TR) address.
 
-Due to the sensitive nature of public data in a BIP0032 wallet, Oyster provides
-the option of encrypting not just private keys, but public data as well. This is
-intended to thwart privacy risks where a wallet file is compromised without
-exposing all current and future addresses (public keys) managed by the wallet.
+Public data of the address manager, such as extended public keys, is encrypted
+in the wallet database as well, with a key protected by a separate public
+passphrase. By default that passphrase is a well-known constant, which protects
+nothing. A wallet created with its own public passphrase (`--create` offers to
+set one, and `--walletpass` supplies it on later starts) does not reveal its
+extended public keys, and with them its future addresses, to someone who obtains
+the wallet file. The public passphrase cannot be changed after the wallet is
+created. Transaction history is stored unencrypted, so addresses that have
+already received funds are visible either way.
 
 Oyster connects to a pearld instance for blockchain queries and notifications
 over websockets. An SPV mode is also available via the
