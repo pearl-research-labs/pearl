@@ -245,24 +245,6 @@ func NewGetNewAddressCmd(account, addrType *string) *GetNewAddressCmd {
 	}
 }
 
-// GetRawChangeAddressCmd defines the getrawchangeaddress JSON-RPC command.
-type GetRawChangeAddressCmd struct {
-	Account     *string
-	AddressType *string
-}
-
-// NewGetRawChangeAddressCmd returns a new instance which can be used to issue a
-// getrawchangeaddress JSON-RPC command.
-//
-// The parameters which are pointers indicate they are optional.  Passing nil
-// for optional parameters will use the default value.
-func NewGetRawChangeAddressCmd(account, addrType *string) *GetRawChangeAddressCmd {
-	return &GetRawChangeAddressCmd{
-		Account:     account,
-		AddressType: addrType,
-	}
-}
-
 // GetReceivedByAccountCmd defines the getreceivedbyaccount JSON-RPC command.
 type GetReceivedByAccountCmd struct {
 	Account string
@@ -1136,7 +1118,6 @@ func init() {
 	MustRegisterCmd("getbalance", (*GetBalanceCmd)(nil), flags)
 	MustRegisterCmd("getbalances", (*GetBalancesCmd)(nil), flags)
 	MustRegisterCmd("getnewaddress", (*GetNewAddressCmd)(nil), flags)
-	MustRegisterCmd("getrawchangeaddress", (*GetRawChangeAddressCmd)(nil), flags)
 	MustRegisterCmd("getreceivedbyaccount", (*GetReceivedByAccountCmd)(nil), flags)
 	MustRegisterCmd("getreceivedbyaddress", (*GetReceivedByAddressCmd)(nil), flags)
 	MustRegisterCmd("gettransaction", (*GetTransactionCmd)(nil), flags)

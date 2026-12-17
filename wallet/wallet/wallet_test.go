@@ -345,7 +345,7 @@ func TestListTransactions(t *testing.T) {
 		receives = append(receives, fundWallet(t, w, 100_000+int64(i)).Hash.String())
 	}
 
-	changeAddr, err := w.NewChangeAddress(0, waddrmgr.KeyScopeBIP0086)
+	changeAddr, err := testChangeAddress(w, 0)
 	require.NoError(t, err)
 	changeScript, err := txscript.PayToAddrScript(changeAddr)
 	require.NoError(t, err)
@@ -437,4 +437,15 @@ func TestStopLocksWallet(t *testing.T) {
 		w.WaitForShutdown()
 	})
 	require.True(t, w.Locked())
+}
+
+// testChangeAddress derives an internal address without making a payment.
+func testChangeAddress(w *Wallet, account uint32) (btcutil.Address, error) {
+	var addr btcutil.Address
+	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		var err error
+		addr, err = w.newChangeAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), account, waddrmgr.KeyScopeBIP0086)
+		return err
+	})
+	return addr, err
 }

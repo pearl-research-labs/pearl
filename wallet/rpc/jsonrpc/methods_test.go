@@ -7,9 +7,11 @@ import (
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
+	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/stretchr/testify/assert"
@@ -143,6 +145,9 @@ func TestLazyApplyHandlerUnhandledMethod(t *testing.T) {
 		{name: "encryptwallet", method: "encryptwallet", walletOnly: true},
 		{name: "getwalletinfo", method: "getwalletinfo", walletOnly: true},
 		{name: "importwallet", method: "importwallet", walletOnly: true},
+		{name: "createnewaccount", method: "createnewaccount", walletOnly: true},
+		{name: "renameaccount", method: "renameaccount", walletOnly: true},
+		{name: "getrawchangeaddress", method: "getrawchangeaddress", walletOnly: true},
 		{name: "keypoolrefill", method: "keypoolrefill", walletOnly: true},
 		{name: "listaddressgroupings", method: "listaddressgroupings", walletOnly: true},
 		{name: "move", method: "move", walletOnly: true},
@@ -175,4 +180,9 @@ func TestLazyApplyHandlerUnhandledMethod(t *testing.T) {
 			})
 		}
 	}
+}
+
+func createTaprootAddress(pubKey *btcec.PublicKey, params *chaincfg.Params) (*btcutil.AddressTaproot, error) {
+	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
+	return btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), params)
 }

@@ -83,14 +83,16 @@ Parameter and result details come from `help` with the method name.
 
 ### Addresses and accounts
 
-- `createnewaccount`
+Oyster no longer creates or renames accounts. Existing accounts still work.
+`createnewaccount`, `renameaccount` and `getrawchangeaddress` return
+`Method not found` (-32601). Use `getnewaddress` to receive funds. Oyster
+allocates change internally.
+
 - `dumpprivkey`
 - `getaccount`
 - `getaccountaddress`
 - `getaddressesbyaccount`
 - `getnewaddress`
-- `getrawchangeaddress`
-- `renameaccount`
 - `validateaddress`
 
 ### Balances and history
@@ -148,7 +150,6 @@ These are not part of the Bitcoin Core wallet API. They are stable under the
 policy below.
 
 - `chainsynced`
-- `createnewaccount`
 - `getbestblock`
 - `getsyncprogress`
 - `getunconfirmedbalance`
@@ -156,7 +157,6 @@ policy below.
 - `listalltransactions`
 - `rebroadcasttransaction`
 - `removetransaction`
-- `renameaccount`
 - `walletislocked`
 
 ### Process

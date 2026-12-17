@@ -73,12 +73,6 @@ var helpDescsEnUS = map[string]string{
 	"getnewaddress-addresstype": "The wallet always returns an address of its own address type. \"bech32\" is the only accepted value",
 	"getnewaddress--result0":    "The payment address",
 
-	// GetRawChangeAddressCmd help.
-	"getrawchangeaddress--synopsis":   "Generates and returns a new internal payment address for use as a change address in raw transactions.",
-	"getrawchangeaddress-account":     "Account name the new internal address will belong to (default=\"default\")",
-	"getrawchangeaddress-addresstype": "The wallet always returns an address of its own address type. \"bech32\" is the only accepted value",
-	"getrawchangeaddress--result0":    "The internal payment address",
-
 	// GetReceivedByAccountCmd help.
 	"getreceivedbyaccount--synopsis": "DEPRECATED -- Returns the total amount received by addresses of some account, including spent outputs.",
 	"getreceivedbyaccount-account":   "Account name to query total received amount for",
@@ -319,11 +313,6 @@ var helpDescsEnUS = map[string]string{
 	"walletpassphrasechange-oldpassphrase": "The old wallet passphrase",
 	"walletpassphrasechange-newpassphrase": "The new wallet passphrase",
 
-	// CreateNewAccountCmd help.
-	"createnewaccount--synopsis": "Creates a new account.\n" +
-		"The wallet must be unlocked for this request to succeed.",
-	"createnewaccount-account": "Name of the new account",
-
 	// GetBestBlockCmd help.
 	"getbestblock--synopsis": "Returns the hash and height of the newest block in the best chain that wallet has finished syncing with.",
 
@@ -344,11 +333,6 @@ var helpDescsEnUS = map[string]string{
 	// ListAllTransactionsCmd help.
 	"listalltransactions--synopsis": "Returns a JSON array of objects in the same format as 'listtransactions' without limiting the number of returned objects.",
 	"listalltransactions-account":   "Unused (must be unset or \"*\")",
-
-	// RenameAccountCmd help.
-	"renameaccount--synopsis":  "Renames an account.",
-	"renameaccount-oldaccount": "The old account name to rename",
-	"renameaccount-newaccount": "The new name for the account",
 
 	// WalletIsLockedCmd help.
 	"walletislocked--synopsis": "Returns whether or not the wallet is locked.",

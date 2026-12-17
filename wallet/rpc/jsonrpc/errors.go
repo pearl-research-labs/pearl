@@ -76,9 +76,4 @@ var (
 		Code:    btcjson.ErrRPCNoTxInfo,
 		Message: "No information for transaction",
 	}
-
-	ErrReservedAccountName = btcjson.RPCError{
-		Code:    btcjson.ErrRPCInvalidParameter,
-		Message: "Account name is reserved by RPC server",
-	}
 )
