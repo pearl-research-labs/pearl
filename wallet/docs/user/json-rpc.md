@@ -87,11 +87,11 @@ Whole-wallet change goes to account zero.
 Legacy sends cannot approve pending ancestors. With `sendmany` and `"*"`,
 Oyster considers only confirmed coins, even at `minconf=0`.
 
-Oyster no longer creates or renames accounts. `createnewaccount`,
-`renameaccount`, `getaccount` and `getaccountaddress` return
-`Method not found` (-32601). A new wallet has one account, `default`.
-Existing accounts keep working: Oyster lists them under their current
-names, shows their balances and addresses, and receives and pays from them.
+Oyster allocates change internally. `getrawchangeaddress`, `createnewaccount`,
+`renameaccount`, `getaccount` and `getaccountaddress` return `Method not found`
+(-32601). A new wallet has one account, `default`. Oyster lists existing
+accounts under their current names, shows their balances and addresses,
+and continues to receive and pay from them.
 `getnewaddress` returns a fresh address on every call, and
 `validateaddress` reports the account of a wallet address. To keep funds
 apart, use separate wallets.
@@ -99,7 +99,6 @@ apart, use separate wallets.
 - `dumpprivkey`
 - `getaddressesbyaccount`
 - `getnewaddress`
-- `getrawchangeaddress`
 - `validateaddress`
 
 ### Balances and history
@@ -129,9 +128,15 @@ counterparts. Zero values and unknown fees are omitted.
 `details` follows the same per-output rules as `listtransactions`. The wallet
 omits individual change outputs and reports the fee only on the first send
 row. An internal transfer with only change outputs has one zero-amount send
-row with its fee, so the pending transaction remains manageable. `listtransactions` counts transactions for `count` and `from`,
-even if one transaction has several rows. `listaddresstransactions` matches
-the complete output script, including the witness version.
+row with its fee, so the pending transaction remains manageable.
+`listtransactions` counts transactions for `count` and `from`, even if one
+transaction has several rows.
+
+`listaddresstransactions` matches the complete output script, including the
+witness version. Each transaction that credits a requested address contributes
+all its usual history rows once, even when several credits match. Confirmed
+transactions appear oldest first, followed by pending transactions. An empty
+address list returns no rows.
 
 Use `lastblock` from `listsinceblock` as the next request's block hash. It
 comes from the same chain view as the results. After a reorganization, retry
@@ -266,7 +271,7 @@ Keys imported with earlier releases are not supported. The wallet ignores
 them: it has no `imported` account, does not watch their addresses, and does
 not count or spend coins on them. Earlier payments to them stay in the
 transaction history. The keys stay in `wallet.db`. To get such a key, run
-oyster v1.6.0 on a copy of the wallet directory, unlock the wallet with
+oyster v1.6.3 on a copy of the wallet directory, unlock the wallet with
 `walletpassphrase`, and use `dumpprivkey`.
 
 ### Chain

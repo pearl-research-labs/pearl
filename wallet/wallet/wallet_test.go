@@ -244,7 +244,7 @@ func TestListTransactions(t *testing.T) {
 		receives = append(receives, fundWallet(t, w, 100_000+int64(i)).Hash.String())
 	}
 
-	changeAddr, err := w.NewChangeAddress(0)
+	changeAddr, err := testChangeAddress(w, 0)
 	require.NoError(t, err)
 	changeScript, err := txscript.PayToAddrScript(changeAddr)
 	require.NoError(t, err)
@@ -336,4 +336,15 @@ func listedTxids(entries []btcjson.ListTransactionsResult) []string {
 		txids = append(txids, entry.TxID)
 	}
 	return slices.Compact(txids)
+}
+
+// testChangeAddress derives an internal address without making a payment.
+func testChangeAddress(w *Wallet, account uint32) (btcutil.Address, error) {
+	var addr btcutil.Address
+	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		var err error
+		addr, err = w.newChangeAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), account)
+		return err
+	})
+	return addr, err
 }

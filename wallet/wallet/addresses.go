@@ -6,7 +6,6 @@
 package wallet
 
 import (
-	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
@@ -53,20 +52,6 @@ func (w *Wallet) taprootAddress(addr btcutil.Address) (waddrmgr.ManagedTaprootAd
 		}
 	}
 	return tr, nil
-}
-
-// TaprootKey returns a fresh internal private key and the script commitment
-// needed to sign for this output. Plain BIP86 outputs have no script root.
-func (w *Wallet) TaprootKey(a btcutil.Address) (*btcec.PrivateKey, []byte, error) {
-	addr, err := w.taprootAddress(a)
-	if err != nil {
-		return nil, nil, err
-	}
-	key, err := addr.PrivKey()
-	if err != nil {
-		return nil, nil, err
-	}
-	return key, addr.TapscriptRoot(), nil
 }
 
 // AddressInfo returns detailed information regarding a wallet address.
@@ -189,36 +174,6 @@ func (w *Wallet) newAddress(addrmgrNs walletdb.ReadWriteBucket, account uint32) 
 	}
 
 	return addrs[0].Address(), nil
-}
-
-// NewChangeAddress returns a new change address for a wallet.
-func (w *Wallet) NewChangeAddress(account uint32) (btcutil.Address, error) {
-	chainClient, err := w.requireChainClient()
-	if err != nil {
-		return nil, err
-	}
-
-	w.newAddrMtx.Lock()
-	defer w.newAddrMtx.Unlock()
-
-	var addr btcutil.Address
-	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		var err error
-		addr, err = w.newChangeAddress(addrmgrNs, account)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Register the new change address with the live P2P watch set.
-	err = chainClient.NotifyReceived([]btcutil.Address{addr})
-	if err != nil {
-		return nil, err
-	}
-
-	return addr, nil
 }
 
 // newChangeAddress returns a new change address for the wallet.

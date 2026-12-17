@@ -128,7 +128,7 @@ func (r FutureListAddressTransactionsResult) Receive() ([]btcjson.ListTransactio
 //
 // See ListAddressTransactions for the blocking version and more details.
 //
-// NOTE: This is a pearld extension.
+// NOTE: This is an Oyster extension.
 func (c *Client) ListAddressTransactionsAsync(addresses []btcutil.Address, account string) FutureListAddressTransactionsResult {
 	// Convert addresses to strings.
 	addrs := make([]string, 0, len(addresses))
@@ -139,8 +139,8 @@ func (c *Client) ListAddressTransactionsAsync(addresses []btcutil.Address, accou
 	return c.SendCmd(cmd)
 }
 
-// ListAddressTransactions returns information about all transactions associated
-// with the provided addresses.
+// ListAddressTransactions returns all history rows for transactions that
+// credit any of the addresses, oldest first. Pass "*" for account.
 //
 // NOTE: This is an Oyster extension.
 func (c *Client) ListAddressTransactions(addresses []btcutil.Address, account string) ([]btcjson.ListTransactionsResult, error) {

@@ -9,7 +9,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
-	"iter"
+	"math"
 	"slices"
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
@@ -456,57 +456,21 @@ func (w *Wallet) TransactionDetails(hash *chainhash.Hash, dependencies bool) (*b
 // transaction can list several (a payment to several addresses lists one send for each), so callers paging through
 // history must advance from by transactions, not entries.
 func (w *Wallet) ListTransactions(from, count int) ([]btcjson.ListTransactionsResult, error) {
-	entries := []btcjson.ListTransactionsResult{}
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		syncHeight, err := storedSyncHeight(tx)
-		if err != nil {
-			return err
-		}
-		skipped, listed := 0, 0
-		for details, err := range w.newestFirst(tx.ReadBucket(wtxmgrNamespaceKey)) {
-			if err != nil {
-				return err
-			}
-			if listed >= count {
-				break
-			}
-			txEntries := transactionEntries(tx, details, w.Manager, syncHeight, w.chainParams)
-			if len(txEntries) == 0 {
-				continue
-			}
-			if skipped < from {
-				skipped++
-				continue
-			}
-			listed++
-			entries = append(entries, txEntries...)
-		}
-		return nil
-	})
-	return entries, err
+	return w.listTransactions(historyQuery{skip: from, count: count})
 }
 
-// ListAddressTransactions returns a slice of objects with details about recorded transactions that pay any address in
-// a set of output scripts, oldest first. This is intended to be used for listaddresstransactions RPC replies.
+// ListAllTransactions returns the same rows as ListTransactions, newest first.
+func (w *Wallet) ListAllTransactions() ([]btcjson.ListTransactionsResult, error) {
+	return w.ListTransactions(0, math.MaxInt)
+}
+
+// ListAddressTransactions returns all rows of each transaction that credits
+// a requested output script, oldest first. Multiple matching credits select it once.
 func (w *Wallet) ListAddressTransactions(scripts map[string]struct{}) ([]btcjson.ListTransactionsResult, error) {
-	entries := []btcjson.ListTransactionsResult{}
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
-		syncHeight, err := storedSyncHeight(tx)
-		if err != nil {
-			return err
-		}
-		return w.TxStore.RangeTransactions(txmgrNs, 0, -1, func(details []wtxmgr.TxDetails) (bool, error) {
-			for i := range details {
-				if !paysAnyOf(&details[i], scripts) {
-					continue
-				}
-				entries = append(entries, transactionEntries(tx, &details[i], w.Manager, syncHeight, w.chainParams)...)
-			}
-			return false, nil
-		})
-	})
-	return entries, err
+	if len(scripts) == 0 {
+		return []btcjson.ListTransactionsResult{}, nil
+	}
+	return w.listTransactions(historyQuery{count: math.MaxInt, oldestFirst: true, scripts: scripts})
 }
 
 func paysAnyOf(details *wtxmgr.TxDetails, scripts map[string]struct{}) bool {
@@ -516,42 +480,58 @@ func paysAnyOf(details *wtxmgr.TxDetails, scripts map[string]struct{}) bool {
 	})
 }
 
-// ListAllTransactions returns the listtransactions entries of every wallet transaction, newest first. This is
-// intended to be used for listalltransactions RPC replies.
-func (w *Wallet) ListAllTransactions() ([]btcjson.ListTransactionsResult, error) {
-	entries := []btcjson.ListTransactionsResult{}
+type historyQuery struct {
+	skip, count int
+	oldestFirst bool
+	scripts     map[string]struct{}
+}
+
+// Match credits and format rows at the same committed height. Pagination
+// counts only transactions that contribute at least one row.
+func (w *Wallet) listTransactions(q historyQuery) ([]btcjson.ListTransactionsResult, error) {
+	rows := []btcjson.ListTransactionsResult{}
+	if q.count <= 0 {
+		return rows, nil
+	}
+	begin, end := int32(-1), int32(0)
+	if q.oldestFirst {
+		begin, end = end, begin
+	}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		syncHeight, err := storedSyncHeight(tx)
+		height, err := storedSyncHeight(tx)
 		if err != nil {
 			return err
 		}
-		for details, err := range w.newestFirst(tx.ReadBucket(wtxmgrNamespaceKey)) {
-			if err != nil {
-				return err
-			}
-			entries = append(entries, transactionEntries(tx, details, w.Manager, syncHeight, w.chainParams)...)
-		}
-		return nil
-	})
-	return entries, err
-}
-
-// newestFirst yields the wallet's transactions newest first: unmined ones in no particular order, then mined ones
-// from the tip down, the last one recorded in each block first.
-func (w *Wallet) newestFirst(txmgrNs walletdb.ReadBucket) iter.Seq2[*wtxmgr.TxDetails, error] {
-	return func(yield func(*wtxmgr.TxDetails, error) bool) {
-		err := w.TxStore.RangeTransactions(txmgrNs, -1, 0, func(details []wtxmgr.TxDetails) (bool, error) {
-			for i := range slices.Backward(details) {
-				if !yield(&details[i], nil) {
+		ns := tx.ReadBucket(wtxmgrNamespaceKey)
+		return w.TxStore.RangeTransactions(ns, begin, end, func(batch []wtxmgr.TxDetails) (bool, error) {
+			// The store reverses block order only. Reverse the transactions
+			// within each block as well for newest-first listings.
+			for i := range batch {
+				if !q.oldestFirst {
+					i = len(batch) - 1 - i
+				}
+				txd := &batch[i]
+				if q.scripts != nil && !paysAnyOf(txd, q.scripts) {
+					continue
+				}
+				entries := transactionEntries(tx, txd, w.Manager, height, w.chainParams)
+				if len(entries) == 0 {
+					continue
+				}
+				if q.skip > 0 {
+					q.skip--
+					continue
+				}
+				rows = append(rows, entries...)
+				q.count--
+				if q.count == 0 {
 					return true, nil
 				}
 			}
 			return false, nil
 		})
-		if err != nil {
-			yield(nil, err)
-		}
-	}
+	})
+	return rows, err
 }
 
 // TotalReceivedForAddr iterates through a wallet's transaction history, returning the total amount received for a

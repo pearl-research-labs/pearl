@@ -98,7 +98,6 @@ func TestV115AccountRequests(t *testing.T) {
 			},
 			{method: "getaddressesbyaccount", params: []any{"nosuch"}, wantErr: notFound},
 			{method: "getnewaddress", params: []any{"nosuch"}, wantErr: notFound},
-			{method: "getrawchangeaddress", params: []any{"nosuch"}, wantErr: notFound},
 			{
 				method: "validateaddress",
 				params: []any{secondAddr},

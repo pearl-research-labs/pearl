@@ -72,11 +72,13 @@ directly for node methods such as `getrawmempool`, `estimatefee` and
 `sendrawtransaction`. Oyster returns method not found for them.
 Oyster also removed the wallet methods `sendtoaddress` and `sendfrom`. Use
 `sendpayment` for one recipient, or `sendmany` with one entry.
-`createnewaccount`, `renameaccount`, `getaccount` and `getaccountaddress`
-are removed too. Use `getnewaddress` for a fresh receiving address and
-`validateaddress` for the account of an address. Existing accounts keep
-working under their current names, and a new wallet has one account. To
-keep funds apart, use separate wallets.
+
+Oyster now allocates change only when sending. Remove calls to
+`getrawchangeaddress`. The account methods `createnewaccount`,
+`renameaccount`, `getaccount` and `getaccountaddress` are also gone.
+Use `getnewaddress` for a fresh receiving address and `validateaddress` to
+find the account of an address. Existing accounts keep their names and a
+new wallet has one account. To keep funds apart, use separate wallets.
 
 `getpaymentquote` and `sendpayment` use the whole wallet. For `sendmany`,
 pass `"*"` for the whole wallet or the current name of a single account.

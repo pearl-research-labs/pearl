@@ -62,14 +62,6 @@ var helpDescs = map[string]string{
 		"is the only accepted value",
 	"getnewaddress--result0": "The payment address",
 
-	// GetRawChangeAddressCmd help.
-	"getrawchangeaddress--synopsis": "Generates and returns a new internal payment address for use as a " +
-		"change address in raw transactions.",
-	"getrawchangeaddress-account": "Account name the new internal address will belong to (default=\"default\")",
-	"getrawchangeaddress-addresstype": "The wallet always returns an address of its own address type. " +
-		"\"bech32\" is the only accepted value",
-	"getrawchangeaddress--result0": "The internal payment address",
-
 	// GetReceivedByAddressCmd help.
 	"getreceivedbyaddress--synopsis": "Returns the total amount received by a single address, including spent outputs.",
 	"getreceivedbyaddress-address":   "Payment address which received outputs to include in total",
@@ -347,8 +339,8 @@ var helpDescs = map[string]string{
 	"getbestblockresult-height": "The blockchain height of the block",
 
 	// ListAddressTransactionsCmd help.
-	"listaddresstransactions--synopsis": "Returns a JSON array of objects containing verbose details for wallet transactions pertaining some addresses.",
-	"listaddresstransactions-addresses": "Addresses to filter transaction results by",
+	"listaddresstransactions--synopsis": "Returns all listing rows of each transaction crediting a requested address, oldest first. Matches the full output script.",
+	"listaddresstransactions-addresses": "Wallet addresses to match. An empty list returns no rows.",
 	"listaddresstransactions-account":   "Unused (must be unset or \"*\")",
 
 	// ListAllTransactionsCmd help.

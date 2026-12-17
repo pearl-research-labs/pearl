@@ -2,7 +2,7 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-package jsonrpc
+package wallet
 
 import (
 	"bytes"
@@ -14,6 +14,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/txscript"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -47,7 +48,7 @@ func TestOysterMessageSignVerify(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, signature)
 
-			valid, err := verifyOysterMessage(addr, signature, tc.message)
+			valid, err := VerifyMessage(addr, signature, tc.message)
 			require.NoError(t, err)
 			require.True(t, valid, "same message and address")
 
@@ -55,11 +56,11 @@ func TestOysterMessageSignVerify(t *testing.T) {
 			if tc.message == "" {
 				wrongMessage = "not_empty"
 			}
-			valid, err = verifyOysterMessage(addr, signature, wrongMessage)
+			valid, err = VerifyMessage(addr, signature, wrongMessage)
 			require.NoError(t, err)
 			require.False(t, valid, "other message")
 
-			valid, err = verifyOysterMessage(otherAddr, signature, tc.message)
+			valid, err = VerifyMessage(otherAddr, signature, tc.message)
 			require.NoError(t, err)
 			require.False(t, valid, "other address")
 		})
@@ -84,7 +85,7 @@ func TestOysterMessageMalformedSignature(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := verifyOysterMessage(addr, tt.signature, "Test message")
+			_, err := VerifyMessage(addr, tt.signature, "Test message")
 			require.Error(t, err)
 		})
 	}
@@ -109,7 +110,7 @@ func TestOysterMessageWitnessStackParsing(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			witness, err := ParseWitnessStack(tt.data)
+			witness, err := parseWitnessStack(tt.data)
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -134,7 +135,7 @@ func BenchmarkOysterMessageRealSignVerify(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		valid, err := verifyOysterMessage(addr, signature, message)
+		valid, err := VerifyMessage(addr, signature, message)
 		if err != nil || !valid {
 			b.Fatalf("signature verification failed: valid=%v err=%v", valid, err)
 		}
@@ -153,7 +154,7 @@ func BenchmarkOysterMessageVerifyOnly(b *testing.B) {
 	require.NoError(b, err)
 
 	for b.Loop() {
-		valid, err := verifyOysterMessage(addr, signature, message)
+		valid, err := VerifyMessage(addr, signature, message)
 		if err != nil || !valid {
 			b.Fatalf("signature verification failed: valid=%v err=%v", valid, err)
 		}
@@ -198,12 +199,33 @@ func TestMessageSignatureLength(t *testing.T) {
 			if test.want != "" {
 				require.Equal(t, test.want, signature)
 			}
-			valid, err := verifyOysterMessage(addr, signature, test.message)
+			valid, err := VerifyMessage(addr, signature, test.message)
 			require.NoError(t, err)
 			require.True(t, valid)
-			valid, err = verifyOysterMessage(addr, signature, test.message+"m")
+			valid, err = VerifyMessage(addr, signature, test.message+"m")
 			require.NoError(t, err)
 			require.False(t, valid)
 		})
 	}
+}
+
+func TestWalletSignMessage(t *testing.T) {
+	w := testWallet(t)
+	addr, err := w.NewAddress(0)
+	require.NoError(t, err)
+	tr := addr.(*btcutil.AddressTaproot)
+	signature, err := w.SignMessage(tr, "hello")
+	require.NoError(t, err)
+	w.Lock()
+	require.True(t, w.Locked())
+	_, err = w.SignMessage(tr, "hello")
+	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "%v", err)
+	valid, err := VerifyMessage(tr, signature, "hello")
+	require.NoError(t, err)
+	require.True(t, valid)
+
+	other, err := btcutil.NewAddressTaproot(tr.ScriptAddress(), &chaincfg.SimNetParams)
+	require.NoError(t, err)
+	_, err = w.SignMessage(other, "hello")
+	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "%v", err)
 }

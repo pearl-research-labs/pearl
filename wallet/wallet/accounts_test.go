@@ -136,7 +136,7 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	requireManagerError(t, err, waddrmgr.ErrAccountNotFound, "account 9 not found")
 	_, err = w.NewAddress(9)
 	requireManagerError(t, err, waddrmgr.ErrAccountNotFound, "account 9 not found")
-	_, err = w.NewChangeAddress(9)
+	_, err = testChangeAddress(w, 9)
 	requireManagerError(t, err, waddrmgr.ErrAccountNotFound, "account 9 not found")
 
 	// A new account needs the unlocked wallet.
@@ -174,10 +174,10 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	ext, err := w.NewAddress(2)
 	require.NoError(t, err)
 	require.Equal(t, deriveV115Addr(t, scope, 2, waddrmgr.ExternalBranch, 2).String(), ext.String())
-	change, err := w.NewChangeAddress(2)
+	change, err := testChangeAddress(w, 2)
 	require.NoError(t, err)
 	require.Equal(t, deriveV115Addr(t, scope, 2, waddrmgr.InternalBranch, 1).String(), change.String())
-	require.ElementsMatch(t, []string{ext.String(), change.String()}, encodeAddrs(client.notified))
+	require.ElementsMatch(t, []string{ext.String()}, encodeAddrs(client.notified))
 	for addr, internal := range map[btcutil.Address]bool{ext: false, change: true} {
 		info, err := w.AddressInfo(addr)
 		require.NoError(t, err)

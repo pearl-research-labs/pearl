@@ -37,7 +37,6 @@ var Methods = []struct {
 	{"getblockcount", returnsNumber},
 	{"getinfo", []any{(*btcjson.InfoWalletResult)(nil)}},
 	{"getnewaddress", returnsString},
-	{"getrawchangeaddress", returnsString},
 	{"getreceivedbyaddress", returnsNumber},
 	{"gettransaction", []any{(*btcjson.GetTransactionResult)(nil)}},
 	{"help", append(returnsString, returnsString[0])},

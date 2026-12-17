@@ -17,7 +17,7 @@ import (
 
 func TestIncomingPaymentToChangeAddress(t *testing.T) {
 	w := testWallet(t)
-	addr, err := w.NewChangeAddress(0)
+	addr, err := testChangeAddress(w, 0)
 	require.NoError(t, err)
 	script, err := txscript.PayToAddrScript(addr)
 	require.NoError(t, err)

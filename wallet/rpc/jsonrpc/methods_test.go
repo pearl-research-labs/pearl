@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
+	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
@@ -291,7 +292,7 @@ func TestRemovedCreateNewAccount(t *testing.T) {
 	}, rpcErr)
 }
 
-// TestRemovedAccountMethods checks that renameaccount, getaccount and getaccountaddress answer what any unknown wallet
+// TestRemovedAccountMethods checks that retired account and change RPCs answer what any unknown wallet
 // method answers, with or without their former parameters, and that help no longer lists them. listaccounts and
 // getaddressesbyaccount stay.
 func TestRemovedAccountMethods(t *testing.T) {
@@ -299,6 +300,8 @@ func TestRemovedAccountMethods(t *testing.T) {
 		method string
 		params []any
 	}{
+		{"getrawchangeaddress", nil},
+		{"getrawchangeaddress", []any{"default", "bech32"}},
 		{"renameaccount", nil},
 		{"renameaccount", []any{"default", "main"}},
 		{"getaccount", nil},
@@ -681,4 +684,9 @@ func TestSendManyTotalAboveSupply(t *testing.T) {
 		require.Equal(t, &btcjson.RPCError{Code: btcjson.ErrRPCInvalidParameter, Message: message}, rpcErr,
 			"amount %v", prl)
 	}
+}
+
+func createTaprootAddress(pubKey *btcec.PublicKey, params *chaincfg.Params) (*btcutil.AddressTaproot, error) {
+	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
+	return btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), params)
 }

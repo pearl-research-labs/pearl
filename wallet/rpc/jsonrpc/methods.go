@@ -54,7 +54,6 @@ var rpcHandlers = map[string]requestHandler{
 	"getblockcount":          getBlockCount,
 	"getinfo":                getInfo,
 	"getnewaddress":          getNewAddress,
-	"getrawchangeaddress":    getRawChangeAddress,
 	"getreceivedbyaddress":   getReceivedByAddress,
 	"gettransaction":         getTransaction,
 	"help":                   help,
@@ -512,35 +511,6 @@ func getNewAddress(icmd any, w *wallet.Wallet) (any, error) {
 	return addr.EncodeAddress(), nil
 }
 
-// getRawChangeAddress handles a getrawchangeaddress request by creating
-// and returning a new change address for an account.
-//
-// Note: bitcoind allows specifying the account as an optional parameter,
-// but ignores the parameter.
-func getRawChangeAddress(icmd any, w *wallet.Wallet) (any, error) {
-	cmd := icmd.(*btcjson.GetRawChangeAddressCmd)
-
-	var acctName string
-	if cmd.Account != nil {
-		acctName = *cmd.Account
-	}
-	// We only support bech32 addresses for now.
-	if cmd.AddressType != nil && *cmd.AddressType != "bech32" {
-		return nil, &ErrAddressTypeUnknown
-	}
-	account, err := accountID(w, acctName)
-	if err != nil {
-		return nil, err
-	}
-	addr, err := w.NewChangeAddress(account)
-	if err != nil {
-		return nil, err
-	}
-
-	// Return the new payment address string.
-	return addr.EncodeAddress(), nil
-}
-
 // getReceivedByAddress handles a getreceivedbyaddress request by returning
 // the total amount received by a single address.
 func getReceivedByAddress(icmd any, w *wallet.Wallet) (any, error) {
@@ -699,11 +669,7 @@ func listTransactions(icmd any, w *wallet.Wallet) (any, error) {
 	return w.ListTransactions(*cmd.From, *cmd.Count)
 }
 
-// listAddressTransactions handles a listaddresstransactions request by
-// returning an array of maps with details of spent and received wallet
-// transactions.  The form of the reply is identical to listtransactions,
-// but the array elements are limited to transaction details which are
-// about the addresses included in the request.
+// listAddressTransactions selects whole transactions by their credited outputs.
 func listAddressTransactions(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.ListAddressTransactionsCmd)
 
@@ -714,8 +680,7 @@ func listAddressTransactions(icmd any, w *wallet.Wallet) (any, error) {
 		}
 	}
 
-	// Decode addresses.
-	scripts := make(map[string]struct{})
+	scripts := make(map[string]struct{}, len(cmd.Addresses))
 	for _, addrStr := range cmd.Addresses {
 		addr, err := decodeAddress(addrStr, w.ChainParams())
 		if err != nil {
@@ -978,8 +943,7 @@ func sendMany(icmd any, w *wallet.Wallet) (any, error) {
 	return sendPairs(w, pairs, account, minConf, feeRate, nil, *cmd.Verbose)
 }
 
-// signMessage signs the given message with the private key for the given
-// address using the Oyster message format.
+// signMessage signs a message using the Oyster format.
 func signMessage(icmd any, w *wallet.Wallet) (any, error) {
 	cmd := icmd.(*btcjson.SignMessageCmd)
 
@@ -997,17 +961,14 @@ func signMessage(icmd any, w *wallet.Wallet) (any, error) {
 		}
 	}
 
-	privKey, root, err := w.TaprootKey(addr)
+	signature, err := w.SignMessage(taprootAddr, cmd.Message)
 	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInvalidAddressOrKey,
-			Message: "Private key not available for address: " + err.Error(),
+		if _, ok := err.(waddrmgr.ManagerError); ok {
+			return nil, &btcjson.RPCError{
+				Code:    btcjson.ErrRPCInvalidAddressOrKey,
+				Message: "Private key not available for address: " + err.Error(),
+			}
 		}
-	}
-
-	defer privKey.Zero()
-	signature, err := signOysterMessage(privKey, root, taprootAddr, cmd.Message)
-	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInternal.Code,
 			Message: "Failed to sign message: " + err.Error(),
@@ -1075,7 +1036,7 @@ func verifyMessage(icmd any, w *wallet.Wallet) (any, error) {
 		}
 	}
 
-	valid, err := verifyOysterMessage(taprootAddr, cmd.Signature, cmd.Message)
+	valid, err := wallet.VerifyMessage(taprootAddr, cmd.Signature, cmd.Message)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInvalidParameter,
