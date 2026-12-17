@@ -20,9 +20,7 @@ import (
 // transaction, including the rows for both addresses. The two transactions
 // share a block, so their order also tests within-block traversal.
 func TestListAddressTransactions(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
-	defer w.Stop()
+	w := testWallet(t)
 	a, err := w.NewAddress(0)
 	require.NoError(t, err)
 	b, err := w.NewAddress(0)
@@ -47,10 +45,10 @@ func TestListAddressTransactions(t *testing.T) {
 	require.Len(t, all, 4)
 	require.Equal(t, second.TxHash().String(), all[0].TxID)
 	require.Equal(t, first.TxHash().String(), all[1].TxID)
-	rows, err := w.ListAddressTransactions(map[string]struct{}{string(a.ScriptAddress()): {}})
+	rows, err := w.ListAddressTransactions(map[string]struct{}{string(sa): {}})
 	require.NoError(t, err)
 	require.Equal(t, all[1:], rows)
-	rows, err = w.ListAddressTransactions(map[string]struct{}{string(a.ScriptAddress()): {}, string(b.ScriptAddress()): {}})
+	rows, err = w.ListAddressTransactions(map[string]struct{}{string(sa): {}, string(sb): {}})
 	require.NoError(t, err)
 	require.Len(t, rows, 4)
 	require.Equal(t, all[1:], rows[:3])
@@ -72,16 +70,13 @@ func TestListAddressTransactions(t *testing.T) {
 		}
 		return w.TxStore.AddCredit(ns, rec, nil, 0, false)
 	}))
-	rows, err = w.ListAddressTransactions(map[string]struct{}{string(a.ScriptAddress()): {}})
+	rows, err = w.ListAddressTransactions(map[string]struct{}{string(sa): {}})
 	require.NoError(t, err)
 	require.Len(t, rows, 4)
 	require.Equal(t, all[1:], rows[:3])
 	require.Equal(t, pending.TxHash().String(), rows[3].TxID)
 	require.Zero(t, rows[3].Confirmations)
-	_, addrs, _, err := txscript.ExtractPkScriptAddrs(other.PkScript, w.chainParams)
-	require.NoError(t, err)
-	require.Len(t, addrs, 1)
-	rows, err = w.ListAddressTransactions(map[string]struct{}{string(addrs[0].ScriptAddress()): {}})
+	rows, err = w.ListAddressTransactions(map[string]struct{}{string(other.PkScript): {}})
 	require.NoError(t, err)
 	require.Empty(t, rows)
 }

@@ -12,59 +12,45 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// accountsScreen lists accounts and shows their addresses.
+// accountsScreen lists the wallet's accounts and shows the addresses of
+// one. Oyster no longer creates or renames accounts.
 func accountsScreen(c *client) error {
-	for {
+	var names []string
+	listAccounts := func() (string, error) {
 		accounts, err := c.listAccounts(0)
 		if err != nil {
-			return err
+			return "", err
 		}
 
+		names = sortedKeys(accounts)
 		rows := make([][2]string, 0, len(accounts))
-		for _, name := range sortedKeys(accounts) {
+		for _, name := range names {
 			rows = append(rows, [2]string{name, fmtPRL(accounts[name])})
 		}
 		printTitle("Accounts")
 		printBox(kvLines(rows))
-
-		const (
-			opAddresses = "addresses"
-			opBack      = "back"
-		)
-		choice := opAddresses
-		form := newForm(huh.NewGroup(
-			huh.NewSelect[string]().
-				Title("Accounts").
-				Options(
-					huh.NewOption("Show addresses of an account", opAddresses),
-					huh.NewOption("Back", opBack),
-				).
-				Value(&choice),
-		))
-		submitted, err := runForm(form)
-		if err != nil {
-			return err
-		}
-		if !submitted || choice == opBack {
-			return nil
-		}
-
-		if err := showAccountAddresses(c, sortedKeys(accounts)); err != nil {
-			printError(err)
-		}
+		return "", nil
 	}
+	return runSubmenu("Accounts", listAccounts,
+		submenuItem{"Show addresses of an account", func() error { return showAccountAddresses(c, names) }},
+	)
+}
+
+// accountOptions lists the accounts as select options, labelled by name.
+func accountOptions(names []string) []huh.Option[string] {
+	opts := make([]huh.Option[string], 0, len(names))
+	for _, name := range names {
+		opts = append(opts, huh.NewOption(name, name))
+	}
+	return opts
 }
 
 func showAccountAddresses(c *client, names []string) error {
 	account := ""
-	opts := make([]huh.Option[string], 0, len(names))
-	for _, n := range names {
-		opts = append(opts, huh.NewOption(n, n))
-	}
 	ok, err := runForm(newForm(huh.NewGroup(
 		huh.NewSelect[string]().
 			Title("Account").
-			Options(opts...).
+			Options(accountOptions(names)...).
 			Value(&account),
 	)))
 	if err != nil || !ok {

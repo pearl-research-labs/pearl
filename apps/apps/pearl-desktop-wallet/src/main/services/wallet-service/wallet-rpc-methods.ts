@@ -1,4 +1,5 @@
 import { RpcClient } from '../rpc-client';
+import type { RawTransaction } from './transaction-formatter';
 import type { SyncProgress } from '../../../types/app-bridge';
 
 class WalletRpcMethods {
@@ -46,13 +47,13 @@ class WalletRpcMethods {
     return this.rpc.call<number>('getreceivedbyaddress', [address]);
   }
 
-  listAllTransactions() {
-    return this.rpc.call<any>('listalltransactions', []);
+  protected allTransactionRows() {
+    return this.rpc.call<RawTransaction[]>('listalltransactions', []);
   }
 
-  listTransactions(count: number = 10, from: number = 0) {
+  protected transactionRows(count: number, from: number) {
     // Passing account gives an error: Transactions are not yet grouped by account
-    return this.rpc.call<any>('listtransactions', [undefined, count, from]);
+    return this.rpc.call<RawTransaction[]>('listtransactions', [undefined, count, from]);
   }
 
   unlockWallet(passphrase: string, timeout: number = 3600) {

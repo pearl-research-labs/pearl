@@ -7,14 +7,11 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 	"testing"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -90,38 +87,6 @@ func TestFriendlyError(t *testing.T) {
 	}
 }
 
-// scriptedTerminal makes the next accessible prompt read input, and returns a function that restores the terminal and
-// reports what the prompt printed. Each accessible prompt buffers all of stdin, so a script answers one prompt.
-func scriptedTerminal(t *testing.T, input string) (printed func() string) {
-	t.Helper()
-	t.Setenv("ACCESSIBLE", "1")
-
-	in, inW, err := os.Pipe()
-	require.NoError(t, err)
-	_, err = inW.WriteString(input)
-	require.NoError(t, err)
-	require.NoError(t, inW.Close())
-	out, outW, err := os.Pipe()
-	require.NoError(t, err)
-
-	oldIn, oldOut, oldWriter := os.Stdin, os.Stdout, lipgloss.Writer.Forward
-	os.Stdin, os.Stdout = in, outW
-	lipgloss.Writer.Forward = outW
-	restore := func() {
-		os.Stdin, os.Stdout = oldIn, oldOut
-		lipgloss.Writer.Forward = oldWriter
-	}
-	t.Cleanup(restore)
-
-	return func() string {
-		restore()
-		require.NoError(t, outW.Close())
-		b, err := io.ReadAll(out)
-		require.NoError(t, err)
-		return string(b)
-	}
-}
-
 // Accessible mode never shows the button labels, so which label answers yes is checked on the form model real terminals
 // run: the first button is the affirmative one.
 func TestConfirmButtons(t *testing.T) {
@@ -163,7 +128,7 @@ func TestConfirm(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			printed := scriptedTerminal(t, tt.input)
+			printed := endOfInput(t, tt.input)
 
 			got, err := confirm("Remove it?", "details", "Remove", "Keep", tt.preselected)
 
@@ -174,4 +139,20 @@ func TestConfirm(t *testing.T) {
 			assert.Contains(t, out, tt.wantHint)
 		})
 	}
+}
+
+// Accessible mode prints the descriptions that carry state or a warning, which huh leaves out: a submenu's (the
+// Security lock state) and a confirmation's.
+func TestAccessibleModePrintsDescriptions(t *testing.T) {
+	wallet := newFakeWallet(map[string]float64{"default": 1})
+	c, _ := fakeRPCClient(t, wallet.respond)
+	printed := endOfInput(t, "7\n") // Back
+	require.NoError(t, securityScreen(c))
+	assert.Contains(t, printed(), "Wallet is currently")
+
+	printed = endOfInput(t, "n\n")
+	ok, err := confirm("Remove it?", "Its inputs become spendable again.", "Remove", "Cancel", false)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Contains(t, printed(), "Its inputs become spendable again.")
 }

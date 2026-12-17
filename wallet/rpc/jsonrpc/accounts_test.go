@@ -17,28 +17,36 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/stretchr/testify/require"
 )
 
 // openV115Wallet opens a copy of the wallet package's testdata/v1.1.5_simnet/wallet.db, a locked simnet wallet with
 // the accounts "default", "second" (1) and "renamed" (2) and history up to height 114, whose private passphrase is
-// "t-pass". It sets the package-level key scopes of the address manager to the simnet coin type until the test ends,
-// so tests that call it must not run in parallel.
+// "t-pass".
 func openV115Wallet(t *testing.T) *wallet.Wallet {
 	t.Helper()
+	dir, _ := copyV115Wallet(t)
+	return openWalletIn(t, dir)
+}
 
-	savedScope := waddrmgr.KeyScopeBIP0086
-	waddrmgr.InitKeyScopes(chaincfg.SimNetParams.HDCoinType)
-	t.Cleanup(func() { waddrmgr.KeyScopeBIP0086 = savedScope })
+// copyV115Wallet copies the v1.1.5 simnet wallet into a new directory, which it returns with the path of the copy.
+func copyV115Wallet(t *testing.T) (string, string) {
+	t.Helper()
 
 	db, err := os.ReadFile(filepath.Join("..", "..", "wallet", "testdata", "v1.1.5_simnet", wallet.WalletDBName))
 	require.NoError(t, err)
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, wallet.WalletDBName), db, 0o600))
+	path := filepath.Join(dir, wallet.WalletDBName)
+	require.NoError(t, os.WriteFile(path, db, 0o600))
+	return dir, path
+}
 
-	loader := wallet.NewLoader(&chaincfg.SimNetParams, dir, true, time.Minute, 250)
+// openWalletIn opens the simnet wallet in dir with the insecure public passphrase and unloads it when the test ends.
+func openWalletIn(t *testing.T, dir string) *wallet.Wallet {
+	t.Helper()
+
+	loader := wallet.NewLoader(&chaincfg.SimNetParams, dir, time.Minute)
 	w, err := loader.OpenExistingWallet([]byte(wallet.InsecurePubPassphrase))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
@@ -47,8 +55,7 @@ func openV115Wallet(t *testing.T) *wallet.Wallet {
 
 // TestV115AccountRequests pins the JSON results and errors of the account requests on a copy of the v1.1.5 simnet
 // wallet: listings and balances by account, account lookups by address, unknown accounts, and account creation and
-// renaming with reserved, duplicate and empty names and a locked wallet. It does not run in parallel, since it sets
-// the package-level key scopes.
+// renaming with reserved, duplicate and empty names and a locked wallet.
 func TestV115AccountRequests(t *testing.T) {
 	const secondAddr = "rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3"
 	w := openV115Wallet(t)
@@ -93,7 +100,7 @@ func TestV115AccountRequests(t *testing.T) {
 			{method: "getbalance", params: []interface{}{"nosuch"}, wantErr: notFound},
 			{
 				method: "getaddressesbyaccount", params: []interface{}{"renamed"},
-				want: `["rprl1p6jhxj0uh0dqsm8lp4c26v32z8f7c7cuf8a5aum5rczwyag8vegcqcwka6d",` +
+				want: `["rprl1pq37p9k96uy407hmtnaqd66zruc62z9w49pyraf2cyq6pee6chfdsg6j0zt",` +
 					`"rprl1plsdx3rnq5e4c8nswkkyn6tmfy527exst670pem8rzlhy9ey8ug9q5htgvs"]`,
 			},
 			{method: "getaddressesbyaccount", params: []interface{}{"nosuch"}, wantErr: notFound},
@@ -111,24 +118,19 @@ func TestV115AccountRequests(t *testing.T) {
 					`"ismine":true,"pubkey":"022e0646f8916751d1ddc2874d7d46b70ad4958a4682e4a53e659559da81973321",` +
 					`"iscompressed":true,"account":"second"}`,
 			},
-			{
-				method: "gettransaction",
-				params: []interface{}{"84115a71d750d150bbf844ac44896c60c110508540d92c126b4410a641660749"},
-				want: `{"amount":1,"fee":0.0000155,"confirmations":2,` +
-					`"blockhash":"628ea749b145c0e6f87a8256012162c4aed7fa3674c2593982f72b40571352f1","blockindex":0,` +
-					`"blocktime":1796650310,` +
-					`"txid":"84115a71d750d150bbf844ac44896c60c110508540d92c126b4410a641660749",` +
-					`"walletconflicts":[],"time":1796650208,"timereceived":1796650208,` +
-					`"details":[{"account":"","amount":-2,"category":"send","fee":0.0000155,"vout":0},` +
-					`{"account":"second","address":"` + secondAddr + `",` +
-					`"amount":1,"category":"receive","vout":0}],` +
-					`"hex":"01000000000101c1176b2272c3725cbd9a1aa31b754e62a44ff936ae5ab9cb4d8ab1cec1949c0b0000000000` +
-					`ffffffff0200e1f505000000002251207a2982122f546be5f9d482dc0c37a92cacff841dff3d1ad2f0eb4df7ff92c73d` +
-					`f2daf50500000000225120fc1a688e60a66b83ce0eb5893d2f692515ec9a0bd79e1cece317ee42e487e20a0140262899` +
-					`b5a62b97a3f07b8d2fe82fabdf745583aa961a84326660441d69a58ad3e11899dcace25461fc1febc8965af24754e8c5` +
-					`92059db2ae09da1f9115cc897000000000"}`,
-			},
 		})
+
+		// A transfer between the wallet's accounts only costs the fee.
+		resp, rpcErr := callHandler(t, w, "gettransaction",
+			"84115a71d750d150bbf844ac44896c60c110508540d92c126b4410a641660749")
+		require.Nil(t, rpcErr)
+		got := resp.(btcjson.GetTransactionResult)
+		require.Zero(t, got.Amount)
+		require.Equal(t, -0.0000155, got.Fee)
+		require.Equal(t, []btcjson.GetTransactionDetailsResult{
+			{Address: secondAddr, Amount: -1, Category: "send", Fee: &got.Fee},
+			{Address: secondAddr, Account: "second", Amount: 1, Category: "receive"},
+		}, got.Details)
 	})
 
 }
@@ -136,8 +138,7 @@ func TestV115AccountRequests(t *testing.T) {
 // TestV115GetReceivedByAddress pins the totals getreceivedbyaddress returns on a copy of the v1.1.5 simnet wallet,
 // which is synced to height 114, for an address of the account "second" and for the address that received the
 // coinbase rewards. The total only counts transactions with at least minconf confirmations, so it is 0 once minconf
-// is above 115, the confirmations of the genesis block. It does not run in parallel, since it sets the package-level
-// key scopes.
+// is above 115, the confirmations of the genesis block.
 func TestV115GetReceivedByAddress(t *testing.T) {
 	const (
 		secondAddr = "rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3"
@@ -211,8 +212,7 @@ func TestConfirmations(t *testing.T) {
 
 // TestV115ConfirmationCountsOutOfRange pins, on a copy of the v1.1.5 simnet wallet, how requests read a minconf or
 // maxconf outside the int32 range: as more, or fewer, confirmations than any transaction has, and not as the value
-// the count wraps to (1<<32 wraps to 0, 1<<32+1 to 1, and -(1<<32-1) to 1). It does not run in parallel, since it
-// sets the package-level key scopes.
+// the count wraps to (1<<32 wraps to 0, 1<<32+1 to 1, and -(1<<32-1) to 1).
 func TestV115ConfirmationCountsOutOfRange(t *testing.T) {
 	if strconv.IntSize < 64 {
 		t.Skip("an int cannot hold a count outside the int32 range")

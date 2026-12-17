@@ -89,3 +89,12 @@ test('rebroadcast failure stays generic even when its message contains not relay
     return true;
   });
 });
+
+test('activity keeps zero-fee sends and excludes immature mining rewards', () => {
+  const {activityRows} = loadSource()('src/main/services/wallet-service/transaction-formatter.ts');
+  const rows = activityRows([
+    {category: 'send', txid: 'payment', amount: -1, fee: 0, time: 1},
+    {category: 'immature', txid: 'reward', amount: 2, time: 2},
+  ]);
+  assert.deepEqual(rows.map(row => [row.txid, row.type, row.amount]), [['payment', 'sent', 1]]);
+});

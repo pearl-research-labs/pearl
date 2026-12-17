@@ -18,54 +18,28 @@ type graphNode struct {
 type hashGraph map[chainhash.Hash]graphNode
 
 func makeGraph(set map[chainhash.Hash]*wire.MsgTx) hashGraph {
-	graph := make(hashGraph)
+	graph := make(hashGraph, len(set))
 
-	for _, tx := range set {
-		// Add a node for every transaction. The output edges and input
-		// degree are set by iterating over each transaction's inputs
-		// below.
-		txHash := tx.TxHash()
-		if _, ok := graph[txHash]; !ok {
-			graph[txHash] = graphNode{value: tx}
-		}
-
-	inputLoop:
+	for txHash, tx := range set {
+		// Spending several outputs of one pending parent creates one dependency.
+		parents := make(map[chainhash.Hash]bool)
 		for _, input := range tx.TxIn {
-			// Transaction inputs that reference transactions not
-			// included in the set do not create any (local) graph
-			// edges.
-			if _, ok := set[input.PreviousOutPoint.Hash]; !ok {
+			parentHash := input.PreviousOutPoint.Hash
+			if _, pending := set[parentHash]; !pending || parents[parentHash] {
 				continue
 			}
+			parents[parentHash] = true
 
-			inputNode := graph[input.PreviousOutPoint.Hash]
-
-			// Skip duplicate edges.
-			for _, outEdge := range inputNode.outEdges {
-				if *outEdge == input.PreviousOutPoint.Hash {
-					continue inputLoop
-				}
-			}
-
-			// Mark a directed edge from the previous transaction
-			// hash to this transaction and increase the input
-			// degree for this transaction's node.
-			inputTx := inputNode.value
-			if inputTx == nil {
-				inputTx = set[input.PreviousOutPoint.Hash]
-			}
-			graph[input.PreviousOutPoint.Hash] = graphNode{
-				value:    inputTx,
-				outEdges: append(inputNode.outEdges, &txHash),
-				inDegree: inputNode.inDegree,
-			}
-			node := graph[txHash]
-			graph[txHash] = graphNode{
-				value:    tx,
-				outEdges: node.outEdges,
-				inDegree: node.inDegree + 1,
-			}
+			parent := graph[parentHash]
+			parent.outEdges = append(parent.outEdges, &txHash)
+			graph[parentHash] = parent
 		}
+
+		// A child processed earlier may already have added outgoing edges.
+		node := graph[txHash]
+		node.value = tx
+		node.inDegree = len(parents)
+		graph[txHash] = node
 	}
 
 	return graph

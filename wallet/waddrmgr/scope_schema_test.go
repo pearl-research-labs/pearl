@@ -7,6 +7,7 @@ package waddrmgr
 import (
 	"bytes"
 	"encoding/hex"
+	"slices"
 	"testing"
 	"time"
 
@@ -72,7 +73,7 @@ func TestCreateScopeSchema(t *testing.T) {
 	t.Parallel()
 
 	db := createManagerDB(t)
-	scopeKey := scopeToBytes(&KeyScopeBIP0086)
+	scopeKey := scopeToBytes(&mainNetScope)
 	require.Equal(t, map[string][]byte{string(scopeKey[:]): {0, 0}}, scopeSchemaRows(t, db))
 }
 
@@ -102,41 +103,41 @@ func TestOpenScopeSchema(t *testing.T) {
 		},
 		{
 			name:   "zero bytes rewritten",
-			mutate: putScopeSchema(KeyScopeBIP0086, []byte{0, 0}),
+			mutate: putScopeSchema(mainNetScope, []byte{0, 0}),
 		},
 		{
 			name:    "both branches type 2",
-			mutate:  putScopeSchema(KeyScopeBIP0086, []byte{2, 2}),
+			mutate:  putScopeSchema(mainNetScope, []byte{2, 2}),
 			wantErr: unknownSchema("0202"),
 		},
 		{
 			name:    "external branch type 1",
-			mutate:  putScopeSchema(KeyScopeBIP0086, []byte{0, 1}),
+			mutate:  putScopeSchema(mainNetScope, []byte{0, 1}),
 			wantErr: unknownSchema("0001"),
 		},
 		{
 			name:    "internal branch type 1",
-			mutate:  putScopeSchema(KeyScopeBIP0086, []byte{1, 0}),
+			mutate:  putScopeSchema(mainNetScope, []byte{1, 0}),
 			wantErr: unknownSchema("0100"),
 		},
 		{
 			name:    "one byte",
-			mutate:  putScopeSchema(KeyScopeBIP0086, []byte{0}),
+			mutate:  putScopeSchema(mainNetScope, []byte{0}),
 			wantErr: unknownSchema("00"),
 		},
 		{
 			name:    "empty value",
-			mutate:  putScopeSchema(KeyScopeBIP0086, []byte{}),
+			mutate:  putScopeSchema(mainNetScope, []byte{}),
 			wantErr: unknownSchema(""),
 		},
 		{
 			name:    "three bytes",
-			mutate:  putScopeSchema(KeyScopeBIP0086, []byte{0, 0, 0}),
+			mutate:  putScopeSchema(mainNetScope, []byte{0, 0, 0}),
 			wantErr: unknownSchema("000000"),
 		},
 		{
 			name:    "row missing",
-			mutate:  putScopeSchema(KeyScopeBIP0086, nil),
+			mutate:  putScopeSchema(mainNetScope, nil),
 			wantErr: ManagerError{ErrorCode: ErrScopeNotFound, Description: "unable to find scope m/86'/808276'"},
 		},
 		{
@@ -164,7 +165,7 @@ func TestOpenScopeSchema(t *testing.T) {
 				if err := putScopeSchema(legacyScope(), []byte{0, 0})(ns); err != nil {
 					return err
 				}
-				return putScopeSchema(KeyScopeBIP0086, []byte{2, 2})(ns)
+				return putScopeSchema(mainNetScope, []byte{2, 2})(ns)
 			},
 			wantErr: unknownSchema("0202"),
 		},
@@ -198,11 +199,12 @@ func TestOpenScopeSchema(t *testing.T) {
 
 // requireExpectedAddr checks every part of ma against the fixed values of want. The private key and its WIF are
 // checked when unlocked is set.
-func requireExpectedAddr(t *testing.T, ma ManagedAddress, want expectedAddr, unlocked bool) {
+func requireExpectedAddr(t *testing.T, address ManagedAddress, want expectedAddr, unlocked bool) {
 	t.Helper()
+	ma := address.(ManagedTaprootAddress)
 
 	require.Equal(t, want.address, ma.Address().String())
-	require.Equal(t, want.addressHash, ma.AddrHash(), want.address)
+	require.Equal(t, want.addressHash, ma.Address().ScriptAddress(), want.address)
 	require.Equal(t, want.internal, ma.Internal(), want.address)
 	require.Equal(t, want.derivationInfo.InternalAccount, ma.InternalAccount(), want.address)
 	require.Equal(t, want.pubKey, ma.PubKey().SerializeCompressed(), want.address)
@@ -234,7 +236,7 @@ func TestDerivedAddressesUnchanged(t *testing.T) {
 		require.NoError(t, err)
 		in, err := sm.NextInternalAddresses(ns, DefaultAccountNum, uint32(len(expectedInternalAddrs)))
 		require.NoError(t, err)
-		created := append(ext, in...)
+		created := slices.Concat(ext, in)
 		require.Len(t, created, len(expectedAddrs))
 		for i, ma := range created {
 			requireExpectedAddr(t, ma, expectedAddrs[i], true)

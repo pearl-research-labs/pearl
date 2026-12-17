@@ -25,8 +25,7 @@ import (
 // for information regarding the current best block chain.
 type RPCClient struct {
 	*rpcclient.Client
-	chainParams       *chaincfg.Params
-	reconnectAttempts int
+	chainParams *chaincfg.Params
 
 	enqueueNotification chan interface{}
 	dequeueNotification chan interface{}
@@ -48,11 +47,7 @@ var _ Interface = (*RPCClient)(nil)
 // operate on the same network as described by the passed chain
 // parameters, the connection will be disconnected.
 func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, certs []byte,
-	disableTLS bool, reconnectAttempts int) (*RPCClient, error) {
-
-	if reconnectAttempts < 0 {
-		return nil, errors.New("reconnectAttempts must be positive")
-	}
+	disableTLS bool) (*RPCClient, error) {
 
 	connConfig := &rpcclient.ConnConfig{
 		Host:                     connect,
@@ -66,7 +61,6 @@ func NewRPCClient(chainParams *chaincfg.Params, connect, user, pass string, cert
 	}
 	client := &RPCClient{
 		chainParams:         chainParams,
-		reconnectAttempts:   reconnectAttempts,
 		enqueueNotification: make(chan interface{}),
 		dequeueNotification: make(chan interface{}),
 		quit:                make(chan struct{}),
@@ -108,13 +102,12 @@ func (c *RPCClient) SyncProgress() (*SyncProgress, error) {
 	return nil, errors.New("sync progress tracking is only available in SPV mode")
 }
 
-// Start attempts to establish a client connection with the remote server.
-// If successful, handler goroutines are started to process notifications
-// sent by the server.  After a limited number of connection attempts, this
-// function gives up, and therefore will not block forever waiting for the
-// connection to be established to a server that may not exist.
+// Start establishes a client connection with the remote server, retrying with a growing backoff (at most one minute)
+// until it succeeds, so it blocks for as long as the server cannot be reached. Once connected, it checks that the
+// server runs on the client's network and starts the goroutine that queues the notifications the server sends. When
+// the check fails the client is stopped, so it does not reconnect, and it cannot be started again.
 func (c *RPCClient) Start(_ context.Context) error {
-	err := c.Connect(c.reconnectAttempts)
+	err := c.Connect(0)
 	if err != nil {
 		return err
 	}
@@ -122,11 +115,11 @@ func (c *RPCClient) Start(_ context.Context) error {
 	// Verify that the server is running on the expected network.
 	net, err := c.GetCurrentNet()
 	if err != nil {
-		c.Disconnect()
+		c.Stop()
 		return err
 	}
 	if net != c.chainParams.Net {
-		c.Disconnect()
+		c.Stop()
 		return errors.New("mismatched networks")
 	}
 
@@ -215,17 +208,24 @@ func (c *RPCClient) FilterBlocks(
 		}
 		return filterFromNBytes(rawFilter.Data)
 	}
-	return filterBlocks(c.chainParams, req, fetchFilter, c.GetBlock)
+	return filterBlocks(req, fetchFilter, c.GetBlock)
 }
 
-// filterFromNBytes deserializes a regular compact filter as pearld serves it. Data too short to hold a filter yields
-// a nil filter and no error, so the block is skipped.
+// filterFromNBytes deserializes a regular compact filter as pearld serves it. pearld answers with no data at all for a
+// block its filter index lacks, such as one that has left its best chain, which is an error: skipping the block could
+// miss a transaction. Other data too short to hold a filter yields a nil filter and no error, so the block is skipped.
 func filterFromNBytes(data []byte) (*gcs.Filter, error) {
+	if len(data) == 0 {
+		return nil, errNoFilter
+	}
 	if len(data) < 4 {
 		return nil, nil
 	}
 	return gcs.FromNBytes(builder.DefaultP, builder.DefaultM, data)
 }
+
+// errNoFilter is returned by the pearld client's FilterBlocks for a block pearld has no filter for.
+var errNoFilter = errors.New("pearld has no filter for the block")
 
 // parseBlock parses a btcws definition of the block a tx is mined it to the
 // Block structure of the wtxmgr package, and the block index.  This is done
@@ -321,69 +321,19 @@ func (c *RPCClient) onRescanFinished(hash *chainhash.Hash, height int32, blkTime
 
 }
 
-// handler maintains a queue of notifications.
+// handler runs the client's notification queue until Stop is called, then closes the notification channel.
 func (c *RPCClient) handler() {
-	// TODO: Rather than leaving this as an unbounded queue for all types of
-	// notifications, try dropping ones where a later enqueued notification
-	// can fully invalidate one waiting to be processed.  For example,
-	// blockconnected notifications for greater block heights can remove the
-	// need to process earlier blockconnected notifications still waiting
-	// here.
-
-	var notifications []interface{}
-	enqueue := c.enqueueNotification
-	var dequeue chan interface{}
-	var next interface{}
-out:
-	for {
-		select {
-		case n, ok := <-enqueue:
-			if !ok {
-				// If no notifications are queued for handling,
-				// the queue is finished.
-				if len(notifications) == 0 {
-					break out
-				}
-				// nil channel so no more reads can occur.
-				enqueue = nil
-				continue
-			}
-			if len(notifications) == 0 {
-				next = n
-				dequeue = c.dequeueNotification
-			}
-			notifications = append(notifications, n)
-
-		case dequeue <- next:
-			notifications[0] = nil
-			notifications = notifications[1:]
-			if len(notifications) != 0 {
-				next = notifications[0]
-			} else {
-				// If no more notifications can be enqueued, the
-				// queue is finished.
-				if enqueue == nil {
-					break out
-				}
-				dequeue = nil
-			}
-
-		case <-c.quit:
-			break out
-		}
-	}
+	runNotificationQueue(c.enqueueNotification, c.dequeueNotification, c.quit, nil)
 
 	c.Stop()
 	close(c.dequeueNotification)
 	c.wg.Done()
 }
 
-// SendRawTransaction sends a raw transaction via pearld. A rejection pearld reports as a duplicate wraps
-// ErrTxAlreadyInMempool or ErrTxAlreadyConfirmed; any other error is pearld's own.
-func (c *RPCClient) SendRawTransaction(tx *wire.MsgTx,
-	allowHighFees bool) (*chainhash.Hash, error) {
-
-	txid, err := c.Client.SendRawTransaction(tx, allowHighFees)
+// SendRawTransaction sends a raw transaction via pearld, with rpcclient's default maximum fee rate. A rejection pearld
+// reports as a duplicate wraps ErrTxAlreadyInMempool or ErrTxAlreadyConfirmed; any other error is pearld's own.
+func (c *RPCClient) SendRawTransaction(tx *wire.MsgTx) (*chainhash.Hash, error) {
+	txid, err := c.Client.SendRawTransaction(tx, false)
 	if err != nil {
 		return nil, mapPearldError(err)
 	}

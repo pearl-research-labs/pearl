@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import {join} from 'node:path';
 
 import {loadSource} from './load-source.mjs';
 
-function createManager() {
+function createManager(overrides = {}) {
   const {ManagerService} = loadSource({
     './setup-file.ts': {
       ensureDataDir: () => {},
@@ -24,6 +25,7 @@ function createManager() {
       setCustomPeer: () => {},
       resetToDefaultPeer: () => {},
     },
+    ...overrides,
   })('src/main/services/manager-service.ts');
 
   return new ManagerService();
@@ -159,4 +161,35 @@ test('forceLockWallet delegates with force=true and clears currentWallet even if
   await assert.rejects(manager.forceLockWallet(), /stop error/);
   assert.deepEqual(stopOptions, [{force: true}]);
   assert.equal(manager.getWalletsStats().name, undefined);
+});
+
+test('setup returns the backup before startup and a failed launch never selects a wallet', async () => {
+  const saved = new Set();
+  let starts = 0;
+  const manager = createManager({
+    fs: {
+      lstatSync: () => ({isSymbolicLink: () => false}),
+      existsSync: name => saved.has(name),
+    },
+    './wallet-process.ts': {
+      WalletProcess: class {
+        constructor({dataDir}) { this.db = join(dataDir, 'mainnet', 'wallet.db'); }
+        async stop() {}
+        async createWalletAndGetSeed() {
+          saved.add(this.db);
+          return {success: true, seed: 'backup'};
+        }
+        async start() {
+          starts++;
+          return {success: false, message: 'startup failed'};
+        }
+      },
+    },
+  });
+  assert.deepEqual(await manager.create({name: 'new', password: 'pass'}), {seed: 'backup'});
+  assert.equal(starts, 0);
+  await assert.rejects(manager.selectWallet('new'), /startup failed/);
+  assert.equal(manager.getWalletsStats().name, undefined);
+  await assert.rejects(manager.selectWallet('missing'), /does not exist/);
+  assert.equal(starts, 1);
 });

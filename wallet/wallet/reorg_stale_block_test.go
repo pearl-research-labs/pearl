@@ -239,7 +239,9 @@ func lowestStaleHeight(t *testing.T, w *Wallet, conn chainConn) int32 {
 	})
 	require.NoError(t, err)
 
-	height, err := lowestStaleBlockHeight(conn, blocks)
+	_, best, err := conn.GetBestBlock()
+	require.NoError(t, err)
+	height, err := lowestStaleBlockHeight(conn, blocks, best)
 	require.NoError(t, err)
 
 	return height
@@ -248,7 +250,12 @@ func lowestStaleHeight(t *testing.T, w *Wallet, conn chainConn) int32 {
 func txDetails(t *testing.T, w *Wallet, hash chainhash.Hash) *wtxmgr.TxDetails {
 	t.Helper()
 
-	details, err := UnstableAPI(w).TxDetails(&hash)
+	var details *wtxmgr.TxDetails
+	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
+		var err error
+		details, err = w.TxStore.TxDetails(tx.ReadBucket(wtxmgrNamespaceKey), &hash)
+		return err
+	})
 	require.NoError(t, err)
 
 	return details
@@ -308,8 +315,7 @@ func TestLowestStaleBlockHeight(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w, cleanup := testWallet(t)
-			defer cleanup()
+			w := testWallet(t)
 
 			for _, rec := range tt.records {
 				mineCoinbase(t, w, rec.branch, rec.height)
@@ -323,12 +329,10 @@ func TestLowestStaleBlockHeight(t *testing.T) {
 	}
 }
 
-// TestRollbackToChainOrphanedCoinbase covers the reported failure: a coinbase
-// from an orphaned block survives in the store while the address manager has
-// long since been advanced over the canonical branch.
+// TestRollbackToChainOrphanedCoinbase checks the rollback when a coinbase from an orphaned block is still in the
+// store while the address manager has been advanced over the canonical branch.
 func TestRollbackToChainOrphanedCoinbase(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
 	canonical := mineCoinbase(t, w, canonicalBranch, forkHeight+10)
@@ -356,8 +360,7 @@ func TestRollbackToChainOrphanedCoinbase(t *testing.T) {
 // unspent output of its own: it only spends one, which leaves a live UTXO
 // wrongly marked as spent.
 func TestRollbackToChainSpentOnlyBlock(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	spendable := mineCoinbase(t, w, canonicalBranch, forkHeight-5)
 	spender := spendCoinbase(t, w, orphanedBranch, forkHeight, spendable)
@@ -380,8 +383,7 @@ func TestRollbackToChainSpentOnlyBlock(t *testing.T) {
 // TestRollbackToChainDeepStaleBlock ensures a mismatch further below the tip
 // than the manager keeps block hashes for is still repaired.
 func TestRollbackToChainDeepStaleBlock(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	tip := forkHeight + waddrmgr.MaxReorgDepth
 	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
@@ -398,8 +400,7 @@ func TestRollbackToChainDeepStaleBlock(t *testing.T) {
 // TestRollbackToChainCanonicalStore ensures a wallet that agrees with the
 // chain is left untouched.
 func TestRollbackToChainCanonicalStore(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	coinbase := mineCoinbase(t, w, canonicalBranch, forkHeight+10)
 	syncManagerTo(t, w, canonicalBranch, forkHeight, tipHeight)
@@ -412,11 +413,9 @@ func TestRollbackToChainCanonicalStore(t *testing.T) {
 	assert.Equal(t, tipHeight, w.Manager.SyncedTo().Height)
 }
 
-// TestRollbackToChainStaleManager is a regression test for the pre-existing
-// repair path, where the address manager itself holds the stale hashes.
+// TestRollbackToChainStaleManager checks the rollback when the address manager itself holds the stale hashes.
 func TestRollbackToChainStaleManager(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	coinbase := mineCoinbase(t, w, canonicalBranch, forkHeight+10)
 	syncManagerTo(t, w, orphanedBranch, forkHeight-1, forkHeight+20)
@@ -429,11 +428,10 @@ func TestRollbackToChainStaleManager(t *testing.T) {
 	assert.Equal(t, forkHeight-1, w.Manager.SyncedTo().Height)
 }
 
-// TestDisconnectBlockNotChainSynced pins the current behavior of the live
-// disconnect path, which this change only instruments.
+// TestDisconnectBlockNotChainSynced checks that the live disconnect path changes nothing while the wallet is not chain
+// synced: the block's credits stay and the sync height does not move.
 func TestDisconnectBlockNotChainSynced(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
 	syncManagerTo(t, w, orphanedBranch, forkHeight, forkHeight)
@@ -453,8 +451,7 @@ func TestDisconnectBlockNotChainSynced(t *testing.T) {
 // hash, height and header time of the new tip, the hash recorded at the disconnected height stays until a block
 // replaces it, and the transactions of the disconnected block are rolled back.
 func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
-	w, cleanup := testWallet(t)
-	defer cleanup()
+	w := testWallet(t)
 
 	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight+1)
 	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight+1)
@@ -484,4 +481,77 @@ func TestDisconnectBlockKeepsForkPointHash(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, hasStoredCredit(t, w, orphan))
+}
+
+// TestDisconnectBlockAfterStop delivers a disconnected tip after Wallet.Stop has cleared the chain client, as a
+// notification handled during shutdown does. The disconnect is ignored because the wallet is no longer synced, so the
+// next start finds the stale tip and rolls it back.
+func TestDisconnectBlockAfterStop(t *testing.T) {
+	w := testWallet(t)
+
+	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight+1)
+	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight+1)
+	setBirthdayBlock(t, w)
+	w.SetChainSynced(true)
+	w.Stop()
+	require.Nil(t, w.ChainClient())
+
+	var err error
+	require.NotPanics(t, func() {
+		err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+			return w.disconnectBlock(tx, blockMeta(orphanedBranch, forkHeight+1))
+		})
+	})
+	require.NoError(t, err)
+	require.False(t, w.ChainSynced())
+
+	assert.True(t, hasStoredCredit(t, w, orphan))
+	assert.Equal(t, forkHeight+1, w.Manager.SyncedTo().Height)
+}
+
+func TestLaggingCachePreservesPendingCoinbaseSpend(t *testing.T) {
+	w := testWallet(t)
+	client := &chainReadClient{tip: tipHeight}
+	w.chainClient = client
+	setSyncedTip(t, w, forkHeight-1)
+	setSyncedTip(t, w, tipHeight)
+	setBirthdayBlock(t, w)
+	op := addCredit(t, w, forkHeight, true, 100_000)
+	signed := sendTo(t, w, 50_000, 1)
+	require.Equal(t, op, signed.TxIn[0].PreviousOutPoint)
+	client.tip = forkHeight - 1
+	require.Error(t, w.rollbackToChain(client))
+	require.Equal(t, tipHeight, w.SyncedTo().Height)
+	client.tip = tipHeight
+	require.NoError(t, w.rollbackToChain(client))
+	rec := txDetails(t, w, signed.TxHash())
+	require.NotNil(t, rec)
+	require.Equal(t, signed.WitnessHash(), rec.MsgTx.WitnessHash())
+	require.Empty(t, eligibleOutputs(t, w, 0, 1))
+}
+
+// Older wallets can have an orphan below a canonical reward. Repair must
+// replay that reward without forgetting a still valid signed spend.
+func TestRepairPreservesPendingCoinbaseSpend(t *testing.T) {
+	w := testWallet(t)
+	client := &chainReadClient{tip: tipHeight}
+	w.chainClient = client
+	setSyncedTip(t, w, forkHeight-1)
+	setSyncedTip(t, w, tipHeight)
+	setBirthdayBlock(t, w)
+	orphan := mineCoinbase(t, w, orphanedBranch, forkHeight)
+	reward := addCredit(t, w, forkHeight+10, true, 100_000)
+	signed := sendTo(t, w, 50_000, 1)
+	require.Equal(t, reward, signed.TxIn[0].PreviousOutPoint)
+	require.NoError(t, w.rollbackToChain(client))
+	require.Nil(t, txDetails(t, w, orphan.Hash))
+	require.Equal(t, forkHeight-1, w.SyncedTo().Height)
+	rec := txDetails(t, w, signed.TxHash())
+	require.NotNil(t, rec)
+	require.Equal(t, signed.WitnessHash(), rec.MsgTx.WitnessHash())
+	require.Equal(t, reward, addCredit(t, w, forkHeight+10, true, 100_000))
+	for h := forkHeight; h <= tipHeight; h++ {
+		setSyncedTip(t, w, h)
+	}
+	require.Empty(t, eligibleOutputs(t, w, 0, 1))
 }

@@ -29,7 +29,15 @@ should trust that certificate.
 | --- | --- |
 | `--rpccert`, `--rpckey` | Use this certificate pair instead of the generated one |
 | `--onetimetlskey` | Generate a new pair each startup and write only the certificate. Refuses to start if the key file already exists |
-| `--noservertls` | Serve plain HTTP |
+| `--noservertls` | Serve plain HTTP. Only allowed when every `--rpclisten` address is a loopback address |
+
+With `--noservertls`, Oyster refuses to start unless every RPC listener is a
+loopback address: `localhost`, an address in 127.0.0.0/8, or `::1`. A wildcard
+(`0.0.0.0`, `::`), an empty host (`:44207`), any other IP address and any other
+host name (host names are not resolved) are not loopback. The default
+listeners are loopback. The same rule applies to `--noclienttls`, which is
+only allowed when `--rpcconnect` (the pearld address) is a loopback address;
+in SPV mode `--rpcconnect` is not used and the option is not checked.
 
 When TLS is on, the server requires TLS 1.3 and pins ALPN to HTTP/1.1.
 Clients that only support TLS 1.2 cannot connect.
@@ -103,6 +111,29 @@ allocates change internally.
 - `listsinceblock`
 - `listtransactions`
 
+**Compatibility change for `gettransaction`**
+
+`amount` is the net payment in PRL, excluding the known fee. A transfer to
+another receive address in the same wallet has an amount of zero. The wallet
+reports a known fee as a negative value when it paid every input. The
+top-level `fee` is omitted for zero or unknown fees, including transactions
+where another party contributed inputs.
+
+`details` follows the same per-output rules as `listtransactions`. The wallet
+omits change. Each send row repeats the transaction fee, so count it once per
+transaction. `listtransactions` counts transactions for `count` and `from`,
+even if one transaction has several rows.
+
+`listaddresstransactions` matches the complete output script, including the
+witness version. Each transaction that credits a requested address contributes
+all its usual history rows once, even when several credits match. Confirmed
+transactions appear oldest first, followed by pending transactions. An empty
+address list returns no rows.
+
+Use `lastblock` from `listsinceblock` as the next request's block hash. It
+comes from the same chain view as the results. After a reorganization, retry
+from a known common ancestor if the wallet reports `Block not found`.
+
 ### Coins and sending
 
 - `listlockunspent`
@@ -111,6 +142,12 @@ allocates change internally.
 - `sendfrom`
 - `sendmany`
 - `sendtoaddress`
+
+A returned transaction ID identifies a recorded payment. Relay can still be
+uncertain if the reply from pearld was lost or SPV peers did not accept it.
+Use `rebroadcasttransaction` with that ID to retry. Creating another payment
+could pay the recipient twice. `removetransaction` releases the inputs and
+forgets pending descendants locally. A peer can still mine the original.
 
 Keys imported with earlier releases are not supported. The wallet ignores
 them: it has no `imported` account, does not watch their addresses, and does
@@ -135,6 +172,10 @@ oyster v1.6.3 on a copy of the wallet directory, unlock the wallet with
 - `walletlock`
 - `walletpassphrase`
 - `walletpassphrasechange`
+
+`signmessage` and `verifymessage` use Oyster’s original Taproot message
+format. It encodes the message in an `OP_RETURN` output of a virtual
+version-2 transaction. BIP-322 verifiers use a different transaction format.
 
 ### Oyster extensions
 

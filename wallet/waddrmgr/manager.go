@@ -7,6 +7,7 @@ package waddrmgr
 import (
 	"crypto/rand"
 	"crypto/sha512"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -85,7 +86,7 @@ const (
 // Reserved accounts may never be renamed, and other accounts may not be
 // renamed to a reserved name.
 func isReservedAccountName(name string) bool {
-	return name == ImportedAddrAccountName
+	return name == ImportedAddrAccountName || name == "*"
 }
 
 // isReservedAccountNum returns true if the account number is reserved.
@@ -114,11 +115,6 @@ var FastScryptOptions = ScryptOptions{
 	R: 8,
 	P: 1,
 }
-
-// addrKey is the key under which a scoped manager caches a managed address: the
-// script address of the address, which for a pay-to-taproot address is its
-// witness program.
-type addrKey string
 
 // accountInfo houses the current state of the internal and external branches
 // of an account along with the extended keys needed to derive new keys.  It
@@ -329,26 +325,31 @@ func errScopeNotFound(scope KeyScope) error {
 	return managerError(ErrScopeNotFound, str, nil)
 }
 
-// Address returns a managed address given the passed address if it is known to
-// the address manager. A managed address differs from the passed address in
-// that it also potentially contains extra information needed to sign
-// transactions such as the associated private key.
+// Address returns the matching wallet address. Propagate database and
+// derivation errors so block processing cannot silently skip a payment.
 func (m *Manager) Address(ns walletdb.ReadBucket,
 	address btcutil.Address) (ManagedAddress, error) {
 
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
 
-	addr, err := m.scopedManager.Address(ns, address)
-	if err != nil {
+	// The key cache can be ahead of the reader. Require membership
+	// in its account index before returning a cached address.
+	account, err := m.scopedManager.AddrAccount(ns, address)
+	if IsError(err, ErrAddressNotFound) {
 		return nil, errAddressNotFound(address)
 	}
-
-	return addr, nil
+	if err != nil {
+		return nil, err
+	}
+	addr, err := m.scopedManager.Address(ns, address)
+	if err == nil && addr.InternalAccount() != account {
+		return nil, managerError(ErrDatabase, fmt.Sprintf("address index disagrees with account for %v", address), nil)
+	}
+	return addr, err
 }
 
-// errAddressNotFound returns the error for an address the scoped manager does not know. Every lookup error of the
-// scoped manager is reported this way.
+// errAddressNotFound identifies the address the wallet does not know.
 func errAddressNotFound(address btcutil.Address) error {
 	str := fmt.Sprintf("unable to find key for addr %v", address)
 	return managerError(ErrAddressNotFound, str, nil)
@@ -358,12 +359,11 @@ func errAddressNotFound(address btcutil.Address) error {
 func (m *Manager) MarkUsed(ns walletdb.ReadWriteBucket, address btcutil.Address) error {
 	m.mtx.RLock()
 	defer m.mtx.RUnlock()
-
-	if _, err := m.scopedManager.Address(ns, address); err != nil {
+	err := m.scopedManager.MarkUsed(ns, address)
+	if IsError(err, ErrAddressNotFound) {
 		return errAddressNotFound(address)
 	}
-
-	return m.scopedManager.MarkUsed(ns, address)
+	return err
 }
 
 // AddrAccount returns the account to which the given address belongs. We also
@@ -371,19 +371,11 @@ func (m *Manager) MarkUsed(ns walletdb.ReadWriteBucket, address btcutil.Address)
 func (m *Manager) AddrAccount(ns walletdb.ReadBucket,
 	address btcutil.Address) (*ScopedKeyManager, uint32, error) {
 
-	m.mtx.RLock()
-	defer m.mtx.RUnlock()
-
-	if _, err := m.scopedManager.Address(ns, address); err != nil {
-		return nil, 0, errAddressNotFound(address)
-	}
-
-	accNo, err := m.scopedManager.AddrAccount(ns, address)
+	ma, err := m.Address(ns, address)
 	if err != nil {
 		return nil, 0, err
 	}
-
-	return m.scopedManager, accNo, nil
+	return m.scopedManager, ma.InternalAccount(), nil
 }
 
 // ForEachActiveAddress calls the given function with each active address
@@ -617,14 +609,19 @@ func (m *Manager) Unlock(ns walletdb.ReadBucket, passphrase []byte) error {
 	copy(m.cryptoKeyPriv[:], decryptedKey)
 	zero.Bytes(decryptedKey)
 
-	// Use the crypto private key to decrypt all of the account private
-	// extended keys.
-	if err := m.scopedManager.Unlock(m.cryptoKeyPriv); err != nil {
+	// An account loaded after the cache has been decrypted must see the
+	// unlocked state, so it decrypts its private key on first access.
+	scope := m.scopedManager
+	scope.mtx.Lock()
+	err = scope.unlock(m.cryptoKeyPriv)
+	if err == nil {
+		m.locked.Store(false)
+	}
+	scope.mtx.Unlock()
+	if err != nil {
 		m.lock()
 		return err
 	}
-
-	m.locked.Store(false)
 	saltedPassphrase := append(m.privPassphraseSalt[:], passphrase...)
 	m.hashedPrivPassphrase = sha512.Sum512(saltedPassphrase)
 	zero.Bytes(saltedPassphrase)
@@ -853,7 +850,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	}
 
 	// Load the BIP0086 key scope, the only scope the manager uses.
-	scope := KeyScopeBIP0086
+	scope := TaprootScope(chainParams)
 	if _, err := fetchReadScopeBucket(ns, &scope); err != nil {
 		return nil, errScopeNotFound(scope)
 	}
@@ -895,7 +892,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 
 	scopedManager := &ScopedKeyManager{
 		scope:            scope,
-		addrs:            make(map[addrKey]ManagedAddress),
+		addrs:            make(map[string]ManagedAddress),
 		acctInfo:         make(map[uint32]*accountInfo),
 		uncommittedAccts: make(map[uint32]struct{}),
 	}
@@ -938,13 +935,38 @@ func Open(ns walletdb.ReadBucket, pubPassphrase []byte,
 	return loadManager(ns, pubPassphrase, chainParams)
 }
 
-// createManagerKeyScope creates a new key scoped for a target manager's scope.
-// This partitions key derivation for a particular purpose+coin tuple, allowing
-// multiple address derivation schems to be maintained concurrently.
-func createManagerKeyScope(ns walletdb.ReadWriteBucket,
-	scope KeyScope, root *hdkeychain.ExtendedKey,
-	cryptoKeyPub, cryptoKeyPriv *snacl.CryptoKey) error {
+// storeAccount creates the same account row for initial restoration and
+// later account creation. Callers update the last account in the same write.
+func storeAccount(ns walletdb.ReadWriteBucket, scope KeyScope, coin *hdkeychain.ExtendedKey,
+	account uint32, name string, pub, priv *snacl.CryptoKey) error {
+	key, err := deriveAccountKey(coin, account)
+	if err == nil {
+		defer key.Zero()
+		err = checkBranchKeys(key)
+	}
+	if errors.Is(err, hdkeychain.ErrInvalidChild) {
+		return managerError(ErrKeyChain, "the provided seed is unusable", hdkeychain.ErrUnusableSeed)
+	}
+	if err != nil {
+		return managerError(ErrKeyChain, "cannot derive account or branch", err)
+	}
+	public, err := key.Neuter()
+	if err != nil {
+		return managerError(ErrKeyChain, "cannot derive public account key", err)
+	}
+	pubEnc, err := pub.Encrypt([]byte(public.String()))
+	if err != nil {
+		return managerError(ErrCrypto, "cannot encrypt public account key", err)
+	}
+	privEnc, err := priv.Encrypt([]byte(key.String()))
+	if err != nil {
+		return managerError(ErrCrypto, "cannot encrypt private account key", err)
+	}
+	return putDefaultAccountInfo(ns, &scope, account, pubEnc, privEnc, 0, 0, name)
+}
 
+func createManagerKeyScope(ns walletdb.ReadWriteBucket, scope KeyScope, root *hdkeychain.ExtendedKey,
+	cryptoKeyPub, cryptoKeyPriv *snacl.CryptoKey, count uint32) error {
 	// Derive the cointype key according to the passed scope.
 	coinTypeKeyPriv, err := deriveCoinTypeKey(root, scope)
 	if err != nil {
@@ -952,42 +974,6 @@ func createManagerKeyScope(ns walletdb.ReadWriteBucket,
 		return managerError(ErrKeyChain, str, err)
 	}
 	defer coinTypeKeyPriv.Zero()
-
-	// Derive the account key for the first account according our
-	// BIP0044-like derivation.
-	acctKeyPriv, err := deriveAccountKey(coinTypeKeyPriv, 0)
-	if err != nil {
-		// The seed is unusable if the any of the children in the
-		// required hierarchy can't be derived due to invalid child.
-		if err == hdkeychain.ErrInvalidChild {
-			str := "the provided seed is unusable"
-			return managerError(ErrKeyChain, str,
-				hdkeychain.ErrUnusableSeed)
-		}
-
-		return err
-	}
-
-	// Ensure the branch keys can be derived for the provided seed according
-	// to our BIP0044-like derivation.
-	if err := checkBranchKeys(acctKeyPriv); err != nil {
-		// The seed is unusable if the any of the children in the
-		// required hierarchy can't be derived due to invalid child.
-		if err == hdkeychain.ErrInvalidChild {
-			str := "the provided seed is unusable"
-			return managerError(ErrKeyChain, str,
-				hdkeychain.ErrUnusableSeed)
-		}
-
-		return err
-	}
-
-	// The address manager needs the public extended key for the account.
-	acctKeyPub, err := acctKeyPriv.Neuter()
-	if err != nil {
-		str := "failed to convert private key for account 0"
-		return managerError(ErrKeyChain, str, err)
-	}
 
 	// Encrypt the cointype keys with the associated crypto keys.
 	coinTypeKeyPub, err := coinTypeKeyPriv.Neuter()
@@ -1006,30 +992,22 @@ func createManagerKeyScope(ns walletdb.ReadWriteBucket,
 		return managerError(ErrCrypto, str, err)
 	}
 
-	// Encrypt the default account keys with the associated crypto keys.
-	acctPubEnc, err := cryptoKeyPub.Encrypt([]byte(acctKeyPub.String()))
-	if err != nil {
-		str := "failed to  encrypt public key for account 0"
-		return managerError(ErrCrypto, str, err)
-	}
-	acctPrivEnc, err := cryptoKeyPriv.Encrypt([]byte(acctKeyPriv.String()))
-	if err != nil {
-		str := "failed to encrypt private key for account 0"
-		return managerError(ErrCrypto, str, err)
-	}
-
 	// Save the encrypted cointype keys to the database.
 	err = putCoinTypeKeys(ns, &scope, coinTypePubEnc, coinTypePrivEnc)
 	if err != nil {
 		return err
 	}
 
-	// Save the information for the default account to the database.
-	err = putDefaultAccountInfo(
-		ns, &scope, DefaultAccountNum, acctPubEnc, acctPrivEnc, 0, 0,
-		defaultAccountName,
-	)
-	if err != nil {
+	for account := range count {
+		name := defaultAccountName
+		if account != 0 {
+			name = fmt.Sprintf("account-%d", account)
+		}
+		if err := storeAccount(ns, scope, coinTypeKeyPriv, account, name, cryptoKeyPub, cryptoKeyPriv); err != nil {
+			return err
+		}
+	}
+	if err := putLastAccount(ns, &scope, count-1); err != nil {
 		return err
 	}
 
@@ -1064,6 +1042,16 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	pubPassphrase, privPassphrase []byte,
 	chainParams *chaincfg.Params, config *ScryptOptions,
 	birthday time.Time) error {
+	return CreateWithAccounts(ns, rootKey, pubPassphrase, privPassphrase, chainParams, config, birthday, 1)
+}
+
+// CreateWithAccounts initializes consecutive BIP86 accounts before any scan.
+func CreateWithAccounts(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
+	pubPassphrase, privPassphrase []byte, chainParams *chaincfg.Params, config *ScryptOptions,
+	birthday time.Time, count uint32) error {
+	if count == 0 || count > MaxAccountNum+1 {
+		return managerError(ErrAccountNumTooHigh, "invalid account count", nil)
+	}
 
 	// The root key is what every account and address is derived from.
 	if rootKey == nil {
@@ -1085,7 +1073,8 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	}
 
 	// Perform the initial bucket creation and database namespace setup.
-	if err := createManagerNS(ns); err != nil {
+	scope := TaprootScope(chainParams)
+	if err := createManagerNS(ns, scope); err != nil {
 		return maybeConvertDbError(err)
 	}
 
@@ -1181,9 +1170,9 @@ func Create(ns walletdb.ReadWriteBucket, rootKey *hdkeychain.ExtendedKey,
 	}
 
 	// Next, we'll create the hardened cointype key of the BIP0086
-	// scope, as well as its first default account.
+	// scope and the requested accounts.
 	err = createManagerKeyScope(
-		ns, KeyScopeBIP0086, rootKey, cryptoKeyPub, cryptoKeyPriv,
+		ns, scope, rootKey, cryptoKeyPub, cryptoKeyPriv, count,
 	)
 	if err != nil {
 		return maybeConvertDbError(err)

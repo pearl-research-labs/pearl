@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"fmt"
-	"reflect"
 	"testing"
 	"time"
 
@@ -11,6 +10,8 @@ import (
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	_ "github.com/pearl-research-labs/pearl/wallet/walletdb/bdb"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -144,21 +145,9 @@ func (s *mockBirthdayStore) SetBirthdayBlock(block waddrmgr.BlockStamp) error {
 func TestBirthdaySanityCheckEmptyBirthdayBlock(t *testing.T) {
 	t.Parallel()
 
-	chainConn := &mockChainConn{}
-
-	// Our birthday store will reflect that we don't have a birthday block
-	// set, so we should not attempt a sanity check.
-	birthdayStore := &mockBirthdayStore{}
-
-	birthdayBlock, err := birthdaySanityCheck(chainConn, birthdayStore)
-	if !waddrmgr.IsError(err, waddrmgr.ErrBirthdayBlockNotSet) {
-		t.Fatalf("expected ErrBirthdayBlockNotSet, got %v", err)
-	}
-
-	if birthdayBlock != nil {
-		t.Fatalf("expected birthday block to be nil due to not being "+
-			"set, got %v", *birthdayBlock)
-	}
+	birthdayBlock, err := birthdaySanityCheck(&mockChainConn{}, &mockBirthdayStore{})
+	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrBirthdayBlockNotSet), "want ErrBirthdayBlockNotSet, got %v", err)
+	require.Nil(t, birthdayBlock)
 }
 
 // TestBirthdaySanityCheckVerifiedBirthdayBlock ensures that a sanity check is
@@ -182,129 +171,54 @@ func TestBirthdaySanityCheckVerifiedBirthdayBlock(t *testing.T) {
 		},
 	}
 
-	// Now, we'll run the sanity check. We should see that the birthday
-	// block hasn't changed.
 	birthdayBlock, err := birthdaySanityCheck(chainConn, birthdayStore)
-	if err != nil {
-		t.Fatalf("unable to sanity check birthday block: %v", err)
-	}
-	if !reflect.DeepEqual(*birthdayBlock, expectedBirthdayBlock) {
-		t.Fatalf("expected birthday block %v, got %v",
-			expectedBirthdayBlock, birthdayBlock)
-	}
+	require.NoError(t, err)
+	require.Equal(t, expectedBirthdayBlock, *birthdayBlock)
 
-	// To ensure the sanity check didn't proceed, we'll check our synced to
-	// height, as this value should have been modified if a new candidate
-	// was found.
-	if birthdayStore.syncedTo.Height != chainTip {
-		t.Fatalf("expected synced height remain the same (%d), got %d",
-			chainTip, birthdayStore.syncedTo.Height)
-	}
+	// The synced height would have moved to a new candidate had the check run.
+	require.Equal(t, int32(chainTip), birthdayStore.syncedTo.Height)
 }
 
-// TestBirthdaySanityCheckLowerEstimate ensures that we can properly locate a
-// better birthday block candidate if our estimate happens to be too far back in
-// the chain.
-func TestBirthdaySanityCheckLowerEstimate(t *testing.T) {
+// TestBirthdaySanityCheckEstimate ensures that a better birthday block candidate is found when the stored estimate
+// is too far back or too far ahead in the chain, and that the synced height moves to it, so the wallet does not miss
+// any events from that block on.
+func TestBirthdaySanityCheckEstimate(t *testing.T) {
 	t.Parallel()
 
-	// We'll start by defining our birthday timestamp to be around the
-	// timestamp of the 1337th block.
+	// The birthday is around the timestamp of the 1337th block of a 5000 block chain.
 	genesisTimestamp := chainParams.GenesisBlock.BlockHeader().Timestamp
 	birthday := genesisTimestamp.Add(1337 * defaultBlockInterval)
-
-	// We'll establish a connection to a mock chain of 5000 blocks.
-	chainConn := createMockChainConn(
-		chainParams.GenesisBlock, 5000, defaultBlockInterval,
-	)
-
-	// Our birthday store will reflect that our birthday block is currently
-	// set as the genesis block. This value is too low and should be
-	// adjusted by the sanity check.
-	birthdayStore := &mockBirthdayStore{
-		birthday: birthday,
-		birthdayBlock: &waddrmgr.BlockStamp{
-			Hash:      *chainParams.GenesisHash,
-			Height:    0,
-			Timestamp: genesisTimestamp,
-		},
-		birthdayBlockVerified: false,
-		syncedTo: waddrmgr.BlockStamp{
-			Height: 5000,
-		},
-	}
-
-	// We'll perform the sanity check and determine whether we were able to
-	// find a better birthday block candidate.
-	birthdayBlock, err := birthdaySanityCheck(chainConn, birthdayStore)
-	if err != nil {
-		t.Fatalf("unable to sanity check birthday block: %v", err)
-	}
-	if birthday.Sub(birthdayBlock.Timestamp) >= birthdayBlockDelta {
-		t.Fatalf("expected birthday block timestamp=%v to be within "+
-			"%v of birthday timestamp=%v", birthdayBlock.Timestamp,
-			birthdayBlockDelta, birthday)
-	}
-
-	// Finally, our synced to height should now reflect our new birthday
-	// block to ensure the wallet doesn't miss any events from this point
-	// forward.
-	if !reflect.DeepEqual(birthdayStore.syncedTo, *birthdayBlock) {
-		t.Fatalf("expected syncedTo and birthday block to match: "+
-			"%v vs %v", birthdayStore.syncedTo, birthdayBlock)
-	}
-}
-
-// TestBirthdaySanityCheckHigherEstimate ensures that we can properly locate a
-// better birthday block candidate if our estimate happens to be too far in the
-// chain.
-func TestBirthdaySanityCheckHigherEstimate(t *testing.T) {
-	t.Parallel()
-
-	// We'll start by defining our birthday timestamp to be around the
-	// timestamp of the 1337th block.
-	genesisTimestamp := chainParams.GenesisBlock.BlockHeader().Timestamp
-	birthday := genesisTimestamp.Add(1337 * defaultBlockInterval)
-
-	// We'll establish a connection to a mock chain of 5000 blocks.
-	chainConn := createMockChainConn(
-		chainParams.GenesisBlock, 5000, defaultBlockInterval,
-	)
-
-	// Our birthday store will reflect that our birthday block is currently
-	// set as the chain tip. This value is too high and should be adjusted
-	// by the sanity check.
+	chainConn := createMockChainConn(chainParams.GenesisBlock, 5000, defaultBlockInterval)
 	bestBlock := chainConn.blocks[chainConn.blockHashes[5000]]
-	birthdayStore := &mockBirthdayStore{
-		birthday: birthday,
-		birthdayBlock: &waddrmgr.BlockStamp{
-			Hash:      bestBlock.BlockHash(),
-			Height:    5000,
-			Timestamp: bestBlock.BlockHeader().Timestamp,
-		},
-		birthdayBlockVerified: false,
-		syncedTo: waddrmgr.BlockStamp{
-			Height: 5000,
-		},
-	}
 
-	// We'll perform the sanity check and determine whether we were able to
-	// find a better birthday block candidate.
-	birthdayBlock, err := birthdaySanityCheck(chainConn, birthdayStore)
-	if err != nil {
-		t.Fatalf("unable to sanity check birthday block: %v", err)
+	tests := []struct {
+		name     string
+		estimate waddrmgr.BlockStamp
+	}{
+		{
+			name:     "lower",
+			estimate: waddrmgr.BlockStamp{Hash: *chainParams.GenesisHash, Timestamp: genesisTimestamp},
+		},
+		{
+			name: "higher",
+			estimate: waddrmgr.BlockStamp{
+				Hash: bestBlock.BlockHash(), Height: 5000, Timestamp: bestBlock.BlockHeader().Timestamp,
+			},
+		},
 	}
-	if birthday.Sub(birthdayBlock.Timestamp) >= birthdayBlockDelta {
-		t.Fatalf("expected birthday block timestamp=%v to be within "+
-			"%v of birthday timestamp=%v", birthdayBlock.Timestamp,
-			birthdayBlockDelta, birthday)
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	// Finally, our synced to height should now reflect our new birthday
-	// block to ensure the wallet doesn't miss any events from this point
-	// forward.
-	if !reflect.DeepEqual(birthdayStore.syncedTo, *birthdayBlock) {
-		t.Fatalf("expected syncedTo and birthday block to match: "+
-			"%v vs %v", birthdayStore.syncedTo, birthdayBlock)
+			birthdayStore := &mockBirthdayStore{
+				birthday:      birthday,
+				birthdayBlock: &tt.estimate,
+				syncedTo:      waddrmgr.BlockStamp{Height: 5000},
+			}
+			birthdayBlock, err := birthdaySanityCheck(chainConn, birthdayStore)
+			require.NoError(t, err)
+			assert.Less(t, birthday.Sub(birthdayBlock.Timestamp), birthdayBlockDelta)
+			assert.Equal(t, *birthdayBlock, birthdayStore.syncedTo)
+		})
 	}
 }

@@ -150,6 +150,8 @@ var errorCodeStrings = map[ErrorCode]string{
 	ErrTooManyAddresses:       "ErrTooManyAddresses",
 	ErrWrongPassphrase:        "ErrWrongPassphrase",
 	ErrEmptyPassphrase:        "ErrEmptyPassphrase",
+	ErrBirthdayBlockNotSet:    "ErrBirthdayBlockNotSet",
+	ErrBlockNotFound:          "ErrBlockNotFound",
 	ErrScopeNotFound:          "ErrScopeNotFound",
 	ErrUnsupportedAccountType: "ErrUnsupportedAccountType",
 	ErrUnsupportedAddressType: "ErrUnsupportedAddressType",

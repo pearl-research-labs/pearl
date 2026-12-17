@@ -6,8 +6,10 @@ package wallet
 
 import (
 	"bytes"
+	"errors"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -33,52 +35,38 @@ func (w *Wallet) handleChainNotifications() {
 		return
 	}
 
-	catchUpHashes := func(w *Wallet, client chain.Interface,
-		height int32) error {
-		// TODO(aakselrod): There's a race condition here, which
-		// happens when a reorg occurs between the
-		// RescanProgress notification and the last GetBlockHash
-		// call. The solution when using pearld is to make pearld
-		// send blockconnected notifications with each block
-		// the way Neutrino does, and get rid of the loop. The
-		// other alternative is to check the final hash and,
-		// if it doesn't match the original hash returned by
-		// the notification, to roll back and restart the
-		// rescan.
-		log.Infof("Catching up block hashes to height %d, this might take a while", height)
-		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+	// Never advance past a replacement block on the strength of a height
+	// alone. Check the branch and the hash named by the rescan before
+	// committing any of the new hashes.
+	catchUpHashes := func(height int32, expected *chainhash.Hash) error {
+		tip := w.Manager.SyncedTo()
+		if height < tip.Height {
+			return nil
+		}
+		var blocks []waddrmgr.BlockStamp
+		for tip.Height < height {
+			next, err := nextBlock(chainClient, tip)
+			if err != nil {
+				return err
+			}
+			blocks = append(blocks, next)
+			tip = next
+		}
+		if expected == nil || tip.Hash != *expected {
+			return wtxmgr.ErrBlockReplaced
+		}
+		if len(blocks) == 0 {
+			return nil
+		}
+		return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 			ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-			startBlock := w.Manager.SyncedTo()
-
-			for i := startBlock.Height + 1; i <= height; i++ {
-				hash, err := client.GetBlockHash(int64(i))
-				if err != nil {
-					return err
-				}
-				header, err := chainClient.GetBlockHeader(hash)
-				if err != nil {
-					return err
-				}
-
-				bs := waddrmgr.BlockStamp{
-					Height:    i,
-					Hash:      *hash,
-					Timestamp: header.Timestamp,
-				}
-				err = w.Manager.SetSyncedTo(ns, &bs)
-				if err != nil {
+			for i := range blocks {
+				if err := w.Manager.SetSyncedTo(ns, &blocks[i]); err != nil {
 					return err
 				}
 			}
 			return nil
 		})
-		if err != nil {
-			log.Errorf("Failed to update address manager sync state for height %d: %v", height, err)
-		}
-
-		log.Info("Done catching up block hashes")
-		return err
 	}
 
 	waitForSync := func(birthdayBlock *waddrmgr.BlockStamp) error {
@@ -92,9 +80,6 @@ func (w *Wallet) handleChainNotifications() {
 				// we actually need to re-try.
 				retryDelay = w.syncRetryInterval
 
-				// Sync may be interrupted by actions such as
-				// locking the wallet. Try again after waiting a
-				// bit.
 				err = w.syncWithChain(birthdayBlock)
 				if err != nil {
 					if w.ShuttingDown() {
@@ -115,6 +100,21 @@ func (w *Wallet) handleChainNotifications() {
 		}
 	}
 
+	// resync checks the birthday block, so that the sync does not miss relevant events, and then syncs with the backend.
+	resync := func() error {
+		w.SetChainSynced(false)
+		birthdayStore := &walletBirthdayStore{
+			db:      w.db,
+			manager: w.Manager,
+		}
+		birthdayBlock, err := birthdaySanityCheck(chainClient, birthdayStore)
+		if err != nil && !waddrmgr.IsError(err, waddrmgr.ErrBirthdayBlockNotSet) {
+			log.Errorf("Unable to sanity check wallet birthday block: %v", err)
+		}
+
+		return waitForSync(birthdayBlock)
+	}
+
 	for {
 		select {
 		case n, ok := <-chainClient.Notifications():
@@ -126,27 +126,7 @@ func (w *Wallet) handleChainNotifications() {
 			var err error
 			switch n := n.(type) {
 			case chain.ClientConnected:
-				// Before attempting to sync with our backend,
-				// we'll make sure that our birthday block has
-				// been set correctly to potentially prevent
-				// missing relevant events.
-				birthdayStore := &walletBirthdayStore{
-					db:      w.db,
-					manager: w.Manager,
-				}
-				birthdayBlock, err := birthdaySanityCheck(
-					chainClient, birthdayStore,
-				)
-				if err != nil && !waddrmgr.IsError(
-					err, waddrmgr.ErrBirthdayBlockNotSet,
-				) {
-
-					log.Errorf("Unable to sanity check wallet birthday block: %v",
-						err)
-				}
-
-				err = waitForSync(birthdayBlock)
-				if err != nil {
+				if err := resync(); err != nil {
 					log.Infof("Stopped waiting for wallet sync due to error: %v", err)
 
 					return
@@ -164,7 +144,8 @@ func (w *Wallet) handleChainNotifications() {
 				notificationName = "block disconnected"
 			case chain.RelevantTx:
 				err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-					return w.addRelevantTx(tx, n.TxRecord, n.Block)
+					_, err := w.addRelevantTx(tx, n.TxRecord, n.Block)
+					return err
 				})
 				notificationName = "relevant transaction"
 			case chain.FilteredBlockConnected:
@@ -172,11 +153,8 @@ func (w *Wallet) handleChainNotifications() {
 				if len(n.RelevantTxs) > 0 {
 					err = walletdb.Update(w.db, func(
 						tx walletdb.ReadWriteTx) error {
-						var err error
 						for _, rec := range n.RelevantTxs {
-							err = w.addRelevantTx(tx, rec,
-								n.Block)
-							if err != nil {
+							if _, err := w.addRelevantTx(tx, rec, n.Block); err != nil {
 								return err
 							}
 						}
@@ -186,19 +164,18 @@ func (w *Wallet) handleChainNotifications() {
 				notificationName = "filtered block connected"
 
 			case *chain.RescanProgress:
-				err = catchUpHashes(w, chainClient, n.Height)
+				err = catchUpHashes(n.Height, &n.Hash)
 				notificationName = "rescan progress"
 				log.Infof("Rescanned through block %v (height %d)", n.Hash, n.Height)
 			case *chain.RescanFinished:
-				err = catchUpHashes(w, chainClient, n.Height)
+				err = catchUpHashes(n.Height, n.Hash)
 				notificationName = "rescan finished"
 				// The wallet is synced only if the hashes up to the rescanned height were recorded.
 				if err == nil {
 					w.SetChainSynced(true)
+					w.wg.Go(w.resendUnminedTxsAfterRescan)
 					log.Infof("Finished rescan (synced to block %s, height %d)", n.Hash, n.Height)
 				}
-
-				go w.resendUnminedTxsAfterRescan()
 			}
 			if err != nil {
 				// If we received a block connected notification
@@ -216,6 +193,24 @@ func (w *Wallet) handleChainNotifications() {
 
 				log.Errorf("Unable to process chain backend %v notification: %v", notificationName,
 					err)
+
+				// Nothing else retries a failed catch-up, and until one succeeds every connected block is
+				// dropped, so sync again after a pause. The same goes for a transaction of a block that replaced
+				// one the wallet holds: the sync rolls the wallet back to the chain and scans from there.
+				_, finished := n.(*chain.RescanFinished)
+				if finished || errors.Is(err, wtxmgr.ErrBlockReplaced) {
+					w.SetChainSynced(false)
+					select {
+					case <-time.After(w.syncRetryInterval):
+					case <-w.quitChan():
+						return
+					}
+					if err := resync(); err != nil {
+						log.Infof("Stopped waiting for wallet sync due to error: %v", err)
+
+						return
+					}
+				}
 			}
 		case <-w.quit:
 			return
@@ -270,7 +265,11 @@ func (w *Wallet) disconnectBlock(dbtx walletdb.ReadWriteTx, b wtxmgr.BlockMeta) 
 			}
 			bs.Hash = *hash
 
-			client := w.ChainClient()
+			// Stop clears the chain client while this handler can still be running.
+			client, err := w.requireChainClient()
+			if err != nil {
+				return err
+			}
 			header, err := client.GetBlockHeader(hash)
 			if err != nil {
 				return err
@@ -297,71 +296,47 @@ func (w *Wallet) disconnectBlock(dbtx walletdb.ReadWriteTx, b wtxmgr.BlockMeta) 
 	return nil
 }
 
-func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord, block *wtxmgr.BlockMeta) error {
-	addrmgrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
-	txmgrNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
+// addRelevantTx records a transaction and returns the wallet destinations
+// to watch. Use the same ownership decision for the credit and the watch.
+func (w *Wallet) addRelevantTx(dbtx walletdb.ReadWriteTx, rec *wtxmgr.TxRecord,
+	block *wtxmgr.BlockMeta) ([]btcutil.Address, error) {
 
-	// At the moment all notified transactions are assumed to actually be
-	// relevant.  This assumption will not hold true when SPV support is
-	// added, but until then, simply insert the transaction because there
-	// should either be one or more relevant inputs or outputs.
-	exists, err := w.TxStore.InsertTxCheckIfExists(txmgrNs, rec, block)
+	addrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
+	txNs := dbtx.ReadWriteBucket(wtxmgrNamespaceKey)
+	exists, err := w.TxStore.InsertTxCheckIfExists(txNs, rec, block)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	// If the transaction has already been recorded, we can return early.
-	// Note: Returning here is safe as we're within the context of an atomic
-	// database transaction, so we don't need to worry about the MarkUsed
-	// calls below.
-	if exists {
-		return nil
-	}
-
-	// Check every output to determine whether it is controlled by a wallet
-	// key.  If so, mark the output as a credit.
+	var owned []btcutil.Address
 	for i, output := range rec.MsgTx.TxOut {
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript,
-			w.chainParams)
+		_, addrs, _, err := txscript.ExtractPkScriptAddrs(output.PkScript, w.chainParams)
 		if err != nil {
-			// Non-standard outputs are skipped.
-			log.Warnf("Cannot extract non-std pkScript=%x",
-				output.PkScript)
-
 			continue
 		}
-
 		for _, addr := range addrs {
-			ma, err := w.Manager.Address(addrmgrNs, addr)
-
-			switch {
-			// Missing addresses are skipped.
-			case waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound):
+			ma, err := w.Manager.Address(addrNs, addr)
+			if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
 				continue
-
-			// Other errors should be propagated.
-			case err != nil:
-				return err
 			}
-
-			// TODO: Credits should be added with the
-			// account they belong to, so wtxmgr is able to
-			// track per-account balances.
-			err = w.TxStore.AddCredit(
-				txmgrNs, rec, block, uint32(i), ma.Internal(),
-			)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			err = w.Manager.MarkUsed(addrmgrNs, addr)
-			if err != nil {
-				return err
+			owned = append(owned, addr)
+			// Republishing may need to register the watch again. The
+			// original database update already credited the output.
+			if exists {
+				continue
 			}
-			log.Debugf("Marked address %v used", addr)
+			if err := w.TxStore.AddCredit(txNs, rec, block, uint32(i), ma.Internal()); err != nil {
+				return nil, err
+			}
+			if err := w.Manager.MarkUsed(addrNs, addr); err != nil {
+				return nil, err
+			}
 		}
 	}
-
-	return nil
+	return owned, nil
 }
 
 // chainConn is an interface that abstracts the chain connection logic required

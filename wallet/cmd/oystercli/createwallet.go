@@ -245,11 +245,8 @@ func wrapWords(s string, perLine int) string {
 	return b.String()
 }
 
-// importBirthday resolves the recovery start time for a restore. A restored
-// wallet only finds its addresses and balance by rescanning the chain from
-// the birthday, and oyster defaults a missing Bday to time.Now() — which
-// skips all history and leaves the wallet empty. An omitted birthday must
-// therefore mean "scan everything": the chain's genesis time.
+// Pass an explicit start time for older Oyster daemons that defaulted
+// missing birthdays to the current time, even on restore.
 func importBirthday(cfg *config, input string) time.Time {
 	if s := strings.TrimSpace(input); s != "" {
 		if t, err := time.Parse("2006-01-02", s); err == nil {

@@ -36,14 +36,12 @@ func requireManagerError(t *testing.T, err error, code waddrmgr.ErrorCode, msg s
 
 // TestV115SimnetAccountMethods runs the account and address methods of the wallet on a copy of the v1.1.5 simnet
 // wallet, which has three accounts with history, and checks their results and their errors for unknown accounts,
-// reserved and duplicate names, and a locked wallet. It does not run in parallel, since it sets the package-level key
-// scopes.
+// reserved and duplicate names, and a locked wallet.
 func TestV115SimnetAccountMethods(t *testing.T) {
-	useSimnetKeyScopes(t)
-	scope := waddrmgr.KeyScopeBIP0086
+	scope := waddrmgr.TaprootScope(&chaincfg.SimNetParams)
 
 	dir := copyV115Wallet(t)
-	loader := NewLoader(&chaincfg.SimNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	client := &notifyRecordingChainClient{}
@@ -74,19 +72,22 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 		require.Equal(t, balances(names, test.want), got, "minconf %d", test.minConf)
 	}
 
-	// The current address of each account is its last external address, which is unused, so asking again returns
-	// it again and nothing is handed to the chain client.
+	// Each last external address has a used legacy commitment. Advance
+	// once, watch the new address, and return it again while unused.
+	var watched []string
 	for _, current := range []struct {
 		account, index uint32
-	}{{0, 3}, {1, 1}, {2, 0}} {
+	}{{0, 4}, {1, 2}, {2, 1}} {
 		want := deriveV115Addr(t, scope, current.account, waddrmgr.ExternalBranch, current.index).String()
+		watched = append(watched, want)
 		for range 2 {
 			addr, err := w.CurrentAddress(current.account)
 			require.NoError(t, err)
 			require.Equal(t, want, addr.String(), "account %d", current.account)
 		}
 	}
-	require.Empty(t, client.notified)
+	require.Equal(t, watched, encodeAddrs(client.notified))
+	client.notified = nil
 
 	// Unknown accounts.
 	_, err = w.AccountNumber("nosuch")
@@ -136,7 +137,7 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	client.notified = nil
 	ext, err := w.NewAddress(2)
 	require.NoError(t, err)
-	require.Equal(t, deriveV115Addr(t, scope, 2, waddrmgr.ExternalBranch, 1).String(), ext.String())
+	require.Equal(t, deriveV115Addr(t, scope, 2, waddrmgr.ExternalBranch, 2).String(), ext.String())
 	change, err := testChangeAddress(w, 2)
 	require.NoError(t, err)
 	require.Equal(t, deriveV115Addr(t, scope, 2, waddrmgr.InternalBranch, 1).String(), change.String())
@@ -165,9 +166,8 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 
 	err = w.RenameAccount(1, "default")
 	requireManagerError(t, err, waddrmgr.ErrDuplicateAccount, "account with the same name already exists")
-	// The reserved name is the name of the stored imported account, so it is refused as a duplicate.
 	err = w.RenameAccount(1, waddrmgr.ImportedAddrAccountName)
-	requireManagerError(t, err, waddrmgr.ErrDuplicateAccount, "account with the same name already exists")
+	requireManagerError(t, err, waddrmgr.ErrInvalidAccount, "reserved account name")
 	err = w.RenameAccount(1, "")
 	requireManagerError(t, err, waddrmgr.ErrInvalidAccount, "accounts may not be named the empty string")
 	err = w.RenameAccount(waddrmgr.ImportedAddrAccount, "imports")
@@ -187,7 +187,7 @@ func TestV115SimnetAccountMethods(t *testing.T) {
 	// Renames and the new account are stored.
 	w.Lock()
 	require.NoError(t, loader.UnloadWallet())
-	loader = NewLoader(&chaincfg.SimNetParams, dir, true, defaultDBTimeout, 250)
+	loader = NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 	w, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
@@ -208,7 +208,7 @@ func TestCurrentAddressAfterUseAndReopen(t *testing.T) {
 	dir := t.TempDir()
 	open := func(create bool) (*Wallet, *Loader, *notifyRecordingChainClient) {
 		t.Helper()
-		loader := NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+		loader := NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
 		var (
 			w   *Wallet
 			err error

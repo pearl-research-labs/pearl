@@ -24,7 +24,8 @@ func applySPVMinedTransaction(t *testing.T, w *Wallet, tx *wire.MsgTx) wtxmgr.Bl
 	record, err := wtxmgr.NewTxRecordFromMsgTx(tx, block.Time)
 	require.NoError(t, err)
 	require.NoError(t, walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
-		return w.addRelevantTx(dbtx, record, &block)
+		_, err := w.addRelevantTx(dbtx, record, &block)
+		return err
 	}))
 	return block
 }
@@ -41,8 +42,7 @@ func storedSPVTxDetails(t *testing.T, w *Wallet, hash chainhash.Hash) *wtxmgr.Tx
 }
 
 func TestSPVRetainedPaymentLaterConfirms(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 	rejection := spvInvalid(t)
 	w.chainClient = &scriptedChainClient{backEnd: "neutrino", send: func(*wire.MsgTx) error {
@@ -75,8 +75,7 @@ func TestSPVRetainedPaymentLaterConfirms(t *testing.T) {
 }
 
 func TestSPVMinedConflictRemovesRetainedDescendants(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	funding := fundWallet(t, w, 100_000)
 
 	// Sign an alternative spend while the funding output is available, but leave it unpublished until it arrives in

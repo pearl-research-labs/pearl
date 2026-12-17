@@ -40,94 +40,30 @@ var (
 	ErrExists = errors.New("wallet already exists")
 )
 
-// loaderConfig contains the configuration options for the loader.
-type loaderConfig struct {
-	walletSyncRetryInterval time.Duration
-}
-
-// defaultLoaderConfig returns the default configuration options for the loader.
-func defaultLoaderConfig() *loaderConfig {
-	return &loaderConfig{
-		walletSyncRetryInterval: defaultSyncRetryInterval,
-	}
-}
-
-// LoaderOption is a configuration option for the loader.
-type LoaderOption func(*loaderConfig)
-
-// WithWalletSyncRetryInterval specifies the interval at which the wallet
-// should retry syncing to the chain if it encounters an error.
-func WithWalletSyncRetryInterval(interval time.Duration) LoaderOption {
-	return func(c *loaderConfig) {
-		c.walletSyncRetryInterval = interval
-	}
-}
-
-// Loader implements the creating of new and opening of existing wallets, while
-// providing a callback system for other subsystems to handle the loading of a
-// wallet.  This is primarily intended for use by the RPC servers, to enable
-// methods and services which require the wallet when the wallet is loaded by
-// another subsystem.
+// Loader implements the creating of new and opening of existing wallets.
 //
 // Loader is safe for concurrent access.
 type Loader struct {
-	cfg            *loaderConfig
-	callbacks      []func(*Wallet)
-	chainParams    *chaincfg.Params
-	dbDirPath      string
-	noFreelistSync bool
-	timeout        time.Duration
-	recoveryWindow uint32
-	wallet         *Wallet
-	db             walletdb.DB
-	mu             sync.Mutex
+	chainParams *chaincfg.Params
+	dbDirPath   string
+	timeout     time.Duration
+	wallet      *Wallet
+	db          walletdb.DB
+	mu          sync.Mutex
+
+	// syncRetryInterval is the wait between attempts of the initial sync of a wallet the loader opens.  Tests
+	// shorten it.
+	syncRetryInterval time.Duration
 }
 
-// NewLoader constructs a Loader with an optional recovery window. If the
-// recovery window is non-zero, the wallet will attempt to recovery addresses
-// starting from the last SyncedTo height.
-func NewLoader(chainParams *chaincfg.Params, dbDirPath string,
-	noFreelistSync bool, timeout time.Duration, recoveryWindow uint32,
-	opts ...LoaderOption) *Loader {
-
-	cfg := defaultLoaderConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
+// NewLoader constructs a Loader for the wallet database in dbDirPath.  timeout bounds the wait for the database's
+// file lock.  The database is opened without freelist sync, and the wallet syncs with address recovery (see Open).
+func NewLoader(chainParams *chaincfg.Params, dbDirPath string, timeout time.Duration) *Loader {
 	return &Loader{
-		cfg:            cfg,
-		chainParams:    chainParams,
-		dbDirPath:      dbDirPath,
-		noFreelistSync: noFreelistSync,
-		timeout:        timeout,
-		recoveryWindow: recoveryWindow,
-	}
-}
-
-// onLoaded executes each added callback and prevents loader from loading any
-// additional wallets.  Requires mutex to be locked.
-func (l *Loader) onLoaded(w *Wallet) {
-	for _, fn := range l.callbacks {
-		fn(w)
-	}
-
-	l.wallet = w
-	l.callbacks = nil // not needed anymore
-}
-
-// RunAfterLoad adds a function to be executed when the loader creates or opens
-// a wallet.  Functions are executed in a single goroutine in the order they are
-// added.
-func (l *Loader) RunAfterLoad(fn func(*Wallet)) {
-	l.mu.Lock()
-	if l.wallet != nil {
-		w := l.wallet
-		l.mu.Unlock()
-		fn(w)
-	} else {
-		l.callbacks = append(l.callbacks, fn)
-		l.mu.Unlock()
+		chainParams:       chainParams,
+		dbDirPath:         dbDirPath,
+		timeout:           timeout,
+		syncRetryInterval: defaultSyncRetryInterval,
 	}
 }
 
@@ -181,32 +117,36 @@ func (l *Loader) CreateNewWallet(pubPassphrase, privPassphrase, seed []byte,
 	if err != nil {
 		return nil, err
 	}
-	l.db, err = walletdb.Create(
-		"bdb", dbPath, l.noFreelistSync, l.timeout, false,
-	)
+	db, err := walletdb.Create("bdb", dbPath, true, l.timeout, false)
 	if err != nil {
 		return nil, err
 	}
 
+	// Close the file on every failed create or open so a retry can acquire it.
+	defer func() {
+		if l.wallet == nil {
+			_ = db.Close()
+		}
+	}()
+
 	// Initialize the newly created database for the wallet before opening.
 	err = Create(
-		l.db, pubPassphrase, privPassphrase, rootKey, l.chainParams, bday,
+		db, pubPassphrase, privPassphrase, rootKey, l.chainParams, bday,
 	)
 	if err != nil {
 		return nil, err
 	}
 
 	// Open the newly-created wallet.
-	w, err := OpenWithRetry(
-		l.db, pubPassphrase, l.chainParams, l.recoveryWindow,
-		l.cfg.walletSyncRetryInterval,
-	)
+	w, err := Open(db, pubPassphrase, l.chainParams)
 	if err != nil {
 		return nil, err
 	}
+	w.syncRetryInterval = l.syncRetryInterval
 	w.Start()
 
-	l.onLoaded(w)
+	l.db = db
+	l.wallet = w
 	return w, nil
 }
 
@@ -228,18 +168,13 @@ func (l *Loader) OpenExistingWallet(pubPassphrase []byte) (*Wallet, error) {
 
 	// Open the database using the boltdb backend.
 	dbPath := filepath.Join(l.dbDirPath, WalletDBName)
-	l.db, err = walletdb.Open(
-		"bdb", dbPath, l.noFreelistSync, l.timeout, false,
-	)
+	l.db, err = walletdb.Open("bdb", dbPath, true, l.timeout, false)
 	if err != nil {
 		log.Errorf("Failed to open database: %v", err)
 		return nil, err
 	}
 
-	w, err := OpenWithRetry(
-		l.db, pubPassphrase, l.chainParams, l.recoveryWindow,
-		l.cfg.walletSyncRetryInterval,
-	)
+	w, err := Open(l.db, pubPassphrase, l.chainParams)
 	if err != nil {
 		// If opening the wallet fails (e.g. because of wrong
 		// passphrase), we must close the backing database to
@@ -251,9 +186,10 @@ func (l *Loader) OpenExistingWallet(pubPassphrase []byte) (*Wallet, error) {
 
 		return nil, err
 	}
+	w.syncRetryInterval = l.syncRetryInterval
 	w.Start()
 
-	l.onLoaded(w)
+	l.wallet = w
 	return w, nil
 }
 
@@ -288,6 +224,7 @@ func (l *Loader) UnloadWallet() error {
 
 	l.wallet.Stop()
 	l.wallet.WaitForShutdown()
+	l.wallet.Manager.Close()
 	err := l.db.Close()
 	if err != nil {
 		return err

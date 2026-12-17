@@ -21,7 +21,7 @@ func (w *Wallet) SignMessage(addr *btcutil.AddressTaproot, message string) (stri
 	if addr == nil || !addr.IsForNet(w.chainParams) {
 		return "", waddrmgr.ManagerError{ErrorCode: waddrmgr.ErrAddressNotFound, Description: "invalid address for this network"}
 	}
-	a, err := w.AddressInfo(addr)
+	a, err := w.taprootAddress(addr)
 	if err != nil {
 		return "", err
 	}
@@ -30,7 +30,7 @@ func (w *Wallet) SignMessage(addr *btcutil.AddressTaproot, message string) (stri
 		return "", err
 	}
 	defer key.Zero()
-	return signOysterMessage(key, nil, addr, message)
+	return signOysterMessage(key, a.TapscriptRoot(), addr, message)
 }
 
 // Oyster signatures use a legacy pair of version-2 virtual transactions.
@@ -41,7 +41,7 @@ func messageTransaction(addr *btcutil.AddressTaproot, message string) (*wire.Msg
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create script: %w", err)
 	}
-	data, err := txscript.NullDataScript([]byte(message))
+	data, err := messageNullData(message)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to create message script: %w", err)
 	}
@@ -100,6 +100,16 @@ func VerifyMessage(addr *btcutil.AddressTaproot, signature, message string) (boo
 		return false, nil
 	}
 	return vm.Execute() == nil, nil
+}
+
+// messageNullData returns the OP_RETURN script of to_sign that carries message. A message of at most 80 bytes gets
+// the standard null-data script, as in every release, so its signatures stay the same. A longer one is pushed whole;
+// the script is never executed or relayed, so only the script size limit applies.
+func messageNullData(message string) ([]byte, error) {
+	if len(message) <= txscript.MaxDataCarrierSize {
+		return txscript.NullDataScript([]byte(message))
+	}
+	return txscript.NewScriptBuilder().AddOp(txscript.OP_RETURN).AddFullData([]byte(message)).Script()
 }
 
 // serializeWitnessStack serializes a witness stack into the Oyster message signature format.

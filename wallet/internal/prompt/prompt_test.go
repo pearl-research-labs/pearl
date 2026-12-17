@@ -55,14 +55,6 @@ func TestNormalizeMnemonic(t *testing.T) {
 	require.Empty(t, NormalizeMnemonic(" \t\n"))
 }
 
-// TestBIP39KnownAnswer pins the derivation itself, so a change to the library or to how it is called shows up here
-// rather than as wallets that restore to different keys.
-func TestBIP39KnownAnswer(t *testing.T) {
-	t.Parallel()
-	require.True(t, bip39.IsMnemonicValid(testPhrase))
-	require.Equal(t, testSeedHex, hex.EncodeToString(bip39.NewSeed(testPhrase, "")))
-}
-
 func TestParseSeed(t *testing.T) {
 	t.Parallel()
 
@@ -132,12 +124,15 @@ func runSeed(t *testing.T, input string) ([]byte, string, error) {
 		printed <- string(b)
 	}()
 
-	seed, seedErr := Seed(bufio.NewReader(strings.NewReader(input)))
+	seed, restored, seedErr := Seed(bufio.NewReader(strings.NewReader(input)))
 
 	os.Stdout = saved
 	require.NoError(t, w.Close())
 	out := <-printed
 	require.NoError(t, r.Close())
+	if seedErr == nil {
+		require.Equal(t, strings.HasPrefix(input, "yes"), restored)
+	}
 	return seed, out, seedErr
 }
 

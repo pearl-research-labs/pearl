@@ -26,6 +26,14 @@ var (
 	txStoreVersion1 = []byte{0, 0, 0, 1}
 )
 
+// txStoreError is an expected transaction store error: errors.Is matches kind, and the text is text.
+type txStoreError struct {
+	kind error
+	text string
+}
+
+func (e txStoreError) Error() string { return e.text }
+
 // storedVersions returns the raw version values of the address manager and the transaction store in the wallet
 // database at dbPath, nil for a value that is not stored.
 func storedVersions(t *testing.T, dbPath string) ([]byte, []byte) {
@@ -81,7 +89,7 @@ func TestOpenStoredVersions(t *testing.T) {
 
 	// Create the wallet once and give every case its own copy of the database file.
 	dir := t.TempDir()
-	loader := NewLoader(&chaincfg.TestNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.TestNetParams, dir, defaultDBTimeout)
 	seed := bytes.Repeat([]byte{0x5a}, 32)
 	_, err := loader.CreateNewWallet([]byte(InsecurePubPassphrase), []byte("priv"), seed, time.Unix(1700000000, 0))
 	require.NoError(t, err)
@@ -137,29 +145,21 @@ func TestOpenStoredVersions(t *testing.T) {
 		{
 			name:    "transaction store version missing",
 			addrVer: addrMgrVersion1,
-			wantErr: wtxmgr.Error{
-				Code: wtxmgr.ErrNoExists,
-				Desc: "no transaction store exists in namespace",
-			},
+			wantErr: txStoreError{wtxmgr.ErrNoExists, "no transaction store exists in namespace"},
 		},
 		{
 			name:    "transaction store version 0",
 			addrVer: addrMgrVersion1,
 			txVer:   []byte{0, 0, 0, 0},
-			wantErr: wtxmgr.Error{
-				Code: wtxmgr.ErrNeedsUpgrade,
-				Desc: "a database upgrade is required to upgrade wtxmgr from recorded version 0 to the latest " +
-					"version 1",
-			},
+			wantErr: txStoreError{wtxmgr.ErrNeedsUpgrade, "a database upgrade is required to upgrade wtxmgr from " +
+				"recorded version 0 to the latest version 1"},
 		},
 		{
 			name:    "transaction store version 2",
 			addrVer: addrMgrVersion1,
 			txVer:   []byte{0, 0, 0, 2},
-			wantErr: wtxmgr.Error{
-				Code: wtxmgr.ErrUnknownVersion,
-				Desc: "version recorded version 2 is newer that latest understood version 1",
-			},
+			wantErr: txStoreError{wtxmgr.ErrUnknownVersion, "version recorded version 2 is newer that latest " +
+				"understood version 1"},
 		},
 		{
 			name:    "both version 2",
@@ -181,7 +181,7 @@ func TestOpenStoredVersions(t *testing.T) {
 			before, err := os.ReadFile(dbPath)
 			require.NoError(t, err)
 
-			loader := NewLoader(&chaincfg.TestNetParams, caseDir, true, defaultDBTimeout, 250)
+			loader := NewLoader(&chaincfg.TestNetParams, caseDir, defaultDBTimeout)
 			_, err = loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 
 			switch want := tc.wantErr.(type) {
@@ -196,11 +196,9 @@ func TestOpenStoredVersions(t *testing.T) {
 				require.Equal(t, want, got)
 				require.Equal(t, want.Error(), err.Error())
 
-			case wtxmgr.Error:
-				var got wtxmgr.Error
-				require.True(t, errors.As(err, &got), "%T: %v", err, err)
-				require.Equal(t, want, got)
-				require.Equal(t, want.Error(), err.Error())
+			case txStoreError:
+				require.ErrorIs(t, err, want.kind)
+				require.EqualError(t, err, want.text)
 			}
 
 			addrVer, txVer := storedVersions(t, dbPath)
@@ -218,7 +216,6 @@ func TestOpenStoredVersions(t *testing.T) {
 // TestV115StoredVersions pins that the database written by v1.1.5 stores version 1 for both stores, and that opening
 // it with this release keeps both as they are.
 func TestV115StoredVersions(t *testing.T) {
-	useSimnetKeyScopes(t)
 	dir := copyV115Wallet(t)
 	dbPath := filepath.Join(dir, WalletDBName)
 
@@ -226,7 +223,7 @@ func TestV115StoredVersions(t *testing.T) {
 	require.Equal(t, addrMgrVersion1, addrVer)
 	require.Equal(t, txStoreVersion1, txVer)
 
-	loader := NewLoader(&chaincfg.SimNetParams, dir, true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.SimNetParams, dir, defaultDBTimeout)
 	_, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	require.NoError(t, loader.UnloadWallet())

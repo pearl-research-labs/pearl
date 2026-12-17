@@ -27,11 +27,9 @@ func (c *heightCountingChainClient) GetBlockHeight(*chainhash.Hash) (int32, erro
 
 // TestV115BlockHeight pins that the v1.1.5 simnet wallet stores the hash of every block from the genesis block to its
 // sync height, and that BlockHeight and ListSinceBlock answer from those hashes. Since the stored hashes reach the
-// genesis block, a hash the wallet does not store is not found without asking the chain backend. It does not run in
-// parallel, since it sets the package-level key scopes.
+// genesis block, a hash the wallet does not store is not found without asking the chain backend.
 func TestV115BlockHeight(t *testing.T) {
-	useSimnetKeyScopes(t)
-	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
@@ -75,10 +73,9 @@ func TestV115BlockHeight(t *testing.T) {
 // TestV115ListSinceBlockSyncBlock pins that ListSinceBlock returns the sync block of the database transaction it
 // lists the transactions with: the committed block while a transaction that advances the sync height is
 // uncommitted, and the new block once it has committed, also before its commit callbacks have moved the manager's
-// in-memory block. It does not run in parallel, since it sets the package-level key scopes.
+// in-memory block.
 func TestV115ListSinceBlockSyncBlock(t *testing.T) {
-	useSimnetKeyScopes(t)
-	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), true, defaultDBTimeout, 250)
+	loader := NewLoader(&chaincfg.SimNetParams, copyV115Wallet(t), defaultDBTimeout)
 	w, err := loader.OpenExistingWallet([]byte(InsecurePubPassphrase))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, loader.UnloadWallet()) })
@@ -139,8 +136,7 @@ func (db *afterViewDB) View(f func(walletdb.ReadTx) error, reset func()) error {
 }
 
 func TestListSinceBlockRevalidatesStartAfterReorg(t *testing.T) {
-	w, _ := testWallet(t)
-	t.Cleanup(w.Stop)
+	w := testWallet(t)
 	syncManagerTo(t, w, orphanedBranch, forkHeight-2, forkHeight)
 	setBirthdayBlock(t, w)
 	old := w.Manager.SyncedTo()
@@ -154,8 +150,7 @@ func TestListSinceBlockRevalidatesStartAfterReorg(t *testing.T) {
 }
 
 func TestListSinceBlockRequiresKnownTip(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	w.chainClient = &chainReadClient{tip: 1}
 	release := setSyncedToHeld(t, w, waddrmgr.BlockStamp{Height: 1})
 	release()
@@ -178,8 +173,7 @@ func (c *changingCursorClient) GetBlockHash(height int64) (*chainhash.Hash, erro
 }
 
 func TestListSinceBlockChecksTipBeforeMissingCursor(t *testing.T) {
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	setSyncedTip(t, w, 7)
 	w.chainClient = &changingCursorClient{}
 	_, _, err := w.ListSinceBlock(nil, 2)

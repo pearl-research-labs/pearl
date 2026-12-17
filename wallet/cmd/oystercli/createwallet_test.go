@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestExtractSeed(t *testing.T) {
@@ -49,7 +50,7 @@ func TestImportBirthday(t *testing.T) {
 	assert.Equal(t, genesis, importBirthday(cfg, "   "))
 
 	want, err := time.Parse("2006-01-02", "2026-05-01")
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, want, importBirthday(cfg, " 2026-05-01 "))
 }
 

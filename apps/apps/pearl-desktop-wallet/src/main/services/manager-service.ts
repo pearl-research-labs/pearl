@@ -83,31 +83,17 @@ class ManagerService implements ManagerApi {
 
   private async loadWallet(walletName: string, mode: 'create' | 'open') {
     const walletDataDir = this.resolveWalletDir(walletName);
-    const normalizedName = path.basename(walletDataDir);
-    const existingWallets = await this.getExistingWallets();
-    const isValidWalletExist = existingWallets.walletNames.includes(normalizedName);
-    const isInvalidSeedWalletCreated = fs.existsSync(walletDataDir) && !isValidWalletExist;
+    const dbPath = path.join(walletDataDir, getCurrentNetworkConfig().dataSubdir, 'wallet.db');
+    const exists = fs.existsSync(dbPath);
+    if (mode === 'open' && !exists) throw new Error('Wallet does not exist on this network');
+    if (mode === 'create' && exists) throw new Error('Wallet already exists');
 
-    if (isValidWalletExist && mode === 'create') {
-      throw new Error('Wallet data directory already exist, please use a different wallet name');
-    } else if (!isValidWalletExist && mode === 'open') {
-      throw new Error('Wallet data directory does not exist, please use a different wallet name');
-    }
-
+    await this.stopWalletProcess();
+    this.currentWallet = null;
+    this.walletProcess = null;
+    this.walletService = null;
     assertPathContained(this.walletBaseDir, walletDataDir);
-    try {
-      ensureDataDir(walletDataDir);
-    } catch (error) {
-      if (isInvalidSeedWalletCreated) {
-        console.log(
-          'A wallet with invalid seed was created previously - hence only the wallet name dir was created - we should not throw'
-        );
-      } else {
-        throw new Error(
-          `Failed to create wallet data directory: ${error instanceof Error ? error.message : 'Unknown error'}`
-        );
-      }
-    }
+    ensureDataDir(walletDataDir);
 
     const config = {
       ...getBaseConfig(),
@@ -117,23 +103,11 @@ class ManagerService implements ManagerApi {
 
     this.walletService = new WalletService(config);
     this.walletProcess = new WalletProcess(config, this.walletService);
+    return this.walletProcess;
   }
 
   stopWalletProcess(options: { force?: boolean } = {}): Promise<void> {
     return this.walletProcess?.stop(options) ?? Promise.resolve();
-  }
-
-  async startWalletProcess() {
-    if (!this.walletProcess) {
-      throw new Error('Wallet process not initialized');
-    }
-
-    if (this.walletProcess.getStatus().isRunning === false) {
-      const startResult = await this.walletProcess.start();
-      if (!startResult.success) {
-        throw new Error(`Failed to start wallet service: ${startResult.message}`);
-      }
-    }
   }
 
   lockWallet(): Promise<void> {
@@ -177,10 +151,8 @@ class ManagerService implements ManagerApi {
     return promise;
   }
 
-  // Fast path for the Lock button while the wallet is mid-block-recovery. The `walletlock` RPC would sit on
-  // Wallet.walletLocker -> `<-endRecovery()` for up to a minute, so we skip it entirely and give the child two seconds
-  // to stop before killing it. Safe because bbolt write txns are atomic at commit; a mid-batch kill just replays that
-  // batch on the next open.
+  // During recovery, stop the daemon directly so a busy RPC connection
+  // cannot hold up the Lock button.
   async forceLockWallet() {
     try {
       await this.stopWalletProcess({ force: true });
@@ -226,82 +198,38 @@ class ManagerService implements ManagerApi {
       console.log(`[ManagerService] No custom peer configured — relying on DNS seeders for peer discovery`);
     }
 
-    try {
-      await this.stopWalletProcess();
-    } catch (error) {
-      console.log('Failed to stop wallet process:', error);
+    const wallet = await this.loadWallet(walletName, 'open');
+    const result = await wallet.start();
+    if (!result.success) {
+      throw new Error(result.message);
     }
-
-    try {
-      await this.loadWallet(walletName, 'open');
-    } catch (error) {
-      console.log('Failed to load wallet:', error);
-    }
-
-    try {
-      await this.startWalletProcess();
-    } catch (error) {
-      console.log('Failed to start wallet process:', error);
-    }
-
     this.currentWallet = { name: walletName };
   }
 
-  async create(options: { name: string; password: string }) {
-    const { name, password } = options;
-
-    this.resolveWalletDir(name);
-
-    await this.stopWalletProcess();
-
-    await this.loadWallet(name, 'create');
-
-    const createResult = await this.walletProcess?.createWalletAndGetSeed(password || 'walletpass');
-    if (!createResult || !createResult.success || !createResult.seed) {
-      throw new Error(
-        `Failed to create wallet${createResult && 'error' in createResult ? `: ${createResult.error}` : ''}`
-      );
+  // Setup ends once the database is saved. The renderer can show the backup
+  // phrase even if starting Oyster later fails, and can retry opening by name.
+  async create({ name, password }: { name: string; password: string }) {
+    const wallet = await this.loadWallet(name, 'create');
+    const result = await wallet.createWalletAndGetSeed(password);
+    if (!result.success) {
+      throw new Error(result.error);
     }
-
-    const generatedSeed = createResult.seed;
-
-    await this.startWalletProcess();
-
-    this.currentWallet = { name };
-
-    return { seed: generatedSeed };
+    if (!result.seed) {
+      throw new Error('Created wallet without receiving a backup phrase');
+    }
+    return { seed: result.seed };
   }
 
-  async import(options: { name: string; seed: string; password?: string }) {
-    const { name, seed, password = 'walletpass' } = options;
-    const finalPassword = password && password.trim() ? password.trim() : 'walletpass';
-
-    if (!name) {
-      throw new Error('Wallet name is required');
-    }
-    if (!seed) {
+  async import({ name, seed, password }: { name: string; seed: string; password?: string }) {
+    if (!seed?.trim()) {
       throw new Error('Seed phrase is required');
     }
-    this.resolveWalletDir(name);
-
-    await this.stopWalletProcess();
-
-    await this.loadWallet(name, 'create');
-    const importResult = await this.walletProcess?.importWalletFromSeed(seed, finalPassword);
-    if (!importResult || !importResult.success) {
-      throw new Error(
-        `Failed to import wallet: ${importResult && 'error' in importResult ? importResult.error : 'Unknown error'}`
-      );
+    const wallet = await this.loadWallet(name, 'create');
+    const result = await wallet.importWalletFromSeed(seed, password);
+    if (!result.success) {
+      throw new Error(result.error);
     }
-
-    try {
-      await this.startWalletProcess();
-    } catch (error) {
-      console.log('Failed to start wallet process:', error);
-    }
-
-    this.currentWallet = { name };
-    return { name, seed };
+    return { name };
   }
 
   async getExistingWallets() {

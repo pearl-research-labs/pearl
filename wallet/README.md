@@ -11,7 +11,7 @@ Public and private keys are derived using the hierarchical deterministic format
 described by [BIP0032](https://github.com/bitcoin/bips/blob/master/bip-0032.mediawiki).
 Unencrypted private keys are not supported and are never written to disk. Oyster
 uses the `m/86'/<coin type>'/<account>'/<branch>/<address index>` HD path for
-all derived addresses, as described by
+new addresses, as described by
 [BIP0086](https://github.com/bitcoin/bips/blob/master/bip-0086.mediawiki). Every
 address is a pay-to-taproot (P2TR) address.
 
@@ -73,11 +73,26 @@ oyster -u rpcuser -P rpcpass
 
 See [sample-oyster.conf](sample-oyster.conf) for the full list of options.
 
-## Restoring a wallet
+## Backups and restores
 
-Oyster normalizes English mnemonic words to lowercase and single spaces.
-An older release may have derived keys from the exact whitespace you
-entered. Keep the original database if the addresses differ.
+Stop Oyster before copying the wallet directory. Back up the database and
+seed separately and keep the passphrases safe. Before retiring an older
+wallet, compare a known receive address and the balance after syncing.
+
+- Seed recovery derives standard BIP86 addresses. It skips the experimental
+  `pq=true` addresses offered by earlier releases. An existing `wallet.db`
+  retains recorded addresses, named accounts and pending payments.
+- See the [instructions for imported keys](docs/user/json-rpc.md#coins-and-sending)
+  if you used `importprivkey`.
+- With `--createfromfile`, omit `Seed` to generate a new wallet. An empty
+  or null seed now fails so an incomplete restore cannot generate new keys.
+- A seed restore starts with the default account. Oyster scans from genesis
+  unless you supply `Bday` in `--createfromfile`. Set it no later than the
+  first use of the wallet. Discovery checks 250 unused addresses ahead on
+  each branch of each account present in the database.
+- Oyster normalizes English mnemonic words to lowercase and single spaces.
+  An older release may have derived keys from the exact whitespace you
+  entered. Keep the original database if the addresses differ.
 
 ## Issue Tracker
 

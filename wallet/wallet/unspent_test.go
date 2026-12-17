@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -63,7 +64,7 @@ type unspentFixture struct {
 func newUnspentFixture(t *testing.T) *unspentFixture {
 	t.Helper()
 
-	w, _ := testWallet(t)
+	w := testWallet(t)
 	setSyncedTip(t, w, unspentFixtureSynced)
 	account, err := w.NextAccount("second")
 	require.NoError(t, err)
@@ -151,7 +152,7 @@ func (f *unspentFixture) output(t *testing.T, outPoint wire.OutPoint) *fixtureOu
 }
 
 // creditLabels returns the labels of credits, in fixture order.
-func (f *unspentFixture) creditLabels(t *testing.T, credits []wtxmgr.Credit) string {
+func (f *unspentFixture) creditLabels(t *testing.T, credits []*ownedOutput) string {
 	t.Helper()
 
 	var amount btcutil.Amount
@@ -355,9 +356,13 @@ func TestOwnedUnspentListUnspentMaxConf(t *testing.T) {
 	}
 }
 
-// calculateAccountBalance returns the balance getbalance gives for account, or the error.
-func calculateAccountBalance(w *Wallet, account uint32, minconf int32) (btcutil.Amount, error) {
-	return w.CalculateAccountBalance(account, minconf)
+// bip86ScopeBucket returns the bucket of key scopes in the address manager namespace of tx, and the key of BIP0086's.
+func bip86ScopeBucket(tx walletdb.ReadWriteTx) (scopes walletdb.ReadWriteBucket, key []byte) {
+	var scopeKey [8]byte
+	scope := waddrmgr.TaprootScope(&chaincfg.TestNetParams)
+	binary.LittleEndian.PutUint32(scopeKey[:4], scope.Purpose)
+	binary.LittleEndian.PutUint32(scopeKey[4:], scope.Coin)
+	return tx.ReadWriteBucket(waddrmgrNamespaceKey).NestedReadWriteBucket([]byte("scope")), scopeKey[:]
 }
 
 // TestOwnedUnspentAgree checks that, for each minconf, the wallet balance is the sum of the account balances and of
@@ -448,24 +453,27 @@ func TestOwnedUnspentAddrAccountError(t *testing.T) {
 
 	f := newUnspentFixture(t)
 	require.NoError(t, walletdb.Update(f.w.db, func(tx walletdb.ReadWriteTx) error {
-		scope := waddrmgr.KeyScopeBIP0086
-		var scopeKey [8]byte
-		binary.LittleEndian.PutUint32(scopeKey[:4], scope.Purpose)
-		binary.LittleEndian.PutUint32(scopeKey[4:], scope.Coin)
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		return ns.NestedReadWriteBucket([]byte("scope")).DeleteNestedBucket(scopeKey[:])
+		scopes, key := bip86ScopeBucket(tx)
+		return scopes.DeleteNestedBucket(key)
 	}))
 	requireScopeNotFound := func(t *testing.T, err error, call string) {
 		t.Helper()
 		assert.True(t, waddrmgr.IsError(err, waddrmgr.ErrScopeNotFound), "%s: want ErrScopeNotFound, got %v", call, err)
 	}
 
+	// A cache miss must surface the same storage failure. Reporting it as
+	// a foreign address would let a block commit without its credits.
+	uncached, err := btcutil.NewAddressTaproot(make([]byte, 32), f.w.ChainParams())
+	require.NoError(t, err)
+	_, err = f.w.AddressInfo(uncached)
+	requireScopeNotFound(t, err, "AddressInfo")
+
 	for _, minconf := range []int32{0, 1} {
 		t.Run(fmt.Sprintf("minconf %d", minconf), func(t *testing.T) {
 			_, err := f.w.CalculateBalance(minconf)
 			requireScopeNotFound(t, err, "CalculateBalance")
 			for account := range uint32(2) {
-				_, err = calculateAccountBalance(f.w, account, minconf)
+				_, err = f.w.CalculateAccountBalance(account, minconf)
 				requireScopeNotFound(t, err, fmt.Sprintf("account %d balance", account))
 			}
 			// AccountBalances already fails reading the last account, before it walks the outputs.
@@ -496,14 +504,8 @@ func TestListUnspentAccountNameError(t *testing.T) {
 
 	f := newUnspentFixture(t)
 	require.NoError(t, walletdb.Update(f.w.db, func(tx walletdb.ReadWriteTx) error {
-		scope := waddrmgr.KeyScopeBIP0086
-		var scopeKey [8]byte
-		binary.LittleEndian.PutUint32(scopeKey[:4], scope.Purpose)
-		binary.LittleEndian.PutUint32(scopeKey[4:], scope.Coin)
-		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		idx := ns.NestedReadWriteBucket([]byte("scope")).NestedReadWriteBucket(scopeKey[:]).
-			NestedReadWriteBucket([]byte("acctididx"))
-		return idx.Delete([]byte{1, 0, 0, 0})
+		scopes, key := bip86ScopeBucket(tx)
+		return scopes.NestedReadWriteBucket(key).NestedReadWriteBucket([]byte("acctididx")).Delete([]byte{1, 0, 0, 0})
 	}))
 
 	_, err := f.w.ListUnspent(0, math.MaxInt32)

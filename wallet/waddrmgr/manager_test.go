@@ -74,7 +74,7 @@ func TestLocking(t *testing.T) {
 	err := mgr.Lock()
 	require.True(t, IsError(err, ErrLocked), "Lock while locked: %v", err)
 
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		require.NoError(t, unlock(privPassphrase))
 		require.False(t, mgr.IsLocked())
 	}
@@ -129,6 +129,7 @@ func TestNewAccountErrors(t *testing.T) {
 		{"duplicate name", "test", ErrDuplicateAccount},
 		{"empty name", "", ErrInvalidAccount},
 		{"reserved name", ImportedAddrAccountName, ErrInvalidAccount},
+		{"wildcard", "*", ErrInvalidAccount},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -152,8 +153,7 @@ func TestOpenOtherVersion(t *testing.T) {
 }
 
 // TestTaprootPubKeyDerivation tests that the manager derives the BIP0086 test vector addresses through
-// DeriveFromKeyPath, NextExternalAddresses, LastExternalAddress and NextInternalAddresses, and that each can be marked
-// used.
+// DeriveFromKeyPath, NextExternalAddresses, LastExternalAddress and NextInternalAddresses.
 func TestTaprootPubKeyDerivation(t *testing.T) {
 	t.Parallel()
 
@@ -232,12 +232,6 @@ func TestTaprootPubKeyDerivation(t *testing.T) {
 			return err
 		})
 		require.Equal(t, tc.want, address.Address().String(), tc.name)
-
-		updateNS(t, db, func(ns walletdb.ReadWriteBucket) error {
-			require.NoError(t, scopedMgr.MarkUsed(ns, address.Address()))
-			require.True(t, address.Used(ns), tc.name)
-			return nil
-		})
 	}
 }
 
@@ -573,12 +567,12 @@ func TestLoadAccountWithoutPrivKey(t *testing.T) {
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 		ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 
-		row, err := fetchAccountInfo(ns, &KeyScopeBIP0086, DefaultAccountNum)
+		row, err := fetchAccountInfo(ns, &mainNetScope, DefaultAccountNum)
 		if err != nil {
 			return err
 		}
 		return putDefaultAccountInfo(
-			ns, &KeyScopeBIP0086, DefaultAccountNum, row.pubKeyEncrypted, nil, row.nextExternalIndex,
+			ns, &mainNetScope, DefaultAccountNum, row.pubKeyEncrypted, nil, row.nextExternalIndex,
 			row.nextInternalIndex, row.name,
 		)
 	})
@@ -653,7 +647,7 @@ func TestOpenUnsupportedAddressType(t *testing.T) {
 			err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
 				ns := tx.ReadWriteBucket(waddrmgrNamespaceKey)
 
-				scopedBucket, err := fetchWriteScopeBucket(ns, &KeyScopeBIP0086)
+				scopedBucket, err := fetchWriteScopeBucket(ns, &mainNetScope)
 				if err != nil {
 					return err
 				}
@@ -661,7 +655,7 @@ func TestOpenUnsupportedAddressType(t *testing.T) {
 				if err := addrBucket.Put(addrHash, test.row); err != nil {
 					return err
 				}
-				return putAddrAccountIndex(ns, &KeyScopeBIP0086, ImportedAddrAccount, addrHash)
+				return putAddrAccountIndex(ns, &mainNetScope, ImportedAddrAccount, addrHash)
 			})
 			require.NoError(t, err)
 
@@ -733,7 +727,7 @@ func TestAccountPathsAndProperties(t *testing.T) {
 					AccountName:      test.name,
 					ExternalKeyCount: test.external,
 					InternalKeyCount: test.internal,
-					KeyScope:         KeyScopeBIP0086,
+					KeyScope:         mainNetScope,
 				}, props, stage)
 
 				for i, derived := range addrs[account] {
@@ -750,7 +744,7 @@ func TestAccountPathsAndProperties(t *testing.T) {
 					require.NoError(t, err, stage)
 					for _, a := range []ManagedAddress{derived, ma} {
 						scope, path := a.DerivationInfo()
-						require.Equal(t, KeyScopeBIP0086, scope, stage)
+						require.Equal(t, mainNetScope, scope, stage)
 						require.Equal(t, want, path, "%s: account %d address %d", stage, account, i)
 					}
 				}

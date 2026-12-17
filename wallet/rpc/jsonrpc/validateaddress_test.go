@@ -56,7 +56,7 @@ func TestValidateAddressAndDumpPrivKey(t *testing.T) {
 		t.Helper()
 		ma, err := w.AddressInfo(addr)
 		require.NoError(t, err)
-		pubKey := ma.PubKey()
+		pubKey := ma.(waddrmgr.ManagedTaprootAddress).PubKey()
 		tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
 		require.Equal(t, schnorr.SerializePubKey(tapKey), addr.ScriptAddress())
 		return hex.EncodeToString(pubKey.SerializeCompressed())
@@ -127,4 +127,49 @@ func TestValidateAddressAndDumpPrivKey(t *testing.T) {
 		_, rpcErr := callHandler(t, w, "dumpprivkey", external.String())
 		require.Equal(t, &ErrWalletUnlockNeeded, rpcErr)
 	})
+}
+
+func TestAddressHistoryIncludesWitnessVersion(t *testing.T) {
+	w := openV115Wallet(t)
+	utxos, err := w.ListUnspent(1, 100000)
+	require.NoError(t, err)
+	require.NotEmpty(t, utxos)
+	tr, err := btcutil.DecodeAddress(utxos[0].Address, w.ChainParams())
+	require.NoError(t, err)
+	mr, err := btcutil.NewAddressMerkleRoot(tr.ScriptAddress(), w.ChainParams())
+	require.NoError(t, err)
+	valid, err := validateAddress(&btcjson.ValidateAddressCmd{Address: mr.EncodeAddress()}, w)
+	require.NoError(t, err)
+	r, err := listAddressTransactions(&btcjson.ListAddressTransactionsCmd{Addresses: []string{mr.EncodeAddress()}}, w)
+	require.NoError(t, err)
+	require.False(t, valid.(btcjson.ValidateAddressWalletResult).IsMine)
+	require.Empty(t, r)
+}
+
+// Address filters select credits by full script and ignore duplicate requests.
+func TestAddressHistoryFilter(t *testing.T) {
+	w := openV115Wallet(t)
+	const addr = "rprl1p0g5cyy302347t7w5stwqcdaf9jk0lpqalu7345hsadxl0lujcu7sw2ncs3"
+	query := func(addresses []string) []btcjson.ListTransactionsResult {
+		t.Helper()
+		resp, rpcErr := callHandler(t, w, "listaddresstransactions", addresses)
+		require.Nil(t, rpcErr)
+		return resp.([]btcjson.ListTransactionsResult)
+	}
+	require.Equal(t, []btcjson.ListTransactionsResult{}, query([]string{}))
+	rows := query([]string{addr})
+	require.NotEmpty(t, rows)
+	require.Equal(t, rows, query([]string{addr, addr}))
+	tr, err := btcutil.DecodeAddress(addr, w.ChainParams())
+	require.NoError(t, err)
+	other, err := btcutil.NewAddressTaproot(tr.ScriptAddress(), &chaincfg.TestNetParams)
+	require.NoError(t, err)
+	for _, bad := range []string{"invalid", other.EncodeAddress()} {
+		_, rpcErr := callHandler(t, w, "listaddresstransactions", []string{addr, bad})
+		require.NotNil(t, rpcErr)
+		require.Equal(t, btcjson.ErrRPCInvalidAddressOrKey, rpcErr.Code)
+	}
+	_, rpcErr := callHandler(t, w, "listaddresstransactions", []string{addr}, "second")
+	require.NotNil(t, rpcErr)
+	require.Equal(t, btcjson.ErrRPCInvalidParameter, rpcErr.Code)
 }

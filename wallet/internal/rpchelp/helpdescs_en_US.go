@@ -91,8 +91,8 @@ var helpDescs = map[string]string{
 	"help--result1":    "Help for specified command",
 
 	// GetTransactionResult help.
-	"gettransactionresult-amount":          "The total amount this transaction credits to the wallet, valued in PRL",
-	"gettransactionresult-fee":             "The total input value minus the total output value, or 0 if 'txid' is not a sent transaction",
+	"gettransactionresult-amount":          "Net amount received in PRL, excluding known fees. Payments sent are negative",
+	"gettransactionresult-fee":             "The fee as a negative amount in PRL, omitted when zero or unknown",
 	"gettransactionresult-confirmations":   "The number of block confirmations of the transaction",
 	"gettransactionresult-blockhash":       "The hash of the block this transaction is mined in, or the empty string if unmined",
 	"gettransactionresult-blockindex":      "Unset",
@@ -101,15 +101,15 @@ var helpDescs = map[string]string{
 	"gettransactionresult-walletconflicts": "Unset",
 	"gettransactionresult-time":            "The earliest Unix time this transaction was known to exist",
 	"gettransactionresult-timereceived":    "The earliest Unix time this transaction was known to exist",
-	"gettransactionresult-details":         "Additional details for each recorded wallet credit and debit",
+	"gettransactionresult-details":         "Sent and received outputs, excluding change",
 	"gettransactionresult-hex":             "The transaction encoded as a hexadecimal string",
 
 	// GetTransactionDetailsResult help.
-	"gettransactiondetailsresult-account":           "DEPRECATED -- Unset",
-	"gettransactiondetailsresult-address":           "The address an output was paid to, or the empty string if the output is nonstandard or this detail is regarding a transaction input",
-	"gettransactiondetailsresult-category":          `The kind of detail: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "recv" for all other received outputs`,
-	"gettransactiondetailsresult-amount":            "The amount of a received output",
-	"gettransactiondetailsresult-fee":               "The included fee for a sent transaction",
+	"gettransactiondetailsresult-account":           "The receiving account, if known",
+	"gettransactiondetailsresult-address":           "The output address, if known",
+	"gettransactiondetailsresult-category":          `The kind of detail: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "receive" for all other received outputs`,
+	"gettransactiondetailsresult-amount":            "The output amount in PRL, negative for sends",
+	"gettransactiondetailsresult-fee":               "The total transaction fee in PRL, repeated on each send as a negative amount or zero if unknown",
 	"gettransactiondetailsresult-vout":              "The transaction output index",
 	"gettransactiondetailsresult-involveswatchonly": "Unset",
 
@@ -138,22 +138,22 @@ var helpDescs = map[string]string{
 	"listsinceblock--result1":            "Lists all transactions since the genesis block",
 
 	// ListSinceBlockResult help.
-	"listsinceblockresult-transactions": "JSON array of objects containing verbose details of the each transaction",
+	"listsinceblockresult-transactions": "Wallet entries after the given block, including pending transactions",
 	"listsinceblockresult-lastblock":    "Hash of the block with targetconfirmations confirmations, to pass as blockhash in a later call to listsinceblock, or the all-zero hash when no block has that many confirmations",
 
 	// ListTransactionsResult help.
-	"listtransactionsresult-account":            "DEPRECATED -- Unset",
+	"listtransactionsresult-account":            "The receiving account, if known",
 	"listtransactionsresult-address":            "Payment address for a transaction output",
-	"listtransactionsresult-category":           `The kind of transaction: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "recv" for all other received outputs.  Note: A single output may be included multiple times under different categories`,
-	"listtransactionsresult-amount":             "The value of the transaction output valued in PRL",
-	"listtransactionsresult-fee":                "The total input value minus the total output value for sent transactions",
+	"listtransactionsresult-category":           `The kind of transaction: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "receive" for all other received outputs.  Note: A single output may be included multiple times under different categories`,
+	"listtransactionsresult-amount":             "The output amount in PRL, negative for sends",
+	"listtransactionsresult-fee":                "The total transaction fee in PRL, repeated on each send as a negative amount or zero if unknown",
 	"listtransactionsresult-confirmations":      "The number of block confirmations of the transaction",
 	"listtransactionsresult-generated":          "Whether the transaction output is a coinbase output",
-	"listtransactionsresult-blockhash":          "The hash of the block this transaction is mined in, or the empty string if unmined",
-	"listtransactionsresult-blockheight":        "The block height containing the transaction.",
+	"listtransactionsresult-blockhash":          "The hash of the containing block, omitted for pending transactions",
+	"listtransactionsresult-blockheight":        "Unset",
 	"listtransactionsresult-blockindex":         "Unset",
-	"listtransactionsresult-blocktime":          "The Unix time of the block header this transaction is mined in, or 0 if unmined",
-	"listtransactionsresult-label":              "A comment for the address/transaction, if any",
+	"listtransactionsresult-blocktime":          "The Unix timestamp of the containing block, omitted for pending transactions",
+	"listtransactionsresult-label":              "Unset",
 	"listtransactionsresult-txid":               "The hash of the transaction",
 	"listtransactionsresult-vout":               "The transaction output index",
 	"listtransactionsresult-walletconflicts":    "Unset",
@@ -169,7 +169,7 @@ var helpDescs = map[string]string{
 	// ListTransactionsCmd help.
 	"listtransactions--synopsis":        "Returns a JSON array of objects containing verbose details for wallet transactions.",
 	"listtransactions-account":          "DEPRECATED -- Unused (must be unset or \"*\")",
-	"listtransactions-count":            "Maximum number of transactions to list, newest first; one transaction can produce several results",
+	"listtransactions-count":            "Maximum transactions to list, newest first. One transaction can produce several results",
 	"listtransactions-from":             "Number of transactions to skip, counting from the newest",
 	"listtransactions-includewatchonly": "Unused",
 
@@ -236,10 +236,10 @@ var helpDescs = map[string]string{
 	"sendtoaddress--result0":     "The transaction hash of the sent transaction",
 
 	// SignMessageCmd help.
-	"signmessage--synopsis": "Signs a message using the private key of a payment address.",
+	"signmessage--synopsis": "Signs a message for a Taproot address using the Oyster message format.",
 	"signmessage-address":   "Payment address of private key used to sign the message with",
 	"signmessage-message":   "Message to sign",
-	"signmessage--result0":  "The signed message encoded as a base64 string",
+	"signmessage--result0":  "The signature encoded as a base64 witness stack",
 
 	// ValidateAddressCmd help.
 	"validateaddress--synopsis": "Verify that an address is valid.\n" +
@@ -261,7 +261,7 @@ var helpDescs = map[string]string{
 	"validateaddresswalletresult-script":       "Unset",
 
 	// VerifyMessageCmd help.
-	"verifymessage--synopsis": "Verify a message was signed with the associated private key of some address.",
+	"verifymessage--synopsis": "Verifies an Oyster message signature for a Taproot address.",
 	"verifymessage-address":   "Address used to sign message",
 	"verifymessage-signature": "The signature to verify",
 	"verifymessage-message":   "The message to verify",
@@ -288,8 +288,8 @@ var helpDescs = map[string]string{
 	"getbestblockresult-height": "The blockchain height of the block",
 
 	// ListAddressTransactionsCmd help.
-	"listaddresstransactions--synopsis": "Returns a JSON array of objects containing verbose details for wallet transactions pertaining some addresses.",
-	"listaddresstransactions-addresses": "Addresses to filter transaction results by",
+	"listaddresstransactions--synopsis": "Returns all listing rows of each transaction crediting a requested address, oldest first. Matches the full output script.",
+	"listaddresstransactions-addresses": "Wallet addresses to match. An empty list returns no rows.",
 	"listaddresstransactions-account":   "Unused (must be unset or \"*\")",
 
 	// ListAllTransactionsCmd help.
