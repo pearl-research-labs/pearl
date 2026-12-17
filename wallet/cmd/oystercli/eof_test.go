@@ -355,18 +355,18 @@ func TestScreensAtEndOfInput(t *testing.T) {
 	}
 }
 
-// The accounts submenu with a script that creates an account and then ends: the account is created once.
+// End the input after inspecting the addresses of the default account.
 func TestAccountsScriptThenEndOfInput(t *testing.T) {
 	guard := newRunaway(50)
 	wallet := newFakeWallet(map[string]float64{"default": 1})
 	c, _ := fakeRPCClient(t, guard.counting(wallet.respond))
-	printed := endOfInput(t, "1\nspare\n")
+	printed := endOfInput(t, "1\n1\n")
 
 	err := finish(t, guard, func() error { return accountsScreen(c) })
 	printed()
 
 	require.ErrorIs(t, err, io.EOF)
-	assert.Equal(t, []string{"listaccounts[0]", "createnewaccount[spare]", "listaccounts[0]"}, wallet.called())
+	assert.Equal(t, []string{"listaccounts[0]", "getaddressesbyaccount[default]", "listaccounts[0]"}, wallet.called())
 }
 
 // lineInput hands out one line per Read whatever the buffer size, ends an unterminated last line, and keeps reporting

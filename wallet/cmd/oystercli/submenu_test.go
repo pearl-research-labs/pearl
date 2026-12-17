@@ -149,12 +149,6 @@ func (w *fakeWallet) respond(req rpcRequest) interface{} {
 	switch req.Method {
 	case "listaccounts":
 		return w.accounts
-	case "createnewaccount":
-		w.accounts[req.Params[0].(string)] = 0
-	case "renameaccount":
-		old, name := req.Params[0].(string), req.Params[1].(string)
-		w.accounts[name] = w.accounts[old]
-		delete(w.accounts, old)
 	case "getaddressesbyaccount":
 		return w.addrs
 	case "walletislocked":
@@ -188,11 +182,9 @@ func screen(lines ...string) string {
 var (
 	accountsMenu = screen(
 		"Accounts ",
-		"1. Create a new account",
-		"2. Rename an account",
-		"3. Show addresses of an account",
-		"4. Back",
-		"Enter a number between 1 and 4: ",
+		"1. Show addresses of an account",
+		"2. Back",
+		"Enter a number between 1 and 2: ",
 	)
 	securityMenu = screen(
 		"Security ",
@@ -292,157 +284,33 @@ var (
 		"│  savings   20.00 PRL  │",
 		"╰───────────────────────╯",
 	)
-	withSparePanel = screen(
-		"",
-		"Accounts",
-		"╭───────────────────────╮",
-		"│  default   1.50 PRL   │",
-		"│  imported  0.00 PRL   │",
-		"│  savings   20.00 PRL  │",
-		"│  spare     0.00 PRL   │",
-		"╰───────────────────────╯",
-	)
 )
 
 func TestAccountsScreen(t *testing.T) {
 	several := func() map[string]float64 { return map[string]float64{"default": 1.5, "savings": 20, "imported": 0} }
 	runScreenCases(t, accountsScreen, []screenCase{
 		{
-			name: "Enter takes the first item",
-			want: defaultPanel +
-				accountsMenu +
-				screen(
-					"New account name ",
-					"✓ Account \"spare\" created.",
-					"",
-					"Accounts",
-					"╭─────────────────────╮",
-					"│  default  1.50 PRL  │",
-					"│  spare    0.00 PRL  │",
-					"╰─────────────────────╯",
-				) +
-				accountsMenu,
-			wantCalls: []string{"listaccounts[0]", "createnewaccount[spare]", "listaccounts[0]"},
-			accounts:  map[string]float64{"default": 1.5},
-			steps:     []promptStep{pick(""), {"New account name", "spare"}, pick("4")},
-		},
-		{
-			name: "only the default account, rename offers the one account",
-			want: defaultPanel +
-				accountsMenu +
-				screen(
-					"Rename which account? ",
-					"1. default",
-					"There is only one option available; enter the number 1:",
-					"New name ",
-					"✓ Renamed \"default\" to \"main\".",
-					"",
-					"Accounts",
-					"╭──────────────────╮",
-					"│  main  1.50 PRL  │",
-					"╰──────────────────╯",
-				) +
-				accountsMenu,
-			wantCalls: []string{"listaccounts[0]", "renameaccount[default main]", "listaccounts[0]"},
-			accounts:  map[string]float64{"default": 1.5},
-			steps: []promptStep{pick("2"), {"enter the number 1:", "1"}, {"New name", "main"},
-				pick("4")},
-		},
-		{
-			name: "several accounts: create, show addresses, rename, Back",
-			want: severalPanel +
-				accountsMenu +
-				screen(
-					"New account name ",
-					"✓ Account \"spare\" created.",
-				) +
-				withSparePanel +
-				accountsMenu +
-				screen(
-					"Account ",
-					"1. default",
-					"2. imported",
-					"3. savings",
-					"4. spare",
-					"Enter a number between 1 and 4: ",
-					"",
-					"Addresses in \"savings\" (2)",
-					"╭───────────────────────────────────────────────────────────────────╮",
-					"│  prl1ptt05u0gzvrhtzxjygk0tnzy29pmgylr6nccsl349verhcs5hzqqs26rg9s  │",
-					"│  prl1paardr2nczq0rx5rqpfwnvpzm497zvux64y0f7wjgcs7xuuuh2nnqksluzv  │",
-					"╰───────────────────────────────────────────────────────────────────╯",
-				) +
-				withSparePanel +
-				accountsMenu +
-				screen(
-					"Rename which account? ",
-					"1. default",
-					"2. imported",
-					"3. savings",
-					"4. spare",
-					"Enter a number between 1 and 4: ",
-					"New name ",
-					"✓ Renamed \"spare\" to \"vault\".",
-					"",
-					"Accounts",
-					"╭───────────────────────╮",
-					"│  default   1.50 PRL   │",
-					"│  imported  0.00 PRL   │",
-					"│  savings   20.00 PRL  │",
-					"│  vault     0.00 PRL   │",
-					"╰───────────────────────╯",
-				) +
-				accountsMenu,
-			wantCalls: []string{
-				"listaccounts[0]",
-				"createnewaccount[spare]",
-				"listaccounts[0]",
-				"getaddressesbyaccount[savings]",
-				"listaccounts[0]",
-				"renameaccount[spare vault]",
-				"listaccounts[0]",
-			},
+			name: "a failed lookup returns to the menu and a retry lists the addresses",
+			want: severalPanel + accountsMenu + screen(
+				"Account ", "1. default", "2. imported", "3. savings",
+				"Enter a number between 1 and 3: ",
+				"✗ fake failure",
+				"  RPC error -32603: fake failure",
+			) + severalPanel + accountsMenu + screen(
+				"Account ", "1. default", "2. imported", "3. savings",
+				"Enter a number between 1 and 3: ", "",
+				"Addresses in \"savings\" (2)",
+				"╭───────────────────────────────────────────────────────────────────╮",
+				"│  prl1ptt05u0gzvrhtzxjygk0tnzy29pmgylr6nccsl349verhcs5hzqqs26rg9s  │",
+				"│  prl1paardr2nczq0rx5rqpfwnvpzm497zvux64y0f7wjgcs7xuuuh2nnqksluzv  │",
+				"╰───────────────────────────────────────────────────────────────────╯",
+			) + severalPanel + accountsMenu,
+			wantCalls: []string{"listaccounts[0]", "getaddressesbyaccount[savings]", "listaccounts[0]",
+				"getaddressesbyaccount[savings]", "listaccounts[0]"},
 			accounts: several(),
+			fail:     map[string]int{"getaddressesbyaccount": 1},
 			addrs:    []string{mainAddr, mainAddr2},
-			steps: []promptStep{
-				pick("1"), {"New account name", "  spare  "},
-				pick("3"), pick("3"),
-				pick("2"), pick("4"), {"New name", "vault"},
-				pick("4"),
-			},
-		},
-		{
-			name: "a failed action is printed and the menu comes back",
-			want: severalPanel +
-				accountsMenu +
-				screen(
-					"New account name ",
-					"✗ fake failure",
-					"  RPC error -32603: fake failure",
-				) +
-				severalPanel +
-				accountsMenu +
-				screen(
-					"Account ",
-					"1. default",
-					"2. imported",
-					"3. savings",
-					"Enter a number between 1 and 3: ",
-					"✗ fake failure",
-					"  RPC error -32603: fake failure",
-				) +
-				severalPanel +
-				accountsMenu,
-			wantCalls: []string{
-				"listaccounts[0]",
-				"createnewaccount[spare]",
-				"listaccounts[0]",
-				"getaddressesbyaccount[default]",
-				"listaccounts[0]",
-			},
-			accounts: several(),
-			fail:     map[string]int{"createnewaccount": 1, "getaddressesbyaccount": 1},
-			steps:    []promptStep{pick("1"), {"New account name", "spare"}, pick("3"), pick("1"), pick("4")},
+			steps:    []promptStep{pick("1"), pick("3"), pick("1"), pick("3"), pick("2")},
 		},
 		{
 			name: "an account without addresses",
@@ -460,7 +328,7 @@ func TestAccountsScreen(t *testing.T) {
 				accountsMenu,
 			wantCalls: []string{"listaccounts[0]", "getaddressesbyaccount[default]", "listaccounts[0]"},
 			accounts:  map[string]float64{"default": 1.5},
-			steps:     []promptStep{pick("3"), {"enter the number 1:", "1"}, pick("4")},
+			steps:     []promptStep{pick("1"), {"enter the number 1:", "1"}, pick("2")},
 		},
 		{
 			name:      "listing the accounts fails",
@@ -472,17 +340,16 @@ func TestAccountsScreen(t *testing.T) {
 		},
 		{
 			name: "listing the accounts fails after an action",
-			want: severalPanel +
-				accountsMenu +
-				screen(
-					"New account name ",
-					"✓ Account \"spare\" created.",
-				),
+			want: severalPanel + accountsMenu + screen(
+				"Account ", "1. default", "2. imported", "3. savings",
+				"Enter a number between 1 and 3: ",
+				"", "Addresses in \"savings\" (0)", "No addresses yet; use Receive to generate one.",
+			),
 			wantErr:   "-32603: fake failure",
-			wantCalls: []string{"listaccounts[0]", "createnewaccount[spare]", "listaccounts[0]"},
+			wantCalls: []string{"listaccounts[0]", "getaddressesbyaccount[savings]", "listaccounts[0]"},
 			accounts:  several(),
 			fail:      map[string]int{"listaccounts": 2},
-			steps:     []promptStep{pick("1"), {"New account name", "spare"}},
+			steps:     []promptStep{pick("1"), pick("3")},
 		},
 	})
 }

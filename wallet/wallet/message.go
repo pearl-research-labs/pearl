@@ -1,4 +1,8 @@
-package jsonrpc
+// Copyright (c) 2025-2026 The Pearl Research Labs
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package wallet
 
 import (
 	"bytes"
@@ -9,7 +13,21 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 )
+
+// SignMessage signs an Oyster message for a Taproot address owned by the wallet.
+func (w *Wallet) SignMessage(addr *btcutil.AddressTaproot, message string) (string, error) {
+	if addr == nil || !addr.IsForNet(w.chainParams) {
+		return "", waddrmgr.ManagerError{ErrorCode: waddrmgr.ErrAddressNotFound, Description: "invalid address for this network"}
+	}
+	key, root, err := w.taprootKey(addr)
+	if err != nil {
+		return "", err
+	}
+	defer key.Zero()
+	return signOysterMessage(key, root, addr, message)
+}
 
 // Oyster signatures use a legacy pair of version-2 virtual transactions.
 // The message is in the spending transaction's OP_RETURN. Changing this
@@ -33,30 +51,36 @@ func messageTransaction(addr *btcutil.AddressTaproot, message string) (*wire.Msg
 	return tx, prev, nil
 }
 
-func signOysterMessage(key *btcec.PrivateKey, root []byte, addr *btcutil.AddressTaproot, message string) (string, error) {
+func signOysterMessage(key *btcec.PrivateKey, root []byte, addr *btcutil.AddressTaproot,
+	message string) (string, error) {
+
 	tx, prev, err := messageTransaction(addr, message)
 	if err != nil {
 		return "", err
 	}
 	fetcher := txscript.NewCannedPrevOutputFetcher(prev.PkScript, prev.Value)
 	hashes := txscript.NewTxSigHashes(tx, fetcher)
-	sig, err := txscript.RawTxInTaprootSignature(tx, hashes, 0, prev.Value, prev.PkScript, root, txscript.SigHashDefault, key)
+	sig, err := txscript.RawTxInTaprootSignature(
+		tx, hashes, 0, prev.Value, prev.PkScript, root,
+		txscript.SigHashDefault, key,
+	)
 	if err != nil {
 		return "", err
 	}
-	witness, err := SerializeWitnessStack(wire.TxWitness{sig})
+	witness, err := serializeWitnessStack(wire.TxWitness{sig})
 	if err != nil {
 		return "", err
 	}
 	return base64.StdEncoding.EncodeToString(witness), nil
 }
 
-func verifyOysterMessage(addr *btcutil.AddressTaproot, signature, message string) (bool, error) {
+// VerifyMessage checks an Oyster signature without access to a wallet or private key.
+func VerifyMessage(addr *btcutil.AddressTaproot, signature, message string) (bool, error) {
 	raw, err := base64.StdEncoding.DecodeString(signature)
 	if err != nil {
 		return false, fmt.Errorf("invalid base64 signature: %w", err)
 	}
-	witness, err := ParseWitnessStack(raw)
+	witness, err := parseWitnessStack(raw)
 	if err != nil {
 		return false, fmt.Errorf("invalid signature format: %w", err)
 	}
@@ -84,8 +108,8 @@ func messageNullData(message string) ([]byte, error) {
 	return txscript.NewScriptBuilder().AddOp(txscript.OP_RETURN).AddFullData([]byte(message)).Script()
 }
 
-// SerializeWitnessStack serializes a witness stack into the Oyster message signature format.
-func SerializeWitnessStack(witness wire.TxWitness) ([]byte, error) {
+// serializeWitnessStack serializes a witness stack into the Oyster message signature format.
+func serializeWitnessStack(witness wire.TxWitness) ([]byte, error) {
 	var buf bytes.Buffer
 
 	// Write the number of witness items
@@ -103,8 +127,8 @@ func SerializeWitnessStack(witness wire.TxWitness) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// ParseWitnessStack parses exactly one witness stack.
-func ParseWitnessStack(data []byte) (wire.TxWitness, error) {
+// parseWitnessStack parses exactly one witness stack.
+func parseWitnessStack(data []byte) (wire.TxWitness, error) {
 	reader := bytes.NewReader(data)
 
 	// Read the number of witness items
@@ -119,7 +143,7 @@ func ParseWitnessStack(data []byte) (wire.TxWitness, error) {
 	witness := make(wire.TxWitness, witnessCount)
 
 	// Read each witness item
-	for i := uint64(0); i < witnessCount; i++ {
+	for i := range witnessCount {
 		witnessItem, err := wire.ReadVarBytes(reader, 0, txscript.MaxScriptSize, "witness item")
 		if err != nil {
 			return nil, fmt.Errorf("failed to read witness item %d: %w", i, err)

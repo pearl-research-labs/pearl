@@ -88,14 +88,16 @@ RPC server for that method's help.
 
 ### Addresses and accounts
 
-- `createnewaccount`
+Oyster no longer creates or renames accounts. Existing accounts still work.
+`createnewaccount`, `renameaccount` and `getrawchangeaddress` return
+`Method not found` (-32601). Use `getnewaddress` to receive funds. Oyster
+allocates change internally.
+
 - `dumpprivkey`
 - `getaccount`
 - `getaccountaddress`
 - `getaddressesbyaccount`
 - `getnewaddress`
-- `getrawchangeaddress`
-- `renameaccount`
 - `validateaddress`
 
 ### Balances and history
@@ -120,8 +122,13 @@ where another party contributed inputs.
 `details` follows the same per-output rules as `listtransactions`. The wallet
 omits change. Each send row repeats the transaction fee, so count it once per
 transaction. `listtransactions` counts transactions for `count` and `from`,
-even if one transaction has several rows. `listaddresstransactions` matches
-the complete output script, including the witness version.
+even if one transaction has several rows.
+
+`listaddresstransactions` matches the complete output script, including the
+witness version. Each transaction that credits a requested address contributes
+all its usual history rows once, even when several credits match. Confirmed
+transactions appear oldest first, followed by pending transactions. An empty
+address list returns no rows.
 
 Use `lastblock` from `listsinceblock` as the next request's block hash. It
 comes from the same chain view as the results. After a reorganization, retry
@@ -146,7 +153,7 @@ Keys imported with earlier releases are not supported. The wallet ignores
 them: it has no `imported` account, does not watch their addresses, and does
 not count or spend coins on them. Earlier payments to them stay in the
 transaction history. The keys stay in `wallet.db`. To get such a key, run
-oyster v1.6.0 on a copy of the wallet directory, unlock the wallet with
+oyster v1.6.3 on a copy of the wallet directory, unlock the wallet with
 `walletpassphrase`, and use `dumpprivkey`.
 
 ### Chain
@@ -176,14 +183,12 @@ These are not part of the Bitcoin Core wallet API. They are stable under the
 policy below.
 
 - `chainsynced`
-- `createnewaccount`
 - `getbestblock`
 - `getsyncprogress`
 - `listaddresstransactions`
 - `listalltransactions`
 - `rebroadcasttransaction`
 - `removetransaction`
-- `renameaccount`
 - `walletislocked`
 
 ### Process

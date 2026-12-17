@@ -29,7 +29,7 @@ for its exact location — point them at the built `oyster`, or pass
   defaults to the network's minimum relay fee (0.00001 PRL/kB). Under SPV, an offline send is rejected before signing.
   Once a payment is stored, the daemon returns its txid and keeps it pending even if peers reject it or do not request
   it. Keys imported with earlier oyster releases are not supported: the wallet ignores them and does not count or spend
-  coins on them. The keys stay in `wallet.db`; to get one, run oyster v1.6.0 on a copy of the wallet directory, unlock
+  coins on them. The keys stay in `wallet.db`; to get one, run oyster v1.6.3 on a copy of the wallet directory, unlock
   the wallet, and use `dumpprivkey`.
 - **Receive** — fresh or current addresses, rendered with a scannable QR code.
 - **Transactions** — paged history browser, newest first, with page filtering
@@ -38,7 +38,7 @@ for its exact location — point them at the built `oyster`, or pass
   A transaction with more entries than a page has rows lists what fits and ends
   with a row that opens its detail view. A pending send's detail view offers
   **Rebroadcast** and **Remove** (see below).
-- **Accounts** — list, create, rename, and inspect addresses.
+- **Accounts** — list accounts and inspect their addresses.
 - **Coins** — UTXO listing plus lock/unlock coin control. A wallet with more
   than 500 outputs is searched first (address, txid, amount, or `locked`) and
   lists what matches, since the list redraws every row on each key press.

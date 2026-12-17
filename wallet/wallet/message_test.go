@@ -2,9 +2,11 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-package jsonrpc
+package wallet
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
@@ -12,6 +14,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/txscript"
+	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +48,7 @@ func TestOysterMessageSignVerify(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, signature)
 
-			valid, err := verifyOysterMessage(addr, signature, tc.message)
+			valid, err := VerifyMessage(addr, signature, tc.message)
 			require.NoError(t, err)
 			require.True(t, valid, "same message and address")
 
@@ -53,19 +56,18 @@ func TestOysterMessageSignVerify(t *testing.T) {
 			if tc.message == "" {
 				wrongMessage = "not_empty"
 			}
-			valid, err = verifyOysterMessage(addr, signature, wrongMessage)
+			valid, err = VerifyMessage(addr, signature, wrongMessage)
 			require.NoError(t, err)
 			require.False(t, valid, "other message")
 
-			valid, err = verifyOysterMessage(otherAddr, signature, tc.message)
+			valid, err = VerifyMessage(otherAddr, signature, tc.message)
 			require.NoError(t, err)
 			require.False(t, valid, "other address")
 		})
 	}
 }
 
-// TestOysterMessageMalformedSignature checks that a signature that is not a base64 witness stack is an error, not an invalid
-// signature.
+// A malformed witness stack is a decoding error even before signature verification.
 func TestOysterMessageMalformedSignature(t *testing.T) {
 	privKey, err := btcec.NewPrivateKey()
 	require.NoError(t, err)
@@ -83,14 +85,13 @@ func TestOysterMessageMalformedSignature(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := verifyOysterMessage(addr, tt.signature, "Test message")
+			_, err := VerifyMessage(addr, tt.signature, "Test message")
 			require.Error(t, err)
 		})
 	}
 }
 
-// TestOysterMessageWitnessStackParsing pins how a serialized witness stack is parsed: its item count, and the errors for
-// missing data and for more items than an input may have.
+// Reject truncated witness stacks and item counts above the input limit.
 func TestOysterMessageWitnessStackParsing(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -109,7 +110,7 @@ func TestOysterMessageWitnessStackParsing(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			witness, err := ParseWitnessStack(tt.data)
+			witness, err := parseWitnessStack(tt.data)
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -129,13 +130,15 @@ func BenchmarkOysterMessageRealSignVerify(b *testing.B) {
 
 	const message = "Benchmark message"
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		signature, err := signOysterMessage(privKey, nil, addr, message)
-		require.NoError(b, err)
-		valid, err := verifyOysterMessage(addr, signature, message)
-		require.NoError(b, err)
-		require.True(b, valid)
+		if err != nil {
+			b.Fatal(err)
+		}
+		valid, err := VerifyMessage(addr, signature, message)
+		if err != nil || !valid {
+			b.Fatalf("signature verification failed: valid=%v err=%v", valid, err)
+		}
 	}
 }
 
@@ -150,11 +153,11 @@ func BenchmarkOysterMessageVerifyOnly(b *testing.B) {
 	signature, err := signOysterMessage(privKey, nil, addr, message)
 	require.NoError(b, err)
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		valid, err := verifyOysterMessage(addr, signature, message)
-		require.NoError(b, err)
-		require.True(b, valid)
+	for b.Loop() {
+		valid, err := VerifyMessage(addr, signature, message)
+		if err != nil || !valid {
+			b.Fatalf("signature verification failed: valid=%v err=%v", valid, err)
+		}
 	}
 }
 
@@ -163,4 +166,66 @@ func BenchmarkOysterMessageVerifyOnly(b *testing.B) {
 func createTaprootAddress(pubKey *btcec.PublicKey, params *chaincfg.Params) (*btcutil.AddressTaproot, error) {
 	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
 	return btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), params)
+}
+
+// TestMessageSignatureLength checks that messages longer than the 80 bytes of a standard null-data output can be
+// signed and verified, and that the signature of a message of at most 80 bytes is the one earlier releases made.
+func TestMessageSignatureLength(t *testing.T) {
+	t.Parallel()
+
+	privKey, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
+	addr, err := createTaprootAddress(privKey.PubKey(), &chaincfg.SimNetParams)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		message string
+		want    string
+	}{
+		{name: "hello", message: "hello",
+			want: "AUDUzhRnfAXWnxj5xCGPYx0EMBj6pckLMCcyhtGivo83Sab9Wyr2pvsIJlLLjoQyc0OnVOiAkGmgyOarQaPGb0Oh"},
+		{name: "80 bytes", message: strings.Repeat("m", 80),
+			want: "AUABU7+QV4jNK2TqJclcg2bIDHn9P8HGYevo7md1LXnXr1Jy8NNhu/j9/QdsJE6PLss+RNMTz5Rze4gUs7ZBtUIS"},
+		{name: "81 bytes", message: strings.Repeat("m", 81)},
+		{name: "521 bytes", message: strings.Repeat("m", 521)},
+		{name: "5000 bytes", message: strings.Repeat("m", 5000)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			signature, err := signOysterMessage(privKey, nil, addr, test.message)
+			require.NoError(t, err)
+			if test.want != "" {
+				require.Equal(t, test.want, signature)
+			}
+			valid, err := VerifyMessage(addr, signature, test.message)
+			require.NoError(t, err)
+			require.True(t, valid)
+			valid, err = VerifyMessage(addr, signature, test.message+"m")
+			require.NoError(t, err)
+			require.False(t, valid)
+		})
+	}
+}
+
+func TestWalletSignMessage(t *testing.T) {
+	w := testWallet(t)
+	addr, err := w.NewAddress(0)
+	require.NoError(t, err)
+	tr := addr.(*btcutil.AddressTaproot)
+	signature, err := w.SignMessage(tr, "hello")
+	require.NoError(t, err)
+	w.Lock()
+	require.True(t, w.Locked())
+	_, err = w.SignMessage(tr, "hello")
+	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "%v", err)
+	valid, err := VerifyMessage(tr, signature, "hello")
+	require.NoError(t, err)
+	require.True(t, valid)
+
+	other, err := btcutil.NewAddressTaproot(tr.ScriptAddress(), &chaincfg.SimNetParams)
+	require.NoError(t, err)
+	_, err = w.SignMessage(other, "hello")
+	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "%v", err)
 }
