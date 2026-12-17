@@ -2,7 +2,6 @@ package wallet
 
 import (
 	"fmt"
-	"sync"
 	"testing"
 	"time"
 
@@ -56,132 +55,47 @@ func setSyncedToHeld(t *testing.T, w *Wallet, bs waddrmgr.BlockStamp) (release f
 	}
 }
 
-// failingHashChainClient is the rescan test backend with GetBlockHash failing once at each of the heights in failAt,
-// as a timed out pearld request does.
-type failingHashChainClient struct {
-	*rescanChainClient
-
-	mu     sync.Mutex
-	failAt map[int64]bool
+type failBlockWrite struct {
+	walletdb.DB
+	fail bool
 }
 
-func (c *failingHashChainClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
-	c.mu.Lock()
-	fail := c.failAt[height]
-	delete(c.failAt, height)
-	c.mu.Unlock()
-	if fail {
-		return nil, fmt.Errorf("injected GetBlockHash failure at height %d", height)
-	}
-	return c.rescanChainClient.GetBlockHash(height)
+func (db *failBlockWrite) Update(f func(walletdb.ReadWriteTx) error, reset func()) error {
+	return db.DB.Update(func(tx walletdb.ReadWriteTx) error {
+		if err := f(tx); err != nil {
+			return err
+		}
+		if db.fail {
+			db.fail = false
+			return fmt.Errorf("injected block commit failure")
+		}
+		return nil
+	}, reset)
 }
 
-// requireSyncedHeight checks that the manager is synced to the given height of the test chain, both in memory and in
-// the database.
-func (w *rescanTestWallet) requireSyncedHeight(t *testing.T, height int32, stage string) {
-	t.Helper()
-
-	want := rescanTestHash(w.ChainParams(), height)
-	require.Equal(t, height, w.syncedTo().Height, "%s: height in memory", stage)
-	require.Equal(t, want, w.syncedTo().Hash, "%s: hash in memory", stage)
-
-	var stored *waddrmgr.BlockStamp
-	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		var err error
-		stored, err = waddrmgr.FetchSyncedTo(tx.ReadBucket(waddrmgrNamespaceKey))
-		return err
-	}))
-	require.Equal(t, height, stored.Height, "%s: height in the database", stage)
-	require.Equal(t, want, stored.Hash, "%s: hash in the database", stage)
-}
-
-// startSync attaches c and delivers ClientConnected, then waits for the rescan request it leads to.
-func (c *failingHashChainClient) startSync(t *testing.T, w *rescanTestWallet) {
-	t.Helper()
-	w.SynchronizeRPC(c)
-	c.notify(t, chain.ClientConnected{})
-	receive(t, c.rescans, "the rescan request")
-}
-
-// connectTestBlock delivers a BlockConnected notification for a new block at height rescanTestTip+1 and waits for it
-// to be processed.
-func (w *rescanTestWallet) connectTestBlock(t *testing.T, c *rescanChainClient) {
-	t.Helper()
-
-	params := w.ChainParams()
-	stamp := rescanTestStamp(params, rescanTestTip+1)
-	c.heights[stamp.Hash] = stamp.Height
-	block := wtxmgr.Block{Hash: stamp.Hash, Height: stamp.Height}
-	c.notify(t, chain.BlockConnected{Block: block, Time: stamp.Timestamp})
+func TestFailedBlockCannotBeSkipped(t *testing.T) {
+	w := newRescanTestWallet(t)
+	c := newRescanChainClient(w.ChainParams())
+	db := &failBlockWrite{DB: w.db}
+	w.db = db
+	w.startSync(t, c)
+	c.rescanResults <- nil
 	c.barrier(t)
-}
-
-// TestRescanCatchUpFailure checks a catch-up of the block hashes after a rescan notification that fails partway: the
-// manager stays synced to the block it was synced to, in memory and in the database, the wallet is not marked synced
-// to the chain by the notification, and the next catch-up and the next block are recorded.
-func TestRescanCatchUpFailure(t *testing.T) {
-	t.Run("rescan progress", func(t *testing.T) {
-		logs := captureLog(t)
-		w := newRescanTestWallet(t)
-		params := w.ChainParams()
-
-		// The catch-up to height 8 records heights 4 and 5, then fails at 6 and rolls back.
-		c := &failingHashChainClient{
-			rescanChainClient: newRescanChainClient(params, "pearld"), failAt: map[int64]bool{6: true},
-		}
-		c.startSync(t, w)
-		c.rescanResults <- nil
-		c.notify(t, &chain.RescanProgress{Hash: rescanTestHash(params, 8), Height: 8})
-		c.barrier(t)
-
-		w.requireSyncedHeight(t, rescanTestSyncedHeight, "after the failed catch-up")
-		require.False(t, w.ChainSynced(), "synced after the failed catch-up")
-		require.Contains(t, logs.String(), "Unable to process chain backend rescan progress notification")
-
-		c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(params, rescanTestTip)), Height: rescanTestTip})
-		c.barrier(t)
-		w.requireSyncedHeight(t, rescanTestTip, "after the rescan finished")
-		require.True(t, w.ChainSynced(), "not synced after the rescan finished")
-
-		w.connectTestBlock(t, c.rescanChainClient)
-		w.requireSyncedHeight(t, rescanTestTip+1, "after the next block")
-	})
-
-	t.Run("rescan finished", func(t *testing.T) {
-		logs := captureLog(t)
-		w := newRescanTestWallet(t)
-		params := w.ChainParams()
-
-		c := &failingHashChainClient{
-			rescanChainClient: newRescanChainClient(params, "pearld"), failAt: map[int64]bool{6: true},
-		}
-		c.startSync(t, w)
-		c.rescanResults <- nil
-		c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(params, rescanTestTip)), Height: rescanTestTip})
-
-		// After a pause the wallet syncs again by itself, and waits in its second rescan request.
-		rescan := receive(t, c.rescans, "the second rescan request")
-		w.requireSyncedHeight(t, rescanTestSyncedHeight, "after the failed catch-up")
-		require.False(t, w.ChainSynced(), "synced after the failed catch-up")
-		require.Contains(t, logs.String(), "Unable to process chain backend rescan finished notification")
-		require.NotContains(t, logs.String(), "Finished rescan")
-		require.NotContains(t, logs.String(), "Done catching up block hashes")
-
-		require.Empty(t, c.sent, "a failed catch-up must not resend payments")
-
-		// The second sync catches up and the next block is recorded.
-		require.Equal(t, rescanTestHash(params, rescanTestSyncedHeight), rescan.start)
-		c.rescanResults <- nil
-		c.notify(t, &chain.RescanFinished{Hash: ptrTo(rescanTestHash(params, rescanTestTip)), Height: rescanTestTip})
-		c.barrier(t)
-		w.requireSyncedHeight(t, rescanTestTip, "after the second rescan finished")
-		require.True(t, w.ChainSynced(), "not synced after the second rescan finished")
-		require.Equal(t, w.unminedTx, receive(t, c.sent, "resend after catch-up"))
-		require.Contains(t, logs.String(), "Finished rescan")
-
-		w.connectTestBlock(t, c.rescanChainClient)
-		w.requireSyncedHeight(t, rescanTestTip+1, "after the next block")
-	})
+	db.fail = true
+	h := int32(rescanTestSyncedHeight + 1)
+	c.connect(t, h)
+	retry := receive(t, c.rescans, "retry after commit failure")
+	require.Equal(t, rescanTestHash(c.params, h-1), retry.start)
+	c.rescanResults <- nil
+	c.notify(t, &chain.RescanFinished{Hash: new(rescanTestHash(c.params, h)), Height: h})
+	retry = receive(t, c.rescans, "retry after stale completion")
+	require.Equal(t, rescanTestHash(c.params, h-1), retry.start)
+	require.False(t, w.ChainSynced())
+	c.rescanResults <- nil
+	c.connect(t, h)
+	c.connect(t, h)
+	c.barrier(t)
+	require.Equal(t, h, w.SyncedTo().Height)
 }
 
 // TestReadersUseCommittedSyncHeight checks that the listings, TotalReceivedForAddr and BlockHeight take the wallet's
@@ -195,14 +109,7 @@ func TestReadersUseCommittedSyncHeight(t *testing.T) {
 	w := f.w
 	const nextHeight = unspentFixtureSynced + 1
 	next := waddrmgr.BlockStamp{Height: nextHeight, Hash: blockHashAt(nextHeight), Timestamp: time.Unix(1387737310, 0)}
-	var tip *fixtureOutput
-	for _, out := range f.outputs {
-		if out.label == "tip" {
-			tip = out
-		}
-	}
-	require.NotNil(t, tip)
-	_, addrs, _, err := txscript.ExtractPkScriptAddrs(tip.script, w.chainParams)
+	_, addrs, _, err := txscript.ExtractPkScriptAddrs(f.tipScript, w.chainParams)
 	require.NoError(t, err)
 	require.Len(t, addrs, 1)
 
@@ -220,7 +127,7 @@ func TestReadersUseCommittedSyncHeight(t *testing.T) {
 		require.NoError(t, err)
 		a.page, err = w.ListTransactions(0, 100)
 		require.NoError(t, err)
-		a.byAddr, err = w.ListAddressTransactions(map[string]struct{}{string(tip.script): {}})
+		a.byAddr, err = w.ListAddressTransactions(map[string]struct{}{string(f.tipScript): {}})
 		require.NoError(t, err)
 		// The output mined at the old sync height has two confirmations once the new block is recorded.
 		a.received, err = w.TotalReceivedForAddr(addrs[0], 2)
@@ -235,21 +142,21 @@ func TestReadersUseCommittedSyncHeight(t *testing.T) {
 
 	// What each reader answers once memory and the database agree on the new block.
 	setSyncedTip(t, w, next.Height)
-	want := read(t)
-	require.Equal(t, tip.amount, want.received)
-	require.Equal(t, next.Height, want.height)
-	require.NotEmpty(t, want.byAddr)
+	committed := read(t)
+	require.Equal(t, btcutil.Amount(tipValue), committed.received)
+	require.Equal(t, next.Height, committed.height)
+	require.NotEmpty(t, committed.byAddr)
 
 	// Back to the old block, then the new block again with the commit callbacks held: the database has it and memory
 	// does not yet.
 	setSyncedTip(t, w, unspentFixtureSynced)
 	release := setSyncedToHeld(t, w, next)
 	require.Equal(t, int32(unspentFixtureSynced), w.Manager.SyncedTo().Height, "memory is behind the database")
-	require.Equal(t, want, read(t))
+	require.Equal(t, committed, read(t))
 
 	release()
 	require.Equal(t, next.Height, w.Manager.SyncedTo().Height)
-	require.Equal(t, want, read(t))
+	require.Equal(t, committed, read(t))
 }
 
 // TestReplacedBlockTransactionResyncs delivers a transaction mined in a block that replaced one the wallet holds,
@@ -260,7 +167,7 @@ func TestReplacedBlockTransactionResyncs(t *testing.T) {
 	logs := captureLog(t)
 	w := newRescanTestWallet(t)
 	params := w.ChainParams()
-	const height = rescanTestSyncedHeight + 2
+	const height = rescanTestSyncedHeight + 1
 
 	pkScript, err := txscript.PayToAddrScript(w.fundingAddr)
 	require.NoError(t, err)
@@ -274,8 +181,8 @@ func TestReplacedBlockTransactionResyncs(t *testing.T) {
 		return rec
 	}
 
-	c := newRescanChainClient(params, "pearld")
-	w.SynchronizeRPC(c)
+	c := newRescanChainClient(params)
+	w.Synchronize(c)
 	c.notify(t, chain.ClientConnected{})
 	receive(t, c.rescans, "the rescan request")
 
@@ -294,17 +201,64 @@ func TestReplacedBlockTransactionResyncs(t *testing.T) {
 	// The rescan reports a transaction of the chain's block at that height.
 	found := newRecord(8)
 	block := &wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: stamp.Hash, Height: height}, Time: stamp.Timestamp}
-	c.notify(t, chain.RelevantTx{TxRecord: found, Block: block})
+	c.notify(t, chain.FilteredBlockConnected{
+		PrevHash:    rescanTestHash(params, height-1),
+		RelevantTxs: []*wtxmgr.TxRecord{found},
+		Block:       block,
+	})
 
 	// The wallet syncs again by itself and waits in its second rescan request, the replaced block rolled back.
 	rescan := receive(t, c.rescans, "the second rescan request")
-	require.Contains(t, logs.String(), "Unable to process chain backend relevant transaction notification")
+	require.Contains(t, logs.String(), "Unable to process chain backend filtered block connected notification")
 	require.Equal(t, rescanTestHash(params, rescanTestSyncedHeight), rescan.start)
 	require.Equal(t, int32(-1), txDetails(t, w.Wallet, replaced.Hash).Block.Height)
 	c.rescanResults <- nil
 
 	// The second rescan reports the transaction again, and it is recorded in its block.
-	c.notify(t, chain.RelevantTx{TxRecord: found, Block: block})
+	c.notify(t, chain.FilteredBlockConnected{
+		PrevHash:    rescanTestHash(params, height-1),
+		RelevantTxs: []*wtxmgr.TxRecord{found},
+		Block:       block,
+	})
 	c.barrier(t)
 	require.Equal(t, block.Block, txDetails(t, w.Wallet, found.Hash).Block.Block)
+}
+
+func TestSendReadiness(t *testing.T) {
+	tip := waddrmgr.BlockStamp{Height: testBlockHeight, Hash: *testBlockHash}
+	ready := func() *chain.SyncProgress { return readyAt(tip.Height, tip.Hash) }
+	require.Empty(t, syncStatus(ready(), tip, true).SendUnavailable)
+	require.False(t, syncStatus(ready(), tip, false).Synced)
+
+	t.Run("peer estimate alone cannot block a verified tip", func(t *testing.T) {
+		p := ready()
+		p.BestPeerHeight += 1000
+		require.Empty(t, syncStatus(p, tip, true).SendUnavailable)
+	})
+	t.Run("synced without relay", func(t *testing.T) {
+		p := ready()
+		p.RelayPeers = 0
+		status := syncStatus(p, tip, true)
+		require.True(t, status.Synced)
+		require.Contains(t, status.SendUnavailable, "relay")
+	})
+	for _, tc := range []struct {
+		name   string
+		change func(*chain.SyncProgress)
+		reason string
+	}{
+		{"disconnected", func(p *chain.SyncProgress) { p.Connections = 0 }, "no connected peers"},
+		{"incompatible", func(p *chain.SyncProgress) { p.Incompatible = true }, "compact filters"},
+		{"no acknowledged tip", func(p *chain.SyncProgress) { p.Current = false }, "headers"},
+		{"filters behind", func(p *chain.SyncProgress) { p.FilterHeaderHeight-- }, "headers"},
+		{"different tip", func(p *chain.SyncProgress) { p.TipHash[0] ^= 1 }, "wallet history"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := ready()
+			tc.change(p)
+			status := syncStatus(p, tip, true)
+			require.False(t, status.Synced)
+			require.Contains(t, status.SendUnavailable, tc.reason)
+		})
+	}
 }

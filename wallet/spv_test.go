@@ -5,19 +5,18 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	neutrino "github.com/pearl-research-labs/pearl/spv"
+	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/internal/cfgutil"
-	"github.com/pearl-research-labs/pearl/wallet/rpc/jsonrpc"
-	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,7 +30,6 @@ func useSPVConfig(t *testing.T) string {
 	useSimnet(t)
 	appData := t.TempDir()
 	cfg.AppDataDir = cfgutil.NewExplicitString(appData)
-	cfg.UseSPV = true
 	cfg.ConnectPeers = []string{freeLoopbackAddr(t)}
 	cfg.DBTimeout = 100 * time.Millisecond
 	netDir := networkDir(appData, activeNet.Params)
@@ -60,100 +58,39 @@ func chainServiceRunning(t *testing.T, cs *neutrino.ChainService) bool {
 	return true
 }
 
-// spvLoop is the chain-client loop of the daemon running in SPV mode for a test wallet.
-type spvLoop struct {
-	loader    *wallet.Loader
-	w         *wallet.Wallet
-	rpcServer *jsonrpc.Server
-	done      chan struct{}
-}
-
-// startSPVLoop opens a test wallet with an RPC server and runs rpcClientConnectLoop for it until the loop has
-// associated an SPV chain client with the wallet.
-func startSPVLoop(t *testing.T) *spvLoop {
-	t.Helper()
-	dir := createTestWallet(t)
-	loader := testLoader(dir)
-	w, err := loader.OpenExistingWallet([]byte(cfg.WalletPass))
-	require.NoError(t, err)
-	lis, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	l := &spvLoop{loader: loader, w: w, rpcServer: serveRPC(w, []net.Listener{lis}), done: make(chan struct{})}
-	go func() {
-		defer close(l.done)
-		rpcClientConnectLoop(l.rpcServer, loader, w)
-	}()
-	t.Cleanup(func() {
-		l.rpcServer.Stop()
-		l.waitReturned(t)
-		unloadWallet(loader)
-	})
-	require.Eventually(t, func() bool { return w.ChainClient() != nil }, 10*time.Second, 5*time.Millisecond)
-	return l
-}
-
-// chainService returns the SPV chain service behind the wallet's chain client.
-func (l *spvLoop) chainService(t *testing.T) *neutrino.ChainService {
-	t.Helper()
-	client, ok := l.w.ChainClient().(*chain.NeutrinoClient)
-	require.True(t, ok, "chain client %T", l.w.ChainClient())
-	cs, ok := client.CS.(*neutrino.ChainService)
-	require.True(t, ok, "chain service %T", client.CS)
-	return cs
-}
-
-// waitReturned fails unless rpcClientConnectLoop returns.
-func (l *spvLoop) waitReturned(t *testing.T) {
-	t.Helper()
-	select {
-	case <-l.done:
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "rpcClientConnectLoop did not return")
-	}
-}
-
-// TestSPVChainServiceStoppedAtShutdown: when the RPC server stops the wallet, the loop stops the chain service it
-// created and closes neutrino.db before it returns. The daemon does not wait for the loop when the process exits, so
-// this pins the order of the two steps, not that both finish before the exit.
 func TestSPVChainServiceStoppedAtShutdown(t *testing.T) {
 	useTestConfig(t)
-	cfg.DisableServerTLS = true
 	netDir := useSPVConfig(t)
-	l := startSPVLoop(t)
-	cs := l.chainService(t)
+	loader := testLoader(createTestWallet(t))
+	w, err := loader.OpenExistingWallet([]byte(cfg.WalletPass))
+	require.NoError(t, err)
+	stop, err := startChain(w, netDir)
+	require.NoError(t, err)
+	cs := w.ChainClient().(*chain.NeutrinoClient).CS.(*neutrino.ChainService)
 	require.True(t, chainServiceRunning(t, cs))
-
-	l.rpcServer.Stop()
-	l.waitReturned(t)
-
-	assert.False(t, chainServiceRunning(t, cs), "the chain service was left running")
+	unloadWallet(loader)
+	assert.False(t, chainServiceRunning(t, cs), "SPV must stop before wallet workers are joined")
+	stop()
 	requireSPVDBClosed(t, netDir)
 }
 
-// TestSPVChainServiceReplacedOnReconnect: when the chain client shuts down while the wallet keeps running, the loop
-// stops the chain service and closes neutrino.db, and the next pass opens it again for a new chain service.
-func TestSPVChainServiceReplacedOnReconnect(t *testing.T) {
+func TestSPVMissingIndex(t *testing.T) {
 	useTestConfig(t)
-	cfg.DisableServerTLS = true
 	netDir := useSPVConfig(t)
-	l := startSPVLoop(t)
-	first := l.w.ChainClient()
-	firstCS := l.chainService(t)
+	path := filepath.Join(netDir, "block_headers.bin")
+	var header bytes.Buffer
+	require.NoError(t, activeNet.GenesisBlock.BlockHeader().Serialize(&header))
+	require.NoError(t, os.WriteFile(path, header.Bytes(), 0o600))
 
-	first.Stop()
-
-	require.Eventually(t, func() bool {
-		client := l.w.ChainClient()
-		return client != nil && client != first
-	}, 10*time.Second, 5*time.Millisecond, "no new chain client after the first one shut down")
-	assert.False(t, chainServiceRunning(t, firstCS), "the first chain service was left running")
-	secondCS := l.chainService(t)
-	assert.True(t, chainServiceRunning(t, secondCS))
-
-	l.rpcServer.Stop()
-	l.waitReturned(t)
-	assert.False(t, chainServiceRunning(t, secondCS), "the second chain service was left running")
+	_, _, err := newSPVChainClient(netDir)
+	require.ErrorIs(t, err, headerfs.ErrMissingTip)
+	for _, file := range []string{"neutrino.db", "block_headers.bin", "reg_filter_headers.bin"} {
+		require.ErrorContains(t, err, file)
+	}
 	requireSPVDBClosed(t, netDir)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, header.Bytes(), data)
 }
 
 // TestNewSPVChainClientFailure: when neutrino.db or the chain service cannot be created, newSPVChainClient returns

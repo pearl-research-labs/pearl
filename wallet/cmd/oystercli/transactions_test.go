@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -281,9 +282,16 @@ func fakeDaemonHistory(history []txSpec) func(rpcRequest) any {
 		if req.Method != "listtransactions" {
 			return nil
 		}
-		count, from := int(req.Params[1].(float64)), int(req.Params[2].(float64))
-		from = min(from, len(history))
-		end := min(from+count, len(history))
+		count, err := req.Params[1].(json.Number).Int64()
+		if err != nil {
+			return errFakeRPC
+		}
+		from, err := req.Params[2].(json.Number).Int64()
+		if err != nil {
+			return errFakeRPC
+		}
+		from = min(from, int64(len(history)))
+		end := min(from+count, int64(len(history)))
 		return resultsOf(history[from:end]...)
 	}
 }

@@ -6,12 +6,10 @@ import {
   SaveDialogOptions,
   SaveDialogReturnValue,
 } from 'electron';
-import type { Transaction } from './transaction';
+import type {Transaction} from './transaction';
 
 type PromisifyInterface<T> = {
-  [K in keyof T]: T[K] extends (...args: infer A) => infer R
-  ? (...args: A) => Promise<Awaited<R>>
-  : never;
+  [K in keyof T]: T[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never;
 };
 
 type Ipc<T> = PromisifyInterface<T>;
@@ -27,6 +25,55 @@ interface WindowApi {
   showSaveDialog: (options: SaveDialogOptions) => Promise<SaveDialogReturnValue>;
 }
 
+export type PaymentDependencies = Pick<Transaction, 'txid' | 'confirmations' | 'blockhash'> & {
+  ancestors?: string[];
+  descendants?: string[];
+};
+
+export interface PaymentQuote {
+  amount: number;
+  fee: number;
+  total_debit: number;
+  change: number;
+  vsize: number;
+  input_count: number;
+  ancestors: string[];
+  // Selected inputs in transaction order. The review repeats them unchanged.
+  inputs: PaymentInput[];
+  block_height: number;
+  block_hash: string;
+}
+export interface PaymentInput {
+  txid: string;
+  vout: number;
+}
+export interface BalanceSnapshot {
+  confirmed: number;
+  verified_change: number;
+  pending: number;
+  immature: number;
+  reserved: number;
+  locked: number;
+  available: number;
+  block_hash: string;
+  status: {
+    header_height: number;
+    filter_header_height: number;
+    block_height: number;
+    best_peer_height: number;
+    connections: number;
+    relay_peers: number;
+    exclusive?: boolean;
+    send_unavailable?: string;
+    synced: boolean;
+  };
+}
+export interface PaymentReview {
+  address: string;
+  rate: number;
+  max: boolean;
+  quote: PaymentQuote;
+}
 interface WalletApi {
   getNewAddress: () => Promise<string>;
 
@@ -36,13 +83,12 @@ interface WalletApi {
 
   changeWalletPassphrase: (currentPassword: string, newPassword: string) => Promise<void>;
 
-  sendFromDefaultAccount: (toAddress: string, amount: number, feeRate: number) => Promise<string>;
-
-  // Never call without the user's explicit confirmation: a peer may already
-  // hold the transaction, so spending its freed inputs is a double spend.
-  removeTransaction: (txid: string) => Promise<string[]>;
-
-  rebroadcastTransaction: (txid: string) => Promise<string[]>;
+  getBalanceSnapshot: () => Promise<BalanceSnapshot>;
+  quotePayment: (address: string, amount: number, rate: number, max: boolean) => Promise<PaymentQuote>;
+  sendPayment: (review: PaymentReview) => Promise<WalletSendResult>;
+  paymentDependencies: (txid: string) => Promise<PaymentDependencies>;
+  removeTransaction: (txid: string, descendants: string[]) => Promise<string[]>;
+  rebroadcastTransaction: (txid: string, ancestors: string[]) => Promise<{announced: string[]; warning?: string}>;
 
   listAllTransactions: () => Promise<Transaction[]>;
 
@@ -52,35 +98,27 @@ interface WalletApi {
 
   getBalance: (account?: string, minconf?: number) => Promise<number>;
 
-  validateAddress: (address: string) => Promise<{ isValid: boolean }>;
+  validateAddress: (address: string) => Promise<{isValid: boolean}>;
 }
 
-interface WalletSendError {
-  code?: number;
-  message: string;
-}
+// An explicit rejection permits editing. A lost reply rejects the IPC
+// promise, since the wallet may have already recorded the transaction.
+type WalletSendResult = {ok: true; txid: string; warning?: string} | {ok: false; error: string; locked?: boolean};
 
-type WalletSendResult = {ok: true; txid: string} | {ok: false; error: WalletSendError};
-
-type WalletBridgeApi = Omit<WalletApi, 'sendFromDefaultAccount'> & {
+type WalletBridgeApi = WalletApi & {
   // The manager and the fee provider handle these outside Oyster.
   forceLockWallet: () => Promise<void>;
-  estimateFee: (numBlocks: number) => Promise<number>;
-  sendFromDefaultAccount: (...args: Parameters<WalletApi['sendFromDefaultAccount']>) => Promise<WalletSendResult>;
+  estimateFee: (numBlocks: number) => Promise<string | number>;
 };
 
 interface ManagerApi {
-  getWalletsStats: () => { name?: string };
+  getWalletsStats: () => {name?: string};
 
   selectWallet: (walletName: string) => Promise<void>;
 
-  create: (options: { name: string; password: string }) => Promise<{ seed: string }>;
+  create: (options: {name: string; password: string}) => Promise<{seed: string}>;
 
-  import: (options: {
-    name: string;
-    seed: string;
-    password?: string;
-  }) => Promise<{ name: string }>;
+  import: (options: {name: string; seed: string; password?: string; accountCount?: number}) => Promise<{name: string}>;
 
   getExistingWallets: () => Promise<{
     walletNames: string[];
@@ -98,20 +136,20 @@ interface ManagerApi {
     };
   }>;
 
-  setNetwork: (network: string) => Promise<{ success: boolean; network: string }>;
+  setNetwork: (network: string) => Promise<{success: boolean; network: string}>;
 
   getPeerSettings: () => Promise<{
     network: string;
     customPeerAddress: string;
     customPeerPort?: number;
+    defaultPeerPort: number;
     isCustom: boolean;
+    needsReview: boolean;
   }>;
 
-  validatePeerAddress: (address: string, port: number) => Promise<{ valid: boolean; error?: string }>;
+  setCustomPeerAddress: (address: string, port: number) => Promise<{success: boolean}>;
 
-  setCustomPeerAddress: (address: string, port: number) => Promise<{ success: boolean }>;
-
-  resetPeerToDefault: () => Promise<{ success: boolean }>;
+  resetPeerToDefault: () => Promise<{success: boolean}>;
 }
 
 type UpdateSeverity = 'none' | 'patch' | 'minor' | 'major';
@@ -136,43 +174,10 @@ interface UpdateApi {
 
 type SyncPhase = 'idle' | 'headers' | 'filters' | 'blocks' | 'synced';
 
-interface SyncProgress {
-  headerHeight: number;
-  filterHeaderHeight: number;
-  blockHeight: number;
-  bestPeerHeight: number;
-  synced: boolean;
-}
-
-interface SyncApi {
-  getSyncProgress: () => Promise<SyncProgress>;
-
-  isSyncing: () => Promise<{
-    syncing: boolean;
-    walletHeight?: number;
-    networkHeight?: number;
-    error?: string;
-  }>;
-
-  waitForSync: () => Promise<
-    | {
-      success: true;
-      synced: boolean;
-      error?: undefined;
-    }
-    | {
-      success: true;
-      synced: boolean;
-      error: string;
-    }
-  >;
-}
-
 interface AppBridge {
   window: Ipc<WindowApi>;
   wallet: Ipc<WalletBridgeApi>;
   manager: Ipc<ManagerApi>;
-  sync: Ipc<SyncApi>;
   update: UpdateApi;
 }
 
@@ -181,11 +186,8 @@ export type {
   WindowApi,
   WalletApi,
   WalletBridgeApi,
-  WalletSendError,
   WalletSendResult,
   ManagerApi,
-  SyncApi,
-  SyncProgress,
   SyncPhase,
   UpdateApi,
   UpdateStatus,

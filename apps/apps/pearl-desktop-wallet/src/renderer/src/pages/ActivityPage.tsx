@@ -1,3 +1,4 @@
+import {formatGrains} from '../lib/send-result';
 import {ArrowLeft, ArrowUpRight, ArrowDownLeft, Copy, Check, Loader2} from 'lucide-react';
 import {Transaction} from '../../../types/transaction';
 import {usePagination} from '../hooks/usePagination';
@@ -5,9 +6,15 @@ import {useWalletStore} from '../store/walletStore';
 import {Button} from '@/components/ui/button';
 import {getErrorMessage} from '@/lib/utils';
 import {useState} from 'react';
+import {useLocation} from 'react-router-dom';
 
 interface ActivityPageProps {
   onBack: () => void;
+}
+
+// A mined transaction above the wallet checkpoint can still have zero confirmations.
+function isPending(tx: Pick<Transaction, 'confirmations' | 'blockhash'>) {
+  return tx.confirmations === 0 && !tx.blockhash;
 }
 
 const formatTimeAgo = (timestamp: number): string => {
@@ -28,9 +35,7 @@ const formatTimeAgo = (timestamp: number): string => {
 };
 
 const REMOVE_WARNING =
-  'Its inputs become spendable again, and any pending transaction spending from it is removed too. ' +
-  'The network is not consulted: if a peer already holds this transaction it may still confirm, ' +
-  'and spending the freed inputs again is a double-spend attempt.';
+  'Local removal releases the inputs and cannot guarantee cancellation. Peers may still confirm the original. Reusing the funds can cause a duplicate payment.';
 
 const formatFullDate = (timestamp: number): string => {
   const date = new Date(timestamp);
@@ -51,62 +56,85 @@ interface PendingNotice {
 }
 
 export default function ActivityPage({onBack}: ActivityPageProps) {
-  const {activities, loading, hasMore, loadMore, reload} = usePagination({
-    pageSize: 10,
-  });
-  const {syncWalletData} = useWalletStore();
+  const {syncWalletData, walletName, activitiesPreview} = useWalletStore();
+  const attempted = useLocation().state?.uncertain;
+  const uncertain = attempted?.walletName === walletName ? attempted : undefined;
+  // Refresh visible history when the dashboard sees new transactions or confirmations.
+  const recentIds = activitiesPreview?.map(tx => [tx.txid, tx.blockhash, tx.confirmations].join('/')).join(',');
+  const {activities, loading, failed, hasMore, loadMore, reload} = usePagination({pageSize: 10, recentIds});
   const [copiedTxId, setCopiedTxId] = useState<string | null>(null);
   const [busy, setBusy] = useState<{txid: string; action: PendingAction} | null>(null);
   const [notice, setNotice] = useState<PendingNotice | null>(null);
 
-  // run resolves to the success notice, or null for none. Errors go to a dialog because the reload below can drop their
-  // row, e.g. when a conflicting spend confirmed in the meantime.
-  const runPendingAction = async (txid: string, action: PendingAction, run: () => Promise<string | null>) => {
+  const runPendingAction = async (txid: string, action: PendingAction, run: () => Promise<void>) => {
     setBusy({txid, action});
     setNotice(null);
+    let issue: string | undefined;
     try {
-      const message = await run();
-      if (message) setNotice({txid, tone: 'success', message});
+      await run();
     } catch (err) {
-      const message = getErrorMessage(err);
-      void window.appBridge.window.showMessageBox({
-        type: 'error',
-        title: action === 'rebroadcast' ? 'Rebroadcast failed' : 'Remove failed',
-        message,
-        buttons: ['OK'],
-      });
+      issue = getErrorMessage(err);
     } finally {
       setBusy(null);
-      await Promise.all([reload(), syncWalletData()]);
+      void syncWalletData(true);
+      await reload();
+    }
+
+    // A conflict or local removal can remove the row that initiated the action.
+    if (issue) {
+      void window.appBridge.window.showMessageBox({
+        type: 'warning',
+        title: action === 'rebroadcast' ? 'Rebroadcast status' : 'Local removal status',
+        message: issue,
+        buttons: ['OK'],
+      });
     }
   };
 
   const handleRebroadcast = (txid: string) =>
     runPendingAction(txid, 'rebroadcast', async () => {
-      const announced = await window.appBridge.wallet.rebroadcastTransaction(txid);
-      const ancestors = announced.length - 1;
-      return ancestors > 0
-        ? `A peer requested the transaction and ${ancestors} pending ancestor${ancestors === 1 ? '' : 's'}.`
-        : 'A peer requested the transaction.';
+      const payment = await window.appBridge.wallet.paymentDependencies(txid);
+      if (!isPending(payment)) throw new Error('This payment is no longer pending.');
+      const {ancestors = []} = payment;
+      if (ancestors.length) {
+        const {response} = await window.appBridge.window.showMessageBox({
+          type: 'warning',
+          title: 'Pending parents',
+          message: 'Rebroadcast this payment and its pending parents?',
+          detail: 'Oyster will announce these signed transactions first.\n' + ancestors.join('\n'),
+          buttons: ['Cancel', 'Rebroadcast payment and parents'],
+          defaultId: 0,
+          cancelId: 0,
+        });
+        if (response !== 1) return;
+      }
+      const {announced, warning} = await window.appBridge.wallet.rebroadcastTransaction(txid, ancestors);
+      const requested = announced.length ? ' Requested by peers: ' + announced.join(', ') : '';
+      setNotice({
+        txid,
+        tone: warning ? 'warning' : 'success',
+        message: warning
+          ? warning + requested
+          : 'Announced ' + announced.length + ' transaction(s). Confirmation is still pending.',
+      });
     });
 
-  const handleRemove = async (txid: string) => {
-    const {response} = await window.appBridge.window.showMessageBox({
-      type: 'warning',
-      title: 'Remove pending transaction',
-      message: 'Remove this pending transaction from the wallet?',
-      detail: REMOVE_WARNING,
-      buttons: ['Cancel', 'Remove'],
-      defaultId: 0,
-      cancelId: 0,
+  const handleRemove = (txid: string) =>
+    runPendingAction(txid, 'remove', async () => {
+      const payment = await window.appBridge.wallet.paymentDependencies(txid);
+      if (!isPending(payment)) throw new Error('This payment is no longer pending.');
+      const {descendants = []} = payment;
+      const {response} = await window.appBridge.window.showMessageBox({
+        type: 'warning',
+        title: 'Remove pending payment',
+        message: 'Remove this payment from the wallet?',
+        detail: REMOVE_WARNING + (descendants.length ? '\n\nAlso removed\n' + descendants.join('\n') : ''),
+        buttons: ['Cancel', 'Remove locally'],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (response === 1) await window.appBridge.wallet.removeTransaction(txid, descendants);
     });
-    if (response !== 1) return;
-
-    await runPendingAction(txid, 'remove', async () => {
-      await window.appBridge.wallet.removeTransaction(txid);
-      return null;
-    });
-  };
 
   const handleCopyTxId = async (txid: string) => {
     try {
@@ -131,11 +159,26 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
           <ArrowLeft className="h-5 w-5 text-gray-700" />
         </button>
         <h1 className="text-2xl font-semibold text-gray-900">Activity</h1>
+        <Button className="ml-auto" variant="outline" onClick={reload} disabled={loading || !!busy}>
+          Refresh
+        </Button>
       </div>
 
       {/* Content - Scrollable */}
       <div className="flex-1 overflow-y-auto p-6">
-        {loading && activities.length === 0 ? (
+        {uncertain && (
+          <div role="alert" className="mb-4 space-y-1 rounded-lg bg-amber-50 p-4 text-sm text-amber-900">
+            <p>The wallet did not confirm submission of {formatGrains(uncertain.amount)} to</p>
+            <p className="break-all font-mono">{uncertain.address}</p>
+            <p>The payment may still appear. Check the address and amount before sending again to avoid paying twice.</p>
+          </div>
+        )}
+        {failed ? (
+          <div role="alert" className="space-y-4 py-12 text-center text-gray-700">
+            <p>Activity is unavailable. If a payment lost its reply, check its status before sending again.</p>
+            <Button onClick={reload} disabled={loading}>{loading ? 'Loading…' : 'Retry'}</Button>
+          </div>
+        ) : loading && activities.length === 0 ? (
           <div className="py-12 text-center text-gray-500">
             <p>Loading activities...</p>
           </div>
@@ -155,14 +198,14 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                   <div className="flex items-center gap-4">
                     <div className="flex h-12 w-12 items-center justify-center rounded-full bg-gray-100">
                       {activity.type === 'received' ? (
-                        <ArrowDownLeft className="text-brand-green h-6 w-6" />
+                        <ArrowDownLeft className="h-6 w-6 text-brand-green" />
                       ) : (
                         <ArrowUpRight className="h-6 w-6 text-red-500" />
                       )}
                     </div>
                     <div>
                       <div className="text-lg font-medium text-gray-900">
-                        {activity.type === 'received' ? 'Received' : 'Sent'}
+                        {activity.type === 'received' ? 'Received' : activity.type === 'internal' ? 'Internal transfer' : 'Sent'}
                       </div>
                       <div className="text-sm text-gray-600">
                         {formatTimeAgo(activity.time)} • {formatFullDate(activity.time)}
@@ -175,7 +218,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                           title="Copy transaction ID"
                         >
                           {copiedTxId === activity.txid ? (
-                            <Check className="text-brand-green h-3 w-3" />
+                            <Check className="h-3 w-3 text-brand-green" />
                           ) : (
                             <Copy className="h-3 w-3 text-gray-400" />
                           )}
@@ -189,16 +232,19 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                         activity.type === 'received' ? 'text-green-700' : 'text-red-500'
                       }`}
                     >
-                      {activity.type === 'received' ? '+' : '-'}
-                      {activity.amount} PRL
+                      {activity.amountGrains !== undefined && (activity.type === 'received' ? '+' : activity.type === 'internal' ? '' : '-')}
+                      {formatGrains(activity.amountGrains)}
                     </div>
                     <div className="text-sm text-gray-600">{activity.confirmations} confirmations</div>
-                    {activity.fee > 0 && (
-                      <div className="text-xs text-gray-500">Fee: {activity.fee.toFixed(8)} PRL</div>
+                    {activity.feeGrains !== 0 && (
+                      <div className="text-xs text-gray-500">Fee: {formatGrains(activity.feeGrains)}</div>
                     )}
                   </div>
                 </div>
-                {activity.confirmations === 0 && activity.type === 'sent' && (
+                {activity.type === 'sent' && activity.address && (
+                  <p className="mt-2 break-all font-mono text-xs text-gray-700">To {activity.address}</p>
+                )}
+                {isPending(activity) && activity.type !== 'received' && (
                   <div className="mt-3 flex items-center justify-end gap-2 border-t border-gray-100 pt-3">
                     <Button
                       variant="outline"
@@ -228,7 +274,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                     </Button>
                   </div>
                 )}
-                {notice?.txid === activity.txid && (
+                {isPending(activity) && notice?.txid === activity.txid && (
                   <div
                     className={`mt-2 rounded-md px-3 py-2 text-xs ${
                       notice.tone === 'success' ? 'bg-green-50 text-green-800' : 'bg-amber-50 text-amber-800'
@@ -253,7 +299,7 @@ export default function ActivityPage({onBack}: ActivityPageProps) {
                 <Button
                   onClick={loadMore}
                   disabled={loading}
-                  className="bg-brand-green hover:bg-brand-green/90 px-6 text-white"
+                  className="bg-brand-green px-6 text-white hover:bg-brand-green/90"
                 >
                   {loading ? 'Loading…' : 'Load More'}
                 </Button>

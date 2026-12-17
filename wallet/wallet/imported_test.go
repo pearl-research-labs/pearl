@@ -119,8 +119,8 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 		require.NoError(t, err)
 		_, err = w.DumpWIFPrivateKey(addr)
 		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "DumpWIFPrivateKey %s: %v", s, err)
-		_, err = w.AccountOfAddress(addr)
-		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "AccountOfAddress %s: %v", s, err)
+		_, err = w.AddressInfo(addr)
+		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "AddressInfo %s: %v", s, err)
 	}
 	_, err = w.AccountNumber(waddrmgr.ImportedAddrAccountName)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound), "AccountNumber: %v", err)
@@ -165,6 +165,8 @@ func TestImportedKeyCredits(t *testing.T) {
 		return w.Manager.Rollback(tx.ReadWriteBucket(waddrmgrNamespaceKey), syncedTo)
 	}))
 
+	client.progress = readyAt(syncedTo.Height, syncedTo.Hash)
+	w.SetChainSynced(true)
 	importedAddr, err := btcutil.DecodeAddress(importedKeyAddr, w.chainParams)
 	require.NoError(t, err)
 	importedScript, err := txscript.PayToAddrScript(importedAddr)
@@ -189,7 +191,7 @@ func TestImportedKeyCredits(t *testing.T) {
 
 	// A mined credit on an address of the default account.
 	const defaultCredit = btcutil.Amount(70000)
-	defAddr, err := w.CurrentAddress(waddrmgr.DefaultAccountNum)
+	defAddr, err := receiveAddress(w, waddrmgr.DefaultAccountNum)
 	require.NoError(t, err)
 	defScript, err := txscript.PayToAddrScript(defAddr)
 	require.NoError(t, err)
@@ -210,13 +212,14 @@ func TestImportedKeyCredits(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		_, watched, err := w.activeData(tx)
-		require.NoError(t, err)
-		require.Len(t, watched, 1)
-		require.Equal(t, defScript, watched[0].PkScript)
-		return nil
-	}))
+	// Ignore historical imported-key credits during both recovery and live rescans.
+	scan, err := w.newRecoveryScan()
+	require.NoError(t, err)
+	require.NotContains(t, scan.request.Scripts, string(importedScript))
+	require.Len(t, scan.request.WatchedOutPoints, 1)
+	for _, script := range scan.request.WatchedOutPoints {
+		require.Equal(t, defScript, script)
+	}
 
 	// Every balance view counts the default coin only.
 	for _, minConf := range []int32{0, 1} {
@@ -258,6 +261,13 @@ func TestImportedKeyCredits(t *testing.T) {
 	)
 	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
 	require.Empty(t, client.sent)
+
+	// A payment from all accounts cannot select them either, and the all-accounts snapshot leaves them out.
+	_, err = w.QuotePayment(wire.NewTxOut(80000, defScript), 0, 1000, false)
+	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
+	snapshot, err := w.BalanceSnapshot(0)
+	require.NoError(t, err)
+	require.Equal(t, int64(defaultCredit), snapshot.Available)
 
 	// A send that fits spends the default coin only.
 	tx, err := w.SendOutputs(

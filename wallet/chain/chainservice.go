@@ -14,13 +14,13 @@ import (
 // NeutrinoChainService is the part of a *neutrino.ChainService that NeutrinoClient uses.
 type NeutrinoChainService interface {
 	Start(ctx context.Context) error
+	Stop() error
 	GetBlock(chainhash.Hash, ...neutrino.QueryOption) (*btcutil.Block, error)
 	GetBlockHeight(*chainhash.Hash) (int32, error)
 	BestBlock() (*headerfs.BlockStamp, error)
-	BlockHeaderTipHeight() (int32, error)
+	BlockHeaderTip() (headerfs.BlockStamp, error)
 	FilterHeaderTipHeight() (int32, error)
-	BestPeerHeight() int32
-	ConnectedCount() int32
+	PeerStatus(headerfs.BlockStamp) neutrino.PeerStatus
 	GetBlockHash(int64) (*chainhash.Hash, error)
 	GetBlockHeader(*chainhash.Hash) (*wire.BlockHeader, error)
 	IsCurrent() bool

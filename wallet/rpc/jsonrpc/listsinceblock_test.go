@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -22,6 +23,9 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/require"
 )
+
+// Includes the fee-only row of the all-internal transfer.
+const v115HistoryRows = 129
 
 // The block hashes of the v1.1.5 simnet wallet that the listsinceblock tests use, by height.
 const (
@@ -42,7 +46,7 @@ var (
 )
 
 // callListSinceBlock calls listsinceblock with params and returns its result, failing the test on an error.
-func callListSinceBlock(t *testing.T, w *wallet.Wallet, params ...interface{}) btcjson.ListSinceBlockResult {
+func callListSinceBlock(t *testing.T, w *wallet.Wallet, params ...any) btcjson.ListSinceBlockResult {
 	t.Helper()
 	resp, rpcErr := callHandler(t, w, "listsinceblock", params...)
 	require.Nil(t, rpcErr, "%v", params)
@@ -78,16 +82,24 @@ func TestV115ListSinceBlock(t *testing.T) {
 		t.Run(backend.name, func(t *testing.T) {
 			w := openV115Wallet(t)
 			if backend.chainClient != nil {
-				w.SynchronizeRPC(backend.chainClient)
+				w.Synchronize(backend.chainClient)
 			}
 
 			all := callListSinceBlock(t, w)
 			require.Equal(t, v115Hash114, all.LastBlock)
-			require.Len(t, all.Transactions, 128)
+			require.Len(t, all.Transactions, v115HistoryRows)
+			internal := 0
 			for _, tx := range all.Transactions {
+				if tx.Category == "send" && tx.Amount == 0 && tx.Address == "" {
+					internal++
+					require.NotNil(t, tx.Fee)
+					require.Negative(t, *tx.Fee)
+				}
 				require.GreaterOrEqual(t, tx.Confirmations, int64(1))
 				require.LessOrEqual(t, tx.Confirmations, int64(114))
 			}
+
+			require.Equal(t, 1, internal)
 
 			// Blocks by hash: the transactions are those mined above the block.
 			for _, test := range []struct {
@@ -101,9 +113,9 @@ func TestV115ListSinceBlock(t *testing.T) {
 				{"two below the tip", v115Hash112, 3, 6},
 				{"middle", v115Hash50, 65, -1},
 				{"first block", v115Hash1, 114, -1},
-				{"genesis", chaincfg.SimNetParams.GenesisHash.String(), 115, 128},
-				{"all-zero hash", zeroHash, 115, 128},
-				{"empty string", "", 115, 128},
+				{"genesis", chaincfg.SimNetParams.GenesisHash.String(), 115, v115HistoryRows},
+				{"all-zero hash", zeroHash, 115, v115HistoryRows},
+				{"empty string", "", 115, v115HistoryRows},
 			} {
 				got := callListSinceBlock(t, w, test.blockHash)
 				want := withFewerConfs(all.Transactions, test.confs)
@@ -147,25 +159,25 @@ func TestV115ListSinceBlock(t *testing.T) {
 			// Errors.
 			for _, test := range []struct {
 				name    string
-				params  []interface{}
+				params  []any
 				wantErr *btcjson.RPCError
 			}{
-				{"unknown hash", []interface{}{strings.Repeat("ab", 32)}, errBlockNotFound},
-				{"short unknown hash", []interface{}{"1"}, errBlockNotFound},
+				{"unknown hash", []any{strings.Repeat("ab", 32)}, errBlockNotFound},
+				{"short unknown hash", []any{"1"}, errBlockNotFound},
 				{
-					"malformed hash", []interface{}{"zz"},
+					"malformed hash", []any{"zz"},
 					&btcjson.RPCError{
 						Code:    btcjson.ErrRPCDeserialization,
 						Message: "encoding/hex: invalid byte: U+007A 'z'",
 					},
 				},
 				{
-					"too long hash", []interface{}{strings.Repeat("ab", 33)},
+					"too long hash", []any{strings.Repeat("ab", 33)},
 					&btcjson.RPCError{Code: btcjson.ErrRPCDeserialization, Message: chainhash.ErrHashStrSize.Error()},
 				},
-				{"zero targetconfirmations", []interface{}{nil, 0}, errTargetConfs},
-				{"negative targetconfirmations", []interface{}{nil, -1}, errTargetConfs},
-				{"most negative targetconfirmations", []interface{}{v115Hash50, math.MinInt64}, errTargetConfs},
+				{"zero targetconfirmations", []any{nil, 0}, errTargetConfs},
+				{"negative targetconfirmations", []any{nil, -1}, errTargetConfs},
+				{"most negative targetconfirmations", []any{v115Hash50, math.MinInt64}, errTargetConfs},
 			} {
 				resp, rpcErr := callHandler(t, w, "listsinceblock", test.params...)
 				require.Nil(t, resp, test.name)
@@ -298,7 +310,7 @@ func TestV115ListSinceBlockZeroHash(t *testing.T) {
 
 		all := callListSinceBlock(t, w)
 		require.Equal(t, v115Hash114, all.LastBlock)
-		require.Len(t, all.Transactions, 128)
+		require.Len(t, all.Transactions, v115HistoryRows)
 		require.Equal(t, withFewerConfs(all.Transactions, 3), callListSinceBlock(t, w, v115Hash112).Transactions)
 		require.Equal(t, v115Hash112, callListSinceBlock(t, w, nil, 3).LastBlock)
 
@@ -322,10 +334,10 @@ func TestV115ListSinceBlockZeroHash(t *testing.T) {
 			hashes:  map[int64]chainhash.Hash{113: *hash113, 114: *hash114},
 		}
 		w := openV115WalletWithZeroHash(t)
-		w.SynchronizeRPC(&chain.NeutrinoClient{CS: service})
+		w.Synchronize(&chain.NeutrinoClient{CS: service})
 
 		all := callListSinceBlock(t, w)
-		require.Len(t, all.Transactions, 128)
+		require.Len(t, all.Transactions, v115HistoryRows)
 
 		// Blocks the wallet stores a hash for are found without the chain service.
 		require.Equal(t, withFewerConfs(all.Transactions, 65), callListSinceBlock(t, w, v115Hash50).Transactions)
@@ -353,16 +365,36 @@ func TestV115ListSinceBlockZeroHash(t *testing.T) {
 	})
 }
 
-// notifyingChainClient is a chain backend that delivers the notifications sent on ntfns and serves block headers. It
-// knows no block heights or hashes, so listsinceblock can only answer from the wallet's stored hashes. Its other
-// methods are not implemented and panic.
+// Reconcile to the common parent, then make the replacement branch
+// available only through the new scan's notifications.
 type notifyingChainClient struct {
 	chain.Interface
-
-	ntfns chan interface{}
+	ntfns     chan any
+	hashes    [114]chainhash.Hash
+	rescanned chan chainhash.Hash
 }
 
-func (c *notifyingChainClient) Notifications() <-chan interface{} { return c.ntfns }
+func (c *notifyingChainClient) SyncProgress() (*chain.SyncProgress, error) {
+	return &chain.SyncProgress{
+		Connections:        1,
+		HeaderHeight:       113,
+		FilterHeaderHeight: 113,
+		BestPeerHeight:     113,
+		Current:            true,
+		TipHash:            c.hashes[113],
+	}, nil
+}
+
+func (c *notifyingChainClient) GetBestBlock() (*chainhash.Hash, int32, error) {
+	return &c.hashes[113], 113, nil
+}
+
+func (c *notifyingChainClient) Rescan(start *chainhash.Hash, _ []btcutil.Address, _ map[wire.OutPoint][]byte) error {
+	c.rescanned <- *start
+	return nil
+}
+
+func (c *notifyingChainClient) Notifications() <-chan any { return c.ntfns }
 
 func (c *notifyingChainClient) Stop() {}
 
@@ -376,8 +408,11 @@ func (c *notifyingChainClient) GetBlockHeight(*chainhash.Hash) (int32, error) {
 	return 0, errors.New("no block heights")
 }
 
-func (c *notifyingChainClient) GetBlockHash(int64) (*chainhash.Hash, error) {
-	return nil, errors.New("no block hashes")
+func (c *notifyingChainClient) GetBlockHash(height int64) (*chainhash.Hash, error) {
+	if height < 0 || height >= int64(len(c.hashes)) {
+		return nil, errors.New("no block hash")
+	}
+	return &c.hashes[height], nil
 }
 
 // TestV115ListSinceBlockAfterReorg pins listsinceblock after a reorganization that the wallet applies through its
@@ -386,19 +421,34 @@ func (c *notifyingChainClient) GetBlockHash(int64) (*chainhash.Hash, error) {
 // is a stored hash for every height from 0 to the new tip.
 func TestV115ListSinceBlockAfterReorg(t *testing.T) {
 	w := openV115Wallet(t)
-	client := &notifyingChainClient{ntfns: make(chan interface{})}
-	w.SynchronizeRPC(client)
-	w.SetChainSynced(true)
-
 	tip, err := chainhash.NewHashFromStr(v115Hash114)
 	require.NoError(t, err)
+	client := &notifyingChainClient{ntfns: make(chan any), rescanned: make(chan chainhash.Hash, 1)}
+	for h := range client.hashes {
+		_, client.hashes[h], err = w.ListSinceBlock(tip, int64(115-h))
+		require.NoError(t, err)
+	}
+	w.Synchronize(client)
+	w.SetChainSynced(true)
+
 	branch114, branch115 := chainhash.Hash{0xbb, 114}, chainhash.Hash{0xbb, 115}
 	block := func(hash chainhash.Hash, height int32) wtxmgr.BlockMeta {
 		return wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: hash, Height: height}, Time: time.Unix(1796650400, 0)}
 	}
 	client.ntfns <- chain.BlockDisconnected(block(*tip, 114))
-	client.ntfns <- chain.BlockConnected(block(branch114, 114))
-	client.ntfns <- chain.BlockConnected(block(branch115, 115))
+	prev, err := chainhash.NewHashFromStr(v115Hash113)
+	require.NoError(t, err)
+	// Installing live watches derives both branches of all three accounts.
+	// Under the race detector this can take several seconds before Rescan.
+	select {
+	case start := <-client.rescanned:
+		require.Equal(t, *prev, start)
+	case <-time.After(time.Minute):
+		t.Fatal("no new scan after disconnect")
+	}
+	b114, b115 := block(branch114, 114), block(branch115, 115)
+	client.ntfns <- chain.FilteredBlockConnected{Block: &b114, PrevHash: *prev}
+	client.ntfns <- chain.FilteredBlockConnected{Block: &b115, PrevHash: branch114}
 	// The notifications are handled on another goroutine, so wait for listsinceblock itself to answer with the new
 	// tip.
 	require.Eventually(t, func() bool {

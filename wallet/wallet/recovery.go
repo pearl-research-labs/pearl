@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -24,6 +25,7 @@ type recoveryBranch struct {
 	next            uint32   // first index beyond the highest known or discovered address
 	horizon         uint32   // next derivation attempt
 	lookahead       []uint32 // valid indices at or above next
+	checkHistory    bool     // issuance may have moved the window since the last scan
 }
 
 type recoveryPath struct {
@@ -46,78 +48,56 @@ type recoveryScan struct {
 func (w *Wallet) newRecoveryScan() (*recoveryScan, error) {
 	scan := &recoveryScan{
 		paths: make(map[string]recoveryPath),
-		request: chain.FilterBlocksRequest{
-			Scripts: make(map[string]struct{}),
-		},
 	}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		// Include outputs reserved by pending payments. A payment that
-		// confirms offline may have no change output for us to recognize.
-		addresses, credits, err := w.activeData(tx)
-		if err != nil {
-			return err
-		}
-		scan.watchCredits(credits)
-		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		manager := w.Manager.ScopedKeyManager()
-		// Watch recorded outputs as they are. Only derive the lookahead
-		// beyond each branch's stored addresses.
-		for _, addr := range addresses {
-			script, err := txscript.PayToAddrScript(addr)
-			if err != nil {
-				return err
-			}
-			scan.request.Scripts[string(script)] = struct{}{}
-		}
-		return manager.ForEachAccount(ns, func(account uint32) error {
-			props, err := manager.AccountProperties(ns, account)
-			if err != nil {
-				return err
-			}
-			for branch, count := range []uint32{props.ExternalKeyCount, props.InternalKeyCount} {
-				scan.branches = append(scan.branches, &recoveryBranch{
-					manager: manager, account: account, branch: uint32(branch), stored: count, next: count, horizon: count,
-				})
-			}
-			return nil
-		})
+		_, err := scan.activeData(w, tx)
+		return err
 	})
 	return scan, err
+}
+
+// expandWindow derives candidates without advancing the stored account indices.
+// Historical discovery and the live watch set must cover the same valid children.
+func (w *Wallet) expandWindow(ns walletdb.ReadBucket, branches []*recoveryBranch,
+	visit func(recoveryPath, btcutil.Address, string)) error {
+
+	for _, b := range branches {
+		for uint32(len(b.lookahead)) < w.recoveryWindow {
+			index := b.horizon
+			if index >= hdkeychain.HardenedKeyStart {
+				break
+			}
+			b.horizon++
+			addr, err := b.manager.DeriveFromKeyPath(ns, waddrmgr.DerivationPath{
+				InternalAccount: b.account, Account: b.account, Branch: b.branch, Index: index,
+			})
+			if errors.Is(err, hdkeychain.ErrInvalidChild) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			script, err := txscript.PayToAddrScript(addr.Address())
+			if err != nil {
+				return err
+			}
+			b.lookahead = append(b.lookahead, index)
+			visit(recoveryPath{b, index}, addr.Address(), string(script))
+		}
+	}
+	return nil
 }
 
 func (scan *recoveryScan) expand(w *Wallet) error {
 	return walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		ns := tx.ReadBucket(waddrmgrNamespaceKey)
-		for _, b := range scan.branches {
-			for uint32(len(b.lookahead)) < w.recoveryWindow {
-				index := b.horizon
-				if index >= hdkeychain.HardenedKeyStart {
-					break
-				}
-				b.horizon++
-				addr, err := b.manager.DeriveFromKeyPath(ns, waddrmgr.DerivationPath{
-					InternalAccount: b.account, Account: b.account, Branch: b.branch, Index: index,
-				})
-				if errors.Is(err, hdkeychain.ErrInvalidChild) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				script, err := txscript.PayToAddrScript(addr.Address())
-				if err != nil {
-					return err
-				}
-				b.lookahead = append(b.lookahead, index)
-				key := string(script)
-				scan.paths[key] = recoveryPath{b, index}
-				scan.request.Scripts[key] = struct{}{}
-				if scan.added != nil {
-					scan.added[key] = struct{}{}
-				}
+		return w.expandWindow(ns, scan.branches, func(path recoveryPath, _ btcutil.Address, key string) {
+			scan.paths[key] = path
+			scan.request.Scripts[key] = struct{}{}
+			if scan.added != nil {
+				scan.added[key] = struct{}{}
 			}
-		}
-		return nil
+		})
 	})
 }
 
@@ -130,10 +110,24 @@ func (scan *recoveryScan) discover(w *Wallet, block *wire.MsgBlock) error {
 		for _, tx := range block.Transactions {
 			for _, out := range tx.TxOut {
 				path, ok := scan.paths[string(out.PkScript)]
-				if !ok || path.index < path.branch.next {
+				if !ok {
 					continue
 				}
 				b := path.branch
+				// Issuance can move the window past a receipt missed by the
+				// previous filter. The first match anywhere on that branch
+				// must cover both unpaid issued addresses and the new window.
+				if b.checkHistory {
+					b.checkHistory = false
+					for key, candidate := range scan.paths {
+						if candidate.branch == b {
+							scan.added[key] = struct{}{}
+						}
+					}
+				}
+				if path.index < b.next {
+					continue
+				}
 				b.next = path.index + 1
 				for len(b.lookahead) > 0 && b.lookahead[0] < b.next {
 					b.lookahead = b.lookahead[1:]
@@ -310,7 +304,7 @@ func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrm
 			b.stored = b.next
 		}
 		for _, match := range found {
-			if _, err := w.addRelevantTx(tx, match.rec, &match.block); err != nil {
+			if _, err := w.addRelevantTx(tx, match.rec, &match.block, scan.request.WatchedOutPoints); err != nil {
 				return err
 			}
 		}
@@ -321,13 +315,6 @@ func (scan *recoveryScan) commit(w *Wallet, found []recoveredTx, stamps []waddrm
 		}
 		return nil
 	})
-}
-
-func (scan *recoveryScan) watchCredits(credits []wtxmgr.Credit) {
-	scan.request.WatchedOutPoints = make(map[wire.OutPoint][]byte, len(credits))
-	for _, credit := range credits {
-		scan.request.WatchedOutPoints[credit.OutPoint] = credit.PkScript
-	}
 }
 
 // recovery discovers payments through the backend's current tip. The live
@@ -409,12 +396,7 @@ func (w *Wallet) recoverThrough(client chain.Interface, birthday int32, prev wad
 			// Keep the expanded scripts, but reload credits. A spend that
 			// was confirmed before this scan may now be pending again.
 			if err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-				_, credits, err := w.activeData(tx)
-				if err != nil {
-					return err
-				}
-				scan.watchCredits(credits)
-				return nil
+				return w.watchCredits(tx, &scan.request)
 			}); err != nil {
 				return err
 			}

@@ -1,4 +1,5 @@
-import { app, BrowserWindow } from 'electron';
+import { getPeerSettings } from './config/peer-settings';
+import { app, BrowserWindow, dialog } from 'electron';
 import { electronApp, optimizer } from '@electron-toolkit/utils';
 import log from 'electron-log';
 import { registerWalletIpc } from './ipc/register-wallet-ipc';
@@ -9,8 +10,6 @@ import { registerManagerIpc } from './ipc/register-manager-ipc';
 import { ManagerService } from './services/manager-service';
 import { createBeforeQuitHandler } from './services/before-quit';
 import { removeActiveSetupFiles } from './services/setup-file';
-import { registerSyncIpc } from './ipc/register-sync-ipc';
-import { SyncService } from './services/sync-service';
 import { UpdateService } from './services/update-service/update-service';
 import { registerUpdateIpc } from './ipc/register-update-ipc';
 import { getCurrentNetwork, setCurrentNetwork } from './config/network-config';
@@ -86,7 +85,16 @@ let updateService: UpdateService | null = null;
 
 app.whenReady().then(() => {
   // Restore the last selected network before any window or service reads it.
-  setCurrentNetwork(loadSavedNetwork());
+  try {
+    setCurrentNetwork(loadSavedNetwork());
+    // Validate profiles now, keeping external requests suspended until a wallet opens.
+    getPeerSettings();
+  } catch (error) {
+    dialog.showErrorBox('Cannot load wallet settings',
+      'Check network-settings.json and peer-settings.json in ~/.pearl-wallet/settings before restarting.\n' + String(error));
+    app.quit();
+    return;
+  }
   log.info(`Network: ${getCurrentNetwork()}`);
 
   electronApp.setAppUserModelId('com.pearl.wallet');
@@ -99,12 +107,9 @@ app.whenReady().then(() => {
   registerWindowIpc(windowAS);
 
   managerService = new ManagerService();
-  registerManagerIpc(managerService);
+  registerManagerIpc(managerService, () => updateService?.start());
 
   registerWalletIpc(managerService);
-
-  const syncService = new SyncService(managerService);
-  registerSyncIpc(syncService);
 
   updateService = new UpdateService({
     owner: UPDATE_REPO_OWNER,
@@ -112,7 +117,6 @@ app.whenReady().then(() => {
     tagPrefix: UPDATE_RELEASE_TAG_PREFIX,
   });
   registerUpdateIpc(updateService);
-  updateService.start();
 
   // Run an update check when the user brings the wallet back to the
   // foreground. The service throttles internally to one attempt per

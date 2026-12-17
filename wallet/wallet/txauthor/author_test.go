@@ -93,6 +93,62 @@ func TestInputSelection(t *testing.T) {
 	}
 }
 
+func TestOrdinaryPaymentSkipsUneconomicInput(t *testing.T) {
+	script := p2trOutputs(0)[0].PkScript
+	inputs := []Input{
+		{Previous: *p2trOutputs(400)[0], Signer: TaprootSigner{}},
+		{Previous: *p2trOutputs(100_000)[0], OutPoint: wire.OutPoint{Index: 1}, Signer: TaprootSigner{}},
+	}
+	maximum, err := NewMaxTransaction(script, 10_000, slices.Values(inputs))
+	require.NoError(t, err)
+	require.EqualValues(t, 98_890, maximum.Tx.TxOut[0].Value)
+	ordinary, err := NewUnsignedTransaction(p2trOutputs(98_800), 10_000, slices.Values(inputs), script)
+	require.NoError(t, err)
+	require.Len(t, ordinary.Tx.TxIn, 1)
+	require.Equal(t, inputs[1].OutPoint, ordinary.Tx.TxIn[0].PreviousOutPoint)
+}
+
+func TestSelectionRoundsWitnessSizeAcrossInputs(t *testing.T) {
+	script := p2trOutputs(0)[0].PkScript
+	var inputs []Input
+	for i, value := range []btcutil.Amount{100_000, 578, 578} {
+		inputs = append(inputs, Input{
+			Previous: *p2trOutputs(value)[0],
+			OutPoint: wire.OutPoint{Index: uint32(i)},
+			Signer:   TaprootSigner{},
+		})
+	}
+	// The second input costs 580 grains on its own. The second and
+	// third together cost 1,150 grains, less than their combined value.
+	for n, want := range map[int]int64{1: 98_890, 2: 98_890, 3: 98_896} {
+		maximum, err := NewMaxTransaction(script, 10_000, slices.Values(inputs[:n]))
+		require.NoError(t, err)
+		require.Equal(t, want, maximum.Tx.TxOut[0].Value)
+	}
+	ordinary, err := NewUnsignedTransaction(p2trOutputs(98_895), 10_000, slices.Values(inputs), script)
+	require.NoError(t, err)
+	require.Len(t, ordinary.Tx.TxIn, 3)
+	require.EqualValues(t, 2261, ordinary.Fee)
+}
+
+func TestMaxPricesEachWitness(t *testing.T) {
+	large := largeWitness{make([]byte, 301)}
+	inputs := []Input{
+		{Previous: *p2trOutputs(100_000)[0], Signer: TaprootSigner{}},
+		{OutPoint: wire.OutPoint{Index: 1}, Previous: *p2trOutputs(50_000)[0], Signer: large},
+	}
+	maximum, err := NewMaxTransaction(inputs[0].Previous.PkScript, 1000, slices.Values(inputs))
+	require.NoError(t, err)
+	require.Len(t, maximum.Tx.TxIn, 2)
+	require.False(t, maximum.Tx.HasWitness())
+	maximum.Tx.TxIn[0].SetWitness(wire.TxWitness{make([]byte, 64)})
+	maximum.Tx.TxIn[1].SetWitness(wire.TxWitness(large))
+	size := blockchain.GetTransactionVsize(btcutil.NewTx(maximum.Tx))
+	require.Equal(t, size, maximum.VSize)
+	require.EqualValues(t, size, maximum.Fee)
+	require.Equal(t, 150_000-size, maximum.Tx.TxOut[0].Value)
+}
+
 func TestSigningRequiresFinalChange(t *testing.T) {
 	key, err := btcec.NewPrivateKey()
 	require.NoError(t, err)

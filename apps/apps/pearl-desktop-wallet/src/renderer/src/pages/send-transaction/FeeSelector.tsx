@@ -1,99 +1,53 @@
-import { formatPearlAmount } from '../../lib/crypto';
-import { Zap, Clock, Timer } from 'lucide-react';
+import {useState} from 'react';
+import {parseGrains} from '@/lib/send-result';
 
-type FeeSelectorProps = {
-  feeLevel: 'fast' | 'medium' | 'slow';
-  isLoadingFees: boolean;
-  currentFee: number | string;
-  onSelect: (level: 'fast' | 'medium' | 'slow') => void;
+type Props = {
+  rate: string;
+  onChange: (rate: string) => void;
+  allowEstimate: boolean;
 };
 
-export default function FeeSelector({
-  feeLevel,
-  isLoadingFees,
-  currentFee,
-  onSelect,
-}: FeeSelectorProps) {
+export default function FeeSelector({rate, onChange, allowEstimate}: Props) {
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  async function estimate() {
+    setLoading(true);
+    setFailed(false);
+    try {
+      const grains = parseGrains(String(await window.appBridge.wallet.estimateFee(10)));
+      onChange(String(Math.max(1000, grains)));
+    } catch {
+      setFailed(true);
+    } finally {
+      setLoading(false);
+    }
+  }
   return (
-    <div className="space-y-3">
-      <label className="text-sm text-gray-600">Transaction Fee</label>
-      <div className="rounded-lg border border-gray-300 bg-white p-4 shadow-sm">
-        <div className="mb-4 grid grid-cols-3 gap-2">
-          <button
-            type="button"
-            onClick={() => onSelect('fast')}
-            className={`rounded-lg border p-3 transition-all ${feeLevel === 'fast'
-              ? 'border-green-500 bg-green-500/10'
-              : 'border-gray-300 bg-gray-50 hover:border-gray-400'
-              }`}
-          >
-            <div className="flex flex-col items-center gap-1">
-              <Zap
-                className={`h-4 w-4 ${feeLevel === 'fast' ? 'text-green-400' : 'text-neutral-400'}`}
-              />
-              <span
-                className={`text-xs font-medium ${feeLevel === 'fast' ? 'text-green-400' : 'text-neutral-300'}`}
-              >
-                Fast
-              </span>
-              <span className="text-xs text-neutral-500">~1 block</span>
-            </div>
+    <div className="space-y-2">
+      <label htmlFor="payment-rate" className="text-sm text-gray-600">
+        Fee rate in grains per 1,000 vB
+      </label>
+      <input
+        id="payment-rate"
+        type="number"
+        step="1"
+        min="1000"
+        value={rate}
+        onChange={e => onChange(e.target.value)}
+        disabled={loading}
+        className="w-full rounded-lg border border-gray-300 bg-white px-4 py-3 text-gray-900 shadow-sm"
+      />
+      <p className="text-xs text-gray-600">
+        Local default of 1,000 grains per 1,000 vB.{' '}
+        {allowEstimate ? (
+          <button type="button" className="underline" disabled={loading} onClick={estimate}>
+            {loading ? 'Estimating…' : 'Get a 10-block estimate from Blockbook'}
           </button>
-
-          <button
-            type="button"
-            onClick={() => onSelect('medium')}
-            className={`rounded-lg border p-3 transition-all ${feeLevel === 'medium'
-              ? 'border-blue-500 bg-blue-500/10'
-              : 'border-gray-300 bg-gray-50 hover:border-gray-400'
-              }`}
-          >
-            <div className="flex flex-col items-center gap-1">
-              <Clock
-                className={`h-4 w-4 ${feeLevel === 'medium' ? 'text-blue-400' : 'text-neutral-400'}`}
-              />
-              <span
-                className={`text-xs font-medium ${feeLevel === 'medium' ? 'text-blue-400' : 'text-neutral-300'}`}
-              >
-                Medium
-              </span>
-              <span className="text-xs text-neutral-500">~10 blocks</span>
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSelect('slow')}
-            className={`rounded-lg border p-3 transition-all ${feeLevel === 'slow'
-              ? 'border-orange-500 bg-orange-500/10'
-              : 'border-gray-300 bg-gray-50 hover:border-gray-400'
-              }`}
-          >
-            <div className="flex flex-col items-center gap-1">
-              <Timer
-                className={`h-4 w-4 ${feeLevel === 'slow' ? 'text-orange-400' : 'text-neutral-400'}`}
-              />
-              <span
-                className={`text-xs font-medium ${feeLevel === 'slow' ? 'text-orange-400' : 'text-neutral-300'}`}
-              >
-                Slow
-              </span>
-              <span className="text-xs text-neutral-500">~25 blocks</span>
-            </div>
-          </button>
-        </div>
-
-        <div className="flex items-center justify-between text-sm">
-          <span className="text-gray-600">Transaction Fee / kb:</span>
-          <span className="font-medium text-gray-900">
-            {isLoadingFees ? (
-              <div className="border-t-brand-green h-4 w-4 animate-spin rounded-full border-2 border-gray-300" />
-            ) : (
-              `${formatPearlAmount(currentFee)} PRL`
-            )}
-          </span>
-        </div>
-      </div>
+        ) : (
+          'External estimates are disabled.'
+        )}
+      </p>
+      {failed && <p className="text-xs text-amber-700">Estimate unavailable. The entered rate is unchanged.</p>}
     </div>
   );
 }

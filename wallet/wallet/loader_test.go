@@ -51,7 +51,6 @@ func requireOpenedAsDaemon(t *testing.T, l *Loader, w *Wallet) {
 // TestLoaderCreateThenOpen creates a wallet in a directory that does not exist yet, reopens it, and checks the
 // database file, the settings the wallet is opened with, and the errors for a second load and a second create.
 func TestLoaderCreateThenOpen(t *testing.T) {
-	t.Cleanup(useFastScrypt())
 	dir := filepath.Join(t.TempDir(), "simnet")
 	loader := newTestLoader(dir, time.Second)
 
@@ -118,7 +117,6 @@ func TestLoaderOpenMissingWallet(t *testing.T) {
 // TestLoaderOpenLockedDatabase opens a wallet whose database another loader holds: the open gives up after about the
 // loader's timeout with bbolt's timeout error.
 func TestLoaderOpenLockedDatabase(t *testing.T) {
-	t.Cleanup(useFastScrypt())
 	dir := t.TempDir()
 	holder := newTestLoader(dir, time.Second)
 	_, err := holder.CreateNewWallet([]byte(loaderTestPubPass), []byte(loaderTestPrivPass), nil, time.Now())
@@ -137,7 +135,6 @@ func TestLoaderOpenLockedDatabase(t *testing.T) {
 // TestLoaderRecoveryWindow runs a recovery batch on a wallet the loader opened and checks that the addresses
 // handed to the chain client reach 250 past the last stored one on both branches.
 func TestLoaderRecoveryWindow(t *testing.T) {
-	t.Cleanup(useFastScrypt())
 	loader := newTestLoader(t.TempDir(), time.Second)
 	w, err := loader.CreateNewWallet([]byte(loaderTestPubPass), []byte(loaderTestPrivPass), nil, time.Now())
 	require.NoError(t, err)

@@ -634,8 +634,7 @@ func (c *Client) requestsToReplay() []*jsonRequest {
 		nextElem = e.Next()
 
 		jReq := e.Value.(*jsonRequest)
-		_, skip := ignoreResends[jReq.method]
-		if skip || (c.config.DisableTransactionReplay && jReq.method == "sendrawtransaction") {
+		if _, ok := ignoreResends[jReq.method]; ok {
 			// If a request is not sent on reconnect, no reply will
 			// come: answer it with an error so its caller returns,
 			// and remove it from the request structures.
@@ -770,8 +769,15 @@ out:
 // provided response channel.
 func (c *Client) handleSendPostMessage(ctx context.Context, jReq *jsonRequest) {
 	tries := c.config.HTTPPostTries
-	if tries < 1 {
-		tries = 10
+	// A transport failure can follow a successful wallet commit. Never
+	// apply the client's read retry policy to a payment or manual action.
+	switch jReq.method {
+	case "sendmany", "sendpayment", "rebroadcasttransaction", "removetransaction":
+		tries = 1
+	default:
+		if tries < 1 {
+			tries = 10
+		}
 	}
 	c.sendPostRequestAndRespond(ctx, jReq, tries)
 }
@@ -867,7 +873,14 @@ retryloop:
 }
 
 func (c *Client) sendPostRequestAndRespond(ctx context.Context, jReq *jsonRequest, tries int) {
-	res, err := sendPostRequestWithRetry(ctx, jReq, tries, c.httpClient, c.config, c.httpURL, c.batch)
+	client := c.httpClient
+	if jReq.method == "rebroadcasttransaction" {
+		// Up to 25 sequential announcements can take five seconds each.
+		relayClient := *client
+		relayClient.Timeout = 3 * time.Minute
+		client = &relayClient
+	}
+	res, err := sendPostRequestWithRetry(ctx, jReq, tries, client, c.config, c.httpURL, c.batch)
 
 	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), ErrClientShutdown) {
 		err = ErrClientShutdown
@@ -1264,10 +1277,6 @@ type ConnConfig struct {
 	// try to reconnect to the server when it has been disconnected.
 	DisableAutoReconnect bool
 
-	// DisableTransactionReplay lets a wallet keep an unanswered payment
-	// pending without submitting it again when the connection returns.
-	DisableTransactionReplay bool
-
 	// DisableConnectOnNew specifies that a websocket client connection
 	// should not be tried when creating the client with New.  Instead, the
 	// client is created and returned unconnected, and Connect must be
@@ -1283,9 +1292,9 @@ type ConnConfig struct {
 	HTTPPostMode bool
 
 	// HTTPPostTries is the number of times an HTTP POST request is attempted
-	// before giving up.  Values less than one fall back to the default of
-	// 10.  A value of one disables retries, which is appropriate for
-	// one-shot clients that prefer to fail fast.
+	// before giving up. Values less than one default to 10. Individual wallet
+	// payment, removal and rebroadcast requests always have one attempt.
+	// Use one to disable retries for the whole client.
 	HTTPPostTries int
 
 	// ExtraHeaders specifies the extra headers when perform request. It's

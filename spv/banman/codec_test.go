@@ -3,19 +3,19 @@ package banman
 import (
 	"bytes"
 	"net"
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
-// TestIPNetSerialization ensures that we can serialize different supported IP
-// networks and deserialize them into their expected result.
+// TestIPNetSerialization ensures that we can serialize different supported IP networks and deserialize them into
+// their expected result.
 func TestIPNetSerialization(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
 		name  string
 		ipNet *net.IPNet
-		err   error
 	}{
 		{
 			name: "ipv4 without mask",
@@ -65,43 +65,33 @@ func TestIPNetSerialization(t *testing.T) {
 		},
 	}
 
-	for _, testCase := range testCases {
-		success := t.Run(testCase.name, func(t *testing.T) {
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			// Serialize the IP network and deserialize it back.
-			// We'll do this to ensure we are properly serializing
-			// and deserializing them.
 			var b bytes.Buffer
-			err := encodeIPNet(&b, testCase.ipNet)
-			if testCase.err != nil && err != testCase.err {
-				t.Fatalf("encoding IP network %v expected "+
-					"error \"%v\", got \"%v\"",
-					testCase.ipNet, testCase.err, err)
-			}
+			require.NoError(t, encodeIPNet(&b, tc.ipNet))
 			ipNet, err := decodeIPNet(&b)
-			if testCase.err != nil && err != testCase.err {
-				t.Fatalf("decoding IP network %v expected "+
-					"error \"%v\", got \"%v\"",
-					testCase.ipNet, testCase.err, err)
-			}
+			require.NoError(t, err)
 
-			// If the test did not expect a result, i.e., an invalid
-			// IP network, then we can exit now.
-			if testCase.err != nil {
-				return
-			}
-
-			// Otherwise, ensure the result is what we expect.
-			if !ipNet.IP.Equal(testCase.ipNet.IP) {
-				t.Fatalf("expected IP %v, got %v",
-					testCase.ipNet.IP, ipNet.IP)
-			}
-			if !reflect.DeepEqual(ipNet.Mask, testCase.ipNet.Mask) {
-				t.Fatalf("expected mask %#v, got %#v",
-					testCase.ipNet.Mask, ipNet.Mask)
-			}
+			require.True(t, ipNet.IP.Equal(tc.ipNet.IP), "expected IP %v, got %v", tc.ipNet.IP, ipNet.IP)
+			require.Equal(t, tc.ipNet.Mask, ipNet.Mask)
+			require.Zero(t, b.Len(), "decoding left unread bytes")
 		})
-		if !success {
-			return
-		}
 	}
+}
+
+// TestIPNetSerializationUnsupportedIP ensures that an IP network that is neither IPv4 nor IPv6 is rejected when
+// encoding, and that an unknown IP type is rejected when decoding.
+func TestIPNetSerializationUnsupportedIP(t *testing.T) {
+	t.Parallel()
+
+	var b bytes.Buffer
+	err := encodeIPNet(&b, &net.IPNet{IP: net.IP{0x01, 0x02}, Mask: net.IPMask{0xff, 0xff}})
+	require.ErrorIs(t, err, ErrUnsupportedIP)
+	require.Zero(t, b.Len(), "encoding an unsupported IP wrote bytes")
+
+	_, err = decodeIPNet(bytes.NewReader([]byte{0x02}))
+	require.ErrorIs(t, err, ErrUnsupportedIP)
 }

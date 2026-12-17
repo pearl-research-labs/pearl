@@ -6,16 +6,17 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	_ "net/http/pprof" // nolint:gosec
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
-	"time"
 
 	neutrino "github.com/pearl-research-labs/pearl/spv"
+	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/rpc/jsonrpc"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
@@ -27,9 +28,6 @@ var (
 )
 
 func main() {
-	// Use all processor cores.
-	runtime.GOMAXPROCS(runtime.NumCPU())
-
 	// Work around defer not working after os.Exit.
 	if err := walletMain(); err != nil {
 		os.Exit(1)
@@ -77,8 +75,12 @@ func walletMain() error {
 		return err
 	}
 
-	// Create and start the chain RPC client, which keeps the wallet synced.
-	go rpcClientConnectLoop(rpcServer, loader, w)
+	stop, err := startChain(w, dbDir)
+	if err != nil {
+		shutdown(rpcServer, loader)
+		return err
+	}
+	defer stop()
 
 	// Handle the shutdown signals only now that start-up has finished: until here an interrupt, for example during a
 	// long wallet open, ends the process through the default signal action.  The handling stays installed until the
@@ -133,89 +135,31 @@ func shutdown(rpcServer *jsonrpc.Server, loader *wallet.Loader) {
 // unloadWallet unloads the wallet and closes its database, logging a failure.
 func unloadWallet(loader *wallet.Loader) {
 	err := loader.UnloadWallet()
-	if err != nil && err != wallet.ErrNotLoaded {
+	if err != nil && !errors.Is(err, wallet.ErrNotLoaded) {
 		log.Errorf("Failed to close wallet: %v", err)
 	}
 }
 
-// rpcClientConnectLoop continuously attempts a connection to the consensus RPC
-// server.  When a connection is established, the client is used to sync the
-// opened wallet w.
-//
-// The connected chain RPC client is associated with the wallet RPC server for
-// passthrough and to enable methods that require chain state.
-func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader, w *wallet.Wallet) {
-	var certs []byte
-	if !cfg.UseSPV {
-		certs = readCAFile()
+// startChain attaches one service for the lifetime of this wallet. Peer
+// reconnection belongs to Neutrino and never restarts the wallet.
+func startChain(w *wallet.Wallet, netDir string) (func(), error) {
+	client, stop, err := newSPVChainClient(netDir)
+	if err != nil {
+		return nil, err
 	}
-
-	for {
-		var (
-			chainClient chain.Interface
-			stopSPV     = func() {}
-			err         error
-		)
-
-		if cfg.UseSPV {
-			var neutrinoClient *chain.NeutrinoClient
-			neutrinoClient, stopSPV, err = newSPVChainClient(networkDir(cfg.AppDataDir.Value, activeNet.Params))
-			if err != nil {
-				time.Sleep(retryDelay)
-				continue
-			}
-			chainClient = neutrinoClient
-			err = chainClient.Start(context.Background())
-			if err != nil {
-				log.Errorf("Couldn't start Neutrino client: %s", err)
-			}
-		} else {
-			chainClient, err = startChainRPC(certs)
-			if err != nil {
-				log.Errorf("Unable to open connection to consensus RPC server: %v", err)
-				time.Sleep(retryDelay)
-				continue
-			}
-		}
-
-		w.SynchronizeRPC(chainClient)
-		rpcServer.SetChainServer(chainClient)
-
-		chainClient.WaitForShutdown()
-
-		// The SPV chain service is stopped on every path, but only once the wallet no longer uses the chain client.
-		loadedWallet, ok := loader.LoadedWallet()
-		if ok {
-			// Do not attempt a reconnect when the wallet was
-			// explicitly stopped.
-			if loadedWallet.ShuttingDown() {
-				loadedWallet.WaitForShutdown()
-				stopSPV()
-				return
-			}
-
-			loadedWallet.SetChainSynced(false)
-
-			// TODO: Rework the wallet so changing the RPC client
-			// does not require stopping and restarting everything.
-			loadedWallet.Stop()
-			loadedWallet.WaitForShutdown()
-			stopSPV()
-			loadedWallet.Start()
-		} else {
-			stopSPV()
-		}
+	client.SetStartTime(w.Manager.Birthday())
+	if err := client.Start(context.Background()); err != nil {
+		log.Errorf("Cannot start chain service: %v", err)
+		stop()
+		return nil, err
 	}
+	w.Synchronize(client)
+	return stop, nil
 }
 
-// retryDelay is how long rpcClientConnectLoop waits before it tries again to create the SPV chain service or to start
-// the pearld client.
-const retryDelay = 5 * time.Second
-
 // newSPVChainClient opens neutrino.db in netDir and creates the SPV chain service on it.  It returns a chain client
-// for the service and the function that stops the service and then closes the database, to be called once the
-// started client has shut down and the wallet no longer uses it.  On an error it has logged the error and closed
-// the database again.
+// and a cleanup function. The client stops the service to unblock outstanding requests. Cleanup also stops it
+// if startup failed, then closes the database after the wallet workers are done.
 func newSPVChainClient(netDir string) (*chain.NeutrinoClient, func(), error) {
 	spvdb, err := walletdb.Create("bdb", filepath.Join(netDir, "neutrino.db"), true, cfg.DBTimeout, false)
 	if err != nil {
@@ -231,7 +175,11 @@ func newSPVChainClient(netDir string) (*chain.NeutrinoClient, func(), error) {
 			AddPeers:     cfg.AddPeers,
 		})
 	if err != nil {
-		log.Errorf("Couldn't create Neutrino ChainService: %s", err)
+		if errors.Is(err, headerfs.ErrMissingTip) {
+			err = fmt.Errorf("%w. Stop Oyster and move neutrino.db, block_headers.bin and "+
+				"reg_filter_headers.bin aside together in %s. Leave wallet.db in place", err, netDir)
+		}
+		log.Errorf("Cannot start P2P service: %v", err)
 		closeSPVDB(spvdb)
 		return nil, nil, err
 	}
@@ -254,38 +202,4 @@ func closeSPVDB(spvdb walletdb.DB) {
 	if err := spvdb.Close(); err != nil {
 		log.Errorf("Failed to close Neutrino DB: %v", err)
 	}
-}
-
-func readCAFile() []byte {
-	// Read certificate file if TLS is not disabled.
-	var certs []byte
-	if !cfg.DisableClientTLS {
-		var err error
-		certs, err = os.ReadFile(cfg.CAFile.Value)
-		if err != nil {
-			log.Warnf("Cannot open CA file: %v", err)
-			// If there's an error reading the CA file, continue
-			// with nil certs and without the client connection.
-			certs = nil
-		}
-	} else {
-		log.Info("Chain server RPC TLS is disabled")
-	}
-
-	return certs
-}
-
-// startChainRPC opens a RPC client connection to a pearld server for blockchain
-// services.  This function uses the RPC options from the global config and
-// there is no recovery in case the server is not available or if there is an
-// authentication error.  Instead, all requests to the client will simply error.
-func startChainRPC(certs []byte) (*chain.RPCClient, error) {
-	log.Infof("Attempting RPC client connection to %v", cfg.RPCConnect)
-	rpcc, err := chain.NewRPCClient(activeNet.Params, cfg.RPCConnect,
-		cfg.PearldUsername, cfg.PearldPassword, certs, cfg.DisableClientTLS)
-	if err != nil {
-		return nil, err
-	}
-	err = rpcc.Start(context.Background())
-	return rpcc, err
 }

@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -25,7 +26,6 @@ import (
 )
 
 const (
-	defaultCAFilename     = "pearld.cert"
 	defaultConfigFilename = "oyster.conf"
 	defaultLogLevel       = "info"
 	defaultLogDirname     = "logs"
@@ -35,12 +35,11 @@ const (
 )
 
 var (
-	pearldDefaultCAFile = filepath.Join(btcutil.AppDataDir("pearld", false), "rpc.cert")
-	defaultAppDataDir   = btcutil.AppDataDir("oyster", false)
-	defaultConfigFile   = filepath.Join(defaultAppDataDir, defaultConfigFilename)
-	defaultRPCKeyFile   = filepath.Join(defaultAppDataDir, "rpc.key")
-	defaultRPCCertFile  = filepath.Join(defaultAppDataDir, "rpc.cert")
-	defaultLogDir       = filepath.Join(defaultAppDataDir, defaultLogDirname)
+	defaultAppDataDir  = btcutil.AppDataDir("oyster", false)
+	defaultConfigFile  = filepath.Join(defaultAppDataDir, defaultConfigFilename)
+	defaultRPCKeyFile  = filepath.Join(defaultAppDataDir, "rpc.key")
+	defaultRPCCertFile = filepath.Join(defaultAppDataDir, "rpc.cert")
+	defaultLogDir      = filepath.Join(defaultAppDataDir, defaultLogDirname)
 )
 
 //nolint:lll
@@ -49,7 +48,7 @@ type config struct {
 	ConfigFile      *cfgutil.ExplicitString `short:"C" long:"configfile" description:"Path to configuration file"`
 	ShowVersion     bool                    `short:"V" long:"version" description:"Display version information and exit"`
 	Create          bool                    `long:"create" description:"Create the wallet if it does not exist"`
-	CreateFromFile  string                  `long:"createfromfile" description:"Create a wallet from a JSON file with PrivatePassphrase, optional PublicPassphrase, Seed (mnemonic or hex), and Bday (Unix seconds as a string). Restores scan from genesis by default. Prints the seed to the console."`
+	CreateFromFile  string                  `long:"createfromfile" description:"Create a wallet from a JSON file with PrivatePassphrase, optional PublicPassphrase, Seed (mnemonic or hex), Bday (Unix seconds as a string) and AccountCount (including default). Restores scan from genesis by default. Prints the seed to the console."`
 	AppDataDir      *cfgutil.ExplicitString `short:"A" long:"appdata" description:"Application data directory for wallet config, databases and logs"`
 	TestNet         bool                    `long:"testnet" description:"Use the test network (default mainnet)"`
 	TestNet2        bool                    `long:"testnet2" description:"Use the test network v2 (default mainnet)"`
@@ -67,18 +66,10 @@ type config struct {
 	// Wallet options
 	WalletPass string `long:"walletpass" default-mask:"-" description:"The public wallet password -- Only required if the wallet was created with one"`
 
-	// RPC client options
-	RPCConnect       string                  `short:"c" long:"rpcconnect" description:"Hostname/IP and port of pearld RPC server to connect to (default localhost:44107, testnet: localhost:44109, testnet2: localhost:44111, simnet: localhost:18556, regtest: localhost:18334)"`
-	CAFile           *cfgutil.ExplicitString `long:"cafile" description:"File containing root certificates to authenticate a TLS connection with pearld"`
-	DisableClientTLS bool                    `long:"noclienttls" description:"Disable TLS for the RPC client"`
-	PearldUsername   string                  `long:"pearldusername" description:"Username for pearld authentication"`
-	PearldPassword   string                  `long:"pearldpassword" default-mask:"-" description:"Password for pearld authentication"`
-
-	// SPV client options
-	UseSPV       bool          `long:"usespv" description:"Enables the experimental use of SPV rather than RPC for chain synchronization"`
+	// Outbound P2P options
 	AddPeers     []string      `short:"a" long:"addpeer" description:"Add a peer to connect with at startup"`
-	ConnectPeers []string      `long:"connect" description:"Connect only to the specified peers at startup"`
-	MaxPeers     int           `long:"maxpeers" description:"Max number of inbound and outbound peers"`
+	ConnectPeers []string      `long:"connect" description:"Use only these P2P peers, with no discovery or fallback"`
+	MaxPeers     int           `long:"maxpeers" description:"Max number of outbound peers"`
 	BanDuration  time.Duration `long:"banduration" description:"How long to ban misbehaving peers.  Valid time units are {s, m, h}.  Minimum 1 second"`
 	BanThreshold uint32        `long:"banthreshold" description:"Maximum allowed ban score before disconnecting and banning misbehaving peers."`
 
@@ -89,8 +80,8 @@ type config struct {
 	DisableServerTLS bool                    `long:"noservertls" description:"Disable TLS for the RPC server"`
 	RPCListeners     []string                `long:"rpclisten" description:"Listen for RPC connections on this interface/port (default port: 44207, testnet: 44209, testnet2: 44211, simnet: 18554, regtest: 18332)"`
 	RPCMaxClients    int64                   `long:"rpcmaxclients" description:"Max number of RPC clients for standard connections"`
-	Username         string                  `short:"u" long:"username" description:"Username for RPC and pearld authentication (if pearldusername is unset)"`
-	Password         string                  `short:"P" long:"password" default-mask:"-" description:"Password for RPC and pearld authentication (if pearldpassword is unset)"`
+	Username         string                  `short:"u" long:"username" description:"Username for wallet RPC authentication"`
+	Password         string                  `short:"P" long:"password" default-mask:"-" description:"Password for wallet RPC authentication"`
 
 	// Deprecated options
 	DataDir *cfgutil.ExplicitString `short:"b" long:"datadir" default-mask:"-" description:"DEPRECATED -- use appdata instead"`
@@ -217,24 +208,24 @@ func isLoopbackHost(host string) bool {
 func loadConfig() (*config, []string, error) {
 	// Default config.
 	cfg := config{
-		DebugLevel:    defaultLogLevel,
-		ConfigFile:    cfgutil.NewExplicitString(defaultConfigFile),
-		AppDataDir:    cfgutil.NewExplicitString(defaultAppDataDir),
-		LogDir:        defaultLogDir,
-		LogSize:       defaultLogSizeKB,
-		WalletPass:    wallet.InsecurePubPassphrase,
-		CAFile:        cfgutil.NewExplicitString(""),
+		DebugLevel: defaultLogLevel,
+		ConfigFile: cfgutil.NewExplicitString(defaultConfigFile),
+		AppDataDir: cfgutil.NewExplicitString(defaultAppDataDir),
+		LogDir:     defaultLogDir,
+		LogSize:    defaultLogSizeKB,
+		WalletPass: wallet.InsecurePubPassphrase,
+
 		RPCKey:        cfgutil.NewExplicitString(defaultRPCKeyFile),
 		RPCCert:       cfgutil.NewExplicitString(defaultRPCCertFile),
 		RPCMaxClients: defaultRPCMaxClients,
 		DataDir:       cfgutil.NewExplicitString(defaultAppDataDir),
-		UseSPV:        false,
-		AddPeers:      []string{},
-		ConnectPeers:  []string{},
-		MaxPeers:      neutrino.MaxPeers,
-		BanDuration:   neutrino.BanDuration,
-		BanThreshold:  neutrino.BanThreshold,
-		DBTimeout:     wallet.DefaultDBTimeout,
+
+		AddPeers:     []string{},
+		ConnectPeers: []string{},
+		MaxPeers:     neutrino.MaxPeers,
+		BanDuration:  neutrino.BanDuration,
+		BanThreshold: neutrino.BanThreshold,
+		DBTimeout:    wallet.DefaultDBTimeout,
 	}
 
 	// Pre-parse the command line options to see if an alternative config
@@ -244,7 +235,8 @@ func loadConfig() (*config, []string, error) {
 	_, err := preParser.Parse()
 	if err != nil {
 		if e, ok := err.(*flags.Error); !ok || e.Type != flags.ErrHelp {
-			preParser.WriteHelp(os.Stderr)
+			fmt.Fprintln(os.Stderr,
+				"Remove obsolete node RPC and usespv options. Use --connect=host:port for an exclusive P2P peer.")
 		}
 		return nil, nil, err
 	}
@@ -266,7 +258,7 @@ func loadConfig() (*config, []string, error) {
 	if preCfg.ConfigFile.ExplicitlySet() {
 		configFilePath = cleanAndExpandPath(configFilePath)
 	} else {
-		appDataDir := preCfg.AppDataDir.Value
+		appDataDir := cleanAndExpandPath(preCfg.AppDataDir.Value)
 		if !preCfg.AppDataDir.ExplicitlySet() && preCfg.DataDir.ExplicitlySet() {
 			appDataDir = cleanAndExpandPath(preCfg.DataDir.Value)
 		}
@@ -276,9 +268,10 @@ func loadConfig() (*config, []string, error) {
 	}
 	err = flags.NewIniParser(parser).ParseFile(configFilePath)
 	if err != nil {
-		if _, ok := err.(*os.PathError); !ok {
+		if !os.IsNotExist(err) || preCfg.ConfigFile.ExplicitlySet() {
 			fmt.Fprintln(os.Stderr, err)
-			parser.WriteHelp(os.Stderr)
+			fmt.Fprintln(os.Stderr,
+				"Remove obsolete node RPC and usespv settings. Use connect=host:port for an exclusive P2P peer.")
 			return nil, nil, err
 		}
 		configFileError = err
@@ -383,6 +376,25 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
+	if len(cfg.ConnectPeers) > 0 && len(cfg.AddPeers) > 0 {
+		err := fmt.Errorf("--connect and --addpeer cannot be combined")
+		fmt.Fprintln(os.Stderr, err)
+		return nil, nil, err
+	}
+	for _, peers := range [][]string{cfg.ConnectPeers, cfg.AddPeers} {
+		for _, addr := range peers {
+			if _, err := neutrino.NormalizePeer(addr, activeNet.Params.DefaultPort); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return nil, nil, err
+			}
+		}
+	}
+	if cfg.MaxPeers < 1 || cfg.MaxPeers < len(cfg.ConnectPeers) {
+		err := fmt.Errorf("--maxpeers must be positive and allow every --connect peer")
+		fmt.Fprintln(os.Stderr, err)
+		return nil, nil, err
+	}
+
 	// Append the network type to the log directory so it is "namespaced"
 	// per network.
 	cfg.LogDir = cleanAndExpandPath(cfg.LogDir)
@@ -443,47 +455,26 @@ func loadConfig() (*config, []string, error) {
 		return nil, nil, err
 	}
 
-	if cfg.Create {
-		// Error if the create flag is set and the wallet already
-		// exists.
+	if cfg.Create || cfg.CreateFromFile != "" {
 		if dbFileExists {
-			err := fmt.Errorf("the wallet database file `%v` "+
-				"already exists", dbPath)
+			err := fmt.Errorf("the wallet database file `%v` already exists", dbPath)
 			fmt.Fprintln(os.Stderr, err)
 			return nil, nil, err
 		}
-
-		// Ensure the data directory for the network exists.
 		if err := checkCreateDir(netDir); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return nil, nil, err
 		}
+	}
 
-		// Perform the initial wallet creation wizard.
+	switch {
+	case cfg.Create:
 		if err := createWallet(&cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "Unable to create wallet:", err)
 			return nil, nil, err
 		}
-
-		// Created successfully, so exit now with success.
 		os.Exit(0)
-	} else if cfg.CreateFromFile != "" {
-		// Error if the create flag is set and the wallet already
-		// exists.
-		if dbFileExists {
-			err := fmt.Errorf("the wallet database file `%v` "+
-				"already exists", dbPath)
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
-
-		// Ensure the data directory for the network exists.
-		if err := checkCreateDir(netDir); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return nil, nil, err
-		}
-
-		// Read the JSON file that contains the wallet creation data.
+	case cfg.CreateFromFile != "":
 		filePath := cleanAndExpandPath(cfg.CreateFromFile)
 		data, err := os.ReadFile(filePath)
 		if err != nil {
@@ -498,91 +489,20 @@ func loadConfig() (*config, []string, error) {
 		// Print the seed so the operator can back it up.
 		fmt.Println(seed)
 		os.Exit(0)
-	} else if !dbFileExists {
-		err := fmt.Errorf("the wallet does not exist, run with the --create option or --createfromfile to initialize and create it")
+	case !dbFileExists:
+		err := errors.New("the wallet does not exist, run with the --create option or " +
+			"--createfromfile to initialize and create it")
 		fmt.Fprintln(os.Stderr, err)
 		return nil, nil, err
 	}
 
-	localhostListeners := map[string]struct{}{
-		"localhost": {},
-		"127.0.0.1": {},
-		"::1":       {},
-	}
-
-	if cfg.UseSPV {
-		neutrino.MaxPeers = cfg.MaxPeers
-		neutrino.BanDuration = cfg.BanDuration
-		neutrino.BanThreshold = cfg.BanThreshold
-	} else {
-		if cfg.RPCConnect == "" {
-			cfg.RPCConnect = net.JoinHostPort("localhost", activeNet.RPCClientPort)
-		}
-
-		// Add default port to connect flag if missing.
-		cfg.RPCConnect, err = cfgutil.NormalizeAddress(cfg.RPCConnect,
-			activeNet.RPCClientPort)
-		if err != nil {
-			fmt.Fprintf(os.Stderr,
-				"Invalid rpcconnect network address: %v\n", err)
-			return nil, nil, err
-		}
-
-		RPCHost, _, err := net.SplitHostPort(cfg.RPCConnect)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		if cfg.DisableClientTLS {
-			if !isLoopbackHost(RPCHost) {
-				err := fmt.Errorf("%s: --noclienttls: pearld address %s (--rpcconnect) is not a loopback address; "+
-					"remove noclienttls and point --cafile at pearld's rpc.cert, or reach pearld through "+
-					"127.0.0.1 or ::1 (for example an SSH tunnel)", funcName, cfg.RPCConnect)
-				fmt.Fprintln(os.Stderr, err)
-				fmt.Fprintln(os.Stderr, usageMessage)
-				return nil, nil, err
-			}
-			if isMainnet(&cfg) {
-				fmt.Fprintln(os.Stderr, "Warning: Running on mainnet with --noclienttls is not recommended")
-			}
-		} else {
-			// If CAFile is unset, choose either the copy or local pearld cert.
-			if !cfg.CAFile.ExplicitlySet() {
-				cfg.CAFile.Value = filepath.Join(cfg.AppDataDir.Value, defaultCAFilename)
-
-				// If the CA copy does not exist, check if we're connecting to
-				// a local pearld and switch to its RPC cert if it exists.
-				certExists, err := cfgutil.FileExists(cfg.CAFile.Value)
-				if err != nil {
-					fmt.Fprintln(os.Stderr, err)
-					return nil, nil, err
-				}
-				if !certExists {
-					if _, ok := localhostListeners[RPCHost]; ok {
-						btcdCertExists, err := cfgutil.FileExists(
-							pearldDefaultCAFile)
-						if err != nil {
-							fmt.Fprintln(os.Stderr, err)
-							return nil, nil, err
-						}
-						if btcdCertExists {
-							cfg.CAFile.Value = pearldDefaultCAFile
-						}
-					}
-				}
-			}
-		}
-	}
-
+	neutrino.MaxPeers = cfg.MaxPeers
+	neutrino.BanDuration = cfg.BanDuration
+	neutrino.BanThreshold = cfg.BanThreshold
 	if len(cfg.RPCListeners) == 0 {
-		addrs, err := net.LookupHost("localhost")
-		if err != nil {
-			return nil, nil, err
-		}
-		cfg.RPCListeners = make([]string, 0, len(addrs))
-		for _, addr := range addrs {
-			addr = net.JoinHostPort(addr, activeNet.RPCServerPort)
-			cfg.RPCListeners = append(cfg.RPCListeners, addr)
+		cfg.RPCListeners = []string{
+			net.JoinHostPort("127.0.0.1", activeNet.RPCServerPort),
+			net.JoinHostPort("::1", activeNet.RPCServerPort),
 		}
 	}
 
@@ -623,20 +543,9 @@ func loadConfig() (*config, []string, error) {
 	}
 
 	// Expand environment variable and leading ~ for filepaths.
-	cfg.CAFile.Value = cleanAndExpandPath(cfg.CAFile.Value)
+
 	cfg.RPCCert.Value = cleanAndExpandPath(cfg.RPCCert.Value)
 	cfg.RPCKey.Value = cleanAndExpandPath(cfg.RPCKey.Value)
-
-	// If the pearld username or password are unset, use the same auth as for
-	// the client.  The two settings were previously shared for pearld and
-	// client auth, so this avoids breaking backwards compatibility while
-	// allowing users to use different auth settings for pearld and wallet.
-	if cfg.PearldUsername == "" {
-		cfg.PearldUsername = cfg.Username
-	}
-	if cfg.PearldPassword == "" {
-		cfg.PearldPassword = cfg.Password
-	}
 
 	// Warn about missing config file after the final command line parse
 	// succeeds.  This prevents the warning on help messages and invalid

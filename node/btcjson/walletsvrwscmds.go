@@ -69,24 +69,6 @@ func NewRecoverAddressesCmd(account string, n int) *RecoverAddressesCmd {
 	}
 }
 
-// WalletIsLockedCmd defines the walletislocked JSON-RPC command.
-type WalletIsLockedCmd struct{}
-
-// NewWalletIsLockedCmd returns a new instance which can be used to issue a
-// walletislocked JSON-RPC command.
-func NewWalletIsLockedCmd() *WalletIsLockedCmd {
-	return &WalletIsLockedCmd{}
-}
-
-// ChainSyncedCmd defines the chainsynced JSON-RPC command.
-type ChainSyncedCmd struct{}
-
-// NewChainSyncedCmd returns a new instance which can be used to issue a
-// chainsynced JSON-RPC command.
-func NewChainSyncedCmd() *ChainSyncedCmd {
-	return &ChainSyncedCmd{}
-}
-
 func init() {
 	// The commands in this file are only usable with a wallet server via
 	// websockets.
@@ -96,6 +78,4 @@ func init() {
 	MustRegisterCmd("exportwatchingwallet", (*ExportWatchingWalletCmd)(nil), flags)
 	MustRegisterCmd("getunconfirmedbalance", (*GetUnconfirmedBalanceCmd)(nil), flags)
 	MustRegisterCmd("recoveraddresses", (*RecoverAddressesCmd)(nil), flags)
-	MustRegisterCmd("walletislocked", (*WalletIsLockedCmd)(nil), flags)
-	MustRegisterCmd("chainsynced", (*ChainSyncedCmd)(nil), flags)
 }

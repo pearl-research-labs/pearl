@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/require"
@@ -23,26 +22,24 @@ type queueClient struct {
 // already read, so the next notification out is the first one the test enqueues.
 func startedQueueClients() map[string]func(t *testing.T) queueClient {
 	return map[string]func(t *testing.T) queueClient{
-		"pearld": func(t *testing.T) queueClient {
-			client, err := startRPCClient(t, chaincfg.SimNetParams.Net)
-			require.NoError(t, err)
-			require.IsType(t, ClientConnected{}, nextNotification(t, client))
-			return queueClient{client, client.onBlockConnected, client.onBlockDisconnected}
-		},
 		"neutrino": func(t *testing.T) queueClient {
 			nc := newMockNeutrinoClient()
 			require.NoError(t, nc.Start(t.Context()))
 			// Not waiting for the shutdown here lets a test that finds the client stuck fail instead of hang.
 			t.Cleanup(nc.Stop)
 			require.IsType(t, ClientConnected{}, nextNotification(t, nc))
-			return queueClient{nc, nc.onBlockConnected, nc.onBlockDisconnected}
+			return queueClient{nc, func(hash *chainhash.Hash, height int32, ts time.Time) {
+				nc.enqueueNotification <- FilteredBlockConnected{
+					Block: &wtxmgr.BlockMeta{Block: wtxmgr.Block{Hash: *hash, Height: height}, Time: ts},
+				}
+			}, nc.onBlockDisconnected}
 		},
 	}
 }
 
 // nextNotification reads the client's next notification, failing the test if none arrives within maxDur or the
 // channel is closed.
-func nextNotification(t *testing.T, client Interface) interface{} {
+func nextNotification(t *testing.T, client Interface) any {
 	t.Helper()
 
 	select {
@@ -57,14 +54,14 @@ func nextNotification(t *testing.T, client Interface) interface{} {
 
 // enqueueBlocks enqueues n alternating block connected and disconnected notifications for heights 1 to n, without
 // reading any, and returns them in the order they were enqueued.
-func enqueueBlocks(c queueClient, n int) []interface{} {
-	want := make([]interface{}, 0, n)
+func enqueueBlocks(c queueClient, n int) []any {
+	want := make([]any, 0, n)
 	for height := int32(1); height <= int32(n); height++ {
 		block := wtxmgr.Block{Hash: chainhash.Hash{byte(height)}, Height: height}
 		blockTime := time.Unix(int64(height), 0)
 		if height%2 == 1 {
 			c.connect(&block.Hash, height, blockTime)
-			want = append(want, BlockConnected{Block: block, Time: blockTime})
+			want = append(want, FilteredBlockConnected{Block: &wtxmgr.BlockMeta{Block: block, Time: blockTime}})
 		} else {
 			c.disconnect(&block.Hash, height, blockTime)
 			want = append(want, BlockDisconnected{Block: block, Time: blockTime})
@@ -85,7 +82,7 @@ func TestNotificationQueueOrder(t *testing.T) {
 			c := start(t)
 			want := enqueueBlocks(c, 200)
 
-			got := make([]interface{}, 0, len(want))
+			got := make([]any, 0, len(want))
 			for range want {
 				got = append(got, nextNotification(t, c))
 			}

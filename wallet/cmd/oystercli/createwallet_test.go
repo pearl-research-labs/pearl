@@ -56,6 +56,8 @@ func TestImportBirthday(t *testing.T) {
 
 func TestValidateBirthday(t *testing.T) {
 	assert.NoError(t, validateBirthday(""))
+	assert.NoError(t, validateBirthday("1970-01-01"))
+	assert.Error(t, validateBirthday("1969-12-31"))
 	assert.NoError(t, validateBirthday("2024-02-29"))
 	assert.Error(t, validateBirthday("not-a-date"))
 	assert.Error(t, validateBirthday("2999-01-01"))

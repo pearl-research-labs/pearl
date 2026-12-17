@@ -1,11 +1,10 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import {contextBridge, ipcRenderer} from 'electron';
 import {
   AppBridge,
   Ipc,
   WindowApi,
   WalletBridgeApi,
   ManagerApi,
-  SyncApi,
   UpdateApi,
   UpdateStatus,
 } from '../types/app-bridge';
@@ -28,10 +27,12 @@ const walletIpc: Ipc<WalletBridgeApi> = {
   forceLockWallet: () => ipcRenderer.invoke('wallet-force-lock'),
   changeWalletPassphrase: (currentPassword, newPassword) =>
     ipcRenderer.invoke('wallet-change-password', currentPassword, newPassword),
-  sendFromDefaultAccount: (toAddress: string, amount: number, feeRate: number) =>
-    ipcRenderer.invoke('wallet-send-from-default-account', toAddress, amount, feeRate),
-  removeTransaction: txid => ipcRenderer.invoke('wallet-remove-transaction', txid),
-  rebroadcastTransaction: txid => ipcRenderer.invoke('wallet-rebroadcast-transaction', txid),
+  getBalanceSnapshot: () => ipcRenderer.invoke('wallet-balance-snapshot'),
+  quotePayment: (...args) => ipcRenderer.invoke('wallet-quote-payment', ...args),
+  paymentDependencies: txid => ipcRenderer.invoke('wallet-payment-dependencies', txid),
+  sendPayment: review => ipcRenderer.invoke('wallet-send-payment', review),
+  removeTransaction: (...args) => ipcRenderer.invoke('wallet-remove-transaction', ...args),
+  rebroadcastTransaction: (...args) => ipcRenderer.invoke('wallet-rebroadcast-transaction', ...args),
   listAllTransactions: () => ipcRenderer.invoke('wallet-list-all-transactions'),
   listTransactions: (count, from) => ipcRenderer.invoke('wallet-list-transactions', count, from),
   listRecentTransactions: count => ipcRenderer.invoke('wallet-list-recent-transactions', count),
@@ -49,15 +50,8 @@ const managerIpc: Ipc<ManagerApi> = {
   getNetworkInfo: () => ipcRenderer.invoke('get-network-info'),
   setNetwork: network => ipcRenderer.invoke('set-network', network),
   getPeerSettings: () => ipcRenderer.invoke('get-peer-settings'),
-  validatePeerAddress: (address, port) => ipcRenderer.invoke('validate-peer', address, port),
   setCustomPeerAddress: (address, port) => ipcRenderer.invoke('set-custom-peer', address, port),
   resetPeerToDefault: () => ipcRenderer.invoke('reset-peer-to-default'),
-};
-
-const syncIpc: Ipc<SyncApi> = {
-  getSyncProgress: () => ipcRenderer.invoke('sync-get-progress'),
-  isSyncing: () => ipcRenderer.invoke('sync-is-syncing'),
-  waitForSync: () => ipcRenderer.invoke('sync-wait-for-sync'),
 };
 
 const updateIpc: UpdateApi = {
@@ -77,7 +71,6 @@ const appBridge: AppBridge = {
   window: windowIpc,
   wallet: walletIpc,
   manager: managerIpc,
-  sync: syncIpc,
   update: updateIpc,
 };
 

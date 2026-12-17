@@ -11,11 +11,10 @@ include it):
 - Windows: `install.ps1` → `%LOCALAPPDATA%\Pearl\bin`
 
 It also writes mainnet default configs into the OS default app-data paths when
-missing, with shared auto-generated RPC credentials. Oyster defaults to SPV
-sync (`usespv=1`), so a local pearld is optional for the wallet. After install,
-no `-u` / `-P` / `-C` is required: `prlctl getinfo` targets local pearld, and
-`prlctl --wallet getinfo` targets local oyster. Existing configs that already
-have credentials are left unchanged. RPC stays localhost-only.
+missing, with shared auto-generated RPC credentials and loopback RPC listeners.
+Oyster discovers P2P peers automatically. A local pearld is optional. With
+fresh defaults, `prlctl getinfo` targets local pearld and
+`prlctl --wallet getinfo` targets local Oyster.
 
 | Tool | Linux | macOS | Windows |
 |------|-------|-------|---------|
@@ -68,8 +67,11 @@ sh install.sh --bin-dir "$HOME/bin"
 ### Upgrade
 
 Rerun the installer (with the same `--bin-dir` / `-BinDir` if you customized it).
-Existing binaries are replaced atomically. Existing config files are left
-unchanged.
+Existing binaries are replaced atomically. The installers preserve
+`oyster.conf` even if it lacks wallet RPC credentials. Check those credentials
+and remove obsolete daemon options before starting Oyster. For exclusive
+access to your own node, see the [Oyster upgrade guide](../../wallet/docs/user/p2p-upgrade.md).
+Existing pearld and prlctl configurations with credentials are preserved.
 
 ### Remove
 

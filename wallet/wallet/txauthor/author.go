@@ -15,6 +15,7 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/mempool"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
@@ -43,13 +44,26 @@ func SumOutputValues(outputs []*wire.TxOut) (btcutil.Amount, error) {
 	return totalOutput, nil
 }
 
-var ErrInsufficientFunds = errors.New("insufficient funds available to construct transaction")
+var (
+	ErrInsufficientFunds = errors.New("insufficient funds available to construct transaction")
+	ErrTxTooLarge        = errors.New("payment exceeds maximum standard transaction size")
+)
+
+// MinimumPaymentVSize estimates a single native witness input paying one
+// 32-byte witness program without change. Selection checks the full payment.
+func MinimumPaymentVSize(signer InputSigner) int64 {
+	const stripped = 10 + 41 + 43 // transaction overhead, input, output
+	return blockchain.CalcVsize(stripped, 2+signer.WitnessSize())
+}
 
 // Input keeps the outpoint, previous output and its spending rules together.
 type Input struct {
 	OutPoint wire.OutPoint
 	Previous wire.TxOut
 	Signer   InputSigner
+	// Fits optionally checks package limits for the proposed inputs,
+	// including this candidate, at the estimated signed size.
+	Fits func(inputs []*wire.TxIn, vsize int64) bool
 }
 
 // InputSigner describes a native witness spend. Sizing must not consume signing
@@ -62,9 +76,21 @@ type InputSigner interface {
 type AuthoredTx struct {
 	Tx          *wire.MsgTx
 	TotalInput  btcutil.Amount
+	Fee         btcutil.Amount
+	VSize       int64
 	ChangeIndex int // -1 when no change is needed
 	inputs      []Input
 	needsChange bool
+}
+
+// PreviousOutputs iterates over the exact outpoints, values and scripts
+// used to sign. Callers must treat the scripts as read-only.
+func (a *AuthoredTx) PreviousOutputs(yield func(wire.OutPoint, wire.TxOut) bool) {
+	for _, input := range a.inputs {
+		if !yield(input.OutPoint, input.Previous) {
+			return
+		}
+	}
 }
 
 // NewUnsignedTransaction selects inputs in the caller's order. Stop as soon
@@ -76,6 +102,18 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidat
 	if len(changeTemplate) == 0 {
 		return nil, errors.New("missing change template")
 	}
+	return selectInputs(outputs, rate, candidates, changeTemplate)
+}
+
+// NewMaxTransaction pays one recipient the net value of economic inputs.
+// The caller's output is never modified.
+func NewMaxTransaction(script []byte, rate btcutil.Amount, candidates iter.Seq[Input]) (*AuthoredTx, error) {
+	return selectInputs([]*wire.TxOut{wire.NewTxOut(0, script)}, rate, candidates, nil)
+}
+
+// A nil change template means to maximize the single recipient output.
+func selectInputs(outputs []*wire.TxOut,
+	rate btcutil.Amount, candidates iter.Seq[Input], change []byte) (*AuthoredTx, error) {
 
 	if len(outputs) == 0 {
 		return nil, ErrNoOutputs
@@ -90,38 +128,86 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidat
 	// Track the stripped size incrementally, excluding the input count.
 	base := tx.SerializeSizeStripped() - wire.VarIntSerializeSize(0)
 	witness := 2 // witness marker and flag
+	// Round the combined witness once. A borderline input may only pay
+	// for itself together with the next input. Keep the best funded
+	// prefix for Max so a trailing input can never reduce the payment.
+	var total btcutil.Amount
+	var bestCount int
 	for input := range candidates {
 		if input.Signer == nil {
 			return nil, fmt.Errorf("unsupported input script for %v", input.OutPoint)
 		}
-		if input.Previous.Value < 0 || btcutil.Amount(input.Previous.Value) > btcutil.MaxGrain-a.TotalInput {
+		if input.Previous.Value < 0 || btcutil.Amount(input.Previous.Value) > btcutil.MaxGrain-total {
 			return nil, errors.New("input value out of range")
 		}
-		a.inputs = append(a.inputs, input)
-		a.TotalInput += btcutil.Amount(input.Previous.Value)
 		in := wire.NewTxIn(&input.OutPoint, nil, nil)
-		tx.AddTxIn(in)
-		base += in.SerializeSize()
-		witness += input.Signer.WitnessSize()
-		stripped := base + wire.VarIntSerializeSize(uint64(len(tx.TxIn)))
-		fee := txrules.FeeForSerializeSize(rate, int(blockchain.CalcVsize(stripped, witness)))
-		remaining := a.TotalInput - amount
-		if remaining < fee {
+		witnessSize := input.Signer.WitnessSize()
+		// This lower bound excludes any extra vbyte due to rounding.
+		minSize := in.SerializeSize() + witnessSize/blockchain.WitnessScaleFactor
+		if btcutil.Amount(input.Previous.Value) <= txrules.FeeForSerializeSize(rate, minSize) {
 			continue
 		}
+		nextBase := base + in.SerializeSize()
+		nextWitness := witness + witnessSize
+		stripped := nextBase + wire.VarIntSerializeSize(uint64(len(tx.TxIn)+1))
+		vsize := blockchain.CalcVsize(stripped, nextWitness)
+		if vsize > mempool.MaxStandardTxVsize {
+			if change == nil {
+				break
+			}
+			return nil, ErrTxTooLarge
+		}
+		fee := txrules.FeeForSerializeSize(rate, int(vsize))
+		nextTotal := total + btcutil.Amount(input.Previous.Value)
+		remaining := nextTotal - amount
+		funded := change != nil && remaining >= fee
+		var changeOut *wire.TxOut
+		if funded {
+			out := wire.NewTxOut(0, change)
+			n := uint64(len(outputs))
+			withChange := stripped + out.SerializeSize() + wire.VarIntSerializeSize(n+1) - wire.VarIntSerializeSize(n)
+			changeSize := blockchain.CalcVsize(withChange, nextWitness)
+			changeFee := txrules.FeeForSerializeSize(rate, int(changeSize))
+			out.Value = int64(remaining - changeFee)
+			if out.Value <= 0 || txrules.IsDustOutput(out, txrules.DefaultRelayFeePerKb) {
+				fee = remaining
+			} else {
+				changeOut, fee, vsize = out, changeFee, changeSize
+			}
+		}
 
-		out := wire.NewTxOut(0, changeTemplate)
-		n := uint64(len(outputs))
-		withChange := stripped + out.SerializeSize() + wire.VarIntSerializeSize(n+1) - wire.VarIntSerializeSize(n)
-		fee = txrules.FeeForSerializeSize(rate, int(blockchain.CalcVsize(withChange, witness)))
-		out.Value = int64(remaining - fee)
-		if out.Value <= 0 || txrules.IsDustOutput(out, txrules.DefaultRelayFeePerKb) {
+		inputs := append(tx.TxIn, in)
+		if input.Fits != nil && !input.Fits(inputs, vsize) {
+			continue
+		}
+		if vsize > mempool.MaxStandardTxVsize {
+			return nil, ErrTxTooLarge
+		}
+		tx.TxIn = inputs
+		base, witness, total = nextBase, nextWitness, nextTotal
+		input.Fits = nil // Selection is complete for this input. Release the spend view.
+		a.inputs = append(a.inputs, input)
+		if funded || total-fee > a.TotalInput-a.Fee {
+			a.TotalInput, a.VSize, a.Fee = total, vsize, fee
+			bestCount = len(a.inputs)
+		}
+		if !funded {
+			continue
+		}
+		if changeOut != nil {
+			a.ChangeIndex = len(outputs)
+			tx.TxOut = append(slices.Clip(outputs), changeOut)
+			a.needsChange = true
+		}
+		return a, nil
+	}
+	if change == nil && bestCount > 0 {
+		tx.TxIn = tx.TxIn[:bestCount]
+		a.inputs = a.inputs[:bestCount]
+		tx.TxOut[0].Value = int64(a.TotalInput - a.Fee)
+		if !txrules.IsDustOutput(tx.TxOut[0], txrules.DefaultRelayFeePerKb) {
 			return a, nil
 		}
-		a.ChangeIndex = len(outputs)
-		tx.TxOut = append(slices.Clip(outputs), out)
-		a.needsChange = true
-		return a, nil
 	}
 	return nil, ErrInsufficientFunds
 }
@@ -184,6 +270,20 @@ func (a *AuthoredTx) Sign() error {
 		if err := vm.Execute(); err != nil {
 			return fmt.Errorf("cannot validate transaction input %d: %w", i, err)
 		}
+	}
+	actual := btcutil.NewTx(tx)
+	if err := blockchain.CheckTransactionSanity(actual); err != nil {
+		return err
+	}
+	if blockchain.GetTransactionVsize(actual) != a.VSize {
+		return errors.New("signed transaction size differs from estimate")
+	}
+	outputs, err := SumOutputValues(tx.TxOut)
+	if err != nil {
+		return err
+	}
+	if a.Fee < 0 || a.TotalInput-outputs != a.Fee {
+		return errors.New("signed transaction fee differs from estimate")
 	}
 	return nil
 }

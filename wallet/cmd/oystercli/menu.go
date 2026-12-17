@@ -11,6 +11,7 @@ import (
 
 	"charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/pearl-research-labs/pearl/node/btcutil"
 )
 
 // errQuit is returned by a screen to request a clean exit of the whole CLI
@@ -49,7 +50,7 @@ func runMenu(c *client) error {
 					huh.NewOption("Send                pay to an address", actSend),
 					huh.NewOption("Receive             get a fresh address", actReceive),
 					huh.NewOption("Transactions        browse history", actTransactions),
-					huh.NewOption("Accounts            manage wallet accounts", actAccounts),
+					huh.NewOption("Accounts            accounts and their addresses", actAccounts),
 					huh.NewOption("Coins               UTXOs and coin control", actCoins),
 					huh.NewOption("Security            lock, keys, and passphrases", actSecurity),
 					huh.NewOption("Node & sync         daemon and chain status", actNodeStatus),
@@ -160,20 +161,18 @@ func statusHeader(c *client) string {
 	network := th.accent.Render("● " + c.cfg.activeNet.Params.Name)
 
 	syncPart := th.subtle.Render("sync unknown")
-	if si, err := c.fetchSyncInfo(); err == nil {
+	balPart := th.subtle.Render("balance unavailable")
+	if snapshot, err := c.snapshot(); err == nil {
+		si := &snapshot.Status
+		balPart = th.value.Render(fmtPRL(btcutil.Amount(snapshot.Available)))
 		switch {
-		case si.synced && si.height > 0:
-			syncPart = th.good.Render(fmt.Sprintf("synced · height %d", si.height))
-		case si.synced:
+		case si.Synced && si.BlockHeight > 0:
+			syncPart = th.good.Render(fmt.Sprintf("synced · height %d", si.BlockHeight))
+		case si.Synced:
 			syncPart = th.good.Render("synced")
 		default:
 			syncPart = th.warn.Render("syncing " + syncPercent(si))
 		}
-	}
-
-	balPart := th.subtle.Render("balance unavailable")
-	if bal, err := c.balance(1); err == nil {
-		balPart = th.value.Render(fmtPRL(bal))
 	}
 
 	lockPart := th.subtle.Render("lock unknown")

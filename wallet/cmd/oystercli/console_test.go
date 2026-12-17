@@ -21,10 +21,12 @@ func TestUsableMethods(t *testing.T) {
 		set[m] = struct{}{}
 	}
 
+	assert.NotContains(t, set, "sendrawtransaction")
+	assert.Contains(t, set, "getpaymentquote")
 	assert.Contains(t, set, "getbalance")
 	assert.Contains(t, set, "listunspent")
 	assert.Contains(t, set, "getblockcount")
-	assert.Contains(t, set, "estimatefee")
+	assert.NotContains(t, set, "estimatefee")
 
 	for _, retired := range []string{"importprivkey", "keypoolrefill", "settxfee", "signrawtransaction"} {
 		assert.NotContains(t, set, retired)
@@ -34,6 +36,6 @@ func TestUsableMethods(t *testing.T) {
 	for m := range set {
 		flags, err := btcjson.MethodUsageFlags(m)
 		require.NoError(t, err)
-		assert.Zero(t, flags&consoleUnusableFlags, "method %s should be unusable", m)
+		assert.Zero(t, flags&(btcjson.UFWebsocketOnly|btcjson.UFNotification), "method %s should be unusable", m)
 	}
 }

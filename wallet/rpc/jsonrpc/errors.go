@@ -47,11 +47,6 @@ var (
 		errors.New("minconf must be positive"),
 	}
 
-	ErrAddressNotInWallet = btcjson.RPCError{
-		Code:    btcjson.ErrRPCWallet,
-		Message: "address not found in wallet",
-	}
-
 	ErrAddressTypeUnknown = btcjson.RPCError{
 		Code:    btcjson.ErrRPCWalletInvalidAddressType,
 		Message: "unknown address type",
