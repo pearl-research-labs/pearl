@@ -158,3 +158,35 @@ func TestP2MRMultiLeafWithoutFullTreeFailsClosed(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "multi-leaf")
 }
+
+// A full tree that contains the spent leaf but whose root does not match the
+// output must fail closed; otherwise the proof could be accepted locally and
+// produce a control block nodes reject.
+func TestP2MRMultiLeafFullTreeRootMismatchFailsClosed(t *testing.T) {
+	key := newTestKey(t)
+	leaf1 := consumingLeaf(key)
+	leaf2 := []byte{txscript.OP_2}
+	leaf3 := []byte{txscript.OP_3}
+
+	outputTree := txscript.AssembleTaprootScriptTree(
+		txscript.NewBaseTapLeaf(leaf1),
+		txscript.NewBaseTapLeaf(leaf2),
+	)
+	outputRoot := outputTree.RootNode.TapHash()
+	pkScript := p2mrScriptForRoot(outputRoot[:])
+
+	// Provider returns a different (larger) tree that still contains leaf1.
+	secrets := &p2mrTestSecrets{
+		key:  key,
+		leaf: leaf1,
+		tree: []txscript.TapLeaf{
+			txscript.NewBaseTapLeaf(leaf1),
+			txscript.NewBaseTapLeaf(leaf2),
+			txscript.NewBaseTapLeaf(leaf3),
+		},
+		hasTree: true,
+	}
+	err := runP2MRSpend(t, pkScript, secrets)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "does not match the output merkle root")
+}

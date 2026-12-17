@@ -353,6 +353,10 @@ func spendMerkleRoot(txIn *wire.TxIn, pkScript []byte,
 			return fmt.Errorf("P2MR spend: script tree for %v is empty", addrs[0])
 		}
 		tree := txscript.AssembleTaprootScriptTree(leaves...)
+		treeRoot := tree.RootNode.TapHash()
+		if !bytes.Equal(treeRoot[:], outputRoot) {
+			return fmt.Errorf("P2MR spend: script tree root for %v does not match the output merkle root", addrs[0])
+		}
 		leafIdx := -1
 		for i, l := range leaves {
 			if bytes.Equal(l.Script, redeemScript) {
