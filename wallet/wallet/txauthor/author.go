@@ -353,6 +353,8 @@ func spendMerkleRoot(txIn *wire.TxIn, pkScript []byte,
 			return fmt.Errorf("P2MR spend: script tree for %v is empty", addrs[0])
 		}
 		tree := txscript.AssembleTaprootScriptTree(leaves...)
+		// Defense in depth: the provider's tree must be the one that commits
+		// to this output, otherwise the proof would not open outputRoot.
 		treeRoot := tree.RootNode.TapHash()
 		if !bytes.Equal(treeRoot[:], outputRoot) {
 			return fmt.Errorf("P2MR spend: script tree root for %v does not match the output merkle root", addrs[0])
