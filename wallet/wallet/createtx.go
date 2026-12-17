@@ -11,25 +11,15 @@ import (
 	"slices"
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
-	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
-	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
-// inputCandidates binds each credit to the signer that knows its witness format.
-func (w *Wallet) inputCandidates(credits []wtxmgr.Credit) iter.Seq[txauthor.Input] {
+func inputCandidates(credits []*ownedOutput) iter.Seq[txauthor.Input] {
 	return func(yield func(txauthor.Input) bool) {
-		for _, c := range credits {
-			input := txauthor.Input{
-				OutPoint: c.OutPoint,
-				Previous: wire.TxOut{Value: int64(c.Amount), PkScript: c.PkScript},
-			}
-			if txscript.IsPayToTaproot(c.PkScript) {
-				input.Signer = txauthor.TaprootSigner{Params: w.chainParams, Key: w.taprootKey}
-			}
-			if !yield(input) {
+		for _, credit := range credits {
+			if !yield(credit.input()) {
 				return
 			}
 		}
@@ -56,21 +46,14 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 		if err != nil {
 			return err
 		}
-		eligible = slices.DeleteFunc(eligible, func(c wtxmgr.Credit) bool { return submitting[c.Hash] })
-		slices.SortFunc(eligible, func(a, b wtxmgr.Credit) int { return cmp.Compare(b.Amount, a.Amount) })
-		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
-		change := txauthor.ChangeSource{
-			Template: template[:],
-			NewScript: func() ([]byte, error) {
-				addr, err := w.newChangeAddress(dbtx.ReadWriteBucket(waddrmgrNamespaceKey), account)
-				if err != nil {
-					return nil, err
-				}
-				return txscript.PayToAddrScript(addr)
-			},
+		eligible = slices.DeleteFunc(eligible, func(c *ownedOutput) bool { return submitting[c.Hash] })
+		slices.SortFunc(eligible, func(a, b *ownedOutput) int { return cmp.Compare(b.Amount, a.Amount) })
+		change := changeForAccount(account)
+		tx, err = txauthor.NewUnsignedTransaction(outputs, feePerKb, inputCandidates(eligible), change.template)
+		if err != nil || tx.ChangeIndex < 0 {
+			return err
 		}
-		tx, err = txauthor.NewUnsignedTransaction(outputs, feePerKb, w.inputCandidates(eligible), change)
-		return err
+		return change.setChange(w, dbtx, tx)
 	})
 	w.newAddrMtx.Unlock()
 	if err != nil {
@@ -84,15 +67,16 @@ func (w *Wallet) txToOutputs(outputs []*wire.TxOut, account uint32, minconf int3
 	return tx, nil
 }
 
-func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32) ([]wtxmgr.Credit, error) {
+func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx, account uint32, minconf int32) ([]*ownedOutput, error) {
 	owned, err := w.ownedUnspent(dbtx)
 	if err != nil {
 		return nil, err
 	}
-	eligible := make([]wtxmgr.Credit, 0, len(owned))
-	for _, output := range owned {
-		if output.Account == account && output.Confs >= minconf && !w.LockedOutpoint(output.OutPoint) {
-			eligible = append(eligible, output.Credit)
+	eligible := make([]*ownedOutput, 0, len(owned))
+	for i := range owned {
+		output := &owned[i]
+		if output.signer != nil && output.InternalAccount() == account && output.Confs >= minconf && !w.LockedOutpoint(output.OutPoint) {
+			eligible = append(eligible, output)
 		}
 	}
 	return eligible, nil

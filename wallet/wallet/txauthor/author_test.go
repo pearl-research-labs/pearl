@@ -10,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
+	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 	"github.com/stretchr/testify/assert"
@@ -65,10 +67,7 @@ func TestSumOutputValues(t *testing.T) {
 
 func TestInputSelection(t *testing.T) {
 	input := Input{Previous: *p2trOutputs(100_000)[0], Signer: TaprootSigner{}}
-	change := ChangeSource{Template: input.Previous.PkScript, NewScript: func() ([]byte, error) {
-		t.Fatal("unexpected change derivation")
-		return nil, nil
-	}}
+	change := input.Previous.PkScript
 	for _, test := range []struct {
 		name    string
 		outputs []*wire.TxOut
@@ -94,26 +93,79 @@ func TestInputSelection(t *testing.T) {
 	}
 }
 
+func TestSigningRequiresFinalChange(t *testing.T) {
+	key, err := btcec.NewPrivateKey()
+	require.NoError(t, err)
+	defer key.Zero()
+	script, err := txscript.PayToTaprootScript(txscript.ComputeTaprootKeyNoScript(key.PubKey()))
+	require.NoError(t, err)
+	calls := 0
+	input := Input{
+		Previous: *wire.NewTxOut(100_000, script),
+		Signer: TaprootSigner{Key: func() (*btcec.PrivateKey, error) {
+			calls++
+			return key, nil
+		}},
+	}
+	outputs := p2trOutputs(50_000)
+	tx, err := NewUnsignedTransaction(outputs, 1000, slices.Values([]Input{input}), outputs[0].PkScript)
+	require.NoError(t, err)
+	require.ErrorContains(t, tx.Sign(), "change script")
+	require.Error(t, tx.SetChange([]byte{0}))
+	otherVersion := slices.Clone(script)
+	otherVersion[0] = txscript.OP_2
+	require.Error(t, tx.SetChange(otherVersion))
+	require.ErrorContains(t, tx.Sign(), "change script")
+	require.NoError(t, tx.SetChange(script))
+	require.Error(t, tx.SetChange(script))
+	require.Zero(t, calls)
+	require.False(t, tx.Tx.HasWitness())
+	require.NoError(t, tx.Sign())
+	require.Equal(t, 1, calls)
+	require.True(t, tx.Tx.HasWitness())
+}
+
+// A synthetic stack with a three-byte item length, used only for sizing.
+type largeWitness wire.TxWitness
+
+func (w largeWitness) WitnessSize() int { return wire.TxWitness(w).SerializeSize() }
+
+func (largeWitness) SignInput(*wire.MsgTx, *txscript.TxSigHashes, int, *wire.TxOut) (wire.TxWitness, error) {
+	panic("unexpected signature during input selection")
+}
+
 // The change output and last selected input can each widen a compact-size count.
 func TestFeeAtCompactSizeBoundary(t *testing.T) {
-	for _, n := range []int{1, 2, 253} {
+	for _, n := range []int{1, 2, 252, 253} {
 		inputs := make([]Input, n)
 		outputs := make([]*wire.TxOut, 252)
 		script := p2trOutputs(0)[0].PkScript
+		large := largeWitness{make([]byte, 301)}
 		for i := range inputs {
-			inputs[i] = Input{OutPoint: wire.OutPoint{Index: uint32(i)}, Previous: wire.TxOut{Value: 100000, PkScript: script}, Signer: TaprootSigner{}}
+			inputs[i] = Input{
+				OutPoint: wire.OutPoint{Index: uint32(i)},
+				Previous: wire.TxOut{Value: 100_000, PkScript: script},
+				Signer:   TaprootSigner{},
+			}
+			if i%2 == 1 {
+				inputs[i].Signer = large
+			}
 		}
 		for i := range outputs {
 			outputs[i] = wire.NewTxOut(0, script)
 		}
-		outputs[0].Value = int64(n*100000 - 50000)
-		change := ChangeSource{Template: script, NewScript: func() ([]byte, error) { return script, nil }}
-		tx, err := NewUnsignedTransaction(outputs, 1000, slices.Values(inputs), change)
+		outputs[0].Value = int64(n*100_000 - 50_000)
+		tx, err := NewUnsignedTransaction(outputs, 1000, slices.Values(inputs), script)
 		require.NoError(t, err)
 		require.Len(t, tx.Tx.TxIn, n)
 		require.Len(t, tx.Tx.TxOut, 253)
-		for _, in := range tx.Tx.TxIn {
-			in.SetWitness(wire.TxWitness{make([]byte, 64)})
+		require.False(t, tx.Tx.HasWitness())
+		for i, in := range tx.Tx.TxIn {
+			witness := wire.TxWitness{make([]byte, 64)}
+			if i%2 == 1 {
+				witness = wire.TxWitness(large)
+			}
+			in.SetWitness(witness)
 		}
 		sum, err := SumOutputValues(tx.Tx.TxOut)
 		require.NoError(t, err)

@@ -152,7 +152,7 @@ func (f *unspentFixture) output(t *testing.T, outPoint wire.OutPoint) *fixtureOu
 }
 
 // creditLabels returns the labels of credits, in fixture order.
-func (f *unspentFixture) creditLabels(t *testing.T, credits []wtxmgr.Credit) string {
+func (f *unspentFixture) creditLabels(t *testing.T, credits []*ownedOutput) string {
 	t.Helper()
 
 	var amount btcutil.Amount

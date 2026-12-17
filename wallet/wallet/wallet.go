@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
-	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
@@ -989,64 +988,6 @@ func (w *Wallet) AccountAddresses(account uint32) (addrs []btcutil.Address, err 
 	return
 }
 
-// ownedOutput is an unspent output that pays an address of the wallet.
-type ownedOutput struct {
-	wtxmgr.Credit
-
-	Account uint32
-	Address btcutil.Address
-
-	// Confs is the number of confirmations at the wallet's sync height: 0 for an unmined output and for an output
-	// mined in a block above the sync height.
-	Confs int32
-}
-
-// ownedUnspent returns the unspent outputs that pay an address the address manager knows, which balances,
-// listunspent and coin selection all start from. An output spent by an unmined transaction is not unspent. Outputs
-// to other addresses, such as those of imported keys, outputs whose script does not pay exactly one address, and
-// coinbase outputs that have not reached coinbase maturity are left out. Locked outputs are included: the balances
-// count them, while listunspent and coin selection leave them out.
-//
-// Confirmations are counted from the sync height stored in dbtx, which is the height the unspent outputs were recorded
-// at. They are not counted from the chain backend's tip, which is ahead of the wallet while it catches up, nor from the
-// manager's in-memory height, which moves when a write transaction commits and so need not be the height dbtx holds.
-func (w *Wallet) ownedUnspent(dbtx walletdb.ReadTx) ([]ownedOutput, error) {
-	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
-	syncedTo, err := waddrmgr.FetchSyncedTo(addrmgrNs)
-	if err != nil {
-		return nil, err
-	}
-	unspent, err := w.TxStore.UnspentOutputs(dbtx.ReadBucket(wtxmgrNamespaceKey))
-	if err != nil {
-		return nil, err
-	}
-
-	coinbaseMaturity := int32(w.chainParams.CoinbaseMaturity)
-	owned := make([]ownedOutput, 0, len(unspent))
-	for _, credit := range unspent {
-		confs := calcConf(credit.Height, syncedTo.Height)
-		if credit.FromCoinBase && confs < coinbaseMaturity {
-			continue
-		}
-
-		// The wallet records only outputs to its own taproot addresses, whose scripts pay exactly one address.
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(credit.PkScript, w.chainParams)
-		if err != nil || len(addrs) != 1 {
-			continue
-		}
-		_, account, err := w.Manager.AddrAccount(addrmgrNs, addrs[0])
-		if waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-
-		owned = append(owned, ownedOutput{Credit: credit, Account: account, Address: addrs[0], Confs: confs})
-	}
-	return owned, nil
-}
-
 // balancesByAccount returns the total of the owned unspent outputs with at least minConf confirmations, by account.
 // Locked outputs count, as they do in bitcoind's balances.
 func (w *Wallet) balancesByAccount(dbtx walletdb.ReadTx, minConf int32) (map[uint32]btcutil.Amount, error) {
@@ -1057,7 +998,7 @@ func (w *Wallet) balancesByAccount(dbtx walletdb.ReadTx, minConf int32) (map[uin
 	balances := make(map[uint32]btcutil.Amount)
 	for _, output := range owned {
 		if output.Confs >= minConf {
-			balances[output.Account] += output.Amount
+			balances[output.InternalAccount()] += output.Amount
 		}
 	}
 	return balances, nil
@@ -1180,20 +1121,6 @@ func (w *Wallet) taprootAddress(addr btcutil.Address) (waddrmgr.ManagedTaprootAd
 		return nil, waddrmgr.ManagerError{ErrorCode: waddrmgr.ErrUnsupportedAddressType, Description: "expected a Taproot address"}
 	}
 	return tr, nil
-}
-
-// taprootKey returns a fresh internal private key and the script commitment
-// needed to sign for this output. Plain BIP86 outputs have no script root.
-func (w *Wallet) taprootKey(a btcutil.Address) (*btcec.PrivateKey, []byte, error) {
-	addr, err := w.taprootAddress(a)
-	if err != nil {
-		return nil, nil, err
-	}
-	key, err := addr.PrivKey()
-	if err != nil {
-		return nil, nil, err
-	}
-	return key, addr.TapscriptRoot(), nil
 }
 
 // AccountOfAddress finds the account that an address is associated with.
@@ -1856,7 +1783,7 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32) ([]*btcjson.ListUnspentResu
 			if output.Confs < minconf || output.Confs > maxconf || w.LockedOutpoint(output.OutPoint) {
 				continue
 			}
-			accountName, err := manager.AccountName(addrmgrNs, output.Account)
+			accountName, err := manager.AccountName(addrmgrNs, output.InternalAccount())
 			if err != nil {
 				return err
 			}
@@ -1864,13 +1791,12 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32) ([]*btcjson.ListUnspentResu
 			results = append(results, &btcjson.ListUnspentResult{
 				TxID:          output.OutPoint.Hash.String(),
 				Vout:          output.OutPoint.Index,
-				Address:       output.Address.EncodeAddress(),
+				Address:       output.Address().EncodeAddress(),
 				Account:       accountName,
 				ScriptPubKey:  hex.EncodeToString(output.PkScript),
 				Amount:        output.Amount.ToPRL(),
 				Confirmations: int64(output.Confs),
-				// The wallet holds the private key of every address it knows, so its taproot outputs are spendable.
-				Spendable: txscript.GetScriptClass(output.PkScript) == txscript.WitnessV1TaprootTy,
+				Spendable:     output.signer != nil,
 			})
 		}
 		return nil

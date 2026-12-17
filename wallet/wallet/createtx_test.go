@@ -258,10 +258,10 @@ func addCreditTo(t *testing.T, w *Wallet, pkScript []byte, height int32, coinbas
 }
 
 // eligibleOutputs returns the outputs of account that coin selection may spend with minconf confirmations.
-func eligibleOutputs(t *testing.T, w *Wallet, account uint32, minconf int32) []wtxmgr.Credit {
+func eligibleOutputs(t *testing.T, w *Wallet, account uint32, minconf int32) []*ownedOutput {
 	t.Helper()
 
-	var eligible []wtxmgr.Credit
+	var eligible []*ownedOutput
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		var err error
 		eligible, err = w.findEligibleOutputs(tx, account, minconf)

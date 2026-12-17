@@ -21,12 +21,16 @@ func (w *Wallet) SignMessage(addr *btcutil.AddressTaproot, message string) (stri
 	if addr == nil || !addr.IsForNet(w.chainParams) {
 		return "", waddrmgr.ManagerError{ErrorCode: waddrmgr.ErrAddressNotFound, Description: "invalid address for this network"}
 	}
-	key, root, err := w.taprootKey(addr)
+	a, err := w.taprootAddress(addr)
+	if err != nil {
+		return "", err
+	}
+	key, err := a.PrivKey()
 	if err != nil {
 		return "", err
 	}
 	defer key.Zero()
-	return signOysterMessage(key, root, addr, message)
+	return signOysterMessage(key, a.TapscriptRoot(), addr, message)
 }
 
 // Oyster signatures use a legacy pair of version-2 virtual transactions.

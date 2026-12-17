@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"iter"
 	"math/big"
+	"slices"
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
@@ -63,19 +64,18 @@ type AuthoredTx struct {
 	TotalInput  btcutil.Amount
 	ChangeIndex int // -1 when no change is needed
 	inputs      []Input
-}
-
-// ChangeSource uses a representative script for sizing and dust policy. Only
-// call NewScript when a real change output will be included.
-type ChangeSource struct {
-	Template  []byte
-	NewScript func() ([]byte, error)
+	needsChange bool
 }
 
 // NewUnsignedTransaction selects inputs in the caller's order. Stop as soon
 // as a payment fits, even if its remainder cannot fund a change output.
+// The template sizes change. Call SetChange before signing if ChangeIndex >= 0.
 func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Seq[Input],
-	change ChangeSource) (*AuthoredTx, error) {
+	changeTemplate []byte) (*AuthoredTx, error) {
+
+	if len(changeTemplate) == 0 {
+		return nil, errors.New("missing change template")
+	}
 
 	if len(outputs) == 0 {
 		return nil, ErrNoOutputs
@@ -110,7 +110,7 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidat
 			continue
 		}
 
-		out := wire.NewTxOut(0, change.Template)
+		out := wire.NewTxOut(0, changeTemplate)
 		n := uint64(len(outputs))
 		withChange := stripped + out.SerializeSize() + wire.VarIntSerializeSize(n+1) - wire.VarIntSerializeSize(n)
 		fee = txrules.FeeForSerializeSize(rate, int(blockchain.CalcVsize(withChange, witness)))
@@ -118,28 +118,41 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidat
 		if out.Value <= 0 || txrules.IsDustOutput(out, txrules.DefaultRelayFeePerKb) {
 			return a, nil
 		}
-		out.PkScript, err = change.NewScript()
-		if err != nil {
-			return nil, err
-		}
-		if len(out.PkScript) != len(change.Template) || txscript.GetScriptClass(out.PkScript) != txscript.GetScriptClass(change.Template) {
-			return nil, errors.New("change script does not match fee estimate")
-		}
-		i := len(outputs)
-		tx.TxOut = append(outputs[:i:i], out)
-		position, err := rand.Int(rand.Reader, big.NewInt(int64(i+1)))
-		if err != nil {
-			return nil, err
-		}
-		a.ChangeIndex = int(position.Int64())
-		tx.TxOut[i], tx.TxOut[a.ChangeIndex] = tx.TxOut[a.ChangeIndex], out
+		a.ChangeIndex = len(outputs)
+		tx.TxOut = append(slices.Clip(outputs), out)
+		a.needsChange = true
 		return a, nil
 	}
 	return nil, ErrInsufficientFunds
 }
 
+// SetChange replaces the sizing template only after the wallet has
+// approved a real payment. A quote does not need a key or randomness.
+func (a *AuthoredTx) SetChange(script []byte) error {
+	i := a.ChangeIndex
+	if !a.needsChange || i < 0 || i >= len(a.Tx.TxOut) {
+		return errors.New("no change output to replace")
+	}
+	out := a.Tx.TxOut[i]
+	if len(script) != len(out.PkScript) || txscript.GetScriptClass(script) != txscript.GetScriptClass(out.PkScript) {
+		return errors.New("change script does not match fee estimate")
+	}
+	position, err := rand.Int(rand.Reader, big.NewInt(int64(len(a.Tx.TxOut))))
+	if err != nil {
+		return err
+	}
+	out.PkScript = script
+	a.needsChange = false
+	a.ChangeIndex = int(position.Int64())
+	a.Tx.TxOut[i], a.Tx.TxOut[a.ChangeIndex] = a.Tx.TxOut[a.ChangeIndex], out
+	return nil
+}
+
 // Sign builds and verifies all witnesses against the same previous outputs.
 func (a *AuthoredTx) Sign() error {
+	if a.needsChange {
+		return errors.New("set the change script before signing")
+	}
 	tx := a.Tx
 	if len(a.inputs) != len(tx.TxIn) {
 		return errors.New("transaction input count changed after selection")
