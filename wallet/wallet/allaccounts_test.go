@@ -175,9 +175,10 @@ func TestAllAccountsSkipsOversizedPayment(t *testing.T) {
 		v.outputs[coin.OutPoint] = &coin
 	}
 	outputs := []*wire.TxOut{externalTaprootOutput(t, 3_000_000)}
-	_, err = w.selectPayment(v, outputs, new(uint32(0)), 1, 1000, false)
+	template := changeForAccount(0).template
+	_, err = w.selectPayment(v, outputs, template, new(uint32(0)), 1, 1000, false)
 	require.ErrorIs(t, err, txauthor.ErrTxTooLarge)
-	payment, err := w.selectPayment(v, outputs, nil, 1, 1000, false)
+	payment, err := w.selectPayment(v, outputs, template, nil, 1, 1000, false)
 	require.NoError(t, err)
 	require.Len(t, payment.Tx.TxIn, 1)
 	require.Equal(t, second[0].OutPoint, payment.Tx.TxIn[0].PreviousOutPoint)

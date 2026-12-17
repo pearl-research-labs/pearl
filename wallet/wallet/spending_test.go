@@ -82,6 +82,52 @@ func TestPendingChangeRequiresVerifiedAncestry(t *testing.T) {
 	}
 }
 
+// Use the same credit and ancestry with a different witness budget.
+type largerSigner struct{ txauthor.InputSigner }
+
+func (s largerSigner) WitnessSize() int {
+	return s.InputSigner.WitnessSize() + blockchain.WitnessScaleFactor
+}
+
+func TestPendingChangeUsesSelectedSigner(t *testing.T) {
+	pc := newPendingChain(t)
+	w := pc.w
+	v, err := w.spendSnapshot()
+	require.NoError(t, err)
+	coins, err := w.candidates(v, nil, 0)
+	require.NoError(t, err)
+	require.Len(t, coins, 1)
+	coin := coins[0]
+	ids := v.verified[coin.Hash]
+	// Pad both verified parents in the snapshot, leaving exactly enough
+	// room for one input paying a single recipient without change.
+	want := mempool.DefaultAncestorSizeLimit - txauthor.MinimumPaymentVSize(coin.signer)
+	padding := want - v.ancestorSize(ids)
+	for i, id := range ids {
+		size := padding / int64(len(ids)-i)
+		// Each added output has an 8-byte value and a 3-byte script length.
+		v.pending[id].AddTxOut(wire.NewTxOut(0, make([]byte, size-8-3)))
+		padding -= size
+	}
+	require.Equal(t, want, v.ancestorSize(ids))
+	require.True(t, w.eligible(v, coin, 0))
+	outputs := []*wire.TxOut{externalTaprootOutput(t, 10_000)}
+	template := changeForAccount(0).template
+	maximum, err := v.authorPayment(coins, outputs, template, 1000, true)
+	require.NoError(t, err)
+	require.Equal(t, txauthor.MinimumPaymentVSize(coin.signer), maximum.VSize)
+	// The change output alone would put an ordinary payment over the limit.
+	_, err = v.authorPayment(coins, outputs, template, 1000, false)
+	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
+
+	coin.signer = largerSigner{coin.signer}
+	require.False(t, w.eligible(v, coin, 0))
+	_, err = v.authorPayment(coins, outputs, template, 1000, true)
+	require.ErrorIs(t, err, txauthor.ErrInsufficientFunds)
+	coin.signer = nil
+	require.False(t, w.eligible(v, coin, 0))
+}
+
 func TestSpendConfirmedBeforePendingChange(t *testing.T) {
 	pc := newPendingChain(t)
 	confirmed := fundWallet(t, pc.w, 12000)
@@ -109,7 +155,7 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 		v.verified[id] = ids
 		c := wtxmgr.Credit{OutPoint: wire.OutPoint{Hash: id}, PkScript: script, Amount: amount}
 		c.Height = -1
-		return &ownedOutput{Credit: c, ManagedAddress: owner}
+		return &ownedOutput{Credit: c, ManagedAddress: owner, signer: signerForAddress(owner)}
 	}
 	credits := []*ownedOutput{coin(13, 100_000), coin(12, 90_000), coin(1, 80_000)}
 
@@ -144,7 +190,7 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 	for _, pool := range [][]*ownedOutput{mixed, deep} {
 		for _, amount := range []int64{0, 150_000} {
 			outputs := []*wire.TxOut{wire.NewTxOut(amount, script)}
-			selected, err := v.authorPayment(slices.Clone(pool), outputs, 1000, amount == 0)
+			selected, err := v.authorPayment(slices.Clone(pool), outputs, changeForAccount(0).template, 1000, amount == 0)
 			require.NoError(t, err)
 			require.EqualValues(t, 170_000, selected.TotalInput)
 		}
@@ -156,7 +202,7 @@ func TestSelectionSkipsIncompatiblePendingPackages(t *testing.T) {
 		size := []int{51_849, 50_124, 50_124}[i]
 		v.pending[coin.Hash].AddTxOut(wire.NewTxOut(1, make([]byte, size-21)))
 	}
-	selected, err := v.authorPayment(credits, []*wire.TxOut{wire.NewTxOut(0, script)}, 1000, true)
+	selected, err := v.authorPayment(credits, []*wire.TxOut{wire.NewTxOut(0, script)}, changeForAccount(0).template, 1000, true)
 	require.NoError(t, err)
 	require.EqualValues(t, 170_000, selected.TotalInput)
 }
@@ -171,7 +217,8 @@ func TestPendingChangeRequiresRelayFee(t *testing.T) {
 		// Mimic a signed payment retained from an older release.
 		out.Value += short
 		p.authored.Fee -= btcutil.Amount(short)
-		require.NoError(t, w.signPayment(p))
+		require.NoError(t, w.finalizePayment(p))
+		require.NoError(t, p.authored.Sign())
 		_, err = w.recordTransaction(p, readyAt(testBlockHeight, *testBlockHash))
 		require.NoError(t, err)
 		w.finishSubmission(p.authored.Tx.TxHash())
@@ -240,11 +287,11 @@ func TestSelectionBeyondConfirmedSizeLimit(t *testing.T) {
 	}
 	for _, amount := range []int64{1_999_889, 1_637_500} {
 		outputs := []*wire.TxOut{externalTaprootOutput(t, amount)}
-		selected, err := v.authorPayment(append(coins, pending...), outputs, 1000, false)
+		selected, err := v.authorPayment(append(coins, pending...), outputs, changeForAccount(0).template, 1000, false)
 		require.NoError(t, err)
 		require.Len(t, selected.Tx.TxIn, 1)
 		if selected.ChangeIndex < 0 {
-			require.Equal(t, txauthor.MinimumPaymentVSize(), selected.VSize)
+			require.Equal(t, txauthor.MinimumPaymentVSize(pending[0].signer), selected.VSize)
 		}
 		require.Equal(t, pending[0].OutPoint, selected.Tx.TxIn[0].PreviousOutPoint)
 	}

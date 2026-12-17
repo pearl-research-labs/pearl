@@ -49,11 +49,11 @@ var (
 	ErrTxTooLarge        = errors.New("payment exceeds maximum standard transaction size")
 )
 
-// MinimumPaymentVSize is the smallest signed payment we author, one
-// Taproot input, one 32-byte witness program and no change.
-func MinimumPaymentVSize() int64 {
+// MinimumPaymentVSize estimates a single native witness input paying one
+// 32-byte witness program without change. Selection checks the full payment.
+func MinimumPaymentVSize(signer InputSigner) int64 {
 	const stripped = 10 + 41 + 43 // transaction overhead, input, output
-	return blockchain.CalcVsize(stripped, 2+TaprootSigner{}.WitnessSize())
+	return blockchain.CalcVsize(stripped, 2+signer.WitnessSize())
 }
 
 // Input keeps the outpoint, previous output and its spending rules together.

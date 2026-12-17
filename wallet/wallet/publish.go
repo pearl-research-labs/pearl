@@ -58,7 +58,10 @@ func (w *Wallet) SendPayment(outputs []*wire.TxOut, account *uint32, minconf int
 		if err := w.requireReady(); err != nil {
 			return err
 		}
-		if err := w.signPayment(plan); err != nil {
+		if err := w.finalizePayment(plan); err != nil {
+			return err
+		}
+		if err := plan.authored.Sign(); err != nil {
 			return err
 		}
 		tx = plan.authored.Tx

@@ -15,7 +15,6 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
-	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
@@ -24,18 +23,12 @@ import (
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
 
-// inputCandidates binds each credit to the signer that knows its witness format.
+// Once a pending input is considered, check the package for each new candidate.
 func (v *spendView) inputCandidates(credits []*ownedOutput) iter.Seq[txauthor.Input] {
 	return func(yield func(txauthor.Input) bool) {
 		var pending bool
 		for _, c := range credits {
-			input := txauthor.Input{
-				OutPoint: c.OutPoint,
-				Previous: wire.TxOut{Value: int64(c.Amount), PkScript: c.PkScript},
-			}
-			if tr, ok := c.ManagedAddress.(waddrmgr.ManagedTaprootAddress); ok {
-				input.Signer = txauthor.TaprootSigner{Key: tr.PrivKey, Root: tr.TapscriptRoot()}
-			}
+			input := c.input()
 			pending = pending || c.Height < 0
 			if pending {
 				input.Fits = v.fitsInputs
@@ -54,7 +47,7 @@ func retryableFundingError(err error) bool {
 // authorPayment tries confirmed funds first. With pending change, try
 // bounded alternatives for package and fee constraints. These attempts
 // only build unsigned transactions, never retry signing or publication.
-func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut,
+func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut, changeTemplate []byte,
 	rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
 
 	author := func(pool []*ownedOutput) (*txauthor.AuthoredTx, error) {
@@ -62,8 +55,7 @@ func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut,
 		if maximum {
 			return txauthor.NewMaxTransaction(outputs[0].PkScript, rate, inputs)
 		}
-		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
-		return txauthor.NewUnsignedTransaction(outputs, rate, inputs, template[:])
+		return txauthor.NewUnsignedTransaction(outputs, rate, inputs, changeTemplate)
 	}
 	best, err := author(coins)
 	if len(coins) < 2 ||
@@ -158,6 +150,7 @@ type PaymentQuote struct {
 type paymentPlan struct {
 	PaymentQuote
 	authored *txauthor.AuthoredTx
+	change   changePolicy
 	account  *uint32 // nil pays from all accounts
 	minconf  int32
 	proofs   map[chainhash.Hash]chainhash.Hash
@@ -201,7 +194,12 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account *uint32, minconf int
 	if err != nil {
 		return nil, err
 	}
-	a, err := w.selectPayment(v, outputs, account, minconf, rate, maximum)
+	changeAccount := uint32(waddrmgr.DefaultAccountNum)
+	if account != nil {
+		changeAccount = *account
+	}
+	policy := changeForAccount(changeAccount)
+	a, err := w.selectPayment(v, outputs, policy.template, account, minconf, rate, maximum)
 	if err != nil {
 		return nil, err
 	}
@@ -229,6 +227,7 @@ func (w *Wallet) planPayment(outputs []*wire.TxOut, account *uint32, minconf int
 			Inputs:     inputs,
 		},
 		authored: a,
+		change:   policy,
 		account:  account,
 		minconf:  minconf,
 		proofs:   make(map[chainhash.Hash]chainhash.Hash, len(ancestors)),
@@ -268,8 +267,8 @@ func singleAccountChoices(eligible []*ownedOutput) [][]*ownedOutput {
 
 // Whole-wallet payments link accounts on chain only when no single account
 // can pay. Max considers all eligible coins together.
-func (w *Wallet) selectPayment(v *spendView, outputs []*wire.TxOut, account *uint32, minconf int32,
-	rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
+func (w *Wallet) selectPayment(v *spendView, outputs []*wire.TxOut, changeTemplate []byte,
+	account *uint32, minconf int32, rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
 
 	eligible, err := w.candidates(v, account, minconf)
 	if err != nil {
@@ -277,13 +276,13 @@ func (w *Wallet) selectPayment(v *spendView, outputs []*wire.TxOut, account *uin
 	}
 	if account == nil && !maximum {
 		for _, coins := range singleAccountChoices(eligible) {
-			a, err := v.authorPayment(coins, outputs, rate, false)
+			a, err := v.authorPayment(coins, outputs, changeTemplate, rate, false)
 			if !retryableFundingError(err) {
 				return a, err
 			}
 		}
 	}
-	return v.authorPayment(eligible, outputs, rate, maximum)
+	return v.authorPayment(eligible, outputs, changeTemplate, rate, maximum)
 }
 
 // PaymentReview is the user's approval for this submission only.
@@ -343,29 +342,15 @@ func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *ch
 	return nil
 }
 
-func (w *Wallet) signPayment(plan *paymentPlan) error {
-	a := plan.authored
-	if a.ChangeIndex >= 0 {
-		account := uint32(waddrmgr.DefaultAccountNum)
-		if plan.account != nil {
-			account = *plan.account
-		}
-		w.newAddrMtx.Lock()
-		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-			addr, err := w.newChangeAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), account)
-			if err != nil {
-				return err
-			}
-			script, err := txscript.PayToAddrScript(addr)
-			if err != nil {
-				return err
-			}
-			return a.SetChange(script)
-		})
-		w.newAddrMtx.Unlock()
-		if err != nil {
-			return err
-		}
+// finalizePayment commits the change derivation and fixes output order
+// after review. Signing needs no database writer.
+func (w *Wallet) finalizePayment(plan *paymentPlan) error {
+	if plan.authored.ChangeIndex < 0 {
+		return nil
 	}
-	return a.Sign()
+	w.newAddrMtx.Lock()
+	defer w.newAddrMtx.Unlock()
+	return walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+		return plan.change.setChange(w, tx, plan.authored)
+	})
 }

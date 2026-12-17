@@ -52,6 +52,70 @@ func TestMaxQuoteLocked(t *testing.T) {
 	require.Equal(t, q.VSize, signed.VSize)
 }
 
+func TestFinalizeReviewedPayment(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		amount  int64
+		maximum bool
+		change  uint32
+	}{
+		{"with change", 50_000, false, 1},
+		{"exact", 99_889, false, 0},
+		{"Max", 0, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := testWallet(t)
+			var sent []chainhash.Hash
+			client := &scriptedChainClient{send: func(tx *wire.MsgTx) error {
+				sent = append(sent, tx.TxHash())
+				return nil
+			}}
+			w.chainClient = client
+			funding := fundWallet(t, w, 100_000)
+			before := internalKeyCount(t, w)
+			w.Lock()
+			out := externalTaprootOutput(t, tc.amount)
+			q, err := w.QuotePayment(out, 1, 1000, tc.maximum)
+			require.NoError(t, err)
+			repeat, err := w.QuotePayment(out, 1, 1000, tc.maximum)
+			require.NoError(t, err)
+			require.Equal(t, q, repeat)
+			require.True(t, w.Locked())
+			require.Equal(t, before, internalKeyCount(t, w))
+
+			require.NoError(t, w.Unlock([]byte("world"), time.Minute))
+			out.Value = int64(q.Amount)
+			outputs := []*wire.TxOut{out}
+			plan, err := w.planPayment(outputs, nil, 1, 1000, tc.maximum)
+			require.NoError(t, err)
+			review := &PaymentReview{Max: tc.maximum, FeeLimit: q.Fee, Inputs: q.Inputs}
+			require.NoError(t, plan.checkReview(outputs, review))
+			require.Equal(t, before, internalKeyCount(t, w))
+			require.NoError(t, w.finalizePayment(plan))
+			require.Equal(t, before+tc.change, internalKeyCount(t, w))
+			tx := plan.authored.Tx
+			require.False(t, tx.HasWitness())
+			final := tx.Copy()
+			require.NoError(t, plan.authored.Sign())
+			require.True(t, tx.HasWitness())
+			require.Equal(t, final.TxHash(), tx.TxHash())
+			require.Equal(t, final.TxOut, tx.TxOut)
+			pending, coins := walletTxState(t, w)
+			require.Empty(t, pending)
+			require.Len(t, coins, 1)
+			require.Equal(t, funding, coins[0].OutPoint)
+			addrs, err := w.recordTransaction(plan, readyAt(testBlockHeight, *testBlockHash))
+			require.NoError(t, err)
+			pending, _ = walletTxState(t, w)
+			require.Len(t, pending, 1)
+			require.Equal(t, final.TxHash(), pending[0].TxHash())
+			require.Empty(t, sent)
+			require.Empty(t, w.publishPayment(client, tx, addrs))
+			require.Equal(t, []chainhash.Hash{final.TxHash()}, sent)
+		})
+	}
+}
+
 func TestQuoteDustAndAncestors(t *testing.T) {
 	pc := newPendingChain(t)
 	pc.w.Lock()
@@ -105,7 +169,8 @@ func TestRecordRechecksInputAndTip(t *testing.T) {
 			w := pc.w
 			plan, err := w.planPayment([]*wire.TxOut{externalTaprootOutput(t, 10000)}, new(uint32(0)), 0, 1000, false)
 			require.NoError(t, err)
-			require.NoError(t, w.signPayment(plan))
+			require.NoError(t, w.finalizePayment(plan))
+			require.NoError(t, plan.authored.Sign())
 			tip := readyAt(testBlockHeight, *testBlockHash)
 			switch change {
 			case "locked":

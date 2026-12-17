@@ -256,7 +256,7 @@ func (v *spendView) fits(ids []chainhash.Hash, childSize int64) bool {
 }
 
 func (w *Wallet) eligible(v *spendView, out *ownedOutput, minconf int32) bool {
-	if out == nil || !w.mature(out) || len(v.reserved[out.OutPoint]) != 0 || out.Confs < minconf {
+	if out == nil || out.signer == nil || !w.mature(out) || len(v.reserved[out.OutPoint]) != 0 || out.Confs < minconf {
 		return false
 	}
 	if _, locked := v.locked[out.OutPoint]; locked || v.submitting[out.Hash] {
@@ -269,7 +269,7 @@ func (w *Wallet) eligible(v *spendView, out *ownedOutput, minconf int32) bool {
 		return false
 	}
 	ids := w.verifyParent(v, out.OutPoint.Hash, 1)
-	return ids != nil && v.fits(ids, txauthor.MinimumPaymentVSize())
+	return ids != nil && v.fits(ids, txauthor.MinimumPaymentVSize(out.signer))
 }
 
 // candidates lists the eligible coins of one account, or of every account
