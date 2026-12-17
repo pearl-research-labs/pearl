@@ -112,6 +112,61 @@ func TestBtcWalletExtCmds(t *testing.T) {
 				Filename: "filename",
 			},
 		},
+		{
+			name: "listaddresstransactions",
+			newCmd: func() (interface{}, error) {
+				return btcjson.NewCmd("listaddresstransactions", `["1Address"]`)
+			},
+			staticCmd: func() interface{} {
+				return btcjson.NewListAddressTransactionsCmd([]string{"1Address"}, nil)
+			},
+			marshalled: `{"jsonrpc":"1.0","method":"listaddresstransactions","params":[["1Address"]],"id":1}`,
+			unmarshalled: &btcjson.ListAddressTransactionsCmd{
+				Addresses: []string{"1Address"},
+				Account:   nil,
+			},
+		},
+		{
+			name: "listaddresstransactions optional1",
+			newCmd: func() (interface{}, error) {
+				return btcjson.NewCmd("listaddresstransactions", `["1Address"]`, "acct")
+			},
+			staticCmd: func() interface{} {
+				return btcjson.NewListAddressTransactionsCmd([]string{"1Address"},
+					btcjson.String("acct"))
+			},
+			marshalled: `{"jsonrpc":"1.0","method":"listaddresstransactions","params":[["1Address"],"acct"],"id":1}`,
+			unmarshalled: &btcjson.ListAddressTransactionsCmd{
+				Addresses: []string{"1Address"},
+				Account:   btcjson.String("acct"),
+			},
+		},
+		{
+			name: "listalltransactions",
+			newCmd: func() (interface{}, error) {
+				return btcjson.NewCmd("listalltransactions")
+			},
+			staticCmd: func() interface{} {
+				return btcjson.NewListAllTransactionsCmd(nil)
+			},
+			marshalled: `{"jsonrpc":"1.0","method":"listalltransactions","params":[],"id":1}`,
+			unmarshalled: &btcjson.ListAllTransactionsCmd{
+				Account: nil,
+			},
+		},
+		{
+			name: "listalltransactions optional",
+			newCmd: func() (interface{}, error) {
+				return btcjson.NewCmd("listalltransactions", "acct")
+			},
+			staticCmd: func() interface{} {
+				return btcjson.NewListAllTransactionsCmd(btcjson.String("acct"))
+			},
+			marshalled: `{"jsonrpc":"1.0","method":"listalltransactions","params":["acct"],"id":1}`,
+			unmarshalled: &btcjson.ListAllTransactionsCmd{
+				Account: btcjson.String("acct"),
+			},
+		},
 	}
 
 	t.Logf("Running %d tests", len(tests))
@@ -177,6 +232,16 @@ func TestBtcWalletExtCmds(t *testing.T) {
 				fmt.Sprintf("(%T) %+[1]v", cmd),
 				fmt.Sprintf("(%T) %+[1]v\n", test.unmarshalled))
 			continue
+		}
+	}
+}
+
+// prlctl excludes WebSocket-only commands. Oyster serves history over HTTP.
+func TestWalletHistoryHTTP(t *testing.T) {
+	for _, method := range []string{"listaddresstransactions", "listalltransactions"} {
+		flags, err := btcjson.MethodUsageFlags(method)
+		if err != nil || flags != btcjson.UFWalletOnly {
+			t.Errorf("%s: got flags %v, error %v, want UFWalletOnly", method, flags, err)
 		}
 	}
 }

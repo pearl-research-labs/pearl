@@ -216,7 +216,8 @@ func checkRPC(cfg *config, c *client) []checkResult {
 	}
 	results = append(results, checkResult{"Wallet lock", checkPass, lockDetail})
 
-	if si, err := c.fetchSyncInfo(); err != nil {
+	si, err := c.fetchSyncInfo()
+	if err != nil {
 		results = append(results, checkResult{"Chain sync", checkFail,
 			"sync state unavailable: " + friendlyError(err)})
 	} else if si.synced {
@@ -230,9 +231,15 @@ func checkRPC(cfg *config, c *client) []checkResult {
 			"still syncing: " + syncPercent(si)})
 	}
 
-	if info, err := c.info(); err == nil {
+	if info, err := c.info(); err == nil && info.ProtocolVersion != 0 {
 		results = append(results, checkResult{"pearld", checkPass,
 			fmt.Sprintf("version %d, %d peer(s)", info.Version, info.Connections)})
+	} else if err == nil {
+		// oyster answers getinfo without the node fields when it has no pearld connection. In SPV mode it has
+		// none by design, so there is nothing to report.
+		if si == nil || !si.spv {
+			results = append(results, checkResult{"pearld", checkWarn, "oyster is not connected to pearld"})
+		}
 	} else {
 		results = append(results, checkResult{"pearld", checkWarn,
 			"getinfo failed (oyster cannot reach pearld): " + friendlyError(err)})

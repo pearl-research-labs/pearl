@@ -24,14 +24,32 @@ func UnstableAPI(w *Wallet) unstableAPI { return unstableAPI{w} } // nolint:goli
 
 // TxDetails calls wtxmgr.Store.TxDetails under a single database view transaction.
 func (u unstableAPI) TxDetails(txHash *chainhash.Hash) (*wtxmgr.TxDetails, error) {
+	details, _, err := u.TxDetailsAndHeight(txHash)
+	return details, err
+}
+
+// TxDetailsAndHeight pairs the transaction with its confirmation height.
+func (u unstableAPI) TxDetailsAndHeight(txHash *chainhash.Hash) (*wtxmgr.TxDetails, int32, error) {
+	// Keep the signed bytes private while failed watch registration
+	// can still cancel the reservation.
+	u.w.pendingMu.Lock()
+	defer u.w.pendingMu.Unlock()
+	if u.w.submitting[*txHash] {
+		return nil, 0, errSubmitting
+	}
+	var height int32
 	var details *wtxmgr.TxDetails
 	err := walletdb.View(u.w.db, func(dbtx walletdb.ReadTx) error {
 		txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
 		var err error
 		details, err = u.w.TxStore.TxDetails(txmgrNs, txHash)
+		if err != nil {
+			return err
+		}
+		height, err = storedSyncHeight(dbtx)
 		return err
 	})
-	return details, err
+	return details, height, err
 }
 
 // RangeTransactions calls wtxmgr.Store.RangeTransactions under a single

@@ -94,8 +94,8 @@ func TestPendingTxCalls(t *testing.T) {
 }
 
 func TestSendUsesSendmany(t *testing.T) {
-	// sendfrom is gated on an RPC-typed chain client and fails in SPV mode,
-	// so the send must go out as sendmany (which broadcasts over P2P too).
+	// Older oyster daemons answer sendfrom with "Chain RPC is inactive" in
+	// SPV mode, so the send goes out as sendmany, which works with either backend.
 	txid := "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
 	c, last := fakeRPCClient(t, func(rpcRequest) interface{} { return txid })
 

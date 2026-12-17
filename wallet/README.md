@@ -73,6 +73,12 @@ oyster -u rpcuser -P rpcpass
 
 See [sample-oyster.conf](sample-oyster.conf) for the full list of options.
 
+## Restoring a wallet
+
+Oyster normalizes English mnemonic words to lowercase and single spaces.
+An older release may have derived keys from the exact whitespace you
+entered. Keep the original database if the addresses differ.
+
 ## Issue Tracker
 
 The [integrated GitHub issue tracker](https://github.com/pearl-research-labs/pearl/issues)

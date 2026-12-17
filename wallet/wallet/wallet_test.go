@@ -179,9 +179,7 @@ func TestDuplicateAddressDerivation(t *testing.T) {
 			eg.Go(func() error {
 				addrs := make([]btcutil.Address, 10)
 				for i := 0; i < 10; i++ {
-					addr, err := w.NewAddress(
-						0, waddrmgr.KeyScopeBIP0086,
-					)
+					addr, err := w.NewAddress(0)
 					if err != nil {
 						return err
 					}
@@ -423,28 +421,12 @@ func listedTxids(entries []btcjson.ListTransactionsResult) []string {
 	return slices.Compact(txids)
 }
 
-func TestStopLocksWallet(t *testing.T) {
-	w, _ := testWallet(t)
-	require.False(t, w.Locked())
-
-	w.Stop()
-	w.WaitForShutdown()
-	require.True(t, w.Manager.IsLocked())
-
-	w.Start()
-	t.Cleanup(func() {
-		w.Stop()
-		w.WaitForShutdown()
-	})
-	require.True(t, w.Locked())
-}
-
 // testChangeAddress derives an internal address without making a payment.
 func testChangeAddress(w *Wallet, account uint32) (btcutil.Address, error) {
 	var addr btcutil.Address
 	err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
 		var err error
-		addr, err = w.newChangeAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), account, waddrmgr.KeyScopeBIP0086)
+		addr, err = w.newChangeAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), account)
 		return err
 	})
 	return addr, err

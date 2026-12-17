@@ -181,7 +181,7 @@ func TestWalletSignMessage(t *testing.T) {
 	w, cleanup := testWallet(t)
 	defer cleanup()
 	defer w.Stop()
-	addr, err := w.NewAddress(0, waddrmgr.KeyScopeBIP0086)
+	addr, err := w.NewAddress(0)
 	require.NoError(t, err)
 	tr := addr.(*btcutil.AddressTaproot)
 	signature, err := w.SignMessage(tr, "hello")

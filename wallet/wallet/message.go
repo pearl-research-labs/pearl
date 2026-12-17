@@ -21,13 +21,9 @@ func (w *Wallet) SignMessage(addr *btcutil.AddressTaproot, message string) (stri
 	if addr == nil || !addr.IsForNet(w.chainParams) {
 		return "", waddrmgr.ManagerError{ErrorCode: waddrmgr.ErrAddressNotFound, Description: "invalid address for this network"}
 	}
-	managed, err := w.AddressInfo(addr)
+	a, err := w.AddressInfo(addr)
 	if err != nil {
 		return "", err
-	}
-	a, ok := managed.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		return "", waddrmgr.ManagerError{ErrorCode: waddrmgr.ErrUnsupportedAddressType, Description: "expected a public key address"}
 	}
 	key, err := a.PrivKey()
 	if err != nil {
