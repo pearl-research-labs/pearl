@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
@@ -418,6 +419,54 @@ func (m *Manager) Address(ns walletdb.ReadBucket,
 	// If the address wasn't known to any of the scoped managers, then
 	// we'll return an error.
 	str := fmt.Sprintf("unable to find key for addr %v", address)
+	return nil, managerError(ErrAddressNotFound, str, nil)
+}
+
+// ExportImportedPrivKey returns, in Wallet Import Format, the private key that an earlier release imported for the
+// passed address. The manager ignores imported keys everywhere else; it reads the stored row here only so that the
+// owner of the key can still get it. It returns an error with the ErrAddressNotFound code if no imported private key
+// is stored for the address, and with the ErrLocked code if the manager is locked.
+func (m *Manager) ExportImportedPrivKey(ns walletdb.ReadBucket, address btcutil.Address) (*btcutil.WIF, error) {
+	// Holding the lock keeps the private crypto key from being zeroed while it decrypts.
+	m.mtx.RLock()
+	defer m.mtx.RUnlock()
+
+	for scope := range m.scopedManagers {
+		encryptedPubKey, encryptedPrivKey, err := fetchImportedKeys(ns, &scope, address.ScriptAddress())
+		if IsError(err, ErrAddressNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, maybeConvertDbError(err)
+		}
+
+		// A row stored for a public key only has no private key to export.
+		if len(encryptedPrivKey) == 0 {
+			break
+		}
+		if m.IsLocked() {
+			return nil, managerError(ErrLocked, errLocked, nil)
+		}
+
+		privKeyBytes, err := m.cryptoKeyPriv.Decrypt(encryptedPrivKey)
+		if err != nil {
+			str := fmt.Sprintf("failed to decrypt private key for %s", address)
+			return nil, managerError(ErrCrypto, str, err)
+		}
+		privKey, _ := btcec.PrivKeyFromBytes(privKeyBytes)
+		zero.Bytes(privKeyBytes)
+
+		// Earlier releases exported the key as compressed when its stored public key was compressed.
+		pubKeyBytes, err := m.cryptoKeyPub.Decrypt(encryptedPubKey)
+		if err != nil {
+			str := fmt.Sprintf("failed to decrypt public key for %s", address)
+			return nil, managerError(ErrCrypto, str, err)
+		}
+		compressed := len(pubKeyBytes) == btcec.PubKeyBytesLenCompressed
+		return btcutil.NewWIF(privKey, m.chainParams, compressed)
+	}
+
+	str := fmt.Sprintf("no imported private key for addr %v", address)
 	return nil, managerError(ErrAddressNotFound, str, nil)
 }
 
@@ -1023,7 +1072,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	if numImported > 0 {
 		log.Warnf("Ignoring %d imported key(s): imported keys are not supported. The wallet does not watch their "+
 			"addresses or count or spend their coins; earlier payments to them stay in the transaction history. "+
-			"The keys remain in wallet.db, where oyster v1.6.3 or earlier can still read them.", numImported)
+			"The keys remain in wallet.db, and dumpprivkey still exports them.", numImported)
 	}
 
 	// Create new address manager with the given parameters.  Also,

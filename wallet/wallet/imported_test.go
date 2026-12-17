@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
@@ -92,9 +93,24 @@ func dumpAddrMgrNamespace(t *testing.T, w *Wallet) map[string][]byte {
 	return rows
 }
 
+// requireImportedKeyExport checks that DumpWIFPrivateKey returns the private key of the passed imported address.
+func requireImportedKeyExport(t *testing.T, w *Wallet, addr btcutil.Address) {
+	t.Helper()
+
+	encoded, err := w.DumpWIFPrivateKey(addr)
+	require.NoError(t, err)
+	wif, err := btcutil.DecodeWIF(encoded)
+	require.NoError(t, err)
+	require.True(t, wif.IsForNet(w.chainParams))
+	outputKey := txscript.ComputeTaprootKeyNoScript(wif.PrivKey.PubKey())
+	derived, err := btcutil.NewAddressTaproot(schnorr.SerializePubKey(outputKey), w.chainParams)
+	require.NoError(t, err)
+	require.Equal(t, addr.String(), derived.String())
+}
+
 // TestImportedKeyWalletOpens checks that a wallet holding imported keys opens, unlocks, changes its private passphrase
-// and reopens, that it does not know the imported addresses or the imported account, and that the only rows of the
-// address manager that change are the ones the passphrase change rewrites.
+// and reopens, that it does not know the imported addresses or the imported account but still exports an imported
+// private key, and that the only rows of the address manager that change are the ones the passphrase change rewrites.
 func TestImportedKeyWalletOpens(t *testing.T) {
 	t.Parallel()
 
@@ -110,11 +126,24 @@ func TestImportedKeyWalletOpens(t *testing.T) {
 	for _, s := range []string{importedKeyAddr, importedPubKeyAddr} {
 		addr, err := btcutil.DecodeAddress(s, w.chainParams)
 		require.NoError(t, err)
-		_, err = w.DumpWIFPrivateKey(addr)
-		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "DumpWIFPrivateKey %s: %v", s, err)
 		_, err = w.AccountOfAddress(addr)
 		require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "AccountOfAddress %s: %v", s, err)
 	}
+
+	// The private key of the imported key can still be exported, while the wallet is unlocked. The address stored
+	// with a public key only has none.
+	keyAddr, err := btcutil.DecodeAddress(importedKeyAddr, w.chainParams)
+	require.NoError(t, err)
+	requireImportedKeyExport(t, w, keyAddr)
+	pubKeyAddr, err := btcutil.DecodeAddress(importedPubKeyAddr, w.chainParams)
+	require.NoError(t, err)
+	_, err = w.DumpWIFPrivateKey(pubKeyAddr)
+	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "DumpWIFPrivateKey, public key only: %v", err)
+	w.Lock()
+	require.Eventually(t, w.Locked, 5*time.Second, time.Millisecond)
+	_, err = w.DumpWIFPrivateKey(keyAddr)
+	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrLocked), "DumpWIFPrivateKey, locked: %v", err)
+	require.NoError(t, w.Unlock([]byte("world"), time.After(10*time.Minute)))
 	_, err = w.AccountNumber(waddrmgr.KeyScopeBIP0086, waddrmgr.ImportedAddrAccountName)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound), "AccountNumber: %v", err)
 
@@ -260,11 +289,11 @@ func TestImportedKeyCredits(t *testing.T) {
 	require.Equal(t, unspent[0].TxID, tx.TxIn[0].PreviousOutPoint.Hash.String())
 	require.Equal(t, unspent[0].Vout, tx.TxIn[0].PreviousOutPoint.Index)
 
-	// The imported account and the imported key are unknown; the keys of the default account are not.
+	// The imported account is unknown. The imported key can still be exported, as can the keys of the default
+	// account.
 	_, err = w.AccountNumber(keyScope, waddrmgr.ImportedAddrAccountName)
 	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAccountNotFound), "AccountNumber: %v", err)
-	_, err = w.DumpWIFPrivateKey(importedAddr)
-	require.True(t, waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound), "DumpWIFPrivateKey: %v", err)
+	requireImportedKeyExport(t, w, importedAddr)
 	_, err = w.DumpWIFPrivateKey(defAddr)
 	require.NoError(t, err)
 }

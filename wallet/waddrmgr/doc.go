@@ -116,7 +116,9 @@ database can also hold private keys that earlier releases imported in Wallet
 Import Format (WIF), stored in the account defined by the ImportedAddrAccount
 constant.  The address manager does not support them: it leaves their rows in
 the database as they are and treats their addresses and the imported account as
-unknown.  The name and number of the imported account stay reserved.
+unknown.  The name and number of the imported account stay reserved.  The one
+exception is ExportImportedPrivKey, which returns a stored imported private
+key so that its owner can still get it.
 
 # Syncing
 

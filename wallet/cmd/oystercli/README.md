@@ -29,8 +29,8 @@ for its exact location — point them at the built `oyster`, or pass
   defaults to the network's minimum relay fee (0.00001 PRL/kB). Under SPV, an offline send is rejected before signing.
   Once a payment is stored, the daemon returns its txid and keeps it pending even if peers reject it or do not request
   it. Keys imported with earlier oyster releases are not supported: the wallet ignores them and does not count or spend
-  coins on them. The keys stay in `wallet.db`; to get one, run oyster v1.6.3 on a copy of the wallet directory, unlock
-  the wallet, and use `dumpprivkey`.
+  coins on them. The keys stay in `wallet.db`, and the private key reveal under **Security** still exports them. Moving
+  coins held on such a key needs a tool that can sign with the exported key.
 - **Receive** — fresh or current addresses, rendered with a scannable QR code.
 - **Transactions** — paged history browser, newest first, with page filtering
   and a full detail view. Pages are sized to the terminal, so the **Older** and

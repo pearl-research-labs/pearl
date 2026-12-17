@@ -5,10 +5,12 @@
 package waddrmgr
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/txscript"
@@ -177,6 +179,122 @@ func TestImportedKeysIgnored(t *testing.T) {
 		return err
 	})
 	require.NoError(t, err)
+
+	require.Equal(t, before, dumpNamespace(t, db))
+}
+
+// TestExportImportedPrivKey checks that the manager exports a private key that an earlier release imported, with the
+// compression that release exported it with, only while it is unlocked and without changing a stored row. It also
+// checks that nothing is exported for a chained address, for an address without a row, or for a row that holds a
+// public key only, and that a malformed row is an error.
+func TestExportImportedPrivKey(t *testing.T) {
+	t.Parallel()
+
+	teardown, db, mgr := setupManager(t)
+	defer teardown()
+
+	scope := KeyScopeBIP0086
+	err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+		return mgr.Unlock(tx.ReadBucket(waddrmgrNamespaceKey), privPassphrase)
+	})
+	require.NoError(t, err)
+
+	// putRow stores an imported address row with the passed raw data for the passed taproot output key.
+	putRow := func(outputKey, rawData []byte) btcutil.Address {
+		err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+			return putAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), &scope, outputKey, &dbAddressRow{
+				addrType: adtImport,
+				account:  ImportedAddrAccount,
+				addTime:  uint64(time.Now().Unix()),
+				rawData:  rawData,
+			})
+		})
+		require.NoError(t, err)
+		addr, err := btcutil.NewAddressTaproot(outputKey, mgr.ChainParams())
+		require.NoError(t, err)
+		return addr
+	}
+	outputKey := func(wif *btcutil.WIF) []byte {
+		return schnorr.SerializePubKey(txscript.ComputeTaprootKeyNoScript(wif.PrivKey.PubKey()))
+	}
+
+	// A compressed and an uncompressed key, each stored with its private key.
+	compressed, err := btcutil.DecodeWIF("KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617")
+	require.NoError(t, err)
+	privKey, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{2}, 32))
+	uncompressed, err := btcutil.NewWIF(privKey, mgr.ChainParams(), false)
+	require.NoError(t, err)
+	stored := make(map[btcutil.Address]*btcutil.WIF)
+	for _, wif := range []*btcutil.WIF{compressed, uncompressed} {
+		putTestImportedKey(t, db, mgr, &scope, wif)
+		addr, err := btcutil.NewAddressTaproot(outputKey(wif), mgr.ChainParams())
+		require.NoError(t, err)
+		stored[addr] = wif
+	}
+
+	// A key stored with its public key only, and a row that is cut short.
+	privKey, _ = btcec.PrivKeyFromBytes(bytes.Repeat([]byte{3}, 32))
+	pubOnly, err := btcutil.NewWIF(privKey, mgr.ChainParams(), true)
+	require.NoError(t, err)
+	encryptedPubKey, err := mgr.CryptoKeyPub().Encrypt(pubOnly.SerializePubKey())
+	require.NoError(t, err)
+	pubOnlyAddr := putRow(outputKey(pubOnly), serializeImportedAddress(encryptedPubKey, nil))
+	malformedAddr := putRow(bytes.Repeat([]byte{7}, 32), serializeImportedAddress(encryptedPubKey, nil)[:10])
+
+	// A chained address, and an address the database has no row for.
+	var chainedAddr btcutil.Address
+	err = walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
+		scopedMgr, err := mgr.FetchScopedKeyManager(scope)
+		if err != nil {
+			return err
+		}
+		addrs, err := scopedMgr.NextExternalAddresses(tx.ReadWriteBucket(waddrmgrNamespaceKey), DefaultAccountNum, 1)
+		if err != nil {
+			return err
+		}
+		chainedAddr = addrs[0].Address()
+		return nil
+	})
+	require.NoError(t, err)
+	unknownAddr, err := btcutil.NewAddressTaproot(bytes.Repeat([]byte{9}, 32), mgr.ChainParams())
+	require.NoError(t, err)
+
+	export := func(addr btcutil.Address) (*btcutil.WIF, error) {
+		var wif *btcutil.WIF
+		err := walletdb.View(db, func(tx walletdb.ReadTx) error {
+			var err error
+			wif, err = mgr.ExportImportedPrivKey(tx.ReadBucket(waddrmgrNamespaceKey), addr)
+			return err
+		})
+		return wif, err
+	}
+
+	before := dumpNamespace(t, db)
+
+	for addr, want := range stored {
+		got, err := export(addr)
+		require.NoError(t, err)
+		require.Equal(t, want.PrivKey.Serialize(), got.PrivKey.Serialize())
+		require.Equal(t, want.CompressPubKey, got.CompressPubKey)
+		require.True(t, got.IsForNet(mgr.ChainParams()))
+	}
+	for name, addr := range map[string]btcutil.Address{
+		"public key only": pubOnlyAddr, "chained": chainedAddr, "unknown": unknownAddr,
+	} {
+		_, err := export(addr)
+		require.True(t, IsError(err, ErrAddressNotFound), "%s: %v", name, err)
+	}
+	_, err = export(malformedAddr)
+	require.True(t, IsError(err, ErrDatabase), "malformed: %v", err)
+
+	// A locked manager exports no key.
+	require.NoError(t, mgr.Lock())
+	for addr := range stored {
+		_, err := export(addr)
+		require.True(t, IsError(err, ErrLocked), "locked: %v", err)
+	}
+	_, err = export(pubOnlyAddr)
+	require.True(t, IsError(err, ErrAddressNotFound), "locked, public key only: %v", err)
 
 	require.Equal(t, before, dumpNamespace(t, db))
 }

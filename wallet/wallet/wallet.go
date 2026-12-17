@@ -2288,19 +2288,33 @@ func (w *Wallet) ListUnspent(minconf, maxconf int32, accountName string) ([]*btc
 	return results, err
 }
 
-// DumpWIFPrivateKey returns the WIF encoded private key for a
-// single wallet address.
+// DumpWIFPrivateKey returns the WIF encoded private key for a single wallet address, or for the address of a key that
+// an earlier release imported. The wallet ignores imported keys everywhere else.
 func (w *Wallet) DumpWIFPrivateKey(addr btcutil.Address) (string, error) {
 	var maddr waddrmgr.ManagedAddress
+	var imported *btcutil.WIF
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
 		waddrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
 		// Get private key from wallet if it exists.
 		var err error
 		maddr, err = w.Manager.Address(waddrmgrNs, addr)
-		return err
+		if !waddrmgr.IsError(err, waddrmgr.ErrAddressNotFound) {
+			return err
+		}
+
+		// The address is not one of the wallet's. Keep the error above unless it holds an imported key.
+		wif, exportErr := w.Manager.ExportImportedPrivKey(waddrmgrNs, addr)
+		if waddrmgr.IsError(exportErr, waddrmgr.ErrAddressNotFound) {
+			return err
+		}
+		imported = wif
+		return exportErr
 	})
 	if err != nil {
 		return "", err
+	}
+	if imported != nil {
+		return imported.String(), nil
 	}
 
 	pka, ok := maddr.(waddrmgr.ManagedPubKeyAddress)

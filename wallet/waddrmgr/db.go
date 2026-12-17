@@ -1272,6 +1272,53 @@ func fetchAddressByHash(ns walletdb.ReadBucket, scope *KeyScope,
 // imported key. The address iterators skip such rows.
 var errImportedAddress = errors.New("imported address")
 
+// fetchImportedKeys returns the encrypted public and private keys of the imported key row stored for the passed
+// address ID in the passed scope. The encrypted private key is empty for a row that holds a public key only. It
+// returns an error with the ErrAddressNotFound code if the scope has no imported key row for the address. The manager
+// reads these rows only to export the private key.
+func fetchImportedKeys(ns walletdb.ReadBucket, scope *KeyScope, addressID []byte) ([]byte, []byte, error) {
+	scopedBucket, err := fetchReadScopeBucket(ns, scope)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	addrHash := sha256.Sum256(addressID)
+	serializedRow := scopedBucket.NestedReadBucket(addrBucketName).Get(addrHash[:])
+	if serializedRow == nil {
+		return nil, nil, managerError(ErrAddressNotFound, "address not found", nil)
+	}
+	row, err := deserializeAddressRow(serializedRow)
+	if err != nil {
+		return nil, nil, err
+	}
+	if row.addrType != adtImport {
+		return nil, nil, managerError(ErrAddressNotFound, "address is not an imported address", nil)
+	}
+
+	// The serialized imported address raw data format is:
+	//   <encpubkeylen><encpubkey><encprivkeylen><encprivkey>
+	//
+	// 4 bytes encrypted pubkey len + encrypted pubkey + 4 bytes encrypted privkey len + encrypted privkey
+	malformed := managerError(ErrDatabase, "malformed serialized imported address", nil)
+	rawData := row.rawData
+	if len(rawData) < 4 {
+		return nil, nil, malformed
+	}
+	pubLen := uint64(binary.LittleEndian.Uint32(rawData[0:4]))
+	rawData = rawData[4:]
+	if uint64(len(rawData)) < pubLen+4 {
+		return nil, nil, malformed
+	}
+	encryptedPubKey := rawData[:pubLen]
+	rawData = rawData[pubLen:]
+	privLen := uint64(binary.LittleEndian.Uint32(rawData[0:4]))
+	rawData = rawData[4:]
+	if uint64(len(rawData)) < privLen {
+		return nil, nil, malformed
+	}
+	return encryptedPubKey, rawData[:privLen], nil
+}
+
 // fetchAddressUsed returns true if the provided address id was flagged as used.
 func fetchAddressUsed(ns walletdb.ReadBucket, scope *KeyScope,
 	addressID []byte) bool {

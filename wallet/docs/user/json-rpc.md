@@ -123,9 +123,10 @@ name does not.
 Keys imported with earlier releases are not supported. The wallet ignores
 them: it has no `imported` account, does not watch their addresses, and does
 not count or spend coins on them. Earlier payments to them stay in the
-transaction history. The keys stay in `wallet.db`. To get such a key, run
-oyster v1.6.3 on a copy of the wallet directory, unlock the wallet with
-`walletpassphrase`, and use `dumpprivkey`.
+transaction history. The keys stay in `wallet.db`, and `dumpprivkey` still
+exports them: unlock the wallet with `walletpassphrase` and pass the address
+of the key. Moving coins held on such a key needs a tool that can sign with
+the exported key.
 
 ### Chain
 
