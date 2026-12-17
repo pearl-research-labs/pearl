@@ -1937,7 +1937,6 @@ func (b *blockManager) blockHandler() {
 	defer b.wg.Done()
 
 	candidatePeers := list.New()
-out:
 	for {
 		// Now check peer messages and quit channels.
 		select {
@@ -1964,11 +1963,10 @@ out:
 			}
 
 		case <-b.quit:
-			break out
+			log.Trace("Block handler done")
+			return
 		}
 	}
-
-	log.Trace("Block handler done")
 }
 
 // SyncPeer returns the current sync peer.

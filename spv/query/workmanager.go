@@ -333,7 +333,7 @@ Loop:
 					result.peer.Addr(),
 					result.job.tries, result.err)
 
-				continue Loop
+				continue
 			}
 
 			switch {
@@ -350,7 +350,7 @@ Loop:
 				finish(batchNum, result.err)
 
 				log.Debugf("Canceled batch %v", batchNum)
-				continue Loop
+				continue
 
 			// If the query ended with any other error, put it back
 			// into the work queue if it has not reached the
@@ -398,7 +398,7 @@ Loop:
 						w.cfg.OnMaxTries(result.peer)
 					}
 
-					continue Loop
+					continue
 				}
 
 				log.Warnf("Query(%d) from peer %v failed, "+
@@ -437,7 +437,7 @@ Loop:
 
 					log.Tracef("Batch %v done",
 						batchNum)
-					continue Loop
+					continue
 				}
 			}
 

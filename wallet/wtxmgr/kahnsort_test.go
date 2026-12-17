@@ -2,7 +2,7 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-package wtxmgr_test
+package wtxmgr
 
 import (
 	"math/rand"
@@ -10,7 +10,6 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/wire"
-	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,6 +44,36 @@ func createTx(t *testing.T, numOutputs int, inputs ...wire.OutPoint) *wire.MsgTx
 // transaction.
 func getOutPoint(tx *wire.MsgTx, index uint32) wire.OutPoint {
 	return wire.OutPoint{Hash: tx.TxHash(), Index: index}
+}
+
+func TestDependencySortDistinctParents(t *testing.T) {
+	t.Parallel()
+
+	a, b := createTx(t, 2), createTx(t, 1)
+	external := createTx(t, 1)
+	child := createTx(t, 1, getOutPoint(a, 0), getOutPoint(b, 0),
+		getOutPoint(a, 1), getOutPoint(external, 0))
+	txs := map[chainhash.Hash]*wire.MsgTx{
+		a.TxHash():     a,
+		b.TxHash():     b,
+		child.TxHash(): child,
+	}
+
+	// Duplicate edges can cancel out during sorting, so check the graph too.
+	graph := makeGraph(txs)
+	require.Len(t, graph, len(txs))
+	require.Equal(t, 2, graph[child.TxHash()].inDegree)
+	for _, parent := range []*wire.MsgTx{a, b} {
+		node := graph[parent.TxHash()]
+		require.Zero(t, node.inDegree)
+		require.Len(t, node.outEdges, 1)
+		require.Equal(t, child.TxHash(), *node.outEdges[0])
+	}
+
+	sorted := DependencySort(txs)
+	require.Len(t, sorted, 3)
+	require.ElementsMatch(t, []*wire.MsgTx{a, b}, sorted[:2])
+	require.Same(t, child, sorted[2])
 }
 
 // TestDependencySort ensures that transactions are topologically sorted by
@@ -140,7 +169,7 @@ func TestDependencySort(t *testing.T) {
 				txSet[tx.TxHash()] = tx
 			}
 
-			require.Equal(t, exp, wtxmgr.DependencySort(txSet))
+			require.Equal(t, exp, DependencySort(txSet))
 		})
 	}
 }

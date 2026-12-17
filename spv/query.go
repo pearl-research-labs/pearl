@@ -366,23 +366,20 @@ func (s *ChainService) queryAllPeers(
 		}
 	}()
 
-	// Loop for any messages sent to us via our subscription channel and
-	// check them for whether they satisfy the query. Break the loop when
-	// allQuit is closed.
-checkResponses:
+	// Check responses until the query ends, the service stops or all peers finish.
 	for {
 		select {
 		case <-queryQuit:
-			break checkResponses
+			return
 
 		case <-s.quit:
-			break checkResponses
+			return
 
 		case <-allQuit:
-			break checkResponses
+			return
 
 		// A message has arrived over the subscription channel, so we
-		// execute the checkResponses callback to see if this ends our
+		// execute the checkResponse callback to see if this ends our
 		// query session.
 		case sm := <-msgChan:
 			// TODO: This will get stuck if checkResponse gets
