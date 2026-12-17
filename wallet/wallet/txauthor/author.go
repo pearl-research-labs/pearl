@@ -6,6 +6,7 @@
 package txauthor
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -293,6 +294,13 @@ func spendTaprootKey(txIn *wire.TxIn, pkScript []byte,
 	return nil
 }
 
+// scriptTreeProvider is optionally implemented by secrets sources that can
+// return the full script tree for an address. It enables spending multi-leaf
+// P2MR outputs by building the Merkle inclusion proof for the spent leaf.
+type scriptTreeProvider interface {
+	GetScriptTree(addr btcutil.Address) ([]txscript.TapLeaf, error)
+}
+
 // spendMerkleRoot generates and sets a valid witness for spending a P2MR
 // (BIP 360) output via script-path. The secrets source must provide the
 // signing key and the script tree metadata (via GetScript) for constructing
@@ -322,12 +330,54 @@ func spendMerkleRoot(txIn *wire.TxIn, pkScript []byte,
 		return fmt.Errorf("P2MR spend: unable to get redeem script: %w", err)
 	}
 
-	// Build the script tree from the single leaf to get the Merkle proof.
-	// For multi-leaf trees, the wallet would store the full tree and select
-	// the appropriate leaf.
 	leaf := txscript.NewBaseTapLeaf(redeemScript)
-	tree := txscript.AssembleTaprootScriptTree(leaf)
-	proof := tree.LeafMerkleProofs[0]
+
+	// The P2MR output script is OP_2 <32-byte merkle root>.
+	if len(pkScript) != 34 || pkScript[0] != txscript.OP_2 ||
+		pkScript[1] != txscript.OP_DATA_32 {
+		return fmt.Errorf("P2MR spend: unexpected output script %x", pkScript)
+	}
+	outputRoot := pkScript[2:34]
+
+	// Build the proof for the spent leaf. Prefer the full script tree so
+	// multi-leaf outputs can be spent; fall back to a single-leaf tree only
+	// when it actually matches the output root, and otherwise refuse to
+	// emit an invalid witness instead of building one that nodes will reject.
+	var proof txscript.TapscriptProof
+	if provider, ok := secrets.(scriptTreeProvider); ok {
+		leaves, err := provider.GetScriptTree(addrs[0])
+		if err != nil {
+			return fmt.Errorf("P2MR spend: unable to get script tree: %w", err)
+		}
+		if len(leaves) == 0 {
+			return fmt.Errorf("P2MR spend: script tree for %v is empty", addrs[0])
+		}
+		tree := txscript.AssembleTaprootScriptTree(leaves...)
+		// Defense in depth: the provider's tree must be the one that commits
+		// to this output, otherwise the proof would not open outputRoot.
+		treeRoot := tree.RootNode.TapHash()
+		if !bytes.Equal(treeRoot[:], outputRoot) {
+			return fmt.Errorf("P2MR spend: script tree root for %v does not match the output merkle root", addrs[0])
+		}
+		leafIdx := -1
+		for i, l := range leaves {
+			if bytes.Equal(l.Script, redeemScript) {
+				leafIdx = i
+				break
+			}
+		}
+		if leafIdx < 0 {
+			return fmt.Errorf("P2MR spend: spent leaf not found in script tree for %v", addrs[0])
+		}
+		proof = tree.LeafMerkleProofs[leafIdx]
+	} else {
+		tree := txscript.AssembleTaprootScriptTree(leaf)
+		singleRoot := tree.RootNode.TapHash()
+		if !bytes.Equal(singleRoot[:], outputRoot) {
+			return fmt.Errorf("P2MR spend: output %v has a multi-leaf tree but the full script tree is not available; refusing to build an invalid witness", addrs[0])
+		}
+		proof = tree.LeafMerkleProofs[0]
+	}
 
 	cb := &txscript.MerkleRootControlBlock{
 		LeafVersion:    txscript.BaseLeafVersion,
