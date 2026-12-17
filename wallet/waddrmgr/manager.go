@@ -874,7 +874,7 @@ func loadManager(ns walletdb.ReadBucket, pubPassphrase []byte,
 	if numImported > 0 {
 		log.Warnf("Ignoring %d imported key(s): imported keys are not supported. The wallet does not watch their "+
 			"addresses or count or spend their coins; earlier payments to them stay in the transaction history. "+
-			"The keys remain in wallet.db, where oyster v1.6.0 or earlier can still read them.", numImported)
+			"The keys remain in wallet.db, where oyster v1.6.3 or earlier can still read them.", numImported)
 	}
 
 	// Releases v1.1.5 through v1.5.3 created a second key scope, purpose 222, so a database can hold other scopes.

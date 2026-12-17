@@ -252,7 +252,7 @@ func TestV115SimnetWallet(t *testing.T) {
 		got, err := w.AccountOfAddress(addr)
 		require.NoError(t, err)
 		require.Equal(t, account, got)
-		change, err := w.NewChangeAddress(account)
+		change, err := testChangeAddress(w, account)
 		require.NoError(t, err)
 		got, err = w.AccountOfAddress(change)
 		require.NoError(t, err)

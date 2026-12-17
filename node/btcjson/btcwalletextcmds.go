@@ -7,19 +7,6 @@
 
 package btcjson
 
-// CreateNewAccountCmd defines the createnewaccount JSON-RPC command.
-type CreateNewAccountCmd struct {
-	Account string
-}
-
-// NewCreateNewAccountCmd returns a new instance which can be used to issue a
-// createnewaccount JSON-RPC command.
-func NewCreateNewAccountCmd(account string) *CreateNewAccountCmd {
-	return &CreateNewAccountCmd{
-		Account: account,
-	}
-}
-
 // DumpWalletCmd defines the dumpwallet JSON-RPC command.
 type DumpWalletCmd struct {
 	Filename string
@@ -78,18 +65,38 @@ func NewImportWalletCmd(filename string) *ImportWalletCmd {
 	}
 }
 
-// RenameAccountCmd defines the renameaccount JSON-RPC command.
-type RenameAccountCmd struct {
-	OldAccount string
-	NewAccount string
+// ListAddressTransactionsCmd defines the listaddresstransactions JSON-RPC
+// command.
+type ListAddressTransactionsCmd struct {
+	Addresses []string
+	Account   *string
 }
 
-// NewRenameAccountCmd returns a new instance which can be used to issue a
-// renameaccount JSON-RPC command.
-func NewRenameAccountCmd(oldAccount, newAccount string) *RenameAccountCmd {
-	return &RenameAccountCmd{
-		OldAccount: oldAccount,
-		NewAccount: newAccount,
+// NewListAddressTransactionsCmd returns a new instance which can be used to
+// issue a listaddresstransactions JSON-RPC command.
+//
+// The parameters which are pointers indicate they are optional.  Passing nil
+// for optional parameters will use the default value.
+func NewListAddressTransactionsCmd(addresses []string, account *string) *ListAddressTransactionsCmd {
+	return &ListAddressTransactionsCmd{
+		Addresses: addresses,
+		Account:   account,
+	}
+}
+
+// ListAllTransactionsCmd defines the listalltransactions JSON-RPC command.
+type ListAllTransactionsCmd struct {
+	Account *string
+}
+
+// NewListAllTransactionsCmd returns a new instance which can be used to issue a
+// listalltransactions JSON-RPC command.
+//
+// The parameters which are pointers indicate they are optional.  Passing nil
+// for optional parameters will use the default value.
+func NewListAllTransactionsCmd(account *string) *ListAllTransactionsCmd {
+	return &ListAllTransactionsCmd{
+		Account: account,
 	}
 }
 
@@ -97,10 +104,10 @@ func init() {
 	// The commands in this file are only usable with a wallet server.
 	flags := UFWalletOnly
 
-	MustRegisterCmd("createnewaccount", (*CreateNewAccountCmd)(nil), flags)
 	MustRegisterCmd("dumpwallet", (*DumpWalletCmd)(nil), flags)
 	MustRegisterCmd("importaddress", (*ImportAddressCmd)(nil), flags)
 	MustRegisterCmd("importpubkey", (*ImportPubKeyCmd)(nil), flags)
 	MustRegisterCmd("importwallet", (*ImportWalletCmd)(nil), flags)
-	MustRegisterCmd("renameaccount", (*RenameAccountCmd)(nil), flags)
+	MustRegisterCmd("listaddresstransactions", (*ListAddressTransactionsCmd)(nil), flags)
+	MustRegisterCmd("listalltransactions", (*ListAllTransactionsCmd)(nil), flags)
 }

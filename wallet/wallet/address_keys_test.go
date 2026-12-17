@@ -34,16 +34,15 @@ func getKey(t *testing.T, w *Wallet, addr btcutil.Address) (*btcec.PrivateKey, b
 	return privKey, compressed, keyErr
 }
 
-// TestAddressPrivateKeys tests that secretSource.GetKey, PrivKeyForAddress and DumpWIFPrivateKey return the private
-// key of a wallet address, for a compressed public key, and fail for an address that is not the wallet's and while
-// the wallet is locked.
+// TestAddressPrivateKeys checks message signing and compressed WIF export
+// for receive and change addresses, a foreign address and a locked wallet.
 func TestAddressPrivateKeys(t *testing.T) {
 	t.Parallel()
 
 	w, _ := testWallet(t)
 	external, err := w.NewAddress(waddrmgr.DefaultAccountNum)
 	require.NoError(t, err)
-	change, err := w.NewChangeAddress(waddrmgr.DefaultAccountNum)
+	change, err := testChangeAddress(w, waddrmgr.DefaultAccountNum)
 	require.NoError(t, err)
 
 	foreignKey, err := btcec.NewPrivateKey()
@@ -67,10 +66,6 @@ func TestAddressPrivateKeys(t *testing.T) {
 			tapKey := txscript.ComputeTaprootKeyNoScript(privKey.PubKey())
 			require.Equal(t, schnorr.SerializePubKey(tapKey), addr.ScriptAddress())
 
-			got, err := w.PrivKeyForAddress(addr)
-			require.NoError(t, err)
-			require.Equal(t, privKey.Serialize(), got.Serialize())
-
 			wifStr, err := w.DumpWIFPrivateKey(addr)
 			require.NoError(t, err)
 			wif, err := btcutil.DecodeWIF(wifStr)
@@ -91,9 +86,9 @@ func TestAddressPrivateKeys(t *testing.T) {
 		require.Nil(t, privKey)
 		require.False(t, compressed)
 
-		got, err := w.PrivKeyForAddress(foreign)
+		got, err := w.SignMessage(foreign, "hello")
 		requireAddrNotFound(t, err, foreign)
-		require.Nil(t, got)
+		require.Empty(t, got)
 
 		wifStr, err := w.DumpWIFPrivateKey(foreign)
 		requireAddrNotFound(t, err, foreign)
@@ -107,10 +102,6 @@ func TestAddressPrivateKeys(t *testing.T) {
 			requireLocked(t, err)
 			require.Nil(t, privKey)
 			require.False(t, compressed)
-
-			got, err := w.PrivKeyForAddress(addr)
-			requireLocked(t, err)
-			require.Nil(t, got)
 
 			wifStr, err := w.DumpWIFPrivateKey(addr)
 			requireLocked(t, err)

@@ -14,6 +14,7 @@ import (
 
 	"github.com/btcsuite/websocket"
 	"github.com/pearl-research-labs/pearl/node/btcec"
+	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
@@ -183,6 +184,9 @@ func TestLazyApplyHandlerUnhandledMethod(t *testing.T) {
 		{name: "encryptwallet", method: "encryptwallet", walletOnly: true},
 		{name: "getwalletinfo", method: "getwalletinfo", walletOnly: true},
 		{name: "importwallet", method: "importwallet", walletOnly: true},
+		{name: "createnewaccount", method: "createnewaccount", walletOnly: true},
+		{name: "renameaccount", method: "renameaccount", walletOnly: true},
+		{name: "getrawchangeaddress", method: "getrawchangeaddress", walletOnly: true},
 		{name: "keypoolrefill", method: "keypoolrefill", walletOnly: true},
 		{name: "listaddressgroupings", method: "listaddressgroupings", walletOnly: true},
 		{name: "move", method: "move", walletOnly: true},
@@ -700,4 +704,9 @@ func TestBalanceAndUnspentMethodsAgree(t *testing.T) {
 			assert.InDelta(t, test.balance, listed, 1e-9, "listunspent")
 		})
 	}
+}
+
+func createTaprootAddress(pubKey *btcec.PublicKey, params *chaincfg.Params) (*btcutil.AddressTaproot, error) {
+	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
+	return btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), params)
 }

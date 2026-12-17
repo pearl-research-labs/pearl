@@ -54,41 +54,6 @@ func NewGetUnconfirmedBalanceCmd(account *string) *GetUnconfirmedBalanceCmd {
 	}
 }
 
-// ListAddressTransactionsCmd defines the listaddresstransactions JSON-RPC
-// command.
-type ListAddressTransactionsCmd struct {
-	Addresses []string
-	Account   *string
-}
-
-// NewListAddressTransactionsCmd returns a new instance which can be used to
-// issue a listaddresstransactions JSON-RPC command.
-//
-// The parameters which are pointers indicate they are optional.  Passing nil
-// for optional parameters will use the default value.
-func NewListAddressTransactionsCmd(addresses []string, account *string) *ListAddressTransactionsCmd {
-	return &ListAddressTransactionsCmd{
-		Addresses: addresses,
-		Account:   account,
-	}
-}
-
-// ListAllTransactionsCmd defines the listalltransactions JSON-RPC command.
-type ListAllTransactionsCmd struct {
-	Account *string
-}
-
-// NewListAllTransactionsCmd returns a new instance which can be used to issue a
-// listalltransactions JSON-RPC command.
-//
-// The parameters which are pointers indicate they are optional.  Passing nil
-// for optional parameters will use the default value.
-func NewListAllTransactionsCmd(account *string) *ListAllTransactionsCmd {
-	return &ListAllTransactionsCmd{
-		Account: account,
-	}
-}
-
 // RecoverAddressesCmd defines the recoveraddresses JSON-RPC command.
 type RecoverAddressesCmd struct {
 	Account string
@@ -130,8 +95,6 @@ func init() {
 	MustRegisterCmd("createencryptedwallet", (*CreateEncryptedWalletCmd)(nil), flags)
 	MustRegisterCmd("exportwatchingwallet", (*ExportWatchingWalletCmd)(nil), flags)
 	MustRegisterCmd("getunconfirmedbalance", (*GetUnconfirmedBalanceCmd)(nil), flags)
-	MustRegisterCmd("listaddresstransactions", (*ListAddressTransactionsCmd)(nil), flags)
-	MustRegisterCmd("listalltransactions", (*ListAllTransactionsCmd)(nil), flags)
 	MustRegisterCmd("recoveraddresses", (*RecoverAddressesCmd)(nil), flags)
 	MustRegisterCmd("walletislocked", (*WalletIsLockedCmd)(nil), flags)
 	MustRegisterCmd("chainsynced", (*ChainSyncedCmd)(nil), flags)

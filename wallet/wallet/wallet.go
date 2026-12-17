@@ -9,7 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"iter"
+	"math"
 	"slices"
 	"sort"
 	"sync"
@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/blockchain"
-	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
@@ -1592,22 +1591,6 @@ func (w *Wallet) CurrentAddress(account uint32) (btcutil.Address, error) {
 	return addr, nil
 }
 
-// PrivKeyForAddress looks up the associated private key for a P2PKH or P2PK
-// address.
-func (w *Wallet) PrivKeyForAddress(a btcutil.Address) (*btcec.PrivateKey, error) {
-	var privKey *btcec.PrivateKey
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		addrmgrNs := tx.ReadBucket(waddrmgrNamespaceKey)
-		managedAddr, err := w.Manager.Address(addrmgrNs, a)
-		if err != nil {
-			return err
-		}
-		privKey, err = managedAddr.PrivKey()
-		return err
-	})
-	return privKey, err
-}
-
 // AccountOfAddress finds the account that an address is associated with.
 func (w *Wallet) AccountOfAddress(a btcutil.Address) (uint32, error) {
 	var account uint32
@@ -2045,62 +2028,23 @@ func (w *Wallet) BlockHeight(hash *chainhash.Hash) (int32, error) {
 // transaction can list several (a payment to several addresses lists one send for each), so callers paging through
 // history must advance from by transactions, not entries.
 func (w *Wallet) ListTransactions(from, count int) ([]btcjson.ListTransactionsResult, error) {
-	entries := []btcjson.ListTransactionsResult{}
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		syncHeight, err := storedSyncHeight(tx)
-		if err != nil {
-			return err
-		}
-		skipped, listed := 0, 0
-		for details, err := range w.newestFirst(tx.ReadBucket(wtxmgrNamespaceKey)) {
-			if err != nil {
-				return err
-			}
-			if listed >= count {
-				break
-			}
-			txEntries := transactionEntries(tx, details, w.Manager, syncHeight, w.chainParams)
-			// A transfer to the wallet's own change lists nothing and must not count, or pages would drift from what
-			// callers were shown.
-			if len(txEntries) == 0 {
-				continue
-			}
-			if skipped < from {
-				skipped++
-				continue
-			}
-			listed++
-			entries = append(entries, txEntries...)
-		}
-		return nil
-	})
-	return entries, err
+	return w.listTransactions(historyQuery{skip: from, count: count})
 }
 
-// ListAddressTransactions returns a slice of objects with details about recorded transactions that pay any address in
-// a set of script addresses, oldest first. This is intended to be used for listaddresstransactions RPC replies.
+// ListAllTransactions returns the same rows as ListTransactions, newest first.
+func (w *Wallet) ListAllTransactions() ([]btcjson.ListTransactionsResult, error) {
+	return w.ListTransactions(0, math.MaxInt)
+}
+
+// ListAddressTransactions returns all rows of each transaction that credits
+// a requested address, oldest first. Multiple matching credits select it once.
 func (w *Wallet) ListAddressTransactions(scriptAddrs map[string]struct{}) ([]btcjson.ListTransactionsResult, error) {
-	entries := []btcjson.ListTransactionsResult{}
-	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		txmgrNs := tx.ReadBucket(wtxmgrNamespaceKey)
-		syncHeight, err := storedSyncHeight(tx)
-		if err != nil {
-			return err
-		}
-		return w.TxStore.RangeTransactions(txmgrNs, 0, -1, func(details []wtxmgr.TxDetails) (bool, error) {
-			for i := range details {
-				if !w.paysAnyOf(&details[i], scriptAddrs) {
-					continue
-				}
-				entries = append(entries, transactionEntries(tx, &details[i], w.Manager, syncHeight, w.chainParams)...)
-			}
-			return false, nil
-		})
-	})
-	return entries, err
+	if len(scriptAddrs) == 0 {
+		return []btcjson.ListTransactionsResult{}, nil
+	}
+	return w.listTransactions(historyQuery{count: math.MaxInt, oldestFirst: true, scriptAddrs: scriptAddrs})
 }
 
-// paysAnyOf reports whether one of the transaction's credits pays a Taproot address in scriptAddrs.
 func (w *Wallet) paysAnyOf(details *wtxmgr.TxDetails, scriptAddrs map[string]struct{}) bool {
 	return slices.ContainsFunc(details.Credits, func(cred wtxmgr.CreditRecord) bool {
 		_, addrs, _, err := txscript.ExtractPkScriptAddrs(details.MsgTx.TxOut[cred.Index].PkScript, w.chainParams)
@@ -2117,42 +2061,58 @@ func (w *Wallet) paysAnyOf(details *wtxmgr.TxDetails, scriptAddrs map[string]str
 	})
 }
 
-// ListAllTransactions returns the listtransactions entries of every wallet transaction, newest first. This is
-// intended to be used for listalltransactions RPC replies.
-func (w *Wallet) ListAllTransactions() ([]btcjson.ListTransactionsResult, error) {
-	entries := []btcjson.ListTransactionsResult{}
+type historyQuery struct {
+	skip, count int
+	oldestFirst bool
+	scriptAddrs map[string]struct{}
+}
+
+// Match credits and format rows at the same committed height. Pagination
+// counts only transactions that contribute at least one row.
+func (w *Wallet) listTransactions(q historyQuery) ([]btcjson.ListTransactionsResult, error) {
+	rows := []btcjson.ListTransactionsResult{}
+	if q.count <= 0 {
+		return rows, nil
+	}
+	begin, end := int32(-1), int32(0)
+	if q.oldestFirst {
+		begin, end = end, begin
+	}
 	err := walletdb.View(w.db, func(tx walletdb.ReadTx) error {
-		syncHeight, err := storedSyncHeight(tx)
+		height, err := storedSyncHeight(tx)
 		if err != nil {
 			return err
 		}
-		for details, err := range w.newestFirst(tx.ReadBucket(wtxmgrNamespaceKey)) {
-			if err != nil {
-				return err
-			}
-			entries = append(entries, transactionEntries(tx, details, w.Manager, syncHeight, w.chainParams)...)
-		}
-		return nil
-	})
-	return entries, err
-}
-
-// newestFirst yields the wallet's transactions newest first: unmined ones in no particular order, then mined ones
-// from the tip down, the last one recorded in each block first.
-func (w *Wallet) newestFirst(txmgrNs walletdb.ReadBucket) iter.Seq2[*wtxmgr.TxDetails, error] {
-	return func(yield func(*wtxmgr.TxDetails, error) bool) {
-		err := w.TxStore.RangeTransactions(txmgrNs, -1, 0, func(details []wtxmgr.TxDetails) (bool, error) {
-			for i := range slices.Backward(details) {
-				if !yield(&details[i], nil) {
+		ns := tx.ReadBucket(wtxmgrNamespaceKey)
+		return w.TxStore.RangeTransactions(ns, begin, end, func(batch []wtxmgr.TxDetails) (bool, error) {
+			// The store reverses block order only. Reverse the transactions
+			// within each block as well for newest-first listings.
+			for i := range batch {
+				if !q.oldestFirst {
+					i = len(batch) - 1 - i
+				}
+				txd := &batch[i]
+				if q.scriptAddrs != nil && !w.paysAnyOf(txd, q.scriptAddrs) {
+					continue
+				}
+				entries := transactionEntries(tx, txd, w.Manager, height, w.chainParams)
+				if len(entries) == 0 {
+					continue
+				}
+				if q.skip > 0 {
+					q.skip--
+					continue
+				}
+				rows = append(rows, entries...)
+				q.count--
+				if q.count == 0 {
 					return true, nil
 				}
 			}
 			return false, nil
 		})
-		if err != nil {
-			yield(nil, err)
-		}
-	}
+	})
+	return rows, err
 }
 
 // AccountBalanceResult is a single result for the Wallet.AccountBalances method.
@@ -2411,42 +2371,6 @@ func (w *Wallet) newAddress(addrmgrNs walletdb.ReadWriteBucket, account uint32) 
 	}
 
 	return addrs[0].Address(), nil
-}
-
-// NewChangeAddress returns a new change address for a wallet.
-func (w *Wallet) NewChangeAddress(account uint32) (btcutil.Address, error) {
-	chainClient, err := w.requireConnectedChainClient()
-	if err != nil {
-		return nil, err
-	}
-
-	// The address manager uses OnCommit on the walletdb tx to update the
-	// in-memory state of the account state. But because the commit happens
-	// _after_ the account manager internal lock has been released, there
-	// is a chance for the address index to be accessed concurrently, even
-	// though the closure in OnCommit re-acquires the lock. To avoid this
-	// issue, we surround the whole address creation process with a lock.
-	w.newAddrMtx.Lock()
-	defer w.newAddrMtx.Unlock()
-
-	var addr btcutil.Address
-	err = walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
-		addrmgrNs := tx.ReadWriteBucket(waddrmgrNamespaceKey)
-		var err error
-		addr, err = w.newChangeAddress(addrmgrNs, account)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Notify the rpc server about the newly created address.
-	err = chainClient.NotifyReceived([]btcutil.Address{addr})
-	if err != nil {
-		return nil, err
-	}
-
-	return addr, nil
 }
 
 // newChangeAddress returns a new change address for the wallet.

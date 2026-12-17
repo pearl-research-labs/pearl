@@ -62,7 +62,6 @@ var rpcHandlers = map[string]requestHandler{
 	"getblockcount":          getBlockCount,
 	"getinfo":                getInfo,
 	"getnewaddress":          getNewAddress,
-	"getrawchangeaddress":    getRawChangeAddress,
 	"getreceivedbyaddress":   getReceivedByAddress,
 	"gettransaction":         getTransaction,
 	"help":                   help,
@@ -87,11 +86,9 @@ var rpcHandlers = map[string]requestHandler{
 	"getsyncprogress":         getSyncProgress,
 	"removetransaction":       removeTransaction,
 	"rebroadcasttransaction":  rebroadcastTransaction,
-	"createnewaccount":        createNewAccount,
 	"getbestblock":            getBestBlock,
 	"listaddresstransactions": listAddressTransactions,
 	"listalltransactions":     listAllTransactions,
-	"renameaccount":           renameAccount,
 	"walletislocked":          walletIsLocked,
 }
 
@@ -157,8 +154,14 @@ func lazyApplyHandler(request *btcjson.Request, w *wallet.Wallet, chainClient ch
 	}
 }
 
-// isWalletOnlyMethod reports whether btcjson registers the method as one that only a wallet RPC server answers.
+// isWalletOnlyMethod reports whether a method must stay local to the wallet.
 func isWalletOnlyMethod(method string) bool {
+	// These retired commands have no btcjson registration. Keep them local
+	// while Oyster still forwards unknown methods to a node.
+	switch method {
+	case "createnewaccount", "renameaccount", "getrawchangeaddress":
+		return true
+	}
 	flags, err := btcjson.MethodUsageFlags(method)
 	return err == nil && flags&btcjson.UFWalletOnly != 0
 }
@@ -510,48 +513,6 @@ func getAccountAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) 
 	return addr.EncodeAddress(), err
 }
 
-// createNewAccount handles a createnewaccount request by creating and
-// returning a new account. If the last account has no transaction history
-// as per BIP 0044 a new account cannot be created so an error will be returned.
-func createNewAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	cmd := icmd.(*btcjson.CreateNewAccountCmd)
-
-	// The wildcard * is reserved by the rpc server with the special meaning
-	// of "all accounts", so disallow naming accounts to this string.
-	if cmd.Account == "*" {
-		return nil, &ErrReservedAccountName
-	}
-
-	_, err := w.NextAccount(cmd.Account)
-	if waddrmgr.IsError(err, waddrmgr.ErrLocked) {
-		return nil, &btcjson.RPCError{
-			Code: btcjson.ErrRPCWalletUnlockNeeded,
-			Message: "Creating an account requires the wallet to be unlocked. " +
-				"Enter the wallet passphrase with walletpassphrase to unlock",
-		}
-	}
-	return nil, err
-}
-
-// renameAccount handles a renameaccount request by renaming an account.
-// If the account does not exist an appropriate error will be returned.
-func renameAccount(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	cmd := icmd.(*btcjson.RenameAccountCmd)
-
-	// The wildcard * is reserved by the rpc server with the special meaning
-	// of "all accounts", so disallow naming accounts to this string.
-	if cmd.NewAccount == "*" {
-		return nil, &ErrReservedAccountName
-	}
-
-	// Check that given account exists
-	account, err := w.AccountNumber(cmd.OldAccount)
-	if err != nil {
-		return nil, err
-	}
-	return nil, w.RenameAccount(account, cmd.NewAccount)
-}
-
 // getNewAddress handles a getnewaddress request by returning a new
 // address for an account.  If the account does not exist an appropriate
 // error is returned.
@@ -573,35 +534,6 @@ func getNewAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		return nil, err
 	}
 	addr, err := w.NewAddress(account)
-	if err != nil {
-		return nil, err
-	}
-
-	// Return the new payment address string.
-	return addr.EncodeAddress(), nil
-}
-
-// getRawChangeAddress handles a getrawchangeaddress request by creating
-// and returning a new change address for an account.
-//
-// Note: bitcoind allows specifying the account as an optional parameter,
-// but ignores the parameter.
-func getRawChangeAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
-	cmd := icmd.(*btcjson.GetRawChangeAddressCmd)
-
-	acctName := defaultAccountName
-	if cmd.Account != nil {
-		acctName = *cmd.Account
-	}
-	// We only support bech32 addresses for now.
-	if cmd.AddressType != nil && *cmd.AddressType != "bech32" {
-		return nil, &ErrAddressTypeUnknown
-	}
-	account, err := w.AccountNumber(acctName)
-	if err != nil {
-		return nil, err
-	}
-	addr, err := w.NewChangeAddress(account)
 	if err != nil {
 		return nil, err
 	}
@@ -873,11 +805,7 @@ func listTransactions(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	return w.ListTransactions(*cmd.From, *cmd.Count)
 }
 
-// listAddressTransactions handles a listaddresstransactions request by
-// returning an array of maps with details of spent and received wallet
-// transactions.  The form of the reply is identical to listtransactions,
-// but the array elements are limited to transaction details which are
-// about the addresess included in the request.
+// listAddressTransactions selects whole transactions by their credited outputs.
 func listAddressTransactions(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.ListAddressTransactionsCmd)
 
@@ -1161,8 +1089,7 @@ func sendToAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	return sendPairs(w, pairs, waddrmgr.DefaultAccountNum, 1, feeRate)
 }
 
-// signMessage signs the given message with the private key for the given
-// address using BIP-322 signatures
+// signMessage signs a message using the Oyster format.
 func signMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.SignMessageCmd)
 
@@ -1180,16 +1107,14 @@ func signMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	privKey, err := w.PrivKeyForAddress(addr)
+	signature, err := w.SignMessage(taprootAddr, cmd.Message)
 	if err != nil {
-		return nil, &btcjson.RPCError{
-			Code:    btcjson.ErrRPCInvalidAddressOrKey,
-			Message: "Private key not available for address: " + err.Error(),
+		if _, ok := err.(waddrmgr.ManagerError); ok {
+			return nil, &btcjson.RPCError{
+				Code:    btcjson.ErrRPCInvalidAddressOrKey,
+				Message: "Private key not available for address: " + err.Error(),
+			}
 		}
-	}
-
-	signature, err := BIP322SignMessageSimple(privKey, taprootAddr, cmd.Message)
-	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInternal.Code,
 			Message: "Failed to sign message: " + err.Error(),
@@ -1238,7 +1163,7 @@ func validateAddress(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	return result, nil
 }
 
-// verifyMessage handles the verifymessage command by verifying BIP-322 signatures
+// verifyMessage handles the verifymessage command by verifying Oyster signatures
 func verifyMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 	cmd := icmd.(*btcjson.VerifyMessageCmd)
 
@@ -1256,7 +1181,7 @@ func verifyMessage(icmd interface{}, w *wallet.Wallet) (interface{}, error) {
 		}
 	}
 
-	valid, err := BIP322VerifyMessageSimple(taprootAddr, cmd.Signature, cmd.Message)
+	valid, err := wallet.VerifyMessage(taprootAddr, cmd.Signature, cmd.Message)
 	if err != nil {
 		return nil, &btcjson.RPCError{
 			Code:    btcjson.ErrRPCInvalidParameter,

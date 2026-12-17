@@ -61,14 +61,6 @@ func TestV115AccountRequests(t *testing.T) {
 		return &btcjson.RPCError{Code: btcjson.ErrRPCWallet, Message: msg}
 	}
 	notFound := walletErr("account name 'nosuch' not found")
-	duplicate := walletErr("account with the same name already exists")
-	emptyName := walletErr("accounts may not be named the empty string")
-	unlockNeeded := &btcjson.RPCError{
-		Code: btcjson.ErrRPCWalletUnlockNeeded,
-		Message: "Creating an account requires the wallet to be unlocked. " +
-			"Enter the wallet passphrase with walletpassphrase to unlock",
-	}
-
 	type request struct {
 		method  string
 		params  []interface{}
@@ -107,7 +99,6 @@ func TestV115AccountRequests(t *testing.T) {
 			{method: "getaddressesbyaccount", params: []interface{}{"nosuch"}, wantErr: notFound},
 			{method: "getaccountaddress", params: []interface{}{"nosuch"}, wantErr: notFound},
 			{method: "getnewaddress", params: []interface{}{"nosuch"}, wantErr: notFound},
-			{method: "getrawchangeaddress", params: []interface{}{"nosuch"}, wantErr: notFound},
 			{
 				method: "getaccount", params: []interface{}{secondAddr},
 				want: `"second"`,
@@ -140,47 +131,6 @@ func TestV115AccountRequests(t *testing.T) {
 		})
 	})
 
-	t.Run("rename", func(t *testing.T) {
-		run(t, []request{
-			{method: "renameaccount", params: []interface{}{"renamed", "*"}, wantErr: &ErrReservedAccountName},
-			{method: "renameaccount", params: []interface{}{"nosuch", "x"}, wantErr: notFound},
-			{method: "renameaccount", params: []interface{}{"second", "default"}, wantErr: duplicate},
-			{
-				method: "renameaccount", params: []interface{}{"second", waddrmgr.ImportedAddrAccountName},
-				wantErr: duplicate,
-			},
-			{method: "renameaccount", params: []interface{}{"second", ""}, wantErr: emptyName},
-			{method: "renameaccount", params: []interface{}{"renamed", "third"}, want: `null`},
-			{
-				method: "getbalance", params: []interface{}{"renamed"},
-				wantErr: walletErr("account name 'renamed' not found"),
-			},
-			{method: "listaccounts", want: `{"default":48440.57698065,"second":1.9999787,"third":0.9999845}`},
-		})
-	})
-
-	t.Run("create", func(t *testing.T) {
-		run(t, []request{
-			{method: "createnewaccount", params: []interface{}{"fourth"}, wantErr: unlockNeeded},
-			{method: "createnewaccount", params: []interface{}{"*"}, wantErr: &ErrReservedAccountName},
-		})
-		require.NoError(t, w.Unlock([]byte("t-pass"), time.Minute))
-		run(t, []request{
-			{method: "createnewaccount", params: []interface{}{"fourth"}, want: `null`},
-			{method: "createnewaccount", params: []interface{}{"fourth"}, wantErr: duplicate},
-			{
-				method: "createnewaccount", params: []interface{}{waddrmgr.ImportedAddrAccountName},
-				wantErr: walletErr("reserved account name"),
-			},
-			{method: "createnewaccount", params: []interface{}{""}, wantErr: emptyName},
-			{
-				method: "listaccounts",
-				want:   `{"default":48440.57698065,"fourth":0,"second":1.9999787,"third":0.9999845}`,
-			},
-			{method: "getaddressesbyaccount", params: []interface{}{"fourth"}, want: `[]`},
-		})
-		w.Lock()
-	})
 }
 
 // TestV115GetReceivedByAddress pins the totals getreceivedbyaddress returns on a copy of the v1.1.5 simnet wallet,
