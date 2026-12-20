@@ -116,11 +116,22 @@ the committed planes' digest, the noise lines, and B' and its peel, bit-identica
 to the GPU chain (the `pearl_mining` CPU B kernels, AVX-512 where available).
 Each result lands in a page-locked shared slot that carries every
 `JOB_B_TENSORS` upload (`mining_config.py`), sized for the largest mined layer.
-Between two steps, `job_prep.publish_live_job` copies a ready result into the
-layer's steady GPU buffers that the captured graphs read. A layer with no ready
-result prepares its B on the GPU instead. Layers without host planes
+The helper's worker thread uploads the slot off the serving path, on a stream of
+its own, into one device staging of the same size (reserved off the KV cache with
+the rest of the mining memory). Between two steps, `job_prep.publish_live_job`
+copies a staged result device to device into the layer's steady GPU buffers that
+the captured graphs read: on a B200 a 0.8 GiB B copies in about 0.3 ms from the
+staging, against about 15 ms from host memory ahead of a serving step. The
+staging holds one result, so layers are swapped one at a time. A layer with no
+ready result prepares its B on the GPU instead. Layers without host planes
 (`MINER_PIN_MINING_JOB`) prepare their B once at load and are not served by
 the helper.
+
+`MINER_HOST_PLANES_DIR` keeps the host planes CPU B reads in unnamed files in that
+directory (local disk, not tmpfs) instead of anonymous memory. The planes depend only on
+the weights, so they are written once at load. They stay in the page cache while memory
+is free and are read back from disk otherwise, so they do not take memory from a pinned
+host KV cache tier. If the directory cannot hold a plane, that plane stays in memory.
 
 ## Installation
 
@@ -263,6 +274,14 @@ publication, and an opened block's planes are regenerated on the CPU from the
 checkpoint rows at proof time. It is a benchmark mode, and the worker logs it: a
 pinned miner keeps mining a stale parent. Without it, job changes re-prepare
 B as described under [CPU B preparation](#cpu-b-preparation).
+
+`MINER_CPU_B_ONLY=true` follows job changes with the pinned mode's memory
+footprint: every mined layer publishes its first B at load and releases its GPU
+planes, but keeps its host planes, and CPU B prepares the B of every later job.
+Nothing can prepare B on the GPU in this mode, so a layer whose next B is not
+ready when its ancestor leaves the window stops mining until it arrives (the
+worker logs it once per layer). Use it where the resident GPU planes do not fit
+next to the KV cache.
 
 ### Worker sleep, wake-up and reload
 

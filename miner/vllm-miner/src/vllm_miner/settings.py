@@ -83,6 +83,14 @@ def set_miner_settings(settings: MinerSettings) -> None:
     _miner_settings = settings
 
 
+def load_time_cpu_b(settings: MinerSettings | None = None) -> bool:
+    """MINER_PIN_MINING_JOB or MINER_CPU_B_ONLY with mining on: each layer's B is prepared on
+    the CPU and published at load, and its GPU planes are freed."""
+    if settings is None:
+        settings = miner_settings()
+    return (settings.pin_mining_job or settings.cpu_b_only) and not settings.no_mining
+
+
 def pinned_regeneration() -> bool:
     """MINER_PIN_MINING_JOB with mining on: each layer's B is prepared once at load and its
     host planes give way to regeneration from the checkpoint."""

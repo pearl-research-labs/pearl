@@ -510,10 +510,11 @@ def _plane_source_mismatch(
 
 def evict_resident_planes(state: LayerState) -> None:
     """Free a layer's GPU codes/scales planes in place once its B is published; proofs
-    regenerate opened rows from ``plane_source``. Each storage shrinks to one element and the
+    read opened rows from the host planes or regenerate them from ``plane_source``. Each
+    storage shrinks to one element and the
     planes and their ``plane_aliases`` keep their shape with zero strides, so every view stays
     in bounds. The registry is re-keyed under its lock. Idempotent."""
-    if state.plane_source is None or state.weight_cpu is not None:
+    if state.plane_source is None and state.weight_cpu is None:
         raise RuntimeError(f"{state.layer_name} cannot regenerate its planes; not evicting them")
     with state.lock, _REGISTRY_LOCK:
         if not state.planes_resident:
@@ -543,6 +544,14 @@ def _interleaved_gate_up(bf16_weight: torch.Tensor, experts: int) -> torch.Tenso
 
     n, k = bf16_weight.shape
     return interleave_gate_up(bf16_weight.view(experts, n // experts, k)).view(n, k)
+
+
+def _host_plane(plane: torch.Tensor) -> torch.Tensor:
+    """The host copy of an encoded plane the CPU B helper and proofs read: in memory, or
+    (MINER_HOST_PLANES_DIR) mapped from a file on local disk."""
+    from .settings import miner_settings
+
+    return shared_copy(plane, directory=miner_settings().host_planes_dir)
 
 
 def create_layer_state(
@@ -602,8 +611,8 @@ def create_layer_state(
         layer_id=next(_NEXT_LAYER_ID),
         weight=weight,
         weight_scale=weight_scale,
-        weight_cpu=shared_copy(weight) if plane_source is None else None,
-        weight_scale_cpu=shared_copy(weight_scale) if plane_source is None else None,
+        weight_cpu=_host_plane(weight) if plane_source is None else None,
+        weight_scale_cpu=_host_plane(weight_scale) if plane_source is None else None,
         plane_source=plane_source,
         n=n,
         k=k,

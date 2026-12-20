@@ -1,6 +1,7 @@
 """Per-job B-side preparation: in place, synchronous, on the caller's stream."""
 
 import os
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
@@ -29,7 +30,7 @@ from .mining_config import (
     mining_configuration,
     threshold_bytes_for,
 )
-from .settings import miner_settings, pinned_regeneration
+from .settings import load_time_cpu_b, miner_settings
 from .state import (
     BProofContext,
     JobContext,
@@ -50,6 +51,9 @@ LOAD_TIME_JOB_TIMEOUT_S = 60.0
 _load_time_deadline: float | None = None
 # Retains a GPU-prepared B's subtree values off the serving thread (``_retain_resident_planes``).
 _retain_pool: ThreadPoolExecutor | None = None
+# Layers (ids) whose B ancestor expired with no CPU-prepared B to replace it (warned once).
+_awaiting_cpu_b: set[int] = set()
+
 # The job every mining layer was last brought to by :func:`publish_live_job`.
 _published_job: MiningJob | None = None
 # Whether any B'-serving layer's in-place rewrite ever failed part-way (``LayerState.
@@ -59,6 +63,43 @@ _corruption_seen = False
 
 def _as_bytes_tensor(payload: bytes) -> torch.Tensor:
     return torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+
+
+_KEY_ROWS, _KEY_BYTES = 256, 32
+_key_lock = threading.Lock()
+_key_rows: torch.Tensor | None = None
+_key_events: list[torch.cuda.Event | None] = [None] * _KEY_ROWS
+_key_next = 0
+
+
+def _enqueue_bytes(dst: torch.Tensor, payload: torch.Tensor) -> None:
+    """Enqueue a 32-byte key or threshold upload on the current stream without waiting.
+
+    A copy from pageable memory makes the caller wait until the stream has run everything
+    enqueued before it; on the serving thread that is the step still executing. Each
+    payload goes through its own row of a pinned ring instead. A row is reused only after
+    the copy out of it has run; a ring that wrapped onto a pending copy falls back to the
+    waiting copy.
+    """
+    global _key_rows, _key_next
+    if payload.numel() != _KEY_BYTES or not dst.is_cuda:
+        dst.copy_(payload)
+        return
+    with _key_lock:
+        if _key_rows is None:
+            _key_rows = torch.empty((_KEY_ROWS, _KEY_BYTES), dtype=torch.uint8).pin_memory()
+        row = _key_next
+        event = _key_events[row]
+        if event is not None and not event.query():
+            dst.copy_(payload)
+            return
+        _key_next = (row + 1) % _KEY_ROWS
+        source = _key_rows[row]
+        source.copy_(payload)
+        dst.copy_(source, non_blocking=True)
+        if event is None:
+            event = _key_events[row] = torch.cuda.Event()
+        event.record()
 
 
 def _prepare_b_on_gpu(
@@ -161,14 +202,14 @@ def _publish_cpu_prepared(
 def _upload(
     buffers: LayerBuffers, prepared: "CpuBContext", key_a: bytes, threshold: torch.Tensor
 ) -> None:
-    """Enqueue a CPU-prepared B's uploads (from its pinned slot) on the current stream."""
+    """Enqueue a CPU-prepared B's uploads on the current stream, without waiting for it."""
     for name in JOB_B_TENSORS:
         getattr(buffers, name).copy_(getattr(prepared, name), non_blocking=True)
-    buffers.key_a_dev.copy_(_as_bytes_tensor(key_a))
-    buffers.key_b_dev.copy_(_as_bytes_tensor(prepared.key_b))
-    buffers.seed_b_dev.copy_(_as_bytes_tensor(prepared.seed_b))
-    buffers.noise_key_b_dev.copy_(_as_bytes_tensor(noise_line_key(prepared.seed_b)))
-    buffers.threshold_dev.copy_(threshold)
+    _enqueue_bytes(buffers.key_a_dev, _as_bytes_tensor(key_a))
+    _enqueue_bytes(buffers.key_b_dev, _as_bytes_tensor(prepared.key_b))
+    _enqueue_bytes(buffers.seed_b_dev, _as_bytes_tensor(prepared.seed_b))
+    _enqueue_bytes(buffers.noise_key_b_dev, _as_bytes_tensor(noise_line_key(prepared.seed_b)))
+    _enqueue_bytes(buffers.threshold_dev, threshold)
 
 
 def _publish_prepared(
@@ -205,18 +246,36 @@ def prepare_layer(state: LayerState, job: MiningJob) -> JobContext | None:
         state, job, None if current is None else current.b_proof.ancestor_header
     )
     if ready is not None:
+        _awaiting_cpu_b.discard(state.layer_id)
         return _publish_cpu_prepared(state, job, ready, threshold)
 
     if current is not None and job.keeps_ancestor(current.b_proof.ancestor_header):
         key_a, _ = commitment_keys_for(job, current.b_proof.ancestor_header)
         if current.key_a != key_a:
-            buffers.key_a_dev.copy_(_as_bytes_tensor(key_a))
-        buffers.threshold_dev.copy_(threshold)
+            _enqueue_bytes(buffers.key_a_dev, _as_bytes_tensor(key_a))
+        # Also restores a threshold zeroed while the ancestor was expired (a reorg back).
+        _enqueue_bytes(buffers.threshold_dev, threshold)
+        _awaiting_cpu_b.discard(state.layer_id)
         ctx = replace(current, job=job, key_a=key_a, target=job.target)
         if not _publish(state, ctx):
             return None
         _LOGGER.debug(f"{state.layer_name}: reused B (target={job.target})")
         return ctx
+
+    if not state.planes_resident and state.has_host_planes:
+        # MINER_CPU_B_ONLY: only CPU B can prepare this layer's next B, and it is not ready.
+        # The layer does not mine (its published B' keeps serving) until it is. Captured
+        # launches keep running on the expired keys, so their threshold is zeroed: no hash
+        # is below it, and a stale hit cannot take the device's first-winner slot from a
+        # valid layer. Publishing the next B uploads the job's threshold again.
+        if state.layer_id not in _awaiting_cpu_b:
+            _awaiting_cpu_b.add(state.layer_id)
+            _enqueue_bytes(buffers.threshold_dev, torch.zeros(_KEY_BYTES, dtype=torch.uint8))
+            _LOGGER.warning(
+                f"{state.layer_name}: B ancestor expired before CPU B prepared the next B; "
+                "not mining until it is ready"
+            )
+        return None
 
     key_a, key_b = commitment_keys_for(job)
     config = mining_configuration(state.k, state.n, state.experts, device=device)
@@ -305,15 +364,15 @@ def _first_job() -> MiningJob | None:
 
 
 def load_time_job() -> MiningJob | None:
-    """The pinned job (``MINER_PIN_MINING_JOB``) for load-time publication, or None when not
-    pinned or no job arrived."""
-    return _first_job() if pinned_regeneration() else None
+    """The first job (``MINER_PIN_MINING_JOB``, ``MINER_CPU_B_ONLY``) for load-time
+    publication, or None when B is not published at load or no job arrived."""
+    return _first_job() if load_time_cpu_b() else None
 
 
 def publish_at_load(state: LayerState, job: MiningJob) -> JobContext | None:
-    """``MINER_PIN_MINING_JOB``: synchronously prepare and publish ``state``'s
-    B on the CPU at load, then evict GPU planes if a plane source can
-    regenerate them."""
+    """``MINER_PIN_MINING_JOB`` or ``MINER_CPU_B_ONLY``: synchronously prepare and publish
+    ``state``'s B on the CPU at load, then evict the GPU planes (regenerable, or the CPU B
+    service keeps preparing from the host planes)."""
     if not state.mineable or state.buffers is None:
         return None
     torch.cuda.set_device(state.weight.device)
@@ -328,7 +387,7 @@ def publish_at_load(state: LayerState, job: MiningJob) -> JobContext | None:
     # The pinned slot is reused by the next layer.
     torch.cuda.current_stream(state.weight.device).synchronize()
     ctx = _publish_prepared(state, job, prepared, key_a)
-    if ctx is not None and not state.has_host_planes:
+    if ctx is not None and (not state.has_host_planes or miner_settings().cpu_b_only):
         evict_resident_planes(state)
     return ctx
 
@@ -348,7 +407,10 @@ def current_context(state: LayerState, job: MiningJob | None) -> JobContext | No
         return None
     with state.lock:
         ctx = state.job_ctx
-    if ctx is not None and ctx.job == job and not cpu_prepared_waiting(state):
+    # A layer waiting for CPU B has a zeroed threshold: returning to its published job
+    # goes through prepare_layer, which uploads the threshold again.
+    waiting = cpu_prepared_waiting(state) or state.layer_id in _awaiting_cpu_b
+    if ctx is not None and ctx.job == job and not waiting:
         return ctx
     return prepare_layer(state, job)
 
@@ -447,8 +509,9 @@ def unpublish_contexts() -> None:
     discard_cpu_prepared()
 
 
-def prepare_mining(job: MiningJob | None) -> bool:
-    """Compile configured variants and prepare B for ``job`` on the worker thread."""
+def prepare_mining(job: MiningJob | None, *, keep_published: bool = False) -> bool:
+    """Compile configured variants and prepare B for ``job`` on the worker thread.
+    ``keep_published`` leaves a layer that has a published B on it, whatever its job."""
     from .pipeline import warmup_layer_variants
 
     if miner_settings().no_mining:
@@ -472,7 +535,8 @@ def prepare_mining(job: MiningJob | None) -> bool:
                     state.disable_mining("configured pipeline warmup could not become ready")
                     ready = False
                     continue
-                if job is not None and current_context(state, job) is None:
+                kept = keep_published and state.job_ctx is not None
+                if job is not None and not kept and current_context(state, job) is None:
                     ready = False
                     continue
                 attempt.mark_success()

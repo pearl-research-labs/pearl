@@ -24,7 +24,7 @@ from .capture import (
     open_mining_admission,
 )
 from .plugin import wrap_callable_once
-from .settings import miner_settings, set_miner_settings
+from .settings import load_time_cpu_b, miner_settings, set_miner_settings
 
 _LOGGER = get_logger("vllm.pearl_miner")
 
@@ -266,7 +266,7 @@ def _prepare_pinned_profile() -> bool:
     """Warm genuine mined launches while the outer capture gate is still open."""
     from vllm import envs
 
-    if not miner_settings().pin_mining_job or not envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
+    if not load_time_cpu_b(miner_settings()) or not envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
         return False
     ready = False
     if graph_replay.enabled():
@@ -281,7 +281,10 @@ def _prepare_pinned_profile() -> bool:
                 states = [state for state in all_states() if state.mineable]
                 job = current_job() if admitted and states else None
                 if job is not None and all(state.job_ctx is not None for state in states):
-                    ready = prepare_mining(job) and _mining_recordable()
+                    # MINER_CPU_B_ONLY follows the live job, whose B may not be prepared yet.
+                    # A mined launch takes the same memory under any job.
+                    keep = miner_settings().cpu_b_only
+                    ready = prepare_mining(job, keep_published=keep) and _mining_recordable()
                     if ready:
                         reserve_hit_signals()
                         graph_replay.prime_moe_launches(
@@ -338,11 +341,10 @@ def _make_memory_profile_wrapper(
 
 
 def _finish_pinned_startup() -> None:
-    """MINER_PIN_MINING_JOB: every mineable layer published its B at load and its GPU planes
-    were evicted, so vLLM sizes the KV cache from the planes-free footprint once the load-time
-    CPU B buffers are freed."""
-    settings = miner_settings()
-    if not settings.pin_mining_job or settings.no_mining:
+    """MINER_PIN_MINING_JOB or MINER_CPU_B_ONLY: every mineable layer published its B at
+    load and its GPU planes were evicted, so vLLM sizes the KV cache from the planes-free
+    footprint once the load-time CPU B buffers are freed."""
+    if not load_time_cpu_b(miner_settings()):
         return
     from .cpu_b import finish_load_time_preparation
     from .pipeline import warm_unmined_gemm
@@ -373,8 +375,8 @@ def _finish_pinned_startup() -> None:
     if unpublished:
         # Their planes stay resident and their delegates serve: only the KV cache shrinks.
         _LOGGER.warning(
-            f"MINER_PIN_MINING_JOB: B was not published at load for {len(unpublished)} "
-            f"layer(s) (first: {unpublished[0]}); no mining job arrived in time?"
+            f"B was not published at load for {len(unpublished)} layer(s) "
+            f"(first: {unpublished[0]}); no mining job arrived in time?"
         )
 
 

@@ -7,6 +7,7 @@ Intentionally no hardware skip guards: this suite runs only on the B200 job.
 import hashlib
 import json
 import threading
+import time
 from concurrent.futures import Future
 from pathlib import Path
 
@@ -672,6 +673,49 @@ def test_cpu_b_helper_slot_carries_every_upload(layer_state):
         assert prepared.retained is None and prepared.b_proof.retained is None
     finally:
         preparer.close()
+
+
+def test_cpu_b_service_publishes_a_staged_b_equal_to_the_helpers(layer_state):
+    """The service uploads the helper's result into its device staging off the serving
+    path; the layer's preparation then copies it into the steady buffers device to device,
+    bit for bit the in-process preparation, without the GPU chain."""
+    from types import SimpleNamespace
+
+    from vllm_miner import job_prep
+    from vllm_miner.b_prepare_cpu import prepare_b_cpu
+    from vllm_miner.cpu_b import CpuBService
+    from vllm_miner.mining_config import JOB_B_TENSORS
+
+    job = mining_job()
+    expected, _ = prepare_b_cpu(
+        layer_state.weight_cpu,
+        layer_state.weight_scale_cpu,
+        job,
+        device=layer_state.committed_device,
+    )
+    manager = SimpleNamespace(
+        get_mining_job=lambda: job, register_mining_job_changed_callback=lambda callback: None
+    )
+    service = CpuBService([layer_state], manager, threads=4)
+    try:
+        deadline = time.monotonic() + 120
+        while not service.waiting(layer_state):
+            assert time.monotonic() < deadline, "the service never offered the layer's B"
+            time.sleep(0.01)
+        taken = service.take(layer_state, job, None)
+        assert taken is not None
+        assert all(getattr(taken.prepared, name).is_cuda for name in JOB_B_TENSORS)
+        threshold = torch.zeros(32, dtype=torch.uint8)
+        ctx = job_prep._publish_cpu_prepared(layer_state, job, taken, threshold)
+        assert ctx is not None and layer_state.job_ctx is ctx
+        assert ctx.seed_b == expected.seed_b
+        for name in JOB_B_TENSORS:
+            got, want = getattr(layer_state.buffers, name), getattr(expected, name).contiguous()
+            assert torch.equal(got.cpu().view(torch.uint8), want.view(torch.uint8)), name
+        # Published: the staging is free again and nothing is on offer.
+        assert service._staged is None and not service.any_waiting()
+    finally:
+        service.close()
 
 
 def test_load_time_cpu_b_publishes_the_protocol_b_and_a_regenerated_win_verifies(
