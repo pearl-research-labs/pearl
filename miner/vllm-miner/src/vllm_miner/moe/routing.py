@@ -1,12 +1,10 @@
 """MoE routing for the grouped mining launch: the canonical routing table
-(``Rflat``, ``O``) built and committed on the device.
+(``Rflat``, ``O``) built and committed on the device, never synchronizing with the host.
 
-The activation is committed, seeded and noised once at its token addresses,
-exactly like a dense layer; only then are the noised rows gathered into
-expert order for ``grouped_mixed_gemm``. The routing table itself enters the
-A-side seed through its two keyed roots ``HR`` / ``HO``
-(``miner_base.protocol.noise_seed_a``), so it is fixed before any A-side
-noise is learned. Nothing here synchronizes with the host.
+The activation is committed, seeded and noised once at its token addresses, like a dense
+layer; only then are the noised rows gathered into expert order for ``grouped_mixed_gemm``.
+The routing table enters the A-side seed through its keyed roots ``HR`` / ``HO``
+(``miner_base.protocol.noise_seed_a``), so it is fixed before any A-side noise is learned.
 """
 
 from dataclasses import dataclass
@@ -21,15 +19,11 @@ from .route_table import COUNT_ROUTING_MAX_EXPERTS, count_routing
 class MoeRouting:
     """One launch's canonical routing, on the layer's device.
 
-    ``tokens`` is ``Rflat``: for each expert in order, the tokens it received
-    in ascending token order (``(cum_m,)`` int32), which is also the row
-    permutation of the grouped GEMM. ``m_indptr`` (``(experts + 1,)`` int32)
-    is the exclusive prefix of the per-expert counts -- ``m_indptr[1:]`` is
-    the cumulative end offsets ``O`` -- and ``m_valid`` (``(experts,)`` int32)
-    the counts themselves, the grouped GEMM's caller-owned row-count
-    operand. Dropped routes (marker ids, see :func:`route_tokens`) are the
-    rows past ``m_indptr[-1]``.
-    ``commitments`` is ``HR || HO`` under ``keyA``.
+    ``tokens`` is ``Rflat``: for each expert in order, the tokens it received in ascending
+    token order (``(cum_m,)`` int32), also the grouped GEMM's row permutation.
+    ``m_indptr`` (``(experts + 1,)`` int32) is the exclusive prefix of the per-expert counts
+    ``m_valid`` (``m_indptr[1:]`` is the end offsets ``O``). Dropped routes are the rows past
+    ``m_indptr[-1]``. ``commitments`` is ``HR || HO`` under ``keyA``.
     """
 
     experts: int
@@ -141,21 +135,17 @@ def route_tokens(
     *,
     chunk_size: int = COMMITMENT_CHUNK_SIZE,
 ) -> MoeRouting:
-    """Canonicalize the router's ``(m_tokens, top_k)`` expert ids and commit them
-    at ``chunk_size``-byte leaves (the launch's A-tree leaf).
+    """Canonicalize the router's ``(m_tokens, top_k)`` expert ids and commit them at
+    ``chunk_size``-byte leaves (the launch's A-tree leaf).
 
-    A stable sort of the token-major flat ids groups rows by expert and keeps
-    each expert's tokens ascending: the canonical routing-table order, and
-    the row order ``grouped_mixed_gemm`` publishes lottery tiles in. Id
-    ``experts`` is the dropped-route marker (under expert parallelism, another
-    rank's expert): its slots group last, past ``m_indptr[-1]``, and ``HR``
-    commits only the routed prefix ``tokens[:m_indptr[-1]]``.
+    A stable sort of the token-major flat ids groups rows by expert and keeps each expert's
+    tokens ascending: the canonical order, which ``grouped_mixed_gemm`` publishes lottery
+    tiles in. Id ``experts`` is the dropped-route marker (another rank's expert): its slots
+    group last and ``HR`` commits only the routed prefix ``tokens[:m_indptr[-1]]``.
 
-    This function never reads the device: the ids were produced on this
-    stream moments ago, and a host read would stall the forward. The caller
-    validated ``topk_ids`` on the host (``linear_op.try_mine_moe``). The device
-    clamps ids into ``[0, experts]``, so a malformed table misroutes or drops
-    those rows but cannot fault.
+    Never reads the device (a host read would stall the forward); the caller validated
+    ``topk_ids`` on the host. Ids are clamped into ``[0, experts]`` on the device, so a
+    malformed table misroutes or drops rows but cannot fault.
     """
     validate_moe_dims(experts, topk_ids.shape[1])
     commitments = torch.empty(64, dtype=torch.uint8, device=topk_ids.device)

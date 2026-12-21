@@ -113,7 +113,7 @@ def test_lps_reserve_shares_a_workspace_per_shape_and_adds_the_down_launch(monke
     import torch
     from pearl_gemm import default_noisy_quant_config
     from vllm_miner.mining import graphs
-    from vllm_miner.moe import decode_pad, decode_pad_down, pad_plane
+    from vllm_miner.moe import decode_pad, pad_plane
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (10, 0))
     monkeypatch.setattr(memory, "launch_bytes", lambda *_args: 0)
@@ -124,12 +124,12 @@ def test_lps_reserve_shares_a_workspace_per_shape_and_adds_the_down_launch(monke
         decode_pad, "supported", lambda state: bool(state.experts) and state.top_k == 8
     )
     monkeypatch.setattr(graphs, "enabled", lambda: True)
-    monkeypatch.setattr(decode_pad_down, "_DOWNS", {})
+    monkeypatch.setattr(decode_pad, "_DOWNS", {})
     up = _lps_state("model.layers.3.mlp.experts", 32 * 4096, 6144, 1)
     other = _lps_state("model.layers.4.mlp.experts", 32 * 4096, 6144, 2)
     down = _lps_state("model.layers.3.mlp.experts.w2", 32 * 6144, 2048, 3)
-    decode_pad_down.link(up, down)
-    decode_pad_down.link(other, _lps_state("model.layers.4.mlp.experts.w2", 32 * 6144, 2048, 4))
+    decode_pad.link(up, down)
+    decode_pad.link(other, _lps_state("model.layers.4.mlp.experts.w2", 32 * 6144, 2048, 4))
     one = decode_pad.pad_reserve_bytes([up])
     t = decode_pad.PAD_ROWS
     up_bytes = pad_plane.PadWorkspace.nbytes(
@@ -172,14 +172,14 @@ def test_graph_reserve_charges_only_mining_buckets_missing_from_profile(monkeypa
     kind, the launch and tail at the largest bucket the profile run did not
     observe: a partially sampled profile cannot remove unobserved memory."""
     from vllm_miner.mining import graphs
-    from vllm_miner.moe import decode_pad, decode_pad_down
+    from vllm_miner.moe import decode_pad
 
     moe = _graph_state("model.layers.3.mlp.experts", 32, layer_id=2)
     dense = _graph_state("model.layers.3.self_attn.o_proj", 0, layer_id=1)
     graphs.reset()
     monkeypatch.setattr(graphs, "_captures_graphs", True)
     monkeypatch.setattr(graphs, "miner_settings", lambda: SimpleNamespace(no_mining=False))
-    monkeypatch.setattr(decode_pad_down, "linked_down", lambda up: object() if up is moe else None)
+    monkeypatch.setattr(decode_pad, "linked_down", lambda up: object() if up is moe else None)
     monkeypatch.setattr(memory, "all_states", lambda: [moe, dense])
     monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     monkeypatch.setattr(memory, "max_mineable_k", lambda: 8)

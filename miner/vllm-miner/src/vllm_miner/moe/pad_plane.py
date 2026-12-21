@@ -1,16 +1,15 @@
-"""Zero-plus-nonce pad planes for decode MoE decode pad launches (:mod:`.decode_pad`).
+"""Zero-plus-nonce pad planes for the decode pad launches (:mod:`.decode_pad`).
 
 A pad plane is ``T`` zero rows with an 8-byte nonce in the last row's last 64
 elements, one byte per 8-element group (code 127, scale ``bf16(b / 127)``).
 Nothing in it depends on serving data, so its A commitment is computed on the
-host: the planes are constants plus the nonce tail, their roots at the
-1024-byte leaf are keyed BLAKE3 over a prefix hashed once per ``keyA``,
-``HR || HO`` of the constant pad routing are per-header constants, and the
-commit stats are zero but for the nonce block's. A worker thread commits each
-layer's 256-byte record :data:`RING` steps ahead; the replay seam copies the
-next step's records to the device (:func:`stage_replay`), where
-``noisy_quant``'s pad-plane launch scatters a record into place and prepares
-the launch.
+host: the plane roots at the 1024-byte leaf are keyed BLAKE3 over a prefix
+hashed once per ``keyA``, ``HR || HO`` of the constant pad routing are
+per-header constants, and the commit stats are zero but for the nonce block's.
+A worker thread commits each layer's 256-byte record :data:`RING` steps ahead;
+before a replay the next step's records are copied to the device
+(:func:`stage_replay`), where ``noisy_quant``'s pad-plane launch scatters a
+record into place.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ import threading
 import time
 from collections.abc import Collection
 from dataclasses import dataclass, replace
+from math import prod
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -29,7 +29,7 @@ import torch
 from blake3 import blake3
 from miner_utils import get_logger
 
-from ..layer_state import LayerBuffers, LayerState
+from ..layer_state import LayerBuffers, LayerState, device_config_name, tuned
 from ..mining.gate import cuda_device_index
 from .routing import MoeRouting
 
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 PAD_LEAF = 1024
 # Pad rows per local expert (``T``): more than 128, so the decode pad launch runs the
-# 2-CTA tile. Every decode pad expert block is this many rows (``decode_pad.const_blocks``).
+# 2-CTA tile. Every decode pad expert block is this many rows.
 PAD_ROWS = 256
 _NONCE_SIZE = 8
 # One nonce byte per 8-element prequant group: the nonce tail spans the last
@@ -53,10 +53,11 @@ _NONCE_CODE = 127
 _ZERO_SCALE_BITS = 0x0A01
 # Record bytes per staged layer: a_keys | HR || HO | codes tail | scales tail
 # | stats pair | pad.
-_REC = 256
+RECORD_BYTES = 256
 # Staged layers per device; every captured graph's records live at fixed
 # addresses, so the staging is allocated once at this capacity.
 MAX_SLOTS = 256
+STAGING_BYTES = MAX_SLOTS * RECORD_BYTES
 # Number of future steps the background worker pre-commits ahead of replay.
 RING = 16
 # Below this ring depth, stage() wakes the worker immediately even before
@@ -230,11 +231,6 @@ def pad_routing_commitments(t: int, experts: int, key_a: bytes) -> bytes:
     return hr + ho
 
 
-def pad_config(ctx):
-    """The layer's mining configuration at the pad plane's 1024-byte A leaf."""
-    return replace(ctx.config, a_chunk_size=PAD_LEAF)
-
-
 def commit_record(
     hasher: PlaneHasher,
     nonce: bytes,
@@ -251,7 +247,7 @@ def commit_record(
     hash_a = operand_digest(list(hasher.roots(codes_tail, scales_tail)), hasher.key_a)
     keys = a_keys(hash_a, seed_b, hasher.key_a, p_a, hrho)
     record = keys.to_bytes() + hrho + codes_tail + scales_tail + stats
-    return record + bytes(_REC - len(record))
+    return record + bytes(RECORD_BYTES - len(record))
 
 
 # CTAs a pad launch's ``noisy_quant`` spreads over: it runs beside the
@@ -263,8 +259,6 @@ def _noisy_quant_config(device: torch.device, t: int, k: int) -> NoisyQuantConfi
     """The pad launch's ``noisy_quant`` config at the ``(t, k)`` pad plane: the device's
     tuned config re-split to at most ``_PAD_NOISY_CTAS`` CTAs where a k split allows it."""
     from pearl_gemm import default_noisy_quant_config, validate_noisy_quant_config
-
-    from ..layer_state import device_config_name, tuned
 
     config = replace(
         default_noisy_quant_config(), **tuned(device_config_name(device), "noisy_quant", m=t, k=k)
@@ -345,6 +339,18 @@ def _pad_routing(experts: int, t: int, device: torch.device) -> MoeRouting:
     )
 
 
+def _launch_flag_words(experts: int) -> int:
+    """int32 words of the decode pad launch's in-GEMM peel / routing flags."""
+    from pearl_gemm.grouped_mixed_gemm import ROUTE_FLAG_WORDS, peel_flag_words
+
+    return max(ROUTE_FLAG_WORDS, peel_flag_words(experts))
+
+
+def _stats_numel(t: int, k: int) -> int:
+    """fp32 commit stats of a ``(t, k)`` plane: a (sumsq, absmax) pair per 512 elements."""
+    return 2 * (t * k // _STATS_BLOCK_ELEMS)
+
+
 @dataclass(frozen=True)
 class PadWorkspace:
     """One device's pad operands, shared by the layers of a decode graph (they
@@ -382,18 +388,15 @@ class PadWorkspace:
         row_words: int | None = None,
     ) -> int:
         """Device bytes held by ``allocate`` for this shape and packed row layout."""
-        from math import prod
-
         from pearl_gemm import R, noisy_quant_workspace_shapes
-        from pearl_gemm.grouped_mixed_gemm import ROUTE_FLAG_WORDS, peel_flag_words
 
         # A' codes or packed dispatch rows, the 2R bf16 peel, alpha and the fp32 row scale.
         source_row_bytes = k if row_words is None else 4 * row_words
         a = (rows + t) * (source_row_bytes + 4 * R + 2 + 4)
-        planes = t * k + t * (k // _GROUP) * 2 + 4 * (2 * t * k // _STATS_BLOCK_ELEMS)
+        planes = t * k + t * (k // _GROUP) * 2 + 4 * _stats_numel(t, k)
         # Beta, E1, a_keys, the launch flags and the two k-slice workspaces.
         partials, counters = noisy_quant_workspace_shapes(t, k, _noisy_quant_config(device, t, k))
-        scratch = t * (2 + R) + 96 + 4 * max(ROUTE_FLAG_WORDS, peel_flag_words(experts))
+        scratch = t * (2 + R) + 96 + 4 * _launch_flag_words(experts)
         scratch += 4 * (prod(partials) + prod(counters))
         # The pad routing: its (t * experts,) int32 tokens, prefix, counts and
         # commitments.
@@ -405,7 +408,6 @@ class PadWorkspace:
         state: LayerState, rows: int, t: int, row_words: int | None = None
     ) -> PadWorkspace:
         from pearl_gemm import R, noisy_quant_workspace_shapes, pre_quant_output_shapes
-        from pearl_gemm.grouped_mixed_gemm import ROUTE_FLAG_WORDS, peel_flag_words
 
         device, k, experts = state.weight.device, state.k, state.experts
         codes_shape, scales_shape = pre_quant_output_shapes(t, k)
@@ -418,9 +420,7 @@ class PadWorkspace:
             source=PaddedSource.allocate(rows, t, k, device, row_words),
             codes=codes,
             scales=scales,
-            stats=torch.zeros(
-                2 * (t * k // _STATS_BLOCK_ELEMS), dtype=torch.float32, device=device
-            ),
+            stats=torch.zeros(_stats_numel(t, k), dtype=torch.float32, device=device),
             a_keys=torch.zeros(96, dtype=torch.uint8, device=device),
             beta=torch.empty(t, dtype=torch.bfloat16, device=device),
             e1=torch.empty(t, R, dtype=torch.float8_e4m3fn, device=device),
@@ -428,11 +428,7 @@ class PadWorkspace:
             counters=torch.zeros(counter_shape, dtype=torch.int32, device=device),
             routing=_pad_routing(experts, t, device),
             noisy_quant_config=noisy_config,
-            launch_flags=torch.zeros(
-                max(ROUTE_FLAG_WORDS, peel_flag_words(experts)),
-                dtype=torch.int32,
-                device=device,
-            ),
+            launch_flags=torch.zeros(_launch_flag_words(experts), dtype=torch.int32, device=device),
             row_scale=torch.empty(rows + t, dtype=torch.float32, device=device),
         )
 
@@ -499,9 +495,9 @@ class PadRecordStager:
     def __init__(self, device: torch.device, t: int, k: int) -> None:
         self.device, self.t, self.k = device, t, k
         with torch.inference_mode(False):
-            self.staging = torch.zeros(MAX_SLOTS, _REC, dtype=torch.uint8, device=device)
+            self.staging = torch.zeros(MAX_SLOTS, RECORD_BYTES, dtype=torch.uint8, device=device)
         self._host = [
-            torch.zeros(MAX_SLOTS, _REC, dtype=torch.uint8, pin_memory=True)
+            torch.zeros(MAX_SLOTS, RECORD_BYTES, dtype=torch.uint8, pin_memory=True)
             for _ in range(_HOST_RING)
         ]
         self._host_np = [buf.numpy() for buf in self._host]
@@ -545,14 +541,15 @@ class PadRecordStager:
 
     def _record(self, hasher: PlaneHasher, consts: dict, index: int, ctx, step: int, stats):
         if ctx is None:
-            return bytes(_REC)
+            return bytes(RECORD_BYTES)
         hasher.rekey(ctx.key_a)
         cached = consts.get(index)
         if cached is None or cached[0] is not ctx:
             state = self._states[index]
             cached = consts[index] = (
                 ctx,
-                pad_config(ctx).p_a(self.t),
+                # p_A of the layer's mining configuration at the pad plane's A leaf.
+                replace(ctx.config, a_chunk_size=PAD_LEAF).p_a(self.t),
                 pad_routing_commitments(self.t, state.experts, ctx.key_a),
             )
         return commit_record(
@@ -569,7 +566,7 @@ class PadRecordStager:
     def _records(self, ctxs: list, step: int) -> np.ndarray:
         """Every slot's record of ``step`` on the worker (yielding the GIL)."""
         pairs = self._stats(range(len(ctxs)), step)
-        out = np.zeros((len(ctxs), _REC), dtype=np.uint8)
+        out = np.zeros((len(ctxs), RECORD_BYTES), dtype=np.uint8)
         for index, ctx in enumerate(ctxs):
             record = self._record(
                 self._worker_hasher, self._worker_consts, index, ctx, step, pairs[index].tobytes()
@@ -664,7 +661,10 @@ class PadRecordStager:
             else:
                 # The worker is behind: commit this step here, and keep what it has
                 # in flight for the steps after it.
-                records, changed = np.zeros((count, _REC), dtype=np.uint8), list(range(count))
+                records, changed = (
+                    np.zeros((count, RECORD_BYTES), dtype=np.uint8),
+                    list(range(count)),
+                )
                 stale = False
             self._staged_step = step
             if stale:

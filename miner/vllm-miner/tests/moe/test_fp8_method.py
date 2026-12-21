@@ -1,5 +1,5 @@
 """``PearlFp8MoEMethod``'s unmined serve on GPU: the B' serve of real gate/up and B2' states
-against the opened weights' MoE, and ``decode_pad_down.quantize_down_rows`` (the serve's B2' operands, by
+against the opened weights' MoE, and ``decode_pad.quantize_down_rows`` (the serve's B2' operands, by
 row and in prefill-sized peel blocks, from bf16 or FP8 group-scaled rows)."""
 
 import pytest
@@ -23,7 +23,7 @@ gpu = pytest.mark.skipif(not sm100(), reason="the B2' down serve is SM100-only")
 def served_layer():
     """A fused-SwiGLU layer's gate/up and B2' states on GPU, B' published for a job, as
     ``PearlFp8MoEMethod`` installs them; and the opened checkpoint-order weights."""
-    from vllm_miner.moe import decode_pad_down
+    from vllm_miner.moe import decode_pad
 
     up, down = make_moe_layer(
         MOE_PREFIX,
@@ -36,7 +36,7 @@ def served_layer():
     )
     yield (up, down, *open_moe_weights(up, down, swiglu=True))
     drop_moe_layer(up, down)
-    decode_pad_down.reset()
+    decode_pad.reset()
 
 
 def _unmined_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -173,7 +173,7 @@ def test_the_served_bf16_is_the_delegate_weight(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# decode_pad_down.quantize_down_rows: the serve's B2' operands
+# decode_pad.quantize_down_rows: the serve's B2' operands
 # --------------------------------------------------------------------------- #
 
 _R = 32  # down rows' ``R``
@@ -199,7 +199,7 @@ class TestQuantizeDownRows:
         """Codes and ``alpha`` are the per-row kernel's bytes; the peel is the
         same exact e4m3 products summed in another fp32 order (within one bf16
         ulp); rows at or past the routed count are not written."""
-        from vllm_miner.moe.decode_pad_down import quantize_down_rows
+        from vllm_miner.moe.decode_pad import quantize_down_rows
 
         torch.manual_seed(slots + routed)
         f2 = (torch.randn(_R, _I, device="cuda") * 8).to(torch.float8_e4m3fn)
@@ -227,7 +227,7 @@ class TestQuantizeDownRows:
         """FP8 SwiGLU codes with 1x128 FP32 group scales (``x_scale``) give the
         bytes their dequantized bf16 rows give: codes, peel and ``alpha``, rows
         past the routed count unwritten."""
-        from vllm_miner.moe.decode_pad_down import quantize_down_rows
+        from vllm_miner.moe.decode_pad import quantize_down_rows
 
         torch.manual_seed(slots + routed)
         f2 = (torch.randn(_R, _I, device="cuda") * 8).to(torch.float8_e4m3fn)
@@ -244,7 +244,7 @@ class TestQuantizeDownRows:
             assert torch.equal(out[routed:].view(torch.uint8), fresh[routed:].view(torch.uint8))
 
     def test_misshaped_group_scales_are_refused(self):
-        from vllm_miner.moe.decode_pad_down import quantize_down_rows
+        from vllm_miner.moe.decode_pad import quantize_down_rows
 
         codes = torch.zeros(64, _I, device="cuda").to(torch.float8_e4m3fn)
         f2 = torch.zeros(_R, _I, device="cuda").to(torch.float8_e4m3fn)
@@ -260,14 +260,14 @@ class TestQuantizeDownRows:
     )
     def test_cute_and_triton_down_rows_share_codes_and_scale_at_every_bf16_amax(self):
         """The captured launch's CuTe down rows (early start and folded weights, as
-        ``decode_pad_down`` launches them) and the serve's Triton rows give the same codes for a row
+        ``decode_pad`` launches them) and the serve's Triton rows give the same codes for a row
         of every non-negative finite bf16 amax, and the CuTe row scale (scale times a unit
         weight) is vLLM's dynamic per-token scale (``silu(88) * u`` is ``88 u`` in fp32: the
         row's amax spans the bf16 grid through ``u``)."""
         pytest.importorskip("vllm._custom_ops")
         from pearl_gemm.down_rows import DownRowsEarly, DownRowsFoldWeight, down_rows
         from vllm import _custom_ops as vllm_ops
-        from vllm_miner.moe.decode_pad_down import quantize_down_rows
+        from vllm_miner.moe.decode_pad import quantize_down_rows
 
         u = (
             torch.arange(1 << 15, dtype=torch.int32, device="cuda")

@@ -14,6 +14,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ..act_quant import quantize_per_token
 from ..mining.gate import cuda_device_index
 
 _ALIGN = 16
@@ -216,7 +217,7 @@ def dispatch_unmined(
     x_scale)`` over the EP group.
 
     Under vLLM's all-gather all-to-all and at most :data:`MAX_TOKENS` tokens per rank, one
-    all-gather of packed rows: into ``into(tokens, words)`` when it names rows (an decode pad launch's
+    all-gather of packed rows: into ``into(tokens, words)`` when it names rows (a decode pad launch's
     source), the four operands then strided views of them (ids int32); otherwise unpacked.
     Past those limits, the grouped dispatch of the same operands."""
     from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager
@@ -238,8 +239,6 @@ def dispatch_unmined(
         else:
             codes, scale, weights, ids = unpack_rows(rows, hidden, top_k, weights.dtype, ids.dtype)
         return codes, weights, ids, scale
-    from ..act_quant import quantize_per_token
-
     a_prime, x_scale = quantize_per_token(x.contiguous())
     codes, weights, ids, (scale,) = ep.dispatch(
         a_prime.view(torch.uint8),

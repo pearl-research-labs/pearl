@@ -544,17 +544,17 @@ def test_failed_live_publication_of_a_published_weight_layer_fails_closed(
 def test_live_publication_brings_the_lps_layers_to_the_job(preps, live_job, monkeypatch):
     """An decode pad layer pair (gate/up linked to its down state) serves its decode
     forwards from B': both are published, and a failure fails closed."""
-    from vllm_miner.moe import decode_pad, decode_pad_down
+    from vllm_miner.moe import decode_pad
 
     monkeypatch.setattr(decode_pad, "supported", lambda state: state.experts > 0)
-    monkeypatch.setattr(decode_pad_down, "_DOWNS", {})
+    monkeypatch.setattr(decode_pad, "_DOWNS", {})
     up, down = _layer_state(), _layer_state()
-    down.layer_name += decode_pad_down.DOWN_SUFFIX
+    down.layer_name += decode_pad.DOWN_SUFFIX
     for state in (up, down):
         state.experts, state.top_k = 8, 8
         register_state(state)
     try:
-        decode_pad_down.link(up, down)
+        decode_pad.link(up, down)
         prepare.publish_live_job()
         assert {id(state) for state, _ in preps} == {id(up), id(down)}
 

@@ -169,7 +169,6 @@ def test_teardown_resets_only_the_loaded_launch_modules(monkeypatch):
         module = ModuleType(f"vllm_miner.moe.{name}")
         module.reset = lambda name=name: resets.append(name)
         monkeypatch.setitem(sys.modules, f"vllm_miner.moe.{name}", module)
-    monkeypatch.delitem(sys.modules, "vllm_miner.moe.decode_pad_down", raising=False)
     runtime._reset_loaded_launch_caches()
     assert resets == ["decode_pad", "ep_dispatch"]
 

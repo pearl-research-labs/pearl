@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm_miner.moe import ep_dispatch
 
 pytestmark = [
     pytest.mark.gpu,
@@ -141,7 +142,7 @@ def test_combine_rejects_out_on_another_device():
 
 def test_indexless_cuda_device_keys_the_current_device():
     """``torch.device("cuda")`` and ``cuda:<current>`` share one per-device entry."""
-    from vllm_miner.moe import decode_pad, ep_dispatch
+    from vllm_miner.moe import decode_pad
 
     index = torch.cuda.current_device()
     try:
@@ -183,7 +184,6 @@ def _operands(tokens: int, weight_dtype: torch.dtype, ids_dtype: torch.dtype, se
 
 def _pack(x, weights, ids):
     from pearl_gemm.quant_pack import quant_pack_rows
-    from vllm_miner.moe import ep_dispatch
 
     words = ep_dispatch.row_words(_H, _TOP_K, weights.dtype)
     out = torch.empty(x.shape[0], words, dtype=torch.int32, device=x.device)
@@ -216,8 +216,6 @@ def test_gathered_packed_rows_unpack_to_each_field_gathered(weight_dtype, ids_dt
     all-gather's output) unpacks to vLLM's per-token FP8 quant of each rank's activations and
     to the router fields, bit for bit, in their own dtypes; rows are 16-byte aligned."""
     _requires_sm100()
-    from vllm_miner.moe import ep_dispatch
-
     ranks = [_operands(n, weight_dtype, ids_dtype, seed) for seed, n in enumerate((20, 0, 7, 36))]
     for operands in ranks:
         assert ep_dispatch.packable(*operands)
@@ -239,8 +237,6 @@ def test_packed_views_are_the_unpacked_fields(weight_dtype):
     """:func:`packed_views` reads the fields in place: the unpacked codes, scale and weights
     bit for bit, the ids as int32, all views of the rows."""
     _requires_sm100()
-    from vllm_miner.moe import ep_dispatch
-
     packed = _pack(*_operands(37, weight_dtype, torch.int64, 9))
     want = ep_dispatch.unpack_rows(packed, _H, _TOP_K, weight_dtype, torch.int32)
     got = ep_dispatch.packed_views(packed, _H, _TOP_K, weight_dtype)
@@ -250,8 +246,6 @@ def test_packed_views_are_the_unpacked_fields(weight_dtype):
 
 
 def test_unpackable_operands_are_refused():
-    from vllm_miner.moe import ep_dispatch
-
     x, weights, ids = _operands(4, torch.float32, torch.int64, 1)
     assert not ep_dispatch.packable(x[:, :-1], weights, ids)
     assert not ep_dispatch.packable(x.float(), weights, ids)
@@ -314,8 +308,6 @@ def test_packed_unmined_dispatch_matches_the_grouped_dispatch(monkeypatch, ag_rs
     for bit what the grouped four-tensor dispatch returns; without the staging, past the
     per-rank token cap or under another all-to-all backend the grouped dispatch runs."""
     _requires_sm100()
-    from vllm_miner.moe import ep_dispatch
-
     ep, manager, group = ag_rs_ep
     g = torch.Generator(device="cuda").manual_seed(3)
     tokens = 20
@@ -354,8 +346,6 @@ def test_packed_dispatch_into_a_launch_source_returns_views_of_it(ag_rs_ep):
     """With ``into`` naming rows (a captured decode pad launch's source) the gather lands there and
     the four operands are strided views of it, ids as int32."""
     _requires_sm100()
-    from vllm_miner.moe import ep_dispatch
-
     ep, _, group = ag_rs_ep
     x, weights, ids = _operands(12, torch.float32, torch.int64, 5)
     ep_dispatch.allocate_staging(x.device, _H, _TOP_K, 3)

@@ -972,7 +972,7 @@ def _warm_moe_kernels(state: LayerState, buckets: tuple[int, ...]) -> None:
 
         warm_layer(state)
     if buckets:
-        from ..moe.decode_pad_down import linked_down, warm_scaled_rows
+        from ..moe.decode_pad import linked_down, warm_scaled_rows
 
         down = linked_down(state)
         if down is not None:

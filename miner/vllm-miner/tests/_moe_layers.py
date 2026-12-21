@@ -126,7 +126,7 @@ def make_moe_layer(
     from _mining_jobs import mining_job
     from vllm_miner.b_side.prepare import prepare_layer
     from vllm_miner.layer_state import create_layer_state, register_state
-    from vllm_miner.moe import decode_pad_down
+    from vllm_miner.moe import decode_pad
 
     torch.manual_seed(seed)
     w13 = (torch.randn(experts * 2 * inter, hidden, dtype=torch.bfloat16) * scale).cuda()
@@ -135,11 +135,11 @@ def make_moe_layer(
     if global_experts is not None:
         common["global_experts"] = global_experts
     up = create_layer_state(prefix, w13, swiglu=swiglu, **common)
-    down = create_layer_state(decode_pad_down.down_name(prefix), w2, **common)
+    down = create_layer_state(decode_pad.down_name(prefix), w2, **common)
     for state in (up, down):
         register_state(state)
         assert prepare_layer(state, mining_job()) is not None
-    decode_pad_down.link(up, down)
+    decode_pad.link(up, down)
     return up, down
 
 

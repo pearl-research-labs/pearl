@@ -36,7 +36,7 @@ def prefill_layer():
     ``PearlFp8MoEMethod`` over them; and the opened checkpoint-order weights."""
     from vllm_miner import settings
     from vllm_miner.mining import graphs
-    from vllm_miner.moe import decode_pad, decode_pad_down, pad_plane
+    from vllm_miner.moe import decode_pad
     from vllm_miner.settings import RuntimeSettings
 
     _drop_moe_slots(graphs)
@@ -65,8 +65,6 @@ def prefill_layer():
     yield SimpleNamespace(up=up, down=down, method=method, local_ids=local_ids, w13=w13, w2=w2)
     drop_moe_layer(up, down)
     decode_pad.reset()
-    decode_pad_down.reset()
-    pad_plane.reset()
     _drop_moe_slots(graphs)
     patch.undo()
 

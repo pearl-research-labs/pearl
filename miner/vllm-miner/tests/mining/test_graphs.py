@@ -10,7 +10,7 @@ from typing import NamedTuple
 import pytest
 import torch
 from vllm_miner.mining import gate, graph_hooks, graphs, linear_op, pipeline
-from vllm_miner.moe import decode_pad_down, fp8_method
+from vllm_miner.moe import decode_pad, fp8_method
 
 pytestmark = pytest.mark.no_runtime
 
@@ -199,10 +199,10 @@ def test_gathered_moe_rows_mine_only_in_prefill_row_captures(graph_mode, monkeyp
     PIECEWISE; its down state warms none, and neither kind admits the other's
     layers. A launch records only into a primed slot on a capturing stream."""
     up = _moe_state("model.layers.3.mlp.experts", 2)
-    down = _moe_state(decode_pad_down.down_name(up.layer_name), 4)
+    down = _moe_state(decode_pad.down_name(up.layer_name), 4)
     dense = _dense_state(1, job=object())
     monkeypatch.setattr(linear_op, "variant_ready", lambda *_args: True)
-    monkeypatch.setattr(decode_pad_down, "linked_down", lambda state: down if state is up else None)
+    monkeypatch.setattr(decode_pad, "linked_down", lambda state: down if state is up else None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     assert graphs.layer_buckets(up) == (8192, 16384, 32768)
     assert graphs.layer_buckets(down) == ()

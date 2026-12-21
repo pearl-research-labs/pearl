@@ -2,8 +2,8 @@
 
 ``PearlFp8MoEMethod`` encodes the checkpoint ``w13`` and ``w2`` into a gate/up and a
 down-projection (B2') state at load, serves every forward from their published B', mines
-decode forwards in FULL graphs through decode pad launches (:mod:`.decode_pad`) and prefill-size forwards
-through gathered-row launches.
+decode forwards in FULL graphs through decode pad launches (:mod:`.decode_pad`) and
+prefill-size forwards through gathered-row launches.
 """
 
 from collections.abc import Callable
@@ -25,6 +25,7 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExp
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.utils import is_weights_pre_processed
 
+from ..act_quant import open_rows, quantize_per_token
 from ..layer_state import (
     LayerState,
     can_mine_layer,
@@ -34,11 +35,16 @@ from ..layer_state import (
 )
 from ..mining import graphs
 from ..mining.gate import cuda_device_index
+from ..mining.linear_op import captured_moe_admission, prepare_moe_planes, try_mine_moe
+from ..mining.pipeline import MoeCapture, PlanesInput, pick_bucket
+from ..serving import peel_unmined, unmined_moe_forward_quantized
+from . import decode_pad, ep_dispatch
+from .pad_plane import PAD_ROWS
 from .routing import MoeRouting, route_local_tokens
+from .row_kernels import combine_committed_rows
 
 if TYPE_CHECKING:
-    from ..mining.pipeline import MoeOutput, PlanesInput
-    from .decode_pad import CapturedGateUp
+    from ..mining.pipeline import MoeOutput
 
 _LOGGER = get_logger("vllm.pearl_miner")
 _AG_RS_BACKEND = "allgather_reducescatter"
@@ -147,8 +153,6 @@ def _drop_padding_routes(
     routes; their outputs are discarded. Unchanged under sequence parallelism."""
     from pearl_gemm.grouped_mixed_gemm import ROUTE_MAX_ROWS
 
-    from .decode_pad import PAD_ROWS
-
     if is_sequence_parallel or not PAD_ROWS < gathered_tokens <= ROUTE_MAX_ROWS:
         return topk_ids
     from vllm.model_executor.layers.fused_moe.router import base_router
@@ -188,44 +192,20 @@ def _serve_rows(
     if out is None:
         out = torch.empty(m, up.k, dtype=torch.bfloat16, device=a_prime.device)
     for span in _serve_spans(m):
-        _serve_span(
-            up,
-            down,
-            a_prime[span],
-            x_scale[span],
-            topk_weights[span],
-            local_ids[span],
-            activation,
-            out[span],
+        rows, weights = a_prime[span], topk_weights[span]
+        if rows.shape[0] == 0:
+            continue
+        # The peel is this rank's: every rank's noise factor differs.
+        a_peel, alpha_a = peel_unmined(up, rows, x_scale[span])
+        routing = route_local_tokens(local_ids[span], up.experts)
+        gate_up = unmined_moe_forward_quantized(
+            up, rows, a_peel, alpha_a, routing, _bucket(weights)
         )
+        _down_tail(up, down, gate_up, routing, weights, activation, out[span])
     return out
 
 
-def _serve_span(
-    up: LayerState,
-    down: LayerState,
-    a_prime: torch.Tensor,
-    x_scale: torch.Tensor,
-    topk_weights: torch.Tensor,
-    local_ids: torch.Tensor,
-    activation: Callable[[torch.Tensor, MoeRouting], torch.Tensor],
-    out: torch.Tensor,
-) -> None:
-    from ..serving import peel_unmined, unmined_moe_forward_quantized
-
-    if a_prime.shape[0] == 0:
-        return
-    # The peel is this rank's: every rank's noise factor differs.
-    a_peel, alpha_a = peel_unmined(up, a_prime, x_scale)
-    routing = route_local_tokens(local_ids, up.experts)
-    bucket = _bucket(topk_weights)
-    gate_up = unmined_moe_forward_quantized(up, a_prime, a_peel, alpha_a, routing, bucket)
-    _down_tail(up, down, gate_up, routing, topk_weights, activation, out)
-
-
 def _bucket(topk_weights: torch.Tensor) -> int:
-    from ..mining.pipeline import pick_bucket
-
     bucket = pick_bucket(topk_weights.shape[0])
     assert bucket is not None  # a span or a launch is at most the largest bucket
     return bucket
@@ -243,13 +223,12 @@ def _down_tail(
     """The activation (of an unfused gate/up), the B2' down projection and the
     router-weighted combine of the gate/up output ``gate_up``, into (and returning) ``out``:
     a dropped route (an expert another rank serves) counts zero."""
-    from .decode_pad_down import serve_down
-    from .row_kernels import combine_committed_rows
-
     hidden, hidden_scale = gate_up if isinstance(gate_up, tuple) else (gate_up, None)
     if not up.swiglu:
         hidden = activation(hidden, routing)
-    rows = serve_down(down, hidden, routing, _bucket(topk_weights), hidden_scale=hidden_scale)
+    rows = decode_pad.serve_down(
+        down, hidden, routing, _bucket(topk_weights), hidden_scale=hidden_scale
+    )
     assert routing.positions is not None
     return combine_committed_rows(
         rows, routing.positions, topk_weights, routing.m_indptr[-1:], routing.top_k, out=out
@@ -487,11 +466,9 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
     def _install_states(
         self, layer: torch.nn.Module, experts: tuple[torch.Tensor, torch.Tensor]
     ) -> None:
-        """The gate/up state and the down projection's B2' state (``decode_pad_down.link``) of the
+        """The gate/up state and the down projection's B2' state (``decode_pad.link``) of the
         ``(w13, w2)`` rows, or neither when either does not fit."""
         w13, w2 = experts
-        from .decode_pad_down import down_name, link
-
         # A layer's own FP8 activation clamp may be set after the method was constructed.
         self._fuses_swiglu = self._fuses_swiglu and getattr(layer, "swiglu_limit", None) is None
         n_e, hidden = layer.w13_weight.shape[1], layer.w13_weight.shape[2]
@@ -503,7 +480,7 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
                 plane_source=self._plane_source(layer, n_e, ("gate_proj", "up_proj")),
             )
             self._w2_state = self._create_state(
-                down_name(self.prefix),
+                decode_pad.down_name(self.prefix),
                 w2,
                 plane_source=self._plane_source(layer, hidden, ("down_proj",)),
             )
@@ -517,12 +494,10 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
                     unregister_state(state)
             self._state = self._w2_state = None
             return
-        link(self._state, self._w2_state)
+        decode_pad.link(self._state, self._w2_state)
         if self.moe.moe_parallel_config.use_ep:
-            from .ep_dispatch import row_words
-
             # vLLM's router weights are FP32.
-            self._pad_row_words = row_words(
+            self._pad_row_words = ep_dispatch.row_words(
                 self._state.k, self.moe.experts_per_token, torch.float32
             )
             self._map_local_ids(layer)
@@ -567,8 +542,6 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
         Every rank of an EP group calls this for every layer (mineable or not): the group
         releases only when every rank published, so a forward's dispatch format is the same
         on every rank."""
-        from . import ep_dispatch
-
         parallel = self.moe.moe_parallel_config
         if parallel.use_ep:
             published = _ep_all_true(published)
@@ -612,12 +585,10 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
         self._set_pad_id_map(self._local_ids.to(torch.int32))
 
     def _set_pad_id_map(self, id_map: torch.Tensor) -> None:
-        from .decode_pad import set_id_map
-
         assert self._state is not None
         self._pad_id_map = id_map
         self._pad_id_maps.append(id_map)
-        set_id_map(self._state, id_map, self._pad_row_words)
+        decode_pad.set_id_map(self._state, id_map, self._pad_row_words)
 
     def _to_local(self, topk_ids: torch.Tensor) -> torch.Tensor:
         return topk_ids if self._local_ids is None else self._local_ids[topk_ids]
@@ -651,7 +622,6 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
         topk_ids: torch.Tensor,
     ) -> torch.Tensor:
         """The released layer's output, served from the published B'."""
-
         if x.dtype != torch.bfloat16:
             raise TypeError(f"Pearl B' MoE serving requires bfloat16 activations, got {x.dtype}")
         if not self._local_ids_current(layer):
@@ -668,8 +638,6 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
         if not parallel.use_all2all_kernels:
             # The runner already gathered ``x`` around ``apply``.
             return self._forward_gathered(x, topk_weights, topk_ids)
-        from .ep_dispatch import dispatch_unmined
-
         ep = get_ep_group()
         is_sp = parallel.is_sequence_parallel
         # The pad chains fork before the all-gather, which then gathers the rows straight
@@ -677,7 +645,7 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
         captured = self._fork_pad(gathered)
         if captured is not None:
             topk_ids = _drop_padding_routes(topk_ids, gathered, is_sp)
-        codes, weights, ids, x_scale = dispatch_unmined(
+        codes, weights, ids, x_scale = ep_dispatch.dispatch_unmined(
             ep,
             x,
             topk_weights,
@@ -692,19 +660,13 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
         self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor
     ) -> torch.Tensor:
         """The released layer's output for rows the runner already gathered."""
-        from ..act_quant import quantize_per_token
-
         captured = self._fork_pad(x.shape[0])
         a_prime, x_scale = quantize_per_token(x.contiguous())
         return self._mine_or_serve(captured, a_prime, x_scale.reshape(-1), topk_weights, topk_ids)
 
-    def _fork_pad(self, gathered_tokens: int) -> "CapturedGateUp | None":
+    def _fork_pad(self, gathered_tokens: int) -> decode_pad.CapturedGateUp | None:
         """The decode pad launch's pad chains forked onto the pad streams, or None (served
         unmined) unless both the gate/up and the down launch can record in this FULL capture."""
-        from ..mining.linear_op import captured_moe_admission
-        from ..mining.pipeline import MoeCapture
-        from . import decode_pad
-
         up, down = self._state, self._w2_state
         # A released layer holds both states and its id map (_install_states).
         assert up is not None and down is not None
@@ -727,7 +689,7 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
 
     def _mine_or_serve(
         self,
-        captured: "CapturedGateUp | None",
+        captured: decode_pad.CapturedGateUp | None,
         a_prime: torch.Tensor,
         x_scale: torch.Tensor,
         topk_weights: torch.Tensor,
@@ -773,9 +735,6 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
         """The layer output of a prefill-size capture with its gathered rows' gate/up mined,
         or None when any rank declines (the caller serves unmined). The group all-gathers each
         rank's committed planes, not BF16 rows."""
-        from ..mining.linear_op import prepare_moe_planes
-        from ..mining.pipeline import PlanesInput
-
         assert self._state is not None
         parallel = self.moe.moe_parallel_config
         launch_rows = min(gathered_tokens, graphs.MOE_ROWS_MAX_BUCKET)
@@ -800,15 +759,11 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
         return ep.combine(out, is_sp)
 
     def _mine_prefill_rows(
-        self, planes: "PlanesInput", topk_weights: torch.Tensor, topk_ids: torch.Tensor
+        self, planes: PlanesInput, topk_weights: torch.Tensor, topk_ids: torch.Tensor
     ) -> torch.Tensor:
         """The gathered rows' layer output, their gate/up mined in launches of at most
         ``graphs.MOE_ROWS_MAX_BUCKET`` rows (bounding the graph-pool scratch); a span
         the runtime declines serves from B'."""
-        from ..act_quant import open_rows, quantize_per_token
-        from ..mining.linear_op import try_mine_moe
-        from ..mining.pipeline import PlanesInput
-
         up, down = self._state, self._w2_state
         assert up is not None and down is not None
         rows = planes.codes.shape[0]

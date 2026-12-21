@@ -30,7 +30,6 @@ _N_E = 4096
 def _nonce_matrix(t: int, nonce: bytes) -> torch.Tensor:
     """The nonce-tail activation plane: zeros, nonce byte ``b`` at the head of each
     of the last row's final 8 groups."""
-    from vllm_miner.moe import pad_plane
 
     a = torch.zeros(t, _K, dtype=torch.bfloat16)
     tail = a[-1, -pad_plane.NONCE_TAIL_ELEMS :].view(len(nonce), 8)
@@ -63,7 +62,6 @@ def test_host_keys_and_stats_match_the_device_commit(t):
         tensor_hash_workspace_bytes,
     )
     from vllm_miner.mining.lottery import mining_configuration
-    from vllm_miner.moe import pad_plane
     from vllm_miner.moe import routing as moe
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -142,7 +140,6 @@ def test_constant_planes_are_the_bytes_pre_quant_writes(t):
     """The constant zero planes and every byte value's group encoding equal
     ``pre_quant``'s output bit for bit."""
     from pearl_gemm import pre_quant, pre_quant_output_shapes
-    from vllm_miner.moe import pad_plane
 
     device = torch.device("cuda", torch.cuda.current_device())
     codes_shape, scales_shape = pre_quant_output_shapes(t, _K)
@@ -176,8 +173,6 @@ def test_workspace_nbytes_is_what_it_allocates(row_words):
     import dataclasses
     from types import SimpleNamespace
 
-    from vllm_miner.moe import pad_plane
-
     def tensors(value):
         if isinstance(value, torch.Tensor):
             yield value
@@ -199,8 +194,6 @@ def test_workspace_nbytes_is_what_it_allocates(row_words):
 
 @needs_cuda
 def test_nonces_are_distinct_per_step_slot_and_rank():
-    from vllm_miner.moe import pad_plane
-
     stager = pad_plane.PadRecordStager.__new__(pad_plane.PadRecordStager)
     stager._rank = 3
     first = {stager._nonce(i, 41) for i in range(pad_plane.MAX_SLOTS)}
@@ -214,7 +207,6 @@ def test_nonces_are_distinct_per_step_slot_and_rank():
 def test_batched_nonce_stats_match_the_fma_chain():
     """The pair-unit table reproduces the per-byte fp64-exact FMA chain and
     the pairwise fp32 sum for every byte pair and for random nonces."""
-    from vllm_miner.moe import pad_plane
 
     luts = pad_plane.NonceLuts(torch.device("cuda", torch.cuda.current_device()))
 
@@ -286,9 +278,10 @@ def _stager(monkeypatch, slots=6, t=256, k=2048):
     monkeypatch.setattr(pad_plane.torch.cuda, "Event", _Event)
     s = pad_plane.PadRecordStager.__new__(pad_plane.PadRecordStager)
     s.device, s.t, s.k = torch.device("cpu"), t, k
-    s.staging = torch.zeros(pad_plane.MAX_SLOTS, pad_plane._REC, dtype=torch.uint8)
+    s.staging = torch.zeros(pad_plane.MAX_SLOTS, pad_plane.RECORD_BYTES, dtype=torch.uint8)
     s._host = [
-        torch.zeros(pad_plane.MAX_SLOTS, pad_plane._REC, dtype=torch.uint8) for _ in range(2)
+        torch.zeros(pad_plane.MAX_SLOTS, pad_plane.RECORD_BYTES, dtype=torch.uint8)
+        for _ in range(2)
     ]
     s._host_np = [h.numpy() for h in s._host]
     s._events, s._turn = [None, None], 0
@@ -427,7 +420,7 @@ def test_zero_pad_worker_restarts_after_a_failure():
         calls.append(step)
         if len(calls) == 1:
             raise RuntimeError("record commit failed")
-        return [bytes(pad_plane._REC)] * len(ctxs)
+        return [bytes(pad_plane.RECORD_BYTES)] * len(ctxs)
 
     stager = _failing_stager(records)
     stager.prefetch()

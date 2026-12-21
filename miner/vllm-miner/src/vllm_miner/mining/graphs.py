@@ -164,7 +164,7 @@ def layer_buckets(state: "LayerState") -> tuple[int, ...]:
         return ()
     if not state.experts:
         return mined_buckets("dense")
-    from ..moe.decode_pad_down import linked_down
+    from ..moe.decode_pad import linked_down
 
     return mined_buckets("moe_rows") if linked_down(state) is not None else ()
 

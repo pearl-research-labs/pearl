@@ -40,7 +40,7 @@ def _moe_rows_tail_bytes(m: int, n: int, k: int, experts: int, top_k: int) -> in
     """The tail of a captured gathered-row launch (``fp8_method._down_tail``)
     over its ``m * top_k`` routes: the activation (BF16, an unfused gate/up's; a fused launch
     emits smaller FP8 SwiGLU rows), the B2' down projection's quantized operands and output
-    (``decode_pad_down.serve_down``). The combine writes the layer output in place."""
+    (``decode_pad.serve_down``). The combine writes the layer output in place."""
     from pearl_gemm import R
 
     slots = m * top_k

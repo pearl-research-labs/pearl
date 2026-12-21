@@ -108,7 +108,7 @@ def wait_for_gpu_runtime_quiesced(timeout: float) -> tuple[bool, str | None]:
 def _reset_loaded_launch_caches() -> None:
     """Drop the workspaces, warm-up records and staging threads of whichever MoE launch
     modules this process loaded."""
-    for name in ("decode_pad", "decode_pad_down", "ep_dispatch"):
+    for name in ("decode_pad", "ep_dispatch"):
         module = sys.modules.get(f"vllm_miner.moe.{name}")
         if module is not None:
             module.reset()
@@ -201,7 +201,7 @@ def _mining_recordable() -> bool:
     if not graphs.enabled():
         return False
     from ..mining.pipeline import variant_ready
-    from ..moe import decode_pad, decode_pad_down
+    from ..moe import decode_pad
 
     states = [state for state in all_states() if state.mineable]
     if not states or not all(
@@ -212,10 +212,10 @@ def _mining_recordable() -> bool:
         return False
     admitted = decode_pad.admitted_layers(states)
     return all(
-        decode_pad_down.is_warm(state)
+        decode_pad.is_warm(state)
         for state in states
         if state.layer_id in admitted
-        and not decode_pad_down.is_down_state(state)
+        and not decode_pad.is_down_state(state)
         and not graphs.is_mtp_layer(state.layer_name)
     )
 
