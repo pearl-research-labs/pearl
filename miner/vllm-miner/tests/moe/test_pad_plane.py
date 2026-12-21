@@ -44,6 +44,20 @@ def _nonces(count: int) -> list[bytes]:
     return fixed + [bytes(rng.integers(0, 256, 8, dtype=np.uint8)) for _ in range(count)]
 
 
+def _device_commit_u32(values: torch.Tensor, key: torch.Tensor, root: torch.Tensor) -> None:
+    """The device keyed root of little-endian u32 ``values`` zero-padded to whole leaves."""
+    from pearl_gemm import TensorHashConfig, tensor_hash, tensor_hash_scratchpad_bytes
+
+    config = TensorHashConfig(chunk_size=pad_plane.PAD_LEAF)
+    raw = values.numel() * 4
+    padded = -(-raw // config.chunk_size) * config.chunk_size
+    payload = torch.nn.functional.pad(values.contiguous().view(torch.uint8), (0, padded - raw))
+    roots = torch.empty(
+        tensor_hash_scratchpad_bytes(padded, config), dtype=torch.uint8, device=values.device
+    )
+    tensor_hash(payload, key, root, roots, config=config)
+
+
 @needs_cuda
 @pytest.mark.parametrize("t", [128, 256, 288, 512])
 def test_host_keys_and_stats_match_the_device_commit(t):
@@ -62,7 +76,6 @@ def test_host_keys_and_stats_match_the_device_commit(t):
         tensor_hash_workspace_bytes,
     )
     from vllm_miner.mining.lottery import mining_configuration
-    from vllm_miner.moe import routing as moe
 
     device = torch.device("cuda", torch.cuda.current_device())
     rng = np.random.default_rng(t)
@@ -78,8 +91,8 @@ def test_host_keys_and_stats_match_the_device_commit(t):
     seed_dev = torch.tensor(list(seed_b), dtype=torch.uint8, device=device)
     routing = pad_plane._pad_routing(_EXPERTS, t, device)
     hrho_dev = torch.zeros(64, dtype=torch.uint8, device=device)
-    moe._commit_u32(routing.tokens, key_dev, hrho_dev[:32])
-    moe._commit_u32(routing.m_indptr[1:], key_dev, hrho_dev[32:])
+    _device_commit_u32(routing.tokens, key_dev, hrho_dev[:32])
+    _device_commit_u32(routing.m_indptr[1:], key_dev, hrho_dev[32:])
     hrho = pad_plane.pad_routing_commitments(t, _EXPERTS, key_a)
     assert bytes(hrho_dev.cpu().tolist()) == hrho
 
@@ -158,11 +171,12 @@ def test_constant_planes_are_the_bytes_pre_quant_writes(t):
     probe_codes = torch.empty(256, 512, dtype=torch.int8, device=device)
     probe_scales = torch.empty(256, 64, dtype=torch.bfloat16, device=device)
     pre_quant(probe, probe_codes, probe_scales)
-    code_bytes, scale_bytes = pad_plane._byte_encoding()
+    luts = pad_plane.NonceLuts(device)
+    code_bytes, scale_bytes = luts.code_bytes, luts.scale_bytes
     assert code_bytes == probe_codes[:, 0].cpu().view(torch.uint8).numpy().tobytes()
     assert scale_bytes == probe_scales[:, 0].cpu().contiguous().view(torch.uint8).numpy().tobytes()
     assert not probe_codes[:, 1:].any()
-    assert bool((probe_scales[:, 1:].view(torch.int16) == pad_plane._ZERO_SCALE_BITS).all())
+    assert bool((probe_scales[:, 1:].view(torch.int16) == pad_plane.ZERO_SCALE_BITS).all())
 
 
 @needs_cuda
@@ -170,24 +184,11 @@ def test_constant_planes_are_the_bytes_pre_quant_writes(t):
 def test_workspace_nbytes_is_what_it_allocates(row_words):
     """``PadWorkspace.nbytes`` (the decode pad memory reserve's term) counts
     exactly the device bytes ``allocate`` holds."""
-    import dataclasses
-    from types import SimpleNamespace
-
-    def tensors(value):
-        if isinstance(value, torch.Tensor):
-            yield value
-        elif dataclasses.is_dataclass(value):
-            for field in dataclasses.fields(value):
-                yield from tensors(getattr(value, field.name))
-        elif isinstance(value, tuple):
-            for item in value:
-                yield from tensors(item)
-
     device = torch.device("cuda", torch.cuda.current_device())
-    state = SimpleNamespace(weight=torch.empty(0, device=device), k=_K, experts=_EXPERTS)
     rows, t = 512, 256
-    ws = pad_plane.PadWorkspace.allocate(state, rows, t, row_words)
-    held = {x.untyped_storage().data_ptr(): x.untyped_storage().nbytes() for x in tensors(ws)}
+    ws = pad_plane.PadWorkspace.allocate(device, _K, _EXPERTS, rows, t, row_words)
+    tensors = pad_plane._tensors(ws)
+    held = {x.untyped_storage().data_ptr(): x.untyped_storage().nbytes() for x in tensors}
     nbytes = pad_plane.PadWorkspace.nbytes(rows, t, _K, _EXPERTS, device, row_words)
     assert sum(held.values()) == nbytes
 

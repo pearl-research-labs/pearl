@@ -10,9 +10,12 @@ The routing table enters the A-side seed through its keyed roots ``HR`` / ``HO``
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
 from miner_base.protocol import COMMITMENT_CHUNK_SIZE
 
-from .route_table import COUNT_ROUTING_MAX_EXPERTS, count_routing
+# Experts :func:`count_routing` takes (its blocks hold a slot-by-expert one-hot).
+COUNT_ROUTING_MAX_EXPERTS = 64
 
 
 @dataclass(frozen=True)
@@ -40,44 +43,120 @@ class MoeRouting:
         return self.tokens.shape[0]
 
 
-def _commit_u32(
-    values: torch.Tensor,
-    key_a_dev: torch.Tensor,
-    root: torch.Tensor,
-    chunk_size: int = COMMITMENT_CHUNK_SIZE,
-) -> None:
-    """Keyed chunk-tree root of little-endian ``u32`` values zero-padded to whole
-    ``chunk_size``-byte leaves (``miner_base.commitment.commit_routing`` /
-    ``hash_offsets`` at the committed activation leaf)."""
-    from pearl_gemm import TensorHashConfig, tensor_hash, tensor_hash_scratchpad_bytes
-
-    config = TensorHashConfig(chunk_size=chunk_size)
-    raw = values.numel() * 4
-    padded = -(-raw // config.chunk_size) * config.chunk_size
-    payload = torch.nn.functional.pad(values.contiguous().view(torch.uint8), (0, padded - raw))
-    roots = torch.empty(
-        tensor_hash_scratchpad_bytes(padded, config), dtype=torch.uint8, device=values.device
-    )
-    tensor_hash(payload, key_a_dev, root, roots, config=config)
+@triton.jit
+def _route_hist(ids, counts, totals, n, experts, ER: tl.constexpr, BLOCK: tl.constexpr):
+    # counts[b, e]: block b's slots routed to expert e; column ER: its dropped slots
+    # (ids < 0 or >= experts).
+    b = tl.program_id(0)
+    idx = b * BLOCK + tl.arange(0, BLOCK)
+    live = idx < n
+    e = tl.load(ids + idx, mask=live, other=experts).to(tl.int32)
+    ex = tl.arange(0, ER)
+    c = tl.sum((e[:, None] == ex[None, :]).to(tl.int32), axis=0)
+    marker = tl.sum((live & ((e < 0) | (e >= experts))).to(tl.int32), axis=0)
+    tl.store(counts + b * (ER + 1) + ex, c)
+    tl.store(counts + b * (ER + 1) + ER, marker)
+    tl.atomic_add(totals + ex, c, mask=ex < experts)
+    tl.atomic_add(totals + ER, marker)
 
 
-def _commit_routes(
-    tokens: torch.Tensor,
-    count: torch.Tensor,
-    key_a_dev: torch.Tensor,
-    root: torch.Tensor,
-    chunk_size: int,
-) -> None:
-    """``HR``: the keyed chunk-tree root of ``Rflat``, the first ``count[0]``
-    (device-known) entries of ``tokens`` (``commit_routing``)."""
-    from pearl_gemm import tensor_hash_prefix, tensor_hash_prefix_scratchpad_bytes
+@triton.jit
+def _route_scan(
+    counts, totals, base, m_indptr, m_valid, nb, experts, ER: tl.constexpr, NBC: tl.constexpr
+):
+    # Program e (e == ER: the marker): its column's exclusive prefix over blocks, from its start.
+    e = tl.program_id(0)
+    ex = tl.arange(0, ER)
+    tot = tl.load(totals + ex, mask=ex < experts, other=0)
+    start = tl.sum(tl.where(ex < e, tot, 0), axis=0)
+    if e < experts:
+        tl.store(m_indptr + e, start)
+        tl.store(m_valid + e, tl.load(totals + e))
+    if e == ER:
+        tl.store(m_indptr + experts, start)
+    run = start
+    for b0 in range(0, nb, NBC):
+        rb = b0 + tl.arange(0, NBC)
+        live = rb < nb
+        c = tl.load(counts + rb * (ER + 1) + e, mask=live, other=0)
+        tl.store(base + rb * (ER + 1) + e, run + tl.cumsum(c, axis=0) - c, mask=live)
+        run += tl.sum(c, axis=0)
 
-    roots = torch.empty(
-        tensor_hash_prefix_scratchpad_bytes(tokens.numel(), chunk_size),
-        dtype=torch.uint8,
-        device=tokens.device,
-    )
-    tensor_hash_prefix(tokens, count, key_a_dev, root, roots, chunk_size=chunk_size)
+
+@triton.jit
+def _route_scatter(
+    ids, base, slots, tokens, positions, n, columns, experts, ER: tl.constexpr, BLOCK: tl.constexpr
+):
+    # A slot's row: its expert's block base plus its rank among the block's earlier slots.
+    b = tl.program_id(0)
+    idx = b * BLOCK + tl.arange(0, BLOCK)
+    live = idx < n
+    e = tl.load(ids + idx, mask=live, other=experts).to(tl.int32)
+    real = (e >= 0) & (e < experts)
+    onehot = (e[:, None] == tl.arange(0, ER)[None, :]).to(tl.int32)
+    rank_real = tl.sum(tl.cumsum(onehot, axis=0) * onehot, axis=1) - 1
+    rank_marker = tl.cumsum((live & ~real).to(tl.int32), axis=0) - 1
+    col = tl.where(real, e, ER)
+    pos = tl.load(base + b * (ER + 1) + col, mask=live, other=0)
+    pos += tl.where(real, rank_real, rank_marker)
+    tl.store(slots + pos, idx.to(tl.int64), mask=live)
+    tl.store(tokens + pos, (idx // columns).to(tl.int32), mask=live)
+    tl.store(positions + idx, pos, mask=live)
+
+
+def count_routing(ids: torch.Tensor, experts: int):
+    """``(tokens, slots, m_indptr, m_valid, positions)`` of CUDA ``ids``
+    ``(m, columns)`` (``experts`` <= :data:`COUNT_ROUTING_MAX_EXPERTS`): the stable
+    ``torch.sort`` grouping's table, bit for bit, with its inverse ``positions``.
+
+    Three kernels instead of the sort's nine: a per-block expert histogram (and the totals,
+    integer atomics), one program per expert scanning its column into block bases, and the
+    scatter. A slot's row is its expert's start plus its earlier blocks' and its block's
+    earlier slots of that expert, so each expert's rows keep ascending flat slot order.
+    Dropped ids (negative or ``>= experts``) group last, in flat slot order.
+    """
+    if not 0 < experts <= COUNT_ROUTING_MAX_EXPERTS:
+        raise ValueError(
+            f"count_routing takes 1 to {COUNT_ROUTING_MAX_EXPERTS} experts, got {experts}"
+        )
+    m, columns = ids.shape
+    n = m * columns
+    er = triton.next_power_of_2(experts)
+    block = max(64, 8192 // er)
+    nb = triton.cdiv(n, block)
+    device = ids.device
+    i32 = {"dtype": torch.int32, "device": device}
+    flat = ids.reshape(-1)
+    counts = torch.empty(nb * (er + 1), **i32)
+    totals = torch.zeros(er + 1, **i32)
+    base = torch.empty(nb * (er + 1), **i32)
+    m_indptr = torch.empty(experts + 1, **i32)
+    m_valid = torch.empty(experts, **i32)
+    slots = torch.empty(n, dtype=torch.int64, device=device)
+    tokens = torch.empty(n, **i32)
+    positions = torch.empty(n, **i32)
+    if n:
+        _route_hist[(nb,)](flat, counts, totals, n, experts, ER=er, BLOCK=block, num_warps=4)
+        _route_scan[(er + 1,)](
+            counts, totals, base, m_indptr, m_valid, nb, experts, ER=er, NBC=256, num_warps=4
+        )
+        _route_scatter[(nb,)](
+            flat,
+            base,
+            slots,
+            tokens,
+            positions,
+            n,
+            columns,
+            experts,
+            ER=er,
+            BLOCK=block,
+            num_warps=4,
+        )
+    else:
+        m_indptr.zero_()
+        m_valid.zero_()
+    return tokens, slots, m_indptr, m_valid, positions
 
 
 def validate_moe_dims(experts: int, top_k: int) -> None:
@@ -147,13 +226,42 @@ def route_tokens(
     ``topk_ids`` on the host. Ids are clamped into ``[0, experts]`` on the device, so a
     malformed table misroutes or drops rows but cannot fault.
     """
-    validate_moe_dims(experts, topk_ids.shape[1])
-    commitments = torch.empty(64, dtype=torch.uint8, device=topk_ids.device)
-    routing = _route(topk_ids.clamp(0, experts), experts, commitments)
-    _commit_routes(
-        routing.tokens, routing.m_indptr[experts:], key_a_dev, commitments[:32], chunk_size
+    from pearl_gemm import (
+        TensorHashConfig,
+        tensor_hash,
+        tensor_hash_prefix,
+        tensor_hash_prefix_scratchpad_bytes,
+        tensor_hash_scratchpad_bytes,
     )
-    _commit_u32(routing.m_indptr[1:], key_a_dev, commitments[32:], chunk_size)
+
+    validate_moe_dims(experts, topk_ids.shape[1])
+    device = topk_ids.device
+    commitments = torch.empty(64, dtype=torch.uint8, device=device)
+    routing = _route(topk_ids.clamp(0, experts), experts, commitments)
+    # HR: the keyed root of Rflat's routed prefix (its device-known length m_indptr[-1]).
+    tokens = routing.tokens
+    scratch = tensor_hash_prefix_scratchpad_bytes(tokens.numel(), chunk_size)
+    tensor_hash_prefix(
+        tokens,
+        routing.m_indptr[experts:],
+        key_a_dev,
+        commitments[:32],
+        torch.empty(scratch, dtype=torch.uint8, device=device),
+        chunk_size=chunk_size,
+    )
+    # HO: the keyed root of the u32 end offsets, zero-padded to whole leaves.
+    config = TensorHashConfig(chunk_size=chunk_size)
+    raw = experts * 4
+    padded = -(-raw // config.chunk_size) * config.chunk_size
+    payload = torch.nn.functional.pad(routing.m_indptr[1:].view(torch.uint8), (0, padded - raw))
+    scratch = tensor_hash_scratchpad_bytes(padded, config)
+    tensor_hash(
+        payload,
+        key_a_dev,
+        commitments[32:],
+        torch.empty(scratch, dtype=torch.uint8, device=device),
+        config=config,
+    )
     return routing
 
 

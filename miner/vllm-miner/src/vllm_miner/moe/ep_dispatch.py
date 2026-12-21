@@ -1,11 +1,8 @@
 """The unmined expert-parallel dispatch: each rank's per-token FP8 activations and router fields
-in one packed all-gather.
-
-A packed row is ``[codes | scale | weights | ids32]`` in int32 words, 16-byte aligned.
-``pearl_gemm.quant_pack`` quantizes and packs a token's row bit for bit like vLLM's
-``dynamic_per_token_scaled_fp8_quant``, so one all-gather of packed rows carries exactly what
-the four grouped all-gathers of ``dispatch(extra_tensors=...)`` would, in one collective.
-"""
+in one all-gather of packed ``[codes | scale | weights | ids32]`` int32 rows, 16-byte aligned.
+``pearl_gemm.quant_pack`` quantizes like vLLM's ``dynamic_per_token_scaled_fp8_quant``, bit for
+bit, so the gather carries exactly what the four grouped all-gathers of
+``dispatch(extra_tensors=...)`` would."""
 
 import functools
 from typing import Any
@@ -27,7 +24,6 @@ _STAGING: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 DispatchedRows = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
-# One program per packed row: its codes, scale, weights and ids, each contiguous.
 @triton.jit
 def _unpack_rows_kernel(
     packed,
@@ -149,7 +145,6 @@ def allocate_staging(device: torch.device, hidden: int, top_k: int, world: int) 
 
 
 def reset() -> None:
-    """Drop every device's staging (teardown, tests)."""
     _STAGING.clear()
 
 
@@ -181,8 +176,8 @@ def _gather_packed(
     into: Any,
 ) -> tuple[torch.Tensor, bool] | None:
     """Every rank's packed rows, gathered with vLLM's pynccl communicator into
-    ``into(tokens, words)`` when it names rows (then ``True``), else the device's staging;
-    None without the staging, the communicator or a CuTe kernel for this shape."""
+    ``into(tokens, words)`` when it names rows (then ``True``), else the device's staging; None
+    without the staging, the communicator or a kernel for this shape."""
     from pearl_gemm.quant_pack import quant_pack_rows, quant_pack_supports
 
     comm = getattr(getattr(group, "device_communicator", None), "pynccl_comm", None)
@@ -213,13 +208,12 @@ def dispatch_unmined(
     is_sequence_parallel: bool,
     into: Any = None,
 ) -> DispatchedRows:
-    """The unmined EP dispatch of ``x``'s per-token FP8 quant: ``(codes, weights, ids,
-    x_scale)`` over the EP group.
+    """``(codes, weights, ids, x_scale)`` of ``x``'s per-token FP8 quant over the EP group.
 
     Under vLLM's all-gather all-to-all and at most :data:`MAX_TOKENS` tokens per rank, one
-    all-gather of packed rows: into ``into(tokens, words)`` when it names rows (a decode pad launch's
-    source), the four operands then strided views of them (ids int32); otherwise unpacked.
-    Past those limits, the grouped dispatch of the same operands."""
+    all-gather of packed rows, unpacked, or into ``into(tokens, words)`` when it names rows (a
+    decode pad launch's source; the operands are then strided views, ids int32). Otherwise
+    the grouped dispatch of the same operands."""
     from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager
 
     manager = getattr(getattr(ep, "device_communicator", None), "all2all_manager", None)

@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..act_quant import _FP8_MAX
+from ..act_quant import FP8_MAX
 from ..layer_state import LayerState
 from ..mining import graphs
 from ..mining.gate import cuda_device_index
@@ -33,50 +33,43 @@ from .row_kernels import sm_count
 if TYPE_CHECKING:
     from pearl_gemm.grouped_mixed_gemm import Combine, GemmRoute, Prologue
 
-# The decode graph sizes whose FULL captures mine (64 to 512; the largest is the in-GEMM
-# route's ``ROUTE_MAX_ROWS``). An MTP drafter's floor (1024) is past them, so its layers
-# record no decode pad launch (:func:`supported`).
+# The decode graph sizes whose FULL captures mine (64 to the in-GEMM route's
+# ``ROUTE_MAX_ROWS``, 512); an MTP drafter's floor (1024) is past them.
 DECODE_BUCKETS = graphs.mined_buckets("moe")
 DOWN_SUFFIX = ".w2"
 
 # The framework's dynamic per-token FP8 floor (vLLM: 1 / (fp8_max * 512)).
-_MIN_SCALE = 1.0 / (_FP8_MAX * 512.0)
+_MIN_SCALE = 1.0 / (FP8_MAX * 512.0)
 _PEEL_ROWS = 16
-# From this many router slots the unmined serve peels in blocks: rows quantized
-# first, then a (BM, I) x (I, R) e4m3 MMA per block reading F2 once per block.
+# From this many router slots the unmined serve peels in blocks: rows quantized first, then
+# a (BM, I) x (I, R) e4m3 MMA per block reading F2 once per block.
 _BLOCK_PEEL_SLOTS = 1024
 _BLOCK_PEEL_ROWS = 64
 _BLOCK_PEEL_K = 256
 _NUM_WARPS = 8
-# The quant pass's persistent grid: from 2 programs per SM, up to 16 per SM
-# once a program would loop over more than 8 rows.
+# The quant pass's persistent grid: 2 to 16 programs per SM, at most 8 rows per program.
 _MIN_PROGRAMS_PER_SM = 2
 _MAX_PROGRAMS_PER_SM = 16
 _ROWS_PER_PROGRAM = 8
 
 _lock = threading.Lock()
 _PAD_STREAMS: dict[int, torch.cuda.Stream] = {}
-# The down launch's pad chain gets its own stream, so it runs beside the gate/up chain at
-# the layer's start instead of after it (where it would contend with the routing the
-# gate/up GEMM waits for).
+# The down launch's pad chain runs on its own stream, beside the gate/up chain at the layer's
+# start rather than contending with the routing the gate/up GEMM waits for.
 _DOWN_PAD_STREAMS: dict[int, torch.cuda.Stream] = {}
 # (device, gate/up layer id) of every decode pad launch the open capture recorded. A layer
-# records one per graph (join_pad_stream clears the device's at the capture's end): every
-# launch of a replay reads the layer's one staged record, so a second would mine (and
-# credit) the same pad plane again.
+# records one per graph: every launch of a replay reads the layer's one staged record, so a
+# second would mine (and credit) the same pad plane again.
 _RECORDED: set[tuple[int, int]] = set()
-# gate/up layer id -> the serving method's global-to-local id map and the packed dispatch
-# rows' words its launches gather into (None: unpacked), for the warm-up
+# gate/up layer id -> the serving method's id map and packed row words, for the warm-up
 _ID_MAPS: dict[int, tuple[torch.Tensor, int | None]] = {}
 # gate/up layer id -> its down state, and down layer id -> its gate/up state
 _DOWNS: dict[int, LayerState] = {}
 _UPS: dict[int, LayerState] = {}
-# The shapes whose captured gate/up and down launches a warm-up compiled (_warm_key)
 _WARMED: set[tuple[int, int, int, int, int, bool]] = set()
-# device, experts -> the constant (m_indptr, m_valid) of one PAD_ROWS block per expert
 _CONST_BLOCKS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-# Per device: the int32 word the in-GEMM route's 512-row variant adds each route it drops
-# to (an expert routing more than its block's rows keeps the first ones).
+# Per device: the int32 word the in-GEMM route's 512-row variant counts dropped routes in
+# (an expert routing more than its block's rows keeps the first ones).
 _ROUTE_OVERFLOW: dict[int, torch.Tensor] = {}
 
 
@@ -84,7 +77,6 @@ _ROUTE_OVERFLOW: dict[int, torch.Tensor] = {}
 
 
 def is_down_state(state: LayerState) -> bool:
-    """Whether ``state`` is an MoE layer's down-projection (w2) state."""
     return state.layer_name.endswith(DOWN_SUFFIX)
 
 
@@ -93,7 +85,6 @@ def down_name(prefix: str) -> str:
 
 
 def link(up: LayerState, down: LayerState) -> None:
-    """Record ``down`` as the down projection of the gate/up state ``up``."""
     with _lock:
         _DOWNS[up.layer_id] = down
         _UPS[down.layer_id] = up
@@ -106,9 +97,8 @@ def linked_down(up: LayerState) -> LayerState | None:
 
 def supported(state: LayerState) -> bool:
     """Whether ``state`` records decode pad launches: a top-8 MoE layer (the in-GEMM route
-    reads 8 columns) on SM100 (the segmented launch's 2-CTA indexed-A tile) whose decode
-    bounds admit a graph bucket (not an MTP draft layer). Other layers serve their decode
-    forwards unmined."""
+    reads 8 columns) on SM100 (the 2-CTA indexed-A tile) whose decode bounds admit a graph
+    bucket (not an MTP draft layer)."""
     from pearl_gemm._utils._arch import Arch, arch_of
     from pearl_gemm.grouped_mixed_gemm import ROUTE_TOP_K
 
@@ -121,8 +111,8 @@ def supported(state: LayerState) -> bool:
 
 
 def source_rows(state: LayerState) -> int:
-    """The down launch's source rows before its pad plane: every launch row of the largest
-    decode bucket's gate/up launch."""
+    """The down launch's source rows before its pad plane: every row of the largest decode
+    bucket's gate/up launch."""
     return max(DECODE_BUCKETS) * state.top_k + state.experts * PAD_ROWS
 
 
@@ -144,8 +134,6 @@ class PadLayout:
 
 @dataclass(frozen=True)
 class GateUpLaunch:
-    """One recorded gate/up launch."""
-
     out: torch.Tensor  # (capacity, n_e) bf16: real rows' outputs at their launch rows
     layout: PadLayout
     pad: PadLaunch
@@ -159,8 +147,6 @@ class GateUpLaunch:
 
 @dataclass
 class CapturedDown:
-    """A down launch's pad chain, forked with its gate/up's."""
-
     state: LayerState
     capture: MoeCapture | None  # None: an eager warm-up (no epilogue)
     ws: pad_plane.PadWorkspace
@@ -173,8 +159,7 @@ class CapturedDown:
 
 
 def const_blocks(device: torch.device, experts: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(m_indptr, m_valid)`` of a launch whose every expert block is :data:`PAD_ROWS`
-    rows, allocated once."""
+    """``(m_indptr, m_valid)`` of :data:`PAD_ROWS`-row expert blocks, allocated once."""
     key = (cuda_device_index(device), experts)
     with _lock:
         found = _CONST_BLOCKS.get(key)
@@ -201,10 +186,9 @@ def _gemm_routed_layouts(
     real_indptr: torch.Tensor,
 ) -> tuple[PadLayout, PadLayout, GemmRoute]:
     """``(layout, down layout, route)`` of a launch whose GEMM routes its rows itself: the
-    route kernel fills the tables on the device over the constant expert blocks, writes each
-    router slot's launch row into ``positions`` and the routed prefix into ``real_indptr``,
-    and signals ``down``'s flags. The down layout shares the blocks, ``store_rows`` and
-    ``pad_valid``."""
+    route kernel fills the tables over the constant expert blocks, writes each router slot's
+    launch row into ``positions`` and the routed prefix into ``real_indptr``, and signals
+    ``down``'s flags. The down layout shares the blocks, ``store_rows`` and ``pad_valid``."""
     from pearl_gemm.grouped_mixed_gemm import (
         ROUTE_MAX_ROWS,
         ROUTE_TOP_K,
@@ -267,9 +251,8 @@ def layout_gemm(
     record_hits: bool,
 ) -> None:
     """The mined segmented ``grouped_mixed_gemm`` of ``state``'s B' over ``layout`` on the
-    unpaired SM100 2-CTA tile (128-row CTAs, n 256, no N pair), from ``a = (A', A peel,
-    alpha)`` read by ``layout.a_rows``. ``prologue`` peels the real rows as ``[0 | A' F2^T]``
-    in the launch (the zero-nonce plane's peel head is zero too)."""
+    unpaired SM100 2-CTA tile, from ``a = (A', A peel, alpha)`` read by ``layout.a_rows``;
+    ``prologue`` peels the real rows in the launch."""
     from pearl_gemm import GroupedMixedGemmConfig, grouped_mixed_gemm
     from pearl_gemm.grouped_mixed_gemm import ASide, BSide, Groups, Lottery
 
@@ -316,11 +299,10 @@ def mine_gate_up(
     *,
     record_hits: bool = True,
 ) -> GateUpLaunch:
-    """The gate/up launch over ``source``: the gathered tokens (``x_scale`` their per-token
-    scale), routed through ``id_map`` and peeled by the GEMM, then each routed expert's block
-    filled with pad-plane rows. It lays out ``down``'s launch, and signals each expert's
-    stored tiles and its tables through ``down.ws.launch_flags`` for an early ``down_rows``
-    start."""
+    """The gate/up launch over ``source``: the gathered tokens routed through ``id_map`` and
+    peeled by the GEMM, each routed expert's block filled with pad-plane rows. It lays out
+    ``down``'s launch and signals its progress through ``down.ws.launch_flags`` for an early
+    ``down_rows`` start."""
     from pearl_gemm.down_rows import down_rows_supports
     from pearl_gemm.grouped_mixed_gemm import PeelRows, Prologue
 
@@ -366,8 +348,8 @@ def _down_launch(
     record_hits: bool,
 ) -> torch.Tensor:
     """The down GEMM over ``launch``'s gate/up output: the CuTe down rows read each routed
-    slot where the gate/up launch stored it (folding its router weight into the row scale),
-    and the GEMM peels them itself and reduces every token's routes into ``down.combined``."""
+    slot where the gate/up launch stored it (folding its router weight into the row scale);
+    the GEMM peels them and reduces every token's routes into ``down.combined``."""
     from pearl_gemm.down_rows import (
         MAX_BLOCK_EXPERTS,
         DownRowsEarly,
@@ -399,16 +381,14 @@ def _down_launch(
         w13_n_tiles=-(-up.lottery_n // 256),
     )
     if down.ready is not None:
-        # Joined before down_rows (the chain completed during the all-gather)
-        # so the down_rows -> w2 same-stream PDL edge stays intact.
+        # Joined before down_rows, so the down_rows -> w2 same-stream PDL edge stays intact.
         torch.cuda.current_stream(source.a_prime.device).wait_event(down.ready)
     down_rows(
         launch.out,
         launch.real_indptr[-1:],
         launch.layout.ordered,
         (source.a_prime, source.alpha),
-        # A fused-SwiGLU gate/up's B' rows are committed interleaved
-        # (``interleave_gate_up``): its gate and up columns alternate in blocks.
+        # A fused-SwiGLU gate/up's B' rows are committed with gate/up interleaved.
         interleave=SWIGLU_INTERLEAVE if up.swiglu else 0,
         pdl=True,
         early=early,
@@ -428,8 +408,7 @@ def _down_launch(
         # Each routed row's output is added into its token's row.
         Combine(down.combined, launch.layout.a_rows),
         d,
-        # The routed rows' peel as the down GEMM's own F2 jobs, in ``ordered``
-        # order; each tile waits only for its expert's rows.
+        # The routed rows' peel as the GEMM's own F2 jobs; a tile waits only for its expert.
         Prologue(flags, peel=PeelRoutedRows(buffers.f2, launch.layout.ordered, launch.real_indptr)),
         record_hits=record_hits,
     )
@@ -440,7 +419,6 @@ def _down_launch(
 
 
 def fits_pad_launch(capture: MoeCapture, state: LayerState) -> bool:
-    """Whether the capture's freeze slot holds a pad launch of ``state``."""
     return capture.slot.fits(PAD_ROWS, state.k, PAD_ROWS * state.experts, state.experts)
 
 
@@ -451,9 +429,8 @@ def record_launch_epilogue(
     pad_valid: torch.Tensor,
     side: torch.cuda.Stream,
 ) -> None:
-    """A captured launch's epilogue on the pad stream ``side``, after the current stream's
-    work (the capture's end joins it: :func:`join_pad_stream`): credit the ``pad_valid``
-    mined pad rows, freeze ``pad`` on a hit under its key."""
+    """A captured launch's epilogue on the pad stream ``side`` (joined at the capture's end):
+    credit the ``pad_valid`` mined pad rows, freeze ``pad`` on a hit."""
     from pearl_gemm import moe_launch_epilogue
 
     side.wait_stream(torch.cuda.current_stream(side.device))
@@ -476,29 +453,22 @@ def record_launch_epilogue(
     graphs.record_captured_launch(state.layer_id, 0)
 
 
+@dataclass
 class CapturedGateUp:
     """A decode pad launch being recorded: the pad chains were forked onto the pad streams
     before the dispatch; :meth:`mine` and :meth:`mine_down` record the launches after it."""
 
-    def __init__(
-        self,
-        state: LayerState,
-        capture: MoeCapture,
-        ws: pad_plane.PadWorkspace,
-        pad: PadLaunch,
-        side: torch.cuda.Stream,
-        down: CapturedDown,
-        pad_ready: torch.cuda.Event,
-    ) -> None:
-        self.state, self.capture, self.ws, self.pad, self.side = state, capture, ws, pad, side
-        self.down = down
-        # Recorded after this launch's own pad chain (the down launch's follows it).
-        self.pad_ready = pad_ready
+    state: LayerState
+    capture: MoeCapture
+    ws: pad_plane.PadWorkspace
+    pad: PadLaunch
+    side: torch.cuda.Stream
+    down: CapturedDown
+    pad_ready: torch.cuda.Event  # recorded after this launch's own pad chain
 
     def stage_packed(self, m: int, words: int) -> torch.Tensor | None:
-        """The source's first ``m`` rows as ``words``-word packed dispatch rows for the
-        dispatch to gather into (their codes are then the source's A' rows); None when the
-        source's rows are not such rows or ``m`` passes them."""
+        """The source's first ``m`` rows as ``words``-word packed dispatch rows for the dispatch
+        to gather into, or None when the source has no such rows."""
         packed = self.ws.source.packed
         if packed is None or packed.shape[1] != words or m > self.ws.rows:
             return None
@@ -511,24 +481,19 @@ class CapturedGateUp:
         topk_ids: torch.Tensor,
         id_map: torch.Tensor,
     ) -> GateUpLaunch | None:
-        """The gate/up launch over the gathered unpeeled rows (``x_scale`` their per-token
-        scale; router ids through ``id_map``, which must outlive the graph), or None past the
-        workspace's rows. Rows already in the source (gathered into :meth:`stage_packed`)
-        copy nothing. Its epilogue runs on the pad stream."""
+        """The gate/up launch over the gathered rows (``id_map`` must outlive the graph), or
+        None past the workspace's rows. Rows gathered into :meth:`stage_packed` copy nothing."""
         m = a_prime.shape[0]
         if m > self.ws.rows:
             return None
         real = self.ws.source.a_prime[:m]
         if real.data_ptr() != a_prime.data_ptr():
             real.copy_(a_prime)
-        # The pad chain writes none of the real rows: only the GEMM (which reads the pad's
-        # jackpot key) waits for it -- for this launch's chain only.
+        # The pad chain writes no real rows: only the GEMM (reading its jackpot key) waits.
         current = torch.cuda.current_stream(self.side.device)
         current.wait_event(self.pad_ready)
         if self.down.ready is not None:
-            # Join the down pad chain before w13 so w13 -> down_rows -> w2 stays
-            # on one uninterrupted PDL stream (the chain already completed
-            # during the dispatch, beside this one).
+            # Joined before w13, so w13 -> down_rows -> w2 stays one uninterrupted PDL stream.
             current.wait_event(self.down.ready)
             self.down.ready = None
         launch = mine_gate_up(
@@ -547,8 +512,7 @@ class CapturedGateUp:
         return launch
 
     def mine_down(self, launch: GateUpLaunch, topk_weights: torch.Tensor) -> torch.Tensor:
-        """The layer's combined output through its down launch; the epilogue runs on the pad
-        stream, joined at the capture's end."""
+        """The layer's combined output through its down launch."""
         down = self.down
         assert down.capture is not None
         out = _down_launch(self.state, launch, down, topk_weights, record_hits=True)
@@ -557,7 +521,6 @@ class CapturedGateUp:
 
 
 def _stream(streams: dict[int, torch.cuda.Stream], device: torch.device) -> torch.cuda.Stream:
-    """The device's stream in ``streams``, created on first use."""
     index = cuda_device_index(device)
     with _lock:
         found = streams.get(index)
@@ -576,9 +539,7 @@ def fork_captured_pad(
 ) -> CapturedGateUp | None:
     """Record this layer's gate/up and down pad chains on the pad streams for a launch of
     ``real_rows`` gathered rows, or None when the capture records no decode pad launch (too
-    many rows, unwarmed, a slot too small, or this layer already recorded in the capture).
-    ``down_capture``: the down launch's; ``row_words``: the source rows are packed dispatch
-    rows."""
+    many rows, unwarmed, a slot too small, or this layer already recorded in the capture)."""
     device = state.weight.device
     down_state = linked_down(state)
     if (
@@ -603,9 +564,8 @@ def fork_captured_pad(
         pad = pad_plane.prepare_pad(ws, state)
         pad_ready = torch.cuda.Event()
         pad_ready.record(side)
-    # The down launch joins its chain (CapturedDown.ready) before its GEMM.
-    # Its chain rewrites the shared down workspace, whose previous plane the
-    # previous layer's deferred down epilogue on the pad stream still reads.
+    # The down chain rewrites the shared down workspace, whose previous plane the previous
+    # layer's deferred down epilogue on the pad stream still reads.
     down_side = _stream(_DOWN_PAD_STREAMS, device)
     down_side.wait_stream(current)
     down_side.wait_stream(side)
@@ -618,24 +578,21 @@ def fork_captured_pad(
         down_ready = torch.cuda.Event()
         down_ready.record()
         down = CapturedDown(down_state, down_capture, down_ws, down_pad, combined, down_ready)
-    # Joined through the pad stream, whose next work (the gate/up epilogue)
-    # follows the gate/up GEMM, long after this chain.
+    # Joined through the pad stream, whose next work follows the gate/up GEMM.
     side.wait_stream(down_side)
     return CapturedGateUp(state, capture, ws, pad, side, down, pad_ready)
 
 
 def forget_recorded(device: torch.device) -> None:
-    """Start a new graph's one-launch-per-layer bookkeeping on ``device``."""
     index = cuda_device_index(device)
     with _lock:
         _RECORDED.difference_update({key for key in _RECORDED if key[0] == index})
 
 
 def join_pad_stream(device: torch.device) -> None:
-    """Join the device's pad stream onto the current stream at the capture's end: the
-    deferred join of the epilogues the capture left there. During a capture, only a pad
-    stream in that capture is joined: an event recorded outside it cannot be waited on
-    inside it."""
+    """Join the device's pad stream (the epilogues a capture left there) onto the current
+    stream. During a capture, only a pad stream in that capture is joined: work recorded
+    outside it cannot be waited on inside it."""
     index = cuda_device_index(device)
     forget_recorded(device)
     with _lock:
@@ -654,21 +611,18 @@ def join_pad_stream(device: torch.device) -> None:
 
 
 def set_id_map(state: LayerState, id_map: torch.Tensor, row_words: int | None = None) -> None:
-    """Record the ``(global experts + 1,)`` int32 id map the serving method routes
-    ``state``'s launches through, and the words of the packed dispatch rows it gathers into
-    (None: unpacked), for :func:`warm_layer`."""
+    """Record the id map and packed row words ``state``'s launches use, for :func:`warm_layer`."""
     with _lock:
         _ID_MAPS[state.layer_id] = (id_map, row_words)
 
 
 def _warm_key(up: LayerState, down: LayerState) -> tuple[int, int, int, int, int, bool]:
-    """The shape of a compiled gate/up launch ``up`` and its down launch ``down``."""
     device = cuda_device_index(up.weight.device)
     return (device, up.k, down.k, up.experts, up.top_k, up.swiglu)
 
 
 def is_warm(up: LayerState) -> bool:
-    """Whether ``up``'s captured gate/up and down launches are compiled (:func:`warm_down`)."""
+    """Whether ``up``'s captured gate/up and down launches are compiled."""
     state = linked_down(up)
     if state is None:
         return False
@@ -677,8 +631,7 @@ def is_warm(up: LayerState) -> bool:
 
 
 def warm_layer(state: LayerState) -> None:
-    """The pipeline warm-up's decode pad step for an MoE state, gate/up or down:
-    :func:`warm_down` of its gate/up layer once that layer's id map is known."""
+    """:func:`warm_down` of a gate/up or down state's gate/up layer, once its id map is known."""
     with _lock:
         up = _UPS.get(state.layer_id) if is_down_state(state) else state
         found = None if up is None else _ID_MAPS.get(up.layer_id)
@@ -687,13 +640,10 @@ def warm_layer(state: LayerState) -> None:
 
 
 def warm_down(up: LayerState, id_map: torch.Tensor, row_words: int | None = None) -> None:
-    """Compile the gate/up state ``up``'s captured launches outside any capture, once both it
-    and its down state hold a job: per decode bucket, one unrecorded gate/up launch laid out
-    with its down launch and one unrecorded down launch. ``row_words``: the source rows are
-    packed dispatch rows of that many words (:meth:`CapturedGateUp.stage_packed`)."""
+    """Compile ``up``'s captured gate/up and down launches outside any capture (one
+    unrecorded pair per decode bucket), once both states hold a job."""
     state = linked_down(up)
-    # The down launch rides on the gate/up's layout: the expert blocks round to the lottery
-    # tile rows, which must match.
+    # The down launch rides on the gate/up's layout: their lottery tile rows must match.
     if state is None or not supported(up) or lottery_tile(up).rows != lottery_tile(state).rows:
         return
     device = up.weight.device
@@ -757,7 +707,7 @@ def _down_rows_quant_kernel(
 ):
     """Rows ``s < end_ptr[0]`` of ``x`` as dynamic per-token FP8 codes, ``alpha = 1 / scale``
     and (``PEEL``) the B2' peel ``[0 | A' F2^T]``. ``GROUP``: ``x`` is FP8 codes with FP32
-    group scales ``x_scale``, dequantized to bf16 in registers."""
+    group scales ``x_scale``."""
     end = tl.minimum(tl.load(end_ptr), slots)
     cols = tl.arange(0, INTER)
     rc = tl.arange(0, RC)
@@ -818,18 +768,6 @@ def _down_rows_block_peel_kernel(
         tl.store(peel + R, acc.to(a_peel.dtype.element_ty), mask=live[:, None])
 
 
-def _scale_group(x: torch.Tensor, x_scale: torch.Tensor | None) -> int:
-    """The columns per FP32 scale of FP8 group-scaled rows ``x`` (0: bf16 rows)."""
-    if x_scale is None:
-        return 0
-    if x_scale.stride(1) != 1:
-        raise ValueError("down rows: FP8 group scales must be row-contiguous")
-    group = x.shape[1] // x_scale.shape[1]
-    if group * x_scale.shape[1] != x.shape[1] or x_scale.shape[0] != x.shape[0]:
-        raise ValueError(f"down rows: {tuple(x_scale.shape)} group scales for {tuple(x.shape)}")
-    return group
-
-
 def quantize_down_rows(
     x: torch.Tensor,
     routed: torch.Tensor,
@@ -845,7 +783,13 @@ def quantize_down_rows(
     is FP8 codes with these ``(rows, I / g)`` FP32 group scales."""
     a_prime, a_peel, alpha = out
     inter = x.shape[1]
-    group = _scale_group(x, x_scale)
+    group = 0
+    if x_scale is not None:
+        if x_scale.stride(1) != 1:
+            raise ValueError("down rows: FP8 group scales must be row-contiguous")
+        group = inter // x_scale.shape[1]
+        if group * x_scale.shape[1] != inter or x_scale.shape[0] != x.shape[0]:
+            raise ValueError(f"down rows: {tuple(x_scale.shape)} group scales for {tuple(x.shape)}")
     slots = x.shape[0]
     rank = f2.shape[0]
     if a_prime.shape[1] != inter or f2.shape[1] != inter:
@@ -866,7 +810,7 @@ def quantize_down_rows(
         a_peel,
         alpha,
         slots,
-        _FP8_MAX,
+        FP8_MAX,
         _MIN_SCALE,
         x if x_scale is None else x_scale,
         0 if x_scale is None else x_scale.stride(0),
@@ -901,9 +845,8 @@ def serve_down(
     hidden_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The unmined down projection of ``hidden`` (``(slots, I)`` in ``routing``'s expert
-    order) from the w2 state's B2': ``(slots, H)`` bf16, rows past ``routing.m_indptr[-1]``
-    unwritten. ``bucket`` sizes the tile; ``hidden_scale``: ``hidden`` is FP8 codes with
-    these 1x128 group scales."""
+    order) from the w2 state's B2', rows past ``routing.m_indptr[-1]`` unwritten. ``bucket``
+    sizes the tile; ``hidden_scale``: ``hidden`` is FP8 codes with these group scales."""
     from pearl_gemm import R
     from pearl_gemm._utils._arch import arch_of
 
@@ -924,16 +867,14 @@ def serve_down(
         x_scale=hidden_scale,
     )
     out = torch.empty(slots, n_e, dtype=torch.bfloat16, device=device)
-    arch = arch_of(device)
-    config = unmined_grouped_config(state, bucket, arch)
+    config = unmined_grouped_config(state, bucket, arch_of(device))
     unmined_grouped_gemm(state, a_prime, a_peel, alpha, routing, out, config)
     return out
 
 
 def warm_scaled_rows(state: LayerState) -> None:
     """Compile :func:`quantize_down_rows` for FP8 group-scaled input (a mined gate/up's FP8
-    SwiGLU rows, :func:`serve_down`'s ``hidden_scale``) of the w2 state ``state``, with its
-    row peel and its block peel, before any capture records it."""
+    SwiGLU rows) of the w2 state ``state``, row and block peel, before any capture."""
     from pearl_gemm.grouped_fp8_gemm import SCALE_GRANULARITY_MNK
 
     buffers = state.buffers
@@ -962,8 +903,8 @@ def warm_scaled_rows(state: LayerState) -> None:
 
 
 def admitted_layers(states) -> set[int]:
-    """The layer ids of ``states`` decode pad mining admits: when mining in CUDA graphs, a
-    :func:`supported` gate/up state linked to a supported down state, and that down state."""
+    """The layer ids decode pad mining admits: a :func:`supported` gate/up state linked to a
+    supported down state, and that down state (none unless mining in CUDA graphs)."""
     if not graphs.enabled():
         return set()
     admitted = set()
@@ -977,10 +918,8 @@ def admitted_layers(states) -> set[int]:
 
 
 def pad_reserve_bytes(states) -> int:
-    """Bytes decode pad allocates after vLLM's profile run for the layers it admits: the
-    shared workspace per device and layer shape (a down state's holds every launch row of
-    its gate/up launch), the record staging, and one gate/up and one down launch with their
-    tails."""
+    """Bytes decode pad allocates after vLLM's profile run: the shared workspace per device
+    and layer shape, the record staging, and one gate/up and one down launch."""
     from pearl_gemm.grouped_mixed_gemm import SEGMENT_WORDS
 
     from ..plugin.memory import launch_bytes
@@ -1018,7 +957,6 @@ def pad_reserve_bytes(states) -> int:
 
 
 def reset() -> None:
-    """Drop every shared workspace, link and warm-up record (tests, teardown)."""
     with _lock:
         _ID_MAPS.clear()
         _RECORDED.clear()

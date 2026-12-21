@@ -1,11 +1,6 @@
-"""Row kernels of the mined MoE path that stop at the committed rows.
-
-A launch's buffers hold every routing slot, ``cum_m = m * columns`` rows, but
-only the first ``m_indptr[-1]`` are routed to a local expert: the rest are
-dropped routes (expert parallelism), sorted last and neither mined nor served.
-That count is only known on the device, so these kernels read it and leave the
-later rows unwritten.
-"""
+"""Row kernels of the MoE path. A launch holds every routing slot, but only the first
+``m_indptr[-1]`` (known only on the device) are routed to a local expert; the dropped routes
+after them are left unwritten."""
 
 import dataclasses
 from functools import cache
@@ -19,15 +14,13 @@ _COMBINE_ROW_MIN_PROGRAMS_PER_SM = 4
 
 @cache
 def sm_count(device: torch.device) -> int:
-    """The device's streaming multiprocessors."""
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
 def indexed_rows_config(config, cum_m: int, experts: int, arch):
-    """``config`` for a grouped launch that reads A, its peel and row scale by
-    ``routing.tokens`` index (``ASide.rows``): a 1-SM tile in the N-pair band runs
-    unpaired, since the pair's A multicast has no indexed form. Any cluster
-    extent computes the same bytes and lottery."""
+    """``config`` for a grouped launch that reads A by ``routing.tokens`` index: a 1-SM tile in
+    the N-pair band runs unpaired, since the pair's A multicast has no indexed form (any
+    cluster extent computes the same bytes and lottery)."""
     from pearl_gemm.grouped_mixed_gemm import launch_cluster_n, supports_a_rows
 
     if config.mma_sm == 1 and launch_cluster_n(config, cum_m, experts) > 1:

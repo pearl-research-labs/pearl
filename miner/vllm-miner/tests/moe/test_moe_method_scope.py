@@ -150,7 +150,9 @@ def test_zero_expert_block_fp8_models_keep_the_checkpoint_method(monkeypatch):
     so real rows repeat an expert: such layers must not mine."""
     from vllm_miner.moe import fp8_method
 
-    monkeypatch.setattr(fp8_method, "_has_zero_experts", lambda: True)
+    hf_config = SimpleNamespace(zero_expert_type="exp")
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=hf_config))
+    monkeypatch.setattr(fp8_method, "get_current_vllm_config_or_none", lambda: vllm_config)
     source = _fp8_source_method()
     method, _ = _fp8_dispatch(monkeypatch, _moe_config(), source)
     assert method is source
@@ -339,7 +341,7 @@ def test_the_group_releases_the_delegate_only_when_every_rank_published(
 
     cast, staged, prepared, publishes = [], [], [], []
 
-    def vote(flag):
+    def vote(flag, group):
         cast.append(flag)
         return flag and group_ok
 
@@ -347,13 +349,13 @@ def test_the_group_releases_the_delegate_only_when_every_rank_published(
         SimpleNamespace(name=name, k=512, weight=torch.empty(0)) if states else None
         for name in ("w13", "w2")
     )
-    monkeypatch.setattr(quant_method, "_publish_at_load", lambda s: prepared.append(s.name))
+    monkeypatch.setattr(quant_method, "publish_layer_at_load", lambda s: prepared.append(s.name))
     monkeypatch.setattr(
         prepare,
         "publish_serving_weights",
         lambda s: publishes.append(s.name) or published or s is not w2,
     )
-    monkeypatch.setattr(fp8_method, "_ep_all_true", vote)
+    monkeypatch.setattr(fp8_method, "all_ranks_agree", vote)
     monkeypatch.setattr(fp8_method, "get_ep_group", lambda: SimpleNamespace(world_size=2))
     monkeypatch.setattr(fp8_method, "cuda_device_index", lambda _device: 0)
     monkeypatch.setattr(ep_dispatch, "warm", lambda *args: staged.append(("warm", args)))
@@ -387,7 +389,7 @@ def test_cpu_b_prepares_only_a_mineable_state_under_a_load_time_job(monkeypatch,
     monkeypatch.setattr(prepare, "load_time_job", lambda: job)
     monkeypatch.setattr(prepare, "publish_at_load", lambda *args: prepared.append(args))
     state = SimpleNamespace(mineable=mineable, layer_name=MOE_PREFIX)
-    quant_method._publish_at_load(state)
+    quant_method.publish_layer_at_load(state)
     assert prepared == []
 
 

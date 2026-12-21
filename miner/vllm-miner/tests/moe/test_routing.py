@@ -38,7 +38,7 @@ def _router(m: int, experts: int, global_experts: int, seed: int) -> torch.Tenso
 @pytest.mark.parametrize("experts", [8, 32, 33, 64])
 @pytest.mark.parametrize("m", [1, 7, 300, 4096, 16384])
 def test_count_routing_is_the_stable_sort_table(experts, m):
-    from vllm_miner.moe.route_table import count_routing
+    from vllm_miner.moe.routing import count_routing
 
     ids = _router(m, experts, max(256, experts), seed=m * 131 + experts)
     names = ("tokens", "slots", "m_indptr", "m_valid", "positions")
@@ -50,12 +50,24 @@ def test_count_routing_is_the_stable_sort_table(experts, m):
 
 
 def test_count_routing_empty_table():
-    from vllm_miner.moe.route_table import count_routing
+    from vllm_miner.moe.routing import count_routing
 
     ids = torch.empty(0, 8, dtype=torch.int32, device="cuda")
     tokens, slots, m_indptr, m_valid, positions = count_routing(ids, 32)
     assert tokens.numel() == slots.numel() == positions.numel() == 0
     assert m_indptr.tolist() == [0] * 33 and m_valid.tolist() == [0] * 32
+
+
+def _commitments(routing, key: torch.Tensor, chunk_size: int) -> bytes:
+    """``HR || HO`` by the protocol reference, over the routed prefix at ``chunk_size``."""
+    from miner_base.commitment import commit_routing, hash_offsets
+    from miner_base.protocol import hash_id_for_leaf
+
+    hash_id = hash_id_for_leaf(chunk_size)
+    key_bytes = bytes(key.cpu().tolist())
+    routed = routing.tokens[: int(routing.m_indptr[-1])].tolist()
+    hr = bytes(commit_routing(routed, key_bytes, hash_id).root)
+    return hr + hash_offsets(routing.m_indptr[1:].tolist(), key_bytes, hash_id)
 
 
 @pytest.mark.parametrize("experts", [32, 65])
@@ -64,7 +76,8 @@ def test_route_tokens_commits_the_sort_routing(experts):
     clamped ids' stable-sort table, the marker routes (other ranks' experts)
     last, and commits ``HR`` over the routed prefix and ``HO`` over the
     offsets."""
-    from vllm_miner.moe.routing import _commit_u32, route_tokens
+    from miner_base.protocol import COMMITMENT_CHUNK_SIZE
+    from vllm_miner.moe.routing import route_tokens
 
     ids = _router(2048, experts, 256, seed=7)
     ids[3, 0] = -5  # out of range: clamped onto expert 0
@@ -74,31 +87,20 @@ def test_route_tokens_commits_the_sort_routing(experts):
     tokens, _, m_indptr, m_valid, _ = _sorted_table(ids.clamp(0, experts), experts)
     assert torch.equal(routing.tokens, tokens)
     assert torch.equal(routing.m_indptr, m_indptr) and torch.equal(routing.m_valid, m_valid)
-    routed = int(m_indptr[-1])
-    assert 0 < routed < tokens.numel()
-    want = torch.empty(64, dtype=torch.uint8, device="cuda")
-    _commit_u32(tokens[:routed], key, want[:32])
-    _commit_u32(m_indptr[1:], key, want[32:])
-    assert torch.equal(routing.commitments, want)
+    assert 0 < int(m_indptr[-1]) < tokens.numel()
+    want = _commitments(routing, key, COMMITMENT_CHUNK_SIZE)
+    assert bytes(routing.commitments.cpu().tolist()) == want
 
 
 @pytest.mark.parametrize("chunk_size", [256, 1024])
 def test_route_tokens_commits_at_the_launch_leaf(chunk_size):
-    """The routing roots follow the launch's A leaf: ``commit_routing`` /
-    ``hash_offsets`` at that leaf, over the routed prefix."""
-    from miner_base.commitment import commit_routing, hash_offsets
-    from miner_base.protocol import hash_id_for_leaf
+    """The routing roots follow the launch's A leaf."""
     from vllm_miner.moe.routing import route_tokens
 
     ids = _router(300, 32, 256, seed=11)
     key = torch.randint(0, 256, (32,), dtype=torch.uint8, device="cuda")
     routing = route_tokens(ids, 32, key, chunk_size=chunk_size)
-    hash_id = hash_id_for_leaf(chunk_size)
-    key_bytes = bytes(key.cpu().tolist())
-    routed = routing.tokens[: int(routing.m_indptr[-1])].tolist()
-    hr = bytes(commit_routing(routed, key_bytes, hash_id).root)
-    ho = hash_offsets(routing.m_indptr[1:].tolist(), key_bytes, hash_id)
-    assert bytes(routing.commitments.cpu().tolist()) == hr + ho
+    assert bytes(routing.commitments.cpu().tolist()) == _commitments(routing, key, chunk_size)
 
 
 @pytest.mark.parametrize("m", [1, 37, 512, 3000])
@@ -106,7 +108,7 @@ def test_route_tokens_commits_at_the_launch_leaf(chunk_size):
 def test_negative_ids_are_dropped_routes(m, experts):
     """A -1 router id (a padding row's dropped route) groups with the dropped
     ids, last and in slot order, instead of indexing before its block's base."""
-    from vllm_miner.moe.route_table import count_routing
+    from vllm_miner.moe.routing import count_routing
 
     g = torch.Generator(device="cuda").manual_seed(m * 131 + experts)
     ids = torch.randint(0, experts + 1, (m, 8), device="cuda", generator=g, dtype=torch.int32)
@@ -122,7 +124,7 @@ def test_negative_ids_are_dropped_routes(m, experts):
 
 @pytest.mark.parametrize("experts", [0, -1, 65])
 def test_count_routing_rejects_expert_counts_out_of_range(experts):
-    from vllm_miner.moe.route_table import count_routing
+    from vllm_miner.moe.routing import count_routing
 
     with pytest.raises(ValueError, match="experts"):
         count_routing(torch.zeros(4, 8, dtype=torch.int32, device="cuda"), experts)

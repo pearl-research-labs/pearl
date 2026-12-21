@@ -76,7 +76,6 @@ def _drop_moe_slots(graphs) -> None:
     graphs._moe_slots.clear()
     graphs._moe_tile_rows.clear()
     graphs._moe_tile_rows_order.clear()
-    graphs._moe_tile_rows_views.clear()
     graphs._moe_tile_rows_backing = None
 
 
