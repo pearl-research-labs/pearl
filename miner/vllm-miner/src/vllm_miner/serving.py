@@ -145,38 +145,30 @@ def unmined_grouped_gemm(
     routing: "MoeRouting",
     out: torch.Tensor,
     config,
-    arch,
-    **kwargs,
+    *,
+    rows: torch.Tensor | None = None,
+    swiglu: bool = False,
 ) -> None:
     """``grouped_mixed_gemm`` of an unmined MoE serve from the published stacked B' into
-    ``out`` (``(slots, n)`` bf16): zero key, threshold and seed bytes, so it records no hit.
-    ``kwargs`` pass through to the launch."""
+    ``out`` (``(slots, n)`` bf16, ``(slots, n / 2)`` with ``swiglu``): it records no hit.
+    ``rows``: A and its peel and row scale are read by this index."""
     from pearl_gemm import grouped_mixed_gemm
-    from pearl_gemm.grouped_mixed_gemm import supports_unmined_output
+    from pearl_gemm.grouped_mixed_gemm import ASide, BSide, Groups, SwiGLU, Unmined
 
     buffers, workspace = state.buffers, state.unmined_workspace
     assert buffers is not None and workspace is not None
     experts, n_e, k = state.experts, state.lottery_n, state.k
-    zeros = workspace.zeros
     grouped_mixed_gemm(
-        a_prime,
-        buffers.b_prime.view(experts, n_e, k),
-        a_peel,
-        buffers.b_peel.view(experts, n_e, -1),
-        alpha_a,
-        buffers.inv_alpha_b.view(experts, n_e),
-        zeros,
-        zeros,
-        out,
-        routing.m_indptr,
-        hit_signal_for(out.device),
-        zeros,
-        routing.m_valid,
+        ASide(a_prime, a_peel, alpha_a, rows=rows),
+        BSide(
+            buffers.b_prime.view(experts, n_e, k),
+            buffers.b_peel.view(experts, n_e, -1),
+            buffers.inv_alpha_b.view(experts, n_e),
+        ),
+        Groups(routing.m_indptr, routing.m_valid),
+        SwiGLU(out) if swiglu else out,
+        Unmined(hit_signal_for(out.device), workspace.zeros, layer_id=state.layer_id),
         config=config,
-        layer_id=state.layer_id,
-        record_hits=False,
-        lottery=not supports_unmined_output(config, out.shape[0], experts, arch),
-        **kwargs,
     )
 
 
@@ -216,8 +208,7 @@ def unmined_moe_forward_quantized(
         routing,
         out,
         config,
-        arch,
+        rows=routing.tokens,
         swiglu=state.swiglu,
-        a_rows=routing.tokens,
     )
     return out

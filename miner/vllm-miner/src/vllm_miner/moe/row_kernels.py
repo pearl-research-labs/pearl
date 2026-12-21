@@ -7,6 +7,7 @@ That count is only known on the device, so these kernels read it and leave the
 later rows unwritten.
 """
 
+import dataclasses
 from functools import cache
 
 import torch
@@ -24,13 +25,13 @@ def sm_count(device: torch.device) -> int:
 
 def indexed_rows_config(config, cum_m: int, experts: int, arch):
     """``config`` for a grouped launch that reads A, its peel and row scale by
-    ``routing.tokens`` index (``a_rows``): a 1-SM tile in the N-pair band runs
+    ``routing.tokens`` index (``ASide.rows``): a 1-SM tile in the N-pair band runs
     unpaired, since the pair's A multicast has no indexed form. Any cluster
-    extent computes the same bytes and lottery (``unpaired_config``)."""
-    from pearl_gemm.grouped_mixed_gemm import launch_cluster_n, supports_a_rows, unpaired_config
+    extent computes the same bytes and lottery."""
+    from pearl_gemm.grouped_mixed_gemm import launch_cluster_n, supports_a_rows
 
     if config.mma_sm == 1 and launch_cluster_n(config, cum_m, experts) > 1:
-        config = unpaired_config(config)
+        config = dataclasses.replace(config, cluster_n=1)
     if not supports_a_rows(config, cum_m, experts, arch):
         raise RuntimeError(f"indexed MoE rows need an SM100 grouped tile, not {arch}")
     return config

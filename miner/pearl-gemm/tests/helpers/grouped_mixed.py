@@ -7,6 +7,7 @@ from blake3 import blake3
 from miner_base.protocol import lane_assignment
 
 from pearl_gemm import GroupedMixedGemmConfig, HitSignal, HitSignalConfig, grouped_mixed_gemm
+from pearl_gemm.grouped_mixed_gemm import ASide, BSide, Groups, Lottery, Unmined
 from pearl_gemm.protocol_constants import R
 
 # The SM100 CTA tiles: the 1-SM 128x128 tile and the 2-CTA 256-wide tile.
@@ -61,18 +62,32 @@ def threshold_bytes(threshold: int) -> torch.Tensor:
 
 def pinned(mma_sm: int, tile_n: int, tile_m: int = 128, cluster_n: int = 1, **knobs):
     """An SM100 config with its tile height and cluster N extent pinned."""
-    return GroupedMixedGemmConfig.pinned(
-        tile_m=tile_m, cluster_n=cluster_n, mma_sm=mma_sm, tile_n=tile_n, **knobs
+    return GroupedMixedGemmConfig(
+        mma_sm=mma_sm, tile_n=tile_n, tile_m=tile_m, cluster_n=cluster_n, **knobs
     )
 
 
 def launch(
-    ops, out, config, *, pow_key=None, threshold: int | torch.Tensor = 0, signal=None, **features
+    ops,
+    out,
+    config,
+    *,
+    pow_key=None,
+    threshold: int | torch.Tensor = 0,
+    signal=None,
+    record_hits: bool = True,
+    unmined: bool = False,
+    rows=None,
+    zero_peel_head: bool = False,
+    **layout,
 ):
     """One launch over ``ops`` (``a``, ``b_prime``, ``a_peel``, ``b_peel``,
-    ``alpha_a``, ``inv_alpha_b``, ``m_indptr``, ``m_valid``, ``max_m``) with
-    every threshold byte ``threshold`` (0: no hit), or the 32 threshold bytes
-    a tensor ``threshold`` holds; synchronizes."""
+    ``alpha_a``, ``inv_alpha_b``, ``m_indptr``, ``m_valid``, ``max_m``) into
+    ``out`` (a tensor, ``SwiGLU`` or ``Combine``) with every threshold byte
+    ``threshold`` (0: no hit), or the 32 threshold bytes a tensor ``threshold``
+    holds; ``unmined`` serves it as :class:`Unmined` instead. ``rows`` and
+    ``zero_peel_head`` complete the A side; ``layout`` (``segments``,
+    ``store_rows``, ``prologue``) passes through. Synchronizes."""
     if not isinstance(threshold, torch.Tensor):
         threshold = torch.full((32,), threshold, dtype=torch.uint8, device="cuda")
     zeros = torch.zeros(32, dtype=torch.uint8, device="cuda")
@@ -80,22 +95,19 @@ def launch(
         pow_key = torch.arange(32, dtype=torch.uint8, device="cuda")
     if signal is None:
         signal = HitSignal(HitSignalConfig(max_m=ops["max_m"], max_k=ops["a"].shape[1]))
+    lottery = (
+        Unmined(signal, zeros)
+        if unmined
+        else Lottery(pow_key, threshold, signal, zeros, record_hits=record_hits)
+    )
     grouped_mixed_gemm(
-        ops["a"],
-        ops["b_prime"],
-        ops["a_peel"],
-        ops["b_peel"],
-        ops["alpha_a"],
-        ops["inv_alpha_b"],
-        pow_key,
-        threshold,
+        ASide(ops["a"], ops["a_peel"], ops["alpha_a"], rows=rows, zero_peel_head=zero_peel_head),
+        BSide(ops["b_prime"], ops["b_peel"], ops["inv_alpha_b"]),
+        Groups(ops["m_indptr"], ops["m_valid"]),
         out,
-        ops["m_indptr"],
-        signal,
-        zeros,
-        ops["m_valid"],
+        lottery,
         config=config,
-        **features,
+        **layout,
     )
     torch.cuda.synchronize()
     return out
@@ -227,6 +239,17 @@ def reference_acc(inputs) -> torch.Tensor:
         if e > s:
             acc[s:e] = a[s:e] @ b[g].T
     return acc.float()
+
+
+def output_reference(inputs, acc: torch.Tensor) -> torch.Tensor:
+    """Host FP8-upcast accumulator + peel + unscale of :func:`make_inputs`'
+    operands. Not bit-exact to the MMA peel."""
+    out = acc.cuda().clone()
+    for g, s, e in expert_blocks(inputs):
+        peel = inputs["a_peel"][s:e].float() @ inputs["b_peel"][g].float().T
+        out[s:e] = (out[s:e] + peel) * inputs["inv_alpha_b"][g].reshape(1, -1)
+    out *= torch.reciprocal(inputs["alpha_a"].float()).reshape(-1, 1)
+    return out
 
 
 def _fold_messages(tiles: torch.Tensor, protocol) -> list[bytes]:

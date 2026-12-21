@@ -31,7 +31,7 @@ from .routing import MoeRouting, round_robin_topk_ids
 from .row_kernels import sm_count
 
 if TYPE_CHECKING:
-    from pearl_gemm.grouped_mixed_gemm import GemmRoute
+    from pearl_gemm.grouped_mixed_gemm import Combine, GemmRoute, Prologue
 
 # The decode graph sizes whose FULL captures mine (64 to 512; the largest is the in-GEMM
 # route's ``ROUTE_MAX_ROWS``). An MTP drafter's floor (1024) is past them, so its layers
@@ -202,8 +202,9 @@ def _gemm_routed_layouts(
 ) -> tuple[PadLayout, PadLayout, GemmRoute]:
     """``(layout, down layout, route)`` of a launch whose GEMM routes its rows itself: the
     route kernel fills the tables on the device over the constant expert blocks, writes each
-    router slot's launch row into ``positions`` and the routed prefix into ``real_indptr``.
-    The down layout shares the blocks, ``store_rows`` and ``pad_valid``."""
+    router slot's launch row into ``positions`` and the routed prefix into ``real_indptr``,
+    and signals ``down``'s flags. The down layout shares the blocks, ``store_rows`` and
+    ``pad_valid``."""
     from pearl_gemm.grouped_mixed_gemm import (
         ROUTE_MAX_ROWS,
         ROUTE_TOP_K,
@@ -251,6 +252,7 @@ def _gemm_routed_layouts(
         ordered=layout.ordered,
         routed_indptr=real_indptr,
         overflow=overflow,
+        down_flags=down.ws.launch_flags,
     )
     return layout, d, route
 
@@ -258,49 +260,47 @@ def _gemm_routed_layouts(
 def layout_gemm(
     state: LayerState,
     a: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    out: torch.Tensor,
+    out: torch.Tensor | Combine,
     layout: PadLayout,
+    prologue: Prologue,
     *,
     record_hits: bool,
-    **kwargs,
 ) -> None:
     """The mined segmented ``grouped_mixed_gemm`` of ``state``'s B' over ``layout`` on the
     unpaired SM100 2-CTA tile (128-row CTAs, n 256, no N pair), from ``a = (A', A peel,
-    alpha)``. Real rows peel as ``[0 | A' F2^T]``, and the zero-nonce plane's peel head is
-    zero."""
+    alpha)`` read by ``layout.a_rows``. ``prologue`` peels the real rows as ``[0 | A' F2^T]``
+    in the launch (the zero-nonce plane's peel head is zero too)."""
     from pearl_gemm import GroupedMixedGemmConfig, grouped_mixed_gemm
+    from pearl_gemm.grouped_mixed_gemm import ASide, BSide, Groups, Lottery
 
     buffers = state.buffers
     assert buffers is not None
     experts, n_e, k = state.experts, state.lottery_n, state.k
     tile = lottery_tile(state)
-    config = GroupedMixedGemmConfig.pinned(
-        tile_m=128, cluster_n=1, mma_sm=2, tile_n=256, ltile_rows=tile.rows, ltile_cols=tile.cols
+    config = GroupedMixedGemmConfig(
+        ltile_rows=tile.rows, ltile_cols=tile.cols, mma_sm=2, tile_n=256, tile_m=128, cluster_n=1
     )
     grouped_mixed_gemm(
-        a[0],
-        buffers.b_prime.view(experts, n_e, k),
-        a[1],
-        buffers.b_peel.view(experts, n_e, -1),
-        a[2],
-        buffers.inv_alpha_b.view(experts, n_e),
-        buffers.key_a_dev,
-        buffers.threshold_dev,
+        ASide(*a, rows=layout.a_rows),
+        BSide(
+            buffers.b_prime.view(experts, n_e, k),
+            buffers.b_peel.view(experts, n_e, -1),
+            buffers.inv_alpha_b.view(experts, n_e),
+        ),
+        Groups(layout.m_indptr, layout.m_valid),
         out,
-        layout.m_indptr,
-        hit_signal_for(state.weight.device),
-        buffers.seed_b_dev,
-        layout.m_valid,
+        Lottery(
+            buffers.key_a_dev,
+            buffers.threshold_dev,
+            hit_signal_for(state.weight.device),
+            buffers.seed_b_dev,
+            layer_id=state.layer_id,
+            record_hits=record_hits,
+        ),
         config=config,
-        layer_id=state.layer_id,
-        record_hits=record_hits,
         segments=layout.segments,
-        a_rows=layout.a_rows,
         store_rows=layout.store_rows,
-        peel_zero_head=True,
-        active_experts=True,
-        f2=buffers.f2,
-        **kwargs,
+        prologue=prologue,
     )
 
 
@@ -322,6 +322,7 @@ def mine_gate_up(
     stored tiles and its tables through ``down.ws.launch_flags`` for an early ``down_rows``
     start."""
     from pearl_gemm.down_rows import down_rows_supports
+    from pearl_gemm.grouped_mixed_gemm import PeelRows, Prologue
 
     i32 = {"dtype": torch.int32, "device": topk_ids.device}
     positions = torch.empty(topk_ids.numel(), **i32)
@@ -332,7 +333,8 @@ def mine_gate_up(
     out = torch.empty(
         layout.a_rows.numel(), state.lottery_n, dtype=torch.bfloat16, device=source.a_prime.device
     )
-    down_buffers = down.state.buffers
+    buffers, down_buffers = state.buffers, down.state.buffers
+    assert buffers is not None
     if down_buffers is None:
         raise RuntimeError(f"{down.state.layer_name} has no B2' mining state")
     down_source, f2 = down.ws.source, down_buffers.f2
@@ -346,11 +348,8 @@ def mine_gate_up(
         (source.a_prime, source.a_peel, source.alpha),
         out,
         layout,
+        Prologue(launch_flags, peel=PeelRows(buffers.f2, x_scale.reshape(-1)), route=route),
         record_hits=record_hits,
-        x_scale=x_scale.reshape(-1),
-        launch_flags=launch_flags,
-        route=route,
-        down_flags=down.ws.launch_flags,
     )
     return GateUpLaunch(out, layout, pad, real_indptr, positions, down_layout)
 
@@ -378,6 +377,9 @@ def _down_launch(
     from pearl_gemm.grouped_fp8_gemm._kernel import SWIGLU_INTERLEAVE
     from pearl_gemm.grouped_mixed_gemm import (
         ROUTE_TOP_K,
+        Combine,
+        PeelRoutedRows,
+        Prologue,
         early_done_word,
         stored_ready_words,
         tables_ready_word,
@@ -386,6 +388,8 @@ def _down_launch(
     d = launch.down
     assert topk_weights.shape[1] == ROUTE_TOP_K
     state, source, flags = down.state, down.ws.source, down.ws.launch_flags
+    buffers = state.buffers
+    assert buffers is not None
     tword, dword = tables_ready_word(state.experts), early_done_word(state.experts)
     early = DownRowsEarly(
         stored=stored_ready_words(flags, state.experts),
@@ -421,16 +425,13 @@ def _down_launch(
     layout_gemm(
         state,
         (source.a_prime, source.a_peel, down.ws.row_scale),
-        down.combined,
+        # Each routed row's output is added into its token's row.
+        Combine(down.combined, launch.layout.a_rows),
         d,
-        record_hits=record_hits,
-        const_blocks=True,
         # The routed rows' peel as the down GEMM's own F2 jobs, in ``ordered``
         # order; each tile waits only for its expert's rows.
-        peel_order=launch.layout.ordered,
-        peel_indptr=launch.real_indptr,
-        launch_flags=flags,
-        combine_tokens=launch.layout.a_rows,
+        Prologue(flags, peel=PeelRoutedRows(buffers.f2, launch.layout.ordered, launch.real_indptr)),
+        record_hits=record_hits,
     )
     return down.combined
 
@@ -925,7 +926,7 @@ def serve_down(
     out = torch.empty(slots, n_e, dtype=torch.bfloat16, device=device)
     arch = arch_of(device)
     config = unmined_grouped_config(state, bucket, arch)
-    unmined_grouped_gemm(state, a_prime, a_peel, alpha, routing, out, config, arch)
+    unmined_grouped_gemm(state, a_prime, a_peel, alpha, routing, out, config)
     return out
 
 

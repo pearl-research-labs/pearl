@@ -63,8 +63,8 @@ def select_cluster_n(mma_sm: int, cum_m: int, num_groups: int) -> int:
 
 
 def launch_tile_m(config, cum_m: int, num_groups: int) -> int:
-    """The tile height a launch compiles for: the one ``auto`` pinned from the rows
-    it was given, or -- for an explicitly constructed config -- the launch's own.
+    """The tile height a launch compiles for: the config's pin (``auto`` pins it from
+    the rows it was given), or -- unpinned -- the launch's own.
 
     The height is part of the compile-variant key, so a config built by ``auto``
     from a padded row bucket keeps one variant for every launch under that bucket

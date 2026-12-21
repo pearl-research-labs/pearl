@@ -575,6 +575,7 @@ def _grouped_mixed_gemm(
     from pearl_gemm import GroupedMixedGemmConfig, grouped_mixed_gemm
     from pearl_gemm._utils._arch import arch_of
     from pearl_gemm.grouped_fp8_gemm import SCALE_GRANULARITY_MNK
+    from pearl_gemm.grouped_mixed_gemm import ASide, BSide, Groups, Lottery, SwiGLU
 
     from ..moe.row_kernels import indexed_rows_config
 
@@ -608,25 +609,23 @@ def _grouped_mixed_gemm(
         else None
     )
     grouped_mixed_gemm(
-        a_prime,
-        buffers.b_prime.view(experts, n_e, k),
-        a_peel,
-        buffers.b_peel.view(experts, n_e, -1),
-        alpha_a,
-        buffers.inv_alpha_b.view(experts, n_e),
-        pow_key,
-        buffers.threshold_dev,
-        output,
-        routing.m_indptr,
-        hit_signal,
-        buffers.seed_b_dev,
-        routing.m_valid,
+        ASide(a_prime, a_peel, alpha_a, rows=routing.tokens),
+        BSide(
+            buffers.b_prime.view(experts, n_e, k),
+            buffers.b_peel.view(experts, n_e, -1),
+            buffers.inv_alpha_b.view(experts, n_e),
+        ),
+        Groups(routing.m_indptr, routing.m_valid),
+        SwiGLU(output, swiglu_scales) if swiglu else output,
+        Lottery(
+            pow_key,
+            buffers.threshold_dev,
+            hit_signal,
+            buffers.seed_b_dev,
+            layer_id=layer_id,
+            record_hits=record_hits,
+        ),
         config=config,
-        layer_id=layer_id,
-        record_hits=record_hits,
-        swiglu=swiglu,
-        swiglu_scales=swiglu_scales,
-        a_rows=routing.tokens,
     )
     return output if swiglu_scales is None else (output, swiglu_scales)
 
