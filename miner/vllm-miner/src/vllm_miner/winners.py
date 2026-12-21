@@ -12,14 +12,14 @@ from miner_base.commitment import commit_planes
 from miner_base.protocol import a_keys
 from miner_utils import get_logger
 
-from .capture import disable_device_mining
-from .mining_config import activation_commit_leaf, threshold_bytes_for, tile_indices
-from .state import JobContext, LayerState, all_states, lookup_state_by_layer_id
+from .layer_state import JobContext, LayerState, all_states, lookup_state_by_layer_id
+from .mining.gate import disable_device_mining
+from .mining.lottery import activation_commit_leaf, threshold_bytes_for, tile_indices
 
 if TYPE_CHECKING:
     from pearl_gemm import Hit, HitSignal
 
-    from .pipeline import LeasePool
+    from .mining.pipeline import LeasePool
 
 _LOGGER = get_logger(__name__)
 _WINNER_HANDOFF_TIMEOUT_S = 30.0
@@ -106,7 +106,7 @@ class WinnerCheckCallback:
         try:
             # A key-less take can meet a captured MoE record: pass the
             # freeze slot so one its epilogue has not inspected stays put.
-            from . import graph_replay
+            from .mining import credit as graph_replay
 
             hit = self.signal.take_owned_hit(
                 moe_slot=graph_replay.moe_freeze_slot(self.signal.device),
@@ -215,7 +215,7 @@ class WinnerCheckCallback:
         safety net: planes that do not reproduce the hit's ``commitment_hash_A``
         never open a proof.
         """
-        from .zero_pad import ZERO_PAD_LEAF, stages_layer
+        from .moe.pad_block import ZERO_PAD_LEAF, stages_layer
 
         frozen = hit.moe_launch
         if frozen is None:

@@ -59,7 +59,7 @@ def moe_config(**overrides):
 def new_method(**overrides):
     """A ``PearlFp8MoEMethod`` with the fields its host-side paths read (its constructor
     needs a device and a loaded delegate)."""
-    from vllm_miner.fp8_moe import PearlFp8MoEMethod
+    from vllm_miner.moe.method import PearlFp8MoEMethod
 
     method = object.__new__(PearlFp8MoEMethod)
     fields = {
@@ -90,7 +90,8 @@ def new_method(**overrides):
 
 def bare_method(monkeypatch, *, capability=(10, 0), mineable_shape=True, **overrides):
     """:func:`new_method` on a patched device capability."""
-    from vllm_miner import fp8_moe, lps
+    from vllm_miner.moe import decode_pad as lps
+    from vllm_miner.moe import method as fp8_moe
 
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: capability)
@@ -124,9 +125,9 @@ def make_moe_layer(
     weights times ``scale``: serving from B', registered, prepared for a job no tile wins and
     linked. ``swiglu`` commits the gate/up rows interleaved. Undo with :func:`drop_moe_layer`."""
     from _mining_jobs import mining_job
-    from vllm_miner import w2_lps
-    from vllm_miner.job_prep import prepare_layer
-    from vllm_miner.state import create_layer_state, register_state
+    from vllm_miner.b_side.prepare import prepare_layer
+    from vllm_miner.layer_state import create_layer_state, register_state
+    from vllm_miner.moe import decode_pad_down as w2_lps
 
     torch.manual_seed(seed)
     w13 = (torch.randn(experts * 2 * inter, hidden, dtype=torch.bfloat16) * scale).cuda()
@@ -144,7 +145,7 @@ def make_moe_layer(
 
 
 def drop_moe_layer(up, down) -> None:
-    from vllm_miner.state import unregister_state
+    from vllm_miner.layer_state import unregister_state
 
     for state in (up, down):
         unregister_state(state)

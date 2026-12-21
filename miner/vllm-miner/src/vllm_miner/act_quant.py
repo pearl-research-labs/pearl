@@ -4,7 +4,7 @@ from functools import cache
 
 import torch
 
-from .mining_config import SCALE_BLOCK
+from .mining.lottery import SCALE_BLOCK
 
 _FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 

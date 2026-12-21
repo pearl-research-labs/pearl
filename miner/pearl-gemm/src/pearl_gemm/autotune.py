@@ -227,7 +227,7 @@ MIXED_GEMM_SPACE: list[dict] = [
     {"tile_m": 128, "tile_n": 128, "cluster_m": 1, "cluster_n": 1},
 ]
 
-# Must stay in sync with ``vllm_miner.mining_config.select_tile``:
+# Must stay in sync with ``vllm_miner.mining.lottery.select_tile``:
 # 4x64 wherever it fits, 16x32 next, 4x128 fallback. ltile_cols is a job-key
 # commitment, not a free knob; the sweep injects it so n=576 / n=2752 are
 # launchable.

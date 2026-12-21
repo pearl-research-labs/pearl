@@ -163,7 +163,7 @@ and `MINER_PIN_MINING_JOB` (default `false`; see
 
 ### Prefill cadence
 
-The plugin makes `vllm_miner.scheduler.StrictCadenceAsyncScheduler` vLLM's
+The plugin makes `vllm_miner.plugin.scheduler.StrictCadenceAsyncScheduler` vLLM's
 default scheduler (the log names the active one; a `--scheduler-cls` you pass
 is kept, and then the rules below are off). With data parallelism and
 `--prefill-schedule-interval N`, every prefill runs on a step that is a
