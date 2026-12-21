@@ -7,6 +7,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useWalletStore } from '../store/walletStore';
 import { getErrorMessage } from '../lib/utils';
 import { parseSeedInput } from '../lib/seed-input';
+import { isValidFilename } from '../../../utils/filename-utils';
 import PasswordStrength from './create-wallet/PasswordStrength';
 
 type ImportStep = 'seed-input' | 'passphrase-setup';
@@ -52,9 +53,12 @@ export default function ImportAccount() {
       setWalletNameError(null);
 
       const timeoutId = setTimeout(() => {
-        if (existingWallets.map(wallet => wallet.toLowerCase()).includes(walletName.trim().toLowerCase())) {
+        const trimmedName = walletName.trim();
+        if (!isValidFilename(trimmedName)) {
+          setWalletNameError('Invalid wallet name');
+        } else if (existingWallets.map(wallet => wallet.toLowerCase()).includes(trimmedName.toLowerCase())) {
           setWalletNameError(
-            `A wallet named "${walletName.trim()}" already exists. Please choose a different name.`
+            `A wallet named "${trimmedName}" already exists. Please choose a different name.`
           );
         } else {
           setWalletNameError(null);
@@ -71,6 +75,11 @@ export default function ImportAccount() {
   const handleSeedSubmit = async () => {
     if (!walletName.trim()) {
       setError('Please enter a wallet name');
+      return;
+    }
+
+    if (!isValidFilename(walletName.trim())) {
+      setError('Invalid wallet name');
       return;
     }
 
@@ -116,7 +125,7 @@ export default function ImportAccount() {
 
     try {
       await window.appBridge.manager.import({
-        name: walletName,
+        name: walletName.trim(),
         seed: normalizedSeed || seed.trim(),
         password: passphrase,
       });

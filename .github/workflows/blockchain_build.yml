@@ -78,6 +78,19 @@ jobs:
           fi
           task build:blockchain
 
+      - name: Check binary architecture
+        shell: bash
+        run: |
+          case "${{ matrix.goarch }}" in
+            amd64) re='x86[-_]64' ;;
+            arm64) re='aarch64|arm64' ;;
+            *) echo "error: unsupported goarch '${{ matrix.goarch }}' (want amd64 or arm64)"; exit 1 ;;
+          esac
+          for b in bin/pearld bin/prlctl bin/oyster bin/oystercli; do
+            out=$(file -b "$b"); echo "$b: $out"
+            grep -Eiq "$re" <<<"$out" || { echo "::error::$b is not ${{ matrix.goarch }}: $out"; exit 1; }
+          done
+
       - name: Package binaries (Unix)
         if: matrix.goos != 'windows'
         run: |

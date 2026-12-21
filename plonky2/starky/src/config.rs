@@ -62,6 +62,7 @@ impl StarkConfig {
                 rate_bits: 1,
                 cap_height: 4,
                 proof_of_work_bits: 16,
+                batching_proof_of_work_bits: 0,
                 reduction_strategy: FriReductionStrategy::ConstantArityBits(4, 5),
                 num_query_rounds: 84,
             },
@@ -145,6 +146,53 @@ impl StarkConfig {
     }
 }
 
+/// Parameters of a batched STARK proof: the shared [`StarkConfig`] plus the batch transcript's grinds.
+#[derive(Clone, Debug)]
+pub struct BatchStarkConfig {
+    /// Constraint-combiner and FRI parameters.
+    pub stark_config: StarkConfig,
+    /// Grinding bits before the lookup challenges are drawn (0 = none).
+    pub ctl_proof_of_work_bits: u32,
+    /// Grinding bits before the opening point is drawn (0 = none).
+    pub ood_proof_of_work_bits: u32,
+}
+
+impl From<StarkConfig> for BatchStarkConfig {
+    /// A batch configuration without extra grinds.
+    fn from(stark_config: StarkConfig) -> Self {
+        Self {
+            stark_config,
+            ctl_proof_of_work_bits: 0,
+            ood_proof_of_work_bits: 0,
+        }
+    }
+}
+
+impl BatchStarkConfig {
+    /// Observes this [`BatchStarkConfig`] for the given [`Challenger`].
+    pub fn observe<F: RichField, H: Hasher<F>>(&self, challenger: &mut Challenger<F, H>) {
+        self.stark_config.observe(challenger);
+        challenger.observe_element(F::from_canonical_u32(self.ctl_proof_of_work_bits));
+        challenger.observe_element(F::from_canonical_u32(self.ood_proof_of_work_bits));
+    }
+
+    /// Observes this [`BatchStarkConfig`] for the given [`RecursiveChallenger`].
+    pub(crate) fn observe_target<F, H, const D: usize>(
+        &self,
+        builder: &mut CircuitBuilder<F, D>,
+        challenger: &mut RecursiveChallenger<F, H, D>,
+    ) where
+        F: RichField + Extendable<D>,
+        H: AlgebraicHasher<F>,
+    {
+        self.stark_config.observe_target(builder, challenger);
+        challenger
+            .observe_element(builder.constant(F::from_canonical_u32(self.ctl_proof_of_work_bits)));
+        challenger
+            .observe_element(builder.constant(F::from_canonical_u32(self.ood_proof_of_work_bits)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use plonky2::field::goldilocks_field::GoldilocksField;
@@ -166,6 +214,7 @@ mod tests {
                 rate_bits: 3,
                 cap_height: 4,
                 proof_of_work_bits: 16,
+                batching_proof_of_work_bits: 0,
                 reduction_strategy: FriReductionStrategy::ConstantArityBits(4, 5),
                 num_query_rounds: 28,
             },
@@ -185,6 +234,7 @@ mod tests {
                 rate_bits: 1,
                 cap_height: 4,
                 proof_of_work_bits: 16,
+                batching_proof_of_work_bits: 0,
                 reduction_strategy: FriReductionStrategy::ConstantArityBits(4, 5),
                 num_query_rounds: 50,
             },

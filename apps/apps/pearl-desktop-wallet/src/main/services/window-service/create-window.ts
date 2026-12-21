@@ -1,8 +1,12 @@
 import { BrowserWindow, shell } from 'electron';
 import { join } from 'path';
 import { is } from '@electron-toolkit/utils';
+import { isAllowedExternalUrl, isAllowedNavigationUrl } from '../../utils/external-url';
 
 function createMainWindow(): BrowserWindow {
+  const htmlPath = join(__dirname, '../renderer/index.html');
+  const devRendererUrl = process.env['ELECTRON_RENDERER_URL'];
+
   const mainWindow = new BrowserWindow({
     width: 1000,
     height: 900,
@@ -14,10 +18,12 @@ function createMainWindow(): BrowserWindow {
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
-      preload: join(__dirname, '../preload/index.mjs'),
-      sandbox: false,
+      // Sandboxed preload scripts must be CommonJS; electron.vite.config.ts emits index.cjs.
+      preload: join(__dirname, '../preload/index.cjs'),
+      sandbox: true,
       nodeIntegration: false,
       contextIsolation: true,
+      devTools: is.dev,
     },
     useContentSize: false,
   });
@@ -27,9 +33,31 @@ function createMainWindow(): BrowserWindow {
   });
 
   mainWindow.webContents.setWindowOpenHandler(details => {
-    shell.openExternal(details.url);
+    if (isAllowedExternalUrl(details.url)) {
+      void shell.openExternal(details.url).catch(error => {
+        console.error('[Main] Failed to open external URL:', error);
+      });
+    } else {
+      console.warn('[Main] Blocked opening disallowed external URL');
+    }
     return { action: 'deny' };
   });
+
+  const guardNavigation = (event: { preventDefault: () => void }, url: string) => {
+    if (
+      !isAllowedNavigationUrl(url, {
+        isDev: is.dev,
+        devRendererUrl,
+        prodRendererHtmlPath: htmlPath,
+      })
+    ) {
+      console.warn('[Main] Blocked unexpected renderer navigation');
+      event.preventDefault();
+    }
+  };
+
+  mainWindow.webContents.on('will-navigate', guardNavigation);
+  mainWindow.webContents.on('will-redirect', guardNavigation);
 
   mainWindow.webContents.on('did-fail-load', (_, errorCode, errorDescription, validatedURL) => {
     console.error('[Main] Renderer failed to load:', errorCode, errorDescription, validatedURL);
@@ -39,10 +67,9 @@ function createMainWindow(): BrowserWindow {
     console.error('[Main] Renderer process crashed');
   });
 
-  if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-    mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL']);
+  if (is.dev && devRendererUrl) {
+    mainWindow.loadURL(devRendererUrl);
   } else {
-    const htmlPath = join(__dirname, '../renderer/index.html');
     mainWindow.loadFile(htmlPath);
   }
 

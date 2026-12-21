@@ -1,6 +1,7 @@
 import { app, shell } from 'electron';
 import { EventEmitter } from 'node:events';
 import log from 'electron-log';
+import { isAllowedGithubReleaseUrl, resolveGithubReleaseUrl } from '../../utils/external-url';
 import {
   classifyUpdate,
   compareSemver,
@@ -137,12 +138,17 @@ class UpdateService extends EventEmitter {
   }
 
   async openReleasePage(): Promise<void> {
-    const url = this.status.releaseUrl ?? this.defaultReleasesUrl();
-    await shell.openExternal(url);
-  }
-
-  private defaultReleasesUrl(): string {
-    return `https://github.com/${this.options.owner}/${this.options.repo}/releases`;
+    const url = resolveGithubReleaseUrl(
+      this.status.releaseUrl,
+      this.options.owner,
+      this.options.repo
+    );
+    try {
+      await shell.openExternal(url);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log.warn('[UpdateService] Failed to open release page:', message);
+    }
   }
 
   private async performCheck(): Promise<UpdateStatus> {
@@ -172,11 +178,18 @@ class UpdateService extends EventEmitter {
 
     const { release, version } = candidate;
     const severity = classifyUpdate(local, version);
+    const validatedReleaseUrl = isAllowedGithubReleaseUrl(
+      release.html_url,
+      this.options.owner,
+      this.options.repo
+    )
+      ? new URL(release.html_url).toString()
+      : null;
     const next: UpdateStatus = {
       severity,
       localVersion,
       latestVersion: version.raw,
-      releaseUrl: release.html_url,
+      releaseUrl: validatedReleaseUrl,
       releaseName: release.name,
       publishedAt: release.published_at,
       checkedAt: Date.now(),

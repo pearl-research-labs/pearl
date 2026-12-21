@@ -63,6 +63,9 @@ type tapscriptExecutionCtx struct {
 	// Hashed once at context setup so annex hashing stays O(1) in the number of sigops.
 	annexHash []byte
 
+	// Hashed on the first SIGHASH_SINGLE check, so later checks don't re-hash the output.
+	singleOutputHash []byte
+
 	codeSepPos uint32
 
 	tapLeafHash chainhash.Hash
@@ -1014,6 +1017,16 @@ func (vm *Engine) CalcTapscriptSigHash(hashCache *TxSigHashes, hashType SigHashT
 	))
 	if vm.tapscriptCtx.annexHash != nil {
 		opts = append(opts, withAnnexHash(vm.tapscriptCtx.annexHash))
+	}
+	if hashType&sigHashMask == SigHashSingle && inputIndex < len(tx.TxOut) {
+		if vm.tapscriptCtx.singleOutputHash == nil {
+			outputHash, err := hashTxOut(tx.TxOut[inputIndex])
+			if err != nil {
+				return nil, err
+			}
+			vm.tapscriptCtx.singleOutputHash = outputHash
+		}
+		opts = append(opts, withSingleOutputHash(vm.tapscriptCtx.singleOutputHash))
 	}
 
 	return calcTaprootSignatureHashRaw(

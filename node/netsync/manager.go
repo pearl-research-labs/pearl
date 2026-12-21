@@ -20,6 +20,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/metrics"
 	peerpkg "github.com/pearl-research-labs/pearl/node/peer"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -60,6 +61,16 @@ const (
 	// lowQualityStrikeLimit is the strike count at which a peer is
 	// downgraded back to low-quality (see nonTipStrikes).
 	lowQualityStrikeLimit = 5
+
+	// lowQualityFetchRate (per second) and lowQualityFetchBurst bound,
+	// across all peers, how many blocks are fetched on a low-quality
+	// peer's headers. A certificate's claimed jackpot costs nothing to
+	// fake, yet every fetched block pays a full proof verification under
+	// the chain lock, and an attacker can open as many low-quality
+	// connections as it has addresses. Honest blocks arrive minutes
+	// apart, and high-quality peers are not limited.
+	lowQualityFetchRate  = rate.Limit(0.5)
+	lowQualityFetchBurst = 8
 )
 
 // zeroHash is the zero value hash (all zeros).  It is defined as a convenience.
@@ -99,7 +110,9 @@ type headersMsg struct {
 type notFoundMsg struct {
 	notFound *wire.MsgNotFound
 	peer     *peerpkg.Peer
-	reply    chan struct{}
+
+	// reply receives the number of transaction entries that answered a request we sent the peer.
+	reply chan uint32
 }
 
 // donePeerMsg signifies a newly disconnected peer to the block handler.
@@ -275,6 +288,10 @@ type SyncManager struct {
 	// pickSyncCandidate skips entries within syncPeerCooldown and
 	// lazy-evicts expired ones.
 	recentlyFailedSync map[string]time.Time
+
+	// lowQualityFetches is the node-wide budget of blocks fetched on a
+	// low-quality peer's headers.
+	lowQualityFetches *rate.Limiter
 }
 
 // resetHeaderState sets the headers-first mode state to values appropriate for
@@ -283,6 +300,7 @@ func (sm *SyncManager) resetHeaderState(newestHash *chainhash.Hash, newestHeight
 	sm.headersFirstMode = false
 	sm.headerList.Init()
 	sm.startHeader = nil
+	sm.nextCheckpoint = sm.findNextHeaderCheckpoint(newestHeight)
 
 	// When there is a next checkpoint, add an entry for the latest known
 	// block into the header pool.  This allows the next downloaded header
@@ -434,6 +452,7 @@ func (sm *SyncManager) startSync() {
 	// and fully validate them.  Finally, regression test mode does
 	// not support the headers-first approach so do normal block
 	// downloads when in regression test mode.
+	sm.resetHeaderState(&best.Hash, best.Height)
 	if sm.nextCheckpoint != nil &&
 		best.Height < sm.nextCheckpoint.Height &&
 		sm.chainParams.Name != chaincfg.RegressionNetParams.Name {
@@ -708,6 +727,13 @@ func (sm *SyncManager) requestReleasedBlock(hash chainhash.Hash, except *peerpkg
 			announced == nil || *announced != hash {
 			continue
 		}
+		if _, owed := state.requestedBlocks[hash]; owed {
+			continue // no reason to request twice.
+		}
+		// A low-quality announcer is asked only within the shared fetch budget.
+		if !isPeerHighQuality(state) && !sm.lowQualityFetches.Allow() {
+			continue
+		}
 		if sm.requestBlock(peer, state, hash) {
 			return
 		}
@@ -830,6 +856,14 @@ func (sm *SyncManager) current() bool {
 	return true
 }
 
+// belowCheckpoints reports whether the tip is under the last checkpoint, where only headers-first sync may pick the
+// blocks to fetch.
+func (sm *SyncManager) belowCheckpoints() bool {
+	// Regtest has no headers-first sync.
+	return sm.chainParams.Name != chaincfg.RegressionNetParams.Name &&
+		sm.findNextHeaderCheckpoint(sm.chain.BestSnapshot().Height) != nil
+}
+
 // requestMissingAncestor asks the orphan's sender, which must hold the missing
 // ancestor to have relayed the orphan, even while another peer is fetching it:
 // that peer may be withholding the ancestor while refreshing its deadline, and
@@ -903,7 +937,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) error {
 
 	// Remove block from request maps. Either chain will know about it and
 	// so we shouldn't have any more instances of trying to fetch it, or we
-	// will fail the insert and thus we'll retry next time we get an inv.
+	// will fail the insert and ask an announcer for it below.
 	delete(state.requestedBlocks, *blockHash)
 	delete(sm.requestedBlocks, *blockHash)
 
@@ -947,7 +981,15 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) error {
 		// send it.
 		code, reason := mempool.ErrToRejectErr(err)
 		peer.PushRejectMsg(wire.CmdBlock, code, reason, blockHash, false)
+
+		// A copy rejected before it was stored, such as one with corrupted proof bytes or witness, carries the same
+		// hash as the genuine block, which an honest announcer may still have.
+		sm.requestReleasedBlock(*blockHash, peer)
 		return err
+	}
+	if isMainChain {
+		log.Infof("Block %v (height %d) from peer %s connected to main chain",
+			blockHash, bmsg.block.Height(), peer)
 	}
 
 	// Meta-data about the new block this peer is reporting. We use this
@@ -1150,6 +1192,9 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 	// block we already have, then request getdata for any headers we
 	// don't yet have and haven't already requested.
 	if !sm.headersFirstMode {
+		if sm.belowCheckpoints() {
+			return
+		}
 		if msg.Headers[0].BlockCertificate() != nil {
 			log.Warnf("Peer %s sent certificate-bearing headers outside "+
 				"headersFirst mode -- disconnecting", peer.Addr())
@@ -1182,6 +1227,11 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 			}
 			if have, err := sm.chain.HaveBlock(&hash); err != nil || have {
 				continue
+			}
+			if !isPeerHighQuality(state) && !sm.lowQualityFetches.Allow() {
+				log.Debugf("Not fetching block %v announced by low-quality peer %s: fetch budget spent", hash, peer)
+
+				break
 			}
 			if !sm.trackBlockRequest(state, hash) {
 				continue
@@ -1324,14 +1374,17 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 	}
 }
 
-// handleNotFoundMsg handles notfound messages from all peers.
-func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
+// handleNotFoundMsg handles notfound messages from all peers. It returns how many transaction entries settled a
+// request we had outstanding with the peer. A hash settles at most one request, so repeating it does not count.
+func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) uint32 {
 	peer := nfmsg.peer
 	state, exists := sm.peerStates[peer]
 	if !exists {
 		log.Warnf("Received notfound message from unknown peer %s", peer)
-		return
+		return 0
 	}
+
+	var requestedTxns uint32
 	for _, inv := range nfmsg.notFound.InvList {
 		// verify the hash was actually announced by the peer
 		// before deleting from the global requested maps.
@@ -1351,9 +1404,12 @@ func (sm *SyncManager) handleNotFoundMsg(nfmsg *notFoundMsg) {
 			if _, exists := state.requestedTxns[inv.Hash]; exists {
 				delete(state.requestedTxns, inv.Hash)
 				delete(sm.requestedTxns, inv.Hash)
+				requestedTxns++
 			}
 		}
 	}
+
+	return requestedTxns
 }
 
 // haveInventory returns whether or not the inventory represented by the passed
@@ -1433,6 +1489,10 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 	// previously announced.
 	if lastBlock != -1 && (peer != sm.syncPeer || sm.current()) {
 		peer.UpdateLastAnnouncedBlock(&invVects[lastBlock].Hash)
+	}
+
+	if sm.belowCheckpoints() {
+		return
 	}
 
 	// Ignore invs from peers that aren't the sync peer if we are not current. Helps prevent fetching a mass of
@@ -1633,8 +1693,7 @@ func (sm *SyncManager) processMessage(m interface{}) {
 		msg.reply <- struct{}{}
 
 	case *notFoundMsg:
-		sm.handleNotFoundMsg(msg)
-		msg.reply <- struct{}{}
+		msg.reply <- sm.handleNotFoundMsg(msg)
 
 	case *donePeerMsg:
 		sm.handleDonePeerMsg(msg.peer)
@@ -1899,17 +1958,17 @@ func (sm *SyncManager) QueueHeaders(headers *wire.MsgHeaders, peer *peerpkg.Peer
 	sm.msgChan <- &headersMsg{headers: headers, peer: peer, reply: done}
 }
 
-// QueueNotFound adds the passed notfound message and peer to the block handling
-// queue. Responds to the done channel argument after the notfound message is
-// processed.
-func (sm *SyncManager) QueueNotFound(notFound *wire.MsgNotFound, peer *peerpkg.Peer, done chan struct{}) {
+// HandleNotFound queues the passed notfound message from peer to the sync manager and waits until it is processed.
+// It returns how many transaction entries answered a request we had outstanding with the peer.
+func (sm *SyncManager) HandleNotFound(notFound *wire.MsgNotFound, peer *peerpkg.Peer) uint32 {
 	if atomic.LoadInt32(&sm.shutdown) != 0 {
-		done <- struct{}{}
-
-		return
+		return 0
 	}
 
-	sm.msgChan <- &notFoundMsg{notFound: notFound, peer: peer, reply: done}
+	reply := make(chan uint32, 1)
+	sm.msgChan <- &notFoundMsg{notFound: notFound, peer: peer, reply: reply}
+
+	return <-reply
 }
 
 // DonePeer informs the blockmanager that a peer has disconnected.
@@ -2024,16 +2083,12 @@ func New(config *Config) (*SyncManager, error) {
 		quit:               make(chan struct{}),
 		feeEstimator:       config.FeeEstimator,
 		recentlyFailedSync: make(map[string]time.Time),
+		lowQualityFetches:  rate.NewLimiter(lowQualityFetchRate, lowQualityFetchBurst),
 	}
 
 	best := sm.chain.BestSnapshot()
-	if !config.DisableCheckpoints {
-		// Initialize the next checkpoint based on the current height.
-		sm.nextCheckpoint = sm.findNextHeaderCheckpoint(best.Height)
-		if sm.nextCheckpoint != nil {
-			sm.resetHeaderState(&best.Hash, best.Height)
-		}
-	} else {
+	sm.resetHeaderState(&best.Hash, best.Height)
+	if config.DisableCheckpoints {
 		log.Info("Checkpoints are disabled")
 	}
 
