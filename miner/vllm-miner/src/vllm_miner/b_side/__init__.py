@@ -1,10 +1,11 @@
 """B side of a mining job: prepare a layer's noised B' for a job on the GPU or
 on the CPU, and re-read the committed rows a proof opens.
 
-Here: the memfd-backed host tensors the CPU B helper process maps (a layer's host planes,
-the result slots). memfd, not /dev/shm, avoids the tmpfs size limit."""
+Here: host tensors the CPU B helper process maps (a layer's host planes, the result
+slots). They are memfd-backed, not /dev/shm, which avoids the tmpfs size limit."""
 
 import contextlib
+import math
 import mmap
 import os
 import tempfile
@@ -18,7 +19,7 @@ _SHARED_ATTR = "_pearl_shared_region"
 
 
 class _Region:
-    """Owns a shared tensor's file descriptor: closed with the last tensor referencing it."""
+    """Closes a shared tensor's file descriptor with the last tensor referencing it."""
 
     def __init__(self, fd: int, nbytes: int) -> None:
         self.fd = fd
@@ -60,8 +61,8 @@ def _map_memfd(fd: int, nbytes: int, dtype: torch.dtype, shape: tuple[int, ...])
 
 
 def _unlinked_file(directory: str, nbytes: int) -> int | None:
-    """An unnamed file of ``nbytes`` in ``directory`` with its blocks reserved (it is gone
-    when its last descriptor and mapping close), or None when the directory cannot hold it."""
+    """An unnamed file of ``nbytes`` reserved blocks in ``directory``, or None when the
+    directory cannot hold it."""
     fd = None
     try:
         os.makedirs(directory, exist_ok=True)
@@ -84,15 +85,11 @@ def _unlinked_file(directory: str, nbytes: int) -> int | None:
 def shared_empty(
     shape: tuple[int, ...] | torch.Size, dtype: torch.dtype, *, directory: str | None = None
 ) -> torch.Tensor:
-    """A host tensor another process can map (:func:`shared_handle`, :func:`attach`).
-
-    It is anonymous memory unless ``directory`` is given; then it maps an unnamed file
-    there, so its pages are file-backed: the kernel writes them out and may drop them under
-    memory pressure, and a later read faults them back from the disk."""
+    """A host tensor another process can map (:func:`shared_handle`, :func:`attach`):
+    anonymous memory, or with ``directory`` an unnamed file there, whose pages the kernel
+    may write out and drop under memory pressure."""
     shape = tuple(int(dim) for dim in shape)
-    nbytes = torch.empty(0, dtype=dtype).element_size()
-    for dim in shape:
-        nbytes *= dim
+    nbytes = math.prod(shape) * dtype.itemsize
     if nbytes <= 0:
         raise ValueError(f"a shared host tensor needs a nonempty shape, got {shape}")
     fd = _unlinked_file(directory, nbytes) if directory else None

@@ -4,6 +4,7 @@ planes; evicting the planes rewrites every parameter alias; and at startup vLLM'
 sees the planes-free footprint, and a layer without its load-time B fails startup (host-only)."""
 
 import json
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -108,21 +109,21 @@ def test_plane_sources_need_a_pinned_job_and_a_checkpoint(tmp_path, monkeypatch,
     def make(model, revision):
         return CheckpointExpertRows(PREFIX, GLOBAL_EXPERTS, 2 * HALF, model, revision)
 
-    assert quant_method._checkpoint_plane_source(make) is None  # no checkpoint yet
+    assert quant_method.checkpoint_plane_source(make) is None  # no checkpoint yet
     _write_experts(tmp_path, seed=1)
-    assert isinstance(quant_method._checkpoint_plane_source(make), CheckpointExpertRows)
+    assert isinstance(quant_method.checkpoint_plane_source(make), CheckpointExpertRows)
 
     def broken(model, revision):
         raise TypeError("a programming error")
 
     with pytest.raises(TypeError):
-        quant_method._checkpoint_plane_source(broken)
+        quant_method.checkpoint_plane_source(broken)
     for unpinned in (
         MinerSettings(no_gateway=True),
         MinerSettings(no_gateway=True, pin_mining_job=True, no_mining=True),
     ):
         monkeypatch.setattr(settings_module, "_miner_settings", unpinned)
-        assert quant_method._checkpoint_plane_source(make) is None
+        assert quant_method.checkpoint_plane_source(make) is None
 
 
 def _dense_dequant(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -231,6 +232,11 @@ def test_linear_rows_read_block_fp8_and_bf16_checkpoints(tmp_path):
     for rows in (slice(0, n), slice(BLOCK - 1, 2 * BLOCK + 1), slice(n - 7, n)):
         assert torch.equal(fp8(rows), expected[rows])
         assert torch.equal(plain(rows), bf16[rows])
+    assert torch.equal(plain(slice(None)), bf16)
+    assert torch.equal(plain(slice(n - 7, None)), bf16[n - 7 :])
+    assert plain(slice(5, 5)).shape == (0, K)
+    with pytest.raises(ValueError, match="contiguous"):
+        plain(slice(0, 8, 2))
     with pytest.raises(ValueError, match="in the checkpoint"):
         CheckpointLinearRows(LINEAR, n, 2 * K, None, str(bf16_dir), None)
     with pytest.raises(ValueError, match="stores no"):
@@ -377,17 +383,6 @@ def test_eviction_keeps_every_parameter_alias_in_bounds():
     assert params[0].shape == (n, k) and params[1].shape == (n, k // 8)
 
 
-def test_linear_rows_normalize_open_and_empty_slices(tmp_path):
-    weight = torch.randn(64, 32).to(torch.bfloat16)
-    save_file({"lin.weight": weight}, str(tmp_path / "model.safetensors"))
-    rows = CheckpointLinearRows("lin", 64, 32, None, str(tmp_path), None)
-    assert torch.equal(rows(slice(None)), weight)
-    assert torch.equal(rows(slice(60, None)), weight[60:])
-    assert rows(slice(5, 5)).shape == (0, 32)
-    with pytest.raises(ValueError, match="contiguous"):
-        rows(slice(0, 8, 2))
-
-
 def test_ue8m0_requant_of_a_partial_block_matches_the_zero_padded_block():
     generator = torch.Generator().manual_seed(0)
     full = (torch.randn(256, 256, generator=generator) * 0.5).to(torch.float8_e4m3fn)
@@ -498,9 +493,9 @@ def test_pinned_dense_fallback_warms_before_nested_profiling_capture(startup, mo
         assert warmed == [dense]
         return 4096
 
-    nested = runtime._make_capture_model_wrapper(capture)
-    profile = runtime._make_available_memory_wrapper
-    assert profile(lambda runner: nested(runner, profile_only=True))(object()) == 4096
+    nested = partial(runtime._capture_model, capture)
+    profile = partial(runtime._determine_available_memory, lambda r: nested(r, profile_only=True))
+    assert profile(object()) == 4096
 
 
 def test_pinned_mined_profile_warms_and_votes_before_the_capture_gate(startup, monkeypatch):
@@ -542,9 +537,9 @@ def test_pinned_mined_profile_warms_and_votes_before_the_capture_gate(startup, m
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(runtime, "mining_suspended_for_capture", lambda _: graph_setup_no_mining())
     monkeypatch.setattr(runtime, "estimate_peak_mining_bytes", lambda: 0)
-    nested = runtime._make_capture_model_wrapper(lambda _self, *, profile_only: 4096)
-    profile = runtime._make_available_memory_wrapper
-    assert profile(lambda runner: nested(runner, profile_only=True))(object()) == 4096
+    nested = partial(runtime._capture_model, lambda _self, *, profile_only: 4096)
+    profile = partial(runtime._determine_available_memory, lambda r: nested(r, profile_only=True))
+    assert profile(object()) == 4096
     assert not runtime._profile_mining_ready.get()
     # Every warm-up and prime precedes the ranks' vote, and the vote the mined capture.
     assert events[-2:] == ["vote", "mined capture"]

@@ -14,7 +14,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import torch
 import torch.multiprocessing as mp
@@ -23,24 +22,27 @@ from miner_base.protocol import Device
 from miner_utils import get_logger
 from pearl_gateway.comm.dataclasses import STATE_WINDOW_DEPTH, MiningJob
 
+from ..layer_state import LayerState, all_states
 from ..mining.gate import gpu_mining_producer
 from ..mining.lottery import JOB_B_TENSORS, job_b_tensors
 from ..settings import parse_cpu_list, runtime_settings
 from . import SharedHandle, attach, shared_empty, shared_handle
-
-if TYPE_CHECKING:
-    from ..layer_state import LayerState
-    from .cpu_compute import CpuBContext, RowScales
+from .cpu_compute import (
+    ARITHMETIC,
+    CpuBContext,
+    RowScales,
+    prepare_b_cpu,
+    with_b_proof,
+    without_b_proof,
+)
 
 _LOGGER = get_logger(__name__)
 _POLL_S = 0.01
-# How often a worker waiting for the staging checks that its holder still mines.
-_DISABLED_POLL_S = 0.1
+_DISABLED_POLL_S = 0.1  # how often a staging wait checks that its holder still mines
 _CLOSE_TIMEOUT_S = 10.0
 _HELPER_ENV = {"THP_MEM_ALLOC_ENABLE": "1"}
 _NVIDIA_GPUS = Path("/proc/driver/nvidia/gpus")
 _PCI_DEVICES = Path("/sys/bus/pci/devices")
-_SLOTS = 3
 
 
 def gpu_local_cpus(device: torch.device) -> tuple[int, ...]:
@@ -73,22 +75,11 @@ def gpu_local_cpus(device: torch.device) -> tuple[int, ...]:
 
 
 @contextmanager
-def _environ(updates: dict[str, str]) -> Iterator[None]:
-    previous = {name: os.environ.get(name) for name in updates}
-    os.environ.update(updates)
-    try:
-        yield
-    finally:
-        for name, value in previous.items():
-            if value is None:
-                os.environ.pop(name)
-            else:
-                os.environ[name] = value
-
-
-@contextmanager
-def _children_allowed() -> Iterator[None]:
-    """Allow vLLM's daemonic multiproc workers to spawn the daemonic CPU B helper."""
+def _helper_spawn_context() -> Iterator[None]:
+    """The helper's environment, and vLLM's daemonic multiproc workers allowed to spawn the
+    daemonic helper."""
+    previous = {name: os.environ.get(name) for name in _HELPER_ENV}
+    os.environ.update(_HELPER_ENV)
     config = multiprocessing.current_process()._config
     daemon = config.pop("daemon", None)
     try:
@@ -96,6 +87,11 @@ def _children_allowed() -> Iterator[None]:
     finally:
         if daemon is not None:
             config["daemon"] = daemon
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name)
+            else:
+                os.environ[name] = value
 
 
 class PreparationProcessError(RuntimeError):
@@ -117,30 +113,30 @@ def _unpin(buffer: torch.Tensor) -> None:
     _check_cuda(torch.cuda.cudart().cudaHostUnregister(buffer.data_ptr()))
 
 
-def _shared(tensor: torch.Tensor) -> SharedHandle | torch.Tensor:
+def _handle(
+    tensor: torch.Tensor, dtype: torch.dtype | None = None, shape: tuple[int, ...] = ()
+) -> SharedHandle:
+    """``tensor``'s shared handle, or with ``dtype`` one over its first bytes as ``shape``."""
     handle = shared_handle(tensor)
-    return handle if handle is not None else tensor.share_memory_()
-
-
-def _attached(shared: SharedHandle | torch.Tensor) -> torch.Tensor:
-    return attach(shared) if isinstance(shared, SharedHandle) else shared
+    if handle is None:
+        raise ValueError("the CPU B helper maps only shared host tensors (b_side.shared_empty)")
+    if dtype is None:
+        return handle
+    return SharedHandle(handle.pid, handle.fd, math.prod(shape) * dtype.itemsize, dtype, shape)
 
 
 # Everything a prepared B uploads to the GPU travels in its pinned result slot, packed in
-# ``job_b_tensors`` order at ``_SLOT_ALIGN``-aligned offsets (the B proof's few small fields
-# travel by queue).
+# ``job_b_tensors`` order at ``_SLOT_ALIGN``-aligned offsets (the small fields travel by queue).
 _SLOT_ALIGN = 256
-_SlotLayout = tuple[tuple[str, int, tuple[int, ...], torch.dtype], ...]
 
 
-def _slot_layout(n: int, k: int) -> _SlotLayout:
-    """Where each of ``JOB_B_TENSORS`` of an ``n x k`` layer's prepared B lies in its slot."""
+def _slot_layout(n: int, k: int) -> list[tuple[str, int, tuple[int, ...], torch.dtype]]:
     layout, offset = [], 0
     for name, (shape, dtype) in job_b_tensors(n, k).items():
         layout.append((name, offset, shape, dtype))
         nbytes = math.prod(shape) * dtype.itemsize
         offset += -(-nbytes // _SLOT_ALIGN) * _SLOT_ALIGN
-    return tuple(layout)
+    return layout
 
 
 def slot_bytes(n: int, k: int) -> int:
@@ -149,7 +145,6 @@ def slot_bytes(n: int, k: int) -> int:
 
 
 def _slot_views(slot: torch.Tensor, n: int, k: int) -> dict[str, torch.Tensor]:
-    """The prepared-B tensors packed in ``slot`` (views, valid while the slot is not reused)."""
     views = {}
     for name, offset, shape, dtype in _slot_layout(n, k):
         size = math.prod(shape) * dtype.itemsize
@@ -159,23 +154,22 @@ def _slot_views(slot: torch.Tensor, n: int, k: int) -> dict[str, torch.Tensor]:
 
 @dataclass(frozen=True)
 class _LayerTask:
-    """One preparation of served layer ``layer`` into result slot ``slot``."""
+    """Prepare served layer ``layer`` into the result slot."""
 
     layer: int
     job: MiningJob
     device: Device
-    slot: int
 
 
 @dataclass(frozen=True)
 class _TransientTask:
-    """One load-time preparation of planes the helper does not serve: they are attached for
-    this task only and its prepared B is packed into ``out``."""
+    """Prepare planes the helper does not serve (at load), attached for this task only, into
+    ``out``."""
 
     codes: SharedHandle
     scales: SharedHandle
     experts: int
-    out: SharedHandle | torch.Tensor
+    out: SharedHandle
     job: MiningJob
     device: Device
     retain: bool
@@ -184,23 +178,20 @@ class _TransientTask:
 def _run_task(
     task: _LayerTask | _TransientTask,
     layers: list[tuple[torch.Tensor, torch.Tensor, int]],
-    slots: list[torch.Tensor],
-    row_scales: "dict[int, RowScales]",
+    slot: torch.Tensor | None,
+    row_scales: dict[int, RowScales],
     cancelled: Callable[[], bool],
 ) -> tuple[str | None, dict[str, object] | None]:
-    """Prepare ``task`` into its slot; the ``(error, prepared B)`` the parent receives. A
-    transient task's buffers are mapped only within this call, so the parent's free releases
-    them as soon as it returns."""
-    from .cpu_compute import prepare_b_cpu, without_b_proof
-
-    layer = None  # a transient task's planes and row scales are not kept
+    """Prepare ``task`` into its slot; returns the ``(error, prepared B)`` the parent
+    receives."""
+    layer = None
     try:
         if isinstance(task, _TransientTask):
             experts, retain = task.experts, task.retain
-            codes, scales, out = (_attached(h) for h in (task.codes, task.scales, task.out))
+            codes, scales, out = (attach(h) for h in (task.codes, task.scales, task.out))
         else:
             layer = task.layer
-            (codes, scales, experts), out, retain = layers[layer], slots[task.slot], False
+            (codes, scales, experts), out, retain = layers[layer], slot, False
         result = prepare_b_cpu(
             codes,
             scales,
@@ -224,8 +215,8 @@ def _run_task(
 
 
 def _serve(
-    layers: list[tuple[SharedHandle | torch.Tensor, SharedHandle | torch.Tensor, int]],
-    slots: list[SharedHandle | torch.Tensor],
+    layers: list[tuple[SharedHandle, SharedHandle, int]],
+    slot: SharedHandle | None,
     threads: int,
     cpus: tuple[int, ...],
     tasks: "mp.SimpleQueue",
@@ -239,37 +230,28 @@ def _serve(
         # kernels' pool inherit it.
         os.sched_setaffinity(0, cpus)
     torch.set_num_threads(threads)
-    planes = [(_attached(codes), _attached(scales), experts) for codes, scales, experts in layers]
-    out_slots = [_attached(slot) for slot in slots]
+    planes = [(attach(codes), attach(scales), experts) for codes, scales, experts in layers]
+    out = None if slot is None else attach(slot)
     row_scales: dict[int, RowScales] = {}
     ready.set()
     while (task := tasks.get()) is not None:
-        results.put(_run_task(task, planes, out_slots, row_scales, cancel.is_set))
+        results.put(_run_task(task, planes, out, row_scales, cancel.is_set))
 
 
 class ProcessPreparer:
-    """Helper subprocess preparing layers one at a time into pinned shared DMA slots."""
+    """Helper subprocess preparing ``states``' B one at a time into one pinned shared result
+    slot (none without ``states``: it then prepares only transient planes)."""
 
     def __init__(
-        self,
-        states: "Sequence[LayerState]",
-        *,
-        threads: int,
-        cpus: Sequence[int] = (),
-        slots: int = _SLOTS,
+        self, states: Sequence[LayerState], *, threads: int, cpus: Sequence[int] = ()
     ) -> None:
-        if threads < 1:
-            raise ValueError("the preparation process needs a thread")
-        if states and slots < 1:
-            raise ValueError("the preparation process needs a result slot to serve layers")
         self._states = tuple(states)
         self._planes = tuple((state.weight_cpu, state.weight_scale_cpu) for state in self._states)
         if any(codes is None for codes, _ in self._planes):
             raise ValueError("the preparation process serves layers that keep host planes")
-        size = max((slot_bytes(*codes.shape) for codes, _ in self._planes), default=0)
-        self.slot_bytes = size
-        self._slots = [_pinned_shared(size) for _ in range(slots)]
-        self._pinned = list(self._slots)
+        self.slot_bytes = max((slot_bytes(*codes.shape) for codes, _ in self._planes), default=0)
+        self.slot = _pinned_shared(self.slot_bytes) if self._states else None
+        self._pinned = self.slot is not None
         context = mp.get_context("spawn")
         self._tasks = context.SimpleQueue()
         self._results = context.Queue()
@@ -279,10 +261,10 @@ class ProcessPreparer:
             target=_serve,
             args=(
                 [
-                    (_shared(codes), _shared(scales), state.experts)
+                    (_handle(codes), _handle(scales), state.experts)
                     for (codes, scales), state in zip(self._planes, self._states, strict=True)
                 ],
-                [_shared(slot) for slot in self._slots],
+                None if self.slot is None else _handle(self.slot),
                 threads,
                 tuple(cpus),
                 self._tasks,
@@ -293,7 +275,7 @@ class ProcessPreparer:
             name="cpu-b-prepare",
             daemon=True,
         )
-        with _environ(_HELPER_ENV), _children_allowed():
+        with _helper_spawn_context():
             self._process.start()
         while not ready.wait(_POLL_S):
             if not self._process.is_alive():
@@ -301,39 +283,27 @@ class ProcessPreparer:
                     f"the preparation process exited with code {self._process.exitcode}"
                 )
 
-    @property
-    def slots(self) -> int:
-        return len(self._slots)
-
-    def slot(self, index: int) -> torch.Tensor:
-        """The pinned host slot ``index``: a result's packed tensors (:func:`_slot_views`)."""
-        return self._slots[index]
-
     def prepare(
-        self, layer: int, job: MiningJob, device: Device, slot: int, cancelled: Callable[[], bool]
-    ) -> "CpuBContext | None":
-        from .cpu_compute import with_b_proof
-
-        detached = self._run(_LayerTask(layer, job, device, slot), cancelled)
+        self, layer: int, job: MiningJob, device: Device, cancelled: Callable[[], bool]
+    ) -> CpuBContext | None:
+        detached = self._run(_LayerTask(layer, job, device), cancelled)
         if detached is None:
             return None
         codes, scales = self._planes[layer]
-        detached.update(_slot_views(self._slots[slot], *codes.shape))
+        detached.update(_slot_views(self.slot, *codes.shape))
         return with_b_proof(detached, codes, scales)
 
     def prepare_transient(
         self,
         codes: SharedHandle,
         scales: SharedHandle,
-        out: SharedHandle | torch.Tensor,
+        out: SharedHandle,
         *,
         experts: int,
         job: MiningJob,
         device: Device,
         retain: bool,
     ) -> "dict[str, object] | None":
-        """Prepare planes this helper does not serve; the prepared B without the tensors
-        packed into ``out``, or None."""
         task = _TransientTask(codes, scales, experts, out, job, device, retain)
         return self._run(task, lambda: False)
 
@@ -365,23 +335,22 @@ class ProcessPreparer:
         if self._process.is_alive():
             self._process.terminate()
             self._process.join()
-        while unregister and self._pinned:
-            _unpin(self._pinned.pop())
+        if unregister and self._pinned:
+            self._pinned = False
+            _unpin(self.slot)
 
 
-def staging_bytes(states: "Sequence[LayerState]") -> int:
-    """Device bytes of the upload staging a :class:`CpuBService` over ``states`` holds: one
-    result slot, the size of the largest served layer's. Zero when none keeps host planes."""
+def staging_bytes(states: Sequence[LayerState]) -> int:
+    """Device bytes of a :class:`CpuBService`'s staging: the largest served layer's slot."""
     served = [state for state in states if state.mineable and state.has_host_planes]
     return max((slot_bytes(state.n, state.k) for state in served), default=0)
 
 
 @dataclass
 class CpuPrepared:
-    """A prepared B taken for publication. Its tensors lie in the service's device staging:
-    publishing them is device-to-device copies on the caller's stream."""
+    """A prepared B taken for publication; its tensors lie in the service's device staging."""
 
-    prepared: "CpuBContext"
+    prepared: CpuBContext
     _service: "CpuBService"
 
     def uploaded(self, event: torch.cuda.Event) -> None:
@@ -395,38 +364,30 @@ def b_key_depth(ancestor: bytes, job: MiningJob) -> int | None:
 
 
 class CpuBService:
-    """Prepares each layer's next B side off-GPU ahead of ancestor expiration.
+    """Prepares each layer's next B off-GPU ahead of ancestor expiration.
 
-    A result reaches the device off the serving path: the worker thread uploads its pinned
-    host slot into one device staging on a stream of its own, and only then offers it
-    (:meth:`take`). Publication on the serving stream is therefore device-to-device copies
-    (a fraction of a millisecond for a stacked MoE B) instead of the host upload (tens of
-    milliseconds) ahead of a serving step. The staging holds one result, so layers are
-    offered one at a time; the helper prepares the next one meanwhile.
+    The worker thread uploads each result into one device staging on its own stream and only
+    then offers it (:meth:`take`), so publication on the serving stream is device-to-device
+    copies (a fraction of a millisecond) instead of a host upload (tens of milliseconds). The
+    staging holds one result: layers are offered one at a time.
     """
 
     def __init__(
         self,
-        states: "Sequence[LayerState]",
+        states: Sequence[LayerState],
         manager: AsyncLoopManager,
         *,
         threads: int,
         cpus: Sequence[int] = (),
         replace_lead: int = 1,
     ) -> None:
-        if not 1 <= replace_lead < STATE_WINDOW_DEPTH:
-            raise ValueError(
-                f"replace_lead must be 1..{STATE_WINDOW_DEPTH - 1} tip changes, got {replace_lead}"
-            )
         self._states = tuple(states)
         self._index = {id(state): layer for layer, state in enumerate(self._states)}
         self._manager = manager
         self._replace_lead = replace_lead
-        # One host slot: the worker returns it (upload finished) before the next prepare.
-        self._preparer = ProcessPreparer(self._states, threads=threads, cpus=cpus, slots=1)
+        self._preparer = ProcessPreparer(self._states, threads=threads, cpus=cpus)
         self._device = self._states[0].weight.device
-        # Allocated before the worker starts: a device that cannot hold it leaves B on
-        # inline GPU preparation (start_cpu_b_service's caller), not a half-started service.
+        # Allocated before the worker starts: an OOM here leaves B on GPU preparation.
         try:
             self._staging = torch.empty(
                 self._preparer.slot_bytes, dtype=torch.uint8, device=self._device
@@ -438,11 +399,9 @@ class CpuBService:
         self._cond = threading.Condition()
         self._job: MiningJob | None = None
         self._next_layer = 0
-        # The layer whose result the staging holds or is being uploaded into, until its
-        # publication's copies are enqueued (``_release``) or it is dropped.
+        # The layer whose result the staging holds, until its copies are enqueued or dropped.
         self._staged: int | None = None
         self._ready: dict[int, CpuBContext] = {}
-        self._free = list(range(self._preparer.slots))
         # Follows the last copy out of the staging: waited for before its next upload.
         self._pending: torch.cuda.Event | None = None
         self._taken = False
@@ -473,14 +432,12 @@ class CpuBService:
         with self._cond:
             return bool(self._ready)
 
-    def waiting(self, state: "LayerState") -> bool:
+    def waiting(self, state: LayerState) -> bool:
         layer = self._index.get(id(state))
         with self._cond:
             return layer in self._ready
 
-    def take(
-        self, state: "LayerState", job: MiningJob, current: bytes | None
-    ) -> CpuPrepared | None:
+    def take(self, state: LayerState, job: MiningJob, current: bytes | None) -> CpuPrepared | None:
         layer = self._index.get(id(state))
         if layer is None:
             return None
@@ -556,12 +513,10 @@ class CpuBService:
         return depth is None or (depth > 0 and STATE_WINDOW_DEPTH - depth <= self._replace_lead)
 
     def _stage(
-        self, prepared: "CpuBContext", slot: int, job: MiningJob, pending: torch.cuda.Event | None
-    ) -> "CpuBContext | None":
-        """Upload ``prepared``'s host slot into the staging, on this thread's own stream,
-        and return it over the staged tensors; None when the service closed or ``job`` was
-        superseded first. On return every byte is on the device and nothing still reads
-        the host slot.
+        self, prepared: CpuBContext, job: MiningJob, pending: torch.cuda.Event | None
+    ) -> CpuBContext | None:
+        """Upload ``prepared``'s host slot into the staging and return it over the staged
+        tensors; None when the service closed or ``job`` was superseded first.
 
         The upload holds a mining producer slot: a CUDA graph capture forbids CUDA calls
         from every thread, so it closes admission and waits for the producers to leave.
@@ -577,7 +532,7 @@ class CpuBService:
                     try:
                         with torch.cuda.stream(self._stream):
                             self._staging[:nbytes].copy_(
-                                self._preparer.slot(slot)[:nbytes], non_blocking=True
+                                self._preparer.slot[:nbytes], non_blocking=True
                             )
                     finally:
                         self._stream.synchronize()
@@ -592,11 +547,7 @@ class CpuBService:
                 self._cond.wait_for(
                     lambda: (
                         self._closed
-                        or (
-                            self._job is not None
-                            and self._next_layer < len(self._states)
-                            and bool(self._free)
-                        )
+                        or (self._job is not None and self._next_layer < len(self._states))
                     )
                 )
                 if self._closed:
@@ -608,23 +559,20 @@ class CpuBService:
                 if not self._needs(layer, job):
                     self._cond.notify_all()
                     continue
-                slot = self._free.pop()
             state = self._states[layer]
             prepared = staged = None
             reserved = False
             try:
                 prepared = self._preparer.prepare(
-                    layer, job, state.committed_device, slot, partial(self._superseded, job)
+                    layer, job, state.committed_device, partial(self._superseded, job)
                 )
                 if prepared is not None:
                     reserved, pending = self._reserve_staging(layer, job)
                     if reserved:
-                        staged = self._stage(prepared, slot, job, pending)
+                        staged = self._stage(prepared, job, pending)
             except Exception as exc:
                 _LOGGER.error(f"{state.layer_name}: CPU B preparation failed: {exc!r}")
             with self._cond:
-                # The upload finished (or never started): nothing reads the host slot.
-                self._free.append(slot)
                 if staged is None or self._superseded(job) or not state.mineable:
                     if reserved:
                         self._staged = None
@@ -640,36 +588,29 @@ class CpuBService:
             del prepared, staged
 
     def _reserve_staging(self, layer: int, job: MiningJob) -> tuple[bool, torch.cuda.Event | None]:
-        """Wait until the staging is free (its last result published or dropped) and claim
-        it for ``layer``: whether it was claimed (not when the service closed or ``job`` was
-        superseded meanwhile), and the event following the last copies out of it, which the
-        upload waits for."""
+        """Wait for the staging to be free and claim it for ``layer``: whether it was claimed,
+        and the event following the last copies out of it, which the upload waits for."""
         with self._cond:
             while not self._cond.wait_for(
                 lambda: self._closed or self._superseded(job) or self._staged is None,
                 _DISABLED_POLL_S,
             ):
-                self._drop_disabled()
+                # A layer disabled after staging (a failed forward or completion) is never
+                # taken: drop its result, or every later layer waits behind it.
+                staged = self._staged
+                if staged in self._ready and not self._states[staged].mineable:
+                    del self._ready[staged]
+                    self._staged = None
+                    _LOGGER.warning(
+                        f"{self._states[staged].layer_name}: mining is disabled; "
+                        "dropped its prepared B"
+                    )
+                    self._cond.notify_all()
             if self._closed or self._superseded(job) or not self._states[layer].mineable:
                 return False, None
             self._staged = layer
             pending, self._pending = self._pending, None
         return True, pending
-
-    def _drop_disabled(self) -> None:
-        """Free the staging when the layer it is offered to stopped mining (a failed forward
-        or completion disables a layer at any time): the serving paths skip that layer, so
-        nobody would take its result and every later layer would wait behind it. Caller
-        holds ``_cond``."""
-        layer = self._staged
-        if layer is None or layer not in self._ready or self._states[layer].mineable:
-            return
-        del self._ready[layer]
-        self._staged = None
-        _LOGGER.warning(
-            f"{self._states[layer].layer_name}: mining is disabled; dropped its prepared B"
-        )
-        self._cond.notify_all()
 
     def _superseded(self, job: MiningJob) -> bool:
         latest = self._job
@@ -682,13 +623,12 @@ _service: CpuBService | None = None
 
 
 class LoadTimePreparer:
-    """CPU B preparation at model load (``MINER_PIN_MINING_JOB``): each mined layer's planes are
-    copied D2H into a transient pinned shared buffer, prepared synchronously by the CPU B helper
-    process, and returned in a pinned result slot. Both buffers are reused (grown on demand)
-    across layers and freed by :meth:`close`, so a layer keeps no host copy of its planes."""
+    """CPU B preparation at model load: each layer's planes are copied into transient pinned
+    shared buffers (reused across layers, freed by :meth:`close`) and prepared synchronously
+    by the helper process, so a layer keeps no host copy of its planes."""
 
     def __init__(self, threads: int, cpus: Sequence[int]):
-        self._preparer = ProcessPreparer((), threads=threads, cpus=cpus, slots=0)
+        self._preparer = ProcessPreparer((), threads=threads, cpus=cpus)
         self._codes: torch.Tensor | None = None
         self._scales: torch.Tensor | None = None
         self._out: torch.Tensor | None = None
@@ -704,16 +644,7 @@ class LoadTimePreparer:
             _unpin(buffer)
         return _pinned_shared(nbytes)
 
-    @staticmethod
-    def _handle(buffer: torch.Tensor, dtype: torch.dtype, shape: tuple[int, ...]) -> SharedHandle:
-        whole = shared_handle(buffer)
-        assert whole is not None
-        nbytes = math.prod(shape) * dtype.itemsize
-        return SharedHandle(whole.pid, whole.fd, nbytes, dtype, shape)
-
-    def prepare(self, state: "LayerState", job: MiningJob) -> "CpuBContext | None":
-        from .cpu_compute import with_b_proof
-
+    def prepare(self, state: LayerState, job: MiningJob) -> CpuBContext | None:
         started = time.monotonic()
         n, k = state.n, state.k
         codes_bytes, scales_bytes = n * k, n * (k // 8) * 2
@@ -729,9 +660,9 @@ class LoadTimePreparer:
         scales.copy_(state.weight_scale, non_blocking=True)
         torch.cuda.current_stream(state.weight.device).synchronize()
         detached = self._preparer.prepare_transient(
-            self._handle(self._codes, torch.int8, (n, k)),
-            self._handle(self._scales, torch.bfloat16, (n, k // 8)),
-            _shared(self._out),
+            _handle(self._codes, torch.int8, (n, k)),
+            _handle(self._scales, torch.bfloat16, (n, k // 8)),
+            _handle(self._out),
             experts=state.experts,
             job=job,
             device=state.committed_device,
@@ -758,19 +689,23 @@ _load_preparer: LoadTimePreparer | None = None
 
 
 def configured_cpus(device: torch.device) -> tuple[tuple[int, ...], int]:
-    """The CPU B helper's CPUs for ``device`` (empty: unpinned) and its thread count."""
+    """The CPU B helper's CPUs for ``device`` (empty: unpinned) and its thread count. An
+    explicit list is split evenly across the distributed ranks."""
     settings = runtime_settings()
-    cpus = (
-        gpu_local_cpus(device)
-        if settings.cpu_b_prepare_cpus == "auto"
-        else _rank_cpus(settings.cpu_b_prepare_cpus)
-    )
+    if settings.cpu_b_prepare_cpus == "auto":
+        return gpu_local_cpus(device), settings.cpu_b_prepare_threads
+    cpus = tuple(settings.cpu_b_prepare_cpus)
+    if cpus and torch.distributed.is_available() and torch.distributed.is_initialized():
+        world, rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
+        share = len(cpus) // world
+        if world > 1 and share >= 1:
+            cpus = cpus[rank * share : (rank + 1) * share]
     return cpus, settings.cpu_b_prepare_threads
 
 
-def prepare_at_load(state: "LayerState", job: MiningJob) -> "CpuBContext | None":
-    """Synchronously prepare ``state``'s B for ``job`` on the CPU at load time. The returned
-    context's uploads view a pinned slot that the next call reuses: publish it first."""
+def prepare_at_load(state: LayerState, job: MiningJob) -> CpuBContext | None:
+    """Prepare ``state``'s B for ``job`` on the CPU at load. The result views a pinned slot
+    that the next call reuses: publish it first."""
     global _load_preparer
     if _load_preparer is None:
         cpus, threads = configured_cpus(state.weight.device)
@@ -793,22 +728,8 @@ def finish_load_time_preparation() -> None:
     )
 
 
-def _rank_cpus(cpus: Sequence[int]) -> tuple[int, ...]:
-    cpus = tuple(cpus)
-    if not cpus or not (torch.distributed.is_available() and torch.distributed.is_initialized()):
-        return cpus
-    world, rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
-    share = len(cpus) // world
-    if world <= 1 or share < 1:
-        return cpus
-    return cpus[rank * share : (rank + 1) * share]
-
-
 def start_cpu_b_service(manager: AsyncLoopManager) -> None:
     global _service
-    from ..layer_state import all_states
-    from .cpu_compute import ARITHMETIC
-
     finish_load_time_preparation()
     if _service is not None:
         return
@@ -845,13 +766,13 @@ def start_cpu_b_service(manager: AsyncLoopManager) -> None:
 
 
 def take_cpu_prepared(
-    state: "LayerState", job: MiningJob, current: bytes | None
+    state: LayerState, job: MiningJob, current: bytes | None
 ) -> CpuPrepared | None:
     service = _service
     return None if service is None else service.take(state, job, current)
 
 
-def cpu_prepared_waiting(state: "LayerState") -> bool:
+def cpu_prepared_waiting(state: LayerState) -> bool:
     service = _service
     return service is not None and service.waiting(state)
 

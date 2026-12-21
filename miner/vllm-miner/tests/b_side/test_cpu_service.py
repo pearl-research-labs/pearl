@@ -35,24 +35,17 @@ class _Prepared:
 class _Preparer:
     """Stands in for the helper process: fills the host slot with the layer's byte."""
 
-    def __init__(self, states, *, threads, cpus=(), slots=1):
+    def __init__(self, states, *, threads, cpus=()):
         self.slot_bytes = slot_bytes(N, K)
-        self._slots = [torch.zeros(self.slot_bytes, dtype=torch.uint8).pin_memory()]
+        self.slot = torch.zeros(self.slot_bytes, dtype=torch.uint8).pin_memory()
         self.prepared = []
         self.closed = False
 
-    @property
-    def slots(self):
-        return len(self._slots)
-
-    def slot(self, index):
-        return self._slots[index]
-
-    def prepare(self, layer, job, device, slot, cancelled):
-        self._slots[slot].fill_(layer + 1)
+    def prepare(self, layer, job, device, cancelled):
+        self.slot.fill_(layer + 1)
         self.prepared.append(layer)
         proof = SimpleNamespace(ancestor_header=bytes(job.parent_header))
-        return _Prepared(b_proof=proof, **_slot_views(self._slots[slot], N, K))
+        return _Prepared(b_proof=proof, **_slot_views(self.slot, N, K))
 
     def close(self, unregister=True):
         self.closed = True

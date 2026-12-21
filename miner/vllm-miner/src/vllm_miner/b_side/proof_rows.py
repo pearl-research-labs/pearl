@@ -1,7 +1,6 @@
-"""Re-read a mined layer's BF16 rows from its checkpoint, exactly as the load-time encode saw
-them: a layer's ``plane_source``, from which a proof regenerates the committed rows it opens
-on the CPU (:func:`..layer_state.regenerate_planes`) without a host copy of the planes.
-"""
+"""Re-read a mined layer's BF16 rows from its checkpoint exactly as the load-time encode saw
+them: a layer's ``plane_source``, from which a proof regenerates the rows it opens without a
+host copy of the planes."""
 
 import json
 import os
@@ -14,19 +13,6 @@ from safetensors import safe_open
 
 _INDEX = "model.safetensors.index.json"
 _SINGLE = "model.safetensors"
-
-
-def _checkpoint_dir(model: str, revision: str | None) -> Path:
-    if os.path.isdir(model):
-        return Path(model)
-    from huggingface_hub import snapshot_download
-
-    # The weights are already in the cache vLLM loaded them from.
-    return Path(
-        snapshot_download(
-            model, revision=revision, allow_patterns=[_INDEX, _SINGLE], local_files_only=True
-        )
-    )
 
 
 @lru_cache(maxsize=4)
@@ -62,17 +48,6 @@ def _requant_ue8m0_cpu(
     return x_scaled.view(m, k)[:rows, :cols], sf.view(m // bm, k // bk)
 
 
-def _block_fp8_scale_to_fp32(scale: torch.Tensor) -> torch.Tensor:
-    """A per-block scale as float32: float scales as-is, UE8M0 (``float8_e8m0fnu`` or raw
-    ``uint8`` exponent bits, bias 127) placed into the float32 exponent field."""
-    if scale.dtype in (torch.uint8, torch.float8_e8m0fnu):
-        bits = scale.view(torch.uint8).to(torch.int32)
-        return (bits << 23).view(torch.float32)
-    if not scale.is_floating_point():
-        raise ValueError(f"block-fp8 scale dtype {scale.dtype} is not a float or UE8M0 scale")
-    return scale.to(torch.float32)
-
-
 class BlockFp8Rows:
     """A block-scaled FP8 ``(n, k)`` weight read as exactly dequantized BF16 row slices
     (FP32 product, one rounding), so a caller reading it in row chunks never holds the whole
@@ -98,8 +73,13 @@ class BlockFp8Rows:
                 f"block-fp8 scale {tuple(scale.shape)} with block {(block_n, block_k)} "
                 f"does not tile weight ({n}, {k}); expected {expected}"
             )
+        if scale.dtype in (torch.uint8, torch.float8_e8m0fnu):
+            # UE8M0 (bias 127): the bits are a float32 exponent field.
+            scale = (scale.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
+        elif not scale.is_floating_point():
+            raise ValueError(f"block-fp8 scale dtype {scale.dtype} is not a float or UE8M0 scale")
         self._data = data
-        self._scale = _block_fp8_scale_to_fp32(scale)
+        self._scale = scale.to(torch.float32)
         self._cols = torch.arange(k, device=data.device) // block_k
         self._block_n = block_n
         self.shape = (n, k)
@@ -126,7 +106,20 @@ class BlockFp8Rows:
 
 class _CheckpointTensors:
     def __init__(self, model: str, revision: str | None):
-        self._dir = _checkpoint_dir(model, revision)
+        if os.path.isdir(model):
+            self._dir = Path(model)
+        else:
+            from huggingface_hub import snapshot_download
+
+            # The weights are already in the cache vLLM loaded them from.
+            self._dir = Path(
+                snapshot_download(
+                    model,
+                    revision=revision,
+                    allow_patterns=[_INDEX, _SINGLE],
+                    local_files_only=True,
+                )
+            )
         self._map = _weight_map(self._dir)
 
     def has(self, name: str) -> bool:
@@ -150,7 +143,6 @@ def _bf16_rows(
     block: tuple[int, int] | None,
     ue8m0: bool,
 ) -> torch.Tensor:
-    """BF16 rows ``start:stop`` of checkpoint weight ``name`` (pure CPU)."""
     scale_name = f"{name}_scale_inv"
     if block is None or not tensors.has(scale_name):
         return tensors.read(name, start, stop).to(torch.bfloat16)
@@ -159,8 +151,7 @@ def _bf16_rows(
     data = tensors.read(name, lo, hi)
     scale = tensors.read(scale_name, lo // bn, -(-hi // bn))
     if ue8m0:
-        # vLLM's requant_weight_ue8m0_inplace takes FP32 block scales; this CPU copy of it
-        # cannot vouch for rows of any other scale.
+        # vLLM's requant_weight_ue8m0_inplace takes FP32 block scales.
         if scale.dtype != torch.float32:
             raise ValueError(
                 f"{scale_name}: UE8M0 requantization needs FP32 scales, got {scale.dtype}"
@@ -203,14 +194,6 @@ class CheckpointExpertRows:
         self._block, self._ue8m0, self._interleave = block, ue8m0, interleave
         self._tensors = _CheckpointTensors(model, revision)
 
-    def _checkpoint_row(self, within: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """``(proj index, row in that projection)`` of committed rows ``within`` an expert."""
-        if not self._interleave:
-            return within // self._part_rows, within % self._part_rows
-        pair = 2 * self._interleave
-        block, offset = within // pair, within % pair
-        return offset // self._interleave, block * self._interleave + offset % self._interleave
-
     def __call__(self, rows: slice) -> torch.Tensor:
         start, stop = _contiguous(rows, len(self._experts) * self._n_e)
         if start == stop:
@@ -218,7 +201,13 @@ class CheckpointExpertRows:
             return torch.empty(0, self._tensors.shape(first)[1], dtype=torch.bfloat16)
         committed = torch.arange(start, stop)
         local, within = committed // self._n_e, committed % self._n_e
-        proj, row = self._checkpoint_row(within)
+        # (projection index, row in that projection) of each committed row.
+        if self._interleave:
+            block, offset = within // (2 * self._interleave), within % (2 * self._interleave)
+            proj = offset // self._interleave
+            row = block * self._interleave + offset % self._interleave
+        else:
+            proj, row = within // self._part_rows, within % self._part_rows
         out = torch.empty(committed.numel(), 0, dtype=torch.bfloat16)
         for expert in local.unique().tolist():
             for index, name in enumerate(self._projs):
@@ -274,7 +263,6 @@ class CheckpointLinearRows:
 
 
 def _contiguous(rows: slice, total: int) -> tuple[int, int]:
-    """``rows`` normalized against ``total`` rows; stepped slices are refused."""
     start, stop, step = rows.indices(total)
     if step != 1:
         raise ValueError("checkpoint rows are read in contiguous slices")

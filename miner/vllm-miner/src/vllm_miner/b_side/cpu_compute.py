@@ -1,4 +1,4 @@
-"""CPU B preparation: compute one job's complete B side on the host via pearl_mining kernels."""
+"""CPU B preparation: one job's complete B side on the host, via pearl_mining kernels."""
 
 import math
 from collections.abc import Callable
@@ -109,9 +109,9 @@ def prepare_b_cpu(
     row_scales: RowScales | None = None,
     retain: bool = False,
 ) -> tuple[CpuBContext, RowScales] | None:
-    """Prepare ``job``'s B side (keyed by its parent) on the host CPU. With ``retain`` the
-    commitment is also kept as subtree chaining values, so proofs can open regenerated rows
-    once the host planes are gone."""
+    """Prepare ``job``'s B side (keyed by its parent) on the host CPU. ``retain`` also keeps
+    the commitment's subtree chaining values, so proofs can open regenerated rows once the
+    host planes are gone."""
     arithmetic = ARITHMETIC.get(device)
     if arithmetic is None:
         raise ValueError(f"CPU B preparation has no arithmetic for {device!r}")
@@ -126,14 +126,12 @@ def prepare_b_cpu(
         row_scales = _layer_row_scales(codes, scales, arithmetic.delta, cancelled)
     if row_scales is None or (cancelled is not None and cancelled()):
         return None
-    # Run after row scales: both stages saturate the helper thread pool.
+    # After the row scales: both stages saturate the helper thread pool.
     retained = (
         retain_planes([codes, scales], key_b, config.chunk_size, threads=torch.get_num_threads())
         if retain
         else None
     )
-    # Use flat whole-plane BLAKE3 when host planes stay resident; retain
-    # subtree chaining values only when evicting planes.
     digest = (
         retained.digest
         if retained is not None
@@ -149,53 +147,26 @@ def prepare_b_cpu(
     e2 = _lines(noise_key, LABEL_E2, n)
 
     b_prime, b_peel = _native_rows(codes, scales, row_scales, e2, f1, f2, arithmetic)
-    alpha_b, beta_b = row_scales.alpha_b, row_scales.beta_b
-
-    prepared = CpuBContext(
-        job=job,
-        config=config,
-        key_a=key_a,
-        key_b=key_b,
-        seed_b=seed_b,
-        p_b=p_b,
-        threshold=threshold_bytes_for(job, k, expert_n(n, experts), device=device),
-        b_proof=b_proof_for(config, job, key_b, seed_b, p_b, codes, scales, retained),
-        f1=f1,
-        f1_hl=f1_hl,
-        f2=f2,
-        e2=e2,
-        alpha_b=alpha_b,
-        beta_b=beta_b,
-        inv_alpha_b=torch.reciprocal(alpha_b.float()),
-        b_prime=b_prime,
-        b_peel=b_peel,
-        retained=retained,
-    )
-    return prepared, row_scales
-
-
-def b_proof_for(
-    config: MiningConfiguration,
-    job: MiningJob,
-    key_b: bytes,
-    seed_b: bytes,
-    p_b: bytes,
-    codes: torch.Tensor | None,
-    scales: torch.Tensor | None,
-    retained: RetainedPlanarCommitment | None = None,
-    regenerate: RowsReader | None = None,
-) -> BProofContext:
-    return BProofContext(
-        key_b=key_b,
-        ancestor_header=bytes(job.parent_header),
-        seed_b=seed_b,
-        p_b=p_b,
-        codes=codes,
-        scales=scales,
-        commit_leaf=config.chunk_size,
-        retained=retained,
-        regenerate=regenerate,
-    )
+    detached = {
+        "job": job,
+        "config": config,
+        "key_a": key_a,
+        "key_b": key_b,
+        "seed_b": seed_b,
+        "p_b": p_b,
+        "threshold": threshold_bytes_for(job, k, expert_n(n, experts), device=device),
+        "f1": f1,
+        "f1_hl": f1_hl,
+        "f2": f2,
+        "e2": e2,
+        "alpha_b": row_scales.alpha_b,
+        "beta_b": row_scales.beta_b,
+        "inv_alpha_b": torch.reciprocal(row_scales.alpha_b.float()),
+        "b_prime": b_prime,
+        "b_peel": b_peel,
+        "retained": retained,
+    }
+    return with_b_proof(detached, codes, scales), row_scales
 
 
 def without_b_proof(prepared: CpuBContext) -> dict[str, object]:
@@ -208,22 +179,23 @@ def with_b_proof(
     scales: torch.Tensor | None,
     regenerate: RowsReader | None = None,
 ) -> CpuBContext:
-    """Re-attach the B proof context: host planes, or (none kept) ``regenerate``."""
-    proof = b_proof_for(
-        detached["config"],
-        detached["job"],
-        detached["key_b"],
-        detached["seed_b"],
-        detached["p_b"],
-        codes,
-        scales,
-        detached["retained"],
-        regenerate,
+    """Attach the B proof context: host planes, or (none kept) ``regenerate``."""
+    proof = BProofContext(
+        key_b=detached["key_b"],
+        ancestor_header=bytes(detached["job"].parent_header),
+        seed_b=detached["seed_b"],
+        p_b=detached["p_b"],
+        codes=codes,
+        scales=scales,
+        commit_leaf=detached["config"].chunk_size,
+        retained=detached["retained"],
+        regenerate=regenerate,
     )
     return CpuBContext(**detached, b_proof=proof)
 
 
 def _planes_digest(planes: list[torch.Tensor], key: bytes, leaf: int) -> bytes:
+    """The commitment digest, as flat whole-plane BLAKE3 at the protocol leaf."""
     if leaf != COMMITMENT_CHUNK_SIZE:
         return commit_planes(planes, key, leaf).digest
     roots = []
@@ -258,7 +230,6 @@ def _native_rows(
     f2: torch.Tensor,
     arithmetic: DeviceArithmetic,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(B', peel)`` from ``pearl_mining.cpu_b_prepare_rows``."""
     n, k = codes.shape
     b_prime = torch.empty(n, k, dtype=_E4M3)
     mid = torch.empty(n, RANK, dtype=_BF16)
@@ -288,27 +259,20 @@ def _layer_row_scales(
     n, k = codes.shape
     chunk_rows = max(1, PREPARE_CHUNK_CELLS // k)
     alpha_b, beta_b, l2_b = (torch.empty(n, dtype=_BF16) for _ in range(3))
+    floor = torch.tensor(_NORM_FLOOR, dtype=_BF16)
+    delta_r = torch.tensor(delta * math.sqrt(RANK), dtype=_BF16)
+    delta_over_std = torch.tensor(delta * math.sqrt(RANK) / NOISE_TARGET_NORM**2, dtype=_BF16)
     for start in range(0, n, chunk_rows):
         if cancelled is not None and cancelled():
             return None
         rows = slice(start, min(start + chunk_rows, n))
-        alpha_b[rows], beta_b[rows], l2_b[rows] = _row_scales(
-            PrequantMatrix(codes[rows], scales[rows]), delta
-        )
+        norms = exact_row_norms(PrequantMatrix(codes[rows], scales[rows]))
+        l2, linf = torch.maximum(norms.l2, floor), torch.maximum(norms.linf, floor)
+        alpha = torch.tensor(QUANT_MAX, dtype=_BF16) / _fma_bf16(delta_r, l2, linf)
+        alpha_b[rows] = alpha.squeeze(1)
+        beta_b[rows] = ((alpha * l2) * delta_over_std).squeeze(1)
+        l2_b[rows] = l2.squeeze(1)
     return RowScales(alpha_b=alpha_b, beta_b=beta_b, l2_b=l2_b)
-
-
-def _row_scales(
-    planes: PrequantMatrix, delta: float
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    norms = exact_row_norms(planes)
-    floor = torch.tensor(_NORM_FLOOR, dtype=_BF16)
-    l2, linf = torch.maximum(norms.l2, floor), torch.maximum(norms.linf, floor)
-    delta_r = torch.tensor(delta * math.sqrt(RANK), dtype=_BF16)
-    delta_over_std = torch.tensor(delta * math.sqrt(RANK) / NOISE_TARGET_NORM**2, dtype=_BF16)
-    alpha = torch.tensor(QUANT_MAX, dtype=_BF16) / _fma_bf16(delta_r, l2, linf)
-    beta = (alpha * l2) * delta_over_std
-    return alpha.squeeze(1), beta.squeeze(1), l2.squeeze(1)
 
 
 def exact_row_norms(planes: PrequantMatrix) -> RowNorms:
