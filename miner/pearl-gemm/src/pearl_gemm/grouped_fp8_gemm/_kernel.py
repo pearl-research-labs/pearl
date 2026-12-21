@@ -55,11 +55,10 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass import Boolean, Float32, Int32, Int64, Uint32
-from cutlass._mlir.dialects import nvvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from .._utils._ptx import asm_n, asm_u32
+from .._utils._ptx import asm_n, asm_u32, nanosleep
 from ..mixed_gemm._kernel import _fold_register_groups, _thread_fold_cells, _word_of
 from ..mixed_gemm._lottery import (
     _FOLD_MUL,
@@ -74,6 +73,7 @@ from ..mixed_gemm._lottery import (
     _HitPublishMixin,
     _quad_transpose,
 )
+from ..protocol_constants import QUANT_MAX
 from ..tensor_hash_plus_stats._blake3_ops import SINGLE_BLOCK_KEYED_FLAGS, compress
 from ._schedule import GroupScheduleMixin
 from ._swiglu_ops import group_amax, max_f32, scaled_e4m3x2, swiglu_bf16x2
@@ -155,7 +155,6 @@ _WIDE_STORE_VECTOR_BYTES = 32
 # FP8_GROUP outputs, the down GEMM's 1x128 A scales; a 256-wide tile row is
 # exactly one group, so a thread quantizes its own row.
 FP8_GROUP = 128
-_FP8_MAX = 448.0
 # Fused SwiGLU epilogue (``swiglu``): B's rows interleave SWIGLU_INTERLEAVE
 # gate rows then the matching SWIGLU_INTERLEAVE up rows, so each 32
 # consecutive accumulator columns of a thread's row are 16 outputs.
@@ -231,8 +230,16 @@ def _warp_exit():
     asm_n("exit;", "", 0, None)
 
 
-def _nanosleep(ns: int):
-    nvvm.nanosleep(Int32(ns).ir_value())
+@cute.jit
+def _spin_until(flag, expect: Int32):
+    """Spin until the launch-flag word at ``flag`` reaches ``expect``: relaxed
+    polls with a back-off (no tight LDG.STRONG + CCTL.IVALL loop), then one
+    acquire fence."""
+    seen = cute.arch.load(flag, Int32, sem="relaxed", scope="gpu")
+    while seen < expect:
+        nanosleep(_QUIET_POLL_NS)
+        seen = cute.arch.load(flag, Int32, sem="relaxed", scope="gpu")
+    cute.arch.fence_acq_rel_gpu()
 
 
 def _red_release_add1(addr: Int64):
@@ -427,7 +434,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         self.acc_dtype: type[cutlass.Numeric] = cutlass.Float32
         self.use_2cta_instrs = mma_sm == 2
         self.tile_n = tile_n
-        self.cluster_n = cluster_n
         # The cluster's N dimension multicasts A across CTAs that share an M
         # tile (B is multicast across the 2-CTA pair's M dimension).
         self.cluster_shape_mn = (mma_sm, cluster_n)
@@ -486,7 +492,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
 
         self.cta_group = tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
 
-        self.occupancy = 1
         # SW128 operand stages need 1 KB alignment.
         self.buffer_align_bytes = 1024
         self.acc_update_warp_id = (0, 1, 2, 3)
@@ -1073,7 +1078,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         self,
         a: cute.Tensor,
         b: cute.Tensor,
-        c: cute.Tensor | None,
+        c: cute.Tensor,
         m_indptr: cute.Tensor,
         n,
         max_active_clusters,
@@ -1115,7 +1120,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             cute.make_layout((b.shape[0], b.shape[1], 1), stride=(b.stride[0], 1, 0)),
         )
         # The fused SwiGLU stores C itself; its epilogue tiles as for bf16 C.
-        if c is not None and not self.swiglu:
+        if not self.swiglu:
             self.c_dtype: type[cutlass.Numeric] = c.element_type
         else:
             self.c_dtype = cutlass.BFloat16
@@ -1174,8 +1179,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             if cutlass.const_expr(self.mma_tiler[2] * self.a_dtype.width // 8 != GATHER_ROW_BYTES):
                 raise ValueError("indexed A needs 128-byte K tiles")
             tma_atom_a_gather = make_row_gather_atom(a)
-        # Indexed A: the peel entry's A_peel rows gathered the same way.
-        if cutlass.const_expr(self.a_gather and a_peel is not None):
+            # The peel entry's A_peel rows gathered the same way.
             tma_atom_pa_gather = make_row_gather_atom(
                 cute.make_tensor(
                     cute.recast_ptr(a_peel.iterator, dtype=cutlass.Float8E4M3FN),
@@ -1547,7 +1551,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 cpasync.prefetch_descriptor(tma_atom_a_box)
             if cutlass.const_expr(self.a_gather):
                 cpasync.prefetch_descriptor(tma_atom_a_gather)
-            if cutlass.const_expr(tma_atom_pa_gather is not None):
                 cpasync.prefetch_descriptor(tma_atom_pa_gather)
             cpasync.prefetch_descriptor(tma_atom_b)
             if cutlass.const_expr(tma_store_c):
@@ -2071,7 +2074,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             peel_row_a, peel_row_b, peel_row_end = Int32(0), Int32(0), Int32(0)
             has_pending_peel = Boolean(False)
             pa_index = None
-            if cutlass.const_expr(self.a_gather and tma_atom_pa_gather is not None):
+            if cutlass.const_expr(self.a_gather):
                 # Indexed A gathers the whole peel entry's A_peel by index.
                 pa_index = (
                     tma_atom_pa_gather,
@@ -2279,7 +2282,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                             elif cutlass.const_expr(self.gemm_peel):  # noqa: SIM102
                                 # ``_late_first_peel``: the list publisher's F2-ready barrier.
                                 if not peel_ready:
-                                    self._wait_f2_ready_bar(tile_info_pipeline)
+                                    self._wait_peel_ready(tile_info_pipeline)
                                     peel_ready = Boolean(True)
                                     peel_slot = self._peel_ring_slot(k_tile_cnt)
                             self._load_peel_entry(
@@ -2327,12 +2330,9 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
 
             if has_pending_peel:
                 ab_producer_state.reset_count()
-                if cutlass.const_expr(self.peel_ordered):
+                if cutlass.const_expr(self.peel_ordered or self.gemm_peel):  # noqa: SIM102 (trace-time guard)
                     if not peel_ready:
                         self._wait_peel_ready(tile_info_pipeline)
-                elif cutlass.const_expr(self.gemm_peel):  # noqa: SIM102 (trace-time guard)
-                    if not peel_ready:
-                        self._wait_f2_ready_bar(tile_info_pipeline)
                 self._load_peel_entry(
                     ab_pipeline,
                     ab_producer_state,
@@ -2625,10 +2625,8 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                                 acc_pipeline.producer_commit(acc_producer_state)
                         acc_producer_state.advance()
 
-                        if cutlass.const_expr(own_peel):
-                            peel_acc_producer_state.advance()
-                        else:
-                            peel_acc_producer_state.advance()
+                        peel_acc_producer_state.advance()
+                        if cutlass.const_expr(not own_peel):
                             if cutlass.const_expr(self.store_rows):
                                 pair_stores = tile_info[3] == 1
                                 pending_peel = pair_stores
@@ -3476,12 +3474,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
             and not self.peel_ordered
         )  # fmt: skip
 
-    def _wait_f2_ready_bar(self, tile_info_pipeline):
-        """``_late_first_peel``: the list publisher arrives on this CTA barrier once every F2 job
-        has written its A_peel rows (its acquire, then the arrive's release)."""
-        cute.arch.mbarrier_wait(tile_info_pipeline + TILE_LIST_CAP, 0)
-        cute.arch.fence_proxy("async.global")
-
     def _first_peel_slot(self, k_tile_cnt: Int32, peel_slot: Int32) -> Int32:
         """K tile after which the launch's first peel entry sits (``_FIRST_PEEL_SLOT``)."""
         if cutlass.const_expr(not self._late_first_peel()):
@@ -3496,12 +3488,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         A_peel TMA reads."""
         expect = self._f2_jobs(mXs) * self.cluster_shape_mn[0]
         if lane_idx == 0:
-            flag = mFlags.iterator + _PEEL_READY
-            seen = cute.arch.load(flag, Int32, sem="relaxed", scope="gpu")
-            while seen < expect:
-                _nanosleep(_QUIET_POLL_NS)
-                seen = cute.arch.load(flag, Int32, sem="relaxed", scope="gpu")
-            cute.arch.fence_acq_rel_gpu()
+            _spin_until(mFlags.iterator + _PEEL_READY, expect)
         cute.arch.sync_warp()
         cute.arch.fence_proxy("async.global")
 
@@ -3524,21 +3511,17 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
 
     @cute.jit
     def _wait_group_word(self, mFlags: cute.Tensor, word: Int32, expect: Int32):
-        """This thread waits until launch-flag ``word`` reaches ``expect`` (acquire,
-        backing off); at once for ``expect <= 0``."""
-        flag = mFlags.iterator + word
+        """This thread waits until launch-flag ``word`` reaches ``expect``
+        (``_spin_until``); at once for ``expect <= 0``."""
         if expect > 0:
-            seen = cute.arch.load(flag, Int32, sem="relaxed", scope="gpu")
-            while seen < expect:
-                _nanosleep(_QUIET_POLL_NS)
-                seen = cute.arch.load(flag, Int32, sem="relaxed", scope="gpu")
-            cute.arch.fence_acq_rel_gpu()
+            _spin_until(mFlags.iterator + word, expect)
 
-    @cute.jit
     def _wait_peel_ready(self, tile_info_pipeline):
-        """``peel_ordered``: wait for the shared peel-ready barrier (every F2 job's
-        A_peel rows written); the async-proxy fence orders them before this warp's
-        TMA reads."""
+        """Wait for the CTA's peel-ready barrier, which one thread arrives on once
+        every F2 job's A_peel rows are written (its acquire, then the arrive's
+        release): ``_poll_peel_groups`` under ``peel_ordered``, the list
+        publisher under ``_late_first_peel``. The async-proxy fence orders the
+        rows before this warp's TMA reads."""
         cute.arch.mbarrier_wait(tile_info_pipeline + TILE_LIST_CAP, 0)
         cute.arch.fence_proxy("async.global")
 
@@ -3723,12 +3706,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                     if xs[j] == num_groups:
                         mDPos[t * top_k + j] = Int32(0x3FFFFFFF)
         if lane_idx == 0:
-            flag_rc = mFlags.iterator + _ROUTE_COUNTED
-            seen = cute.arch.load(flag_rc, Int32, sem="relaxed", scope="gpu")
-            while seen < num_groups:
-                _nanosleep(_QUIET_POLL_NS)
-                seen = cute.arch.load(flag_rc, Int32, sem="relaxed", scope="gpu")
-            cute.arch.fence_acq_rel_gpu()
+            _spin_until(mFlags.iterator + _ROUTE_COUNTED, num_groups)
         cute.arch.sync_warp()
         lo = Int32(0)
         routed = Int32(0)
@@ -4511,12 +4489,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         if has_tile0:
             if cutlass.const_expr(self.gemm_route):
                 if lane_idx == 0:
-                    flag_rc = mFlags.iterator + _ROUTE_COUNTED
-                    seen = cute.arch.load(flag_rc, Int32, sem="relaxed", scope="gpu")
-                    while seen < self._coord[4]:
-                        _nanosleep(_QUIET_POLL_NS)
-                        seen = cute.arch.load(flag_rc, Int32, sem="relaxed", scope="gpu")
-                    cute.arch.fence_acq_rel_gpu()
+                    _spin_until(mFlags.iterator + _ROUTE_COUNTED, self._coord[4])
                 cute.arch.sync_warp()
             if lane_idx > 0:
                 self._coord_publish_entry(tile_info_pipeline, sInfo, lane_idx, entry, active)
@@ -5226,7 +5199,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         amax = Float32(1e-10)
         for g in cutlass.range_constexpr(words // 4):
             amax = max_f32(amax, group_amax(*(rAct[4 * g + w] for w in range(4))))
-        scale = amax / Float32(_FP8_MAX)
+        scale = amax / Float32(QUANT_MAX)
         inv = Float32(1.0) / scale
         rCodes = cute.make_rmem_tensor((words // 2,), Uint32)
         for c in cutlass.range_constexpr(words // 2):

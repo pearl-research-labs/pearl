@@ -192,7 +192,7 @@ def _validate_indptr(m_indptr: torch.Tensor, num_groups: int, device: torch.devi
     The values are not read on the host: ``m_indptr`` comes from the caller's
     routing kernels moments before this launch, so a ``.cpu()`` here would
     stall the stream once per call. Memory safety is the kernel's
-    (``GroupedGemmSm100._clamp_rows`` clamps every group into ``[0, cum_m)``);
+    (``_schedule.group_rows`` clamps every group into ``[0, cum_m)``);
     a malformed table yields unspecified rows, never an out-of-bounds access.
     """
     require_tensor(

@@ -658,7 +658,6 @@ def _launch_prep(
                 # A pad plane has no peel, so no k-slice rendezvous.
                 "cluster_rendezvous": cluster_rendezvous and not pad_only,
                 "pad_only": pad_only,
-                "nonce_tail_only": pad_only,
             }
         return cute.compile(
             _KERNELS[arch](

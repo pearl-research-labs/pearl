@@ -169,7 +169,6 @@ class _NoisyQuantSm100(_NoisyQuant):
         consts: tuple = (0.0, 0.0),
         load_mode: NoiseLoadMode = NoiseLoadMode.RESIDENT,
         rows: int = 16,
-        nonce_tail_only: bool = False,
         factor_stages: int = 0,
         cluster_rendezvous: bool = False,
         pad_only: bool = False,
@@ -183,7 +182,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         # last row load no stats and skip the prologue barrier. It first
         # scatters its staged pad record into place. Transposed orientation
         # only (rows < 64).
-        assert not pad_only or (nonce_tail_only and not cluster_rendezvous and rows < 64)
+        assert not pad_only or (not cluster_rendezvous and rows < 64)
         self.pad_only = pad_only
         super().__init__(
             bk,
@@ -194,7 +193,6 @@ class _NoisyQuantSm100(_NoisyQuant):
             consts,
             load_mode,
             rows,
-            nonce_tail_only,
             factor_stages,
         )
         # A row block's k-slices form one cluster whose rendezvous moves the
@@ -228,10 +226,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         # With tile_groups=2, transposed tiles interleave across two consumer
         # groups, each keeping four drain warps per 128-column panel.
         assert tile_groups == 1 or (
-            tile_groups == 2
-            and not self.direct
-            and not nonce_tail_only
-            and ksplit <= _CLUSTER_KSPLIT_MAX
+            tile_groups == 2 and not self.direct and not pad_only and ksplit <= _CLUSTER_KSPLIT_MAX
         )
         self.tile_groups = tile_groups
         self.tile_group_warps = 4 * self.nblk * self.col_split
@@ -242,7 +237,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         # The direct orientation runs the merged (tile-granular) A pipe only
         # (``resolve_noisy_quant_config`` rejects the others) and never the pad
         # plane's nonce tail (``pad_only`` is transposed only).
-        assert not self.direct or (self.a_tile_pipe and not nonce_tail_only)
+        assert not self.direct or (self.a_tile_pipe and not pad_only)
         if self.tile_groups > 1 and self.load_mode == NoiseLoadMode.RING:
             # Keep each tile group's stages fixed across the A ring's wraps.
             row_halves = self.rows // HALF_TILE_ROWS
@@ -693,7 +688,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         a_fragment_shape = noise_thread.partition_C(cute.make_identity_tensor((16, self.bk))).shape
         a_fragment = cute.make_rmem_tensor(a_fragment_shape, bf16)
         a_words = cute.recast_tensor(a_fragment, cutlass.Uint32)
-        if cutlass.const_expr(self.nonce_tail_only):
+        if cutlass.const_expr(self.pad_only):
             # The zero-CTA substitute: the exact opened value of an all-zero
             # group is bf16(0 * s) == +0. The has-A CTA overwrites every
             # element per tile, so one fill covers both cases.
@@ -930,7 +925,7 @@ class _NoisyQuantSm100(_NoisyQuant):
             self._tile_group_barrier(group)
 
             if cutlass.const_expr(self.a_tile_pipe):
-                if cutlass.const_expr(self.nonce_tail_only):
+                if cutlass.const_expr(self.pad_only):
                     if has_a:
                         a_pipe.consumer_wait(a_read)
                 else:
@@ -939,7 +934,7 @@ class _NoisyQuantSm100(_NoisyQuant):
                 tile_stage = None
                 if cutlass.const_expr(self.a_tile_pipe or carried_ring):
                     tile_stage = a_read.index
-                if cutlass.const_expr(self.nonce_tail_only):
+                if cutlass.const_expr(self.pad_only):
                     # The has-A CTA loads and opens before the noise staging
                     # (a one-CTA schedule change); zero CTAs keep a_words at
                     # the +0 fill and touch neither the pipe nor the blobs.
@@ -977,7 +972,7 @@ class _NoisyQuantSm100(_NoisyQuant):
                         pair = fragment_half + 2 * block
                         noise_words[2 * pair] = sNoiseF[(noise_row, col_lo)]
                         noise_words[2 * pair + 1] = sNoiseF[(noise_row, col_hi)]
-                if cutlass.const_expr(not self.nonce_tail_only):
+                if cutlass.const_expr(not self.pad_only):
                     self._open_a_fragment_sm100(lane_scales, stage, code_words, a_words)
                 if cutlass.const_expr(self.pad_only):
                     if has_last_row:
@@ -1004,20 +999,20 @@ class _NoisyQuantSm100(_NoisyQuant):
                     )
                 if cutlass.const_expr(self.a_tile_pipe):
                     if cutlass.const_expr(row_half == row_halves - 1):
-                        if cutlass.const_expr(self.nonce_tail_only):
+                        if cutlass.const_expr(self.pad_only):
                             if has_a:
                                 a_pipe.consumer_release(a_read)
                         else:
                             a_pipe.consumer_release(a_read)
                         a_read = _advanced(a_read, self.tile_groups)
                 elif cutlass.const_expr(carried_ring):
-                    if cutlass.const_expr(self.nonce_tail_only):
+                    if cutlass.const_expr(self.pad_only):
                         if has_a:
                             a_pipe.consumer_release(a_read)
                     else:
                         a_pipe.consumer_release(a_read)
                     a_read = _advanced(a_read, 1)
-                elif cutlass.const_expr(self.nonce_tail_only):
+                elif cutlass.const_expr(self.pad_only):
                     if has_a:
                         self._release_a_half_tile(a_pipe, tile_index, row_half)
                 else:
@@ -1461,26 +1456,21 @@ class _NoisyQuantSm100(_NoisyQuant):
             i32(panel % self.acc_stages),
             i32((panel // self.acc_stages) % 2),
         )
-        a_read = None
-        if cutlass.const_expr(self.a_tile_pipe):
-            a_read = pipeline.PipelineState(self.a_pipe_stages, zero, zero, zero)
+        # The direct orientation always runs the tile-granular A pipe.
+        a_read = pipeline.PipelineState(self.a_pipe_stages, zero, zero, zero)
         for tile_index in cutlass.range(tile_count, unroll=1):
             # This warp's panel of its half-tile's codes -- issued before
             # the TMEM wait so the ldmatrix latency hides under it.
-            load_a = cutlass.Boolean(True)
-            stage = cutlass.Int32(0)
-            if load_a:
-                if cutlass.const_expr(self.a_tile_pipe):
-                    a_pipe.consumer_wait(a_read)
-                stage = self._load_a_codes(
-                    a_pipe,
-                    tile_index,
-                    row_quad,
-                    tiled_copy_aq,
-                    shared_code_partition,
-                    code_words,
-                    tile_stage=a_read.index if cutlass.const_expr(self.a_tile_pipe) else None,
-                )
+            a_pipe.consumer_wait(a_read)
+            stage = self._load_a_codes(
+                a_pipe,
+                tile_index,
+                row_quad,
+                tiled_copy_aq,
+                shared_code_partition,
+                code_words,
+                tile_stage=a_read.index,
+            )
             acc_pipe.consumer_wait(acc_read)
             cute.copy(
                 tiled_t2r_noise,
@@ -1495,13 +1485,7 @@ class _NoisyQuantSm100(_NoisyQuant):
             # otherwise sink it to the wait to shorten the 64-register
             # live range); the wait below is where the pack may start.
             _tcgen05_issue_fence()
-            if load_a:
-                self._open_a_panel(
-                    lane_scales,
-                    stage,
-                    code_words,
-                    a_words,
-                )
+            self._open_a_panel(lane_scales, stage, code_words, a_words)
             cute.arch.fence_view_async_tmem_load()
             acc_pipe.consumer_release(acc_read)
             # Pack the panel's noise: step 2s (+1) of the panel is the lo
@@ -1521,10 +1505,8 @@ class _NoisyQuantSm100(_NoisyQuant):
                 beta_pairs,
                 strip_pairs,
             )
-            if load_a:
-                a_pipe.consumer_release(a_read)
-            if cutlass.const_expr(self.a_tile_pipe):
-                a_read = _advanced(a_read, 1)
+            a_pipe.consumer_release(a_read)
+            a_read = _advanced(a_read, 1)
             # The A' stage is needed only by the stmatrix below, so its
             # acquire sits after the quantize chain.
             output_pipe.producer_acquire(write_state)
@@ -1960,7 +1942,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         # With a zero-filled input, the nonce tail lives in A's last row and last k
         # columns, so exactly one CTA has nonzero A data; every other CTA
         # substitutes the zero-group opened value and never touches A.
-        if cutlass.const_expr(self.nonce_tail_only):
+        if cutlass.const_expr(self.pad_only):
             _, row_blocks, _ = cute.arch.grid_dim()
             has_last_row = row_block == row_blocks - 1
             has_a = (k_slice == ks - 1) & has_last_row

@@ -32,6 +32,24 @@ CTA_TILE_M = 128
 _SCAN_GROUPS_PER_ITER = 31
 
 
+@cute.jit
+def group_rows(m_indptr: cute.Tensor, group: Int32, cum_m: Int32):
+    """Group ``group``'s ``(row0, row1)`` clamped into ``[0, cum_m]`` with
+    ``row1 >= row0``.
+
+    The only in-kernel validation of ``m_indptr``: the host never reads it (no
+    device sync), so a malformed table -- an offset outside A, a decreasing
+    pair -- must still keep every group inside the operands. Rows outside
+    ``[0, cum_m)`` are never addressed and a decreasing pair is an empty
+    group; what such a table computes is unspecified, only where it writes is
+    bounded. ``cum_m`` fits Int32 (the host bounds it by ``MAX_GROUPED_ROWS``).
+    """
+    cum_m = Int32(cum_m)
+    row0 = cutlass.min(cutlass.max(m_indptr[group], Int32(0)), cum_m)
+    row1 = cutlass.min(cutlass.max(m_indptr[group + 1], row0), cum_m)
+    return row0, row1
+
+
 class GroupScheduleMixin:
     """Group-schedule helpers and the epilogue copy partitions of
     ``GroupedGemmSm100``; they read the kernel's ``cluster_tile_shape_mn`` and
@@ -89,24 +107,9 @@ class GroupScheduleMixin:
         return tiled_copy_r2s, tRS_rC, tRS_sC
 
     @cute.jit
-    def _clamp_rows(self, row0: Int32, row1: Int32, cum_m: Int32):
-        """``[row0, row1)`` clamped into ``[0, cum_m]`` with ``row1 >= row0``.
-
-        The only in-kernel validation of ``m_indptr``: the host never reads
-        it (no device sync), so a malformed table -- an offset outside A, a
-        decreasing pair -- must still keep every group inside the operands.
-        Clamping gives that (rows outside ``[0, cum_m)`` are never addressed
-        and a decreasing pair is an empty group); what such a table computes
-        is unspecified, only where it writes is bounded.
-        """
-        row0 = cutlass.min(cutlass.max(row0, Int32(0)), cum_m)
-        row1 = cutlass.min(cutlass.max(row1, row0), cum_m)
-        return row0, row1
-
-    @cute.jit
     def _group_rows(self, m_indptr: cute.Tensor, group_idx: Int32, cum_m: Int32):
-        """(row offset, row count) of ``group_idx``, clamped into ``[0, cum_m)``."""
-        m_off, m_end = self._clamp_rows(m_indptr[group_idx], m_indptr[group_idx + 1], cum_m)
+        """(row offset, row count) of ``group_idx`` (``group_rows``)."""
+        m_off, m_end = group_rows(m_indptr, group_idx, cum_m)
         return m_off, m_end - m_off
 
     @staticmethod
