@@ -1679,9 +1679,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         # The extents ``_HitPublishMixin`` stamps into hit records.
         self.problem_n, self.problem_k = n, k
 
-        #
-        # Prefetch tma desc
-        #
         if warp_idx == self.tma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_a)
             if cutlass.const_expr(self.a_box_load):
@@ -1700,9 +1697,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
 
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
 
-        #
-        # Setup cta/thread coordinates
-        #
         bidx, bidy, bidz = cute.arch.block_idx()
         grid_dim = cute.arch.grid_dim()
         mma_tile_coord_v = bidx % cute.size(tiled_mma.thr_id.shape)
@@ -1711,13 +1705,9 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         block_in_cluster_coord_vmnk = cluster_layout_vmnk.get_flat_coord(cta_rank_in_cluster)
         tidx, _, _ = cute.arch.thread_idx()
 
-        # Problem dimensions shared by all groups.
         num_groups = m_indptr.shape[0] - 1
         k_tile_cnt = cute.ceil_div(k, self.cta_tile_shape_mnk[2])
 
-        #
-        # Alloc and init: a+b full/empty, accumulator full/empty, tensor memory dealloc barrier
-        #
         smem = utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
@@ -1850,9 +1840,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
 
         pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
 
-        #
-        # Setup smem tensor A/B/C
-        #
         sC = None
         if cutlass.const_expr(tma_store_c):
             sC = storage.sC.get_tensor(
@@ -1888,9 +1875,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         )
         sInfo = storage.sInfo.get_tensor(info_layout)
 
-        #
-        # Compute multicast mask for A/B buffer full
-        #
         a_full_mcast_mask = None
         b_full_mcast_mask = None
         if cutlass.const_expr(self.is_a_mcast or self.is_b_mcast or use_2cta_instrs):
@@ -1901,11 +1885,9 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=1
             )
 
-        #
-        # Partition the one-tile coordinate template for TiledMMA_C through
-        # the 128-lane accumulator view: the epilogue / fold register and
-        # TMEM partitions take their shapes from it.
-        #
+        # The one-tile coordinate template partitioned through the 128-lane
+        # accumulator view: the epilogue / fold register and TMEM partitions
+        # take their shapes from it.
         thr_mma = tiled_mma.get_slice(mma_tile_coord_v)
         thr_mma_view = tiled_mma_view.get_slice(mma_tile_coord_v)
         # (bM, bN, 1, 1, 1)
@@ -1919,9 +1901,6 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
         b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape)
 
-        #
-        # Partition shared/tensor memory tensor for TiledMMA_A/B/C
-        #
         tCrA = tiled_mma.make_fragment_A(sA)
         tCrB = tiled_mma.make_fragment_B(sB)
         # Accumulator stages, ``tile_n`` columns each. The MMA warp addresses
@@ -1970,9 +1949,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 swizzle=self._f2_a_smem_layout_staged().inner,
             )
 
-        #
-        # Cluster wait before tensor memory alloc
-        #
+        # Cluster wait before tensor memory alloc.
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
         # Programmatic dependent launch: everything above touches only this CTA's
@@ -2087,9 +2064,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 mXs,
             )
 
-        #
-        # Warp 10 (idle, or indexed A's gather share 1) and the extra gather warps
-        #
+        # Warp 10 (idle, or indexed A's gather share 1) and the extra gather warps.
         if warp_idx == self.scale_warp_id:
             # The warp only keeps its place in the tile-info pipeline (it is
             # one of its consumers), or loads indexed A's share 1. Its count
@@ -2136,10 +2111,8 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                     cta, pipes, views, groups, tmem, tCgC, tCtAccView_fake, mine, rt
                 )
 
-        #
-        # Specialized acc update warps without a lottery: no work besides
-        # owning their share of the TMEM barrier and tile pipeline.
-        #
+        # Accumulator-update warps without a lottery: no work besides owning
+        # their share of the TMEM barrier and tile pipeline.
         if cutlass.const_expr(not self.lottery):  # noqa: SIM102 (trace-time guard)
             if warp_idx <= self.acc_update_warp_id[-1]:
                 cute.arch.setmaxregister_increase(self.num_regs_acc_update_warps)
