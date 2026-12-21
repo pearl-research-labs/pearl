@@ -9,19 +9,17 @@ from typing import NamedTuple
 
 import pytest
 import torch
-from vllm_miner.mining import credit as graph_replay
-from vllm_miner.mining import graph_hooks, linear_op, pipeline
-from vllm_miner.moe import decode_pad_down as w2_lps
-from vllm_miner.moe import method as fp8_moe
+from vllm_miner.mining import graph_hooks, graphs, linear_op, pipeline
+from vllm_miner.moe import decode_pad_down, fp8_method
 
 pytestmark = pytest.mark.no_runtime
 
 
 @pytest.fixture(autouse=True)
 def _reset_graph_replay():
-    graph_replay.reset()
+    graphs.reset()
     yield
-    graph_replay.reset()
+    graphs.reset()
 
 
 @pytest.fixture
@@ -30,10 +28,10 @@ def graph_mode(monkeypatch):
     # binds pipeline.hit_signal_for at import.
     import vllm_miner.moe.decode_pad  # noqa: F401
 
-    monkeypatch.setattr(graph_replay, "_captures_graphs", True)
-    monkeypatch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=False))
+    monkeypatch.setattr(graphs, "_captures_graphs", True)
+    monkeypatch.setattr(graphs, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: None)
-    monkeypatch.setattr(graph_replay, "prime_moe_launches", lambda _signal: None)
+    monkeypatch.setattr(graphs, "prime_moe_launches", lambda _signal: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
 
 
@@ -52,13 +50,13 @@ def _dense_state(layer_id: int = 7, *, mineable: bool = True, job: object = None
 
 
 def test_graph_replay_is_on_only_for_capturing_mining_workers(monkeypatch):
-    monkeypatch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=False))
-    monkeypatch.setattr(graph_replay, "_captures_graphs", False)
-    assert not graph_replay.enabled()
-    monkeypatch.setattr(graph_replay, "_captures_graphs", True)
-    assert graph_replay.enabled()
-    monkeypatch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=True))
-    assert not graph_replay.enabled()
+    monkeypatch.setattr(graphs, "miner_settings", lambda: SimpleNamespace(no_mining=False))
+    monkeypatch.setattr(graphs, "_captures_graphs", False)
+    assert not graphs.enabled()
+    monkeypatch.setattr(graphs, "_captures_graphs", True)
+    assert graphs.enabled()
+    monkeypatch.setattr(graphs, "miner_settings", lambda: SimpleNamespace(no_mining=True))
+    assert not graphs.enabled()
 
 
 def _vllm_config(method: str | None, num_hidden_layers: int = 78) -> SimpleNamespace:
@@ -78,46 +76,44 @@ def _vllm_config(method: str | None, num_hidden_layers: int = 78) -> SimpleNames
 
 
 def test_the_glm53_mtp_layer_resolves_to_78():
-    assert graph_replay.mtp_first_layer(_vllm_config("mtp")) == 78
-    assert graph_replay.mtp_first_layer(_vllm_config("eagle")) is None
-    assert graph_replay.mtp_first_layer(_vllm_config(None)) is None
+    assert graphs.mtp_first_layer(_vllm_config("mtp")) == 78
+    assert graphs.mtp_first_layer(_vllm_config("eagle")) is None
+    assert graphs.mtp_first_layer(_vllm_config(None)) is None
 
 
 @pytest.fixture
 def glm53_mtp(monkeypatch):
     """A worker serving GLM-5.3 with its MTP drafter (layer 78)."""
-    monkeypatch.setattr(
-        graph_replay, "_mtp_first_layer", graph_replay.mtp_first_layer(_vllm_config("mtp"))
-    )
+    monkeypatch.setattr(graphs, "_mtp_first_layer", graphs.mtp_first_layer(_vllm_config("mtp")))
 
 
 def test_only_the_mtp_layers_are_draft_layers(glm53_mtp):
     drafter = "model.layers.78.mlp.experts"
-    assert graph_replay.is_mtp_layer(drafter)
-    assert graph_replay.is_mtp_layer(drafter + ".w2")
-    assert graph_replay.is_mtp_layer("model.layers.78.self_attn.o_proj")
-    assert not graph_replay.is_mtp_layer("model.layers.77.mlp.experts")
-    assert not graph_replay.is_mtp_layer("model.layers.7.mlp.experts")
+    assert graphs.is_mtp_layer(drafter)
+    assert graphs.is_mtp_layer(drafter + ".w2")
+    assert graphs.is_mtp_layer("model.layers.78.self_attn.o_proj")
+    assert not graphs.is_mtp_layer("model.layers.77.mlp.experts")
+    assert not graphs.is_mtp_layer("model.layers.7.mlp.experts")
 
 
 def test_the_mtp_layer_never_mines_at_decode(glm53_mtp, monkeypatch):
-    """The drafter's decode LPS floor (1024) is above the decode cap (512): it
+    """The drafter's decode pad floor (1024) is above the decode cap (512): it
     mines only through its gathered prefill rows. Without a drafter no layer
     takes the floor."""
     moe, mtp = "model.layers.3.mlp.experts", "model.layers.78.mlp.experts"
-    assert graph_replay.mined_buckets("moe", moe) == (64, 128, 256, 384, 512)
-    assert graph_replay.mined_buckets("moe", mtp) == graph_replay.mined_buckets("moe", mtp + ".w2")
-    assert graph_replay.mined_buckets("moe", mtp) == ()
-    assert graph_replay.mined_buckets("moe_rows", mtp) == (8192, 16384, 32768)
-    monkeypatch.setattr(graph_replay, "_mtp_first_layer", None)
-    assert graph_replay.mined_buckets("moe", mtp) == (64, 128, 256, 384, 512)
+    assert graphs.mined_buckets("moe", moe) == (64, 128, 256, 384, 512)
+    assert graphs.mined_buckets("moe", mtp) == graphs.mined_buckets("moe", mtp + ".w2")
+    assert graphs.mined_buckets("moe", mtp) == ()
+    assert graphs.mined_buckets("moe_rows", mtp) == (8192, 16384, 32768)
+    monkeypatch.setattr(graphs, "_mtp_first_layer", None)
+    assert graphs.mined_buckets("moe", mtp) == (64, 128, 256, 384, 512)
 
 
 def test_the_mtp_layer_records_no_lps_launch(glm53_mtp, monkeypatch):
-    """``lps.supported`` keeps the drafter's layers out of the LPS warm-up, the
-    captured pad chain and the LPS reserve."""
+    """``decode_pad.supported`` keeps the drafter's layers out of the decode pad warm-up, the
+    captured pad chain and the decode pad reserve."""
     from pearl_gemm._utils import _arch
-    from vllm_miner.moe import decode_pad as lps
+    from vllm_miner.moe import decode_pad
 
     monkeypatch.setattr(_arch, "arch_of", lambda device: _arch.Arch.SM100)
 
@@ -125,38 +121,36 @@ def test_the_mtp_layer_records_no_lps_launch(glm53_mtp, monkeypatch):
         weight = SimpleNamespace(device=torch.device("cuda", 0))
         return SimpleNamespace(layer_name=name, experts=32, top_k=8, weight=weight)
 
-    assert lps.supported(state("model.layers.77.mlp.experts"))
-    assert lps.supported(state("model.layers.77.mlp.experts.w2"))
-    assert not lps.supported(state("model.layers.78.mlp.experts"))
-    assert not lps.supported(state("model.layers.78.mlp.experts.w2"))
+    assert decode_pad.supported(state("model.layers.77.mlp.experts"))
+    assert decode_pad.supported(state("model.layers.77.mlp.experts.w2"))
+    assert not decode_pad.supported(state("model.layers.78.mlp.experts"))
+    assert not decode_pad.supported(state("model.layers.78.mlp.experts.w2"))
 
 
 def test_graph_mode_uses_the_graph_buckets(graph_mode):
     assert pipeline.pick_bucket(1) == 64
     assert pipeline.pick_bucket(2049) == 3072
-    assert graph_replay.layer_buckets(_dense_state()) == (2048, 3072, 4096)
-    assert graph_replay.hit_signal_rows() == 4096
+    assert graphs.layer_buckets(_dense_state()) == (2048, 3072, 4096)
+    assert graphs.hit_signal_rows() == 4096
 
 
 def test_capture_window_is_thread_local_reentrant_and_suppressible(graph_mode):
-    assert not graph_replay.in_capture_window()
+    assert not graphs.in_capture_window()
     seen_elsewhere = []
-    with graph_replay.capture_window():
-        with graph_replay.capture_window():
-            assert graph_replay.in_capture_window()
-        assert graph_replay.in_capture_window()
-        worker = threading.Thread(
-            target=lambda: seen_elsewhere.append(graph_replay.in_capture_window())
-        )
+    with graphs.capture_window():
+        with graphs.capture_window():
+            assert graphs.in_capture_window()
+        assert graphs.in_capture_window()
+        worker = threading.Thread(target=lambda: seen_elsewhere.append(graphs.in_capture_window()))
         worker.start()
         worker.join()
-        with graph_replay.capture_window_suppressed():
-            assert not graph_replay.in_capture_window()
-        assert graph_replay.in_capture_window()
-        assert graph_replay.recording_full_graph()
-        with graph_replay.full_graph_capture(False):
-            assert not graph_replay.recording_full_graph()
-    assert not graph_replay.in_capture_window()
+        with graphs.capture_window_suppressed():
+            assert not graphs.in_capture_window()
+        assert graphs.in_capture_window()
+        assert graphs.recording_full_graph()
+        with graphs.full_graph_capture(False):
+            assert not graphs.recording_full_graph()
+    assert not graphs.in_capture_window()
     assert seen_elsewhere == [False]
 
 
@@ -168,7 +162,7 @@ def test_dense_layer_mines_only_prefill_size_captures(graph_mode, monkeypatch, m
     job = object()
     state = _dense_state(job=job)
     monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
-    with graph_replay.capture_window(), graph_replay.full_graph_capture(False):
+    with graphs.capture_window(), graphs.full_graph_capture(False):
         admitted = linear_op._captured_admission(state, m_tokens)
     assert (None if admitted is None else admitted[0]) == bucket
     if bucket is not None:
@@ -179,7 +173,7 @@ def test_captured_admission_requires_window_context_and_compiled_variant(graph_m
     job = object()
     monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
     assert linear_op._captured_admission(_dense_state(job=job), 2048) is None
-    with graph_replay.capture_window():
+    with graphs.capture_window():
         assert linear_op._captured_admission(_dense_state(job=None), 2048) is None
         assert linear_op._captured_admission(_dense_state(job=job, mineable=False), 2048) is None
         assert linear_op._captured_admission(_dense_state(job=job, experts=8), 2048) is None
@@ -205,35 +199,35 @@ def test_gathered_moe_rows_mine_only_in_prefill_row_captures(graph_mode, monkeyp
     PIECEWISE; its down state warms none, and neither kind admits the other's
     layers. A launch records only into a primed slot on a capturing stream."""
     up = _moe_state("model.layers.3.mlp.experts", 2)
-    down = _moe_state(w2_lps.down_name(up.layer_name), 4)
+    down = _moe_state(decode_pad_down.down_name(up.layer_name), 4)
     dense = _dense_state(1, job=object())
     monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
-    monkeypatch.setattr(w2_lps, "linked_down", lambda state: down if state is up else None)
+    monkeypatch.setattr(decode_pad_down, "linked_down", lambda state: down if state is up else None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert graph_replay.layer_buckets(up) == (8192, 16384, 32768)
-    assert graph_replay.layer_buckets(down) == ()
+    assert graphs.layer_buckets(up) == (8192, 16384, 32768)
+    assert graphs.layer_buckets(down) == ()
 
     def rows(state, m):
         admitted = linear_op.captured_moe_admission(state, m, rows=True)
         return None if admitted is None else admitted[0]
 
     for full in (True, False):
-        with graph_replay.capture_window(), graph_replay.full_graph_capture(full):
+        with graphs.capture_window(), graphs.full_graph_capture(full):
             assert [rows(up, m) for m in (8191, 8192, 9000, 32768, 32769)] == [
                 None, 8192, 16384, 32768, None
             ]  # fmt: skip
-            assert fp8_moe._prefill_rows_forward(8192)
-            assert not fp8_moe._prefill_rows_forward(8191)
+            assert fp8_method._prefill_rows_forward(8192)
+            assert not fp8_method._prefill_rows_forward(8191)
             assert linear_op._captured_admission(dense, 2048)[0] == 2048
             assert linear_op._captured_admission(up, 2048) is None
             assert rows(dense, 8192) is None
     assert rows(up, 8192) is None  # outside the miner's window
-    assert not fp8_moe._prefill_rows_forward(8192)
+    assert not fp8_method._prefill_rows_forward(8192)
 
     # Recording also needs a primed freeze slot and a capturing stream.
     from vllm_miner.mining.pipeline import MoeCapture
 
-    with graph_replay.capture_window():
+    with graphs.capture_window():
         assert not linear_op.moe_launch_admissible(up, 8192)
         primed = SimpleNamespace(slot=SimpleNamespace(fits=lambda *_args: True))
         monkeypatch.setattr(MoeCapture, "primed", classmethod(lambda *_args: primed))
@@ -241,35 +235,35 @@ def test_gathered_moe_rows_mine_only_in_prefill_row_captures(graph_mode, monkeyp
         assert not linear_op.moe_launch_admissible(up, 8191)
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
         assert not linear_op.moe_launch_admissible(up, 8192)
-    monkeypatch.setattr(graph_replay, "_captures_graphs", False)
-    assert graph_replay.layer_buckets(up) == ()
+    monkeypatch.setattr(graphs, "_captures_graphs", False)
+    assert graphs.layer_buckets(up) == ()
 
 
 def test_profile_coverage_ignores_lps_and_discards_failed_capture(graph_mode, monkeypatch):
     import contextlib
 
-    monkeypatch.setattr(graph_replay, "capture_window", contextlib.nullcontext)
-    start = graph_replay.begin_capture_manifest()
-    with graph_replay.profiling_capture():
-        graph_replay.record_captured_launch(1, 7, bucket=4096)
-        graph_replay.record_captured_launch(2, 0)
-    assert graph_replay.profiled_launches() == {(1, 4096)}
-    assert graph_replay.capture_manifest_since(start) == ()
+    monkeypatch.setattr(graphs, "capture_window", contextlib.nullcontext)
+    start = graphs.begin_capture_manifest()
+    with graphs.profiling_capture():
+        graphs.record_captured_launch(1, 7, bucket=4096)
+        graphs.record_captured_launch(2, 0)
+    assert graphs.profiled_launches() == {(1, 4096)}
+    assert graphs.capture_manifest_since(start) == ()
 
-    with pytest.raises(RuntimeError, match="profile failed"), graph_replay.profiling_capture():
-        graph_replay.record_captured_launch(2, 0, bucket=32768)
+    with pytest.raises(RuntimeError, match="profile failed"), graphs.profiling_capture():
+        graphs.record_captured_launch(2, 0, bucket=32768)
         raise RuntimeError("profile failed")
-    assert graph_replay.profiled_launches() == set()
-    assert graph_replay.capture_manifest_since(start) == ()
+    assert graphs.profiled_launches() == set()
+    assert graphs.capture_manifest_since(start) == ()
 
 
 def test_manifest_slices_one_graphs_launches():
-    outer = graph_replay.begin_capture_manifest()
-    graph_replay.record_captured_launch(1, 10)
-    inner = graph_replay.begin_capture_manifest()
-    graph_replay.record_captured_launch(2, 20)
-    assert graph_replay.capture_manifest_since(inner) == ((2, 20),)
-    assert graph_replay.capture_manifest_since(outer) == ((1, 10), (2, 20))
+    outer = graphs.begin_capture_manifest()
+    graphs.record_captured_launch(1, 10)
+    inner = graphs.begin_capture_manifest()
+    graphs.record_captured_launch(2, 20)
+    assert graphs.capture_manifest_since(inner) == ((2, 20),)
+    assert graphs.capture_manifest_since(outer) == ((1, 10), (2, 20))
 
 
 def test_replay_credit_counts_only_layers_published_for_the_job(monkeypatch):
@@ -294,25 +288,25 @@ def test_replay_credit_counts_only_layers_published_for_the_job(monkeypatch):
 
 def test_deferred_credit_drains_only_under_the_live_job():
     live, retired = object(), object()
-    graph_replay.add_replay_credit(5, live)
-    graph_replay.add_replay_credit(7, live)
-    graph_replay.add_replay_credit(11, retired)
-    graph_replay.add_replay_credit(0, live)
-    graph_replay.add_replay_credit(13, None)
-    assert graph_replay.take_replay_credit(live) == 12
+    graphs.add_replay_credit(5, live)
+    graphs.add_replay_credit(7, live)
+    graphs.add_replay_credit(11, retired)
+    graphs.add_replay_credit(0, live)
+    graphs.add_replay_credit(13, None)
+    assert graphs.take_replay_credit(live) == 12
     # The retired job's credit was dropped with the drain.
-    assert graph_replay.take_replay_credit(retired) == 0
-    graph_replay.add_replay_credit(3, live)
-    assert graph_replay.take_replay_credit(None) == 0
-    assert graph_replay.take_replay_credit(live) == 0
+    assert graphs.take_replay_credit(retired) == 0
+    graphs.add_replay_credit(3, live)
+    assert graphs.take_replay_credit(None) == 0
+    assert graphs.take_replay_credit(live) == 0
 
 
 def test_deferred_credit_saturates(monkeypatch):
     job = object()
-    monkeypatch.setattr(graph_replay, "_PENDING_REPLAY_CREDIT_CAP", 10)
-    graph_replay.add_replay_credit(8, job)
-    graph_replay.add_replay_credit(8, job)
-    assert graph_replay.take_replay_credit(job) == 10
+    monkeypatch.setattr(graphs, "_PENDING_REPLAY_CREDIT_CAP", 10)
+    graphs.add_replay_credit(8, job)
+    graphs.add_replay_credit(8, job)
+    assert graphs.take_replay_credit(job) == 10
 
 
 class _Manager:
@@ -360,58 +354,58 @@ def step(host, monkeypatch):
 
 
 def test_step_completion_is_free_when_nothing_replayed(step):
-    pipeline.graph_replay_step_completion("cuda:0")
+    pipeline.replay_step_completion("cuda:0")
     assert step.started == [] and step.sweeps == []
 
 
 def test_step_completion_credits_the_live_job_and_checks_mined_replays(step, monkeypatch):
-    graph_replay.add_replay_credit(42, step.job)
-    graph_replay.note_mined_replays(2)
+    graphs.add_replay_credit(42, step.job)
+    graphs.note_mined_replays(2)
     checks = []
     monkeypatch.setattr(
         pipeline,
         "_graph_winner_check",
         lambda signal, manager, device: (checks.append(signal) or (lambda: None), lambda: None),
     )
-    pipeline.graph_replay_step_completion("cuda:0")
+    pipeline.replay_step_completion("cuda:0")
     ((_callback, kwargs),) = step.started
     # No MoE layer replayed: the step's credit is the dense manifest credit.
     assert kwargs["credited_hashes"]() == 42
     assert len(checks) == 1
-    assert graph_replay.take_mined_replays() == 0
+    assert graphs.take_mined_replays() == 0
 
 
 def test_step_completion_requeues_credit_when_slots_are_busy(step, monkeypatch):
-    for _ in range(graph_replay.COMPLETION_INFLIGHT_LIMIT):
-        assert pipeline._COMPLETION_LEASES.try_acquire(graph_replay.COMPLETION_INFLIGHT_LIMIT)
-    graph_replay.add_replay_credit(42, step.job)
-    graph_replay.note_mined_replays()
-    pipeline.graph_replay_step_completion("cuda:0")
+    for _ in range(graphs.COMPLETION_INFLIGHT_LIMIT):
+        assert pipeline._COMPLETION_LEASES.try_acquire(graphs.COMPLETION_INFLIGHT_LIMIT)
+    graphs.add_replay_credit(42, step.job)
+    graphs.note_mined_replays()
+    pipeline.replay_step_completion("cuda:0")
     assert step.started == []
     assert step.sweeps == ["cuda:0"]
-    assert graph_replay.take_replay_credit(step.job) == 42
+    assert graphs.take_replay_credit(step.job) == 42
 
 
 def test_step_completion_without_a_job_sweeps_a_pending_hit(step, monkeypatch):
     step.manager.job = None
     pipeline._HIT_SIGNALS[0].rings = True
-    pipeline.graph_replay_step_completion("cuda:0")
+    pipeline.replay_step_completion("cuda:0")
     assert step.started == []
     assert step.sweeps == ["cuda:0"]
 
 
 def test_step_completion_setup_failure_requeues_mined_replays(host, monkeypatch):
-    graph_replay.add_replay_credit(42, host.job)
-    graph_replay.note_mined_replays(3)
+    graphs.add_replay_credit(42, host.job)
+    graphs.note_mined_replays(3)
 
     def fail(_job):
         raise RuntimeError("drain failed")
 
-    monkeypatch.setattr(graph_replay, "drain_moe_tile_rows", fail)
+    monkeypatch.setattr(graphs, "drain_moe_tile_rows", fail)
     with pytest.raises(RuntimeError, match="drain failed"):
-        pipeline.graph_replay_step_completion("cuda:0")
-    assert graph_replay.take_mined_replays() == 3
-    assert graph_replay.take_replay_credit(host.job) == 42
+        pipeline.replay_step_completion("cuda:0")
+    assert graphs.take_mined_replays() == 3
+    assert graphs.take_replay_credit(host.job) == 42
     assert pipeline._COMPLETION_LEASES._held == 0
 
 
@@ -450,9 +444,9 @@ def test_capture_end_hook_wraps_once(monkeypatch):
         ended.append(self)
 
     monkeypatch.setattr(torch.cuda.CUDAGraph, "capture_end", original)
-    graph_replay._install_capture_end_hooks()
+    graphs._install_capture_end_hooks()
     wrapped = torch.cuda.CUDAGraph.capture_end
-    graph_replay._install_capture_end_hooks()
+    graphs._install_capture_end_hooks()
     assert torch.cuda.CUDAGraph.capture_end is wrapped
     assert wrapped.__wrapped__ is original and wrapped.__name__ == "original"
     wrapped("g")
@@ -477,7 +471,7 @@ def seams(monkeypatch):
     # Imported before hit_signal_for is patched: lps binds pipeline.hit_signal_for at import.
     import vllm_miner.moe.decode_pad  # noqa: F401
 
-    graph_replay.reset()
+    graphs.reset()
     job = object()
     monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -490,7 +484,7 @@ def seams(monkeypatch):
         pipeline, "replay_manifest_credit", lambda manifest, _job: sum(c for _, c in manifest)
     )
     yield job
-    graph_replay.reset()
+    graphs.reset()
 
 
 class _Owner:
@@ -501,9 +495,9 @@ class _Owner:
         self.calls = []
 
     def capture(self, entry, args, kwargs):
-        self.calls.append(("capture", entry.batch_descriptor, graph_replay.recording_full_graph()))
+        self.calls.append(("capture", entry.batch_descriptor, graphs.recording_full_graph()))
         for layer_id, credit in self.launches:
-            graph_replay.record_captured_launch(layer_id, credit)
+            graphs.record_captured_launch(layer_id, credit)
 
     def replay(self, entry, args, kwargs):
         self.calls.append(("replay", entry.batch_descriptor))
@@ -520,15 +514,15 @@ def test_breakable_replay_credits_the_graph_it_captured(seams):
     capture, replay = _breakable()
     owner = _Owner([(1, 10), (2, 20)])
     entry = SimpleNamespace(batch_descriptor="d2048")
-    with graph_replay.capture_window():
+    with graphs.capture_window():
         capture(owner, entry, (), {})
     # A breakable graph is PIECEWISE: its capture is not FULL.
     assert owner.calls == [("capture", "d2048", False)]
 
     assert replay(owner, entry, (), {}) == "out"
     assert replay(owner, entry, (), {}) == "out"
-    assert graph_replay.take_replay_credit(seams) == 60
-    assert graph_replay.take_mined_replays() == 2
+    assert graphs.take_replay_credit(seams) == 60
+    assert graphs.take_mined_replays() == 2
 
 
 @pytest.mark.parametrize(
@@ -543,7 +537,7 @@ def test_graphs_without_a_live_manifest_replay_unmined(seams, setup):
     owner = _Owner([] if setup == "no-launches" else [(1, 10)])
     entry = SimpleNamespace(batch_descriptor="d2048")
     if setup != "outside-window":
-        with graph_replay.capture_window():
+        with graphs.capture_window():
             capture(owner, entry, (), {})
             if setup == "recaptured-unmined":
                 owner.launches = []
@@ -553,8 +547,8 @@ def test_graphs_without_a_live_manifest_replay_unmined(seams, setup):
     if setup == "cleared":
         graph_hooks._make_clear_wrapper(lambda _self: None)(owner)
     replay(owner, entry, (), {})
-    assert graph_replay.take_replay_credit(seams) == 0
-    assert graph_replay.take_mined_replays() == 0
+    assert graphs.take_replay_credit(seams) == 0
+    assert graphs.take_mined_replays() == 0
 
 
 class _Mode(enum.Enum):
@@ -576,8 +570,8 @@ def test_v2_manager_slices_the_manifest_per_capturing_forward(seams, monkeypatch
 
     def create_forward_fn(desc, warmup=False):
         def forward(*_args):
-            assert graph_replay.recording_full_graph()
-            graph_replay.record_captured_launch(1, desc.num_tokens)
+            assert graphs.recording_full_graph()
+            graphs.record_captured_launch(1, desc.num_tokens)
 
         return forward
 
@@ -594,24 +588,24 @@ def test_v2_manager_slices_the_manifest_per_capturing_forward(seams, monkeypatch
     capture = graph_hooks._make_v2_capture_wrapper(Manager.capture)
     run = graph_hooks._make_v2_run_fullgraph_wrapper(Manager.run_fullgraph)
     manager = Manager()
-    with graph_replay.capture_window():
+    with graphs.capture_window():
         capture(manager, create_forward_fn)
     assert run(manager, full) == "replayed"
-    assert graph_replay.take_replay_credit(seams) == 2048
-    assert graph_replay.take_mined_replays() == 1
+    assert graphs.take_replay_credit(seams) == 2048
+    assert graphs.take_mined_replays() == 1
 
     # A recapture outside the window drops it.
     capture(manager, lambda desc, warmup=False: lambda *_args: None)
     run(manager, full)
-    assert graph_replay.take_mined_replays() == 0
+    assert graphs.take_mined_replays() == 0
 
 
 def test_encoder_budget_graphs_record_the_unmined_path(seams):
     seen = []
     wrapped = graph_hooks._make_encoder_wrapper(
-        lambda _self: seen.append(graph_replay.in_capture_window())
+        lambda _self: seen.append(graphs.in_capture_window())
     )
-    with graph_replay.capture_window():
+    with graphs.capture_window():
         wrapped(object())
     assert seen == [False]
 
@@ -624,11 +618,11 @@ def test_a_failed_replay_still_fences_and_records_no_credit(seams):
     replay = graph_hooks._make_breakable_replay_wrapper(failing_replay)
     owner = _Owner([(1, 10)])
     entry = SimpleNamespace(batch_descriptor="d2048")
-    with graph_replay.capture_window():
+    with graphs.capture_window():
         capture(owner, entry, (), {})
     with pytest.raises(RuntimeError, match="replay failed"):
         replay(owner, entry, (), {})
-    assert graph_replay.take_replay_credit(seams) == 0
+    assert graphs.take_replay_credit(seams) == 0
     from vllm_miner.mining.gate import wait_for_mining_producers_idle
 
     assert wait_for_mining_producers_idle(0)
@@ -650,7 +644,7 @@ def test_hooks_install_on_the_vllm_owners():
 
 
 def _manifest_length() -> int:
-    return graph_replay.begin_capture_manifest()
+    return graphs.begin_capture_manifest()
 
 
 def test_a_failed_capture_leaks_no_launches_into_the_next():
@@ -658,7 +652,7 @@ def test_a_failed_capture_leaks_no_launches_into_the_next():
     before = _manifest_length()
 
     def failing(_owner):
-        graph_replay.record_captured_launch(7, 3)
+        graphs.record_captured_launch(7, 3)
         raise RuntimeError("capture failed")
 
     with pytest.raises(RuntimeError, match="capture failed"):
@@ -666,7 +660,7 @@ def test_a_failed_capture_leaks_no_launches_into_the_next():
     assert _manifest_length() == before
 
     def capturing(_owner):
-        graph_replay.record_captured_launch(8, 5)
+        graphs.record_captured_launch(8, 5)
         return "graph"
 
     assert graph_hooks._capture(capturing, owner, "d1", True, (), {}) == "graph"

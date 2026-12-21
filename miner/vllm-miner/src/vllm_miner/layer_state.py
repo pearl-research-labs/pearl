@@ -186,7 +186,7 @@ class LayerBuffers:
 
 class UnminedGemmWorkspace(NamedTuple):
     """Launch scratch of a layer that serves unmined forwards from its published B'
-    (``unmined_gemm``), allocated at load (never in a capture)."""
+    (``serving``), allocated at load (never in a capture)."""
 
     # The projection's per-row-tile arrival counters, sized for the largest graph
     # bucket; every launch leaves them zeroed.
@@ -200,7 +200,7 @@ class UnminedGemmWorkspace(NamedTuple):
     def allocate(cls, device: torch.device) -> "UnminedGemmWorkspace":
         from pearl_gemm.activation_peel import activation_peel_counters_shape
 
-        from .mining.credit import BUCKETS
+        from .mining.graphs import BUCKETS
 
         counters_shape = activation_peel_counters_shape(max(BUCKETS))
         return cls(

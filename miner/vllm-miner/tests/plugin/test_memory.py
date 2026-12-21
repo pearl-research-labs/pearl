@@ -8,7 +8,7 @@ from vllm_miner.plugin import memory
 def test_peak_reservation_is_zero_without_cuda_graphs(monkeypatch):
     """Mining runs only in captured CUDA graphs: a worker that captures none
     (``--enforce-eager``) serves unmined and keeps nothing off the KV cache."""
-    from vllm_miner.mining import credit as graph_replay
+    from vllm_miner.mining import graphs
 
     state = SimpleNamespace(
         mineable=True,
@@ -19,7 +19,7 @@ def test_peak_reservation_is_zero_without_cuda_graphs(monkeypatch):
         top_k=0,
         weight=SimpleNamespace(device="cuda:0"),
     )
-    monkeypatch.setattr(graph_replay, "_captures_graphs", False)
+    monkeypatch.setattr(graphs, "_captures_graphs", False)
     monkeypatch.setattr(memory, "all_states", lambda: [state])
     monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     monkeypatch.setattr(
@@ -56,7 +56,7 @@ def test_graph_replay_reserves_one_launch_at_the_dense_capture_cap(monkeypatch):
     """When mining in CUDA graphs the mined launches live in the graph pool and replay
     one at a time: one launch at the largest captured dense bucket, and a hit
     signal sized for that bucket."""
-    from vllm_miner.mining import credit as graph_replay
+    from vllm_miner.mining import graphs
 
     state = SimpleNamespace(
         mineable=True,
@@ -68,7 +68,7 @@ def test_graph_replay_reserves_one_launch_at_the_dense_capture_cap(monkeypatch):
         weight=SimpleNamespace(device="cuda:0"),
     )
     launches = []
-    monkeypatch.setattr(graph_replay, "enabled", lambda: True)
+    monkeypatch.setattr(graphs, "enabled", lambda: True)
     monkeypatch.setattr(memory, "all_states", lambda: [state])
     monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     monkeypatch.setattr(memory, "max_mineable_k", lambda: 8)
@@ -106,51 +106,51 @@ def _lps_state(name, n, k, layer_id):
 
 
 def test_lps_reserve_shares_a_workspace_per_shape_and_adds_the_down_launch(monkeypatch):
-    """Captured decode LPS launches reserve one workspace per device and layer
+    """Captured decode pad launches reserve one workspace per device and layer
     shape (layers of one shape share it) plus the largest launch of each kind;
     a linked w2 state adds its own workspace over every gate/up launch row and
-    its down launch. Layers that record no LPS launch reserve nothing."""
+    its down launch. Layers that record no decode pad launch reserve nothing."""
     import torch
     from pearl_gemm import default_noisy_quant_config
-    from vllm_miner.mining import credit as graph_replay
-    from vllm_miner.moe import decode_pad as lps
-    from vllm_miner.moe import decode_pad_down as w2_lps
-    from vllm_miner.moe import pad_block as zero_pad
+    from vllm_miner.mining import graphs
+    from vllm_miner.moe import decode_pad, decode_pad_down, pad_plane
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: (10, 0))
     monkeypatch.setattr(memory, "launch_bytes", lambda *_args: 0)
     monkeypatch.setattr(
-        zero_pad, "_noisy_quant_config", lambda *_args: default_noisy_quant_config()
+        pad_plane, "_noisy_quant_config", lambda *_args: default_noisy_quant_config()
     )
-    monkeypatch.setattr(lps, "supported", lambda state: bool(state.experts) and state.top_k == 8)
-    monkeypatch.setattr(graph_replay, "enabled", lambda: True)
-    monkeypatch.setattr(w2_lps, "_DOWNS", {})
+    monkeypatch.setattr(
+        decode_pad, "supported", lambda state: bool(state.experts) and state.top_k == 8
+    )
+    monkeypatch.setattr(graphs, "enabled", lambda: True)
+    monkeypatch.setattr(decode_pad_down, "_DOWNS", {})
     up = _lps_state("model.layers.3.mlp.experts", 32 * 4096, 6144, 1)
     other = _lps_state("model.layers.4.mlp.experts", 32 * 4096, 6144, 2)
     down = _lps_state("model.layers.3.mlp.experts.w2", 32 * 6144, 2048, 3)
-    w2_lps.link(up, down)
-    w2_lps.link(other, _lps_state("model.layers.4.mlp.experts.w2", 32 * 6144, 2048, 4))
-    one = lps.lps_reserve_bytes([up])
-    t = lps.PAD_ROWS
-    up_bytes = zero_pad.ZeroPadWorkspace.nbytes(
-        max(lps.DECODE_BUCKETS), t, up.k, up.experts, up.weight.device, (up.k + 128) // 4
+    decode_pad_down.link(up, down)
+    decode_pad_down.link(other, _lps_state("model.layers.4.mlp.experts.w2", 32 * 6144, 2048, 4))
+    one = decode_pad.pad_reserve_bytes([up])
+    t = decode_pad.PAD_ROWS
+    up_bytes = pad_plane.PadWorkspace.nbytes(
+        max(decode_pad.DECODE_BUCKETS), t, up.k, up.experts, up.weight.device, (up.k + 128) // 4
     )
     assert one > up_bytes
-    assert lps.lps_reserve_bytes([up, other]) == one
-    capacity = max(lps.DECODE_BUCKETS) * 8 + 32 * lps.PAD_ROWS
-    with_down = lps.lps_reserve_bytes([up, down])
-    down_bytes = zero_pad.ZeroPadWorkspace.nbytes(
+    assert decode_pad.pad_reserve_bytes([up, other]) == one
+    capacity = max(decode_pad.DECODE_BUCKETS) * 8 + 32 * decode_pad.PAD_ROWS
+    with_down = decode_pad.pad_reserve_bytes([up, down])
+    down_bytes = pad_plane.PadWorkspace.nbytes(
         capacity, t, down.k, down.experts, down.weight.device, (down.k + 128) // 4
     )
     assert with_down - one >= down_bytes
     top2 = SimpleNamespace(**{**vars(up), "top_k": 2})
-    assert lps.lps_reserve_bytes([top2]) == 0
+    assert decode_pad.pad_reserve_bytes([top2]) == 0
     # A top-8 gate/up layer with no linked down state.
     unlinked = _lps_state("model.layers.5.mlp.experts", 32 * 4096, 6144, 5)
-    assert lps.lps_reserve_bytes([unlinked]) == 0
-    assert lps.lps_reserve_bytes([up, unlinked]) == one
-    monkeypatch.setattr(graph_replay, "enabled", lambda: False)
-    assert lps.lps_reserve_bytes([up, down]) == 0
+    assert decode_pad.pad_reserve_bytes([unlinked]) == 0
+    assert decode_pad.pad_reserve_bytes([up, unlinked]) == one
+    monkeypatch.setattr(graphs, "enabled", lambda: False)
+    assert decode_pad.pad_reserve_bytes([up, down]) == 0
 
 
 def _graph_state(name: str, experts: int, layer_id: int):
@@ -168,19 +168,18 @@ def _graph_state(name: str, experts: int, layer_id: int):
 
 
 def test_graph_reserve_charges_only_mining_buckets_missing_from_profile(monkeypatch):
-    """When mining in CUDA graphs the reserve charges the LPS reserve and, per
+    """When mining in CUDA graphs the reserve charges the decode pad reserve and, per
     kind, the launch and tail at the largest bucket the profile run did not
     observe: a partially sampled profile cannot remove unobserved memory."""
-    from vllm_miner.mining import credit as graph_replay
-    from vllm_miner.moe import decode_pad as lps
-    from vllm_miner.moe import decode_pad_down as w2_lps
+    from vllm_miner.mining import graphs
+    from vllm_miner.moe import decode_pad, decode_pad_down
 
     moe = _graph_state("model.layers.3.mlp.experts", 32, layer_id=2)
     dense = _graph_state("model.layers.3.self_attn.o_proj", 0, layer_id=1)
-    graph_replay.reset()
-    monkeypatch.setattr(graph_replay, "_captures_graphs", True)
-    monkeypatch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=False))
-    monkeypatch.setattr(w2_lps, "linked_down", lambda up: object() if up is moe else None)
+    graphs.reset()
+    monkeypatch.setattr(graphs, "_captures_graphs", True)
+    monkeypatch.setattr(graphs, "miner_settings", lambda: SimpleNamespace(no_mining=False))
+    monkeypatch.setattr(decode_pad_down, "linked_down", lambda up: object() if up is moe else None)
     monkeypatch.setattr(memory, "all_states", lambda: [moe, dense])
     monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     monkeypatch.setattr(memory, "max_mineable_k", lambda: 8)
@@ -188,19 +187,17 @@ def test_graph_reserve_charges_only_mining_buckets_missing_from_profile(monkeypa
     monkeypatch.setattr(memory, "_moe_rows_tail_bytes", lambda m, *_args: 10 * m)
     monkeypatch.setattr(memory, "_FRAGMENTATION_FACTOR", 1.0)
     monkeypatch.setattr(memory, "_RESERVE_ALIGNMENT", 1)
-    monkeypatch.setattr(lps, "lps_reserve_bytes", lambda _states: 5)
+    monkeypatch.setattr(decode_pad, "pad_reserve_bytes", lambda _states: 5)
     if hasattr(memory, "_moe_graph_bytes"):
         monkeypatch.setattr(memory, "_moe_graph_bytes", lambda _states: 0)
     signal = 4096 * 8 + 2 * 4096 * (8 // 8)
     fixed = (4 + signal) + signal + 1 + 5
     assert memory.estimate_peak_mining_bytes() == fixed + 32768 + 10 * 32768
-    monkeypatch.setattr(graph_replay, "_profiled_launches", frozenset({(moe.layer_id, 32768)}))
+    monkeypatch.setattr(graphs, "_profiled_launches", frozenset({(moe.layer_id, 32768)}))
     assert memory.estimate_peak_mining_bytes() == fixed + 16384 + 10 * 16384
     all_covered = frozenset(
-        (state.layer_id, bucket)
-        for state in (moe, dense)
-        for bucket in graph_replay.layer_buckets(state)
+        (state.layer_id, bucket) for state in (moe, dense) for bucket in graphs.layer_buckets(state)
     )
-    monkeypatch.setattr(graph_replay, "_profiled_launches", all_covered)
+    monkeypatch.setattr(graphs, "_profiled_launches", all_covered)
     assert memory.estimate_peak_mining_bytes() == fixed
-    graph_replay.reset()
+    graphs.reset()

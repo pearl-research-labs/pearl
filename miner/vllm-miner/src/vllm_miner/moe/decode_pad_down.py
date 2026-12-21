@@ -3,7 +3,7 @@
 A mined MoE layer's down projection is its own layer state (``<prefix>.w2``): B2' is the
 stacked ``(experts * H, I)`` w2, routed with the gate/up's routing. Outside a mined capture
 its rows are served from B2' (:func:`serve_down`); inside a FULL decode capture it is an
-LPS launch on the gate/up's layout (:class:`.decode_pad.LpsLayout`), whose GEMM reduces each
+decode pad launch on the gate/up's layout (:class:`.decode_pad.PadLayout`), whose GEMM reduces each
 token's routes into the combined output.
 """
 
@@ -21,9 +21,8 @@ from ..layer_state import LayerState
 from ..mining.gate import cuda_device_index
 from ..mining.pipeline import MoeCapture, lottery_tile
 from ..serving import unmined_grouped_config, unmined_grouped_gemm
-from . import decode_pad as lps
-from . import pad_block as zero_pad
-from .pad_block import PadLaunch
+from . import decode_pad, pad_plane
+from .pad_plane import PadLaunch
 from .routing import MoeRouting
 from .row_kernels import sm_count
 
@@ -309,7 +308,7 @@ def warm_scaled_rows(state: LayerState) -> None:
 def source_rows(state: LayerState) -> int:
     """The down launch's source rows before its pad plane: every launch row
     of the largest decode bucket's gate/up launch."""
-    return max(lps.DECODE_BUCKETS) * state.top_k + state.experts * lps.PAD_ROWS
+    return max(decode_pad.DECODE_BUCKETS) * state.top_k + state.experts * decode_pad.PAD_ROWS
 
 
 def shares_layout(up: LayerState, down: LayerState) -> bool:
@@ -339,7 +338,7 @@ class CapturedDown:
 
     state: LayerState
     capture: MoeCapture | None  # None: an eager warm-up (no epilogue)
-    ws: zero_pad.ZeroPadWorkspace
+    ws: pad_plane.PadWorkspace
     # The pad plane, read from row ``ws.source.real_rows`` of the source.
     pad: PadLaunch
     # Pre-zeroed (tokens, H) bf16 output the down GEMM reduces the routes into.
@@ -351,8 +350,8 @@ class CapturedDown:
 def fork_down(state: LayerState, capture: MoeCapture, tokens: int) -> CapturedDown:
     """Record the down state ``state``'s launch's pad chain on the current (pad) stream
     for ``tokens`` gathered tokens (:func:`.decode_pad.fork_captured_pad` admitted it)."""
-    ws = zero_pad.workspace(state, source_rows(state))
-    pad = zero_pad.prepare_pad(ws, state)
+    ws = pad_plane.workspace(state, source_rows(state))
+    pad = pad_plane.prepare_pad(ws, state)
     combined = torch.zeros(tokens, state.lottery_n, dtype=torch.bfloat16, device=ws.codes.device)
     ready = torch.cuda.Event()
     ready.record()
@@ -377,7 +376,7 @@ def early_down_flags(up: LayerState, down: CapturedDown) -> torch.Tensor:
 
 def _down_launch(
     up: LayerState,
-    launch: lps.LpsLaunch,
+    launch: decode_pad.GateUpLaunch,
     down: CapturedDown,
     topk_weights: torch.Tensor,
     *,
@@ -436,7 +435,7 @@ def _down_launch(
         ),
     )
     down.combined.record_stream(torch.cuda.current_stream(source.a_prime.device))
-    lps.layout_gemm(
+    decode_pad.layout_gemm(
         state,
         (source.a_prime, source.a_peel, down.ws.row_scale),
         down.combined,
@@ -455,7 +454,7 @@ def _down_launch(
 
 def mine_down(
     up: LayerState,
-    launch: lps.LpsLaunch,
+    launch: decode_pad.GateUpLaunch,
     down: CapturedDown,
     topk_weights: torch.Tensor,
     side: torch.cuda.Stream,
@@ -465,28 +464,30 @@ def mine_down(
     joined at the capture's end."""
     assert down.capture is not None
     out = _down_launch(up, launch, down, topk_weights, record_hits=True)
-    lps.record_launch_epilogue(down.state, down.capture, down.pad, launch.down.pad_valid, side)
+    decode_pad.record_launch_epilogue(
+        down.state, down.capture, down.pad, launch.down.pad_valid, side
+    )
     return out
 
 
 def warm_down(up: LayerState, id_map: torch.Tensor, row_words: int | None = None) -> None:
-    """Compile the LPS gate/up state ``up``'s captured launches outside any capture, once
+    """Compile the decode pad gate/up state ``up``'s captured launches outside any capture, once
     both it and its down state hold a job: per decode bucket, one unrecorded gate/up launch
     laid out with its down launch and one unrecorded down launch. ``row_words``: the source
-    rows are packed dispatch rows of that many words (:meth:`.decode_pad.CapturedLps.stage_packed`)."""
+    rows are packed dispatch rows of that many words (:meth:`.decode_pad.CapturedGateUp.stage_packed`)."""
     from .routing import round_robin_topk_ids
 
     state = linked_down(up)
-    if state is None or not lps.supported(up) or not shares_layout(up, state):
+    if state is None or not decode_pad.supported(up) or not shares_layout(up, state):
         return
     device = up.weight.device
     if up.job_ctx is None or state.job_ctx is None or is_warm(up):
         return
-    buckets = lps.DECODE_BUCKETS
-    up_ws = zero_pad.workspace(up, max(buckets), row_words)
-    up_pad = zero_pad.prepare_pad(up_ws, up)
-    ws = zero_pad.workspace(state, source_rows(state))
-    pad = zero_pad.prepare_pad(ws, state)
+    buckets = decode_pad.DECODE_BUCKETS
+    up_ws = pad_plane.workspace(up, max(buckets), row_words)
+    up_pad = pad_plane.prepare_pad(up_ws, up)
+    ws = pad_plane.workspace(state, source_rows(state))
+    pad = pad_plane.prepare_pad(ws, state)
     scale = torch.ones(max(buckets), dtype=torch.float32, device=device)
     for bucket in buckets:
         down = CapturedDown(
@@ -497,7 +498,7 @@ def warm_down(up: LayerState, id_map: torch.Tensor, row_words: int | None = None
             torch.zeros(bucket, state.lottery_n, dtype=torch.bfloat16, device=device),
         )
         ids = round_robin_topk_ids(bucket, up.experts, up.top_k, device).int()
-        launch = lps.mine_lps_launch(
+        launch = decode_pad.mine_gate_up(
             up,
             ids,
             id_map,

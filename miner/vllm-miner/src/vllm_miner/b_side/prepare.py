@@ -22,7 +22,7 @@ from ..layer_state import (
     evict_resident_planes,
     install_fp8_fallback,
 )
-from ..mining import credit as graph_replay
+from ..mining import graphs
 from ..mining.gate import mining_attempt
 from ..mining.lottery import (
     JOB_B_TENSORS,
@@ -461,14 +461,14 @@ def publish_live_job() -> None:
     from ..moe.decode_pad import admitted_layers
 
     states = all_states()
-    lps_layers = admitted_layers(states)
-    with graph_replay.graph_submission():
+    pad_layers = admitted_layers(states)
+    with graphs.graph_submission():
         for state in states:
             serves_from_published_weights = (
-                state.unmined_workspace is not None or state.layer_id in lps_layers
+                state.unmined_workspace is not None or state.layer_id in pad_layers
             )
             if not state.mineable or not (
-                serves_from_published_weights or graph_replay.layer_buckets(state)
+                serves_from_published_weights or graphs.layer_buckets(state)
             ):
                 continue
             try:

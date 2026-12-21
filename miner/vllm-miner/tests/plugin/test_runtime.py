@@ -199,7 +199,7 @@ def failing_step(monkeypatch):
             assert device == torch.device("cuda", 0)
             raise exc
 
-        monkeypatch.setattr(pipeline, "graph_replay_step_completion", completion)
+        monkeypatch.setattr(pipeline, "replay_step_completion", completion)
 
     return fail_with
 

@@ -28,7 +28,7 @@ from ..layer_state import (
     register_state,
     unregister_state,
 )
-from ..mining import credit as graph_replay
+from ..mining import graphs
 from ..settings import is_layer_ignored, pinned_regeneration, runtime_settings
 from .upcast import UpcastBudgetError, reconstruct_bf16
 
@@ -213,7 +213,7 @@ class PearlLinearMethod(UnquantizedLinearMethod):
             if self.source is not None
             else _snapshot_tensors(layer)
         )
-        graph_replay.detect_graph_capture()
+        graphs.detect_graph_capture()
         try:
             # In CUDA graphs, an unmined dense forward is served from the
             # published B', so the layer keeps no FP8 weight copy.
@@ -221,7 +221,7 @@ class PearlLinearMethod(UnquantizedLinearMethod):
                 self.prefix,
                 weight,
                 plane_source=self._plane_source(layer, n, k),
-                serve_from_published_weights=graph_replay.enabled(),
+                serve_from_published_weights=graphs.enabled(),
             )
             try:
                 self._install_state_parameters(layer, state)
@@ -332,7 +332,7 @@ def _publish_at_load(state: LayerState) -> None:
 
 def moe_kernel_unsupported_reason(moe: FusedMoEConfig) -> str | None:
     """Why the mined expert GEMMs cannot serve this MoE configuration, or None. Expert
-    parallelism is the caller's decision (``fp8_moe``)."""
+    parallelism is the caller's decision (``fp8_method``)."""
     if not moe.is_act_and_mul or not apply_moe_activation_supported(moe.activation):
         return f"activation {moe.activation.value}"
     if moe.swiglu_limit is not None or moe.swiglu_alpha is not None or moe.swiglu_beta is not None:
@@ -435,7 +435,7 @@ class PearlConfig(QuantizationConfig):
         if isinstance(layer, RoutedExperts) and block_fp8:
             if is_layer_ignored(prefix, runtime_settings().ignored_layers):
                 return source_method
-            from ..moe.method import fp8_moe_method
+            from ..moe.fp8_method import fp8_moe_method
 
             return fp8_moe_method(self.source_config, layer, prefix, source_method)
         # Everything else keeps the source's method; None (unquantized routed experts among

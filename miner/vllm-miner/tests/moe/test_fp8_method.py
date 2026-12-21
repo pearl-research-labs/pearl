@@ -1,5 +1,5 @@
 """``PearlFp8MoEMethod``'s unmined serve on GPU: the B' serve of real gate/up and B2' states
-against the opened weights' MoE, and ``w2_lps.quantize_down_rows`` (the serve's B2' operands, by
+against the opened weights' MoE, and ``decode_pad_down.quantize_down_rows`` (the serve's B2' operands, by
 row and in prefill-sized peel blocks, from bf16 or FP8 group-scaled rows)."""
 
 import pytest
@@ -23,7 +23,7 @@ gpu = pytest.mark.skipif(not sm100(), reason="the B2' down serve is SM100-only")
 def served_layer():
     """A fused-SwiGLU layer's gate/up and B2' states on GPU, B' published for a job, as
     ``PearlFp8MoEMethod`` installs them; and the opened checkpoint-order weights."""
-    from vllm_miner.moe import decode_pad_down as w2_lps
+    from vllm_miner.moe import decode_pad_down
 
     up, down = make_moe_layer(
         MOE_PREFIX,
@@ -36,7 +36,7 @@ def served_layer():
     )
     yield (up, down, *open_moe_weights(up, down, swiglu=True))
     drop_moe_layer(up, down)
-    w2_lps.reset()
+    decode_pad_down.reset()
 
 
 def _unmined_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -61,7 +61,7 @@ def _routed(tokens: int, seed: int, dropped: float = 0.0):
 
 
 def _serve(up, down, x, ids, weights):
-    from vllm_miner.moe.method import _serve_rows
+    from vllm_miner.moe.fp8_method import _serve_rows
 
     a_prime, x_scale = _unmined_rows(x)
     return _serve_rows(up, down, a_prime, x_scale, weights, ids, None)
@@ -109,14 +109,14 @@ def test_a_dropped_route_is_a_zero_weight_route(served_layer):
 def test_spans_serve_the_same_bytes_as_one_launch(served_layer, monkeypatch):
     """A batch split into spans writes each span's own serve into its rows, and matches the
     single launch up to the bucket's tile shape (which can reorder the accumulation)."""
-    from vllm_miner.moe import method as fp8_moe
+    from vllm_miner.moe import fp8_method
 
     up, down, _, _ = served_layer
     x, ids, weights = _routed(3000, 3)
     whole = _serve(up, down, x, ids, weights)
     spans = [slice(0, 1000), slice(1000, 2100), slice(2100, 3000)]
     alone = torch.cat([_serve(up, down, x[s], ids[s], weights[s]) for s in spans])
-    monkeypatch.setattr(fp8_moe, "_serve_spans", lambda m: spans)
+    monkeypatch.setattr(fp8_method, "_serve_spans", lambda m: spans)
     split = _serve(up, down, x, ids, weights)
     assert torch.equal(split, alone)
     assert ((split.float() - whole.float()).norm() / whole.float().norm()) < 1e-2
@@ -127,7 +127,7 @@ def test_spans_serve_the_same_bytes_as_one_launch(served_layer, monkeypatch):
 def test_the_unmined_serve_replays_bit_identically_in_a_graph(served_layer, tokens):
     """The serve records into a CUDA graph (nothing reads the device on the host) and each
     replay of new inputs reproduces the eager serve of them."""
-    from vllm_miner.moe.method import _serve_rows
+    from vllm_miner.moe.fp8_method import _serve_rows
 
     up, down, _, _ = served_layer
     x, ids, weights = _routed(tokens, 1)
@@ -173,7 +173,7 @@ def test_the_served_bf16_is_the_delegate_weight(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# w2_lps.quantize_down_rows: the serve's B2' operands
+# decode_pad_down.quantize_down_rows: the serve's B2' operands
 # --------------------------------------------------------------------------- #
 
 _R = 32  # down rows' ``R``
@@ -260,7 +260,7 @@ class TestQuantizeDownRows:
     )
     def test_cute_and_triton_down_rows_share_codes_and_scale_at_every_bf16_amax(self):
         """The captured launch's CuTe down rows (early start and folded weights, as
-        ``w2_lps`` launches them) and the serve's Triton rows give the same codes for a row
+        ``decode_pad_down`` launches them) and the serve's Triton rows give the same codes for a row
         of every non-negative finite bf16 amax, and the CuTe row scale (scale times a unit
         weight) is vLLM's dynamic per-token scale (``silu(88) * u`` is ``88 u`` in fp32: the
         row's amax spans the bf16 grid through ``u``)."""

@@ -1,8 +1,7 @@
 from unittest.mock import Mock
 
 import torch
-from vllm_miner import act_quant
-from vllm_miner import layer_state as fp8_fallback
+from vllm_miner import act_quant, layer_state
 
 
 def test_framework_quantizer_and_native_bias_are_used(monkeypatch):
@@ -18,7 +17,7 @@ def test_framework_quantizer_and_native_bias_are_used(monkeypatch):
     monkeypatch.setattr(act_quant, "_vllm_scaled_fp8_quant", lambda: quantize)
     monkeypatch.setattr(torch, "_scaled_mm", scaled_mm)
 
-    fp8_fallback.fp8_fallback_gemm(x, weight, weight_scale, bias, torch.bfloat16)
+    layer_state.fp8_fallback_gemm(x, weight, weight_scale, bias, torch.bfloat16)
 
     assert quantize.call_count == 1
     assert quantize.call_args.args[0] is x

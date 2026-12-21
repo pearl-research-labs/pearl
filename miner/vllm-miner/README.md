@@ -115,10 +115,10 @@ each mined layer's next B on the host CPU before its ancestor leaves the window:
 the committed planes' digest, the noise lines, and B' and its peel, bit-identical
 to the GPU chain (the `pearl_mining` CPU B kernels, AVX-512 where available).
 Each result lands in a page-locked shared slot that carries every
-`JOB_B_TENSORS` upload (`mining_config.py`), sized for the largest mined layer.
+`JOB_B_TENSORS` upload (`lottery.py`), sized for the largest mined layer.
 The helper's worker thread uploads the slot off the serving path, on a stream of
 its own, into one device staging of the same size (reserved off the KV cache with
-the rest of the mining memory). Between two steps, `job_prep.publish_live_job`
+the rest of the mining memory). Between two steps, `prepare.publish_live_job`
 copies a staged result device to device into the layer's steady GPU buffers that
 the captured graphs read: on a B200 a 0.8 GiB B copies in about 0.3 ms from the
 staging, against about 15 ms from host memory ahead of a serving step. The
@@ -257,7 +257,7 @@ What mines in a captured graph:
 
 The token and row ranges, the captured launch buckets and the graph-step
 completions in flight are constants in
-`vllm_miner/graph_replay.py`.
+`vllm_miner/mining/graphs.py`.
 
 `PEARL_IGNORED_LAYERS` selects the mined layers. For example, to mine only the
 routed experts and the attention `o_proj` of every decoder layer:

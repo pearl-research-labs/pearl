@@ -29,9 +29,9 @@ def cleanup_gpu_memory():
 def no_graph_capture(monkeypatch):
     """Graph-capture detection is process-wide: a test that loads a layer under
     vLLM's default config must not enable mining in CUDA graphs for later tests."""
-    from vllm_miner.mining import credit as graph_replay
+    from vllm_miner.mining import graphs
 
-    monkeypatch.setattr(graph_replay, "_captures_graphs", False)
+    monkeypatch.setattr(graphs, "_captures_graphs", False)
 
 
 @pytest.fixture

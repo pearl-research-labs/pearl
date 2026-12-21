@@ -9,7 +9,7 @@ import torch
 
 from .act_quant import quantize_per_token_into
 from .layer_state import LayerState, device_config_name
-from .mining import credit as graph_replay
+from .mining import graphs
 from .mining.pipeline import (
     _configs,
     fallback_ready,
@@ -27,7 +27,7 @@ def unmined_dense_forward(
     state: LayerState, x2d: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor:
     """``x2d @ W^T (+ bias)`` from the layer's published B' (bf16 out)."""
-    largest = max(graph_replay.BUCKETS)
+    largest = max(graphs.BUCKETS)
     m = x2d.shape[0]
     if m <= largest:
         return _launch(state, x2d, bias)

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm_miner.b_side import cpu_service as cpu_b
+from vllm_miner.b_side import cpu_service
 from vllm_miner.b_side.cpu_service import CpuBService, _slot_views, slot_bytes, staging_bytes
 from vllm_miner.mining.lottery import JOB_B_TENSORS
 
@@ -79,7 +79,7 @@ def _state():
 
 @pytest.fixture
 def service(monkeypatch):
-    monkeypatch.setattr(cpu_b, "ProcessPreparer", _Preparer)
+    monkeypatch.setattr(cpu_service, "ProcessPreparer", _Preparer)
     states = [_state(), _state()]
     manager = SimpleNamespace(
         job=_job(),
@@ -212,28 +212,28 @@ def test_key_uploads_do_not_wait_for_the_stream_and_survive_ring_reuse():
 
 def test_host_planes_kept_in_a_directory_are_file_backed_and_attachable(tmp_path, monkeypatch):
     warnings = []
-    monkeypatch.setattr(cpu_b._LOGGER, "warning", warnings.append)
+    monkeypatch.setattr(cpu_service._LOGGER, "warning", warnings.append)
     source = torch.arange(4096 * 8, dtype=torch.int16).view(4096, 8)
-    plane = cpu_b.shared_copy(source, directory=str(tmp_path / "planes"))
+    plane = cpu_service.shared_copy(source, directory=str(tmp_path / "planes"))
     assert torch.equal(plane, source)
     assert warnings == []
     # The file is unnamed: nothing is left behind when the process ends.
     assert list((tmp_path / "planes").iterdir()) == []
-    handle = cpu_b.shared_handle(plane)
+    handle = cpu_service.shared_handle(plane)
     assert handle is not None
     backing = os.stat(f"/proc/{handle.pid}/fd/{handle.fd}")
     assert backing.st_blocks * 512 >= source.numel() * 2
     # On the directory's filesystem, not the memory fallback (a memfd lives on another).
     assert backing.st_dev == os.stat(tmp_path / "planes").st_dev
-    assert torch.equal(cpu_b.attach(handle), source)
+    assert torch.equal(cpu_service.attach(handle), source)
 
 
 def test_host_planes_fall_back_to_memory_when_the_directory_is_unusable(tmp_path):
     blocker = tmp_path / "file"
     blocker.write_text("")
     source = torch.arange(64, dtype=torch.int8).view(8, 8)
-    plane = cpu_b.shared_copy(source, directory=str(blocker / "planes"))
+    plane = cpu_service.shared_copy(source, directory=str(blocker / "planes"))
     assert torch.equal(plane, source)
-    handle = cpu_b.shared_handle(plane)
+    handle = cpu_service.shared_handle(plane)
     assert os.stat(f"/proc/{handle.pid}/fd/{handle.fd}").st_dev != os.stat(tmp_path).st_dev
-    assert torch.equal(cpu_b.attach(cpu_b.shared_handle(plane)), source)
+    assert torch.equal(cpu_service.attach(cpu_service.shared_handle(plane)), source)

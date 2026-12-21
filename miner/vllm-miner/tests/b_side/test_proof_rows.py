@@ -19,8 +19,7 @@ from vllm_miner.b_side.proof_rows import (
     local_global_experts,
 )
 from vllm_miner.layer_state import LayerState, evict_resident_planes
-from vllm_miner.plugin import quant_method as vllm_pearl_config
-from vllm_miner.plugin import runtime
+from vllm_miner.plugin import quant_method, runtime
 from vllm_miner.settings import RuntimeSettings
 
 PREFIX = "model.layers.3.mlp.experts"
@@ -72,11 +71,11 @@ def pinned(monkeypatch):
     monkeypatch.setattr(settings_module, "_miner_settings", settings)
 
 
-def _assert_regenerates_the_encoded_planes(state, span: slice) -> None:
-    codes, scales = state.host_planes()
-    assert torch.equal(codes, state.weight.cpu())
-    assert torch.equal(scales.view(torch.int16), state.weight_scale.cpu().view(torch.int16))
-    part_codes, part_scales = state.host_planes(span)
+def _assert_regenerates_the_encoded_planes(layer_state, span: slice) -> None:
+    codes, scales = layer_state.host_planes()
+    assert torch.equal(codes, layer_state.weight.cpu())
+    assert torch.equal(scales.view(torch.int16), layer_state.weight_scale.cpu().view(torch.int16))
+    part_codes, part_scales = layer_state.host_planes(span)
     assert torch.equal(part_codes, codes[span])
     assert torch.equal(part_scales.view(torch.int16), scales[span].view(torch.int16))
 
@@ -89,41 +88,41 @@ def test_expert_rows_regenerate_the_committed_planes(tmp_path, experts_seen):
     weight = _write_experts(tmp_path, seed=0).cuda()
     seen = GLOBAL_EXPERTS if experts_seen == "right" else GLOBAL_EXPERTS[::-1]
     source = CheckpointExpertRows(PREFIX, seen, 2 * HALF, str(tmp_path), None)
-    state = create_layer_state(
+    layer_state = create_layer_state(
         PREFIX, weight, experts=len(GLOBAL_EXPERTS), top_k=2, plane_source=source
     )
     if experts_seen == "right":
-        assert state.weight_cpu is None and state.plane_source is source
+        assert layer_state.weight_cpu is None and layer_state.plane_source is source
     else:
         # The load-time probe rejects a wrong expert mapping: the host planes stay.
-        assert state.plane_source is None and state.weight_cpu is not None
-    _assert_regenerates_the_encoded_planes(state, slice(HALF - 3, 3 * HALF + 5))
+        assert layer_state.plane_source is None and layer_state.weight_cpu is not None
+    _assert_regenerates_the_encoded_planes(layer_state, slice(HALF - 3, 3 * HALF + 5))
 
 
 def test_plane_sources_need_a_pinned_job_and_a_checkpoint(tmp_path, monkeypatch, pinned):
     """A pinned mining job with a readable checkpoint builds a plane source; no
     pinned job, ``no_mining`` or a missing checkpoint keeps the host planes; a
     programming error propagates."""
-    monkeypatch.setattr(vllm_pearl_config, "_checkpoint_location", lambda: (str(tmp_path), None))
+    monkeypatch.setattr(quant_method, "_checkpoint_location", lambda: (str(tmp_path), None))
 
     def make(model, revision):
         return CheckpointExpertRows(PREFIX, GLOBAL_EXPERTS, 2 * HALF, model, revision)
 
-    assert vllm_pearl_config._checkpoint_plane_source(make) is None  # no checkpoint yet
+    assert quant_method._checkpoint_plane_source(make) is None  # no checkpoint yet
     _write_experts(tmp_path, seed=1)
-    assert isinstance(vllm_pearl_config._checkpoint_plane_source(make), CheckpointExpertRows)
+    assert isinstance(quant_method._checkpoint_plane_source(make), CheckpointExpertRows)
 
     def broken(model, revision):
         raise TypeError("a programming error")
 
     with pytest.raises(TypeError):
-        vllm_pearl_config._checkpoint_plane_source(broken)
+        quant_method._checkpoint_plane_source(broken)
     for unpinned in (
         MinerSettings(no_gateway=True),
         MinerSettings(no_gateway=True, pin_mining_job=True, no_mining=True),
     ):
         monkeypatch.setattr(settings_module, "_miner_settings", unpinned)
-        assert vllm_pearl_config._checkpoint_plane_source(make) is None
+        assert quant_method._checkpoint_plane_source(make) is None
 
 
 def _dense_dequant(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
@@ -188,7 +187,7 @@ def test_linear_planes_of_a_ue8m0_delegate_regenerate_from_the_checkpoint(
 
     monkeypatch.setattr(settings_module, "_settings", RuntimeSettings())
     monkeypatch.setattr(runtime, "_async_manager", None)  # no job to publish at load
-    monkeypatch.setattr(vllm_pearl_config, "_checkpoint_location", lambda: (str(tmp_path), None))
+    monkeypatch.setattr(quant_method, "_checkpoint_location", lambda: (str(tmp_path), None))
     n = 2 * HALF
     data, scale = _fp8_block(n, K, torch.Generator().manual_seed(4))
     _save_sharded(tmp_path, {f"{LINEAR}.weight": data, f"{LINEAR}.weight_scale_inv": scale})
@@ -197,22 +196,22 @@ def test_linear_planes_of_a_ue8m0_delegate_regenerate_from_the_checkpoint(
     layer.register_parameter(
         "weight_scale_inv", torch.nn.Parameter(scale.cuda(), requires_grad=False)
     )
-    method = vllm_pearl_config.PearlLinearMethod(LINEAR, source=_Ue8m0Delegate())
+    method = quant_method.PearlLinearMethod(LINEAR, source=_Ue8m0Delegate())
     method._n, method._k = n, K
 
     method.process_weights_after_loading(layer)
-    state = method._state
-    assert state is not None
+    layer_state = method._state
+    assert layer_state is not None
     try:
         assert not hasattr(layer, "deep_gemm_warmup_provider")
-        assert state.weight_cpu is None
-        assert isinstance(state.plane_source, CheckpointLinearRows)
-        _assert_regenerates_the_encoded_planes(state, slice(BLOCK - 3, 2 * BLOCK + 5))
+        assert layer_state.weight_cpu is None
+        assert isinstance(layer_state.plane_source, CheckpointLinearRows)
+        _assert_regenerates_the_encoded_planes(layer_state, slice(BLOCK - 3, 2 * BLOCK + 5))
         # The original block scales would not reproduce the served weight.
         plain = CheckpointLinearRows(LINEAR, n, K, (BLOCK, BLOCK), str(tmp_path), None)
-        assert not torch.equal(plain(slice(0, n)), state.plane_source(slice(0, n)))
+        assert not torch.equal(plain(slice(0, n)), layer_state.plane_source(slice(0, n)))
     finally:
-        unregister_state(state)
+        unregister_state(layer_state)
 
 
 def test_linear_rows_read_block_fp8_and_bf16_checkpoints(tmp_path):
@@ -328,7 +327,7 @@ def test_an_interleaved_fp8_expert_source_passes_the_load_probe(tmp_path):
     source = CheckpointExpertRows(
         PREFIX, GLOBAL_EXPERTS, 2 * HALF, str(tmp_path), None, block=(BLOCK, BLOCK), interleave=16
     )
-    state = create_layer_state(
+    layer_state = create_layer_state(
         PREFIX,
         weight.cuda(),
         experts=len(GLOBAL_EXPERTS),
@@ -337,17 +336,21 @@ def test_an_interleaved_fp8_expert_source_passes_the_load_probe(tmp_path):
         plane_source=source,
     )
     try:
-        assert state.swiglu and state.weight_cpu is None and state.plane_source is source
-        _assert_regenerates_the_encoded_planes(state, slice(HALF - 3, 3 * HALF + 5))
+        assert (
+            layer_state.swiglu
+            and layer_state.weight_cpu is None
+            and layer_state.plane_source is source
+        )
+        _assert_regenerates_the_encoded_planes(layer_state, slice(HALF - 3, 3 * HALF + 5))
     finally:
-        unregister_state(state)
+        unregister_state(layer_state)
 
 
 def test_eviction_keeps_every_parameter_alias_in_bounds():
     n, k = 64, 128
     weight = torch.ones(n, k, dtype=torch.int8)
     weight_scale = torch.ones(n, k // 8, dtype=torch.bfloat16)
-    state = LayerState(
+    layer_state = LayerState(
         layer_name="layer",
         layer_id=0,
         weight=weight,
@@ -363,10 +366,10 @@ def test_eviction_keeps_every_parameter_alias_in_bounds():
         plane_source=lambda rows: torch.zeros(rows.stop - rows.start, k),
     )
     params = [torch.nn.Parameter(t, requires_grad=False) for t in (weight, weight_scale)]
-    state.plane_aliases = params
-    evict_resident_planes(state)
-    assert not state.planes_resident
-    for tensor in (state.weight, state.weight_scale, *params):
+    layer_state.plane_aliases = params
+    evict_resident_planes(layer_state)
+    assert not layer_state.planes_resident
+    for tensor in (layer_state.weight, layer_state.weight_scale, *params):
         storage = tensor.untyped_storage()
         assert tensor.stride() == (0, 0)
         assert storage.nbytes() == tensor.element_size()
@@ -404,16 +407,16 @@ def test_ue8m0_requant_of_a_partial_block_matches_the_zero_padded_block():
 
 @pytest.fixture
 def startup(monkeypatch):
-    from vllm_miner import layer_state as state
-    from vllm_miner.b_side import cpu_service as cpu_b
+    from vllm_miner import layer_state
+    from vllm_miner.b_side import cpu_service
     from vllm_miner.plugin import runtime
 
     finished = []
     states = []
     monkeypatch.setattr(
-        cpu_b, "finish_load_time_preparation", lambda: finished.append(True), raising=False
+        cpu_service, "finish_load_time_preparation", lambda: finished.append(True), raising=False
     )
-    monkeypatch.setattr(state, "all_states", lambda: states)
+    monkeypatch.setattr(layer_state, "all_states", lambda: states)
 
     def settings(pin: bool, no_mining: bool = False):
         monkeypatch.setattr(
@@ -484,10 +487,10 @@ def test_pinned_dense_fallback_warms_before_nested_profiling_capture(startup, mo
     )
     warmed = []
 
-    def warm(state):
+    def warm(layer_state):
         assert finished == [True]
         assert mining_producer_admission_open()
-        warmed.append(state)
+        warmed.append(layer_state)
         return True
 
     monkeypatch.setattr(pipeline, "warm_unmined_gemm", warm)
@@ -512,9 +515,8 @@ def test_pinned_mined_profile_warms_and_votes_before_the_capture_gate(startup, m
 
     import torch
     from vllm import envs
-    from vllm_miner.b_side import prepare as job_prep
-    from vllm_miner.mining import credit as graph_replay
-    from vllm_miner.mining import gate, pipeline
+    from vllm_miner.b_side import prepare
+    from vllm_miner.mining import gate, graphs, pipeline
     from vllm_miner.mining.gate import graph_setup_no_mining
     from vllm_miner.plugin import memory
 
@@ -536,13 +538,13 @@ def test_pinned_mined_profile_warms_and_votes_before_the_capture_gate(startup, m
         yield
 
     monkeypatch.setattr(envs, "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS", True)
-    monkeypatch.setattr(graph_replay, "enabled", lambda: True)
-    monkeypatch.setattr(graph_replay, "profiling_capture", profiling_capture)
-    monkeypatch.setattr(job_prep, "current_job", object)
-    monkeypatch.setattr(job_prep, "prepare_mining", lambda _, **__: record("mining warmup"))
+    monkeypatch.setattr(graphs, "enabled", lambda: True)
+    monkeypatch.setattr(graphs, "profiling_capture", profiling_capture)
+    monkeypatch.setattr(prepare, "current_job", object)
+    monkeypatch.setattr(prepare, "prepare_mining", lambda _, **__: record("mining warmup"))
     monkeypatch.setattr(pipeline, "warm_unmined_gemm", lambda _: record("fallback warmup"))
     monkeypatch.setattr(pipeline, "reserve_hit_signals", lambda: record("hit prime"))
-    monkeypatch.setattr(graph_replay, "prime_moe_launches", lambda _: record("MoE prime"))
+    monkeypatch.setattr(graphs, "prime_moe_launches", lambda _: record("MoE prime"))
     monkeypatch.setattr(runtime, "_mining_recordable", lambda: True)
     monkeypatch.setattr(
         runtime, "_all_ranks_ready_for_profiling", lambda ready: ready and record("vote")

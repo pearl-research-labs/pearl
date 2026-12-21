@@ -15,7 +15,7 @@ from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
 from ..plugin.register import wrap_callable_once
-from . import credit as graph_replay
+from . import graphs
 from .gate import register_mining_completion
 
 # Owner instance attribute: {descriptor: manifest}. Replaced on every
@@ -42,7 +42,7 @@ def _manifests(owner: Any) -> dict:
     return owner.__dict__.setdefault(_MANIFEST_ATTR, {})
 
 
-def _manifest(owner: Any, descriptor: Any) -> graph_replay.Manifest:
+def _manifest(owner: Any, descriptor: Any) -> graphs.Manifest:
     return owner.__dict__.get(_MANIFEST_ATTR, {}).get(descriptor, ())
 
 
@@ -64,7 +64,7 @@ def _make_call_wrapper(original: Any) -> Any:
             return original(self, *args, **kwargs)
         entry = self.concrete_cudagraph_entries.get(descriptor)
         if entry is None or entry.cudagraph is None:
-            if not graph_replay.in_capture_window():
+            if not graphs.in_capture_window():
                 _manifests(self).pop(descriptor, None)
                 return original(self, *args, **kwargs)
             full = self.runtime_mode.name == "FULL"
@@ -84,7 +84,7 @@ def _make_clear_wrapper(original: Any) -> Any:
 
 def _make_breakable_capture_wrapper(original: Any) -> Any:
     def capture_with_manifest(self: Any, entry: Any, args: tuple, kwargs: dict) -> Any:
-        if not graph_replay.in_capture_window():
+        if not graphs.in_capture_window():
             _manifests(self).pop(entry.batch_descriptor, None)
             return original(self, entry, args, kwargs)
         return _capture(original, self, entry.batch_descriptor, False, (entry, args, kwargs), {})
@@ -101,7 +101,7 @@ def _make_breakable_replay_wrapper(original: Any) -> Any:
 
 def _make_v2_capture_wrapper(original: Any) -> Any:
     def capture_with_manifests(self: Any, create_forward_fn: Any, *args: Any, **kwargs: Any) -> Any:
-        mining = graph_replay.in_capture_window()
+        mining = graphs.in_capture_window()
         factory = _manifest_forward_factory(create_forward_fn, _manifests(self), mining)
         return original(self, factory, *args, **kwargs)
 
@@ -149,23 +149,23 @@ def _make_v2_run_fullgraph_wrapper(original: Any) -> Any:
 
 def _make_encoder_wrapper(original: Any) -> Any:
     def capture_without_mining(self: Any, *args: Any, **kwargs: Any) -> Any:
-        with graph_replay.capture_window_suppressed():
+        with graphs.capture_window_suppressed():
             return original(self, *args, **kwargs)
 
     return capture_without_mining
 
 
-def _record_capture(full: bool, run: Callable[[], Any]) -> tuple[Any, graph_replay.Manifest]:
+def _record_capture(full: bool, run: Callable[[], Any]) -> tuple[Any, graphs.Manifest]:
     """Run one capture and return its result with the launches it recorded. The
     thread's manifest is cut back to its starting length either way, so a failed
     capture leaks nothing into the next one and finished captures do not accumulate."""
-    start = graph_replay.begin_capture_manifest()
+    start = graphs.begin_capture_manifest()
     try:
-        with graph_replay.full_graph_capture(full):
+        with graphs.full_graph_capture(full):
             result = run()
-        return result, graph_replay.capture_manifest_since(start)
+        return result, graphs.capture_manifest_since(start)
     finally:
-        graph_replay.truncate_capture_manifest(start)
+        graphs.truncate_capture_manifest(start)
 
 
 def _capture(
@@ -194,23 +194,23 @@ class _ReplayInflight:
         return self._done
 
 
-def _run_mined_replay(manifest: graph_replay.Manifest, replay: Any) -> Any:
-    """Sample the job, stage the LPS pad records and enqueue the replay as one
+def _run_mined_replay(manifest: graphs.Manifest, replay: Any) -> Any:
+    """Sample the job, stage the decode pad records and enqueue the replay as one
     submission batch (a B publication cannot land between them), fence it,
     then record its credit. Staging gives every replayed pad launch a fresh
     nonce: a record replayed twice would mine the same plane twice."""
-    from ..moe import pad_block as zero_pad
+    from ..moe import pad_plane
     from ..plugin.runtime import try_get_async_manager
     from .pipeline import replay_manifest_credit
 
     inflight = _ReplayInflight()
     register_mining_completion(inflight)
     try:
-        with graph_replay.graph_submission():
+        with graphs.graph_submission():
             manager = try_get_async_manager()
             job = None if manager is None else manager.get_mining_job()
             credit = 0 if job is None else replay_manifest_credit(manifest, job)
-            zero_pad.stage_replay(layers={layer_id for layer_id, _ in manifest})
+            pad_plane.stage_replay(layers={layer_id for layer_id, _ in manifest})
             result = replay()
     finally:
         # Unconditional (also for a zero-credit or failed replay): drains wait
@@ -219,6 +219,6 @@ def _run_mined_replay(manifest: graph_replay.Manifest, replay: Any) -> Any:
         event.record()
         register_mining_completion(event)
         inflight._done = True
-    graph_replay.add_replay_credit(credit, job)
-    graph_replay.note_mined_replays()
+    graphs.add_replay_credit(credit, job)
+    graphs.note_mined_replays()
     return result

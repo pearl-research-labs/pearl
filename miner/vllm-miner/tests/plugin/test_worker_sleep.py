@@ -6,15 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm_miner.mining import gate as capture
+from vllm_miner.mining import gate
 from vllm_miner.mining.gate import (
     gpu_mining_producer,
     mining_attempt,
     open_mining_admission,
     resume_mining_producers,
 )
-from vllm_miner.plugin import runtime
-from vllm_miner.plugin import worker_sleep as lifecycle_module
+from vllm_miner.plugin import runtime, worker_sleep
 from vllm_miner.plugin.engine_sleep import (
     _make_collective_rpc_wrapper,
     _make_sleep_wrapper,
@@ -29,13 +28,13 @@ DEVICE = torch.device("cuda", 0)
 def owner(monkeypatch):
     pointers = {(1, "weight"): 101, (1, "buffers.b_prime"): 202}
     disabled = []
-    monkeypatch.setattr(lifecycle_module, "_state_pointers", lambda: dict(pointers))
+    monkeypatch.setattr(worker_sleep, "_state_pointers", lambda: dict(pointers))
     monkeypatch.setattr(
-        lifecycle_module, "wait_for_gpu_runtime_quiesced", lambda _timeout: (True, None)
+        worker_sleep, "wait_for_gpu_runtime_quiesced", lambda _timeout: (True, None)
     )
-    monkeypatch.setattr(lifecycle_module, "all_states", lambda: [])
-    monkeypatch.setattr(lifecycle_module, "disable_mining_after_runtime_failure", disabled.append)
-    yield lifecycle_module.PearlWorkerLifecycle(), pointers, disabled
+    monkeypatch.setattr(worker_sleep, "all_states", lambda: [])
+    monkeypatch.setattr(worker_sleep, "disable_mining_after_runtime_failure", disabled.append)
+    yield worker_sleep.PearlWorkerLifecycle(), pointers, disabled
     resume_mining_producers()
 
 
@@ -49,13 +48,13 @@ def test_level_one_sleep_holds_producers_until_every_tag_wakes(owner):
 
     lifecycle.before_sleep(1)
     assert not _admitted()
-    assert capture._producers_suspended
+    assert gate._producers_suspended
     lifecycle.after_wake(["weights"])
     assert not _admitted()
     lifecycle.after_wake(["kv_cache"])
 
     assert _admitted()
-    assert not capture._producers_suspended
+    assert not gate._producers_suspended
     assert disabled == []
 
 
@@ -81,7 +80,7 @@ def test_second_sleep_inside_an_open_interval_is_rejected(owner):
 def test_quiesce_timeout_disables_mining_and_keeps_producers_out(owner, monkeypatch):
     lifecycle, _pointers, disabled = owner
     monkeypatch.setattr(
-        lifecycle_module,
+        worker_sleep,
         "wait_for_gpu_runtime_quiesced",
         lambda _timeout: (False, "mining GPU work did not quiesce"),
     )
@@ -131,33 +130,33 @@ def test_weight_rewrites_are_refused_only_while_a_state_is_registered(
     owner, monkeypatch, registered
 ):
     lifecycle, _pointers, disabled = owner
-    monkeypatch.setattr(lifecycle_module, "all_states", lambda: [object()] if registered else [])
+    monkeypatch.setattr(worker_sleep, "all_states", lambda: [object()] if registered else [])
 
     if registered:
         with pytest.raises(RuntimeError, match="rewrites weights"):
             lifecycle.before_sleep(2)
         with pytest.raises(RuntimeError, match="rewrites weights"):
-            lifecycle_module.refuse_weight_rewrite("reload_weights")
+            worker_sleep.refuse_weight_rewrite("reload_weights")
         assert _admitted()
     else:
         lifecycle.before_sleep(2)
         lifecycle.after_wake(None)
-        lifecycle_module.refuse_weight_rewrite("reload_weights")
+        worker_sleep.refuse_weight_rewrite("reload_weights")
     assert disabled == []
 
 
 @pytest.fixture
 def fresh_breaker(monkeypatch):
-    monkeypatch.setattr(capture, "_BREAKER", capture.DeviceCircuitBreaker())
+    monkeypatch.setattr(gate, "_BREAKER", gate.DeviceCircuitBreaker())
 
 
 @pytest.mark.parametrize("trip", ["oom", "disabled"])
 def test_a_tripped_device_breaker_survives_a_sleep_interval(owner, fresh_breaker, trip):
     lifecycle, _pointers, disabled = owner
     if trip == "oom":
-        capture.report_device_oom(DEVICE)
+        gate.report_device_oom(DEVICE)
     else:
-        capture.disable_device_mining(DEVICE, "kernel fault")
+        gate.disable_device_mining(DEVICE, "kernel fault")
 
     lifecycle.before_sleep(1)
     lifecycle.after_wake(None)
@@ -174,7 +173,7 @@ def real_runtime_failure(monkeypatch):
     settings = miner_settings()
     monkeypatch.setattr(runtime, "_runtime_startup_disabled", False)
     monkeypatch.setattr(
-        lifecycle_module,
+        worker_sleep,
         "disable_mining_after_runtime_failure",
         runtime.disable_mining_after_runtime_failure,
     )

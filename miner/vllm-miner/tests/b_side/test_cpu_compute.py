@@ -9,7 +9,7 @@ import pytest
 import torch
 from miner_base.prequant import DEFAULT_BLOCK_SIZE, PrequantMatrix, RowNorms, round_l2_to_grid
 from miner_base.protocol import Device
-from vllm_miner.b_side import cpu_compute as bp
+from vllm_miner.b_side import cpu_compute
 
 _KEY = bytes(range(32))
 
@@ -28,19 +28,21 @@ def _layer(n: int, k: int, seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     return codes, scales
 
 
-@pytest.mark.parametrize("label", [bp.LABEL_F1, bp.LABEL_F2, bp.LABEL_E2])
+@pytest.mark.parametrize(
+    "label", [cpu_compute.LABEL_F1, cpu_compute.LABEL_F2, cpu_compute.LABEL_E2]
+)
 def test_native_lines_shape_and_determinism(label):
     count = 300
     prev_threads = torch.get_num_threads()
     try:
         torch.set_num_threads(1)
-        single = bp._lines(_KEY, label, count)
+        single = cpu_compute._lines(_KEY, label, count)
         torch.set_num_threads(4)
-        multi = bp._lines(_KEY, label, count)
+        multi = cpu_compute._lines(_KEY, label, count)
     finally:
         torch.set_num_threads(prev_threads)
 
-    assert single.shape == (count, bp.RANK)
+    assert single.shape == (count, cpu_compute.RANK)
     assert single.dtype == torch.float8_e4m3fn
     assert torch.equal(_bits(single), _bits(multi))
     assert not ((_bits(single) & 0x7F) == 0x7F).any()
@@ -49,31 +51,33 @@ def test_native_lines_shape_and_determinism(label):
 @pytest.mark.parametrize("device", [Device.BLACKWELL, Device.HOPPER])
 @pytest.mark.parametrize(("n", "k"), [(37, 512), (64, 768)])
 def test_native_rows_shape_peel_and_determinism(device, n, k):
-    arithmetic = bp.ARITHMETIC[device]
+    arithmetic = cpu_compute.ARITHMETIC[device]
     codes, scales = _layer(n, k, seed=n * k)
-    f1 = bp._lines(_KEY, bp.LABEL_F1, k).t().contiguous()
-    f2 = bp._lines(_KEY, bp.LABEL_F2, k).t().contiguous()
-    e2 = bp._lines(_KEY, bp.LABEL_E2, n)
-    row_scales = bp._layer_row_scales(codes, scales, arithmetic.delta, None)
+    f1 = cpu_compute._lines(_KEY, cpu_compute.LABEL_F1, k).t().contiguous()
+    f2 = cpu_compute._lines(_KEY, cpu_compute.LABEL_F2, k).t().contiguous()
+    e2 = cpu_compute._lines(_KEY, cpu_compute.LABEL_E2, n)
+    row_scales = cpu_compute._layer_row_scales(codes, scales, arithmetic.delta, None)
     assert row_scales is not None
 
     prev_threads = torch.get_num_threads()
     try:
         torch.set_num_threads(1)
-        b_prime, peel = bp._native_rows(codes, scales, row_scales, e2, f1, f2, arithmetic)
+        b_prime, peel = cpu_compute._native_rows(codes, scales, row_scales, e2, f1, f2, arithmetic)
         torch.set_num_threads(4)
-        b_prime_mt, peel_mt = bp._native_rows(codes, scales, row_scales, e2, f1, f2, arithmetic)
+        b_prime_mt, peel_mt = cpu_compute._native_rows(
+            codes, scales, row_scales, e2, f1, f2, arithmetic
+        )
     finally:
         torch.set_num_threads(prev_threads)
 
     assert b_prime.shape == (n, k)
     assert b_prime.dtype == torch.float8_e4m3fn
-    assert peel.shape == (n, 2 * bp.RANK)
+    assert peel.shape == (n, 2 * cpu_compute.RANK)
     assert peel.dtype == torch.bfloat16
     assert torch.equal(_bits(b_prime), _bits(b_prime_mt))
     assert torch.equal(_bits(peel), _bits(peel_mt))
     expected_right = -(row_scales.beta_b.unsqueeze(1) * e2.to(torch.bfloat16))
-    assert torch.equal(peel[:, bp.RANK :], expected_right)
+    assert torch.equal(peel[:, cpu_compute.RANK :], expected_right)
 
 
 @pytest.mark.parametrize("device", [Device.BLACKWELL, Device.HOPPER])
@@ -96,8 +100,8 @@ def test_retained_subtree_digest_equals_the_whole_plane_digest(monkeypatch, devi
         cert_version=CertificateVersion.PLAIN_FP8,
         ancestor_headers=[bytes(108)],
     )
-    prepared, _ = bp.prepare_b_cpu(codes, scales, job, device=device, retain=True)
-    plain, _ = bp.prepare_b_cpu(codes, scales, job, device=device)
+    prepared, _ = cpu_compute.prepare_b_cpu(codes, scales, job, device=device, retain=True)
+    plain, _ = cpu_compute.prepare_b_cpu(codes, scales, job, device=device)
     assert plain.retained is None and plain.seed_b == prepared.seed_b
     _, key_b = commitment_keys_for(job)
     config = mining_configuration(k, n, device=device)
@@ -209,7 +213,7 @@ def assert_matches_reference(codes: torch.Tensor, scales: torch.Tensor, chunk_ro
     goes alone (splitting the reference's spans as ``outcomes`` does costs a sweep per level)."""
     for start in range(0, len(codes), chunk_rows):
         rows = slice(start, start + chunk_rows)
-        native = outcomes(bp.exact_row_norms, codes[rows], scales[rows])
+        native = outcomes(cpu_compute.exact_row_norms, codes[rows], scales[rows])
         accepted = torch.tensor([got is not None for got in native])
         reference = iter(
             outcomes(reference_row_norms, codes[rows][accepted], scales[rows][accepted])
@@ -287,7 +291,7 @@ def test_roots_at_the_top_of_the_code_space_match_the_reference():
     scales = top.unsqueeze(1).view(_BF16)
     codes = torch.ones(len(top), DEFAULT_BLOCK_SIZE, dtype=torch.int8)
     assert_matches_reference(codes, scales)
-    got = outcomes(bp.exact_row_norms, codes, scales)
+    got = outcomes(cpu_compute.exact_row_norms, codes, scales)
     assert got[0x7F7D - 0x7E00] is not None and got[0x7F7E - 0x7E00] is None
 
 
@@ -296,7 +300,7 @@ def test_midpoints_round_to_the_even_code():
     scales = torch.tensor([[1], [1]], dtype=torch.int16).view(_BF16)
     codes = torch.zeros(2, DEFAULT_BLOCK_SIZE, dtype=torch.int8)
     codes[0, :2], codes[1, :2] = 1, 3
-    got = outcomes(bp.exact_row_norms, codes, scales)
+    got = outcomes(cpu_compute.exact_row_norms, codes, scales)
     assert got == outcomes(reference_row_norms, codes, scales)
     assert [l2 for l2, _ in got] == [0, 4]  # code 2 on the 4-ulp grid
 
@@ -304,6 +308,6 @@ def test_midpoints_round_to_the_even_code():
 def test_k_past_the_frame_width_is_rejected():
     codes = torch.zeros(0, 1 << 28, dtype=torch.int8)
     scales = torch.zeros(0, 1 << 25, dtype=_BF16)
-    for norms in (bp.exact_row_norms, reference_row_norms):
+    for norms in (cpu_compute.exact_row_norms, reference_row_norms):
         with pytest.raises(ValueError, match="frame width"):
             norms(PrequantMatrix(codes, scales))

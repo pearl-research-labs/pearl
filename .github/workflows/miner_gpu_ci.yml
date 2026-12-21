@@ -136,9 +136,9 @@ jobs:
       run: >-
         uv run pytest -n 8 --dist loadfile -v -m "$PYTEST_UNIT_MARKER"
         miner/vllm-miner
-        --ignore=miner/vllm-miner/tests/mining/test_capture_gate.py
+        --ignore=miner/vllm-miner/tests/mining/test_gate.py
         --ignore=miner/vllm-miner/tests/plugin/test_fp8_fallback.py
-        --ignore=miner/vllm-miner/tests/mining/test_mining_config.py
+        --ignore=miner/vllm-miner/tests/mining/test_lottery.py
         --ignore=miner/vllm-miner/tests/mining/test_no_mining_kill_switch.py
         --ignore=miner/vllm-miner/tests/mining/test_runtime_gpu.py
         --ignore=miner/vllm-miner/tests/mining/test_winner_callback.py
@@ -147,9 +147,9 @@ jobs:
     - name: Run GPU device tests (serial)
       run: >-
         uv run pytest -v
-        miner/vllm-miner/tests/mining/test_capture_gate.py
+        miner/vllm-miner/tests/mining/test_gate.py
         miner/vllm-miner/tests/plugin/test_fp8_fallback.py
-        miner/vllm-miner/tests/mining/test_mining_config.py
+        miner/vllm-miner/tests/mining/test_lottery.py
         miner/vllm-miner/tests/mining/test_no_mining_kill_switch.py
         miner/vllm-miner/tests/mining/test_runtime_gpu.py
         miner/vllm-miner/tests/mining/test_winner_callback.py

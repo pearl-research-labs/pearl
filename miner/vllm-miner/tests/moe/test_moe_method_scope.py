@@ -54,16 +54,16 @@ class _FakeRoutedExperts:
 def test_unquantized_experts_keep_the_engine_method_and_backend(monkeypatch, parallel, ignored):
     """BF16 routed experts are not Pearl's: ``get_quant_method`` returns None (vLLM installs
     its own unquantized method) and the configured backend is untouched."""
-    from vllm_miner.plugin import quant_method as vpc
+    from vllm_miner.plugin import quant_method
     from vllm_miner.settings import RuntimeSettings
 
     prefix = "model.layers.1.mlp.experts"
     settings = RuntimeSettings(ignored_layers=(prefix,) if ignored else ())
-    monkeypatch.setattr(vpc, "runtime_settings", lambda: settings)
-    monkeypatch.setattr(vpc, "RoutedExperts", _FakeRoutedExperts)
+    monkeypatch.setattr(quant_method, "runtime_settings", lambda: settings)
+    monkeypatch.setattr(quant_method, "RoutedExperts", _FakeRoutedExperts)
     moe = _moe_config(moe_parallel_config=parallel)
     moe.moe_backend = "flashinfer_cutlass"
-    assert vpc.PearlConfig().get_quant_method(_FakeRoutedExperts(moe), prefix) is None
+    assert quant_method.PearlConfig().get_quant_method(_FakeRoutedExperts(moe), prefix) is None
     assert moe.moe_backend == "flashinfer_cutlass"
 
 
@@ -75,27 +75,29 @@ def _fp8_source_method():
 
 
 def _fp8_dispatch(
-    monkeypatch, moe_config, source_method, prefix="model.layers.0.mlp.experts", *, graphs=True
+    monkeypatch, moe_config, source_method, prefix="model.layers.0.mlp.experts", *, capturing=True
 ):
     """``PearlConfig`` over a block-FP8 checkpoint, with ``PearlFp8MoEMethod`` recorded instead
     of constructed (its constructor needs the device)."""
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-    from vllm_miner.mining import credit as graph_replay
-    from vllm_miner.moe import method as fp8_moe
-    from vllm_miner.plugin import quant_method as vpc
+    from vllm_miner.mining import graphs
+    from vllm_miner.moe import fp8_method
+    from vllm_miner.plugin import quant_method
 
-    monkeypatch.setattr(graph_replay, "detect_graph_capture", lambda: None)
-    monkeypatch.setattr(graph_replay, "_captures_graphs", graphs)
+    monkeypatch.setattr(graphs, "detect_graph_capture", lambda: None)
+    monkeypatch.setattr(graphs, "_captures_graphs", capturing)
 
     class RecordingFp8Method:
         def __init__(self, quant_config, layer, prefix):
             self.prefix = prefix
 
-    monkeypatch.setattr(vpc, "RoutedExperts", _FakeRoutedExperts)
-    monkeypatch.setattr(fp8_moe, "PearlFp8MoEMethod", RecordingFp8Method)
+    monkeypatch.setattr(quant_method, "RoutedExperts", _FakeRoutedExperts)
+    monkeypatch.setattr(fp8_method, "PearlFp8MoEMethod", RecordingFp8Method)
     source = Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
     layer = _FakeRoutedExperts(moe_config)
-    method = vpc.PearlConfig(source_config=source)._non_linear_method(layer, prefix, source_method)
+    method = quant_method.PearlConfig(source_config=source)._non_linear_method(
+        layer, prefix, source_method
+    )
     return method, RecordingFp8Method
 
 
@@ -122,7 +124,7 @@ def test_admitted_block_fp8_experts_get_the_fp8_mining_method(monkeypatch, paral
     ids=["dp-no-ep", "dp-ep-naive"],
 )
 def test_out_of_scope_fp8_parallelism_keeps_the_checkpoint_method(monkeypatch, parallel, reason):
-    from vllm_miner.moe.method import _parallel_unsupported_reason
+    from vllm_miner.moe.fp8_method import _parallel_unsupported_reason
 
     assert _parallel_unsupported_reason(parallel).startswith(reason)
     source = _fp8_source_method()
@@ -133,11 +135,11 @@ def test_out_of_scope_fp8_parallelism_keeps_the_checkpoint_method(monkeypatch, p
 def test_ignored_block_fp8_experts_keep_the_checkpoint_method(monkeypatch):
     """Ignored block-FP8 experts stay on the delegate: no backend re-selection, BF16 dequant
     or FP10 encode."""
-    from vllm_miner.plugin import quant_method as vpc
+    from vllm_miner.plugin import quant_method
     from vllm_miner.settings import RuntimeSettings
 
     settings = RuntimeSettings(ignored_layers=("model.layers.1.mlp.experts",))
-    monkeypatch.setattr(vpc, "runtime_settings", lambda: settings)
+    monkeypatch.setattr(quant_method, "runtime_settings", lambda: settings)
     source = _fp8_source_method()
     method, _ = _fp8_dispatch(monkeypatch, _moe_config(), source, "model.layers.1.mlp.experts")
     assert method is source
@@ -146,9 +148,9 @@ def test_ignored_block_fp8_experts_keep_the_checkpoint_method(monkeypatch):
 def test_zero_expert_block_fp8_models_keep_the_checkpoint_method(monkeypatch):
     """LongCat-Flash's zero-expert picks reach the routed experts as expert 0 at weight 0,
     so real rows repeat an expert: such layers must not mine."""
-    from vllm_miner.moe import method as fp8_moe
+    from vllm_miner.moe import fp8_method
 
-    monkeypatch.setattr(fp8_moe, "_has_zero_experts", lambda: True)
+    monkeypatch.setattr(fp8_method, "_has_zero_experts", lambda: True)
     source = _fp8_source_method()
     method, _ = _fp8_dispatch(monkeypatch, _moe_config(), source)
     assert method is source
@@ -160,7 +162,7 @@ def test_eager_serving_keeps_the_block_fp8_checkpoint_method(monkeypatch):
     source = _fp8_source_method()
     method, _ = _fp8_dispatch(monkeypatch, _moe_config(), source)
     assert method is not source
-    method, _ = _fp8_dispatch(monkeypatch, _moe_config(), source, graphs=False)
+    method, _ = _fp8_dispatch(monkeypatch, _moe_config(), source, capturing=False)
     assert method is source
 
 
@@ -207,12 +209,12 @@ def test_out_of_scope_block_fp8_layers_are_declined(monkeypatch, capability, ove
 
 
 def test_load_time_declines_keep_the_delegate(monkeypatch):
-    from vllm_miner.moe import method as fp8_moe
+    from vllm_miner.moe import fp8_method
 
     method = bare_method(monkeypatch, _unmineable="no modular block-FP8 backend")
     assert method._checkpoint_experts(_layer()) is None
     method = bare_method(monkeypatch)
-    monkeypatch.setattr(fp8_moe, "is_weights_pre_processed", lambda: True)
+    monkeypatch.setattr(fp8_method, "is_weights_pre_processed", lambda: True)
     assert method._checkpoint_experts(_layer()) is None
 
 
@@ -232,9 +234,9 @@ def test_expert_map_sends_other_ranks_and_graph_padding_to_the_dropped_id(monkey
     method._map_local_ids(_layer(_expert_map=expert_map))
     topk_ids = torch.tensor([[1, 3], [-1, 0], [3, -1]])
     assert method._to_local(topk_ids).tolist() == [[0, 1], [2, 2], [1, 2]]
-    # The captured LPS launch routes through the same map, as int32.
-    assert method._lps_id_map.dtype == torch.int32
-    assert method._lps_id_map.tolist() == method._local_ids.tolist()
+    # The captured decode pad launch routes through the same map, as int32.
+    assert method._pad_id_map.dtype == torch.int32
+    assert method._pad_id_map.tolist() == method._local_ids.tolist()
 
 
 def test_a_replaced_expert_map_rebuilds_the_ids_outside_a_capture_only(monkeypatch):
@@ -262,7 +264,7 @@ def test_a_replaced_expert_map_rebuilds_the_ids_outside_a_capture_only(monkeypat
 def test_the_unmined_serve_spans_at_most_the_largest_graph_bucket(m, sizes):
     """One span up to 32768 rows (the GLM-5.3 topology's 8 x 4096); past it near-equal spans,
     so no serve allocates a workspace wider than the largest bucket's."""
-    from vllm_miner.moe.method import _serve_spans
+    from vllm_miner.moe.fp8_method import _serve_spans
 
     spans = _serve_spans(m)
     assert [s.stop - s.start for s in spans] == sizes
@@ -283,11 +285,11 @@ def test_the_unmined_serve_spans_at_most_the_largest_graph_bucket(m, sizes):
 def test_padding_rows_route_nowhere_on_the_512_row_lps_route(
     monkeypatch, gathered, sequence_parallel, dropped
 ):
-    """vLLM's padding rows (get_moe_padding_mask) route nowhere when the captured LPS launch
+    """vLLM's padding rows (get_moe_padding_mask) route nowhere when the captured decode pad launch
     takes the 512-row route; on the 256-row route, past it, or under sequence parallelism
     (the mask does not index the rows), the ids are unchanged."""
     from vllm.model_executor.layers.fused_moe.router import base_router
-    from vllm_miner.moe.method import _drop_padding_routes
+    from vllm_miner.moe.fp8_method import _drop_padding_routes
 
     ids = torch.arange(24, dtype=torch.int32).view(6, 4)
     padding = torch.tensor([False, False, False, False, True, True])
@@ -331,10 +333,9 @@ def test_the_group_releases_the_delegate_only_when_every_rank_published(
     votes once on releasing the delegate (a rank without states still votes), so
     the group never splits between the B' serve and the delegate's dispatch.
     Without expert parallelism there is no vote."""
-    from vllm_miner.b_side import prepare as job_prep
-    from vllm_miner.moe import ep_dispatch as dispatch_pack
-    from vllm_miner.moe import method as fp8_moe
-    from vllm_miner.plugin import quant_method as vllm_pearl_config
+    from vllm_miner.b_side import prepare
+    from vllm_miner.moe import ep_dispatch, fp8_method
+    from vllm_miner.plugin import quant_method
 
     cast, staged, prepared, publishes = [], [], [], []
 
@@ -346,18 +347,18 @@ def test_the_group_releases_the_delegate_only_when_every_rank_published(
         SimpleNamespace(name=name, k=512, weight=torch.empty(0)) if states else None
         for name in ("w13", "w2")
     )
-    monkeypatch.setattr(vllm_pearl_config, "_publish_at_load", lambda s: prepared.append(s.name))
+    monkeypatch.setattr(quant_method, "_publish_at_load", lambda s: prepared.append(s.name))
     monkeypatch.setattr(
-        job_prep,
+        prepare,
         "publish_serving_weights",
         lambda s: publishes.append(s.name) or published or s is not w2,
     )
-    monkeypatch.setattr(fp8_moe, "_ep_all_true", vote)
-    monkeypatch.setattr(fp8_moe, "get_ep_group", lambda: SimpleNamespace(world_size=2))
-    monkeypatch.setattr(fp8_moe, "cuda_device_index", lambda _device: 0)
-    monkeypatch.setattr(dispatch_pack, "warm", lambda *args: staged.append(("warm", args)))
+    monkeypatch.setattr(fp8_method, "_ep_all_true", vote)
+    monkeypatch.setattr(fp8_method, "get_ep_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(fp8_method, "cuda_device_index", lambda _device: 0)
+    monkeypatch.setattr(ep_dispatch, "warm", lambda *args: staged.append(("warm", args)))
     monkeypatch.setattr(
-        dispatch_pack, "allocate_staging", lambda *args: staged.append(("stage", args[1:]))
+        ep_dispatch, "allocate_staging", lambda *args: staged.append(("stage", args[1:]))
     )
     moe = _moe_config(moe_parallel_config=_parallel(use_ep=use_ep, dp_size=2))
     method = bare_method(monkeypatch, moe=moe, _state=w13, _w2_state=w2)
@@ -379,14 +380,14 @@ def test_the_group_releases_the_delegate_only_when_every_rank_published(
 )
 def test_cpu_b_prepares_only_a_mineable_state_under_a_load_time_job(monkeypatch, mineable, job):
     """Load-time CPU B preparation needs a load-time job and a layer that can mine."""
-    from vllm_miner.b_side import prepare as job_prep
-    from vllm_miner.plugin import quant_method as vllm_pearl_config
+    from vllm_miner.b_side import prepare
+    from vllm_miner.plugin import quant_method
 
     prepared = []
-    monkeypatch.setattr(job_prep, "load_time_job", lambda: job)
-    monkeypatch.setattr(job_prep, "publish_at_load", lambda *args: prepared.append(args))
+    monkeypatch.setattr(prepare, "load_time_job", lambda: job)
+    monkeypatch.setattr(prepare, "publish_at_load", lambda *args: prepared.append(args))
     state = SimpleNamespace(mineable=mineable, layer_name=MOE_PREFIX)
-    vllm_pearl_config._publish_at_load(state)
+    quant_method._publish_at_load(state)
     assert prepared == []
 
 

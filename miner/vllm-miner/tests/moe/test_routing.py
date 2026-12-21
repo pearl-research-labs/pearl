@@ -141,20 +141,19 @@ def test_combine_rejects_out_on_another_device():
 
 def test_indexless_cuda_device_keys_the_current_device():
     """``torch.device("cuda")`` and ``cuda:<current>`` share one per-device entry."""
-    from vllm_miner.moe import decode_pad as lps
-    from vllm_miner.moe import ep_dispatch as dispatch_pack
+    from vllm_miner.moe import decode_pad, ep_dispatch
 
     index = torch.cuda.current_device()
     try:
-        assert lps.const_blocks(torch.device("cuda"), 4) is lps.const_blocks(
+        assert decode_pad.const_blocks(torch.device("cuda"), 4) is decode_pad.const_blocks(
             torch.device("cuda", index), 4
         )
-        dispatch_pack.allocate_staging(torch.device("cuda"), 64, 8, 1)
-        assert dispatch_pack.staged_rows(torch.device("cuda", index), 1, 1, 32) is not None
+        ep_dispatch.allocate_staging(torch.device("cuda"), 64, 8, 1)
+        assert ep_dispatch.staged_rows(torch.device("cuda", index), 1, 1, 32) is not None
     finally:
-        lps._CONST_BLOCKS.clear()
-        lps._ROUTE_OVERFLOW.clear()
-        dispatch_pack.reset()
+        decode_pad._CONST_BLOCKS.clear()
+        decode_pad._ROUTE_OVERFLOW.clear()
+        ep_dispatch.reset()
 
 
 # --------------------------------------------------------------------------- #
@@ -184,9 +183,9 @@ def _operands(tokens: int, weight_dtype: torch.dtype, ids_dtype: torch.dtype, se
 
 def _pack(x, weights, ids):
     from pearl_gemm.quant_pack import quant_pack_rows
-    from vllm_miner.moe import ep_dispatch as dispatch_pack
+    from vllm_miner.moe import ep_dispatch
 
-    words = dispatch_pack.row_words(_H, _TOP_K, weights.dtype)
+    words = ep_dispatch.row_words(_H, _TOP_K, weights.dtype)
     out = torch.empty(x.shape[0], words, dtype=torch.int32, device=x.device)
     return quant_pack_rows(x, weights, ids, out)
 
@@ -217,14 +216,14 @@ def test_gathered_packed_rows_unpack_to_each_field_gathered(weight_dtype, ids_dt
     all-gather's output) unpacks to vLLM's per-token FP8 quant of each rank's activations and
     to the router fields, bit for bit, in their own dtypes; rows are 16-byte aligned."""
     _requires_sm100()
-    from vllm_miner.moe import ep_dispatch as dispatch_pack
+    from vllm_miner.moe import ep_dispatch
 
     ranks = [_operands(n, weight_dtype, ids_dtype, seed) for seed, n in enumerate((20, 0, 7, 36))]
     for operands in ranks:
-        assert dispatch_pack.packable(*operands)
+        assert ep_dispatch.packable(*operands)
     packed = [_pack(*operands) for operands in ranks]
     assert packed[0].shape[1] * 4 % 16 == 0
-    codes, scale, weights, ids = dispatch_pack.unpack_rows(
+    codes, scale, weights, ids = ep_dispatch.unpack_rows(
         torch.cat(packed), _H, _TOP_K, weight_dtype, ids_dtype
     )
     quantized = [_vllm_quant(x) for x, _, _ in ranks]
@@ -240,23 +239,23 @@ def test_packed_views_are_the_unpacked_fields(weight_dtype):
     """:func:`packed_views` reads the fields in place: the unpacked codes, scale and weights
     bit for bit, the ids as int32, all views of the rows."""
     _requires_sm100()
-    from vllm_miner.moe import ep_dispatch as dispatch_pack
+    from vllm_miner.moe import ep_dispatch
 
     packed = _pack(*_operands(37, weight_dtype, torch.int64, 9))
-    want = dispatch_pack.unpack_rows(packed, _H, _TOP_K, weight_dtype, torch.int32)
-    got = dispatch_pack.packed_views(packed, _H, _TOP_K, weight_dtype)
+    want = ep_dispatch.unpack_rows(packed, _H, _TOP_K, weight_dtype, torch.int32)
+    got = ep_dispatch.packed_views(packed, _H, _TOP_K, weight_dtype)
     for g, w in zip(got, want, strict=True):
         assert _same(g.contiguous(), w)
         assert g.untyped_storage().data_ptr() == packed.untyped_storage().data_ptr()
 
 
 def test_unpackable_operands_are_refused():
-    from vllm_miner.moe import ep_dispatch as dispatch_pack
+    from vllm_miner.moe import ep_dispatch
 
     x, weights, ids = _operands(4, torch.float32, torch.int64, 1)
-    assert not dispatch_pack.packable(x[:, :-1], weights, ids)
-    assert not dispatch_pack.packable(x.float(), weights, ids)
-    assert not dispatch_pack.packable(x, weights[:, :3].to(torch.bfloat16), ids[:, :3])
+    assert not ep_dispatch.packable(x[:, :-1], weights, ids)
+    assert not ep_dispatch.packable(x.float(), weights, ids)
+    assert not ep_dispatch.packable(x, weights[:, :3].to(torch.bfloat16), ids[:, :3])
 
 
 class _FakePyNccl:
@@ -315,7 +314,7 @@ def test_packed_unmined_dispatch_matches_the_grouped_dispatch(monkeypatch, ag_rs
     for bit what the grouped four-tensor dispatch returns; without the staging, past the
     per-rank token cap or under another all-to-all backend the grouped dispatch runs."""
     _requires_sm100()
-    from vllm_miner.moe import ep_dispatch as dispatch_pack
+    from vllm_miner.moe import ep_dispatch
 
     ep, manager, group = ag_rs_ep
     g = torch.Generator(device="cuda").manual_seed(3)
@@ -324,49 +323,49 @@ def test_packed_unmined_dispatch_matches_the_grouped_dispatch(monkeypatch, ag_rs
     weights = torch.rand(tokens, _TOP_K, device="cuda", generator=g)
     ids = torch.randint(0, 256, (tokens, _TOP_K), device="cuda", generator=g).to(ids_dtype)
 
-    dispatch_pack.reset()
-    grouped = dispatch_pack.dispatch_unmined(ep, x, weights, ids, False)
+    ep_dispatch.reset()
+    grouped = ep_dispatch.dispatch_unmined(ep, x, weights, ids, False)
     assert group.calls == [4]
     group.calls.clear()
-    dispatch_pack.allocate_staging(x.device, _H, _TOP_K, 3)
-    recv = dispatch_pack._STAGING[x.device.index or 0][1]
-    packed = dispatch_pack.dispatch_unmined(ep, x, weights, ids, False)
-    dispatch_pack.dispatch_unmined(ep, x, weights, ids, False)
+    ep_dispatch.allocate_staging(x.device, _H, _TOP_K, 3)
+    recv = ep_dispatch._STAGING[x.device.index or 0][1]
+    packed = ep_dispatch.dispatch_unmined(ep, x, weights, ids, False)
+    ep_dispatch.dispatch_unmined(ep, x, weights, ids, False)
     assert group.calls == ["pynccl", "pynccl"]
     assert group.device_communicator.pynccl_comm.outputs == [recv.data_ptr()] * 2
     group.calls.clear()
     for got, want in zip(packed, grouped, strict=True):
         assert _same(got, want)
 
-    monkeypatch.setattr(dispatch_pack, "MAX_TOKENS", tokens - 1)
-    dispatch_pack.dispatch_unmined(ep, x, weights, ids, False)
+    monkeypatch.setattr(ep_dispatch, "MAX_TOKENS", tokens - 1)
+    ep_dispatch.dispatch_unmined(ep, x, weights, ids, False)
     assert group.calls == [4]
 
-    monkeypatch.setattr(dispatch_pack, "MAX_TOKENS", 512)
+    monkeypatch.setattr(ep_dispatch, "MAX_TOKENS", 512)
     other = SimpleNamespace(
         device_communicator=SimpleNamespace(all2all_manager=object()),
         dispatch=lambda *a, **k: manager.dispatch(*a, **k),
     )
-    dispatch_pack.dispatch_unmined(other, x, weights, ids, False)
+    ep_dispatch.dispatch_unmined(other, x, weights, ids, False)
     assert group.calls == [4, 4]
 
 
 def test_packed_dispatch_into_a_launch_source_returns_views_of_it(ag_rs_ep):
-    """With ``into`` naming rows (a captured LPS launch's source) the gather lands there and
+    """With ``into`` naming rows (a captured decode pad launch's source) the gather lands there and
     the four operands are strided views of it, ids as int32."""
     _requires_sm100()
-    from vllm_miner.moe import ep_dispatch as dispatch_pack
+    from vllm_miner.moe import ep_dispatch
 
     ep, _, group = ag_rs_ep
     x, weights, ids = _operands(12, torch.float32, torch.int64, 5)
-    dispatch_pack.allocate_staging(x.device, _H, _TOP_K, 3)
-    words = dispatch_pack.row_words(_H, _TOP_K, weights.dtype)
+    ep_dispatch.allocate_staging(x.device, _H, _TOP_K, 3)
+    words = ep_dispatch.row_words(_H, _TOP_K, weights.dtype)
     source = torch.empty(64, words, dtype=torch.int32, device="cuda")
 
     def into(tokens, words):
         return source[:tokens].view(tokens, words)
 
-    codes, got_weights, got_ids, scale = dispatch_pack.dispatch_unmined(
+    codes, got_weights, got_ids, scale = ep_dispatch.dispatch_unmined(
         ep, x, weights, ids, False, into=into
     )
     assert group.device_communicator.pynccl_comm.outputs == [source.data_ptr()]

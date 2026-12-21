@@ -332,7 +332,7 @@ def test_failed_warmup_quiesces_before_publishing_failure(
     layer_state, graph_mode, async_manager, monkeypatch
 ):
     import vllm_miner.mining.pipeline as pipeline
-    from vllm_miner.mining import credit as graph_replay
+    from vllm_miner.mining import graphs
 
     job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
@@ -355,7 +355,7 @@ def test_failed_warmup_quiesces_before_publishing_failure(
     monkeypatch.setattr(pipeline, "_launch_stages", fail_after_real_launch)
 
     assert not pipeline.warmup_layer_variants(layer_state)
-    assert (graph_replay.mined_buckets("dense")[0], _N, _K, 0, 0) in failed
+    assert (graphs.mined_buckets("dense")[0], _N, _K, 0, 0) in failed
 
 
 def test_linear_op_falls_back_without_job(layer_state, async_manager):
@@ -372,15 +372,17 @@ def test_eager_forward_serves_unmined_with_a_live_job(layer_state, async_manager
     mining size with a live job and a prepared layer: it serves the FP8 fallback and
     credits nothing."""
     from vllm_miner.layer_state import fp8_fallback_gemm
-    from vllm_miner.mining import credit as graph_replay
-    from vllm_miner.mining import linear_op  # noqa: F401
+    from vllm_miner.mining import (
+        graphs,
+        linear_op,  # noqa: F401
+    )
 
-    assert not graph_replay.enabled()
+    assert not graphs.enabled()
     job = mining_job()
     _wait_for_polled_job(async_manager, monkeypatch, job, no_gateway=True)
     prepare_layer(layer_state, job)
     before = async_manager._inner_hash_counter
-    m_tokens = graph_replay.mined_buckets("dense")[0]
+    m_tokens = graphs.mined_buckets("dense")[0]
     x = torch.randn(m_tokens, _K, dtype=torch.bfloat16, device="cuda")
     out = torch.ops.pearl.apply_linear(x, layer_state.weight, None)
     expected = fp8_fallback_gemm(
@@ -486,12 +488,12 @@ def test_moe_routing_commitments_match_the_host_tree(moe_layer_state):
 
 @pytest.fixture
 def graph_mode(monkeypatch):
-    from vllm_miner.mining import credit as graph_replay
+    from vllm_miner.mining import graphs
 
-    monkeypatch.setattr(graph_replay, "_captures_graphs", True)
-    graph_replay.reset()
+    monkeypatch.setattr(graphs, "_captures_graphs", True)
+    graphs.reset()
     yield
-    graph_replay.reset()
+    graphs.reset()
 
 
 @pytest.fixture
@@ -587,8 +589,7 @@ def test_a_captured_mined_launch_credits_its_replays_and_its_hit_verifies(
         IncompleteBlockHeader,
         verify_plain_proof_for_cert_version,
     )
-    from vllm_miner.mining import credit as graph_replay
-    from vllm_miner.mining import linear_op, pipeline
+    from vllm_miner.mining import graphs, linear_op, pipeline
 
     state = layer_state
     submitted = []
@@ -618,11 +619,11 @@ def test_a_captured_mined_launch_credits_its_replays_and_its_hit_verifies(
         assert linear_op._try_mine(state, x, None) is None
 
     graph = torch.cuda.CUDAGraph()
-    with graph_replay.capture_window():
-        start = graph_replay.begin_capture_manifest()
+    with graphs.capture_window():
+        start = graphs.begin_capture_manifest()
         with torch.cuda.graph(graph):
             out = linear_op._try_mine(state, x, None)
-        manifest = graph_replay.capture_manifest_since(start)
+        manifest = graphs.capture_manifest_since(start)
     assert out is not None and out.shape == (m_tokens, state.n)
     credit = effective_work_per_matmul(3072, state.n, state.k, device=state.committed_device)
     assert manifest == ((state.layer_id, credit),)
@@ -634,9 +635,9 @@ def test_a_captured_mined_launch_credits_its_replays_and_its_hit_verifies(
     assert pipeline.replay_manifest_credit(manifest, job) == credit
     assert pipeline.replay_manifest_credit(manifest, mining_job()) == 0
 
-    graph_replay.add_replay_credit(credit, job)
-    graph_replay.note_mined_replays()
-    pipeline.graph_replay_step_completion(state.weight.device)
+    graphs.add_replay_credit(credit, job)
+    graphs.note_mined_replays()
+    pipeline.replay_step_completion(state.weight.device)
     assert done.wait(timeout=60), "no winner reached submission for the always-win replay"
 
     (proof,) = submitted
@@ -683,7 +684,7 @@ def test_cpu_b_service_publishes_a_staged_b_equal_to_the_helpers(layer_state):
     bit for bit the in-process preparation, without the GPU chain."""
     from types import SimpleNamespace
 
-    from vllm_miner.b_side import prepare as job_prep
+    from vllm_miner.b_side import prepare
     from vllm_miner.b_side.cpu_compute import prepare_b_cpu
     from vllm_miner.b_side.cpu_service import CpuBService
     from vllm_miner.mining.lottery import JOB_B_TENSORS
@@ -708,7 +709,7 @@ def test_cpu_b_service_publishes_a_staged_b_equal_to_the_helpers(layer_state):
         assert taken is not None
         assert all(getattr(taken.prepared, name).is_cuda for name in JOB_B_TENSORS)
         threshold = torch.zeros(32, dtype=torch.uint8)
-        ctx = job_prep._publish_cpu_prepared(layer_state, job, taken, threshold)
+        ctx = prepare._publish_cpu_prepared(layer_state, job, taken, threshold)
         assert ctx is not None and layer_state.job_ctx is ctx
         assert ctx.seed_b == expected.seed_b
         for name in JOB_B_TENSORS:
@@ -731,8 +732,7 @@ def test_load_time_cpu_b_publishes_the_protocol_b_and_a_regenerated_win_verifies
     from pearl_mining import CERT_VERSION_PLAIN_FP8, verify_plain_proof_for_cert_version
     from vllm_miner.b_side.cpu_service import finish_load_time_preparation
     from vllm_miner.b_side.prepare import publish_at_load
-    from vllm_miner.mining import credit as graph_replay
-    from vllm_miner.mining import linear_op, pipeline
+    from vllm_miner.mining import graphs, linear_op, pipeline
 
     pinned = settings_module.miner_settings().model_copy(update={"pin_mining_job": True})
     monkeypatch.setattr(settings_module, "_miner_settings", pinned)
@@ -777,15 +777,15 @@ def test_load_time_cpu_b_publishes_the_protocol_b_and_a_regenerated_win_verifies
         assert pipeline.warmup_layer_variants(state)
         reads.clear()
         torch.manual_seed(13)
-        x = torch.randn(graph_replay.mined_buckets("dense")[0], _K, dtype=torch.bfloat16)
+        x = torch.randn(graphs.mined_buckets("dense")[0], _K, dtype=torch.bfloat16)
         x = x.cuda()
         graph = torch.cuda.CUDAGraph()
-        with graph_replay.capture_window(), torch.cuda.graph(graph):
+        with graphs.capture_window(), torch.cuda.graph(graph):
             assert linear_op._try_mine(state, x, None) is not None
         graph.replay()
         torch.cuda.synchronize()
-        graph_replay.note_mined_replays()
-        pipeline.graph_replay_step_completion(state.weight.device)
+        graphs.note_mined_replays()
+        pipeline.replay_step_completion(state.weight.device)
         assert done.wait(timeout=60), "no winner reached submission for the always-win replay"
     finally:
         unregister_state(state)

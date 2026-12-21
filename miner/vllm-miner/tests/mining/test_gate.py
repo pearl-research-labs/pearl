@@ -8,8 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import vllm_miner.mining.gate as gcs
-from vllm_miner.mining import credit as graph_replay
-from vllm_miner.mining import linear_op, pipeline
+from vllm_miner.mining import graphs, linear_op, pipeline
 from vllm_miner.mining.gate import (
     gpu_mining_producer,
     graph_setup_no_mining,
@@ -248,9 +247,9 @@ def test_capture_window_admits_captured_launches_while_the_gate_holds(monkeypatc
     # Imported before hit_signal_for is patched: lps binds pipeline.hit_signal_for at import.
     import vllm_miner.moe.decode_pad  # noqa: F401
 
-    monkeypatch.setattr(graph_replay, "_captures_graphs", True)
-    monkeypatch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=False))
-    monkeypatch.setattr(graph_replay, "_install_capture_end_hooks", lambda: None)
+    monkeypatch.setattr(graphs, "_captures_graphs", True)
+    monkeypatch.setattr(graphs, "miner_settings", lambda: SimpleNamespace(no_mining=False))
+    monkeypatch.setattr(graphs, "_install_capture_end_hooks", lambda: None)
     monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: None)
     monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
     monkeypatch.setattr(gcs, "wait_for_mining_producers_idle", lambda _timeout: True)
@@ -265,7 +264,7 @@ def test_capture_window_admits_captured_launches_while_the_gate_holds(monkeypatc
         job_ctx=SimpleNamespace(job=object()),
         lock=threading.Lock(),
     )
-    with gcs.mining_suspended_for_capture("capture_model"), graph_replay.capture_window():
+    with gcs.mining_suspended_for_capture("capture_model"), graphs.capture_window():
         with gpu_mining_producer() as admitted:
             assert not admitted
         assert linear_op._captured_admission(state, 4096) == (4096, state.job_ctx)

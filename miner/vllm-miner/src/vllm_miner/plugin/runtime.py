@@ -16,7 +16,7 @@ from miner_base.settings import MinerSettings
 from miner_utils import get_logger
 from pearl_gateway.config import MinerRpcConfig
 
-from ..mining import credit as graph_replay
+from ..mining import graphs
 from ..mining.gate import (
     close_mining_admission,
     gpu_mining_producer,
@@ -96,7 +96,7 @@ def wait_for_gpu_runtime_quiesced(timeout: float) -> tuple[bool, str | None]:
 
 
 def _reset_loaded_launch_caches() -> None:
-    """Drop the LPS, down-projection, zero-pad and dispatch workspaces, warm-up records and
+    """Drop the decode pad, down-projection, zero-pad and dispatch workspaces, warm-up records and
     staging threads of whichever of those modules this process loaded."""
     for name in ("decode_pad", "decode_pad_down", "pad_block", "ep_dispatch"):
         module = sys.modules.get(f"vllm_miner.moe.{name}")
@@ -124,7 +124,7 @@ def delete_state() -> None:
             stop_cpu_b_service()
             unpublish_contexts()
             shutdown_retain_pool()
-            graph_replay.reset()
+            graphs.reset()
             _reset_loaded_launch_caches()
         except BaseException as exc:
             _runtime_poisoned = True
@@ -191,7 +191,7 @@ def _make_capture_model_wrapper(original: object) -> object:
         # capture_model(profile_only=True) inside the memory-profile wrapper.
         profile_only = bool(kwargs.get("profile_only"))
         entry_point = "capture_model[profiling]" if profile_only else "capture_model"
-        mined = not profile_only and graph_replay.enabled()
+        mined = not profile_only and graphs.enabled()
         # During capture, each mining launch records the layer's live B.
         # Publish B and compile every captured variant before the first capture.
         if mined:
@@ -202,9 +202,9 @@ def _make_capture_model_wrapper(original: object) -> object:
         # The profiling capture records the mined path where every layer could already
         # record it, so vLLM's graph-pool measurement holds the mined launches.
         window = (
-            graph_replay.capture_window()
+            graphs.capture_window()
             if mined
-            else graph_replay.profiling_capture()
+            else graphs.profiling_capture()
             if profile_only and _profile_mining_ready.get()
             else contextlib.nullcontext()
         )
@@ -221,27 +221,26 @@ def _mining_recordable() -> bool:
     (``MINER_PIN_MINING_JOB`` publishes at load), and every capture variant
     must be compiled. Layers missing readiness record their unmined path.
     """
-    if not graph_replay.enabled():
+    if not graphs.enabled():
         return False
     from ..layer_state import all_states
     from ..mining.pipeline import variant_ready
-    from ..moe import decode_pad as lps
-    from ..moe import decode_pad_down as w2_lps
+    from ..moe import decode_pad, decode_pad_down
 
     states = [state for state in all_states() if state.mineable]
     if not states or not all(
         state.job_ctx is not None
-        and all(variant_ready(bucket, state) for bucket in graph_replay.layer_buckets(state))
+        and all(variant_ready(bucket, state) for bucket in graphs.layer_buckets(state))
         for state in states
     ):
         return False
-    admitted = lps.admitted_layers(states)
+    admitted = decode_pad.admitted_layers(states)
     return all(
-        w2_lps.is_warm(state)
+        decode_pad_down.is_warm(state)
         for state in states
         if state.layer_id in admitted
-        and not w2_lps.is_down_state(state)
-        and not graph_replay.is_mtp_layer(state.layer_name)
+        and not decode_pad_down.is_down_state(state)
+        and not graphs.is_mtp_layer(state.layer_name)
     )
 
 
@@ -270,7 +269,7 @@ def _prepare_pinned_profile() -> bool:
     if not load_time_cpu_b(miner_settings()) or not envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
         return False
     ready = False
-    if graph_replay.enabled():
+    if graphs.enabled():
         import torch
 
         from ..b_side.prepare import current_job, prepare_mining
@@ -288,9 +287,7 @@ def _prepare_pinned_profile() -> bool:
                     ready = prepare_mining(job, keep_published=keep) and _mining_recordable()
                     if ready:
                         reserve_hit_signals()
-                        graph_replay.prime_moe_launches(
-                            torch.device("cuda", torch.cuda.current_device())
-                        )
+                        graphs.prime_moe_launches(torch.device("cuda", torch.cuda.current_device()))
         except Exception:
             _LOGGER.opt(exception=True).warning(
                 "Pinned mining could not warm before memory profiling"
@@ -313,12 +310,12 @@ def _make_memory_profile_wrapper(
                 with mining_suspended_for_capture(entry_point):
                     result = original(self, *args, **kwargs)
                 if entry_point == "profile_cudagraph_memory" and not result:
-                    graph_replay.clear_profiled_launches()
+                    graphs.clear_profiled_launches()
                 return result
 
             from .memory import estimate_peak_mining_bytes
 
-            graph_replay.clear_profiled_launches()
+            graphs.clear_profiled_launches()
             _finish_pinned_startup()
             token = _profile_mining_ready.set(_prepare_pinned_profile())
             try:
@@ -385,7 +382,7 @@ def _prepare_mining() -> bool:
     from ..b_side.cpu_service import start_cpu_b_service
     from ..b_side.prepare import current_job, prepare_mining
 
-    if not graph_replay.enabled() and not miner_settings().no_mining:
+    if not graphs.enabled() and not miner_settings().no_mining:
         # Mining runs only inside captured CUDA graphs: eager serving (--enforce-eager or
         # cudagraph_mode NONE) skips B preparation and kernel warmup and serves unmined.
         from ..layer_state import all_states
@@ -544,21 +541,21 @@ def run_serving_step_completion() -> None:
     """
     import torch
 
-    from ..moe import pad_block as zero_pad
+    from ..moe import pad_plane
     from ..winners import record_hit_path_failure
 
     device = torch.device("cuda", torch.cuda.current_device())
     try:
-        from ..mining.pipeline import graph_replay_step_completion
+        from ..mining.pipeline import replay_step_completion
 
-        graph_replay_step_completion(device)
+        replay_step_completion(device)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as exc:
         record_hit_path_failure("step_completion", exc)
     # Wake the pad-record workers at step end, before the host gap, so they
     # commit the next steps off the serving critical path.
-    zero_pad.prefetch_replay(device)
+    pad_plane.prefetch_replay(device)
 
 
 def _install_serving_activity_hook() -> None:
@@ -567,7 +564,7 @@ def _install_serving_activity_hook() -> None:
             self: object, scheduler_output: object, *args: object, **kwargs: object
         ) -> object:
             # V2 routes profiling forwards through execute_model(dummy_run=True).
-            if kwargs.get("dummy_run") or not graph_replay.enabled():
+            if kwargs.get("dummy_run") or not graphs.enabled():
                 return original(self, scheduler_output, *args, **kwargs)
             from ..b_side.prepare import publish_live_job
 
@@ -581,7 +578,7 @@ def _install_serving_activity_hook() -> None:
     def make_sample_wrapper(original: object) -> object:
         def sample_tokens_with_completion(self: object, *args: object, **kwargs: object) -> object:
             result = original(self, *args, **kwargs)
-            if graph_replay.enabled():
+            if graphs.enabled():
                 run_serving_step_completion()
             return result
 

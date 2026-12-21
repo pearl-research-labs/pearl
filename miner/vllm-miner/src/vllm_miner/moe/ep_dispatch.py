@@ -216,7 +216,7 @@ def dispatch_unmined(
     x_scale)`` over the EP group.
 
     Under vLLM's all-gather all-to-all and at most :data:`MAX_TOKENS` tokens per rank, one
-    all-gather of packed rows: into ``into(tokens, words)`` when it names rows (an LPS launch's
+    all-gather of packed rows: into ``into(tokens, words)`` when it names rows (an decode pad launch's
     source), the four operands then strided views of them (ids int32); otherwise unpacked.
     Past those limits, the grouped dispatch of the same operands."""
     from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager

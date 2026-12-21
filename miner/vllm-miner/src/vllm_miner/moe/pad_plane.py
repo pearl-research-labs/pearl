@@ -1,4 +1,4 @@
-"""Zero-plus-nonce pad planes for decode MoE LPS launches (:mod:`.decode_pad`).
+"""Zero-plus-nonce pad planes for decode MoE decode pad launches (:mod:`.decode_pad`).
 
 A pad plane is ``T`` zero rows with an 8-byte nonce in the last row's last 64
 elements, one byte per 8-element group (code 127, scale ``bf16(b / 127)``).
@@ -36,9 +36,9 @@ from .routing import MoeRouting
 if TYPE_CHECKING:
     from pearl_gemm import NoisyQuantConfig
 
-ZERO_PAD_LEAF = 1024
-# Pad rows per local expert (``T``): more than 128, so the LPS launch runs the
-# 2-CTA tile. Every LPS expert block is this many rows (``lps.const_blocks``).
+PAD_LEAF = 1024
+# Pad rows per local expert (``T``): more than 128, so the decode pad launch runs the
+# 2-CTA tile. Every decode pad expert block is this many rows (``decode_pad.const_blocks``).
 PAD_ROWS = 256
 _NONCE_SIZE = 8
 # One nonce byte per 8-element prequant group: the nonce tail spans the last
@@ -71,9 +71,9 @@ _YIELD_RECORDS = 8
 _LOGGER = get_logger(__name__)
 
 _lock = threading.Lock()
-_WORKSPACES: dict[tuple, ZeroPadWorkspace] = {}
+_WORKSPACES: dict[tuple, PadWorkspace] = {}
 # (device, T, k) -> that plane shape's stager
-_STAGERS: dict[tuple[int, int, int], ZeroPadStager] = {}
+_STAGERS: dict[tuple[int, int, int], PadRecordStager] = {}
 
 
 def _byte_encoding() -> tuple[bytes, bytes]:
@@ -160,7 +160,7 @@ def _nonce_luts(index: int) -> NonceLuts:
 
 def _split_last_leaf(nbytes: int) -> tuple[int, int]:
     """``(prefix bytes, real bytes in the last leaf)`` of a plane."""
-    prefix = (nbytes - 1) // ZERO_PAD_LEAF * ZERO_PAD_LEAF
+    prefix = (nbytes - 1) // PAD_LEAF * PAD_LEAF
     return prefix, nbytes - prefix
 
 
@@ -176,9 +176,9 @@ class PlaneHasher:
         self._scales_prefix, scales_last = _split_last_leaf(t * (k // _GROUP) * 2)
         self._codes_off = codes_last - NONCE_TAIL_ELEMS
         self._scales_off = scales_last - 2 * _NONCE_SIZE
-        scales_tail = bytearray(ZERO_PAD_LEAF)
+        scales_tail = bytearray(PAD_LEAF)
         scales_tail[:scales_last] = luts.zero_scale * (scales_last // 2)
-        self._codes_leaf = bytearray(ZERO_PAD_LEAF)
+        self._codes_leaf = bytearray(PAD_LEAF)
         self._scales_leaf = scales_tail
         self.key_a: bytes | None = None
         self._h_codes: blake3 | None = None
@@ -232,7 +232,7 @@ def pad_routing_commitments(t: int, experts: int, key_a: bytes) -> bytes:
 
 def pad_config(ctx):
     """The layer's mining configuration at the pad plane's 1024-byte A leaf."""
-    return replace(ctx.config, a_chunk_size=ZERO_PAD_LEAF)
+    return replace(ctx.config, a_chunk_size=PAD_LEAF)
 
 
 def commit_record(
@@ -295,7 +295,7 @@ class PadLaunch:
 
 
 @dataclass(frozen=True)
-class LpsSource:
+class PaddedSource:
     """``[A'_real ; A'_pad]``: ``real_rows`` unmined rows, then the pad plane's.
     With ``packed`` the rows are packed dispatch rows (``a_prime`` their code
     bytes): the dispatch gathers straight into the real rows."""
@@ -309,7 +309,7 @@ class LpsSource:
     @staticmethod
     def allocate(
         real_rows: int, t: int, k: int, device: torch.device, row_words: int | None = None
-    ) -> LpsSource:
+    ) -> PaddedSource:
         from pearl_gemm import R
 
         rows = real_rows + t
@@ -319,7 +319,7 @@ class LpsSource:
         else:
             packed = torch.empty(rows, row_words, dtype=torch.int32, device=device)
             a_prime = packed.view(torch.float8_e4m3fn)[:, :k]
-        return LpsSource(
+        return PaddedSource(
             a_prime,
             torch.empty(rows, 2 * R, dtype=torch.bfloat16, device=device),
             torch.empty(rows, dtype=torch.bfloat16, device=device),
@@ -346,12 +346,12 @@ def _pad_routing(experts: int, t: int, device: torch.device) -> MoeRouting:
 
 
 @dataclass(frozen=True)
-class ZeroPadWorkspace:
+class PadWorkspace:
     """One device's pad operands, shared by the layers of a decode graph (they
     run in order): the ``[A'_real ; A'_pad]`` source, the constant planes,
     ``noisy_quant``'s scratch and the constant pad routing."""
 
-    source: LpsSource
+    source: PaddedSource
     codes: torch.Tensor
     scales: torch.Tensor
     stats: torch.Tensor
@@ -363,7 +363,7 @@ class ZeroPadWorkspace:
     counters: torch.Tensor
     routing: MoeRouting
     noisy_quant_config: NoisyQuantConfig
-    # The LPS launch's in-GEMM peel / routing flags (zero between launches).
+    # The decode pad launch's in-GEMM peel / routing flags (zero between launches).
     launch_flags: torch.Tensor
     # Direct-combine fp32 per-row folded scale (scale * w_r) for w2 real rows.
     row_scale: torch.Tensor
@@ -403,7 +403,7 @@ class ZeroPadWorkspace:
     @staticmethod
     def allocate(
         state: LayerState, rows: int, t: int, row_words: int | None = None
-    ) -> ZeroPadWorkspace:
+    ) -> PadWorkspace:
         from pearl_gemm import R, noisy_quant_workspace_shapes, pre_quant_output_shapes
         from pearl_gemm.grouped_mixed_gemm import ROUTE_FLAG_WORDS, peel_flag_words
 
@@ -414,8 +414,8 @@ class ZeroPadWorkspace:
         codes = torch.empty(codes_shape, dtype=torch.int8, device=device)
         scales = torch.empty(scales_shape, dtype=torch.bfloat16, device=device)
         _fill_zero_planes(codes, scales)
-        return ZeroPadWorkspace(
-            source=LpsSource.allocate(rows, t, k, device, row_words),
+        return PadWorkspace(
+            source=PaddedSource.allocate(rows, t, k, device, row_words),
             codes=codes,
             scales=scales,
             stats=torch.zeros(
@@ -468,7 +468,7 @@ class ZeroPadWorkspace:
         return PadLaunch(self.routing, self.codes, self.scales, self.a_keys)
 
 
-def workspace(state: LayerState, rows: int, row_words: int | None = None) -> ZeroPadWorkspace:
+def workspace(state: LayerState, rows: int, row_words: int | None = None) -> PadWorkspace:
     """The device's shared workspace for ``state``'s shape and :data:`PAD_ROWS`-row pad
     planes; with ``row_words`` the source rows are packed dispatch rows of that many int32
     words, which the dispatch gathers into."""
@@ -478,7 +478,7 @@ def workspace(state: LayerState, rows: int, row_words: int | None = None) -> Zer
         ws = _WORKSPACES.get(key)
         if ws is None:
             with torch.inference_mode(False):
-                ws = _WORKSPACES[key] = ZeroPadWorkspace.allocate(state, rows, PAD_ROWS, row_words)
+                ws = _WORKSPACES[key] = PadWorkspace.allocate(state, rows, PAD_ROWS, row_words)
         return ws
 
 
@@ -490,7 +490,7 @@ def _rank(device: torch.device) -> int:
     return cuda_device_index(device)
 
 
-class ZeroPadStager:
+class PadRecordStager:
     """One device's records: a slot per layer in a device staging the captured
     scatters read at fixed addresses, a ring of pinned host images (each guarded
     by a reusable CUDA event) and a worker committing the next :data:`RING`
@@ -688,24 +688,24 @@ class ZeroPadStager:
         self._enqueue_records(records, count)
 
 
-def prepare_pad(ws: ZeroPadWorkspace, state: LayerState) -> PadLaunch:
+def prepare_pad(ws: PadWorkspace, state: LayerState) -> PadLaunch:
     """``state``'s pad launch on the current stream from its staged record."""
     assert state.buffers is not None
     return ws.prepare(state.buffers, stager(state.weight.device, PAD_ROWS, state.k).slot(state))
 
 
-def stager(device: torch.device, t: int, k: int) -> ZeroPadStager:
+def stager(device: torch.device, t: int, k: int) -> PadRecordStager:
     key = (cuda_device_index(device), t, k)
     with _lock:
         found = _STAGERS.get(key)
     if found is None:
-        created = ZeroPadStager(device, t, k)
+        created = PadRecordStager(device, t, k)
         with _lock:
             found = _STAGERS.setdefault(key, created)
     return found
 
 
-def _current_stagers(device: torch.device | None) -> list[ZeroPadStager]:
+def _current_stagers(device: torch.device | None) -> list[PadRecordStager]:
     # The per-step path: an explicit index skips cuda_device_index's device-type check.
     index = torch.cuda.current_device() if device is None else device.index
     if index is None:
@@ -715,7 +715,7 @@ def _current_stagers(device: torch.device | None) -> list[ZeroPadStager]:
 
 
 def stages_layer(state: LayerState) -> bool:
-    """Whether ``state`` records LPS launches (it holds a staging slot): its
+    """Whether ``state`` records decode pad launches (it holds a staging slot): its
     frozen graph launches are then zero-plus-nonce pad planes."""
     with _lock:
         stagers = list(_STAGERS.values())

@@ -23,11 +23,11 @@ from ..layer_state import (
     tuned,
     with_committed_leaf,
 )
-from ..moe.pad_block import _ZERO_SCALE_BITS
+from ..moe.pad_plane import _ZERO_SCALE_BITS
 from ..moe.routing import MoeRouting, round_robin_routing, route_tokens
 from ..plugin.runtime import try_get_async_manager
 from ..settings import runtime_settings
-from . import credit as graph_replay
+from . import graphs
 from .gate import (
     cuda_device_index,
     mining_producer_admission_open,
@@ -211,7 +211,7 @@ def hit_signal_for(device: torch.device) -> "HitSignal":
     from pearl_gemm import HitSignal, HitSignalConfig
 
     index = cuda_device_index(device)
-    max_m = graph_replay.hit_signal_rows()
+    max_m = graphs.hit_signal_rows()
     max_k = max_mineable_k()
     signal = _HIT_SIGNALS.get(index)
     if signal is not None:
@@ -233,7 +233,7 @@ def hit_signal_for(device: torch.device) -> "HitSignal":
 
 def mining_buckets() -> tuple[int, ...]:
     """Padded launch row counts: the graph buckets (mining runs only in captured graphs)."""
-    return graph_replay.BUCKETS
+    return graphs.BUCKETS
 
 
 def reserve_hit_signals() -> None:
@@ -271,7 +271,7 @@ class _StepCredit:
     in rows, so one reduction per layer covers every replay.
     """
 
-    def __init__(self, dense: int, moe_rows: "graph_replay.MoeTileRows | None") -> None:
+    def __init__(self, dense: int, moe_rows: "graphs.MoeTileRows | None") -> None:
         self.dense = dense
         self.moe_rows = moe_rows
 
@@ -697,7 +697,7 @@ def mine_launch_captured(
 ) -> torch.Tensor:
     """Record one mined dense launch of a BF16 ``(tokens <= m_bucket, k)`` activation into
     the CUDA graph being captured. Host-side credit and winner checks run per step instead
-    (:func:`graph_replay_step_completion`). Bad inputs fail before any kernel is recorded;
+    (:func:`replay_step_completion`). Bad inputs fail before any kernel is recorded;
     later failures propagate so the capture fails closed."""
     if state.experts:
         raise ValueError(f"MoE layer {state.layer_name} does not record a dense launch")
@@ -725,11 +725,11 @@ def mine_launch_captured(
     if bias is not None:
         c[:m_tokens].add_(bias)
     credit = effective_work_per_matmul(m_bucket, state.n, state.k, device=state.committed_device)
-    graph_replay.record_captured_launch(state.layer_id, credit, bucket=m_bucket)
+    graphs.record_captured_launch(state.layer_id, credit, bucket=m_bucket)
     return c[:m_tokens]
 
 
-def replay_manifest_credit(manifest: "graph_replay.Manifest", job: object) -> int:
+def replay_manifest_credit(manifest: "graphs.Manifest", job: object) -> int:
     """Credit of one replay of a graph with this launch manifest under ``job``: each launch
     credits only while its layer is mineable and published for ``job`` (otherwise it mines
     the previous job). An MoE launch credits through its tile counter; a replay that finds
@@ -746,19 +746,19 @@ def replay_manifest_credit(manifest: "graph_replay.Manifest", job: object) -> in
         if state.mineable and ctx is not None and ctx.job is job:
             credited += credit
         elif state.experts:
-            graph_replay.taint_moe_layer(layer_id)
+            graphs.taint_moe_layer(layer_id)
     return credited
 
 
-def graph_replay_step_completion(device: torch.device) -> None:
+def replay_step_completion(device: torch.device) -> None:
     """Credit the step's mined replays and consume any published hit, off-graph, behind one
     event on the serving stream. Only the live job's credit counts; a winner check attaches
     whenever a mined graph replayed. When the completion cannot attach, the credit is
     requeued under its job and a pending hit goes to a background sweep."""
     manager = try_get_async_manager()
     job = None if manager is None else manager.get_mining_job()
-    credit = graph_replay.take_replay_credit(job)
-    mined_replays = graph_replay.take_mined_replays()
+    credit = graphs.take_replay_credit(job)
+    mined_replays = graphs.take_mined_replays()
     signal = _HIT_SIGNALS.get(cuda_device_index(device))
     hit_pending = signal is not None and (mined_replays > 0 or signal.doorbell())
     if not credit and not hit_pending:
@@ -768,10 +768,10 @@ def graph_replay_step_completion(device: torch.device) -> None:
             _schedule_graph_hit_sweep(device)
         return
     _ensure_completion_worker_started()
-    if not _COMPLETION_LEASES.try_acquire(graph_replay.COMPLETION_INFLIGHT_LIMIT):
+    if not _COMPLETION_LEASES.try_acquire(graphs.COMPLETION_INFLIGHT_LIMIT):
         # The MoE counters keep accumulating under their replays' jobs.
-        graph_replay.add_replay_credit(credit, job)
-        graph_replay.note_mined_replays(mined_replays)
+        graphs.add_replay_credit(credit, job)
+        graphs.note_mined_replays(mined_replays)
         if hit_pending:
             _schedule_graph_hit_sweep(device)
         return
@@ -779,7 +779,7 @@ def graph_replay_step_completion(device: torch.device) -> None:
     release: Callable[[], None] = _noop
     moe_rows = None
     try:
-        moe_rows = graph_replay.drain_moe_tile_rows(job)
+        moe_rows = graphs.drain_moe_tile_rows(job)
         event = torch.cuda.Event()
         event.record()
         if hit_pending:
@@ -787,8 +787,8 @@ def graph_replay_step_completion(device: torch.device) -> None:
             callback, release = _graph_winner_check(signal, manager, device)
     except BaseException:
         _COMPLETION_LEASES.release()
-        graph_replay.add_replay_credit(credit, job)
-        graph_replay.note_mined_replays(mined_replays)
+        graphs.add_replay_credit(credit, job)
+        graphs.note_mined_replays(mined_replays)
         if moe_rows is not None:
             # Already zeroed on the device: only a setup failure after the drain loses them.
             _LOGGER.warning("step completion setup failed; dropping drained MoE tile rows")
@@ -917,7 +917,7 @@ def warm_unmined_gemm(state: LayerState) -> bool:
     from ..serving import unmined_dense_forward
 
     device = state.weight.device
-    for m_bucket in graph_replay.BUCKETS:
+    for m_bucket in graphs.BUCKETS:
         if fallback_ready(m_bucket, state):
             continue
         if not mining_producer_admission_open():
@@ -945,10 +945,10 @@ class MoeCapture:
     def primed(cls, state: LayerState, ctx: JobContext) -> "MoeCapture | None":
         """The capture of ``state``'s launches against ``ctx`` from the
         device's primed slot and the layer's tile counter
-        (``graph_replay.prime_moe_launches``), or None when either is missing:
+        (``graphs.prime_moe_launches``), or None when either is missing:
         nothing may be allocated inside a capture."""
-        slot = graph_replay.moe_freeze_slot(state.weight.device)
-        tile_rows = graph_replay.moe_tile_rows_counter(state.layer_id)
+        slot = graphs.moe_freeze_slot(state.weight.device)
+        tile_rows = graphs.moe_tile_rows_counter(state.layer_id)
         if slot is None or tile_rows is None:
             return None
         return cls(ctx, slot, tile_rows)
@@ -982,8 +982,8 @@ def mine_moe_launch_captured(
     """Record one mined MoE launch and its epilogue into the graph being captured, over
     committed ``planes`` (zero-padded to ``m_bucket``) and local
     ``topk_ids`` (id ``state.experts`` is a dropped route). Returns the permuted expert
-    output and its routing. The epilogue credits through ``capture.tile_rows`` and freezes a
-    hit into ``capture.slot``. Bad inputs fail before any kernel is recorded."""
+    output and its routing. The epilogue credits through ``gate.tile_rows`` and freezes a
+    hit into ``gate.slot``. Bad inputs fail before any kernel is recorded."""
     from pearl_gemm import moe_launch_epilogue
 
     if not state.experts:
@@ -1023,15 +1023,15 @@ def mine_moe_launch_captured(
         slot=capture.slot,
     )
     # Credited from the tile counter at the step drain, not the manifest.
-    graph_replay.record_captured_launch(state.layer_id, 0, bucket=m_bucket)
+    graphs.record_captured_launch(state.layer_id, 0, bucket=m_bucket)
     return c, routing
 
 
 def _warm_moe_kernels(state: LayerState, buckets: tuple[int, ...]) -> None:
-    """Compile an MoE gate/up's captured kernels outside any capture: the decode LPS
+    """Compile an MoE gate/up's captured kernels outside any capture: the decode pad
     launch's (gate/up and down) and, with gathered-row buckets, the B2' down quantization
     of the FP8 SwiGLU rows that launch emits."""
-    if graph_replay.enabled():
+    if graphs.enabled():
         from ..moe.decode_pad import warm_layer
 
         warm_layer(state)
@@ -1048,7 +1048,7 @@ def warmup_layer_variants(state: LayerState) -> bool:
     assert state.buffers is not None
     device = state.weight.device
     config = mining_configuration(state.k, state.n, state.experts, device=state.committed_device)
-    buckets = graph_replay.layer_buckets(state)
+    buckets = graphs.layer_buckets(state)
     for m_bucket in buckets:
         if not mining_producer_admission_open():
             return False

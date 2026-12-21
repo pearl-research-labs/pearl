@@ -3,7 +3,7 @@
 import math
 
 from ..layer_state import all_states, device_config_name
-from ..mining import credit as graph_replay
+from ..mining import graphs
 from ..mining.lottery import expert_n, max_mineable_k
 from ..settings import miner_settings
 
@@ -36,10 +36,10 @@ def _moe_launch_bytes(m: int, k: int, experts: int, top_k: int) -> int:
 
 
 def _moe_rows_tail_bytes(m: int, n: int, k: int, experts: int, top_k: int) -> int:
-    """The tail of a captured gathered-row launch (``fp8_moe._down_tail``)
+    """The tail of a captured gathered-row launch (``fp8_method._down_tail``)
     over its ``m * top_k`` routes: the activation (BF16, an unfused gate/up's; a fused launch
     emits smaller FP8 SwiGLU rows), the B2' down projection's quantized operands and output
-    (``w2_lps.serve_down``). The combine writes the layer output in place."""
+    (``decode_pad_down.serve_down``). The combine writes the layer output in place."""
     from pearl_gemm import R
 
     slots = m * top_k
@@ -86,7 +86,7 @@ def launch_bytes(m: int, n: int, k: int, device, experts: int = 0, top_k: int = 
 
 
 def _moe_graph_bytes(states) -> int:
-    """Captured MoE launches' persistent buffers (``graph_replay.prime_moe_launches``):
+    """Captured MoE launches' persistent buffers (``graphs.prime_moe_launches``):
     one ``MoeFreezeSlot`` per device, sized by the allocator's own capacity
     rule, plus one int64 tile counter per MoE layer."""
     from pearl_gemm import MoeFreezeSlot
@@ -97,7 +97,7 @@ def _moe_graph_bytes(states) -> int:
             by_device.setdefault(state.weight.device, []).append(state)
     total = 0
     for device_states in by_device.values():
-        capacity = graph_replay.moe_slot_capacity(device_states)
+        capacity = graphs.moe_slot_capacity(device_states)
         if capacity is not None:
             total += MoeFreezeSlot.device_bytes(*capacity)
         total += 8 * len(device_states)
@@ -107,22 +107,22 @@ def _moe_graph_bytes(states) -> int:
 def _raw_peak_mining_bytes() -> int:
     states = [state for state in all_states() if state.mineable]
     # Mining runs only in captured CUDA graphs: eager serving reserves nothing.
-    if miner_settings().no_mining or not graph_replay.enabled() or not states:
+    if miner_settings().no_mining or not graphs.enabled() or not states:
         return 0
 
     signal_k = max_mineable_k()
-    signal_m = graph_replay.hit_signal_rows()
+    signal_m = graphs.hit_signal_rows()
     signal_payload = signal_m * signal_k + 2 * signal_m * (signal_k // 8)
     signal_bytes = 4 + signal_payload
     owned_hit_bytes = signal_payload
 
-    profiled = graph_replay.profiled_launches()
+    profiled = graphs.profiled_launches()
     # A profiled launch and its tail live in vLLM's graph pool. Keep the
     # conservative reserve for every layer/bucket the profile did not record.
     unprofiled = [
         (state, m)
         for state in states
-        for m in graph_replay.layer_buckets(state)
+        for m in graphs.layer_buckets(state)
         if not profiled or (state.layer_id, m) not in profiled
     ]
     max_launch = max(
@@ -143,7 +143,7 @@ def _raw_peak_mining_bytes() -> int:
     # Every captured mining launch lives in the framework's graph pool and
     # replays one at a time.
     from ..b_side.cpu_service import staging_bytes
-    from ..moe.decode_pad import lps_reserve_bytes
+    from ..moe.decode_pad import pad_reserve_bytes
 
     return (
         # CPU B uploads each prepared B into one device staging off the serving stream.
@@ -152,7 +152,7 @@ def _raw_peak_mining_bytes() -> int:
         + owned_hit_bytes
         + max_launch
         + moe_tail
-        + lps_reserve_bytes(states)
+        + pad_reserve_bytes(states)
         + _moe_graph_bytes(states)
     )
 

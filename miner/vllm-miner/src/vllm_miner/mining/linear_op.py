@@ -1,6 +1,6 @@
 """Opaque ``pearl::apply_linear`` torch custom op and the captured MoE mining entry point.
 
-Mining runs only inside captured CUDA graphs (``graph_replay``): a dense layer's
+Mining runs only inside captured CUDA graphs (``graphs``): a dense layer's
 captured launch records the mined pipeline within its capture bounds, and every
 eager forward -- all of them under ``--enforce-eager`` -- serves unmined.
 """
@@ -12,7 +12,7 @@ import torch
 from miner_utils import get_logger
 
 from ..layer_state import JobContext, LayerState, fp8_fallback_gemm, lookup_state
-from . import credit as graph_replay
+from . import graphs
 
 if TYPE_CHECKING:
     from ..moe.routing import MoeRouting
@@ -22,22 +22,22 @@ _LOGGER = get_logger(__name__)
 
 
 def _captured_admission(
-    state: LayerState, m_tokens: int, kind: "graph_replay.LaunchKind" = "dense"
+    state: LayerState, m_tokens: int, kind: "graphs.LaunchKind" = "dense"
 ) -> tuple[int, JobContext] | None:
     """The ``(bucket, context)`` a captured ``kind`` launch of ``m_tokens`` (gathered) rows
     records against, or None when the graph records the unmined path: only inside
-    :func:`graph_replay.capture_window` and the kind's capture bounds; the decode LPS launch
+    :func:`graphs.capture_window` and the kind's capture bounds; the decode pad launch
     (``moe``) in FULL graphs only, the dense and gathered-row (``moe_rows``) launches at a
     variant warmup compiled."""
-    if not graph_replay.in_capture_window() or not state.mineable:
+    if not graphs.in_capture_window() or not state.mineable:
         return None
     if bool(state.experts) == (kind == "dense"):
         return None
-    if kind == "moe" and not graph_replay.recording_full_graph():
+    if kind == "moe" and not graphs.recording_full_graph():
         return None
     from .pipeline import pick_bucket, variant_ready
 
-    floor, ceiling = graph_replay.capture_bounds(kind, state.layer_name)
+    floor, ceiling = graphs.capture_bounds(kind, state.layer_name)
     bucket = pick_bucket(m_tokens)
     if m_tokens < floor or bucket is None or bucket > ceiling:
         return None
@@ -55,7 +55,7 @@ def _captured_admission(
 def captured_moe_admission(
     state: LayerState, m_tokens: int, *, rows: bool = False
 ) -> tuple[int, JobContext] | None:
-    """:func:`_captured_admission` of a decode LPS launch, or with ``rows`` a gathered-row
+    """:func:`_captured_admission` of a decode pad launch, or with ``rows`` a gathered-row
     launch, of ``m_tokens`` gathered rows."""
     return _captured_admission(state, m_tokens, "moe_rows" if rows else "moe")
 

@@ -1,5 +1,5 @@
-"""Zero-plus-nonce LPS pad planes: the host commitment against the device's, and the record
-stager's ring (``zero_pad.ZeroPadStager``) on the host only: an empty ring makes the serving
+"""Zero-plus-nonce decode pad planes: the host commitment against the device's, and the record
+stager's ring (``pad_plane.PadRecordStager``) on the host only: an empty ring makes the serving
 thread commit that step itself without discarding the worker's next steps, the staged records
 are the ones a direct commit gives (bit for bit), a job change still recommits and drops the
 ring, and the record worker restarts after a failure. CUDA events and copies are stood in for."""
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from vllm_miner.moe import pad_block as zero_pad
+from vllm_miner.moe import pad_plane
 
 
 def needs_cuda(test):
@@ -30,10 +30,10 @@ _N_E = 4096
 def _nonce_matrix(t: int, nonce: bytes) -> torch.Tensor:
     """The nonce-tail activation plane: zeros, nonce byte ``b`` at the head of each
     of the last row's final 8 groups."""
-    from vllm_miner.moe import pad_block as zero_pad
+    from vllm_miner.moe import pad_plane
 
     a = torch.zeros(t, _K, dtype=torch.bfloat16)
-    tail = a[-1, -zero_pad.NONCE_TAIL_ELEMS :].view(len(nonce), 8)
+    tail = a[-1, -pad_plane.NONCE_TAIL_ELEMS :].view(len(nonce), 8)
     for block, byte in enumerate(nonce):
         tail[block, 0] = byte
     return a.cuda()
@@ -63,7 +63,7 @@ def test_host_keys_and_stats_match_the_device_commit(t):
         tensor_hash_workspace_bytes,
     )
     from vllm_miner.mining.lottery import mining_configuration
-    from vllm_miner.moe import pad_block as zero_pad
+    from vllm_miner.moe import pad_plane
     from vllm_miner.moe import routing as moe
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -71,25 +71,25 @@ def test_host_keys_and_stats_match_the_device_commit(t):
     key_a = bytes(rng.integers(0, 256, 32, dtype=np.uint8))
     seed_b = bytes(rng.integers(0, 256, 32, dtype=np.uint8))
     config = mining_configuration(_K, _EXPERTS * _N_E, _EXPERTS, device=local_device(device))
-    p_a = replace(config, a_chunk_size=zero_pad.ZERO_PAD_LEAF).p_a(t)
-    luts = zero_pad.NonceLuts(device)
-    hasher = zero_pad.PlaneHasher(t, _K, luts)
+    p_a = replace(config, a_chunk_size=pad_plane.PAD_LEAF).p_a(t)
+    luts = pad_plane.NonceLuts(device)
+    hasher = pad_plane.PlaneHasher(t, _K, luts)
     hasher.rekey(key_a)
 
     key_dev = torch.tensor(list(key_a), dtype=torch.uint8, device=device)
     seed_dev = torch.tensor(list(seed_b), dtype=torch.uint8, device=device)
-    routing = zero_pad._pad_routing(_EXPERTS, t, device)
+    routing = pad_plane._pad_routing(_EXPERTS, t, device)
     hrho_dev = torch.zeros(64, dtype=torch.uint8, device=device)
     moe._commit_u32(routing.tokens, key_dev, hrho_dev[:32])
     moe._commit_u32(routing.m_indptr[1:], key_dev, hrho_dev[32:])
-    hrho = zero_pad.pad_routing_commitments(t, _EXPERTS, key_a)
+    hrho = pad_plane.pad_routing_commitments(t, _EXPERTS, key_a)
     assert bytes(hrho_dev.cpu().tolist()) == hrho
 
     codes_shape, scales_shape = pre_quant_output_shapes(t, _K)
     base_codes = torch.empty(codes_shape, dtype=torch.int8, device=device)
     base_scales = torch.empty(scales_shape, dtype=torch.bfloat16, device=device)
     pre_quant(torch.zeros(t, _K, dtype=torch.bfloat16, device=device), base_codes, base_scales)
-    hash_config = TensorHashConfig(chunk_size=zero_pad.ZERO_PAD_LEAF)
+    hash_config = TensorHashConfig(chunk_size=pad_plane.PAD_LEAF)
     roots = torch.zeros(
         tensor_hash_workspace_bytes(t, _K, hash_config), dtype=torch.uint8, device=device
     )
@@ -117,7 +117,7 @@ def test_host_keys_and_stats_match_the_device_commit(t):
         )
         sumsq, absmax = luts.stats_batch(np.frombuffer(nonce, dtype=np.uint8)[None])
         pair = np.array([sumsq[0], absmax[0]], dtype=np.float32).tobytes()
-        record = zero_pad.commit_record(hasher, nonce, seed_b, p_a, hrho, pair)
+        record = pad_plane.commit_record(hasher, nonce, seed_b, p_a, hrho, pair)
         assert record[0:96] == bytes(keys_dev.cpu().tolist()), nonce.hex()
         assert record[96:160] == hrho
         stats = torch.zeros_like(stats_dev)
@@ -142,7 +142,7 @@ def test_constant_planes_are_the_bytes_pre_quant_writes(t):
     """The constant zero planes and every byte value's group encoding equal
     ``pre_quant``'s output bit for bit."""
     from pearl_gemm import pre_quant, pre_quant_output_shapes
-    from vllm_miner.moe import pad_block as zero_pad
+    from vllm_miner.moe import pad_plane
 
     device = torch.device("cuda", torch.cuda.current_device())
     codes_shape, scales_shape = pre_quant_output_shapes(t, _K)
@@ -152,7 +152,7 @@ def test_constant_planes_are_the_bytes_pre_quant_writes(t):
     pre_quant(torch.zeros(t, _K, dtype=torch.bfloat16, device=device), want_codes, want_scales)
     codes = torch.full_like(want_codes, 5)
     scales = torch.ones_like(want_scales)
-    zero_pad._fill_zero_planes(codes, scales)
+    pad_plane._fill_zero_planes(codes, scales)
     assert torch.equal(codes, want_codes)
     assert torch.equal(scales.view(torch.int16), want_scales.view(torch.int16))
 
@@ -161,22 +161,22 @@ def test_constant_planes_are_the_bytes_pre_quant_writes(t):
     probe_codes = torch.empty(256, 512, dtype=torch.int8, device=device)
     probe_scales = torch.empty(256, 64, dtype=torch.bfloat16, device=device)
     pre_quant(probe, probe_codes, probe_scales)
-    code_bytes, scale_bytes = zero_pad._byte_encoding()
+    code_bytes, scale_bytes = pad_plane._byte_encoding()
     assert code_bytes == probe_codes[:, 0].cpu().view(torch.uint8).numpy().tobytes()
     assert scale_bytes == probe_scales[:, 0].cpu().contiguous().view(torch.uint8).numpy().tobytes()
     assert not probe_codes[:, 1:].any()
-    assert bool((probe_scales[:, 1:].view(torch.int16) == zero_pad._ZERO_SCALE_BITS).all())
+    assert bool((probe_scales[:, 1:].view(torch.int16) == pad_plane._ZERO_SCALE_BITS).all())
 
 
 @needs_cuda
 @pytest.mark.parametrize("row_words", [None, (_K + 128) // 4])
 def test_workspace_nbytes_is_what_it_allocates(row_words):
-    """``ZeroPadWorkspace.nbytes`` (the LPS memory reserve's term) counts
+    """``PadWorkspace.nbytes`` (the decode pad memory reserve's term) counts
     exactly the device bytes ``allocate`` holds."""
     import dataclasses
     from types import SimpleNamespace
 
-    from vllm_miner.moe import pad_block as zero_pad
+    from vllm_miner.moe import pad_plane
 
     def tensors(value):
         if isinstance(value, torch.Tensor):
@@ -191,32 +191,32 @@ def test_workspace_nbytes_is_what_it_allocates(row_words):
     device = torch.device("cuda", torch.cuda.current_device())
     state = SimpleNamespace(weight=torch.empty(0, device=device), k=_K, experts=_EXPERTS)
     rows, t = 512, 256
-    ws = zero_pad.ZeroPadWorkspace.allocate(state, rows, t, row_words)
+    ws = pad_plane.PadWorkspace.allocate(state, rows, t, row_words)
     held = {x.untyped_storage().data_ptr(): x.untyped_storage().nbytes() for x in tensors(ws)}
-    nbytes = zero_pad.ZeroPadWorkspace.nbytes(rows, t, _K, _EXPERTS, device, row_words)
+    nbytes = pad_plane.PadWorkspace.nbytes(rows, t, _K, _EXPERTS, device, row_words)
     assert sum(held.values()) == nbytes
 
 
 @needs_cuda
 def test_nonces_are_distinct_per_step_slot_and_rank():
-    from vllm_miner.moe import pad_block as zero_pad
+    from vllm_miner.moe import pad_plane
 
-    stager = zero_pad.ZeroPadStager.__new__(zero_pad.ZeroPadStager)
+    stager = pad_plane.PadRecordStager.__new__(pad_plane.PadRecordStager)
     stager._rank = 3
-    first = {stager._nonce(i, 41) for i in range(zero_pad.MAX_SLOTS)}
-    second = {stager._nonce(i, 42) for i in range(zero_pad.MAX_SLOTS)}
+    first = {stager._nonce(i, 41) for i in range(pad_plane.MAX_SLOTS)}
+    second = {stager._nonce(i, 42) for i in range(pad_plane.MAX_SLOTS)}
     stager._rank = 4
-    third = {stager._nonce(i, 42) for i in range(zero_pad.MAX_SLOTS)}
-    assert len(first | second | third) == 3 * zero_pad.MAX_SLOTS
+    third = {stager._nonce(i, 42) for i in range(pad_plane.MAX_SLOTS)}
+    assert len(first | second | third) == 3 * pad_plane.MAX_SLOTS
 
 
 @needs_cuda
 def test_batched_nonce_stats_match_the_fma_chain():
     """The pair-unit table reproduces the per-byte fp64-exact FMA chain and
     the pairwise fp32 sum for every byte pair and for random nonces."""
-    from vllm_miner.moe import pad_block as zero_pad
+    from vllm_miner.moe import pad_plane
 
-    luts = zero_pad.NonceLuts(torch.device("cuda", torch.cuda.current_device()))
+    luts = pad_plane.NonceLuts(torch.device("cuda", torch.cuda.current_device()))
 
     def chain(nonce: bytes) -> tuple[np.float32, np.float32]:
         units = []
@@ -283,16 +283,18 @@ class _State:
 
 
 def _stager(monkeypatch, slots=6, t=256, k=2048):
-    monkeypatch.setattr(zero_pad.torch.cuda, "Event", _Event)
-    s = zero_pad.ZeroPadStager.__new__(zero_pad.ZeroPadStager)
+    monkeypatch.setattr(pad_plane.torch.cuda, "Event", _Event)
+    s = pad_plane.PadRecordStager.__new__(pad_plane.PadRecordStager)
     s.device, s.t, s.k = torch.device("cpu"), t, k
-    s.staging = torch.zeros(zero_pad.MAX_SLOTS, zero_pad._REC, dtype=torch.uint8)
-    s._host = [torch.zeros(zero_pad.MAX_SLOTS, zero_pad._REC, dtype=torch.uint8) for _ in range(2)]
+    s.staging = torch.zeros(pad_plane.MAX_SLOTS, pad_plane._REC, dtype=torch.uint8)
+    s._host = [
+        torch.zeros(pad_plane.MAX_SLOTS, pad_plane._REC, dtype=torch.uint8) for _ in range(2)
+    ]
     s._host_np = [h.numpy() for h in s._host]
     s._events, s._turn = [None, None], 0
     s._slots, s._states = {}, []
-    s._hasher, s._consts = zero_pad.PlaneHasher(t, k, _Luts()), {}
-    s._worker_hasher, s._worker_consts = zero_pad.PlaneHasher(t, k, _Luts()), {}
+    s._hasher, s._consts = pad_plane.PlaneHasher(t, k, _Luts()), {}
+    s._worker_hasher, s._worker_consts = pad_plane.PlaneHasher(t, k, _Luts()), {}
     s._rank, s._staged_step = 3, _MASK - 2  # crosses the 48-bit wrap
     s._ring, s._generation = collections.deque(), 0
     s._lock, s._worker, s._closed = threading.Condition(), None, False
@@ -383,28 +385,28 @@ def test_a_job_change_recommits_its_slots_and_drops_the_ring(monkeypatch):
 
 @pytest.mark.moe
 def test_only_replays_of_lps_layers_stage_target_and_mtp_drafter(monkeypatch):
-    """Only replays whose graph includes an LPS layer stage new pad records;
+    """Only replays whose graph includes an decode pad layer stage new pad records;
     drafter and prefill replays leave staged records unspent."""
     s = _stager(monkeypatch, slots=3)
-    monkeypatch.setattr(zero_pad, "_current_stagers", lambda _device: [s])
+    monkeypatch.setattr(pad_plane, "_current_stagers", lambda _device: [s])
     stages = []
     monkeypatch.setattr(s, "stage", lambda: stages.append(1))
     target, drafter, prefill = {0, 1, 2}, {99, 100}, {7, 8}
 
     for step in range(1, 3):  # decode steps: the target replay, then 5 draft passes
-        assert zero_pad.stage_replay(layers=target)
+        assert pad_plane.stage_replay(layers=target)
         for _ in range(5):
-            assert not zero_pad.stage_replay(layers=drafter)
+            assert not pad_plane.stage_replay(layers=drafter)
         assert len(stages) == step
-    assert not zero_pad.stage_replay(layers=prefill)
-    assert not zero_pad.stage_replay(layers=drafter)
+    assert not pad_plane.stage_replay(layers=prefill)
+    assert not pad_plane.stage_replay(layers=drafter)
     assert len(stages) == 2
-    assert zero_pad.stage_replay(layers=target | drafter)
+    assert pad_plane.stage_replay(layers=target | drafter)
     assert len(stages) == 3
 
 
 def _failing_stager(records):
-    stager = zero_pad.ZeroPadStager.__new__(zero_pad.ZeroPadStager)
+    stager = pad_plane.PadRecordStager.__new__(pad_plane.PadRecordStager)
     stager.device, stager.t, stager.k = "cpu", 256, 512
     stager._lock = threading.Condition()
     stager._worker = None
@@ -425,7 +427,7 @@ def test_zero_pad_worker_restarts_after_a_failure():
         calls.append(step)
         if len(calls) == 1:
             raise RuntimeError("record commit failed")
-        return [bytes(zero_pad._REC)] * len(ctxs)
+        return [bytes(pad_plane._REC)] * len(ctxs)
 
     stager = _failing_stager(records)
     stager.prefetch()
@@ -434,6 +436,6 @@ def test_zero_pad_worker_restarts_after_a_failure():
     assert not first.is_alive() and stager._worker is None
     stager.prefetch()
     with stager._lock:
-        assert stager._lock.wait_for(lambda: len(stager._ring) >= zero_pad.RING, 10.0)
+        assert stager._lock.wait_for(lambda: len(stager._ring) >= pad_plane.RING, 10.0)
     stager.close()
     assert len(calls) > 1

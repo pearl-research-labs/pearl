@@ -156,13 +156,13 @@ def test_runtime_startup_rollback_keeps_initial_weights_unquantized(
 
 
 def test_layer_state_creation_failure_stays_unquantized(mined_settings, async_manager, monkeypatch):
-    from vllm_miner.plugin import quant_method as pearl_config
+    from vllm_miner.plugin import quant_method
 
-    layer = _linear("model.layers.4.mlp.up_proj", pearl_config.PearlConfig())
+    layer = _linear("model.layers.4.mlp.up_proj", quant_method.PearlConfig())
     layer.weight.data.normal_()
     reference = layer.weight.data.clone()
     monkeypatch.setattr(
-        pearl_config,
+        quant_method,
         "create_layer_state",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("injected")),
     )

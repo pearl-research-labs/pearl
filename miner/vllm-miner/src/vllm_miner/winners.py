@@ -106,10 +106,10 @@ class WinnerCheckCallback:
         try:
             # A key-less take can meet a captured MoE record: pass the
             # freeze slot so one its epilogue has not inspected stays put.
-            from .mining import credit as graph_replay
+            from .mining import graphs
 
             hit = self.signal.take_owned_hit(
-                moe_slot=graph_replay.moe_freeze_slot(self.signal.device),
+                moe_slot=graphs.moe_freeze_slot(self.signal.device),
             )
             if hit is None:
                 return
@@ -215,7 +215,7 @@ class WinnerCheckCallback:
         safety net: planes that do not reproduce the hit's ``commitment_hash_A``
         never open a proof.
         """
-        from .moe.pad_block import ZERO_PAD_LEAF, stages_layer
+        from .moe.pad_plane import PAD_LEAF, stages_layer
 
         frozen = hit.moe_launch
         if frozen is None:
@@ -225,13 +225,13 @@ class WinnerCheckCallback:
             return None
         planes = (frozen.tokens, frozen.m_indptr, frozen.codes, frozen.scales)
         commitments = frozen.commitments
-        # A layer that stages LPS pad planes may also replay ordinary
+        # A layer that stages decode pad planes may also replay ordinary
         # captured launches (committed at activation_commit_leaf); the
         # frozen record does not say which, so its key picks the leaf.
         m, k = frozen.codes.shape
         leaves: tuple[int, ...] = (activation_commit_leaf(m, k, state.weight.device),)
         if stages_layer(state):
-            leaves += (ZERO_PAD_LEAF,)
+            leaves += (PAD_LEAF,)
         for leaf in leaves:
             config, comm_a, key = _a_side_chain(ctx, planes[2], planes[3], commitments, leaf=leaf)
             if key == hit.commitment_hash_A:

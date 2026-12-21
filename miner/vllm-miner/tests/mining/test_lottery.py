@@ -265,7 +265,7 @@ def test_commitment_binds_n_and_k(device):
     4x128 back-compat commitment), and both n and k are bound into the
     committed ``pA``/``pB`` (hence the noise seeds) -- a caller that
     omits/mismatches n publishes a commitment that matches no launch
-    (``job_prep.prepare_layer`` target-only fast-path regression guard)."""
+    (``prepare.prepare_layer`` target-only fast-path regression guard)."""
     for k in (1024, 22016, 16384):  # 16384 is o_proj's k
         with_n = mining_configuration(k, 6144, device=device)
         without_n = mining_configuration(k, device=device)

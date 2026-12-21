@@ -338,12 +338,12 @@ def test_layer_commits_the_device_of_its_weight(monkeypatch):
 
 @pytest.mark.parametrize("name", ["NVIDIA H100 80GB HBM3", "NVIDIA H200", "NVIDIA H200 NVL"])
 def test_hopper_device_names_load_the_h100_records(monkeypatch, name):
-    from vllm_miner import layer_state as tuning
+    from vllm_miner import layer_state
 
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda _index=None: name)
-    tuning._device_config_name.cache_clear()
+    layer_state._device_config_name.cache_clear()
     try:
-        stem = tuning.device_config_name(torch.device("cuda", 0))
+        stem = layer_state.device_config_name(torch.device("cuda", 0))
     finally:
-        tuning._device_config_name.cache_clear()
-    assert tuning._load_autotune_config(stem).get("mixed_gemm")
+        layer_state._device_config_name.cache_clear()
+    assert layer_state._load_autotune_config(stem).get("mixed_gemm")

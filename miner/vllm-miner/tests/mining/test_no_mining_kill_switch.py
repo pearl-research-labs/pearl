@@ -1,11 +1,11 @@
 """``MINER_NO_MINING`` must stop mining work, not just the launches that credit
 hashes.
 
-Startup preparation skips every layer (``job_prep.prepare_mining``) --
+Startup preparation skips every layer (``prepare.prepare_mining``) --
 otherwise an operator who disabled mining still pays the GPU B-preparation
 chain and the kernel warmup launches per layer, none of which credit
 anything. Serving mines only inside captured CUDA graphs, whose capture
-window the switch never opens (``graph_replay.enabled``); an eager forward
+window the switch never opens (``graphs.enabled``); an eager forward
 never mines. Layers stay FP10-encoded and serve on the FP8 fallback either
 way: encoding happens at load, before any of this.
 
@@ -25,16 +25,15 @@ from miner_base.protocol import Device
 from miner_base.settings import MinerSettings
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob
-from vllm_miner import settings as settings_module
-from vllm_miner.b_side import prepare as job_prep
+from vllm_miner import settings
+from vllm_miner.b_side import prepare
 from vllm_miner.layer_state import (
     LayerState,
     lookup_state,
     register_state,
     unregister_state,
 )
-from vllm_miner.mining import credit as graph_replay
-from vllm_miner.mining import linear_op, pipeline
+from vllm_miner.mining import graphs, linear_op, pipeline
 from vllm_miner.settings import RuntimeSettings
 
 _N, _K = 128, 1024
@@ -44,7 +43,7 @@ _HEADER = bytes(range(80))
 @pytest.fixture(autouse=True)
 def pinned_settings(monkeypatch):
     """Pin the GPU runtime settings this suite reasons about."""
-    monkeypatch.setattr(settings_module, "_settings", RuntimeSettings())
+    monkeypatch.setattr(settings, "_settings", RuntimeSettings())
 
 
 @pytest.fixture
@@ -148,9 +147,9 @@ def test_eager_forward_serves_unmined(layer, monkeypatch):
         return None  # no bucket: the caller falls back without touching the GPU
 
     monkeypatch.setattr(pipeline, "pick_bucket", reach_detector)
-    monkeypatch.setattr(settings_module, "_miner_settings", MinerSettings(no_mining=False))
+    monkeypatch.setattr(settings, "_miner_settings", MinerSettings(no_mining=False))
     layer.job_ctx = SimpleNamespace(job=object())
-    m_tokens = graph_replay.mined_buckets("dense")[0]
+    m_tokens = graphs.mined_buckets("dense")[0]
     x2d = torch.zeros(m_tokens, _K, dtype=torch.bfloat16)
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -158,7 +157,7 @@ def test_eager_forward_serves_unmined(layer, monkeypatch):
     assert reached == [], "an eager forward entered the mining pipeline"
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    monkeypatch.setattr(graph_replay, "in_capture_window", lambda: True)
+    monkeypatch.setattr(graphs, "in_capture_window", lambda: True)
     assert linear_op._try_mine(layer, x2d, None) is None  # no bucket: unmined path
     assert reached == [m_tokens], "the captured guard chain blocked for some other reason"
 
@@ -272,7 +271,7 @@ def test_pipeline_warmup_reports_completion_or_stops(
             gcs.close_mining_admission()
 
     monkeypatch.setattr(gcs, "_admission_closed", False)
-    monkeypatch.setattr(graph_replay, "layer_buckets", lambda _state: (256, 512))
+    monkeypatch.setattr(graphs, "layer_buckets", lambda _state: (256, 512))
     monkeypatch.setattr(pipeline, "activation_commit_leaf", lambda *_args: None)
     monkeypatch.setattr(pipeline, "_ready_variants", set())
     monkeypatch.setattr(pipeline, "_failed_variants", set())
@@ -318,17 +317,17 @@ def test_no_mining_stops_b_preparation_and_warmup(layer, monkeypatch):
         warmed.append(state.layer_name)
         return True
 
-    monkeypatch.setattr(job_prep, "prepare_layer", fake_prepare)
+    monkeypatch.setattr(prepare, "prepare_layer", fake_prepare)
     monkeypatch.setattr(pipeline, "warmup_layer_variants", fake_warmup)
 
-    monkeypatch.setattr(settings_module, "_miner_settings", MinerSettings(no_mining=True))
-    assert job_prep.prepare_mining(job) is False
+    monkeypatch.setattr(settings, "_miner_settings", MinerSettings(no_mining=True))
+    assert prepare.prepare_mining(job) is False
 
     assert prepared == [], "MINER_NO_MINING did not stop B preparation"
     assert warmed == [], "MINER_NO_MINING did not stop kernel warmup"
 
-    monkeypatch.setattr(settings_module, "_miner_settings", MinerSettings(no_mining=False))
-    assert job_prep.prepare_mining(job) is True
+    monkeypatch.setattr(settings, "_miner_settings", MinerSettings(no_mining=False))
+    assert prepare.prepare_mining(job) is True
 
     assert prepared == [layer], "preparation was blocked for some reason other than the switch"
     assert warmed == [layer.layer_name]

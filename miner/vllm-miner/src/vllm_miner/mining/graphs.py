@@ -3,7 +3,7 @@
 Captured launches append ``(layer_id, credit)`` to a manifest that the replay
 hooks credit under the live job; captured MoE launches credit through device
 tile counters and freeze hits into the device's ``MoeFreezeSlot`` instead.
-The per-step completion (``pipeline.graph_replay_step_completion``) drains both.
+The per-step completion (``pipeline.replay_step_completion``) drains both.
 """
 
 import contextlib
@@ -28,7 +28,7 @@ type Manifest = tuple[tuple[int, int], ...]
 
 # The padded row counts a captured launch (mined or B' served) records at.
 BUCKETS = (64, 128, 256, 384, 512, 768, 1024, 2048, 3072, 4096, 6144, 8192, 16384, 32768)
-# The decode MoE LPS launches of FULL graphs.
+# The decode MoE decode pad launches of FULL graphs.
 MOE_MIN_TOKENS = 64
 MOE_MAX_BUCKET = 512
 # MoE launches over their gathered real rows (prefill).
@@ -62,7 +62,7 @@ _pending_mined_replays = 0
 _submission_lock = threading.RLock()
 _capture_end_hooks: list[Callable[[], None]] = []
 # Dense and gathered-prefill launch buckets actually captured by the latest
-# successful memory profile. The FULL sample can miss the LPS decode graphs.
+# successful memory profile. The FULL sample can miss the decode pad decode graphs.
 _profiled_launches: frozenset[tuple[int, int]] = frozenset()
 
 # Saturating bound on deferred replay credit. Credit accumulates between steps
@@ -133,7 +133,7 @@ def is_mtp_layer(layer_name: str) -> bool:
 
 def capture_bounds(kind: LaunchKind, layer_name: str = "") -> tuple[int, int]:
     """``(min_tokens, max_bucket)`` a capture of a ``kind`` launch of
-    ``layer_name`` mines within. An MTP draft layer's decode LPS launch has
+    ``layer_name`` mines within. An MTP draft layer's decode pad launch has
     its own floor, above the decode ceiling: the drafter never mines at
     decode, only through its gathered prefill rows."""
     if kind == "dense":
@@ -155,7 +155,7 @@ def layer_buckets(state: "LayerState") -> tuple[int, ...]:
     """The captured buckets ``state``'s mined launches run at: a dense layer's, or
     the gathered-row (prefill) launch of an MoE gate/up served from B' (its
     down state linked); none without mining in CUDA graphs. A down state mines
-    no launch of its own; the decode LPS launches are warmed by ``lps``."""
+    no launch of its own; the decode pad launches are warmed by ``decode_pad``."""
     if not enabled():
         return ()
     if not state.experts:
@@ -197,8 +197,8 @@ def capture_window() -> Iterator[None]:
 
 
 def _join_pad_stream() -> None:
-    """Join the deferred LPS epilogues a capture left on the pad stream, so no
-    capture ends with that stream unjoined (``lps.join_pad_stream``)."""
+    """Join the deferred decode pad epilogues a capture left on the pad stream, so no
+    capture ends with that stream unjoined (``decode_pad.join_pad_stream``)."""
     from ..moe.decode_pad import join_pad_stream
 
     join_pad_stream(torch.device("cuda", torch.cuda.current_device()))
@@ -380,7 +380,7 @@ def take_mined_replays() -> int:
 
 def captured_max_bucket() -> int:
     """The largest graph bucket a captured MoE launch records at: the decode
-    LPS launch's or the gathered-row launch's ceiling."""
+    decode pad launch's or the gathered-row launch's ceiling."""
     ceiling = max(MOE_MAX_BUCKET, MOE_ROWS_MAX_BUCKET)
     return max(bucket for bucket in BUCKETS if bucket <= ceiling)
 
@@ -388,7 +388,7 @@ def captured_max_bucket() -> int:
 def moe_slot_capacity(states) -> tuple[int, int, int, int] | None:
     """``MoeFreezeSlot`` capacities covering every captured launch of these MoE
     states: ``(max_rows, max_k, max_cum_m, max_experts)``, or None without
-    any. An LPS launch freezes its ``PAD_ROWS``-row pad plane over every
+    any. An decode pad launch freezes its ``PAD_ROWS``-row pad plane over every
     local expert; a gathered-row launch its ``m_bucket`` rows over
     ``m_bucket * top_k`` routes."""
     from ..moe.decode_pad import PAD_ROWS

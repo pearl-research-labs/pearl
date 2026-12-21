@@ -1,5 +1,5 @@
 """MoE prefill mining at the GLM-5.3 EP8 shape (32 local of 256 experts, top-8, ``H = 6144``,
-``I = 2048``) on one B200: a graph of at least ``graph_replay.MOE_ROWS_MIN_TOKENS`` gathered
+``I = 2048``) on one B200: a graph of at least ``graphs.MOE_ROWS_MIN_TOKENS`` gathered
 rows (FULL, or the PIECEWISE breakable graphs vLLM's V2 runner replays prefill steps in)
 records the grouped gate/up launch over those real rows, from the planes each rank quantized
 (``PearlFp8MoEMethod._mine_prefill_rows``); the down projection serves from B2'."""
@@ -34,19 +34,17 @@ def prefill_layer():
     """A fused-SwiGLU layer's gate/up and B2' states serving from B' and mining in
     CUDA graphs capped at 8192 rows per launch (each test warms and primes it as at load); a released
     ``PearlFp8MoEMethod`` over them; and the opened checkpoint-order weights."""
-    from vllm_miner import settings as settings_module
-    from vllm_miner.mining import credit as graph_replay
-    from vllm_miner.moe import decode_pad as lps
-    from vllm_miner.moe import decode_pad_down as w2_lps
-    from vllm_miner.moe import pad_block as zero_pad
+    from vllm_miner import settings
+    from vllm_miner.mining import graphs
+    from vllm_miner.moe import decode_pad, decode_pad_down, pad_plane
     from vllm_miner.settings import RuntimeSettings
 
-    _drop_moe_slots(graph_replay)
+    _drop_moe_slots(graphs)
     patch = pytest.MonkeyPatch()
-    patch.setattr(settings_module, "_settings", RuntimeSettings())
-    patch.setattr(graph_replay, "MOE_ROWS_MAX_BUCKET", _ROWS)
-    patch.setattr(graph_replay, "miner_settings", lambda: SimpleNamespace(no_mining=False))
-    patch.setattr(graph_replay, "_captures_graphs", True)
+    patch.setattr(settings, "_settings", RuntimeSettings())
+    patch.setattr(graphs, "MOE_ROWS_MAX_BUCKET", _ROWS)
+    patch.setattr(graphs, "miner_settings", lambda: SimpleNamespace(no_mining=False))
+    patch.setattr(graphs, "_captures_graphs", True)
     up, down = make_moe_layer(
         MOE_PREFIX,
         seed=11,
@@ -58,7 +56,7 @@ def prefill_layer():
         swiglu=True,
         global_experts=_G,
     )
-    assert graph_replay.layer_buckets(up) == (_ROWS,)
+    assert graphs.layer_buckets(up) == (_ROWS,)
     local_ids = torch.cat((torch.arange(_E), torch.full((_G - _E + 1,), _E))).to(
         device="cuda", dtype=torch.int32
     )
@@ -66,22 +64,22 @@ def prefill_layer():
     w13, w2 = open_moe_weights(up, down, swiglu=True)
     yield SimpleNamespace(up=up, down=down, method=method, local_ids=local_ids, w13=w13, w2=w2)
     drop_moe_layer(up, down)
-    lps.reset()
-    w2_lps.reset()
-    zero_pad.reset()
-    _drop_moe_slots(graph_replay)
+    decode_pad.reset()
+    decode_pad_down.reset()
+    pad_plane.reset()
+    _drop_moe_slots(graphs)
     patch.undo()
 
 
-def _drop_moe_slots(graph_replay) -> None:
+def _drop_moe_slots(graphs) -> None:
     """Drop the device's MoE freeze slot and tile counters an earlier test sized: the slot is
     sized once, for the captured buckets of the settings it was primed under."""
-    graph_replay.reset()
-    graph_replay._moe_slots.clear()
-    graph_replay._moe_tile_rows.clear()
-    graph_replay._moe_tile_rows_order.clear()
-    graph_replay._moe_tile_rows_views.clear()
-    graph_replay._moe_tile_rows_backing = None
+    graphs.reset()
+    graphs._moe_slots.clear()
+    graphs._moe_tile_rows.clear()
+    graphs._moe_tile_rows_order.clear()
+    graphs._moe_tile_rows_views.clear()
+    graphs._moe_tile_rows_backing = None
 
 
 @pytest.fixture(autouse=True)
@@ -92,10 +90,9 @@ def _graph_mode(monkeypatch, prefill_layer):
     unpublishes the contexts after each test.
     """
     from vllm_miner.b_side.prepare import prepare_layer
-    from vllm_miner.mining import credit as graph_replay
-    from vllm_miner.mining import pipeline
+    from vllm_miner.mining import graphs, pipeline
 
-    monkeypatch.setattr(graph_replay, "_captures_graphs", True)
+    monkeypatch.setattr(graphs, "_captures_graphs", True)
     for state in (prefill_layer.up, prefill_layer.down):
         if state.job_ctx is None:
             assert prepare_layer(state, mining_job()) is not None
@@ -103,7 +100,7 @@ def _graph_mode(monkeypatch, prefill_layer):
     assert pipeline.warmup_layer_variants(prefill_layer.up)
     device = prefill_layer.up.weight.device
     pipeline.hit_signal_for(device)
-    graph_replay.prime_moe_launches(device)
+    graphs.prime_moe_launches(device)
 
 
 def _inputs(tokens: int, seed: int, active: int = _E):
@@ -147,13 +144,13 @@ def _capture(fn, full: bool):
     """``fn`` captured in a fresh pool inside the miner's window: a plain FULL graph, or the
     way vLLM's V2 runner captures prefill steps -- a breakable PIECEWISE graph with eager
     breaks around it. Returns ``(graph, result, GiB the capture took)``."""
-    from vllm_miner.mining import credit as graph_replay
+    from vllm_miner.mining import graphs
 
     torch.cuda.synchronize()
     before = torch.cuda.mem_get_info()[0]
     if full:
         graph = torch.cuda.CUDAGraph()
-        with graph_replay.capture_window(), torch.cuda.graph(graph):
+        with graphs.capture_window(), torch.cuda.graph(graph):
             result = fn()
     else:
         from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
@@ -162,8 +159,8 @@ def _capture(fn, full: bool):
         stream.wait_stream(torch.cuda.current_stream())
         with (
             torch.cuda.stream(stream),
-            graph_replay.capture_window(),
-            graph_replay.full_graph_capture(False),
+            graphs.capture_window(),
+            graphs.full_graph_capture(False),
             BreakableCUDAGraphCapture(pool=torch.cuda.graph_pool_handle()) as graph,
         ):
             graph.add_eager(lambda: None)
@@ -199,14 +196,14 @@ def test_prefill_graph_mines_gathered_rows_and_matches_the_unmined_serve(prefill
     grouped gate/up mines and credits the real rows' whole lottery tiles on every replay,
     the down projection serves from B2'; replays are bit-identical, and the output is as
     accurate as the unmined B' serve the same rows take unmined."""
-    from vllm_miner.mining import credit as graph_replay
+    from vllm_miner.mining import graphs
 
     layer = prefill_layer
     x, ids, weights = _inputs(_ROWS, seed=_ROWS)
-    start = graph_replay.begin_capture_manifest()
+    start = graphs.begin_capture_manifest()
     graph, out, _ = _capture(lambda: _mined_forward(layer, x, ids, weights, _ROWS), full)
-    assert graph_replay.capture_manifest_since(start) == ((layer.up.layer_id, 0),)
-    counter = graph_replay.moe_tile_rows_counter(layer.up.layer_id)
+    assert graphs.capture_manifest_since(start) == ((layer.up.layer_id, 0),)
+    counter = graphs.moe_tile_rows_counter(layer.up.layer_id)
     rows, outs = _replay(graph, counter, out)
     want = _credited_rows(layer, layer.local_ids[ids.long()])
     assert rows == [want, want] and want > 0, (rows, want)
@@ -220,7 +217,7 @@ def test_short_planes_pad_to_the_planes_of_zero_rows_and_credit_the_real_rows(pr
     """A rank's planes shorter than the bucket are padded with the planes ``pre_quant`` writes
     for zero rows, and the launch over them credits only the real rows' tiles."""
     from pearl_gemm import pre_quant, pre_quant_output_shapes
-    from vllm_miner.mining import credit as graph_replay
+    from vllm_miner.mining import graphs
     from vllm_miner.mining.linear_op import prepare_moe_planes
     from vllm_miner.mining.pipeline import (
         MoeCapture,
@@ -243,7 +240,7 @@ def test_short_planes_pad_to_the_planes_of_zero_rows_and_credit_the_real_rows(pr
         return out
 
     graph, out, _ = _capture(launch, full=False)
-    rows, _ = _replay(graph, graph_replay.moe_tile_rows_counter(layer.up.layer_id), out[0], 1)
+    rows, _ = _replay(graph, graphs.moe_tile_rows_counter(layer.up.layer_id), out[0], 1)
     assert rows[0] == _credited_rows(layer, local)
 
     def planes_of(a: torch.Tensor) -> PlanesInput:
@@ -267,25 +264,25 @@ def test_large_prefill_mines_in_launches_of_the_cap_and_shares_their_scratch(pre
     """32768 gathered rows with the per-launch cap at 8192: four launches, each crediting its
     rows, whose scratch the graph pool reuses -- the capture takes about what one 8192-row
     launch does, not four times it."""
-    from vllm_miner.mining import credit as graph_replay
+    from vllm_miner.mining import graphs
 
     layer = prefill_layer
-    sizes, graphs = {}, {}
+    sizes, captured = {}, {}
     for tokens in (_ROWS, 4 * _ROWS):
         x, ids, weights = _inputs(tokens, seed=tokens)
-        start = graph_replay.begin_capture_manifest()
+        start = graphs.begin_capture_manifest()
         graph, out, gib = _capture(
             lambda x=x, ids=ids, weights=weights: _mined_forward(layer, x, ids, weights, _ROWS),
             full=False,
         )
-        launches = graph_replay.capture_manifest_since(start)
+        launches = graphs.capture_manifest_since(start)
         assert launches == ((layer.up.layer_id, 0),) * (tokens // _ROWS), launches
         sizes[tokens] = gib
-        graphs[tokens] = (graph, out, x, ids, weights)
+        captured[tokens] = (graph, out, x, ids, weights)
     assert sizes[4 * _ROWS] < sizes[_ROWS] + 1.0, sizes
 
-    graph, out, x, ids, weights = graphs[4 * _ROWS]
-    counter = graph_replay.moe_tile_rows_counter(layer.up.layer_id)
+    graph, out, x, ids, weights = captured[4 * _ROWS]
+    counter = graphs.moe_tile_rows_counter(layer.up.layer_id)
     rows, outs = _replay(graph, counter, out)
     local = layer.local_ids[ids.long()]
     want = sum(_credited_rows(layer, local[s : s + _ROWS]) for s in range(0, 4 * _ROWS, _ROWS))
@@ -297,15 +294,15 @@ def test_large_prefill_mines_in_launches_of_the_cap_and_shares_their_scratch(pre
 def test_a_span_under_the_floor_serves_unmined(prefill_layer):
     """8192 + 512 gathered rows: the first launch mines, the 512-row remainder is under the
     floor and serves from B' within the same output."""
-    from vllm_miner.mining import credit as graph_replay
+    from vllm_miner.mining import graphs
 
     layer = prefill_layer
     tokens = _ROWS + 512
     x, ids, weights = _inputs(tokens, seed=5)
-    start = graph_replay.begin_capture_manifest()
+    start = graphs.begin_capture_manifest()
     graph, out, _ = _capture(lambda: _mined_forward(layer, x, ids, weights, _ROWS), full=False)
-    assert graph_replay.capture_manifest_since(start) == ((layer.up.layer_id, 0),)
-    counter = graph_replay.moe_tile_rows_counter(layer.up.layer_id)
+    assert graphs.capture_manifest_since(start) == ((layer.up.layer_id, 0),)
+    counter = graphs.moe_tile_rows_counter(layer.up.layer_id)
     rows, outs = _replay(graph, counter, out)
     assert rows[0] == _credited_rows(layer, layer.local_ids[ids[:_ROWS].long()])
     _assert_like_unmined(layer, x, ids, weights, outs[0], "mined prefill + unmined tail")
