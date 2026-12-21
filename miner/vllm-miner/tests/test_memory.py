@@ -11,7 +11,13 @@ def test_peak_reservation_is_zero_without_cuda_graphs(monkeypatch):
     from vllm_miner import graph_replay
 
     state = SimpleNamespace(
-        mineable=True, n=16, k=8, experts=0, top_k=0, weight=SimpleNamespace(device="cuda:0")
+        mineable=True,
+        has_host_planes=False,
+        n=16,
+        k=8,
+        experts=0,
+        top_k=0,
+        weight=SimpleNamespace(device="cuda:0"),
     )
     monkeypatch.setattr(graph_replay, "_captures_graphs", False)
     monkeypatch.setattr(memory, "all_states", lambda: [state])
@@ -40,7 +46,7 @@ def test_peak_reservation_is_zero_when_mining_is_disabled(monkeypatch):
     monkeypatch.setattr(
         memory,
         "all_states",
-        lambda: [SimpleNamespace(mineable=True)],
+        lambda: [SimpleNamespace(mineable=True, has_host_planes=False)],
     )
 
     assert memory.estimate_peak_mining_bytes() == 0
@@ -53,7 +59,13 @@ def test_graph_replay_reserves_one_launch_at_the_dense_capture_cap(monkeypatch):
     from vllm_miner import graph_replay
 
     state = SimpleNamespace(
-        mineable=True, n=16, k=8, experts=0, top_k=0, weight=SimpleNamespace(device="cuda:0")
+        mineable=True,
+        has_host_planes=False,
+        n=16,
+        k=8,
+        experts=0,
+        top_k=0,
+        weight=SimpleNamespace(device="cuda:0"),
     )
     launches = []
     monkeypatch.setattr(graph_replay, "enabled", lambda: True)
@@ -68,12 +80,20 @@ def test_graph_replay_reserves_one_launch_at_the_dense_capture_cap(monkeypatch):
     assert memory.estimate_peak_mining_bytes() == 4 + 2 * signal_payload + 4096 + 1
     assert launches == [2048, 3072, 4096]
 
+    # A layer CPU B serves (host planes kept) adds the device staging of one result slot.
+    from vllm_miner.cpu_b import slot_bytes
+
+    without = memory.estimate_peak_mining_bytes()
+    state.has_host_planes = True
+    assert memory.estimate_peak_mining_bytes() == without + slot_bytes(state.n, state.k)
+
 
 def _lps_state(name, n, k, layer_id):
     import torch
 
     return SimpleNamespace(
         mineable=True,
+        has_host_planes=False,
         layer_name=name,
         layer_id=layer_id,
         n=n,
@@ -135,6 +155,7 @@ def _graph_state(name: str, experts: int, layer_id: int):
         layer_id=layer_id,
         layer_name=name,
         mineable=True,
+        has_host_planes=False,
         experts=experts,
         top_k=8 if experts else 0,
         n=32 * 4096 if experts else 6144,

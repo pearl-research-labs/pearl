@@ -416,7 +416,7 @@ def startup(monkeypatch):
         monkeypatch.setattr(
             runtime,
             "miner_settings",
-            lambda: SimpleNamespace(pin_mining_job=pin, no_mining=no_mining),
+            lambda: SimpleNamespace(pin_mining_job=pin, cpu_b_only=False, no_mining=no_mining),
         )
 
     return runtime, settings, states, finished
@@ -534,7 +534,7 @@ def test_pinned_mined_profile_warms_and_votes_before_the_capture_gate(startup, m
     monkeypatch.setattr(graph_replay, "enabled", lambda: True)
     monkeypatch.setattr(graph_replay, "profiling_capture", profiling_capture)
     monkeypatch.setattr(job_prep, "current_job", object)
-    monkeypatch.setattr(job_prep, "prepare_mining", lambda _: record("mining warmup"))
+    monkeypatch.setattr(job_prep, "prepare_mining", lambda _, **__: record("mining warmup"))
     monkeypatch.setattr(pipeline, "warm_unmined_gemm", lambda _: record("fallback warmup"))
     monkeypatch.setattr(pipeline, "reserve_hit_signals", lambda: record("hit prime"))
     monkeypatch.setattr(graph_replay, "prime_moe_launches", lambda _: record("MoE prime"))

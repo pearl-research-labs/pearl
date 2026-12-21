@@ -140,12 +140,15 @@ def _raw_peak_mining_bytes() -> int:
         ),
         default=0,
     )
-    from .lps import lps_reserve_bytes
-
     # Every captured mining launch lives in the framework's graph pool and
     # replays one at a time.
+    from .cpu_b import staging_bytes
+    from .lps import lps_reserve_bytes
+
     return (
-        signal_bytes
+        # CPU B uploads each prepared B into one device staging off the serving stream.
+        staging_bytes(states)
+        + signal_bytes
         + owned_hit_bytes
         + max_launch
         + moe_tail

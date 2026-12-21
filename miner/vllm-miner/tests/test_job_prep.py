@@ -419,6 +419,24 @@ def test_startup_preparation_readies_every_layer(layer, preps, monkeypatch):
     assert layer.job_ctx is not None and layer.job_ctx.job is job
 
 
+def test_keep_published_is_ready_on_the_b_a_layer_already_holds(layer, preps, monkeypatch):
+    """The memory profile of MINER_CPU_B_ONLY: the live job changed after load, and the
+    launches to profile are those of the B each layer published then."""
+    monkeypatch.setattr("vllm_miner.pipeline.warmup_layer_variants", lambda state: True)
+    at_load = _job()
+    assert prepare_mining(at_load) is True
+    published, prepared = layer.job_ctx, len(preps)
+
+    assert prepare_mining(_job(parent=b"\x07" * 32), keep_published=True) is True
+    assert layer.job_ctx is published and len(preps) == prepared
+
+    # A layer that published nothing still prepares for the live job.
+    layer.job_ctx = None
+    live = _job()
+    assert prepare_mining(live, keep_published=True) is True
+    assert layer.job_ctx.job is live
+
+
 def test_startup_preparation_without_a_job_warms_but_is_not_ready(layer, preps, monkeypatch):
     warmed: list[LayerState] = []
     monkeypatch.setattr(
@@ -604,3 +622,55 @@ def test_teardown_joins_the_retain_pool(monkeypatch):
     assert job_prep._retain_pool is None
     assert released.is_set()
     job_prep.shutdown_retain_pool()
+
+
+def test_cpu_b_only_layer_stops_hits_while_its_next_b_is_late(layer, preps, device):
+    """MINER_CPU_B_ONLY: when the B ancestor expires before CPU B delivers, the layer
+    publishes nothing and its graph-visible threshold is zeroed until the next B."""
+    assert job_prep.current_context(layer, _job()) is not None
+    assert bytes(layer.buffers.threshold_dev.cpu().tolist()) != bytes(32)
+    from vllm_miner.state import evict_resident_planes
+
+    evict_resident_planes(layer)
+    assert not layer.planes_resident and layer.has_host_planes
+    expired = _job(header=_OTHER_HEADER, parent=b"\x09" * len(_PARENT))
+    assert not expired.keeps_ancestor(_PARENT)
+    assert job_prep.current_context(layer, expired) is None
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    assert bytes(layer.buffers.threshold_dev.cpu().tolist()) == bytes(32)
+
+
+def test_cpu_b_only_threshold_follows_the_ancestor_through_a_reorg(layer, preps, device):
+    """The threshold is zero exactly while the published B's ancestor is expired: it comes
+    back with the ancestor (also on the exact job published before) and goes again when
+    the ancestor expires a second time."""
+    from vllm_miner.state import evict_resident_planes
+
+    def threshold() -> bytes:
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return bytes(layer.buffers.threshold_dev.cpu().tolist())
+
+    published = _job()
+    assert job_prep.current_context(layer, published) is not None
+    live = threshold()
+    assert live != bytes(32)
+    evict_resident_planes(layer)
+    expired = _job(header=_OTHER_HEADER, parent=b"\x09" * len(_PARENT))
+    valid = _job(header=_OTHER_HEADER)
+
+    assert job_prep.current_context(layer, expired) is None
+    assert threshold() == bytes(32)
+    # Back to the exact job the context was published for.
+    assert job_prep.current_context(layer, published) is not None
+    assert threshold() == live
+    assert job_prep.current_context(layer, expired) is None
+    assert threshold() == bytes(32)
+    # Back to another job that keeps the ancestor.
+    ctx = job_prep.current_context(layer, valid)
+    assert ctx is not None and ctx.job == valid
+    assert threshold() == live
+    assert job_prep.current_context(layer, expired) is None
+    assert threshold() == bytes(32)
+    assert len(preps) == 1

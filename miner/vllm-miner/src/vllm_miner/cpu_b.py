@@ -7,11 +7,12 @@ import mmap
 import multiprocessing
 import os
 import queue
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,6 +33,8 @@ if TYPE_CHECKING:
 
 _LOGGER = get_logger(__name__)
 _POLL_S = 0.01
+# How often a worker waiting for the staging checks that its holder still mines.
+_DISABLED_POLL_S = 0.1
 _CLOSE_TIMEOUT_S = 10.0
 _HELPER_ENV = {"THP_MEM_ALLOC_ENABLE": "1"}
 _NVIDIA_GPUS = Path("/proc/driver/nvidia/gpus")
@@ -84,23 +87,54 @@ def _map_memfd(fd: int, nbytes: int, dtype: torch.dtype, shape: tuple[int, ...])
     return torch.frombuffer(mapping, dtype=torch.uint8, count=nbytes).view(dtype).view(shape)
 
 
-def shared_empty(shape: tuple[int, ...] | torch.Size, dtype: torch.dtype) -> torch.Tensor:
+def _unlinked_file(directory: str, nbytes: int) -> int | None:
+    """An unnamed file of ``nbytes`` in ``directory`` with its blocks reserved (it is gone
+    when its last descriptor and mapping close), or None when the directory cannot hold it."""
+    fd = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        try:
+            fd = os.open(directory, os.O_TMPFILE | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        except OSError:  # a filesystem without O_TMPFILE
+            fd, path = tempfile.mkstemp(prefix="pearl-host-planes-", dir=directory)
+            os.unlink(path)
+        os.posix_fallocate(fd, 0, nbytes)
+    except OSError as exc:
+        if fd is not None:
+            os.close(fd)
+        _LOGGER.warning(
+            f"host planes cannot be kept in {directory} ({exc}); keeping them in memory"
+        )
+        return None
+    return fd
+
+
+def shared_empty(
+    shape: tuple[int, ...] | torch.Size, dtype: torch.dtype, *, directory: str | None = None
+) -> torch.Tensor:
+    """A host tensor another process can map (:func:`shared_handle`, :func:`attach`).
+
+    It is anonymous memory unless ``directory`` is given; then it maps an unnamed file
+    there, so its pages are file-backed: the kernel writes them out and may drop them under
+    memory pressure, and a later read faults them back from the disk."""
     shape = tuple(int(dim) for dim in shape)
     nbytes = torch.empty(0, dtype=dtype).element_size()
     for dim in shape:
         nbytes *= dim
     if nbytes <= 0:
         raise ValueError(f"a shared host tensor needs a nonempty shape, got {shape}")
-    fd = _memfd_create("pearl-host-tensor")
+    fd = _unlinked_file(directory, nbytes) if directory else None
+    if fd is None:
+        fd = _memfd_create("pearl-host-tensor")
+        os.ftruncate(fd, nbytes)
     region = _Region(fd, nbytes)
-    os.ftruncate(fd, nbytes)
     tensor = _map_memfd(fd, nbytes, dtype, shape)
     setattr(tensor, _SHARED_ATTR, region)
     return tensor
 
 
-def shared_copy(source: torch.Tensor) -> torch.Tensor:
-    tensor = shared_empty(source.shape, source.dtype)
+def shared_copy(source: torch.Tensor, *, directory: str | None = None) -> torch.Tensor:
+    tensor = shared_empty(source.shape, source.dtype, directory=directory)
     tensor.copy_(source)
     return tensor
 
@@ -354,6 +388,7 @@ class ProcessPreparer:
         if any(codes is None for codes, _ in self._planes):
             raise ValueError("the preparation process serves layers that keep host planes")
         size = max((slot_bytes(*codes.shape) for codes, _ in self._planes), default=0)
+        self.slot_bytes = size
         self._slots = [_pinned_shared(size) for _ in range(slots)]
         self._pinned = list(self._slots)
         context = mp.get_context("spawn")
@@ -390,6 +425,10 @@ class ProcessPreparer:
     @property
     def slots(self) -> int:
         return len(self._slots)
+
+    def slot(self, index: int) -> torch.Tensor:
+        """The pinned host slot ``index``: a result's packed tensors (:func:`_slot_views`)."""
+        return self._slots[index]
 
     def prepare(
         self, layer: int, job: MiningJob, device: Device, slot: int, cancelled: Callable[[], bool]
@@ -451,14 +490,24 @@ class ProcessPreparer:
             _unpin(self._pinned.pop())
 
 
+def staging_bytes(states: "Sequence[LayerState]") -> int:
+    """Device bytes of the upload staging a :class:`CpuBService` over ``states`` holds: one
+    result slot, the size of the largest served layer's. Zero when none keeps host planes."""
+    served = [state for state in states if state.mineable and state.has_host_planes]
+    return max((slot_bytes(state.n, state.k) for state in served), default=0)
+
+
 @dataclass
 class CpuPrepared:
+    """A prepared B taken for publication. Its tensors lie in the service's device staging:
+    publishing them is device-to-device copies on the caller's stream."""
+
     prepared: "CpuBContext"
     _service: "CpuBService"
-    _slot: int
 
     def uploaded(self, event: torch.cuda.Event) -> None:
-        self._service._release(self._slot, event)
+        """The copies out of the staging are enqueued; ``event`` follows the last one."""
+        self._service._release(event)
 
 
 def b_key_depth(ancestor: bytes, job: MiningJob) -> int | None:
@@ -467,7 +516,15 @@ def b_key_depth(ancestor: bytes, job: MiningJob) -> int | None:
 
 
 class CpuBService:
-    """Prepares each layer's next B side off-GPU ahead of ancestor expiration."""
+    """Prepares each layer's next B side off-GPU ahead of ancestor expiration.
+
+    A result reaches the device off the serving path: the worker thread uploads its pinned
+    host slot into one device staging on a stream of its own, and only then offers it
+    (:meth:`take`). Publication on the serving stream is therefore device-to-device copies
+    (a fraction of a millisecond for a stacked MoE B) instead of the host upload (tens of
+    milliseconds) ahead of a serving step. The staging holds one result, so layers are
+    offered one at a time; the helper prepares the next one meanwhile.
+    """
 
     def __init__(
         self,
@@ -486,14 +543,30 @@ class CpuBService:
         self._index = {id(state): layer for layer, state in enumerate(self._states)}
         self._manager = manager
         self._replace_lead = replace_lead
-        self._preparer = ProcessPreparer(self._states, threads=threads, cpus=cpus)
+        # One host slot: the worker returns it (upload finished) before the next prepare.
+        self._preparer = ProcessPreparer(self._states, threads=threads, cpus=cpus, slots=1)
+        self._device = self._states[0].weight.device
+        # Allocated before the worker starts: a device that cannot hold it leaves B on
+        # inline GPU preparation (start_cpu_b_service's caller), not a half-started service.
+        try:
+            self._staging = torch.empty(
+                self._preparer.slot_bytes, dtype=torch.uint8, device=self._device
+            )
+            self._stream = torch.cuda.Stream(self._device)
+        except BaseException:
+            self._preparer.close()
+            raise
         self._cond = threading.Condition()
         self._job: MiningJob | None = None
         self._next_layer = 0
-        self._ready: dict[int, tuple[CpuBContext, int]] = {}
+        # The layer whose result the staging holds or is being uploaded into, until its
+        # publication's copies are enqueued (``_release``) or it is dropped.
+        self._staged: int | None = None
+        self._ready: dict[int, CpuBContext] = {}
         self._free = list(range(self._preparer.slots))
-        self._pending: dict[int, torch.cuda.Event] = {}
-        self._taken: set[int] = set()
+        # Follows the last copy out of the staging: waited for before its next upload.
+        self._pending: torch.cuda.Event | None = None
+        self._taken = False
         self._pass_started = 0.0
         self._pass_prepared = 0
         self._pass_taken = 0
@@ -510,12 +583,12 @@ class CpuBService:
         self._worker.join(_CLOSE_TIMEOUT_S)
         with self._cond:
             drained = self._cond.wait_for(lambda: not self._taken, _CLOSE_TIMEOUT_S)
-            pending = list(self._pending.values())
-        for event in pending:
-            event.synchronize()
+            pending = self._pending
+        if pending is not None:
+            pending.synchronize()
         if not drained:
-            _LOGGER.warning("CPU B: an upload is still outstanding; its result slots stay pinned")
-        self._preparer.close(unregister=drained)
+            _LOGGER.warning("CPU B: a publication is still outstanding; its staging is kept")
+        self._preparer.close(unregister=not self._worker.is_alive())
 
     def any_waiting(self) -> bool:
         with self._cond:
@@ -533,37 +606,36 @@ class CpuBService:
         if layer is None:
             return None
         with self._cond:
-            entry = self._ready.get(layer)
-            if entry is None:
+            prepared = self._ready.pop(layer, None)
+            if prepared is None:
                 return None
-            prepared, slot = entry
             depth = b_key_depth(prepared.b_proof.ancestor_header, job)
             current_depth = None if current is None else b_key_depth(current, job)
-            del self._ready[layer]
             if depth is None or (current_depth is not None and current_depth <= depth):
-                self._free.append(slot)
+                self._staged = None
                 self._cond.notify_all()
                 return None
-            self._taken.add(slot)
+            self._taken = True
             self._pass_taken += 1
             if self._pass_taken == self._pass_prepared and self._next_layer >= len(self._states):
                 _LOGGER.info(
                     f"CPU B: {self._pass_taken} layer(s) mine on B prepared for the job's parent, "
                     f"{time.monotonic() - self._pass_started:.2f}s after the job change"
                 )
-        return CpuPrepared(prepared, self, slot)
+        return CpuPrepared(prepared, self)
 
     def discard(self) -> None:
         with self._cond:
-            self._free.extend(slot for _, slot in self._ready.values())
-            self._ready.clear()
+            if self._ready:
+                self._ready.clear()
+                self._staged = None
             self._cond.notify_all()
 
-    def _release(self, slot: int, event: torch.cuda.Event) -> None:
+    def _release(self, event: torch.cuda.Event) -> None:
         with self._cond:
-            self._taken.discard(slot)
-            self._pending[slot] = event
-            self._free.append(slot)
+            self._taken = False
+            self._pending = event
+            self._staged = None
             self._cond.notify_all()
 
     def _job_changed(self) -> None:
@@ -583,23 +655,59 @@ class CpuBService:
             self._pass_taken = 0
             for layer in [
                 layer
-                for layer, (prepared, _) in self._ready.items()
+                for layer, prepared in self._ready.items()
                 if b_key_depth(prepared.b_proof.ancestor_header, job) is None
             ]:
-                self._free.append(self._ready.pop(layer)[1])
+                del self._ready[layer]
+                self._staged = None
             self._cond.notify_all()
 
     def _needs(self, layer: int, job: MiningJob) -> bool:
-        entry = self._ready.get(layer)
-        if entry is not None and b_key_depth(entry[0].b_proof.ancestor_header, job) == 0:
+        prepared = self._ready.get(layer)
+        if prepared is not None and b_key_depth(prepared.b_proof.ancestor_header, job) == 0:
             return False
         state = self._states[layer]
+        if not state.mineable:
+            return False
         with state.lock:
             ctx = state.job_ctx
         if ctx is None:
             return True
         depth = b_key_depth(ctx.b_proof.ancestor_header, job)
         return depth is None or (depth > 0 and STATE_WINDOW_DEPTH - depth <= self._replace_lead)
+
+    def _stage(
+        self, prepared: "CpuBContext", slot: int, job: MiningJob, pending: torch.cuda.Event | None
+    ) -> "CpuBContext | None":
+        """Upload ``prepared``'s host slot into the staging, on this thread's own stream,
+        and return it over the staged tensors; None when the service closed or ``job`` was
+        superseded first. On return every byte is on the device and nothing still reads
+        the host slot.
+
+        The upload holds a mining producer slot: a CUDA graph capture forbids CUDA calls
+        from every thread, so it closes admission and waits for the producers to leave.
+        """
+        from .capture import gpu_mining_producer
+
+        n, k = prepared.b_prime.shape
+        nbytes = slot_bytes(n, k)
+        while True:
+            with gpu_mining_producer() as admitted:
+                if admitted:
+                    if pending is not None:
+                        pending.synchronize()
+                    torch.cuda.set_device(self._device)
+                    try:
+                        with torch.cuda.stream(self._stream):
+                            self._staging[:nbytes].copy_(
+                                self._preparer.slot(slot)[:nbytes], non_blocking=True
+                            )
+                    finally:
+                        self._stream.synchronize()
+                    return replace(prepared, **_slot_views(self._staging, n, k))
+            with self._cond:
+                if self._cond.wait_for(lambda: self._closed or self._superseded(job), _POLL_S):
+                    return None
 
     def _run(self) -> None:
         while True:
@@ -624,25 +732,27 @@ class CpuBService:
                     self._cond.notify_all()
                     continue
                 slot = self._free.pop()
-                pending = self._pending.pop(slot, None)
-            if pending is not None:
-                pending.synchronize()
             state = self._states[layer]
+            prepared = staged = None
+            reserved = False
             try:
                 prepared = self._preparer.prepare(
                     layer, job, state.committed_device, slot, partial(self._superseded, job)
                 )
+                if prepared is not None:
+                    reserved, pending = self._reserve_staging(layer, job)
+                    if reserved:
+                        staged = self._stage(prepared, slot, job, pending)
             except Exception as exc:
                 _LOGGER.error(f"{state.layer_name}: CPU B preparation failed: {exc!r}")
-                prepared = None
             with self._cond:
-                if prepared is None or self._superseded(job):
-                    self._free.append(slot)
+                # The upload finished (or never started): nothing reads the host slot.
+                self._free.append(slot)
+                if staged is None or self._superseded(job) or not state.mineable:
+                    if reserved:
+                        self._staged = None
                 else:
-                    previous = self._ready.pop(layer, None)
-                    if previous is not None:
-                        self._free.append(previous[1])
-                    self._ready[layer] = (prepared, slot)
+                    self._ready[layer] = staged
                     self._pass_prepared += 1
                     if self._next_layer >= len(self._states):
                         _LOGGER.info(
@@ -650,7 +760,39 @@ class CpuBService:
                             f"parent in {time.monotonic() - self._pass_started:.2f}s"
                         )
                 self._cond.notify_all()
-            del prepared
+            del prepared, staged
+
+    def _reserve_staging(self, layer: int, job: MiningJob) -> tuple[bool, torch.cuda.Event | None]:
+        """Wait until the staging is free (its last result published or dropped) and claim
+        it for ``layer``: whether it was claimed (not when the service closed or ``job`` was
+        superseded meanwhile), and the event following the last copies out of it, which the
+        upload waits for."""
+        with self._cond:
+            while not self._cond.wait_for(
+                lambda: self._closed or self._superseded(job) or self._staged is None,
+                _DISABLED_POLL_S,
+            ):
+                self._drop_disabled()
+            if self._closed or self._superseded(job) or not self._states[layer].mineable:
+                return False, None
+            self._staged = layer
+            pending, self._pending = self._pending, None
+        return True, pending
+
+    def _drop_disabled(self) -> None:
+        """Free the staging when the layer it is offered to stopped mining (a failed forward
+        or completion disables a layer at any time): the serving paths skip that layer, so
+        nobody would take its result and every later layer would wait behind it. Caller
+        holds ``_cond``."""
+        layer = self._staged
+        if layer is None or layer not in self._ready or self._states[layer].mineable:
+            return
+        del self._ready[layer]
+        self._staged = None
+        _LOGGER.warning(
+            f"{self._states[layer].layer_name}: mining is disabled; dropped its prepared B"
+        )
+        self._cond.notify_all()
 
     def _superseded(self, job: MiningJob) -> bool:
         latest = self._job
