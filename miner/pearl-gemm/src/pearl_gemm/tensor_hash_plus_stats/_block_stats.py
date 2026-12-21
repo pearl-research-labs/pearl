@@ -47,8 +47,7 @@ by Merkle leaf size (``chunk_size``):
 Both shapes produce the balanced in-order tree over the block's 64 group
 terms, so the partials are bit-identical across leaves and load paths; the
 fp32 cross-group sum order is the only ulp-level freedom, absorbed by the
-protocol's ``_round_l2_to_grid`` exactly as for the previous accumulation
-orders.
+protocol's ``_round_l2_to_grid``.
 """
 
 import cutlass
