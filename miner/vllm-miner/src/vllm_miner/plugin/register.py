@@ -18,7 +18,6 @@ def _init_runtime_if_cuda(wrapper: object) -> None:
     device_config = getattr(vllm_config, "device_config", None)
     if getattr(device_config, "device_type", None) != "cuda":
         return
-    # Imported here: only a CUDA worker loads the mining runtime.
     from .runtime import (
         disable_mining_after_runtime_failure,
         ensure_pearl_runtime_initialized,
@@ -40,7 +39,7 @@ def _init_runtime_if_cuda(wrapper: object) -> None:
 
 
 def install_pearl_worker_runtime_hook() -> None:
-    """Wrap ``WorkerWrapperBase.init_device`` to boot the mining runtime after device binding."""
+    """Boot the mining runtime after ``WorkerWrapperBase.init_device`` binds the device."""
     try:
         from vllm.v1.worker.worker_base import WorkerWrapperBase
     except ImportError:
@@ -49,16 +48,13 @@ def install_pearl_worker_runtime_hook() -> None:
         )
         return
 
-    def make_wrapper(original: object) -> object:
-        def init_device_then_pearl_runtime(self: object, *args: object, **kwargs: object) -> object:
-            result = original(self, *args, **kwargs)
-            _init_runtime_if_cuda(self)
-            return result
-
-        return init_device_then_pearl_runtime
+    def init_device(original: Callable, self: object, *args: object, **kwargs: object) -> object:
+        result = original(self, *args, **kwargs)
+        _init_runtime_if_cuda(self)
+        return result
 
     with _install_lock:
-        wrap_callable_once(WorkerWrapperBase, "init_device", make_wrapper)
+        wrap_callable_once(WorkerWrapperBase, "init_device", init_device)
 
 
 def install_strict_cadence_scheduler() -> None:
@@ -69,33 +65,29 @@ def install_strict_cadence_scheduler() -> None:
     """
     from vllm.config import SchedulerConfig
 
-    def make_wrapper(original: Callable) -> Callable:
-        def get_scheduler_cls(self: SchedulerConfig) -> type:
-            if self.scheduler_cls is not None:
-                _LOGGER.info(
-                    f"Scheduler: --scheduler-cls {self.scheduler_cls} (user-given); "
-                    "Pearl strict prefill cadence is off"
-                )
-                return original(self)
-            if not self.async_scheduling:
-                # The serving setup is async; there is no sync-scheduler variant.
-                _LOGGER.warning(
-                    "Scheduler: vLLM chose synchronous scheduling; "
-                    "Pearl strict prefill cadence is off"
-                )
-                return original(self)
-            from .scheduler import StrictCadenceAsyncScheduler
-
+    def get_scheduler_cls(original: Callable, self: SchedulerConfig) -> type:
+        if self.scheduler_cls is not None:
             _LOGGER.info(
-                "Scheduler: Pearl StrictCadenceAsyncScheduler "
-                f"(prefill_schedule_interval={self.prefill_schedule_interval})"
+                f"Scheduler: --scheduler-cls {self.scheduler_cls} (user-given); "
+                "Pearl strict prefill cadence is off"
             )
-            return StrictCadenceAsyncScheduler
+            return original(self)
+        if not self.async_scheduling:
+            # The serving setup is async; there is no sync-scheduler variant.
+            _LOGGER.warning(
+                "Scheduler: vLLM chose synchronous scheduling; Pearl strict prefill cadence is off"
+            )
+            return original(self)
+        from .scheduler import StrictCadenceAsyncScheduler
 
-        return get_scheduler_cls
+        _LOGGER.info(
+            "Scheduler: Pearl StrictCadenceAsyncScheduler "
+            f"(prefill_schedule_interval={self.prefill_schedule_interval})"
+        )
+        return StrictCadenceAsyncScheduler
 
     with _install_lock:
-        wrap_callable_once(SchedulerConfig, "get_scheduler_cls", make_wrapper)
+        wrap_callable_once(SchedulerConfig, "get_scheduler_cls", get_scheduler_cls)
 
 
 def register_pearl_miner_layer() -> None:

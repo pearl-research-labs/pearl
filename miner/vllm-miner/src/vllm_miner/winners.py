@@ -28,11 +28,8 @@ _hit_path_failures_lock = threading.Lock()
 
 
 def record_hit_path_failure(stage: str, exc: BaseException) -> None:
-    """Count a hit-path failure whose hit is dropped.
-
-    The first failure of each (stage, exception type) is logged with its
-    traceback; repeats log one line with the running count.
-    """
+    """Count a hit-path failure (its hit is dropped); only the first of each (stage,
+    exception type) logs its traceback."""
     name = type(exc).__name__
     with _hit_path_failures_lock:
         _hit_path_failures[(stage, name)] += 1
@@ -44,10 +41,7 @@ def record_hit_path_failure(stage: str, exc: BaseException) -> None:
 def _matching_context(
     hit: "Hit", state: LayerState, manager: AsyncLoopManager
 ) -> JobContext | None:
-    """The live context a persistent record names, if any. A dense record must
-    carry its payload (the tile's committed A rows); an MoE record is
-    payload-less by design and opens the launch's frozen planes
-    (:meth:`WinnerCheckCallback._moe_planes`)."""
+    """The live context a record names, if it still matches the job, geometry and B seed."""
     with state.lock:
         ctx = state.job_ctx
     if ctx is None:
@@ -90,13 +84,9 @@ def _matching_context(
 
 @dataclass
 class WinnerCheckCallback:
-    """Consume at most one record after a step's mined graph replays complete.
-
-    A captured graph's launches have no per-launch key on the host: the check
-    takes any self-contained record, committed at the launch's
-    :func:`activation_commit_leaf`, and the payload-less MoE records, read with
-    the device's MoE freeze slot (their epilogue froze the launch's routing and
-    planes)."""
+    """Consume at most one record after a step's mined graph replays complete: a dense
+    record carries its payload; an MoE record is read with the device's freeze slot, where
+    its epilogue froze the launch's routing and planes."""
 
     signal: "HitSignal"
     leases: LeasePool
@@ -204,15 +194,9 @@ class WinnerCheckCallback:
             )
 
     def _moe_planes(self, hit: "Hit", state: LayerState, ctx: JobContext):
-        """``((tokens, m_indptr, codes, scales), config, comm_a, jackpot_key)``
-        of the MoE launch that produced ``hit``, or None (dropped).
-
-        A graph-replayed launch's routing and planes were frozen into the
-        device's slot by its epilogue and read with the record
-        (``Hit.moe_launch``). The CPU re-derives the jackpot key from them as a
-        safety net: planes that do not reproduce the hit's ``commitment_hash_A``
-        never open a proof.
-        """
+        """``((tokens, m_indptr, codes, scales), config, comm_a, jackpot_key)`` of the MoE
+        launch frozen with ``hit``, or None (dropped): planes that do not reproduce the
+        hit's ``commitment_hash_A`` never open a proof."""
         frozen = hit.moe_launch
         if frozen is None:
             _LOGGER.warning(
@@ -245,10 +229,8 @@ def _a_side_chain(
     leaf: int,
     m: int | None = None,
 ):
-    """``(config, comm_a, jackpot_key)`` of a launch's committed planes: its
-    mining configuration at ``leaf`` (the committed A-tree leaf),
-    the A commitment and the jackpot key the GPU finalize derived from it.
-    ``m``: the launch's rows (default: the planes')."""
+    """``(config, comm_a, jackpot_key)`` of a launch's committed planes at A-tree ``leaf``;
+    ``m`` is the launch's rows (default: the planes')."""
     config = replace(ctx.config, a_chunk_size=leaf)
     comm_a = commit_planes([codes_cpu, scales_cpu], ctx.key_a, config.a_hash_id)
     rows = codes_cpu.shape[0] if m is None else m

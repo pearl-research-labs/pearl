@@ -1,10 +1,8 @@
-"""The process's mining runtime (the AsyncLoopManager) and the vLLM worker hooks around it:
-startup and teardown, memory profiling, graph capture, warm-up, shutdown, and sleep / wake.
+"""The process's mining runtime (the AsyncLoopManager) and the vLLM worker hooks around it.
 
-Imported only once a CUDA worker has bound its device (see :mod:`.register`).
-:mod:`..mining.pipeline`, :mod:`..b_side.prepare` and :mod:`..mining.graph_hooks` import
-:func:`try_get_async_manager` from here, so this module imports them (and the MoE modules
-that import them) inside its functions.
+Imported only once a CUDA worker has bound its device (see :mod:`.register`). The mining
+and B-side modules import :func:`try_get_async_manager` from here, so this module imports
+them inside its functions.
 """
 
 import contextlib
@@ -106,8 +104,7 @@ def wait_for_gpu_runtime_quiesced(timeout: float) -> tuple[bool, str | None]:
 
 
 def _reset_loaded_launch_caches() -> None:
-    """Drop the workspaces, warm-up records and staging threads of whichever MoE launch
-    modules this process loaded."""
+    """Reset whichever MoE launch modules this process loaded."""
     for name in ("decode_pad", "ep_dispatch"):
         module = sys.modules.get(f"vllm_miner.moe.{name}")
         if module is not None:
@@ -115,7 +112,6 @@ def _reset_loaded_launch_caches() -> None:
 
 
 def delete_state() -> None:
-    """Tear down the process-global GPU runtime in dependency order."""
     global _async_manager, _runtime_poisoned
     with _lifecycle_lock:
         from ..b_side.prepare import shutdown_retain_pool, unpublish_contexts
@@ -178,9 +174,8 @@ def rollback_pearl_runtime_startup() -> bool:
 
 
 def all_ranks_agree(flag: bool, group: object = None) -> bool:
-    """Whether ``flag`` holds on every rank of vLLM's process ``group`` (the world group by
-    default): one MIN all-reduce on its CPU process group, never on the device (a vote may
-    run inside a capture)."""
+    """Whether ``flag`` holds on every rank of vLLM's ``group`` (default: the world group).
+    Votes on the CPU process group, never the device: a vote may run inside a capture."""
     if not torch.distributed.is_initialized():
         return flag
     if group is None:
@@ -195,9 +190,7 @@ def all_ranks_agree(flag: bool, group: object = None) -> bool:
 
 
 def _mining_recordable() -> bool:
-    """Whether every mineable layer can record its mining kernels in a capture: mining in
-    CUDA graphs is on, each layer's B is published (``MINER_PIN_MINING_JOB`` publishes at
-    load) and every capture variant is compiled. Otherwise layers record the unmined path."""
+    """Whether every mineable layer has its B published and every capture variant compiled."""
     if not graphs.enabled():
         return False
     from ..mining.pipeline import variant_ready
@@ -221,8 +214,8 @@ def _mining_recordable() -> bool:
 
 
 def _prepare_pinned_profile() -> bool:
-    """Warm genuine mined launches while the outer capture gate is still open, so the
-    profiling capture can record them; whether every rank did."""
+    """Warm mined launches before the capture gate closes, so the profiling capture records
+    them; whether every rank did."""
     from vllm import envs
 
     if not load_time_cpu_b(miner_settings()) or not envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
@@ -258,19 +251,15 @@ def _prepare_pinned_profile() -> bool:
 
 
 def _finish_pinned_startup() -> None:
-    """MINER_PIN_MINING_JOB or MINER_CPU_B_ONLY: every mineable layer published its B at
-    load and its GPU planes were evicted, so vLLM sizes the KV cache from the planes-free
-    footprint once the load-time CPU B buffers are freed."""
+    """With B published at load, free the load-time CPU B buffers before vLLM sizes the KV
+    cache, and warm the dense B' fallbacks: vLLM can run a profiling capture before
+    compile_or_warm_up_model, and evicted dense weights serve only from B'."""
     if not load_time_cpu_b(miner_settings()):
         return
     from ..mining.pipeline import warm_unmined_gemm
 
     finish_load_time_preparation()
     states = all_states()
-    # Pinned publication skips normal load-time warmup. vLLM can enter a
-    # profiling capture before compile_or_warm_up_model, when the evicted
-    # dense weights can only serve from B'. Warm those kernels on this side
-    # of the outer memory-profile capture gate, after freeing CPU B scratch.
     dense_fallbacks = [
         state
         for state in states
@@ -299,8 +288,6 @@ def _prepare_mining() -> bool:
     from ..b_side.prepare import current_job, prepare_mining
 
     if not graphs.enabled() and not miner_settings().no_mining:
-        # Mining runs only inside captured CUDA graphs: eager serving (--enforce-eager or
-        # cudagraph_mode NONE) skips B preparation and kernel warmup and serves unmined.
         if any(state.mineable for state in all_states()):
             _LOGGER.warning(
                 "Mining disabled: this worker captures no CUDA graphs (--enforce-eager or "
@@ -326,92 +313,72 @@ def _prepare_mining() -> bool:
     return ready
 
 
-# --- Worker hooks -------------------------------------------------------------------------------
+def _capture_model(original: Callable, self: object, *args: object, **kwargs: object) -> object:
+    # vLLM's profile_cudagraph_memory runs a throwaway capture_model(profile_only=True).
+    profile_only = bool(kwargs.get("profile_only"))
+    entry_point = "capture_model[profiling]" if profile_only else "capture_model"
+    mined = not profile_only and graphs.enabled()
+    # Captured launches record the layer's live B: publish it and compile every variant.
+    if mined:
+        from ..mining.pipeline import reserve_hit_signals
 
-
-def _make_capture_model_wrapper(original: Callable) -> Callable:
-    def capture_model_no_mining(self: object, *args: object, **kwargs: object) -> object:
-        # vLLM's profile_cudagraph_memory runs a throwaway
-        # capture_model(profile_only=True) inside the memory-profile wrapper.
-        profile_only = bool(kwargs.get("profile_only"))
-        entry_point = "capture_model[profiling]" if profile_only else "capture_model"
-        mined = not profile_only and graphs.enabled()
-        # During capture, each mining launch records the layer's live B.
-        # Publish B and compile every captured variant before the first capture.
-        if mined:
-            from ..mining.pipeline import reserve_hit_signals
-
-            _prepare_mining()
-            reserve_hit_signals()
-        # The profiling capture records the mined path where every layer could already
-        # record it, so vLLM's graph-pool measurement holds the mined launches.
-        window = (
-            graphs.capture_window()
-            if mined
-            else graphs.profiling_capture()
-            if profile_only and _profile_mining_ready.get()
-            else contextlib.nullcontext()
-        )
-        with mining_suspended_for_capture(entry_point), window:
-            return original(self, *args, **kwargs)
-
-    return capture_model_no_mining
-
-
-def _make_profile_wrapper(entry_point: str) -> Callable[[Callable], Callable]:
-    """A profiling entry point runs under the capture gate; a failed graph-memory profile
-    leaves no stale graph-pool measurement."""
-
-    def make_wrapper(original: Callable) -> Callable:
-        def profile_no_mining(self: object, *args: object, **kwargs: object) -> object:
-            with mining_suspended_for_capture(entry_point):
-                result = original(self, *args, **kwargs)
-            if entry_point == "profile_cudagraph_memory" and not result:
-                graphs.clear_profiled_launches()
-            return result
-
-        return profile_no_mining
-
-    return make_wrapper
-
-
-def _make_available_memory_wrapper(original: Callable) -> Callable:
-    """``determine_available_memory`` profiles under the capture gate and reserves the
-    bounded mining work out of the KV cache's share."""
-
-    def profile_no_mining(self: object, *args: object, **kwargs: object) -> object:
-        graphs.clear_profiled_launches()
-        _finish_pinned_startup()
-        token = _profile_mining_ready.set(_prepare_pinned_profile())
-        try:
-            with mining_suspended_for_capture("determine_available_memory"):
-                result = original(self, *args, **kwargs)
-                reserve = estimate_peak_mining_bytes()
-                if reserve:
-                    available = int(result)
-                    result = max(0, available - reserve)
-                    _LOGGER.info(
-                        f"Reserved {reserve / 1024**3:.2f} GiB for bounded "
-                        f"Pearl mining work; KV availability {available} -> {result} bytes"
-                    )
-                return result
-        finally:
-            _profile_mining_ready.reset(token)
-
-    return profile_no_mining
-
-
-def _make_worker_warmup_wrapper(original: Callable) -> Callable:
-    def warmup_then_prepare_mining(self: object, *args: object, **kwargs: object) -> object:
-        result = original(self, *args, **kwargs)
         _prepare_mining()
+        reserve_hit_signals()
+    # A profiling capture records the mined path when it is ready, so vLLM's
+    # graph-pool measurement holds the mined launches.
+    window = (
+        graphs.capture_window()
+        if mined
+        else graphs.profiling_capture()
+        if profile_only and _profile_mining_ready.get()
+        else contextlib.nullcontext()
+    )
+    with mining_suspended_for_capture(entry_point), window:
+        return original(self, *args, **kwargs)
+
+
+def _profile(entry_point: str) -> Callable:
+    def profile(original: Callable, self: object, *args: object, **kwargs: object) -> object:
+        with mining_suspended_for_capture(entry_point):
+            result = original(self, *args, **kwargs)
+        if entry_point == "profile_cudagraph_memory" and not result:
+            graphs.clear_profiled_launches()
         return result
 
-    return warmup_then_prepare_mining
+    return profile
 
 
-def _teardown_worker_mining() -> BaseException | None:
-    error: BaseException | None = None
+def _determine_available_memory(
+    original: Callable, self: object, *args: object, **kwargs: object
+) -> object:
+    """Profile under the capture gate and reserve the mining work out of the KV cache."""
+    graphs.clear_profiled_launches()
+    _finish_pinned_startup()
+    token = _profile_mining_ready.set(_prepare_pinned_profile())
+    try:
+        with mining_suspended_for_capture("determine_available_memory"):
+            result = original(self, *args, **kwargs)
+            reserve = estimate_peak_mining_bytes()
+            if reserve:
+                available = int(result)
+                result = max(0, available - reserve)
+                _LOGGER.info(
+                    f"Reserved {reserve / 1024**3:.2f} GiB for bounded "
+                    f"Pearl mining work; KV availability {available} -> {result} bytes"
+                )
+            return result
+    finally:
+        _profile_mining_ready.reset(token)
+
+
+def _warm_up_model(original: Callable, self: object, *args: object, **kwargs: object) -> object:
+    result = original(self, *args, **kwargs)
+    _prepare_mining()
+    return result
+
+
+def _shutdown(original: Callable, self: object, *args: object, **kwargs: object) -> object:
+    mining_error: BaseException | None = None
     for step, label in (
         (close_mining_admission, "mining-admission closure"),
         (delete_state, "process-local runtime teardown"),
@@ -420,96 +387,70 @@ def _teardown_worker_mining() -> BaseException | None:
         try:
             step()
         except BaseException as exc:
-            if error is None:
-                error = exc
+            if mining_error is None:
+                mining_error = exc
             else:
                 _LOGGER.opt(exception=exc).error(f"Pearl {label} also failed")
-    return error
+    if mining_error is not None:
+        _LOGGER.opt(exception=mining_error).error(
+            "Pearl worker teardown failed; continuing native vLLM shutdown"
+        )
+    result = original(self, *args, **kwargs)
+    if mining_error is not None:
+        raise mining_error
+    return result
 
 
-def _make_worker_shutdown_wrapper(original: Callable) -> Callable:
-    def shutdown_with_pearl(self: object, *args: object, **kwargs: object) -> object:
-        mining_error = _teardown_worker_mining()
-        if mining_error is not None:
-            _LOGGER.opt(exception=mining_error).error(
-                "Pearl worker teardown failed; continuing native vLLM shutdown"
-            )
-        result = original(self, *args, **kwargs)
-        if mining_error is not None:
-            raise mining_error
-        return result
-
-    return shutdown_with_pearl
+def _sleep(original: Callable, self: object, level: int = 1) -> object:
+    _SLEEP.before_sleep(level)
+    try:
+        return original(self, level=level)
+    except BaseException:
+        _SLEEP.fail("vLLM sleep failed")
+        raise
 
 
-def _make_worker_sleep_wrapper(original: Callable) -> Callable:
-    def sleep_with_pearl(self: object, level: int = 1) -> object:
-        _SLEEP.before_sleep(level)
-        try:
-            return original(self, level=level)
-        except BaseException:
-            _SLEEP.fail("vLLM sleep failed")
-            raise
-
-    return sleep_with_pearl
+def _wake_up(original: Callable, self: object, tags: list[str] | None = None) -> object:
+    try:
+        result = original(self, tags=tags)
+    except BaseException:
+        _SLEEP.fail("vLLM wake_up failed")
+        raise
+    _SLEEP.after_wake(tags)
+    return result
 
 
-def _make_worker_wake_wrapper(original: Callable) -> Callable:
-    def wake_with_pearl(self: object, tags: list[str] | None = None) -> object:
-        try:
-            result = original(self, tags=tags)
-        except BaseException:
-            _SLEEP.fail("vLLM wake_up failed")
-            raise
-        _SLEEP.after_wake(tags)
-        return result
-
-    return wake_with_pearl
-
-
-def _make_worker_reload_wrapper(original: Callable) -> Callable:
-    def reload_with_pearl(self: object, *args: object, **kwargs: object) -> object:
-        refuse_weight_rewrite("reload_weights")
-        return original(self, *args, **kwargs)
-
-    return reload_with_pearl
+def _reload_weights(original: Callable, self: object, *args: object, **kwargs: object) -> object:
+    refuse_weight_rewrite("reload_weights")
+    return original(self, *args, **kwargs)
 
 
 def _install_worker_hooks() -> None:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu_worker import Worker
 
-    wrap_callable_once(GPUModelRunner, "capture_model", _make_capture_model_wrapper)
+    wrap_callable_once(GPUModelRunner, "capture_model", _capture_model)
     for entry_point in ("profile_cudagraph_memory", "profile_run"):
-        wrap_callable_once(GPUModelRunner, entry_point, _make_profile_wrapper(entry_point))
-    wrap_callable_once(Worker, "determine_available_memory", _make_available_memory_wrapper)
-    wrap_callable_once(Worker, "compile_or_warm_up_model", _make_worker_warmup_wrapper)
-    wrap_callable_once(Worker, "shutdown", _make_worker_shutdown_wrapper)
-    wrap_callable_once(Worker, "sleep", _make_worker_sleep_wrapper)
-    wrap_callable_once(Worker, "wake_up", _make_worker_wake_wrapper)
-    wrap_callable_once(Worker, "reload_weights", _make_worker_reload_wrapper)
+        wrap_callable_once(GPUModelRunner, entry_point, _profile(entry_point))
+    wrap_callable_once(Worker, "determine_available_memory", _determine_available_memory)
+    wrap_callable_once(Worker, "compile_or_warm_up_model", _warm_up_model)
+    wrap_callable_once(Worker, "shutdown", _shutdown)
+    wrap_callable_once(Worker, "sleep", _sleep)
+    wrap_callable_once(Worker, "wake_up", _wake_up)
+    wrap_callable_once(Worker, "reload_weights", _reload_weights)
 
 
-# --- Sleep, wake-up and weight reload -----------------------------------------------------------
-#
-# Level-1 sleep offloads vLLM's weights pool to host memory and maps it back at the same
-# virtual addresses on wake-up. Every Pearl tensor a captured graph or a published job
-# context reads (encoded planes, steady B buffers, the FP8 fallback) was allocated while the
-# model loaded, so it comes back unchanged and the published contexts stay valid. That
-# matters under a pinned job, where B is prepared once at load and cannot be prepared again.
-# Pearl therefore only holds its producers across the interval and checks on wake-up that no
-# address moved.
-#
-# Level-2 sleep and ``reload_weights`` rewrite vLLM's weights, while registered Pearl layers
-# serve from the copies encoded at load. Both are refused while any Pearl state is
-# registered; the engine checks workers before pausing (:mod:`.engine_sleep`), so a refused
-# reload aborts no request.
+# Level-1 sleep offloads vLLM's weights pool and maps it back at the same virtual addresses
+# on wake-up. Every Pearl tensor a graph or a published job reads was allocated during model
+# load, so it comes back unchanged (a pinned job's B cannot be prepared again). Pearl only
+# holds its producers across the interval and checks on wake-up that no address moved.
+# Level-2 sleep and ``reload_weights`` rewrite the weights Pearl encoded at load, so both are
+# refused while any Pearl state is registered (the engine checks first, :mod:`.engine_sleep`).
 
 _SLEEP_TAGS = frozenset({"weights", "kv_cache"})
 
 
 def _state_pointers() -> dict[tuple[int, str], int]:
-    """Address of every CUDA tensor of every registered Pearl state and its buffers."""
     pointers: dict[tuple[int, str], int] = {}
     for state in all_states():
         owners = [(state, "")]
@@ -524,7 +465,6 @@ def _state_pointers() -> dict[tuple[int, str], int]:
 
 
 def refuse_weight_rewrite(operation: str) -> None:
-    """Reject a vLLM operation that rewrites the weights Pearl states were encoded from."""
     if all_states():
         raise RuntimeError(
             f"vLLM {operation} rewrites weights that Pearl mining states were encoded "
@@ -533,13 +473,8 @@ def refuse_weight_rewrite(operation: str) -> None:
 
 
 class PearlWorkerLifecycle:
-    """Hold mining producers across one vLLM sleep interval.
-
-    A failure inside the interval disables mining for the process (serving
-    continues natively) and keeps producers suspended, so no mining kernel ever
-    runs against storage vLLM may have changed. Wake-up itself still succeeds:
-    serving does not depend on Pearl's storage check.
-    """
+    """Hold mining producers across one vLLM sleep interval. A failure inside it disables
+    mining for the process and keeps producers suspended; wake-up itself still succeeds."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()

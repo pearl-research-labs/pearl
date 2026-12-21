@@ -2,6 +2,7 @@
 scheduler and cache boundary around checkpoint reloads and weight-rewrite refusals."""
 
 from concurrent.futures import Future
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -13,12 +14,8 @@ from vllm_miner.mining.gate import (
     open_mining_admission,
     resume_mining_producers,
 )
-from vllm_miner.plugin import runtime
-from vllm_miner.plugin.engine_sleep import (
-    _make_collective_rpc_wrapper,
-    _make_sleep_wrapper,
-    worker_refusal,
-)
+from vllm_miner.plugin import engine_sleep, runtime
+from vllm_miner.plugin.engine_sleep import collective_rpc, worker_refusal
 from vllm_miner.settings import miner_settings, set_miner_settings
 
 DEVICE = torch.device("cuda", 0)
@@ -224,7 +221,7 @@ def _fail(_self, method, *_args):
 
 def test_idle_standalone_reload_pauses_clears_cache_and_resumes():
     engine, events = _engine(paused=False)
-    wrapped = _make_collective_rpc_wrapper(_rpc(events))
+    wrapped = partial(collective_rpc, _rpc(events))
 
     assert wrapped(engine, "reload_weights", 9.0, (1,), {"x": 2}) == ["ok"]
     assert events == [
@@ -236,7 +233,7 @@ def test_idle_standalone_reload_pauses_clears_cache_and_resumes():
 
 def test_a_refused_reload_fails_before_any_request_is_aborted():
     engine, events = _engine(paused=False)
-    wrapped = _make_collective_rpc_wrapper(_rpc(events, refusals=(None, "Pearl refuses")))
+    wrapped = partial(collective_rpc, _rpc(events, refusals=(None, "Pearl refuses")))
 
     with pytest.raises(RuntimeError, match="Pearl refuses"):
         wrapped(engine, "reload_weights")
@@ -246,7 +243,7 @@ def test_a_refused_reload_fails_before_any_request_is_aborted():
 def test_active_reload_waits_asynchronously_for_engine_idle():
     pause_future = Future()
     engine, events = _engine(paused=False, pause_result=pause_future)
-    wrapped = _make_collective_rpc_wrapper(_rpc(events))
+    wrapped = partial(collective_rpc, _rpc(events))
 
     reload_result = wrapped(engine, "reload_weights")
     assert isinstance(reload_result, Future)
@@ -269,7 +266,7 @@ def test_reload_failure_leaves_scheduler_paused(deferred):
     """A deferred failure also stays latched on the engine."""
     pause_future = Future() if deferred else None
     engine, events = _engine(paused=False, pause_result=pause_future)
-    wrapped = _make_collective_rpc_wrapper(_fail)
+    wrapped = partial(collective_rpc, _fail)
 
     if deferred:
         reload_result = wrapped(engine, "reload_weights")
@@ -285,7 +282,7 @@ def test_reload_failure_leaves_scheduler_paused(deferred):
 
 def test_level_zero_pause_is_cleared_but_preserved_after_reload():
     engine, events = _engine(paused=True)
-    wrapped = _make_collective_rpc_wrapper(_rpc(events))
+    wrapped = partial(collective_rpc, _rpc(events))
 
     assert wrapped(engine, "reload_weights") == ["ok"]
     assert events == [
@@ -296,7 +293,7 @@ def test_level_zero_pause_is_cleared_but_preserved_after_reload():
 
 def test_deep_sleep_reload_preserves_external_scheduler_pause():
     engine, events = _engine(paused=True, sleeping=True)
-    wrapped = _make_collective_rpc_wrapper(_rpc(events))
+    wrapped = partial(collective_rpc, _rpc(events))
 
     assert wrapped(engine, "reload_weights") == ["ok"]
     assert events == [("rpc", "reload_weights", None, (), None)]
@@ -314,7 +311,7 @@ def test_a_level_two_sleep_is_refused_before_the_engine_pauses(refusal):
     def sleep(_self, level=1, *args, **kwargs):
         events.append(("sleep", level, args, kwargs))
 
-    wrapped = _make_sleep_wrapper(sleep)
+    wrapped = partial(engine_sleep.sleep, sleep)
     wrapped(Engine(), 1, mode="wait")
     assert events == [("sleep", 1, (), {"mode": "wait"})]
     events.clear()
@@ -330,7 +327,7 @@ def test_a_level_two_sleep_is_refused_before_the_engine_pauses(refusal):
 def test_a_failed_pause_releases_the_reload_latch():
     failed = Future()
     engine, events = _engine(paused=False, pause_result=failed)
-    wrapped = _make_collective_rpc_wrapper(_rpc(events, refusals=(None,)))
+    wrapped = partial(collective_rpc, _rpc(events, refusals=(None,)))
 
     pending = wrapped(engine, "reload_weights")
     failed.set_exception(RuntimeError("pause failed"))

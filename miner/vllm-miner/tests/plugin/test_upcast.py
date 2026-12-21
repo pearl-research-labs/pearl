@@ -39,10 +39,12 @@ _SHAPES = [
 ]
 
 
+# Real fp8/fp4 kernels can return a dtype wider than BF16; the result must still be BF16.
+@pytest.mark.parametrize("out_dtype", [None, torch.float32])
 @pytest.mark.parametrize(("n", "k"), _SHAPES)
-def test_reconstruct_bf16_recovers_weight(n, k):
+def test_reconstruct_bf16_recovers_weight(n, k, out_dtype):
     weight = torch.randn(n, k, dtype=torch.bfloat16)
-    source = _FakeLinearMethod(weight)
+    source = _FakeLinearMethod(weight, out_dtype=out_dtype)
 
     out = upcast.reconstruct_bf16(torch.nn.Identity(), source, n, k, torch.device("cpu"))
 
@@ -52,11 +54,11 @@ def test_reconstruct_bf16_recovers_weight(n, k):
     torch.testing.assert_close(out, weight)
 
 
+@pytest.mark.parametrize("exact", [False, True])
 @pytest.mark.parametrize(("n", "k"), _SHAPES)
-def test_reconstruct_bf16_spans_chunk_boundary(n, k):
-    # A chunk size that does not divide k exercises the trailing partial chunk
-    # on every shape in the grid. Passed explicitly rather than monkeypatched.
-    chunk = max(2, k // 3)
+def test_reconstruct_bf16_chunks_k(n, k, exact):
+    # A chunk that does not divide k ends in a partial chunk, never padded past k.
+    chunk = k if exact else max(2, k // 3)
     weight = torch.randn(n, k, dtype=torch.bfloat16)
     source = _FakeLinearMethod(weight)
 
@@ -65,25 +67,8 @@ def test_reconstruct_bf16_spans_chunk_boundary(n, k):
     )
 
     torch.testing.assert_close(out, weight)
-    # The final chunk is narrowed to the remainder, never padded past k.
-    expected_rows = [chunk] * (k // chunk)
-    if k % chunk:
-        expected_rows.append(k % chunk)
+    expected_rows = [chunk] * (k // chunk) + ([k % chunk] if k % chunk else [])
     assert source.seen_shapes == [(rows, k) for rows in expected_rows]
-
-
-@pytest.mark.parametrize(("n", "k"), _SHAPES)
-def test_reconstruct_bf16_with_exact_chunk_multiple(n, k):
-    # k-aligned chunk size: no trailing partial chunk.
-    weight = torch.randn(n, k, dtype=torch.bfloat16)
-    source = _FakeLinearMethod(weight)
-
-    out = upcast.reconstruct_bf16(
-        torch.nn.Identity(), source, n, k, torch.device("cpu"), chunk_rows=k
-    )
-
-    torch.testing.assert_close(out, weight)
-    assert source.seen_shapes == [(k, k)]
 
 
 def test_reconstruct_bf16_uses_the_configured_chunk_size_by_default(monkeypatch):
@@ -101,19 +86,6 @@ def test_reconstruct_bf16_uses_the_configured_chunk_size_by_default(monkeypatch)
 
     torch.testing.assert_close(out, weight)
     assert source.seen_shapes == [(4, k), (4, k), (2, k)]
-
-
-@pytest.mark.parametrize(("n", "k"), _SHAPES)
-def test_reconstruct_bf16_downcasts_higher_precision_delegate_output(n, k):
-    # Real fp8/fp4 kernels return the layer's compute dtype, which can be wider
-    # than bfloat16; the reconstruction must still land in bfloat16.
-    weight = torch.randn(n, k, dtype=torch.bfloat16)
-    source = _FakeLinearMethod(weight, out_dtype=torch.float32)
-
-    out = upcast.reconstruct_bf16(torch.nn.Identity(), source, n, k, torch.device("cpu"))
-
-    assert out.dtype == torch.bfloat16
-    torch.testing.assert_close(out, weight)
 
 
 def test_reconstruct_bf16_rejects_a_delegate_output_of_the_wrong_shape():
@@ -182,18 +154,6 @@ def test_only_a_static_activation_scale_warns_on_every_reconstruction(monkeypatc
     upcast.reconstruct_bf16(static, source, n, k, torch.device("cpu"))
     upcast.reconstruct_bf16(static, source, n, k, torch.device("cpu"))
     assert len(warnings) == 2 and all("static activation scale" in w for w in warnings)
-
-
-def test_reconstruct_bf16_skips_budget_check_on_cpu():
-    # The CPU path is never budget-gated (host RAM is not the concern); a shape
-    # that would be refused on a CUDA device must reconstruct fine on CPU.
-    n, k = 4, 6
-    weight = torch.randn(n, k, dtype=torch.bfloat16)
-    source = _FakeLinearMethod(weight)
-
-    out = upcast.reconstruct_bf16(torch.nn.Identity(), source, n, k, torch.device("cpu"))
-
-    torch.testing.assert_close(out, weight)
 
 
 def test_reconstruct_bf16_raises_budget_error_when_cuda_free_memory_is_low(monkeypatch):

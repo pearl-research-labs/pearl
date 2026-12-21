@@ -194,9 +194,6 @@ class LeasePool:
             self._held -= 1
 
 
-# --- Device OOM circuit breaker -----------------------------------------------------------------
-
-
 @dataclass
 class _DeviceState:
     cooldown_until: float = 0.0
@@ -237,10 +234,13 @@ class DeviceMiningAttempt:
         self._resolved = True
         if exc_type is not None and issubclass(exc_type, torch.cuda.OutOfMemoryError):
             self._breaker._record_oom(self._device_index, self._cooldown_s)
-        elif exc_type is None and self._succeeded:
-            self._breaker._record_success(self._device_index, probe=self.probe)
-        else:
-            self._breaker._release_probe(self._device_index, probe=self.probe)
+        elif self.probe:
+            # A successful probe closes the cooldown; any other outcome only frees the probe.
+            with self._breaker._lock:
+                state = self._breaker._states.setdefault(self._device_index, _DeviceState())
+                if exc_type is None and self._succeeded:
+                    state.cooldown_until = 0.0
+                state.probe_in_flight = False
         return False
 
 
@@ -253,44 +253,27 @@ class DeviceCircuitBreaker:
         self._states: dict[int, _DeviceState] = {}
 
     def begin(self, device_index: int, cooldown_s: float) -> DeviceMiningAttempt:
+        allowed = probe = False
         with self._lock:
             state = self._states.setdefault(device_index, _DeviceState())
-            if state.disabled_reason is not None:
-                return DeviceMiningAttempt(
-                    self, device_index, allowed=False, probe=False, cooldown_s=cooldown_s
-                )
-            if state.cooldown_until > 0.0:
-                if self._clock() < state.cooldown_until or state.probe_in_flight:
-                    return DeviceMiningAttempt(
-                        self, device_index, allowed=False, probe=False, cooldown_s=cooldown_s
-                    )
-                state.probe_in_flight = True
-                return DeviceMiningAttempt(
-                    self, device_index, allowed=True, probe=True, cooldown_s=cooldown_s
-                )
-            return DeviceMiningAttempt(
-                self, device_index, allowed=True, probe=False, cooldown_s=cooldown_s
-            )
+            if state.disabled_reason is None and state.cooldown_until <= 0.0:
+                allowed = True
+            elif (
+                state.disabled_reason is None
+                and not state.probe_in_flight
+                and self._clock() >= state.cooldown_until
+            ):
+                # The cooldown after an OOM has passed: admit one recovery probe.
+                allowed = probe = state.probe_in_flight = True
+        return DeviceMiningAttempt(
+            self, device_index, allowed=allowed, probe=probe, cooldown_s=cooldown_s
+        )
 
     def _record_oom(self, device_index: int, cooldown_s: float) -> None:
         with self._lock:
             state = self._states.setdefault(device_index, _DeviceState())
             state.cooldown_until = self._clock() + cooldown_s
             state.probe_in_flight = False
-
-    def _record_success(self, device_index: int, *, probe: bool) -> None:
-        if not probe:
-            return
-        with self._lock:
-            state = self._states.setdefault(device_index, _DeviceState())
-            state.cooldown_until = 0.0
-            state.probe_in_flight = False
-
-    def _release_probe(self, device_index: int, *, probe: bool) -> None:
-        if not probe:
-            return
-        with self._lock:
-            self._states.setdefault(device_index, _DeviceState()).probe_in_flight = False
 
     def disable(self, device_index: int, reason: str) -> None:
         with self._lock:

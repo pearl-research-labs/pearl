@@ -84,7 +84,6 @@ class LotteryTileSpec:
 DEFAULT_TILE = LotteryTileSpec(TILE_ROWS, TILE_COLS)
 TALL_TILE = LotteryTileSpec(16, 32)
 SMALL_TILE = LotteryTileSpec(4, 64)
-_TILES: tuple[LotteryTileSpec, ...] = (SMALL_TILE, TALL_TILE, DEFAULT_TILE)
 
 
 def _committed_tiles(device: Device) -> tuple[LotteryTileSpec, ...]:
@@ -97,7 +96,7 @@ def _committed_tiles(device: Device) -> tuple[LotteryTileSpec, ...]:
 
 
 def max_mineable_k() -> int:
-    return max(_VERIFIER_TILE_MAX_K[(t.rows, t.cols)] for t in _TILES)
+    return max(_VERIFIER_TILE_MAX_K.values())
 
 
 def select_tile(n: int, k: int, *, device: Device) -> LotteryTileSpec | None:

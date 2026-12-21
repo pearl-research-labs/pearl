@@ -4,6 +4,7 @@ capture, credit at replay). No GPU work; the GPU round trip is in test_runtime_g
 
 import enum
 import threading
+from functools import partial
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -347,7 +348,7 @@ def step(host, monkeypatch):
     monkeypatch.setattr(
         pipeline,
         "_start_launch_completion",
-        lambda event, callback, release, **kwargs: calls.started.append((callback, kwargs)),
+        calls.started.append,
     )
     monkeypatch.setattr(pipeline, "_schedule_graph_hit_sweep", calls.sweeps.append)
     return calls
@@ -362,15 +363,16 @@ def test_step_completion_credits_the_live_job_and_checks_mined_replays(step, mon
     graphs.add_replay_credit(42, step.job)
     graphs.note_mined_replays(2)
     checks = []
+    monkeypatch.setattr(pipeline, "WINNER_LEASES", gate.LeasePool("winner-check"))
     monkeypatch.setattr(
         pipeline,
-        "_graph_winner_check",
-        lambda signal, manager, device: (checks.append(signal) or (lambda: None), lambda: None),
+        "WinnerCheckCallback",
+        lambda signal, leases, manager: checks.append(signal) or (lambda: None),
     )
     pipeline.replay_step_completion("cuda:0")
-    ((_callback, kwargs),) = step.started
+    (work,) = step.started
     # No MoE layer replayed: the step's credit is the dense manifest credit.
-    assert kwargs["credited_hashes"]() == 42
+    assert work.credited_hashes() == 42
     assert len(checks) == 1
     assert graphs.take_mined_replays() == 0
 
@@ -504,8 +506,8 @@ class _Owner:
 
 
 def _breakable(owner_cls=_Owner):
-    capture = graph_hooks._make_breakable_capture_wrapper(owner_cls.capture)
-    replay = graph_hooks._make_breakable_replay_wrapper(owner_cls.replay)
+    capture = partial(graph_hooks._breakable_capture, owner_cls.capture)
+    replay = partial(graph_hooks._breakable_replay, owner_cls.replay)
     return capture, replay
 
 
@@ -544,7 +546,7 @@ def test_graphs_without_a_live_manifest_replay_unmined(seams, setup):
     if setup in ("outside-window", "recaptured-outside"):
         capture(owner, entry, (), {})
     if setup == "cleared":
-        graph_hooks._make_clear_wrapper(lambda _self: None)(owner)
+        partial(graph_hooks._clear_graphs, lambda _self: None)(owner)
     replay(owner, entry, (), {})
     assert graphs.take_replay_credit(seams) == 0
     assert graphs.take_mined_replays() == 0
@@ -584,8 +586,8 @@ def test_v2_manager_slices_the_manifest_per_capturing_forward(seams, monkeypatch
         def run_fullgraph(self, desc):
             return "replayed"
 
-    capture = graph_hooks._make_v2_capture_wrapper(Manager.capture)
-    run = graph_hooks._make_v2_run_fullgraph_wrapper(Manager.run_fullgraph)
+    capture = partial(graph_hooks._v2_capture, Manager.capture)
+    run = partial(graph_hooks._v2_run_fullgraph, Manager.run_fullgraph)
     manager = Manager()
     with graphs.capture_window():
         capture(manager, create_forward_fn)
@@ -601,8 +603,8 @@ def test_v2_manager_slices_the_manifest_per_capturing_forward(seams, monkeypatch
 
 def test_encoder_budget_graphs_record_the_unmined_path(seams):
     seen = []
-    wrapped = graph_hooks._make_encoder_wrapper(
-        lambda _self: seen.append(graphs.in_capture_window())
+    wrapped = partial(
+        graph_hooks._encoder_capture, lambda _self: seen.append(graphs.in_capture_window())
     )
     with graphs.capture_window():
         wrapped(object())
@@ -614,7 +616,7 @@ def test_a_failed_replay_still_fences_and_records_no_credit(seams):
         raise RuntimeError("replay failed")
 
     capture, _ = _breakable()
-    replay = graph_hooks._make_breakable_replay_wrapper(failing_replay)
+    replay = partial(graph_hooks._breakable_replay, failing_replay)
     owner = _Owner([(1, 10)])
     entry = SimpleNamespace(batch_descriptor="d2048")
     with graphs.capture_window():

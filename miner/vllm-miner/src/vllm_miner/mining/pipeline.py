@@ -7,7 +7,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -21,12 +21,12 @@ from ..layer_state import (
     LayerBuffers,
     LayerState,
     all_states,
+    commit_and_prepare_configs,
     device_config_name,
     lookup_state_by_layer_id,
     tuned,
-    with_committed_leaf,
 )
-from ..moe.pad_plane import _ZERO_SCALE_BITS
+from ..moe.pad_plane import ZERO_SCALE_BITS
 from ..moe.routing import MoeRouting, round_robin_routing, route_tokens
 from ..plugin.runtime import try_get_async_manager
 from ..settings import runtime_settings
@@ -58,18 +58,19 @@ type MoeOutput = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 _LOGGER = get_logger(__name__)
 
+# (m_bucket, n, k, experts, top_k) pipeline variants and (m_bucket, n, k) B' fallbacks.
 _ready_variants: set[tuple[int, int, int, int, int]] = set()
 _failed_variants: set[tuple[int, int, int, int, int]] = set()
+_ready_fallbacks: set[tuple[int, int, int]] = set()
 _variant_lock = threading.Lock()
 
 _HIT_SIGNALS: dict[int, "HitSignal"] = {}
 _hit_signal_lock = threading.Lock()
+# Counts the event-gated host continuations in flight: step completions and hit sweeps.
 _completion_cond = threading.Condition()
-_worker_lock = threading.Lock()
 _pending_completions_count = 0
+_worker_lock = threading.Lock()
 _completion_thread: threading.Thread | None = None
-_MAX_COMPLETION_QUEUE = 256
-
 
 _COMPLETION_LEASES = LeasePool("mining completion")
 WINNER_LEASES = LeasePool("winner-check")
@@ -82,28 +83,23 @@ def wait_for_mining_continuations_idle(timeout: float) -> bool:
         return _completion_cond.wait_for(lambda: _pending_completions_count == 0, timeout)
 
 
-class _CompletionToken:
-    def __init__(self) -> None:
-        self.done = threading.Event()
-
-    def query(self) -> bool:
-        return self.done.is_set()
-
-
-@dataclass(frozen=True)
+@dataclass
 class _CompletionWork:
     """One step's event-gated completion; it holds a ``_COMPLETION_LEASES`` lease."""
 
     event: torch.cuda.Event
     callback: Callable[[], None]
     release: Callable[[], None]
-    token: _CompletionToken
     manager: AsyncLoopManager
     credited_hashes: Callable[[], int]
     device: torch.device
+    done: threading.Event = field(default_factory=threading.Event)
+
+    def query(self) -> bool:
+        return self.done.is_set()
 
 
-_completion_queue: queue.Queue[_CompletionWork] = queue.Queue(maxsize=_MAX_COMPLETION_QUEUE)
+_completion_queue: queue.Queue[_CompletionWork] = queue.Queue(maxsize=256)
 
 
 def _noop() -> None:
@@ -135,7 +131,7 @@ def _run_completion_work(work: _CompletionWork) -> None:
             with _completion_cond:
                 _pending_completions_count -= 1
                 _completion_cond.notify_all()
-            work.token.done.set()
+            work.done.set()
 
 
 def _completion_worker() -> None:
@@ -146,41 +142,23 @@ def _completion_worker() -> None:
 def _ensure_completion_worker_started() -> None:
     global _completion_thread
     with _worker_lock:
-        if _completion_thread is not None:
-            if not _completion_thread.is_alive():
-                raise RuntimeError("mining completion worker stopped unexpectedly")
-            return
-        thread = threading.Thread(target=_completion_worker, name="mining-completion", daemon=True)
-        thread.start()
-        _completion_thread = thread
+        if _completion_thread is None:
+            thread = threading.Thread(
+                target=_completion_worker, name="mining-completion", daemon=True
+            )
+            thread.start()
+            _completion_thread = thread
+        elif not _completion_thread.is_alive():
+            raise RuntimeError("mining completion worker stopped unexpectedly")
 
 
-def _start_launch_completion(
-    event: torch.cuda.Event,
-    callback: Callable[[], None],
-    release: Callable[[], None],
-    *,
-    manager: AsyncLoopManager,
-    credited_hashes: Callable[[], int],
-    device: torch.device,
-) -> None:
-    """Run ``callback`` (credit first) once ``event`` completes, on the completion
-    worker; the caller holds a ``_COMPLETION_LEASES`` lease, released afterwards."""
+def _start_launch_completion(work: _CompletionWork) -> None:
+    """Hand ``work`` to the completion worker, or run it here when that fails."""
     global _pending_completions_count
     with _completion_cond:
         _pending_completions_count += 1
-    token = _CompletionToken()
-    work = _CompletionWork(
-        event=event,
-        callback=callback,
-        release=release,
-        token=token,
-        manager=manager,
-        credited_hashes=credited_hashes,
-        device=device,
-    )
     try:
-        register_mining_completion(token)
+        register_mining_completion(work)
         _completion_queue.put_nowait(work)
     except BaseException as exc:
         _LOGGER.warning(
@@ -215,9 +193,8 @@ def hit_signal_for(device: torch.device) -> "HitSignal":
 
 
 def reserve_hit_signals() -> None:
-    """Allocate every mining device's persistent hit signal before CUDA-graph
-    capture: graphs keep the signal's address, and one allocated inside a
-    capture would live in the graph's private pool."""
+    """Allocate the hit signals before capture: one allocated inside a capture would live in
+    the graph's private pool."""
     devices = {cuda_device_index(state.weight.device) for state in all_states() if state.mineable}
     for index in sorted(devices):
         hit_signal_for(torch.device("cuda", index))
@@ -225,10 +202,7 @@ def reserve_hit_signals() -> None:
 
 def pick_bucket(m_tokens: int) -> int | None:
     """The smallest graph bucket holding ``m_tokens`` rows, or None."""
-    for bucket in graphs.BUCKETS:
-        if m_tokens <= bucket:
-            return bucket
-    return None
+    return next((bucket for bucket in graphs.BUCKETS if m_tokens <= bucket), None)
 
 
 def lottery_tile(state: LayerState) -> LotteryTileSpec:
@@ -240,18 +214,13 @@ def lottery_tile(state: LayerState) -> LotteryTileSpec:
     return tile
 
 
-class _StepCredit:
+def _step_credit(dense: int, drained: "graphs.MoeTileRows | None") -> Callable[[], int]:
     """One serving step's replay credit, readable once its event completed: the dense
     launches' manifest credit plus the MoE launches' credit from their drained tile-row
     counters (credit is linear in rows, so one reduction per layer covers every replay)."""
 
-    def __init__(self, dense: int, moe_rows: "graphs.MoeTileRows | None") -> None:
-        self.dense = dense
-        self.moe_rows = moe_rows
-
-    def __call__(self) -> int:
-        credited = self.dense
-        drained = self.moe_rows
+    def credited_hashes() -> int:
+        credited = dense
         if drained is None:
             return credited
         for layer_id, rows in zip(drained.layer_ids, drained.rows.tolist(), strict=True):
@@ -266,18 +235,16 @@ class _StepCredit:
             )
         return credited
 
-
-def _variant_key(m_bucket: int, state: LayerState) -> tuple[int, int, int, int, int]:
-    return (m_bucket, state.n, state.k, state.experts, state.top_k)
+    return credited_hashes
 
 
 def variant_ready(m_bucket: int, state: LayerState) -> bool:
     with _variant_lock:
-        return _variant_key(m_bucket, state) in _ready_variants
+        return (m_bucket, state.n, state.k, state.experts, state.top_k) in _ready_variants
 
 
 @lru_cache(maxsize=256)
-def _configs(
+def pipeline_configs(
     config_name: str,
     m: int,
     n: int,
@@ -288,12 +255,8 @@ def _configs(
 ):
     from pearl_gemm import (
         PreQuantConfig,
-        TensorHashConfig,
         default_mixed_gemm_config,
-        default_noisy_quant_config,
-        tensor_hash_plus_stats_record_is_legal,
         validate_mixed_gemm_config,
-        validate_noisy_quant_config,
     )
     from pearl_gemm.autotune import route_small_m_mixed_gemm
 
@@ -306,23 +269,9 @@ def _configs(
     prequant = PreQuantConfig(**tuned(config_name, "pre_quant", m=m, k=k))
     committed_leaf = a_leaf or mining_configuration(k, n, device=device).a_chunk_size
     assert committed_leaf is not None
-    commit = TensorHashConfig(
-        **with_committed_leaf(
-            tuned(
-                config_name,
-                "tensor_hash_plus_stats",
-                legal=tensor_hash_plus_stats_record_is_legal,
-                m=m,
-                k=k,
-            ),
-            committed_leaf,
-        )
-    )
-    prepare = replace(default_noisy_quant_config(), **tuned(config_name, "noisy_quant", m=m, k=k))
-    validate_noisy_quant_config(m, k, prepare)
+    commit, prepare = commit_and_prepare_configs(config_name, m, k, committed_leaf)
 
     def gemm_legal(kwargs: dict) -> bool:
-        """Whether a tuned mixed_gemm record is valid at this shape under the committed tile."""
         if kwargs.get("ltile_cols", tile.cols) != tile.cols:
             return False
         if kwargs.get("ltile_rows", tile.rows) != tile.rows:
@@ -354,9 +303,8 @@ def _configs(
 
 @dataclass(frozen=True)
 class PlanesInput:
-    """A launch's committed FP10 planes (``pre_quant``'s int8 codes and BF16
-    scales), quantized before the launch: an EP rank quantizes its own rows and
-    the group all-gathers the planes instead of BF16 rows."""
+    """A launch's committed FP10 planes (``pre_quant``'s int8 codes and BF16 scales),
+    quantized before the launch: an EP group all-gathers these instead of BF16 rows."""
 
     codes: torch.Tensor
     scales: torch.Tensor
@@ -370,23 +318,21 @@ def _prepare_planes(
     them) to ``m`` rows."""
     from pearl_gemm import pre_quant, pre_quant_output_shapes
 
-    codes_shape, scales_shape = pre_quant_output_shapes(m, k)
-    if not isinstance(a, PlanesInput):
-        if a.shape[0] != m:
-            raise ValueError(f"a BF16 launch input has {a.shape[0]} rows, the launch {m}")
-        codes = torch.empty(codes_shape, dtype=torch.int8, device=device)
-        scales = torch.empty(scales_shape, dtype=torch.bfloat16, device=device)
-        pre_quant(a, codes, scales, config=prequant_cfg)
-        return codes, scales
-    if a.codes.shape[0] == m:
+    if isinstance(a, PlanesInput) and a.codes.shape[0] == m:
         return a.codes, a.scales
-    rows = a.codes.shape[0]
+    if isinstance(a, torch.Tensor) and a.shape[0] != m:
+        raise ValueError(f"a BF16 launch input has {a.shape[0]} rows, the launch {m}")
+    codes_shape, scales_shape = pre_quant_output_shapes(m, k)
     codes = torch.empty(codes_shape, dtype=torch.int8, device=device)
     scales = torch.empty(scales_shape, dtype=torch.bfloat16, device=device)
+    if isinstance(a, torch.Tensor):
+        pre_quant(a, codes, scales, config=prequant_cfg)
+        return codes, scales
+    rows = a.codes.shape[0]
     codes[:rows].copy_(a.codes)
     codes[rows:].zero_()
     scales[:rows].copy_(a.scales)
-    scales[rows:].view(torch.int16).fill_(_ZERO_SCALE_BITS)
+    scales[rows:].view(torch.int16).fill_(ZERO_SCALE_BITS)
     return codes, scales
 
 
@@ -403,13 +349,10 @@ def _launch_stages(
     m: int | None = None,
     swiglu: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, MoeOutput]:
-    """Launch all four GPU stages without host synchronization; return (codes, scales, a_keys, c).
-
-    ``a`` is the BF16 activation or its committed planes, zero-padded to ``m`` rows
-    (default: ``a``'s). ``a_leaf`` overrides the committed A-tree leaf; the decode leaves
-    take the single-launch commit kernel. MoE only: ``swiglu`` fuses the activation into
-    the grouped GEMM's output.
-    """
+    """Launch the four stages without host synchronization; return (codes, scales, a_keys, c).
+    ``a`` is the BF16 activation or its committed planes, zero-padded to ``m`` rows (default:
+    ``a``'s); ``a_leaf`` overrides the committed A-tree leaf (the decode leaves take the
+    single-launch commit kernel); MoE ``swiglu`` fuses the activation into the output."""
     from pearl_gemm import (
         R,
         mixed_gemm,
@@ -431,7 +374,7 @@ def _launch_stages(
     lottery_n = n // experts if experts else n
     if a_leaf is not None:
         config = replace(config, a_chunk_size=a_leaf)
-    prequant_cfg, commit_cfg, prepare_cfg, gemm_cfg = _configs(
+    prequant_cfg, commit_cfg, prepare_cfg, gemm_cfg = pipeline_configs(
         device_config_name(device), m, lottery_n, k, device=config.device, a_leaf=a_leaf
     )
 
@@ -563,15 +506,12 @@ def _grouped_mixed_gemm(
     record_hits: bool,
     swiglu: bool = False,
 ) -> MoeOutput:
-    """The MoE tail of ``_launch_stages``: ``grouped_mixed_gemm`` of the noised A-side rows,
-    read by ``routing.tokens`` index in expert order, against the stacked B' viewed per
-    expert. The tile follows the bucket's ``m_bucket * top_k`` rows, not this launch's
-    ``cum_m``, so the variant is fixed per bucket (and warmed). Rows past ``m_indptr[-1]``
-    (dropped routes) are not stored.
-
-    The output is the gate/up rows, or with ``swiglu`` (B committed in interleaved gate/up
-    order) the fused activation: FP8 codes plus 1x128 group scales where the tile spans one
-    group pair (256 columns), else BF16."""
+    """The MoE tail of ``_launch_stages``: the noised A rows, read by ``routing.tokens`` in
+    expert order, against the stacked B' per expert. The tile follows the bucket's
+    ``m_bucket * top_k`` rows, not ``cum_m``, so the variant is fixed per bucket (and
+    warmed); dropped routes past ``m_indptr[-1]`` are not stored. The output is the gate/up
+    rows, or with ``swiglu`` the fused activation: FP8 codes plus 1x128 group scales where
+    the tile spans one group pair (256 columns), else BF16."""
     from pearl_gemm import GroupedMixedGemmConfig, grouped_mixed_gemm
     from pearl_gemm._utils._arch import arch_of
     from pearl_gemm.grouped_fp8_gemm import SCALE_GRANULARITY_MNK
@@ -637,22 +577,10 @@ def mine_launch_captured(
     x2d: torch.Tensor,
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Record one mined dense launch of a BF16 ``(tokens <= m_bucket, k)`` activation into
-    the CUDA graph being captured; credit and winner checks run per step
-    (:func:`replay_step_completion`). Bad inputs fail before any kernel is recorded;
-    later failures propagate so the capture fails closed."""
-    if state.experts:
-        raise ValueError(f"MoE layer {state.layer_name} does not record a dense launch")
-    if x2d.dim() != 2 or x2d.shape[1] != state.k:
-        raise ValueError(f"expected x2d of shape [tokens, {state.k}], got {tuple(x2d.shape)}")
-    if x2d.dtype != torch.bfloat16:
-        raise ValueError(f"captured mining requires BF16 input, got {x2d.dtype}")
-    if x2d.shape[0] > m_bucket:
-        raise ValueError(f"{x2d.shape[0]} tokens exceed the {m_bucket} capture bucket")
-    if x2d.device != state.weight.device:
-        raise ValueError(f"x2d on {x2d.device}, layer on {state.weight.device}")
-    if bias is not None and bias.device != state.weight.device:
-        raise ValueError(f"bias on {bias.device}, layer on {state.weight.device}")
+    """Record one mined dense launch of a BF16 ``(tokens <= m_bucket, k)`` activation, on the
+    layer's device (``pearl::apply_linear`` checked it), into the CUDA graph being captured;
+    credit and winner checks run per step (:func:`replay_step_completion`). Failures
+    propagate so the capture fails closed."""
     assert state.buffers is not None
     m_tokens = x2d.shape[0]
     a_launch = x2d
@@ -679,10 +607,9 @@ def mine_launch_captured(
 
 
 def replay_manifest_credit(manifest: "graphs.Manifest", job: object) -> int:
-    """Credit of one replay of a graph with this launch manifest under ``job``: each launch
-    credits only while its layer is mineable and published for ``job`` (otherwise it mines
-    the previous job). An MoE launch credits through its tile counter; a replay that finds
-    the layer not live taints that counter until the next drain."""
+    """Credit of one replay of this manifest under ``job``: a launch credits only while its
+    layer is mineable and published for ``job``. An MoE launch credits through its tile
+    counter instead, which a replay finding the layer not live taints until the next drain."""
     credited = 0
     for layer_id, credit in manifest:
         try:
@@ -698,10 +625,9 @@ def replay_manifest_credit(manifest: "graphs.Manifest", job: object) -> int:
 
 
 def replay_step_completion(device: torch.device) -> None:
-    """Credit the step's mined replays and consume any published hit, off-graph, behind one
-    event on the serving stream. Only the live job's credit counts; a winner check attaches
-    whenever a mined graph replayed. When the completion cannot attach, the credit is
-    requeued under its job and a pending hit goes to a background sweep."""
+    """Credit the step's mined replays and check for a hit behind one event on the serving
+    stream. When no completion slot is free, the credit is requeued under its job and a
+    pending hit goes to a background sweep."""
     manager = try_get_async_manager()
     job = None if manager is None else manager.get_mining_job()
     credit = graphs.take_replay_credit(job)
@@ -731,7 +657,13 @@ def replay_step_completion(device: torch.device) -> None:
         event.record()
         if hit_pending:
             assert signal is not None
-            callback, release = _graph_winner_check(signal, manager, device)
+            # With every winner slot busy, a background sweep inspects the hit instead:
+            # the inspection must not wait another step.
+            if WINNER_LEASES.try_acquire(runtime_settings().winner_check_inflight_limit):
+                callback = WinnerCheckCallback(signal=signal, leases=WINNER_LEASES, manager=manager)
+                release = WINNER_LEASES.release
+            else:
+                _schedule_graph_hit_sweep(device)
     except BaseException:
         _COMPLETION_LEASES.release()
         graphs.add_replay_credit(credit, job)
@@ -741,25 +673,8 @@ def replay_step_completion(device: torch.device) -> None:
             _LOGGER.warning("step completion setup failed; dropping drained MoE tile rows")
         raise
     _start_launch_completion(
-        event,
-        callback,
-        release,
-        manager=manager,
-        credited_hashes=_StepCredit(credit, moe_rows),
-        device=device,
+        _CompletionWork(event, callback, release, manager, _step_credit(credit, moe_rows), device)
     )
-
-
-def _graph_winner_check(
-    signal: "HitSignal", manager: AsyncLoopManager, device: torch.device
-) -> tuple[Callable[[], None], Callable[[], None]]:
-    """The step's event-gated winner check, or a background sweep when the
-    winner slots are exhausted (the inspection must not wait another step)."""
-    if WINNER_LEASES.try_acquire(runtime_settings().winner_check_inflight_limit):
-        callback = WinnerCheckCallback(signal=signal, leases=WINNER_LEASES, manager=manager)
-        return callback, WINNER_LEASES.release
-    _schedule_graph_hit_sweep(device)
-    return _noop, _noop
 
 
 _HIT_SWEEP_TIMEOUT_S = 30.0
@@ -769,15 +684,9 @@ _hit_sweep_active: set[int] = set()
 
 
 def _schedule_graph_hit_sweep(device: torch.device) -> None:
-    """Single-flight, event-gated background inspection of the hit signal.
-
-    Covers mined replays whose step could not attach the winner check: the
-    sweep waits for the enqueued GPU work, then inspects and re-arms the
-    signal without another serving step. One sweep per device at a time; it
-    gives up with a warning after ``_HIT_SWEEP_TIMEOUT_S``.
-    :func:`wait_for_mining_continuations_idle` waits for it through the
-    completion count.
-    """
+    """Inspect and re-arm the hit signal on a background thread once the enqueued GPU work
+    completes, for mined replays whose step could not attach the winner check. One sweep
+    per device at a time; it counts as a pending continuation."""
     global _pending_completions_count
     index = cuda_device_index(device)
     signal = _HIT_SIGNALS.get(index)
@@ -846,9 +755,6 @@ def _sweep_hit_signal(signal: "HitSignal") -> None:
         time.sleep(_HIT_SWEEP_POLL_S)
 
 
-_ready_fallbacks: set[tuple[int, int, int]] = set()
-
-
 def fallback_ready(m_bucket: int, state: LayerState) -> bool:
     """Whether warmup compiled ``state``'s B' fallback at ``m_bucket``."""
     with _variant_lock:
@@ -876,9 +782,8 @@ def warm_unmined_gemm(state: LayerState) -> bool:
 
 @dataclass(frozen=True)
 class MoeCapture:
-    """What a captured MoE launch's epilogue needs, primed before the capture (a capture
-    allocates nothing): the admitted job, the device's MoE freeze slot and the layer's
-    tile-rows counter, which the step completion credits."""
+    """A captured MoE launch's admitted job, the device's freeze slot and the layer's
+    tile-rows counter, all primed before the capture (a capture allocates nothing)."""
 
     ctx: JobContext
     slot: "MoeFreezeSlot"
@@ -886,8 +791,7 @@ class MoeCapture:
 
     @classmethod
     def primed(cls, state: LayerState, ctx: JobContext) -> "MoeCapture | None":
-        """From the primed slot and counter (``graphs.prime_moe_launches``), or None when
-        either is missing."""
+        """None when ``graphs.prime_moe_launches`` primed no slot or counter for it."""
         slot = graphs.moe_freeze_slot(state.weight.device)
         tile_rows = graphs.moe_tile_rows_counter(state.layer_id)
         if slot is None or tile_rows is None:
@@ -904,13 +808,12 @@ def mine_moe_launch_captured(
 ) -> tuple[MoeOutput, MoeRouting]:
     """Record one mined MoE launch and its epilogue into the graph being captured, over
     committed ``planes`` (zero-padded to ``m_bucket``) and local ``topk_ids`` (id
-    ``state.experts`` is a dropped route). Returns the permuted expert output and its
-    routing. The epilogue credits through ``capture.tile_rows`` and freezes a hit into
-    ``capture.slot``. Bad inputs fail before any kernel is recorded."""
+    ``state.experts`` is a dropped route); ``capture`` was admitted for this bucket. Returns
+    the permuted expert output and its routing. The epilogue credits through
+    ``capture.tile_rows`` and freezes a hit into ``capture.slot``. Bad planes fail before
+    any kernel is recorded."""
     from pearl_gemm import moe_launch_epilogue, pre_quant_output_shapes
 
-    if not state.experts:
-        raise ValueError(f"dense layer {state.layer_name} records no MoE launch")
     rows = planes.codes.shape[0]
     codes_shape, scales_shape = pre_quant_output_shapes(rows, state.k)
     if planes.codes.shape != codes_shape or planes.scales.shape != scales_shape:
@@ -920,8 +823,6 @@ def mine_moe_launch_captured(
         )
     if planes.codes.dtype != torch.int8 or planes.scales.dtype != torch.bfloat16:
         raise ValueError("captured planes require int8 codes and bfloat16 scales")
-    if rows > m_bucket:
-        raise ValueError(f"{rows} tokens exceed the {m_bucket} capture bucket")
     if planes.codes.device != state.weight.device or planes.scales.device != state.weight.device:
         raise ValueError(f"planes on {planes.codes.device}, layer on {state.weight.device}")
     if not capture.slot.fits(m_bucket, state.k, m_bucket * state.top_k, state.experts):
@@ -962,20 +863,16 @@ def mine_moe_launch_captured(
     return c, routing
 
 
-def _warm_moe_kernels(state: LayerState, buckets: tuple[int, ...]) -> None:
-    """Compile an MoE gate/up's captured kernels outside any capture: the decode pad
-    launch's (gate/up and down) and, with gathered-row buckets, the B2' down quantization
-    of the FP8 SwiGLU rows that launch emits."""
+def _warm_moe_kernels(state: LayerState, *, gathered_rows: bool) -> None:
+    """The decode pad launches (gate/up and down) and, with gathered-row buckets, the B2'
+    down quantization of the FP8 SwiGLU rows they emit."""
+    from ..moe.decode_pad import linked_down, warm_layer, warm_scaled_rows
+
     if graphs.enabled():
-        from ..moe.decode_pad import warm_layer
-
         warm_layer(state)
-    if buckets:
-        from ..moe.decode_pad import linked_down, warm_scaled_rows
-
-        down = linked_down(state)
-        if down is not None:
-            warm_scaled_rows(down)
+    down = linked_down(state) if gathered_rows else None
+    if down is not None:
+        warm_scaled_rows(down)
 
 
 def warmup_layer_variants(state: LayerState) -> bool:
@@ -987,13 +884,13 @@ def warmup_layer_variants(state: LayerState) -> bool:
     for m_bucket in buckets:
         if not mining_producer_admission_open():
             return False
-        variant = _variant_key(m_bucket, state)
+        variant = (m_bucket, state.n, state.k, state.experts, state.top_k)
         with _variant_lock:
             if variant in _ready_variants or variant in _failed_variants:
                 continue
+        failure: Exception | None = None
         try:
             dummy = torch.zeros(m_bucket, state.k, dtype=torch.bfloat16, device=device)
-            # The captured launch variant (mine_launch_captured / mine_moe_launch_captured).
             leaf = activation_commit_leaf(m_bucket, state.k, device)
             routing = (
                 round_robin_routing(
@@ -1013,34 +910,31 @@ def warmup_layer_variants(state: LayerState) -> bool:
                 a_leaf=leaf,
                 swiglu=state.swiglu,
             )
-            ev = torch.cuda.Event()
-            ev.record()
-            ev.synchronize()
-            if not mining_producer_admission_open():
-                return False
         except torch.cuda.OutOfMemoryError:
-            ev = torch.cuda.Event()
-            ev.record()
-            ev.synchronize()
             raise
-        except Exception:
+        except Exception as exc:
+            failure = exc
+        finally:
             ev = torch.cuda.Event()
             ev.record()
             ev.synchronize()
+        if failure is not None:
             with _variant_lock:
                 _failed_variants.add(variant)
-            _LOGGER.opt(exception=True).warning(
+            _LOGGER.opt(exception=failure).warning(
                 f"pipeline variant m={m_bucket}, n={state.n}, k={state.k} failed to "
                 f"compile; {state.layer_name} will not mine at this bucket"
             )
             continue
+        if not mining_producer_admission_open():
+            return False
         with _variant_lock:
             _ready_variants.add(variant)
         _LOGGER.info(
             f"pipeline variant ready: m={m_bucket}, n={state.n}, k={state.k} ({state.layer_name})"
         )
     if state.experts:
-        _warm_moe_kernels(state, buckets)
+        _warm_moe_kernels(state, gathered_rows=bool(buckets))
     # An MoE layer's B' serve compiles in vLLM's eager warm-up forward of each graph size.
     if state.unmined_workspace is not None and not state.experts and not warm_unmined_gemm(state):
         return False

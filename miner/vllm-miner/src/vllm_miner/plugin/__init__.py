@@ -7,11 +7,15 @@ import functools
 from collections.abc import Callable
 
 
-def wrap_callable_once(owner: object, name: str, make_wrapper: Callable) -> None:
-    """Replace ``owner.<name>`` with ``make_wrapper(original)`` at most once."""
+def wrap_callable_once(owner: object, name: str, hook: Callable) -> None:
+    """Replace ``owner.<name>`` (once) with a wrapper calling ``hook(original, *args, **kwargs)``."""
     original = getattr(owner, name)
     if original is None or getattr(original, "_pearl_wrapped_once", False):
         return
-    wrapper = functools.wraps(original)(make_wrapper(original))
+
+    @functools.wraps(original)
+    def wrapper(*args: object, **kwargs: object) -> object:
+        return hook(original, *args, **kwargs)
+
     wrapper._pearl_wrapped_once = True
     setattr(owner, name, wrapper)

@@ -37,10 +37,8 @@ def _moe_launch_bytes(m: int, k: int, experts: int, top_k: int) -> int:
 
 
 def _moe_rows_tail_bytes(m: int, n: int, k: int, experts: int, top_k: int) -> int:
-    """The tail of a captured gathered-row launch (``fp8_method._down_tail``)
-    over its ``m * top_k`` routes: the activation (BF16, an unfused gate/up's; a fused launch
-    emits smaller FP8 SwiGLU rows), the B2' down projection's quantized operands and output
-    (``decode_pad.serve_down``). The combine writes the layer output in place."""
+    """The tail of a captured gathered-row launch over its ``m * top_k`` routes: the
+    activation (BF16 bounds a fused launch's FP8 rows) and the B2' down projection."""
     from pearl_gemm import R
 
     slots = m * top_k
@@ -58,10 +56,10 @@ def launch_bytes(m: int, n: int, k: int, device, experts: int = 0, top_k: int = 
     from miner_base.protocol import local_device
     from pearl_gemm import R, pre_quant_output_shapes, tensor_hash_workspace_bytes
 
-    from ..mining.pipeline import _configs  # pipeline imports runtime, which imports us
+    from ..mining.pipeline import pipeline_configs  # pipeline imports runtime, which imports us
 
     lottery_n = expert_n(n, experts)
-    _, commit, _, _ = _configs(
+    _, commit, _, _ = pipeline_configs(
         device_config_name(device), m, lottery_n, k, device=local_device(device)
     )
     codes_shape, scales_shape = pre_quant_output_shapes(m, k)
@@ -87,9 +85,8 @@ def launch_bytes(m: int, n: int, k: int, device, experts: int = 0, top_k: int = 
 
 
 def _moe_graph_bytes(states) -> int:
-    """Captured MoE launches' persistent buffers (``graphs.prime_moe_launches``):
-    one ``MoeFreezeSlot`` per device, sized by the allocator's own capacity
-    rule, plus one int64 tile counter per MoE layer."""
+    """Captured MoE launches' persistent buffers (``graphs.prime_moe_launches``): one
+    ``MoeFreezeSlot`` per device plus one int64 tile counter per MoE layer."""
     from pearl_gemm import MoeFreezeSlot
 
     by_device: dict = {}

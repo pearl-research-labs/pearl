@@ -26,26 +26,24 @@ from . import graphs
 from .gate import register_mining_completion
 from .pipeline import replay_manifest_credit, replay_step_completion
 
-# Owner instance attribute: {descriptor: manifest}. Replaced on every
-# (re)capture, even with an empty manifest, and dropped by a capture outside
-# the window and with the owner's graphs (``clear_graphs``, V2
-# ``release_graphs``), so a recapture that recorded no mining never replays
-# its predecessor's credit.
+# Owner instance attribute: {descriptor: manifest}. Replaced on every (re)capture, even
+# with an empty manifest, and dropped by a capture outside the window and with the owner's
+# graphs, so a recapture that recorded no mining never replays its predecessor's credit.
 _MANIFEST_ATTR = "_pearl_graph_manifests"
 
 
 def install_graph_hooks() -> None:
-    wrap_callable_once(CUDAGraphWrapper, "__call__", _make_call_wrapper)
-    wrap_callable_once(CUDAGraphWrapper, "clear_graphs", _make_clear_wrapper)
-    wrap_callable_once(BreakableCUDAGraphWrapper, "_capture", _make_breakable_capture_wrapper)
-    wrap_callable_once(BreakableCUDAGraphWrapper, "_replay", _make_breakable_replay_wrapper)
-    wrap_callable_once(BreakableCUDAGraphWrapper, "clear_graphs", _make_clear_wrapper)
-    wrap_callable_once(CudaGraphManager, "capture", _make_v2_capture_wrapper)
-    wrap_callable_once(CudaGraphManager, "run_fullgraph", _make_v2_run_fullgraph_wrapper)
-    wrap_callable_once(CudaGraphManager, "release_graphs", _make_clear_wrapper)
-    wrap_callable_once(EncoderCudaGraphManager, "_capture_budget_graph", _make_encoder_wrapper)
-    wrap_callable_once(GPUModelRunner, "execute_model", _make_execute_model_wrapper)
-    wrap_callable_once(GPUModelRunner, "sample_tokens", _make_sample_tokens_wrapper)
+    wrap_callable_once(CUDAGraphWrapper, "__call__", _call)
+    wrap_callable_once(CUDAGraphWrapper, "clear_graphs", _clear_graphs)
+    wrap_callable_once(BreakableCUDAGraphWrapper, "_capture", _breakable_capture)
+    wrap_callable_once(BreakableCUDAGraphWrapper, "_replay", _breakable_replay)
+    wrap_callable_once(BreakableCUDAGraphWrapper, "clear_graphs", _clear_graphs)
+    wrap_callable_once(CudaGraphManager, "capture", _v2_capture)
+    wrap_callable_once(CudaGraphManager, "run_fullgraph", _v2_run_fullgraph)
+    wrap_callable_once(CudaGraphManager, "release_graphs", _clear_graphs)
+    wrap_callable_once(EncoderCudaGraphManager, "_capture_budget_graph", _encoder_capture)
+    wrap_callable_once(GPUModelRunner, "execute_model", _execute_model)
+    wrap_callable_once(GPUModelRunner, "sample_tokens", _sample_tokens)
 
 
 def _manifests(owner: Any) -> dict:
@@ -56,77 +54,51 @@ def _manifest(owner: Any, descriptor: Any) -> graphs.Manifest:
     return owner.__dict__.get(_MANIFEST_ATTR, {}).get(descriptor, ())
 
 
-def _dispatch_descriptor(wrapper: Any) -> Any | None:
-    """The batch descriptor iff this call captures or replays (the wrapper's
-    own dispatch check); otherwise it runs its runnable eagerly."""
-    if not is_forward_context_available():
-        return None
-    context = get_forward_context()
-    if context.cudagraph_runtime_mode != wrapper.runtime_mode:
-        return None
-    return context.batch_descriptor
-
-
-def _make_call_wrapper(original: Any) -> Any:
-    def call_with_mining_credit(self: Any, *args: Any, **kwargs: Any) -> Any:
-        descriptor = _dispatch_descriptor(self)
-        if descriptor is None:
-            return original(self, *args, **kwargs)
-        entry = self.concrete_cudagraph_entries.get(descriptor)
-        if entry is None or entry.cudagraph is None:
-            if not graphs.in_capture_window():
-                _manifests(self).pop(descriptor, None)
-                return original(self, *args, **kwargs)
-            full = self.runtime_mode.name == "FULL"
-            return _capture(original, self, descriptor, full, args, kwargs)
-        return _replay(original, self, descriptor, args, kwargs)
-
-    return call_with_mining_credit
-
-
-def _make_clear_wrapper(original: Any) -> Any:
-    def clear_with_manifests(self: Any, *args: Any, **kwargs: Any) -> Any:
-        self.__dict__.pop(_MANIFEST_ATTR, None)
+def _call(original: Any, self: Any, *args: Any, **kwargs: Any) -> Any:
+    # The wrapper's own dispatch check: it captures or replays only in its runtime mode.
+    context = get_forward_context() if is_forward_context_available() else None
+    if context is None or context.cudagraph_runtime_mode != self.runtime_mode:
         return original(self, *args, **kwargs)
-
-    return clear_with_manifests
-
-
-def _make_breakable_capture_wrapper(original: Any) -> Any:
-    def capture_with_manifest(self: Any, entry: Any, args: tuple, kwargs: dict) -> Any:
+    descriptor = context.batch_descriptor
+    if descriptor is None:
+        return original(self, *args, **kwargs)
+    entry = self.concrete_cudagraph_entries.get(descriptor)
+    if entry is None or entry.cudagraph is None:
         if not graphs.in_capture_window():
-            _manifests(self).pop(entry.batch_descriptor, None)
-            return original(self, entry, args, kwargs)
-        return _capture(original, self, entry.batch_descriptor, False, (entry, args, kwargs), {})
-
-    return capture_with_manifest
-
-
-def _make_breakable_replay_wrapper(original: Any) -> Any:
-    def replay_with_credit(self: Any, entry: Any, args: tuple, kwargs: dict) -> Any:
-        return _replay(original, self, entry.batch_descriptor, (entry, args, kwargs), {})
-
-    return replay_with_credit
+            _manifests(self).pop(descriptor, None)
+            return original(self, *args, **kwargs)
+        full = self.runtime_mode.name == "FULL"
+        return _capture(original, self, descriptor, full, args, kwargs)
+    return _replay(original, self, descriptor, args, kwargs)
 
 
-def _make_v2_capture_wrapper(original: Any) -> Any:
-    def capture_with_manifests(self: Any, create_forward_fn: Any, *args: Any, **kwargs: Any) -> Any:
-        mining = graphs.in_capture_window()
-        factory = _manifest_forward_factory(create_forward_fn, _manifests(self), mining)
-        return original(self, factory, *args, **kwargs)
+def _clear_graphs(original: Any, self: Any, *args: Any, **kwargs: Any) -> Any:
+    self.__dict__.pop(_MANIFEST_ATTR, None)
+    return original(self, *args, **kwargs)
 
-    return capture_with_manifests
+
+def _breakable_capture(original: Any, self: Any, entry: Any, args: tuple, kwargs: dict) -> Any:
+    if not graphs.in_capture_window():
+        _manifests(self).pop(entry.batch_descriptor, None)
+        return original(self, entry, args, kwargs)
+    return _capture(original, self, entry.batch_descriptor, False, (entry, args, kwargs), {})
+
+
+def _breakable_replay(original: Any, self: Any, entry: Any, args: tuple, kwargs: dict) -> Any:
+    return _replay(original, self, entry.batch_descriptor, (entry, args, kwargs), {})
+
+
+def _v2_capture(original: Any, self: Any, create_forward_fn: Any, *args: Any, **kwargs: Any) -> Any:
+    mining = graphs.in_capture_window()
+    factory = _manifest_forward_factory(create_forward_fn, _manifests(self), mining)
+    return original(self, factory, *args, **kwargs)
 
 
 def _manifest_forward_factory(create_forward_fn: Any, manifests: dict, mining: bool) -> Any:
-    """Slice the capture manifest per descriptor around each capturing forward
-    (``mining``: inside the capture window; else drop the descriptor's manifest).
-
-    Only the forward that runs while the stream captures owns a graph: the
-    warmup run of the same forward records nothing, and PIECEWISE descriptors
-    capture deeper, inside the hooked wrappers, so their forward is not yet
-    capturing at this level.
-    """
+    """Slice the capture manifest per descriptor around each capturing forward (``mining``:
+    inside the capture window; else drop the descriptor's manifest). Only the forward that
+    runs while the stream captures owns a graph: the warmup run records nothing, and
+    PIECEWISE descriptors capture deeper, inside the hooked wrappers."""
 
     def factory(desc: Any, *fargs: Any, **fkwargs: Any) -> Any:
         forward_fn = create_forward_fn(desc, *fargs, **fkwargs)
@@ -147,28 +119,21 @@ def _manifest_forward_factory(create_forward_fn: Any, manifests: dict, mining: b
     return factory
 
 
-def _make_v2_run_fullgraph_wrapper(original: Any) -> Any:
-    def run_with_credit(self: Any, desc: Any, *args: Any, **kwargs: Any) -> Any:
-        manifest = _manifest(self, desc)
-        if not manifest:
-            return original(self, desc, *args, **kwargs)
-        return _run_mined_replay(manifest, lambda: original(self, desc, *args, **kwargs))
-
-    return run_with_credit
+def _v2_run_fullgraph(original: Any, self: Any, desc: Any, *args: Any, **kwargs: Any) -> Any:
+    manifest = _manifest(self, desc)
+    if not manifest:
+        return original(self, desc, *args, **kwargs)
+    return _run_mined_replay(manifest, lambda: original(self, desc, *args, **kwargs))
 
 
-def _make_encoder_wrapper(original: Any) -> Any:
-    def capture_without_mining(self: Any, *args: Any, **kwargs: Any) -> Any:
-        with graphs.capture_window_suppressed():
-            return original(self, *args, **kwargs)
-
-    return capture_without_mining
+def _encoder_capture(original: Any, self: Any, *args: Any, **kwargs: Any) -> Any:
+    with graphs.capture_window_suppressed():
+        return original(self, *args, **kwargs)
 
 
 def _record_capture(full: bool, run: Callable[[], Any]) -> tuple[Any, graphs.Manifest]:
-    """Run one capture and return its result with the launches it recorded. The
-    thread's manifest is cut back to its starting length either way, so a failed
-    capture leaks nothing into the next one and finished captures do not accumulate."""
+    """Run one capture; return its result and the launches it recorded. The thread's
+    manifest is cut back either way, so nothing leaks into the next capture."""
     start = graphs.begin_capture_manifest()
     try:
         with graphs.full_graph_capture(full):
@@ -194,8 +159,7 @@ def _replay(original: Any, owner: Any, descriptor: Any, args: tuple, kwargs: dic
 
 
 class _ReplayInflight:
-    """Host-side ownership of one mined replay from before its enqueue, so a
-    drain closing admission cannot pass between the enqueue and its fence."""
+    """Holds a drain off one mined replay between its enqueue and its fence."""
 
     def __init__(self) -> None:
         self._done = False
@@ -205,10 +169,9 @@ class _ReplayInflight:
 
 
 def _run_mined_replay(manifest: graphs.Manifest, replay: Any) -> Any:
-    """Sample the job, stage the decode pad records and enqueue the replay as one
-    submission batch (a B publication cannot land between them), fence it,
-    then record its credit. Staging gives every replayed pad launch a fresh
-    nonce: a record replayed twice would mine the same plane twice."""
+    """Sample the job, stage the decode pad records (a fresh nonce per replayed pad launch)
+    and enqueue the replay as one submission batch, so no B publication lands between
+    them; fence it, then record its credit."""
     inflight = _ReplayInflight()
     register_mining_completion(inflight)
     try:
@@ -219,8 +182,7 @@ def _run_mined_replay(manifest: graphs.Manifest, replay: Any) -> Any:
             pad_plane.stage_replay(layers={layer_id for layer_id, _ in manifest})
             result = replay()
     finally:
-        # Unconditional (also for a zero-credit or failed replay): drains wait
-        # for the replayed mining kernels either way.
+        # Also for a zero-credit or failed replay: drains wait for its mining kernels.
         event = torch.cuda.Event()
         event.record()
         register_mining_completion(event)
@@ -231,13 +193,10 @@ def _run_mined_replay(manifest: graphs.Manifest, replay: Any) -> Any:
 
 
 def run_serving_step_completion() -> None:
-    """Credit the step's replayed mined graphs and consume any hit.
-
-    Runs after the runner's execute_model and again after sample_tokens, where
-    drafter graphs replay. A failure, a native panic included (pyo3's
-    ``PanicException`` is a ``BaseException``), is counted and logged and the
-    serving step still returns its output.
-    """
+    """Credit the step's replayed mined graphs and consume any hit; runs after
+    execute_model and again after sample_tokens, where drafter graphs replay. A failure,
+    a native panic included (pyo3's ``PanicException`` is a ``BaseException``), is
+    counted and logged; the serving step still returns its output."""
     device = torch.device("cuda", torch.cuda.current_device())
     try:
         replay_step_completion(device)
@@ -245,31 +204,24 @@ def run_serving_step_completion() -> None:
         raise
     except BaseException as exc:
         record_hit_path_failure("step_completion", exc)
-    # Wake the pad-record workers at step end, before the host gap, so they
-    # commit the next steps off the serving critical path.
+    # Wake the pad-record workers before the host gap, off the serving critical path.
     pad_plane.prefetch_replay(device)
 
 
-def _make_execute_model_wrapper(original: Any) -> Any:
-    def execute_model_with_activity(
-        self: Any, scheduler_output: Any, *args: Any, **kwargs: Any
-    ) -> Any:
-        # V2 routes profiling forwards through execute_model(dummy_run=True).
-        if kwargs.get("dummy_run") or not graphs.enabled():
-            return original(self, scheduler_output, *args, **kwargs)
-        publish_live_job()
-        result = original(self, scheduler_output, *args, **kwargs)
+def _execute_model(
+    original: Any, self: Any, scheduler_output: Any, *args: Any, **kwargs: Any
+) -> Any:
+    # V2 routes profiling forwards through execute_model(dummy_run=True).
+    if kwargs.get("dummy_run") or not graphs.enabled():
+        return original(self, scheduler_output, *args, **kwargs)
+    publish_live_job()
+    result = original(self, scheduler_output, *args, **kwargs)
+    run_serving_step_completion()
+    return result
+
+
+def _sample_tokens(original: Any, self: Any, *args: Any, **kwargs: Any) -> Any:
+    result = original(self, *args, **kwargs)
+    if graphs.enabled():
         run_serving_step_completion()
-        return result
-
-    return execute_model_with_activity
-
-
-def _make_sample_tokens_wrapper(original: Any) -> Any:
-    def sample_tokens_with_completion(self: Any, *args: Any, **kwargs: Any) -> Any:
-        result = original(self, *args, **kwargs)
-        if graphs.enabled():
-            run_serving_step_completion()
-        return result
-
-    return sample_tokens_with_completion
+    return result

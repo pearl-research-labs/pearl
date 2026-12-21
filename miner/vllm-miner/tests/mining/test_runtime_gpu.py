@@ -665,7 +665,7 @@ def test_cpu_b_helper_slot_carries_every_upload(layer_state):
     )
     preparer = ProcessPreparer([layer_state], threads=4)
     try:
-        prepared = preparer.prepare(0, job, device, 0, lambda: False)
+        prepared = preparer.prepare(0, job, device, lambda: False)
         assert prepared is not None
         for name in JOB_B_TENSORS:
             got, want = getattr(prepared, name), getattr(expected, name).contiguous()
@@ -709,7 +709,7 @@ def test_cpu_b_service_publishes_a_staged_b_equal_to_the_helpers(layer_state):
         assert taken is not None
         assert all(getattr(taken.prepared, name).is_cuda for name in JOB_B_TENSORS)
         threshold = torch.zeros(32, dtype=torch.uint8)
-        ctx = prepare._publish_cpu_prepared(layer_state, job, taken, threshold)
+        ctx = prepare._publish_cpu_prepared(layer_state, job, taken.prepared, threshold, taken)
         assert ctx is not None and layer_state.job_ctx is ctx
         assert ctx.seed_b == expected.seed_b
         for name in JOB_B_TENSORS:

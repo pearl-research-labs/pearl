@@ -571,21 +571,18 @@ def completion_lease(monkeypatch):
 
 
 def _run_fallback_for_test(event, callback, release, *, manager=None, credited_hashes=0):
-    token = pipeline._CompletionToken()
+    work = pipeline._CompletionWork(
+        event=event,
+        callback=callback,
+        release=release,
+        manager=manager if manager is not None else Mock(),
+        credited_hashes=lambda: credited_hashes,
+        device=torch.device("cpu"),
+    )
     with pipeline._completion_cond:
         pipeline._pending_completions_count += 1
-    pipeline._run_completion_work(
-        pipeline._CompletionWork(
-            event=event,
-            callback=callback,
-            release=release,
-            token=token,
-            manager=manager if manager is not None else Mock(),
-            credited_hashes=lambda: credited_hashes,
-            device=torch.device("cpu"),
-        )
-    )
-    assert token.done.is_set()
+    pipeline._run_completion_work(work)
+    assert work.query()
 
 
 def test_lifecycle_wait_includes_event_gated_host_continuations():
@@ -615,7 +612,7 @@ def test_lifecycle_wait_blocks_on_a_real_host_continuation(completion_lease):
 
     pipeline._ensure_completion_worker_started()
     pipeline._start_launch_completion(
-        Event(), callback, lambda: None, manager=Mock(), credited_hashes=lambda: 0, device=None
+        pipeline._CompletionWork(Event(), callback, lambda: None, Mock(), lambda: 0, None)
     )
     assert callback_entered.wait(1)
     assert not pipeline.wait_for_mining_continuations_idle(0)
@@ -717,7 +714,7 @@ def test_failed_fallback_publication_runs_check_synchronously(
     monkeypatch.setattr(pipeline, "_completion_queue", SimpleNamespace(put_nowait=publish))
 
     pipeline._start_launch_completion(
-        Event(), callback, release, manager=Mock(), credited_hashes=lambda: 0, device=None
+        pipeline._CompletionWork(Event(), callback, release, Mock(), lambda: 0, None)
     )
 
     assert order == ["event", "callback", "release"]

@@ -28,7 +28,7 @@ from miner_base.protocol import (
 from miner_utils import get_logger
 from pearl_gateway.comm.dataclasses import MiningJob
 
-from .act_quant import _FP8_MAX, open_rows, quantize_per_token
+from .act_quant import FP8_MAX, open_rows, quantize_per_token
 from .b_side import shared_copy
 from .mining.gate import cuda_device_index
 from .mining.lottery import (
@@ -116,7 +116,7 @@ def build_fp8_fallback(
     for start in range(0, n, _BUILD_CHUNK_ROWS):
         end = min(start + _BUILD_CHUNK_ROWS, n)
         opened = open_rows(weight[start:end], weight_scale[start:end])
-        scale = opened.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / _FP8_MAX
+        scale = opened.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / FP8_MAX
         w_fp8[start:end] = (opened / scale).to(torch.float8_e4m3fn)
         w_scale[0, start:end] = scale.squeeze(1)
     return w_fp8, w_scale
@@ -197,13 +197,9 @@ class UnminedGemmWorkspace(NamedTuple):
 
 @dataclass
 class BProofContext:
-    """B side of a proof, verified against GPU/CPU ``seed_b``.
-
-    With host planes (``codes``/``scales``) the CPU Merkle tree is built lazily from them.
-    Without (``MINER_PIN_MINING_JOB`` regenerate mode) ``retained`` holds the subtree chaining
-    values computed when the B was published (or their pending computation, for a B the GPU
-    prepared) and ``regenerate(rows)`` re-encodes the committed rows a proof opens.
-    """
+    """B side of a proof, verified against ``seed_b``: the host planes (their Merkle tree
+    built lazily), or under MINER_PIN_MINING_JOB the subtree values ``retained`` at
+    publication (or their pending computation) plus ``regenerate(rows)``."""
 
     key_b: bytes
     ancestor_header: bytes
@@ -226,7 +222,12 @@ class BProofContext:
                 self._commitment = commitment
             return PrebuiltCommitment(self._commitment, self.key_b)
 
-    def _retained_commitment(self) -> RetainedPlanarCommitment:
+    def opening(self) -> "BOpening":
+        """The B side of an opening: the host planes and their prebuilt tree, or (no host
+        planes) a B whose opened rows are regenerated under the retained subtree values."""
+        if self.codes is not None:
+            return BOpening(self.codes, self.scales, self.prebuilt_commitment(), None)
+        assert self.regenerate is not None
         retained = self.retained
         if isinstance(retained, Future):
             retained = retained.result()
@@ -234,17 +235,7 @@ class BProofContext:
             raise RuntimeError("B proof context has neither host planes nor retained subtrees")
         if noise_seed_b(retained.digest, self.key_b, self.p_b) != self.seed_b:
             raise RuntimeError("retained B commitment disagrees with the published seed")
-        return retained
-
-    def opening(self) -> "BOpening":
-        """The B side of an opening: the host planes and their prebuilt tree, or (no host
-        planes) a B whose opened rows are regenerated under the retained subtree values."""
-        if self.codes is not None:
-            return BOpening(self.codes, self.scales, self.prebuilt_commitment(), None)
-        assert self.regenerate is not None
-        return BOpening(
-            None, None, None, RegeneratedB(self._retained_commitment(), self.regenerate)
-        )
+        return BOpening(None, None, None, RegeneratedB(retained, self.regenerate))
 
 
 @dataclass(frozen=True)
@@ -363,17 +354,9 @@ def _mines_on(device: torch.device) -> bool:
     )
 
 
-def _kernels_available() -> bool:
-    try:
-        import pearl_gemm  # noqa: F401
-    except Exception:
-        _LOGGER.opt(exception=True).warning("pearl_gemm import failed; layer will not mine")
-        return False
-    return True
-
-
-@lru_cache(maxsize=256)
-def _b_configs(config_name: str, n: int, k: int):
+def commit_and_prepare_configs(config_name: str, m: int, k: int, leaf: int):
+    """The tuned ``tensor_hash_plus_stats`` (committing at ``leaf``) and ``noisy_quant``
+    configs of an ``(m, k)`` operand, A or B."""
     from pearl_gemm import (
         TensorHashConfig,
         default_noisy_quant_config,
@@ -381,21 +364,22 @@ def _b_configs(config_name: str, n: int, k: int):
         validate_noisy_quant_config,
     )
 
-    commit = TensorHashConfig(
-        **with_committed_leaf(
-            tuned(
-                config_name,
-                "tensor_hash_plus_stats",
-                legal=tensor_hash_plus_stats_record_is_legal,
-                m=n,
-                k=k,
-            ),
-            COMMITMENT_CHUNK_SIZE,
-        )
+    commit_kwargs = tuned(
+        config_name,
+        "tensor_hash_plus_stats",
+        legal=tensor_hash_plus_stats_record_is_legal,
+        m=m,
+        k=k,
     )
-    prepare = replace(default_noisy_quant_config(), **tuned(config_name, "noisy_quant", m=n, k=k))
-    validate_noisy_quant_config(n, k, prepare)
+    commit = TensorHashConfig(**with_committed_leaf(commit_kwargs, leaf))
+    prepare = replace(default_noisy_quant_config(), **tuned(config_name, "noisy_quant", m=m, k=k))
+    validate_noisy_quant_config(m, k, prepare)
     return commit, prepare
+
+
+@lru_cache(maxsize=256)
+def _b_configs(config_name: str, n: int, k: int):
+    return commit_and_prepare_configs(config_name, n, k, COMMITMENT_CHUNK_SIZE)
 
 
 def _allocate_buffers(n: int, k: int, device: torch.device) -> LayerBuffers:
@@ -430,9 +414,13 @@ def supports_layer_shape(n: int, k: int) -> bool:
 
 
 def can_mine_layer(n: int, k: int, device: torch.device, experts: int = 0) -> bool:
-    if not _mines_on(device) or not _kernels_available():
+    if not _mines_on(device):
         return False
-    from pearl_gemm import supports_grouped_mixed_gemm, supports_lottery_family
+    try:
+        from pearl_gemm import supports_grouped_mixed_gemm, supports_lottery_family
+    except Exception:
+        _LOGGER.opt(exception=True).warning("pearl_gemm import failed; layer will not mine")
+        return False
 
     if experts and (n % (experts * MOE_LOTTERY_N) or not supports_grouped_mixed_gemm(device)):
         return False
@@ -481,11 +469,9 @@ def _plane_source_mismatch(
 
 
 def evict_resident_planes(state: LayerState) -> None:
-    """Free a layer's GPU codes/scales planes in place once its B is published; proofs
-    read opened rows from the host planes or regenerate them from ``plane_source``. Each
-    storage shrinks to one element and the planes and their ``plane_aliases`` keep their
-    shape with zero strides, so every view stays in bounds. The registry is re-keyed under
-    its lock. Idempotent."""
+    """Free a layer's GPU planes in place once its B is published (proofs read the host
+    planes or regenerate them). Each storage shrinks to one element and the planes and
+    their ``plane_aliases`` keep their shape with zero strides. Idempotent."""
     if state.plane_source is None and state.weight_cpu is None:
         raise RuntimeError(f"{state.layer_name} cannot regenerate its planes; not evicting them")
     with state.lock, _REGISTRY_LOCK:
@@ -506,12 +492,6 @@ def evict_resident_planes(state: LayerState) -> None:
         if _STATE_REGISTRY.get(old_ptr) is state:
             del _STATE_REGISTRY[old_ptr]
             _STATE_REGISTRY[state.weight.data_ptr()] = state
-
-
-def _host_plane(plane: torch.Tensor) -> torch.Tensor:
-    """The host copy of an encoded plane the CPU B helper and proofs read: in memory, or
-    (MINER_HOST_PLANES_DIR) mapped from a file on local disk."""
-    return shared_copy(plane, directory=miner_settings().host_planes_dir)
 
 
 def create_layer_state(
@@ -568,6 +548,10 @@ def create_layer_state(
                 f"({mismatch}); keeping host planes"
             )
             plane_source = None
+    # The host planes the CPU B helper and proofs read: in memory, or mapped from a file
+    # under MINER_HOST_PLANES_DIR.
+    host_dir = miner_settings().host_planes_dir
+    keep_host = plane_source is None
 
     return LayerState(
         experts=experts,
@@ -576,8 +560,8 @@ def create_layer_state(
         layer_id=next(_NEXT_LAYER_ID),
         weight=weight,
         weight_scale=weight_scale,
-        weight_cpu=_host_plane(weight) if plane_source is None else None,
-        weight_scale_cpu=_host_plane(weight_scale) if plane_source is None else None,
+        weight_cpu=shared_copy(weight, directory=host_dir) if keep_host else None,
+        weight_scale_cpu=shared_copy(weight_scale, directory=host_dir) if keep_host else None,
         plane_source=plane_source,
         n=n,
         k=k,

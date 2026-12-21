@@ -5,9 +5,10 @@ from pearl_gemm import R
 from vllm_miner.plugin import memory
 
 
-def test_peak_reservation_is_zero_without_cuda_graphs(monkeypatch):
+@pytest.mark.parametrize("cause", ["eager", "no_mining"])
+def test_peak_reservation_is_zero_without_graphs_or_mining(monkeypatch, cause):
     """Mining runs only in captured CUDA graphs: a worker that captures none
-    (``--enforce-eager``) serves unmined and keeps nothing off the KV cache."""
+    (``--enforce-eager``), or has mining off, keeps nothing off the KV cache."""
     from vllm_miner.mining import graphs
 
     state = SimpleNamespace(
@@ -19,12 +20,12 @@ def test_peak_reservation_is_zero_without_cuda_graphs(monkeypatch):
         top_k=0,
         weight=SimpleNamespace(device="cuda:0"),
     )
-    monkeypatch.setattr(graphs, "_captures_graphs", False)
+    monkeypatch.setattr(graphs, "_captures_graphs", cause == "no_mining")
     monkeypatch.setattr(memory, "all_states", lambda: [state])
-    monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     monkeypatch.setattr(
-        memory, "launch_bytes", lambda *_args: pytest.fail("eager serving sized a launch")
+        memory, "miner_settings", lambda: SimpleNamespace(no_mining=cause == "no_mining")
     )
+    monkeypatch.setattr(memory, "launch_bytes", lambda *_args: pytest.fail("sized a launch"))
 
     assert memory.estimate_peak_mining_bytes() == 0
 
@@ -39,17 +40,6 @@ def test_moe_launch_bytes_cover_the_gathered_operands():
     gathered = cum_m * k + 2 * cum_m * 2 * R + 2 * cum_m  # A', A peel, alpha A
     assert extra >= gathered + 4 * cum_m  # + at least the routing table
     assert extra < gathered + cum_m * k  # no int8 codes copy
-
-
-def test_peak_reservation_is_zero_when_mining_is_disabled(monkeypatch):
-    monkeypatch.setattr(memory, "miner_settings", lambda: SimpleNamespace(no_mining=True))
-    monkeypatch.setattr(
-        memory,
-        "all_states",
-        lambda: [SimpleNamespace(mineable=True, has_host_planes=False)],
-    )
-
-    assert memory.estimate_peak_mining_bytes() == 0
 
 
 def test_graph_replay_reserves_one_launch_at_the_dense_capture_cap(monkeypatch):

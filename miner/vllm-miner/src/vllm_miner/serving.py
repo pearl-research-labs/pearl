@@ -7,15 +7,15 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from .act_quant import quantize_per_token_into
+from .act_quant import quantize_per_token
 from .layer_state import LayerState, device_config_name
 from .mining import graphs
 from .mining.pipeline import (
-    _configs,
     fallback_ready,
     hit_signal_for,
     lottery_tile,
     pick_bucket,
+    pipeline_configs,
     serve_tile_rows,
 )
 
@@ -66,12 +66,12 @@ def _launch(
         raise RuntimeError(
             f"B' fallback for {state.layer_name}: bucket {bucket} was not compiled before capture"
         )
-    gemm_config = _configs(
+    gemm_config = pipeline_configs(
         device_config_name(device), bucket, state.n, k, device=state.committed_device
     )[3]
 
     a_prime = torch.empty(bucket, k, dtype=torch.float8_e4m3fn, device=device)
-    x_scale = quantize_per_token_into(x2d.contiguous(), a_prime)
+    _, x_scale = quantize_per_token(x2d.contiguous(), out=a_prime)
     a_peel, alpha_a = peel_unmined(state, a_prime, x_scale, m)
     # The committed planes are read only by a hit snapshot, which
     # record_hits=False never takes: alias them onto A' (same byte sizes).

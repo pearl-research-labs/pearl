@@ -1,9 +1,6 @@
-"""The opaque ``pearl::apply_linear`` torch custom op and the captured MoE mining entry point.
-
-Mining runs only inside captured CUDA graphs: a captured launch within its kind's capture
-bounds records the mined pipeline, and every eager forward (all of them under
-``--enforce-eager``) serves unmined.
-"""
+"""The opaque ``pearl::apply_linear`` torch custom op and the captured MoE mining entry point:
+a captured launch within its kind's capture bounds records the mined pipeline; eager
+forwards serve unmined."""
 
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -34,11 +31,9 @@ _LOGGER = get_logger(__name__)
 def _captured_admission(
     state: LayerState, m_tokens: int, kind: "graphs.LaunchKind" = "dense"
 ) -> tuple[int, JobContext] | None:
-    """The ``(bucket, context)`` a captured ``kind`` launch of ``m_tokens`` (gathered) rows
-    records against, or None when the graph records the unmined path: only inside
-    :func:`graphs.capture_window` and the kind's capture bounds; the decode pad launch
-    (``moe``) in FULL graphs only, the dense and gathered-row (``moe_rows``) launches at a
-    variant warmup compiled."""
+    """The ``(bucket, context)`` a captured ``kind`` launch of ``m_tokens`` rows mines with,
+    or None (unmined): inside the capture window and the kind's bounds only, the decode pad
+    launch (``moe``) in FULL graphs only, the others at a variant warmup compiled."""
     if not graphs.in_capture_window() or not state.mineable:
         return None
     if bool(state.experts) == (kind == "dense"):
@@ -82,7 +77,7 @@ def _try_mine(
 
 def moe_launch_admissible(state: LayerState, m_tokens: int) -> bool:
     """Whether :func:`try_mine_moe` would record a captured launch over ``m_tokens`` gathered
-    rows now, judged on the host alone, before paying for its input (an EP planes all-gather)."""
+    rows now, judged before paying for its input (an EP planes all-gather)."""
     if not torch.cuda.is_current_stream_capturing():
         return False
     return _captured_moe_capture(state, m_tokens) is not None
@@ -129,10 +124,8 @@ def try_mine_moe[T](
     topk_ids: torch.Tensor,
     tail: "Callable[[MoeOutput, MoeRouting], T]",
 ) -> T | None:
-    """Mine one MoE layer's first grouped GEMM when admissible; else return None.
-
-    Only under a capture: a launch over the committed planes of gathered real rows and its
-    ``tail`` are recorded into the graph; every replay rebuilds the routing on the device."""
+    """Record one MoE layer's mined first grouped GEMM over gathered real rows and its
+    ``tail`` into the graph being captured when admissible; else return None."""
     rows = planes.codes
     m_tokens = rows.shape[0]
     problem = topk_ids_shape_error(topk_ids, m_tokens, state.top_k)
@@ -176,19 +169,14 @@ def _apply_linear_impl(
         )
 
     out = _try_mine(state, x2d, bias)
-    if out is None:
-        out = _fallback(state, x2d, bias)
-    return out.reshape(*x.shape[:-1], out.shape[-1])
-
-
-def _fallback(state: LayerState, x2d: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
-    """The unmined forward: the FP8 weight copy, else the published B'."""
-    if state.w_fp8 is not None and state.w_fp8_scale is not None:
-        return fp8_fallback_gemm(x2d, state.w_fp8, state.w_fp8_scale, bias, torch.bfloat16)
-    if not state.b_prime_published:
+    if out is None and state.w_fp8 is not None and state.w_fp8_scale is not None:
+        out = fp8_fallback_gemm(x2d, state.w_fp8, state.w_fp8_scale, bias, torch.bfloat16)
+    elif out is None:
         # Load-time publication installs the FP8 copy when it cannot publish B'.
-        raise RuntimeError(f"pearl::apply_linear: {state.layer_name} has no published B'")
-    return unmined_dense_forward(state, x2d, bias)
+        if not state.b_prime_published:
+            raise RuntimeError(f"pearl::apply_linear: {state.layer_name} has no published B'")
+        out = unmined_dense_forward(state, x2d, bias)
+    return out.reshape(*x.shape[:-1], out.shape[-1])
 
 
 @torch.library.register_fake("pearl::apply_linear")

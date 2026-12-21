@@ -33,7 +33,6 @@ from ..settings import is_layer_ignored, pinned_regeneration, runtime_settings
 from .upcast import UpcastBudgetError, reconstruct_bf16
 
 _LOGGER = get_logger("vllm.pearl_miner")
-_DIRECT_WEIGHT_READ_SUFFIXES = (".kv_b_proj",)
 _TensorSnapshot = tuple[dict[str, Any], dict[str, Any]]
 
 
@@ -76,6 +75,27 @@ def _restore_tensors(layer: torch.nn.Module, snapshot: _TensorSnapshot) -> None:
             target.update(saved)
 
 
+def _drop_source_tensors(layer: torch.nn.Module) -> _TensorSnapshot:
+    """Free a delegate's packed tensors (all but the bias) before encoding."""
+    snapshot = _snapshot_tensors(layer)
+    for name in list(getattr(layer, "_parameters", None) or {}):
+        if name != "bias":
+            del layer._parameters[name]
+    getattr(layer, "_buffers", {}).clear()
+    return snapshot
+
+
+def _replace_parameter(
+    layer: torch.nn.Module, name: str, tensor: torch.Tensor
+) -> torch.nn.Parameter:
+    # Not vLLM's replace_parameter: it copies into the original BF16 storage, which breaks
+    # the data_ptr lookup of the state's tensors.
+    getattr(layer, "_parameters", {}).pop(name, None)
+    param = torch.nn.Parameter(tensor, requires_grad=False)
+    layer.register_parameter(name, param)
+    return param
+
+
 class PearlLinearMethod(UnquantizedLinearMethod):
     """Encodes a mineable linear layer's BF16 weight to FP10 and routes apply through
     pearl::apply_linear."""
@@ -113,20 +133,6 @@ class PearlLinearMethod(UnquantizedLinearMethod):
             **extra_weight_attrs,
         )
 
-    @staticmethod
-    def _install_state_parameters(layer: torch.nn.Module, state: LayerState) -> None:
-        # Re-register instead of vLLM's replace_parameter, which copies into the
-        # original BF16 storage and breaks data_ptr lookup.
-        weight_param = torch.nn.Parameter(state.weight, requires_grad=False)
-        if "weight" in getattr(layer, "_parameters", {}):
-            delattr(layer, "weight")
-        layer.register_parameter("weight", weight_param)
-        if "weight_scale" in getattr(layer, "_parameters", {}):
-            delattr(layer, "weight_scale")
-        scale_param = torch.nn.Parameter(state.weight_scale, requires_grad=False)
-        layer.register_parameter("weight_scale", scale_param)
-        state.plane_aliases = [weight_param, scale_param]
-
     def _device(self, layer: torch.nn.Module) -> torch.device:
         weight = getattr(layer, "weight", None)
         data = getattr(weight, "data", weight)
@@ -142,15 +148,6 @@ class PearlLinearMethod(UnquantizedLinearMethod):
             self._serve_via_source = True
         else:
             super().process_weights_after_loading(layer)
-
-    def _clear_source_tensors(self, layer: torch.nn.Module) -> _TensorSnapshot:
-        snapshot = _snapshot_tensors(layer)
-        for name in list(getattr(layer, "_parameters", None) or {}):
-            if name != "bias":
-                del layer._parameters[name]
-        for name in list(getattr(layer, "_buffers", None) or {}):
-            del layer._buffers[name]
-        return snapshot
 
     def _load_bf16_weight(
         self, layer: torch.nn.Module, n: int, k: int, device: torch.device
@@ -203,9 +200,7 @@ class PearlLinearMethod(UnquantizedLinearMethod):
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         snapshot = (
-            self._clear_source_tensors(layer)
-            if self.source is not None
-            else _snapshot_tensors(layer)
+            _drop_source_tensors(layer) if self.source is not None else _snapshot_tensors(layer)
         )
         graphs.detect_graph_capture()
         try:
@@ -218,7 +213,10 @@ class PearlLinearMethod(UnquantizedLinearMethod):
                 serve_from_published_weights=graphs.enabled(),
             )
             try:
-                self._install_state_parameters(layer, state)
+                state.plane_aliases = [
+                    _replace_parameter(layer, "weight", state.weight),
+                    _replace_parameter(layer, "weight_scale", state.weight_scale),
+                ]
                 register_state(state)
             except BaseException:
                 unregister_state(state)
@@ -237,7 +235,7 @@ class PearlLinearMethod(UnquantizedLinearMethod):
         # otherwise run DeepGEMM over the Pearl parameters that replaced its weight.
         vars(layer).pop("deep_gemm_warmup_provider", None)
         self._state = state
-        _publish_at_load(state)
+        publish_layer_at_load(state)
         if state.unmined_workspace is not None:
             from ..b_side.prepare import publish_serving_weights_at_load
 
@@ -250,9 +248,13 @@ class PearlLinearMethod(UnquantizedLinearMethod):
         # encoded from in place; the checkpoint rows must be requantized the same way.
         provider = getattr(layer, "deep_gemm_warmup_provider", None)
         ue8m0 = bool(getattr(provider, "use_deep_gemm_e8m0", False))
-        return _checkpoint_plane_source(
+        block = getattr(self.source, "weight_block_size", None) or getattr(
+            getattr(self.source, "quant_config", None), "weight_block_size", None
+        )
+        block = None if block is None else (int(block[0]), int(block[1]))
+        return checkpoint_plane_source(
             lambda model, revision: CheckpointLinearRows(
-                self.prefix, n, k, _block_of(self.source), model, revision, ue8m0=ue8m0
+                self.prefix, n, k, block, model, revision, ue8m0=ue8m0
             )
         )
 
@@ -278,7 +280,7 @@ def _checkpoint_location() -> tuple[str, str | None]:
     return vllm_config.model_config.model, vllm_config.model_config.revision
 
 
-def _checkpoint_plane_source(
+def checkpoint_plane_source(
     make: Callable[[str, str | None], PlaneSource],
 ) -> PlaneSource | None:
     """Under MINER_PIN_MINING_JOB, a plane source re-reading this layer's checkpoint rows
@@ -296,14 +298,7 @@ def _checkpoint_plane_source(
         return None
 
 
-def _block_of(source: Any) -> tuple[int, int] | None:
-    block = getattr(source, "weight_block_size", None) or getattr(
-        getattr(source, "quant_config", None), "weight_block_size", None
-    )
-    return None if block is None else (int(block[0]), int(block[1]))
-
-
-def _publish_at_load(state: LayerState) -> None:
+def publish_layer_at_load(state: LayerState) -> None:
     """MINER_PIN_MINING_JOB: CPU B prepares and publishes the pinned job's B now, and the GPU
     planes are evicted when a plane source regenerates them. Failures leave the layer to the
     regular preparation paths."""
@@ -443,11 +438,10 @@ class PearlConfig(QuantizationConfig):
         if not isinstance(layer, LinearBase):
             return self._non_linear_method(layer, prefix, source_method)
 
-        if prefix == "kv_b_proj" or prefix.endswith(_DIRECT_WEIGHT_READ_SUFFIXES):
+        direct_read = prefix.rsplit(".", 1)[-1] == "kv_b_proj"
+        if direct_read:
             _LOGGER.warning("Pearl leaves direct-read MLA kv_b_proj weights on the source scheme.")
-            return source_method if source_method is not None else UnquantizedLinearMethod()
-
-        if is_layer_ignored(prefix, runtime_settings().ignored_layers):
+        if direct_read or is_layer_ignored(prefix, runtime_settings().ignored_layers):
             return source_method if source_method is not None else UnquantizedLinearMethod()
 
         if source_method is None:

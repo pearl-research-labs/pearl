@@ -119,38 +119,31 @@ def _reload_with_boundary(
     return _defer_reload_until_paused(self, pause_future, run_reload)
 
 
-def _make_collective_rpc_wrapper(original: Callable[..., object]) -> Callable[..., object]:
-    def collective_rpc_with_reload_boundary(
-        self: object,
-        method: str | Callable[..., Any],
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> object:
-        if method == "reload_weights" or getattr(method, "__name__", None) == "reload_weights":
-            return _reload_with_boundary(self, original, method, timeout, args, kwargs)
-        return original(self, method, timeout, args, kwargs)
-
-    return collective_rpc_with_reload_boundary
+def collective_rpc(
+    original: Callable[..., object],
+    self: object,
+    method: str | Callable[..., Any],
+    timeout: float | None = None,
+    args: tuple = (),
+    kwargs: dict[str, Any] | None = None,
+) -> object:
+    if method == "reload_weights" or getattr(method, "__name__", None) == "reload_weights":
+        return _reload_with_boundary(self, original, method, timeout, args, kwargs)
+    return original(self, method, timeout, args, kwargs)
 
 
-def _make_sleep_wrapper(original: Callable[..., object]) -> Callable[..., object]:
-    def sleep_refusing_weight_rewrites(
-        self: object, level: int = 1, *args: object, **kwargs: object
-    ) -> object:
-        # EngineCore.sleep pauses (and aborts) before the workers see the level; a level
-        # they refuse must fail first.
-        if level >= 2:
-            _refuse_if_any_worker_does(self, type(self).collective_rpc, f"sleep(level={level})")
-        return original(self, level, *args, **kwargs)
-
-    return sleep_refusing_weight_rewrites
+def sleep(
+    original: Callable[..., object], self: object, level: int = 1, *args: object, **kwargs: object
+) -> object:
+    # EngineCore.sleep pauses (and aborts) before the workers see the level; a level
+    # they refuse must fail first.
+    if level >= 2:
+        _refuse_if_any_worker_does(self, type(self).collective_rpc, f"sleep(level={level})")
+    return original(self, level, *args, **kwargs)
 
 
 def install_engine_reload_boundary() -> None:
-    """Wrap ``EngineCore.collective_rpc`` and ``EngineCore.sleep`` (every process; touches
-    no CUDA)."""
     from vllm.v1.engine.core import EngineCore
 
-    wrap_callable_once(EngineCore, "collective_rpc", _make_collective_rpc_wrapper)
-    wrap_callable_once(EngineCore, "sleep", _make_sleep_wrapper)
+    wrap_callable_once(EngineCore, "collective_rpc", collective_rpc)
+    wrap_callable_once(EngineCore, "sleep", sleep)

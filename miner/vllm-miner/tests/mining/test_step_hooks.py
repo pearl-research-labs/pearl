@@ -49,8 +49,8 @@ def test_serving_steps_publish_and_complete_only_when_mining_in_graphs(monkeypat
         graph_hooks, "run_serving_step_completion", lambda: events.append("complete")
     )
 
-    wrap_callable_once(FakeRunner, "execute_model", graph_hooks._make_execute_model_wrapper)
-    wrap_callable_once(FakeRunner, "sample_tokens", graph_hooks._make_sample_tokens_wrapper)
+    wrap_callable_once(FakeRunner, "execute_model", graph_hooks._execute_model)
+    wrap_callable_once(FakeRunner, "sample_tokens", graph_hooks._sample_tokens)
     runner = FakeRunner()
     assert runner.execute_model(SimpleNamespace(), dummy_run=True) == "executed"
     assert events == ["execute"]

@@ -48,11 +48,8 @@ COMPLETION_INFLIGHT_LIMIT = 2
 
 _local = threading.local()
 _lock = threading.Lock()
-# Whether this worker captures CUDA graphs (decided at weight loading, where
-# vLLM's config is current; see :func:`detect_graph_capture`).
+# Both set by :func:`detect_graph_capture` at weight loading.
 _captures_graphs = False
-# The first decoder-layer index of the MTP drafter, None without one (decided
-# with ``_captures_graphs``; see :func:`mtp_first_layer`).
 _mtp_first_layer: int | None = None
 _LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 # Replay credit keyed by the identity of the job sampled at each replay's
@@ -74,12 +71,12 @@ _profiled_launches: frozenset[tuple[int, int]] = frozenset()
 _PENDING_REPLAY_CREDIT_CAP = 1 << 50
 
 # Captured MoE launches: per device, the freeze slot every launch's epilogue
-# freezes a hit into; per MoE layer, its (1,) int64 tile-rows counter, views
-# of one contiguous backing per device where they fit (one D2H per drain).
+# freezes a hit into; per MoE layer, its (1,) int64 tile-rows counter. The first
+# counters are views of one backing, in ``_moe_tile_rows_order`` (one D2H per drain);
+# counters past its capacity or on another device are standalone.
 _moe_slots: dict[int, "MoeFreezeSlot"] = {}
 _moe_tile_rows: dict[int, torch.Tensor] = {}
 _moe_tile_rows_order: list[int] = []
-_moe_tile_rows_views: list[torch.Tensor] = []
 _moe_tile_rows_backing: torch.Tensor | None = None
 # The jobs (``id``, None for no job) sampled by the mined replays since the
 # last drain: the counters' rows credit only when exactly the live job is.
@@ -93,8 +90,8 @@ _drop_next_moe_drain = False
 
 
 def detect_graph_capture() -> None:
-    """Record whether this worker will capture CUDA graphs and which of its
-    layers belong to an MTP drafter (call under vLLM's config)."""
+    """Record whether this worker captures CUDA graphs and where its MTP drafter's layers
+    start (call under vLLM's config)."""
     from vllm.config import get_current_vllm_config_or_none
 
     global _captures_graphs, _mtp_first_layer
@@ -151,7 +148,6 @@ def capture_bounds(kind: LaunchKind, layer_name: str = "") -> tuple[int, int]:
 
 
 def mined_buckets(kind: LaunchKind, layer_name: str = "") -> tuple[int, ...]:
-    """The graph buckets a captured ``kind`` launch of ``layer_name`` mines at."""
     floor, ceiling = capture_bounds(kind, layer_name)
     return tuple(bucket for bucket in BUCKETS if floor <= bucket <= ceiling)
 
@@ -170,19 +166,15 @@ def layer_buckets(state: "LayerState") -> tuple[int, ...]:
 
 
 def hit_signal_rows() -> int:
-    """Rows a dense hit payload can reach (the hit signal's capacity)."""
+    """Rows a dense hit payload can reach: the hit signal's capacity."""
     return max(mined_buckets("dense"))
 
 
 @contextlib.contextmanager
 def capture_window() -> Iterator[None]:
-    """Mark the enclosing vLLM capture as mining-recording.
-
-    Thread-local and reentrant: only the capture thread's launches record mining, so a
-    third-party capture elsewhere never bakes mining kernels into a graph this runtime does
-    not credit. Primes the device's persistent buffers first (:func:`prime_moe_launches`):
-    nothing may be allocated outside the graph pool inside a capture.
-    """
+    """Mark the enclosing vLLM capture as mining-recording (thread-local and reentrant, so
+    another thread's capture never records mining). Primes the device's persistent buffers
+    first: nothing may be allocated outside the graph pool inside a capture."""
     from ..moe.decode_pad import forget_recorded
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -254,7 +246,6 @@ def profiling_capture() -> Iterator[None]:
 
 
 def clear_profiled_launches() -> None:
-    """Discard the previous graph-pool measurement before a new profile."""
     global _profiled_launches
     _profiled_launches = frozenset()
 
@@ -270,16 +261,13 @@ def _install_capture_end_hooks() -> None:
     that stream unjoined. Outside a window the wrapper only calls through."""
     from ..moe.decode_pad import join_pad_stream
 
-    def make_wrapper(original: Callable) -> Callable:
-        def capture_end(self: torch.cuda.CUDAGraph) -> None:
-            if in_capture_window():
-                join_pad_stream(torch.device("cuda", torch.cuda.current_device()))
-            original(self)
-
-        return capture_end
+    def capture_end(original: Callable, self: torch.cuda.CUDAGraph) -> None:
+        if in_capture_window():
+            join_pad_stream(torch.device("cuda", torch.cuda.current_device()))
+        original(self)
 
     with _lock:
-        wrap_callable_once(torch.cuda.CUDAGraph, "capture_end", make_wrapper)
+        wrap_callable_once(torch.cuda.CUDAGraph, "capture_end", capture_end)
 
 
 @contextlib.contextmanager
@@ -291,7 +279,6 @@ def graph_submission() -> Iterator[None]:
 
 
 def record_captured_launch(layer_id: int, credit: int, *, bucket: int | None = None) -> None:
-    """Append one captured launch to the capture thread's manifest."""
     manifest = getattr(_local, "capture_manifest", None)
     if manifest is None:
         manifest = _local.capture_manifest = []
@@ -312,7 +299,6 @@ def capture_manifest_since(start: int) -> Manifest:
 
 
 def truncate_capture_manifest(start: int) -> None:
-    """Drop the launches recorded since ``start`` from the capture thread's manifest."""
     manifest = getattr(_local, "capture_manifest", None)
     if manifest is not None:
         del manifest[start:]
@@ -365,7 +351,6 @@ def moe_slot_capacity(states) -> tuple[int, int, int, int] | None:
     states = list(states)
     if not states:
         return None
-    # The largest bucket a captured MoE launch (decode pad or gathered rows) records at.
     ceiling = max(MOE_MAX_BUCKET, MOE_ROWS_MAX_BUCKET)
     max_m = max(bucket for bucket in BUCKETS if bucket <= ceiling)
     return (
@@ -377,10 +362,9 @@ def moe_slot_capacity(states) -> tuple[int, int, int, int] | None:
 
 
 def prime_moe_launches(device: torch.device) -> None:
-    """Allocate the device's freeze slot and every MoE layer's tile counter, and load the
-    epilogue kernel (pre-capture; nothing here may run inside one). Layers registered after
-    the slot was sized are admitted to a capture only if they fit it. Without an MoE layer
-    on ``device``, nothing (not even the hit signal) is touched."""
+    """Before a capture: allocate the device's freeze slot and every MoE layer's tile counter
+    and load the epilogue kernel. Layers registered after the slot was sized are admitted
+    only if they fit it. Without an MoE layer on ``device`` nothing is touched."""
     if not enabled():
         return
     from ..layer_state import all_states
@@ -394,31 +378,23 @@ def prime_moe_launches(device: torch.device) -> None:
     capacity = moe_slot_capacity(states)
     index = cuda_device_index(device)
     created = None
-    # Primed from capture paths that may run under inference mode; the step
-    # drain later zeroes the counters outside it.
+    # Capture paths may run under inference mode; the step drain zeroes the counters outside it.
     with _lock, torch.inference_mode(False):
         if capacity is not None and index not in _moe_slots:
             created = _moe_slots[index] = MoeFreezeSlot(*capacity, device)
         if not _moe_tile_rows:
-            _moe_tile_rows_backing = None
             _moe_tile_rows_order.clear()
-            _moe_tile_rows_views.clear()
-        missing = [s for s in states if s.layer_id not in _moe_tile_rows]
-        if missing and _moe_tile_rows_backing is None and not _moe_tile_rows:
-            capacity_rows = max(256, len(missing))
-            _moe_tile_rows_backing = torch.zeros(capacity_rows, dtype=torch.int64, device=device)
-        for state in missing:
-            backing = _moe_tile_rows_backing
-            if (
-                backing is not None
-                and backing.device == device
-                and len(_moe_tile_rows_order) < backing.numel()
-            ):
-                slot_index = len(_moe_tile_rows_order)
-                view = backing[slot_index : slot_index + 1]
-                _moe_tile_rows[state.layer_id] = view
+            _moe_tile_rows_backing = torch.zeros(
+                max(256, len(states)), dtype=torch.int64, device=device
+            )
+        backing = _moe_tile_rows_backing
+        for state in states:
+            if state.layer_id in _moe_tile_rows:
+                continue
+            used = len(_moe_tile_rows_order)
+            if backing is not None and backing.device == device and used < backing.numel():
+                _moe_tile_rows[state.layer_id] = backing[used : used + 1]
                 _moe_tile_rows_order.append(state.layer_id)
-                _moe_tile_rows_views.append(view)
             else:
                 _moe_tile_rows[state.layer_id] = torch.zeros(1, dtype=torch.int64, device=device)
     if created is not None:
@@ -484,15 +460,11 @@ class MoeTileRows:
 
 
 def drain_moe_tile_rows(job: object) -> MoeTileRows | None:
-    """Copy the counters to the host and zero them, on the current (replay) stream; None when
-    no mined replay ran since the last drain.
-
-    The rows credit ``job`` only if every replay since the last drain sampled exactly that
-    job, and only for layers no replay found unpublished for it; the rest drop here,
-    fail-closed, like stale dense replay credit. The first drain after a lifecycle reset
-    credits nothing. The provenance is cleared only once the copy and zero are enqueued, so
-    a failure leaves the rows attached to their jobs.
-    """
+    """Copy the counters to the host and zero them on the replay stream; None when no mined
+    replay ran since the last drain. The rows credit ``job`` only if every replay since the
+    last drain sampled exactly it, and only for untainted layers; the first drain after a
+    reset credits nothing. Provenance clears only once the copy is enqueued, so a failure
+    leaves the rows attached to their jobs."""
     global _drop_next_moe_drain
     with _lock:
         tokens = set(_moe_replay_tokens)
@@ -500,14 +472,8 @@ def drain_moe_tile_rows(job: object) -> MoeTileRows | None:
         retired = _drop_next_moe_drain
         counters = dict(_moe_tile_rows)
         backing = _moe_tile_rows_backing
-        contiguous = (
-            backing is not None
-            and len(counters) == len(_moe_tile_rows_order) > 0
-            and all(
-                counters.get(layer_id) is view
-                for layer_id, view in zip(_moe_tile_rows_order, _moe_tile_rows_views, strict=True)
-            )
-        )
+        # Every counter is a backing view: one copy and one zero cover them all.
+        contiguous = backing is not None and len(counters) == len(_moe_tile_rows_order) > 0
         layer_ids = tuple(_moe_tile_rows_order) if contiguous else tuple(counters)
     if not tokens or not counters:
         return None

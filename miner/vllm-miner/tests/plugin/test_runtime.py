@@ -1,6 +1,7 @@
 import contextlib
 import sys
 import threading
+from functools import partial
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -212,7 +213,7 @@ def test_profile_only_and_real_captures_both_run_under_the_capture_gate(monkeypa
         events.append(("capture", profile_only, _gate_raised()))
         return 7
 
-    wrapped = runtime._make_capture_model_wrapper(original)
+    wrapped = partial(runtime._capture_model, original)
     assert wrapped(object(), profile_only=True) == 7
     assert events == [("capture", True, True)]
     assert wrapped(object()) == 7
@@ -282,8 +283,8 @@ def test_worker_shutdown_runs_native_cleanup_after_admission_close_failure(monke
     monkeypatch.setattr(runtime, "close_mining_admission", fail_admission_close)
     monkeypatch.setattr(runtime, "delete_state", lambda: events.append("delete-state"))
     monkeypatch.setattr(runtime, "clear_state_registry", lambda: events.append("clear-registry"))
-    wrapped = runtime._make_worker_shutdown_wrapper(
-        lambda _self: events.append("native-shutdown") or "stopped"
+    wrapped = partial(
+        runtime._shutdown, lambda _self: events.append("native-shutdown") or "stopped"
     )
 
     with pytest.raises(RuntimeError, match="close failed"):
@@ -312,7 +313,7 @@ def test_worker_shutdown_preserves_native_failure_after_mining_failure(monkeypat
 
     monkeypatch.setattr(runtime, "delete_state", fail_mining_cleanup)
     monkeypatch.setattr(runtime, "clear_state_registry", lambda: events.append("clear-registry"))
-    wrapped = runtime._make_worker_shutdown_wrapper(fail_native_cleanup)
+    wrapped = partial(runtime._shutdown, fail_native_cleanup)
 
     with pytest.raises(ValueError, match="native cleanup failed"):
         wrapped(object())
@@ -332,7 +333,7 @@ def test_worker_memory_profile_wrapper_uses_the_hard_gate(monkeypatch):
         return "profiled"
 
     monkeypatch.setattr(runtime, "mining_suspended_for_capture", _capture_scope)
-    wrapped = runtime._make_profile_wrapper("determine_available_memory")(original)
+    wrapped = partial(runtime._profile("determine_available_memory"), original)
 
     assert wrapped(object()) == "profiled"
     assert observed == [(True, False)]
@@ -346,7 +347,7 @@ def test_worker_memory_profile_reserves_bounded_mining_work(
 
     monkeypatch.setattr(runtime, "mining_suspended_for_capture", _capture_scope)
     monkeypatch.setattr(runtime, "estimate_peak_mining_bytes", lambda: reserve)
-    wrapped = runtime._make_available_memory_wrapper(lambda _self: available)
+    wrapped = partial(runtime._determine_available_memory, lambda _self: available)
 
     assert wrapped(object()) == expected
 
@@ -368,7 +369,7 @@ def test_capture_timeout_refuses_to_call_vllm_capture(monkeypatch):
     monkeypatch.setattr(gate, "_producer_permanently_suspended", False)
     monkeypatch.setattr(gate, "wait_for_mining_producers_idle", never_idle)
 
-    wrapped = runtime._make_capture_model_wrapper(original)
+    wrapped = partial(runtime._capture_model, original)
     with pytest.raises(TimeoutError, match="vLLM CUDA-graph capture"):
         wrapped(object())
 
@@ -382,7 +383,7 @@ def test_capture_timeout_refuses_to_call_vllm_capture(monkeypatch):
 
 
 def test_worker_warmup_wrapper_prepares_mining_after_warmup(monkeypatch):
-    from vllm_miner.plugin.runtime import _make_worker_warmup_wrapper
+    from vllm_miner.plugin.runtime import _warm_up_model
 
     events: list[str] = []
     monkeypatch.setattr(
@@ -393,7 +394,7 @@ def test_worker_warmup_wrapper_prepares_mining_after_warmup(monkeypatch):
         events.append("warmup")
         return "done"
 
-    wrapped = _make_worker_warmup_wrapper(original)
+    wrapped = partial(_warm_up_model, original)
     assert wrapped(object()) == "done"
     assert events == ["warmup", "prepare"]
 
@@ -438,7 +439,7 @@ def test_graph_replay_capture_prepares_b_then_records_inside_the_window(monkeypa
     def original(_self, *, profile_only=False):
         events.append(("capture", profile_only, graphs.in_capture_window()))
 
-    wrapped = runtime._make_capture_model_wrapper(original)
+    wrapped = partial(runtime._capture_model, original)
     wrapped(object(), profile_only=True)
     wrapped(object())
     # The memory-profile capture records the unmined path.

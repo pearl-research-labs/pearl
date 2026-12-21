@@ -2,7 +2,6 @@
 
 import re
 from collections.abc import Iterable
-from functools import cache
 from typing import Annotated, Literal, cast
 
 from miner_base.settings import MinerSettings
@@ -86,8 +85,7 @@ def set_miner_settings(settings: MinerSettings) -> None:
 def load_time_cpu_b(settings: MinerSettings | None = None) -> bool:
     """MINER_PIN_MINING_JOB or MINER_CPU_B_ONLY with mining on: each layer's B is prepared on
     the CPU and published at load, and its GPU planes are freed."""
-    if settings is None:
-        settings = miner_settings()
+    settings = settings or miner_settings()
     return (settings.pin_mining_job or settings.cpu_b_only) and not settings.no_mining
 
 
@@ -98,16 +96,9 @@ def pinned_regeneration() -> bool:
     return settings.pin_mining_job and not settings.no_mining
 
 
-@cache
-def _compiled(entry: str) -> re.Pattern[str]:
-    return re.compile(entry[3:])
-
-
 def is_layer_ignored(prefix: str, ignored_layers: tuple[str, ...]) -> bool:
-    for entry in ignored_layers:
-        if entry.startswith("re:"):
-            if _compiled(entry).match(prefix):
-                return True
-        elif entry == prefix:
-            return True
-    return False
+    """Whether ``prefix`` equals an entry, or matches an entry's ``re:`` pattern."""
+    return any(
+        re.match(entry[3:], prefix) if entry.startswith("re:") else entry == prefix
+        for entry in ignored_layers
+    )

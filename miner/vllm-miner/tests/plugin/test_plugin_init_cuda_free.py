@@ -93,25 +93,3 @@ def test_worker_listener_failure_preserves_native_serving(monkeypatch):
     )
 
     _init_runtime_if_cuda(wrapper)
-
-
-def test_tp_workers_boot_process_local_mining_runtime(monkeypatch):
-    import vllm_miner.plugin.runtime as runtime
-    from vllm_miner.plugin.register import _init_runtime_if_cuda
-
-    initialized = []
-    monkeypatch.setattr(
-        runtime,
-        "ensure_pearl_runtime_initialized",
-        lambda: initialized.append("runtime"),
-    )
-    wrapper = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            device_config=SimpleNamespace(device_type="cuda"),
-            parallel_config=SimpleNamespace(tensor_parallel_size=8),
-        )
-    )
-
-    _init_runtime_if_cuda(wrapper)
-
-    assert initialized == ["runtime"]
