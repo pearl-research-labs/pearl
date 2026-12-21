@@ -146,7 +146,7 @@ def test_eager_forward_serves_unmined(layer, monkeypatch):
         reached.append(m_tokens)
         return None  # no bucket: the caller falls back without touching the GPU
 
-    monkeypatch.setattr(pipeline, "pick_bucket", reach_detector)
+    monkeypatch.setattr(linear_op, "pick_bucket", reach_detector)
     monkeypatch.setattr(settings, "_miner_settings", MinerSettings(no_mining=False))
     layer.job_ctx = SimpleNamespace(job=object())
     m_tokens = graphs.mined_buckets("dense")[0]
@@ -318,7 +318,7 @@ def test_no_mining_stops_b_preparation_and_warmup(layer, monkeypatch):
         return True
 
     monkeypatch.setattr(prepare, "prepare_layer", fake_prepare)
-    monkeypatch.setattr(pipeline, "warmup_layer_variants", fake_warmup)
+    monkeypatch.setattr(prepare, "warmup_layer_variants", fake_warmup)
 
     monkeypatch.setattr(settings, "_miner_settings", MinerSettings(no_mining=True))
     assert prepare.prepare_mining(job) is False

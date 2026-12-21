@@ -45,11 +45,6 @@ def cuda_device_index(device: torch.device) -> int:
     return device.index if device.index is not None else torch.cuda.current_device()
 
 
-# ---------------------------------------------------------------------------
-# CUDA-graph capture quiescence & admission gates
-# ---------------------------------------------------------------------------
-
-
 @contextlib.contextmanager
 def graph_setup_no_mining() -> Iterator[None]:
     """Raise the process-wide capture gate for the enclosed scope."""
@@ -62,24 +57,6 @@ def graph_setup_no_mining() -> Iterator[None]:
         with _STATE:
             _process_global_depth -= 1
             _STATE.notify_all()
-
-
-def will_capture_cuda_graphs() -> bool:
-    try:
-        from vllm.config import get_current_vllm_config
-        from vllm.config.compilation import CUDAGraphMode
-
-        config = get_current_vllm_config()
-        if bool(config.model_config.enforce_eager):
-            return False
-        mode = config.compilation_config.cudagraph_mode
-        return mode is not None and mode != CUDAGraphMode.NONE
-    except Exception:
-        _LOGGER.warning(
-            "Could not resolve vLLM CUDA-graph mode; assuming no CUDA graphs.",
-            exc_info=True,
-        )
-        return False
 
 
 def suspend_mining_producers(reason: str) -> None:
@@ -148,12 +125,6 @@ def open_mining_admission() -> None:
         _admission_closed = False
 
 
-def _prune_completions_locked() -> None:
-    survivors = [e for e in _pending_completions if not e.query()]
-    _pending_completions.clear()
-    _pending_completions.extend(survivors)
-
-
 def wait_for_mining_producers_idle(timeout: float) -> bool:
     if not math.isfinite(timeout):
         raise ValueError(f"timeout must be finite, got {timeout!r}")
@@ -163,7 +134,9 @@ def wait_for_mining_producers_idle(timeout: float) -> bool:
             return False
     while True:
         with _STATE:
-            _prune_completions_locked()
+            survivors = [e for e in _pending_completions if not e.query()]
+            _pending_completions.clear()
+            _pending_completions.extend(survivors)
             if not _pending_completions and not _active_producers:
                 return True
         remaining = deadline - time.monotonic()
@@ -199,9 +172,29 @@ def mining_suspended_for_capture(
             raise
 
 
-# ---------------------------------------------------------------------------
-# Device OOM circuit breaker
-# ---------------------------------------------------------------------------
+class LeasePool:
+    """Thread-safe bounded counter for in-flight completion and winner-check leases."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._lock = threading.Lock()
+        self._held = 0
+
+    def try_acquire(self, limit: int) -> bool:
+        with self._lock:
+            if self._held >= limit:
+                return False
+            self._held += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            if self._held <= 0:
+                raise RuntimeError(f"{self._name} lease underflow")
+            self._held -= 1
+
+
+# --- Device OOM circuit breaker -----------------------------------------------------------------
 
 
 @dataclass

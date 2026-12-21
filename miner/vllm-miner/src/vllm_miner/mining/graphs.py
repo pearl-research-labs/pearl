@@ -1,9 +1,9 @@
 """Mining in CUDA graphs: the capture window, launch manifests and replay credit.
 
-Captured launches append ``(layer_id, credit)`` to a manifest that the replay
-hooks credit under the live job; captured MoE launches credit through device
-tile counters and freeze hits into the device's ``MoeFreezeSlot`` instead.
-The per-step completion (``pipeline.replay_step_completion``) drains both.
+Captured launches append ``(layer_id, credit)`` to a manifest that the replay hooks credit
+under the live job; captured MoE launches credit through device tile counters and freeze
+hits into the device's ``MoeFreezeSlot`` instead. The per-step completion
+(``pipeline.replay_step_completion``) drains both.
 """
 
 import contextlib
@@ -14,7 +14,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 import torch
+from miner_utils import get_logger
 
+from ..plugin import wrap_callable_once
 from ..settings import miner_settings
 from .gate import cuda_device_index
 
@@ -23,12 +25,14 @@ if TYPE_CHECKING:
 
     from ..layer_state import LayerState
 
+_LOGGER = get_logger(__name__)
+
 type LaunchKind = Literal["dense", "moe", "moe_rows"]
 type Manifest = tuple[tuple[int, int], ...]
 
 # The padded row counts a captured launch (mined or B' served) records at.
 BUCKETS = (64, 128, 256, 384, 512, 768, 1024, 2048, 3072, 4096, 6144, 8192, 16384, 32768)
-# The decode MoE decode pad launches of FULL graphs.
+# The MoE decode pad launches of FULL graphs.
 MOE_MIN_TOKENS = 64
 MOE_MAX_BUCKET = 512
 # MoE launches over their gathered real rows (prefill).
@@ -60,7 +64,6 @@ _pending_replay_credit: dict[int, list] = {}
 # after the host-side doorbell poll.
 _pending_mined_replays = 0
 _submission_lock = threading.RLock()
-_capture_end_hooks: list[Callable[[], None]] = []
 # Dense and gathered-prefill launch buckets actually captured by the latest
 # successful memory profile. The FULL sample can miss the decode pad decode graphs.
 _profiled_launches: frozenset[tuple[int, int]] = frozenset()
@@ -94,10 +97,20 @@ def detect_graph_capture() -> None:
     layers belong to an MTP drafter (call under vLLM's config)."""
     from vllm.config import get_current_vllm_config_or_none
 
-    from .gate import will_capture_cuda_graphs
-
     global _captures_graphs, _mtp_first_layer
-    _captures_graphs = will_capture_cuda_graphs()
+    try:
+        from vllm.config import get_current_vllm_config
+        from vllm.config.compilation import CUDAGraphMode
+
+        config = get_current_vllm_config()
+        _captures_graphs = not config.model_config.enforce_eager and (
+            config.compilation_config.cudagraph_mode not in (None, CUDAGraphMode.NONE)
+        )
+    except Exception:
+        _LOGGER.warning(
+            "Could not resolve vLLM CUDA-graph mode; assuming no CUDA graphs.", exc_info=True
+        )
+        _captures_graphs = False
     vllm_config = get_current_vllm_config_or_none()
     _mtp_first_layer = None if vllm_config is None else mtp_first_layer(vllm_config)
 
@@ -108,13 +121,9 @@ def enabled() -> bool:
 
 
 def mtp_first_layer(vllm_config) -> int | None:
-    """The decoder-layer index of the first MTP draft layer, or None when the
-    engine runs no MTP drafter.
-
-    vLLM numbers an MTP drafter's layers after the target model's
-    (``model.layers.<num_hidden_layers + i>``), so the first one is the
-    target's ``num_hidden_layers``.
-    """
+    """The decoder-layer index of the first MTP draft layer, or None without an MTP drafter.
+    vLLM numbers the drafter's layers after the target's, so it is the target's
+    ``num_hidden_layers``."""
     spec = vllm_config.speculative_config
     if spec is None or spec.method != "mtp":
         return None
@@ -123,8 +132,7 @@ def mtp_first_layer(vllm_config) -> int | None:
 
 
 def is_mtp_layer(layer_name: str) -> bool:
-    """Whether ``layer_name`` (a down state's ``.w2`` name included) is an MTP
-    draft layer's."""
+    """Whether ``layer_name`` (a down state's ``.w2`` name included) is an MTP draft layer's."""
     if _mtp_first_layer is None:
         return False
     found = _LAYER_INDEX.search(layer_name)
@@ -132,17 +140,14 @@ def is_mtp_layer(layer_name: str) -> bool:
 
 
 def capture_bounds(kind: LaunchKind, layer_name: str = "") -> tuple[int, int]:
-    """``(min_tokens, max_bucket)`` a capture of a ``kind`` launch of
-    ``layer_name`` mines within. An MTP draft layer's decode pad launch has
-    its own floor, above the decode ceiling: the drafter never mines at
-    decode, only through its gathered prefill rows."""
+    """``(min_tokens, max_bucket)`` a capture of a ``kind`` launch of ``layer_name`` mines
+    within. An MTP draft layer's decode pad launch has its own floor, above the decode
+    ceiling: the drafter mines only through its gathered prefill rows."""
     if kind == "dense":
         return DENSE_MIN_TOKENS, DENSE_MAX_BUCKET
     if kind == "moe_rows":
         return MOE_ROWS_MIN_TOKENS, MOE_ROWS_MAX_BUCKET
-    mtp = is_mtp_layer(layer_name)
-    floor = MTP_MIN_TOKENS if mtp else MOE_MIN_TOKENS
-    return floor, MOE_MAX_BUCKET
+    return (MTP_MIN_TOKENS if is_mtp_layer(layer_name) else MOE_MIN_TOKENS), MOE_MAX_BUCKET
 
 
 def mined_buckets(kind: LaunchKind, layer_name: str = "") -> tuple[int, ...]:
@@ -152,10 +157,9 @@ def mined_buckets(kind: LaunchKind, layer_name: str = "") -> tuple[int, ...]:
 
 
 def layer_buckets(state: "LayerState") -> tuple[int, ...]:
-    """The captured buckets ``state``'s mined launches run at: a dense layer's, or
-    the gathered-row (prefill) launch of an MoE gate/up served from B' (its
-    down state linked); none without mining in CUDA graphs. A down state mines
-    no launch of its own; the decode pad launches are warmed by ``decode_pad``."""
+    """The captured buckets ``state``'s mined launches run at: a dense layer's, or the
+    gathered-row (prefill) launch of an MoE gate/up with its down state linked; none
+    without mining in CUDA graphs. Decode pad launches are ``decode_pad``'s."""
     if not enabled():
         return ()
     if not state.experts:
@@ -174,18 +178,15 @@ def hit_signal_rows() -> int:
 def capture_window() -> Iterator[None]:
     """Mark the enclosing vLLM capture as mining-recording.
 
-    Thread-local and reentrant: only the capture thread's launches record
-    mining, so a third-party capture elsewhere never bakes mining kernels into
-    a graph this runtime does not credit. Primes the device's persistent
-    buffers first, since nothing may be allocated outside the graph pool inside
-    a capture: the hit signal and the MoE launch buffers
-    (:func:`prime_moe_launches`).
+    Thread-local and reentrant: only the capture thread's launches record mining, so a
+    third-party capture elsewhere never bakes mining kernels into a graph this runtime does
+    not credit. Primes the device's persistent buffers first (:func:`prime_moe_launches`):
+    nothing may be allocated outside the graph pool inside a capture.
     """
     from ..moe.decode_pad import forget_recorded
 
     device = torch.device("cuda", torch.cuda.current_device())
     _install_capture_end_hooks()
-    on_capture_end(_join_pad_stream)
     # A capture that failed before its end hook left its layers recorded.
     forget_recorded(device)
     prime_moe_launches(device)
@@ -196,23 +197,14 @@ def capture_window() -> Iterator[None]:
         _local.window_depth -= 1
 
 
-def _join_pad_stream() -> None:
-    """Join the deferred decode pad epilogues a capture left on the pad stream, so no
-    capture ends with that stream unjoined (``decode_pad.join_pad_stream``)."""
-    from ..moe.decode_pad import join_pad_stream
-
-    join_pad_stream(torch.device("cuda", torch.cuda.current_device()))
-
-
 def in_capture_window() -> bool:
     return getattr(_local, "window_depth", 0) > 0
 
 
 @contextlib.contextmanager
 def capture_window_suppressed() -> Iterator[None]:
-    """Hide an open capture window for one nested capture whose graphs have no
-    replay-credit seam (vLLM's encoder budget graphs): they record the unmined
-    path instead of uncreditable mining kernels."""
+    """Hide an open capture window for one nested capture whose graphs have no replay-credit
+    seam (vLLM's encoder budget graphs): they record the unmined path."""
     depth = getattr(_local, "window_depth", 0)
     _local.window_depth = 0
     try:
@@ -233,10 +225,9 @@ def full_graph_capture(full: bool) -> Iterator[None]:
 
 
 def recording_full_graph() -> bool:
-    """Whether the current capture records a FULL graph; a bare
-    :func:`capture_window` does unless :func:`full_graph_capture` says not.
-    The decode MoE launch mines in FULL graphs only; prefill-size kinds also
-    mine in the PIECEWISE graphs prefill steps replay."""
+    """Whether the current capture records a FULL graph; a bare :func:`capture_window` does
+    unless :func:`full_graph_capture` says not. The decode MoE launch mines in FULL graphs
+    only; prefill-size kinds also mine in the PIECEWISE graphs prefill steps replay."""
     full = getattr(_local, "recording_full_graph", None)
     return in_capture_window() if full is None else full
 
@@ -273,25 +264,16 @@ def profiled_launches() -> frozenset[tuple[int, int]]:
     return _profiled_launches
 
 
-def on_capture_end(hook: Callable[[], None]) -> None:
-    """Run ``hook`` on the capturing thread just before every CUDA graph
-    captured inside a window ends, e.g. to join a side stream a mined launch
-    leaves forked so that no capture ends with that stream unjoined."""
-    with _lock:
-        if hook not in _capture_end_hooks:
-            _capture_end_hooks.append(hook)
-
-
 def _install_capture_end_hooks() -> None:
-    """Wrap ``CUDAGraph.capture_end`` once per process to run the hooks; outside a
-    capture window the wrapper only calls through."""
-    from ..plugin.register import wrap_callable_once
+    """Wrap ``CUDAGraph.capture_end`` once per process: a capture inside a window first joins
+    the deferred decode pad epilogues it left on the pad stream, so no capture ends with
+    that stream unjoined. Outside a window the wrapper only calls through."""
+    from ..moe.decode_pad import join_pad_stream
 
     def make_wrapper(original: Callable) -> Callable:
         def capture_end(self: torch.cuda.CUDAGraph) -> None:
             if in_capture_window():
-                for hook in tuple(_capture_end_hooks):
-                    hook()
+                join_pad_stream(torch.device("cuda", torch.cuda.current_device()))
             original(self)
 
         return capture_end
@@ -302,8 +284,8 @@ def _install_capture_end_hooks() -> None:
 
 @contextlib.contextmanager
 def graph_submission() -> Iterator[None]:
-    """Hold one host-side enqueue batch (a replay, a B publication) whole
-    against the other threads' batches on the serving stream."""
+    """Hold one host-side enqueue batch (a replay, a B publication) whole against the other
+    threads' batches on the serving stream."""
     with _submission_lock:
         yield
 
@@ -337,11 +319,9 @@ def truncate_capture_manifest(start: int) -> None:
 
 
 def add_replay_credit(credit: int, job: object) -> None:
-    """Record one mined replay's credit under the job sampled at its enqueue.
-
-    Called for every mined replay, creditable or not: the sampled job also
-    gates the MoE tile counters the replay advanced (:func:`drain_moe_tile_rows`).
-    """
+    """Record one mined replay's credit under the job sampled at its enqueue. Called for every
+    mined replay, creditable or not: the sampled job also gates the MoE tile counters the
+    replay advanced (:func:`drain_moe_tile_rows`)."""
     with _lock:
         _moe_replay_tokens.add(None if job is None else id(job))
     if credit <= 0 or job is None:
@@ -375,28 +355,19 @@ def take_mined_replays() -> int:
     return count
 
 
-# --- Captured MoE launches -------------------------------------------------
-
-
-def captured_max_bucket() -> int:
-    """The largest graph bucket a captured MoE launch records at: the decode
-    decode pad launch's or the gathered-row launch's ceiling."""
-    ceiling = max(MOE_MAX_BUCKET, MOE_ROWS_MAX_BUCKET)
-    return max(bucket for bucket in BUCKETS if bucket <= ceiling)
-
-
 def moe_slot_capacity(states) -> tuple[int, int, int, int] | None:
-    """``MoeFreezeSlot`` capacities covering every captured launch of these MoE
-    states: ``(max_rows, max_k, max_cum_m, max_experts)``, or None without
-    any. An decode pad launch freezes its ``PAD_ROWS``-row pad plane over every
-    local expert; a gathered-row launch its ``m_bucket`` rows over
-    ``m_bucket * top_k`` routes."""
+    """``MoeFreezeSlot`` capacities covering every captured launch of these MoE states:
+    ``(max_rows, max_k, max_cum_m, max_experts)``, or None without any. A decode pad launch
+    freezes its ``PAD_ROWS``-row pad plane over every local expert; a gathered-row launch
+    its ``m_bucket`` rows over ``m_bucket * top_k`` routes."""
     from ..moe.decode_pad import PAD_ROWS
 
     states = list(states)
     if not states:
         return None
-    max_m = captured_max_bucket()
+    # The largest bucket a captured MoE launch (decode pad or gathered rows) records at.
+    ceiling = max(MOE_MAX_BUCKET, MOE_ROWS_MAX_BUCKET)
+    max_m = max(bucket for bucket in BUCKETS if bucket <= ceiling)
     return (
         max(max_m, PAD_ROWS),
         max(state.k for state in states),
@@ -406,11 +377,10 @@ def moe_slot_capacity(states) -> tuple[int, int, int, int] | None:
 
 
 def prime_moe_launches(device: torch.device) -> None:
-    """Allocate the device's freeze slot and every MoE layer's tile counter,
-    and load the epilogue kernel (pre-capture; nothing here may run inside
-    one). Layers registered after the slot was sized are admitted to a
-    capture only if they fit it (:class:`.pipeline.MoeCapture`). Without an
-    MoE layer on ``device``, nothing (not even the hit signal) is touched."""
+    """Allocate the device's freeze slot and every MoE layer's tile counter, and load the
+    epilogue kernel (pre-capture; nothing here may run inside one). Layers registered after
+    the slot was sized are admitted to a capture only if they fit it. Without an MoE layer
+    on ``device``, nothing (not even the hit signal) is touched."""
     if not enabled():
         return
     from ..layer_state import all_states
@@ -458,8 +428,8 @@ def prime_moe_launches(device: torch.device) -> None:
 
 
 def _warm_moe_epilogue(signal: "HitSignal", slot: "MoeFreezeSlot") -> None:
-    """Compile and load the epilogue with a launch that owns no record (an
-    all-zero ``pow_key``), so the first captured launch loads nothing."""
+    """Compile and load the epilogue with a launch that owns no record (an all-zero
+    ``pow_key``), so the first captured launch loads nothing."""
     from pearl_gemm import moe_launch_epilogue
     from pearl_gemm.pow import HIT_PAYLOAD_K_ALIGN
 
@@ -497,16 +467,16 @@ def moe_tile_rows_counter(layer_id: int) -> torch.Tensor | None:
 
 
 def taint_moe_layer(layer_id: int) -> None:
-    """A replay enqueued this MoE layer while it was not live for the sampled
-    job: its counter's rows until the next drain credit nothing."""
+    """A replay enqueued this MoE layer while it was not live for the sampled job: its
+    counter's rows until the next drain credit nothing."""
     with _lock:
         _moe_tainted_layers.add(layer_id)
 
 
 @dataclass(frozen=True)
 class MoeTileRows:
-    """One drain of the MoE tile counters: a pinned host copy readable once
-    the drain's stream event completed."""
+    """One drain of the MoE tile counters: a pinned host copy readable once the drain's
+    stream event completed."""
 
     layer_ids: tuple[int, ...]
     rows: torch.Tensor  # (len(layer_ids),) int64, pinned
@@ -514,15 +484,14 @@ class MoeTileRows:
 
 
 def drain_moe_tile_rows(job: object) -> MoeTileRows | None:
-    """Copy the counters to the host and zero them, on the current (replay)
-    stream; None when no mined replay ran since the last drain.
+    """Copy the counters to the host and zero them, on the current (replay) stream; None when
+    no mined replay ran since the last drain.
 
-    The rows credit ``job`` only if every replay since the last drain sampled
-    exactly that job, and only for layers no replay found unpublished for it
-    (:func:`taint_moe_layer`); the rest drop here, fail-closed, like stale
-    dense replay credit. The first drain after a lifecycle reset credits
-    nothing. The provenance is cleared only once the copy and zero are
-    enqueued, so a failure leaves the rows attached to their jobs.
+    The rows credit ``job`` only if every replay since the last drain sampled exactly that
+    job, and only for layers no replay found unpublished for it; the rest drop here,
+    fail-closed, like stale dense replay credit. The first drain after a lifecycle reset
+    credits nothing. The provenance is cleared only once the copy and zero are enqueued, so
+    a failure leaves the rows attached to their jobs.
     """
     global _drop_next_moe_drain
     with _lock:
@@ -564,10 +533,9 @@ def drain_moe_tile_rows(job: object) -> MoeTileRows | None:
 
 
 def reset() -> None:
-    """Drop all deferred replay accounting (runtime lifecycle boundary), so
-    credit deferred by a previous run is never assigned to a later job. The
-    MoE counters keep their buffers (captured graphs hold their addresses);
-    the next drain drops whatever they hold."""
+    """Drop all deferred replay accounting (runtime lifecycle boundary), so credit deferred by
+    a previous run never goes to a later job. The MoE counters keep their buffers (captured
+    graphs hold their addresses); the next drain drops whatever they hold."""
     global _pending_mined_replays, _drop_next_moe_drain
     clear_profiled_launches()
     with _lock:

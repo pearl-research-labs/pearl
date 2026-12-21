@@ -37,26 +37,19 @@ _DIRECT_WEIGHT_READ_SUFFIXES = (".kv_b_proj",)
 _TensorSnapshot = tuple[dict[str, Any], dict[str, Any]]
 
 
-def _validate_source_config(method: str, config: dict[str, Any]) -> None:
+def _build_source_config(config: dict[str, Any]) -> QuantizationConfig | None:
+    if not config or not (method := config.get("quant_method")):
+        return None
     block_size = config.get("weight_block_size")
-    if block_size is None:
-        return
-    valid = (
+    if block_size is not None and not (
         isinstance(block_size, list | tuple)
         and len(block_size) == 2
         and all(type(dim) is int and dim > 0 for dim in block_size)
-    )
-    if not valid:
+    ):
         raise ValueError(
             f"pearl: checkpoint declares quant_method={method!r} with an invalid "
             f"weight_block_size={block_size!r}; expected two positive integers."
         )
-
-
-def _build_source_config(config: dict[str, Any]) -> QuantizationConfig | None:
-    if not config or not (method := config.get("quant_method")):
-        return None
-    _validate_source_config(method, config)
     try:
         from vllm.model_executor.layers.quantization import get_quantization_config
 
@@ -84,7 +77,8 @@ def _restore_tensors(layer: torch.nn.Module, snapshot: _TensorSnapshot) -> None:
 
 
 class PearlLinearMethod(UnquantizedLinearMethod):
-    """Encodes a mineable linear layer's BF16 weight to FP10 and routes apply through pearl::apply_linear."""
+    """Encodes a mineable linear layer's BF16 weight to FP10 and routes apply through
+    pearl::apply_linear."""
 
     def __init__(self, prefix: str, source: LinearMethodBase | None = None):
         super().__init__()
@@ -242,9 +236,6 @@ class PearlLinearMethod(UnquantizedLinearMethod):
         # The delegate stamped the layer for vLLM's DeepGEMM warm-up, which would
         # otherwise run DeepGEMM over the Pearl parameters that replaced its weight.
         vars(layer).pop("deep_gemm_warmup_provider", None)
-        self._activate(state)
-
-    def _activate(self, state: LayerState) -> None:
         self._state = state
         _publish_at_load(state)
         if state.unmined_workspace is not None:

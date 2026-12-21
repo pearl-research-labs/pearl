@@ -5,6 +5,7 @@ the delegate's weight, including across chunk boundaries."""
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -165,17 +166,22 @@ def test_reconstruct_bf16_rejects_an_invalid_chunk_rows_override(bad):
         )
 
 
-def test_static_activation_scale_warning_returns_bool_and_fires_once():
-    # The helper returns True when it warns and stays silent on dynamic schemes.
+def test_only_a_static_activation_scale_warns_on_every_reconstruction(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(upcast, "_LOGGER", SimpleNamespace(warning=warnings.append))
+    n, k = 4, 6
+    source = _FakeLinearMethod(torch.randn(n, k, dtype=torch.bfloat16))
     dynamic = torch.nn.Identity()
     dynamic.input_scale = None  # vLLM's marker for dynamic activation quant
-    assert upcast._warn_if_static_activation_scale(dynamic) is False
+    upcast.reconstruct_bf16(dynamic, source, n, k, torch.device("cpu"))
+    assert warnings == []
 
     static = torch.nn.Identity()
     static.input_scale = torch.tensor(0.05)
-    assert upcast._warn_if_static_activation_scale(static) is True
-    # The warning is informational; a second call still reports the static scale.
-    assert upcast._warn_if_static_activation_scale(static) is True
+    # The warning is informational; a second reconstruction warns again.
+    upcast.reconstruct_bf16(static, source, n, k, torch.device("cpu"))
+    upcast.reconstruct_bf16(static, source, n, k, torch.device("cpu"))
+    assert len(warnings) == 2 and all("static activation scale" in w for w in warnings)
 
 
 def test_reconstruct_bf16_skips_budget_check_on_cpu():

@@ -407,16 +407,12 @@ def test_ue8m0_requant_of_a_partial_block_matches_the_zero_padded_block():
 
 @pytest.fixture
 def startup(monkeypatch):
-    from vllm_miner import layer_state
-    from vllm_miner.b_side import cpu_service
     from vllm_miner.plugin import runtime
 
     finished = []
     states = []
-    monkeypatch.setattr(
-        cpu_service, "finish_load_time_preparation", lambda: finished.append(True), raising=False
-    )
-    monkeypatch.setattr(layer_state, "all_states", lambda: states)
+    monkeypatch.setattr(runtime, "finish_load_time_preparation", lambda: finished.append(True))
+    monkeypatch.setattr(runtime, "all_states", lambda: states)
 
     def settings(pin: bool, no_mining: bool = False):
         monkeypatch.setattr(
@@ -472,7 +468,6 @@ def test_a_pinned_startup_frees_the_load_time_buffers_and_names_an_unpublished_l
 def test_pinned_dense_fallback_warms_before_nested_profiling_capture(startup, monkeypatch):
     from vllm_miner.mining import gate, pipeline
     from vllm_miner.mining.gate import graph_setup_no_mining, mining_producer_admission_open
-    from vllm_miner.plugin import memory
 
     runtime, settings, states, finished = startup
     settings(True)
@@ -496,7 +491,7 @@ def test_pinned_dense_fallback_warms_before_nested_profiling_capture(startup, mo
     monkeypatch.setattr(pipeline, "warm_unmined_gemm", warm)
     monkeypatch.setattr(runtime, "mining_suspended_for_capture", lambda _: graph_setup_no_mining())
     monkeypatch.setattr(runtime, "_mining_recordable", lambda: False)
-    monkeypatch.setattr(memory, "estimate_peak_mining_bytes", lambda: 0)
+    monkeypatch.setattr(runtime, "estimate_peak_mining_bytes", lambda: 0)
 
     def capture(_self, *, profile_only=False):
         assert profile_only and gate._process_global_depth > 0
@@ -504,9 +499,7 @@ def test_pinned_dense_fallback_warms_before_nested_profiling_capture(startup, mo
         return 4096
 
     nested = runtime._make_capture_model_wrapper(capture)
-    profile = runtime._make_memory_profile_wrapper(
-        "determine_available_memory", reserve_mining_memory=True
-    )
+    profile = runtime._make_available_memory_wrapper
     assert profile(lambda runner: nested(runner, profile_only=True))(object()) == 4096
 
 
@@ -518,7 +511,6 @@ def test_pinned_mined_profile_warms_and_votes_before_the_capture_gate(startup, m
     from vllm_miner.b_side import prepare
     from vllm_miner.mining import gate, graphs, pipeline
     from vllm_miner.mining.gate import graph_setup_no_mining
-    from vllm_miner.plugin import memory
 
     runtime, settings, states, finished = startup
     settings(True)
@@ -546,16 +538,12 @@ def test_pinned_mined_profile_warms_and_votes_before_the_capture_gate(startup, m
     monkeypatch.setattr(pipeline, "reserve_hit_signals", lambda: record("hit prime"))
     monkeypatch.setattr(graphs, "prime_moe_launches", lambda _: record("MoE prime"))
     monkeypatch.setattr(runtime, "_mining_recordable", lambda: True)
-    monkeypatch.setattr(
-        runtime, "_all_ranks_ready_for_profiling", lambda ready: ready and record("vote")
-    )
+    monkeypatch.setattr(runtime, "all_ranks_agree", lambda ready: ready and record("vote"))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(runtime, "mining_suspended_for_capture", lambda _: graph_setup_no_mining())
-    monkeypatch.setattr(memory, "estimate_peak_mining_bytes", lambda: 0)
+    monkeypatch.setattr(runtime, "estimate_peak_mining_bytes", lambda: 0)
     nested = runtime._make_capture_model_wrapper(lambda _self, *, profile_only: 4096)
-    profile = runtime._make_memory_profile_wrapper(
-        "determine_available_memory", reserve_mining_memory=True
-    )
+    profile = runtime._make_available_memory_wrapper
     assert profile(lambda runner: nested(runner, profile_only=True))(object()) == 4096
     assert not runtime._profile_mining_ready.get()
     # Every warm-up and prime precedes the ranks' vote, and the vote the mined capture.

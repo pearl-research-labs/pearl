@@ -13,7 +13,7 @@ from vllm_miner.mining.gate import (
     open_mining_admission,
     resume_mining_producers,
 )
-from vllm_miner.plugin import runtime, worker_sleep
+from vllm_miner.plugin import runtime
 from vllm_miner.plugin.engine_sleep import (
     _make_collective_rpc_wrapper,
     _make_sleep_wrapper,
@@ -22,19 +22,18 @@ from vllm_miner.plugin.engine_sleep import (
 from vllm_miner.settings import miner_settings, set_miner_settings
 
 DEVICE = torch.device("cuda", 0)
+_DISABLE_MINING = runtime.disable_mining_after_runtime_failure
 
 
 @pytest.fixture
 def owner(monkeypatch):
     pointers = {(1, "weight"): 101, (1, "buffers.b_prime"): 202}
     disabled = []
-    monkeypatch.setattr(worker_sleep, "_state_pointers", lambda: dict(pointers))
-    monkeypatch.setattr(
-        worker_sleep, "wait_for_gpu_runtime_quiesced", lambda _timeout: (True, None)
-    )
-    monkeypatch.setattr(worker_sleep, "all_states", lambda: [])
-    monkeypatch.setattr(worker_sleep, "disable_mining_after_runtime_failure", disabled.append)
-    yield worker_sleep.PearlWorkerLifecycle(), pointers, disabled
+    monkeypatch.setattr(runtime, "_state_pointers", lambda: dict(pointers))
+    monkeypatch.setattr(runtime, "wait_for_gpu_runtime_quiesced", lambda _timeout: (True, None))
+    monkeypatch.setattr(runtime, "all_states", lambda: [])
+    monkeypatch.setattr(runtime, "disable_mining_after_runtime_failure", disabled.append)
+    yield runtime.PearlWorkerLifecycle(), pointers, disabled
     resume_mining_producers()
 
 
@@ -80,7 +79,7 @@ def test_second_sleep_inside_an_open_interval_is_rejected(owner):
 def test_quiesce_timeout_disables_mining_and_keeps_producers_out(owner, monkeypatch):
     lifecycle, _pointers, disabled = owner
     monkeypatch.setattr(
-        worker_sleep,
+        runtime,
         "wait_for_gpu_runtime_quiesced",
         lambda _timeout: (False, "mining GPU work did not quiesce"),
     )
@@ -130,18 +129,18 @@ def test_weight_rewrites_are_refused_only_while_a_state_is_registered(
     owner, monkeypatch, registered
 ):
     lifecycle, _pointers, disabled = owner
-    monkeypatch.setattr(worker_sleep, "all_states", lambda: [object()] if registered else [])
+    monkeypatch.setattr(runtime, "all_states", lambda: [object()] if registered else [])
 
     if registered:
         with pytest.raises(RuntimeError, match="rewrites weights"):
             lifecycle.before_sleep(2)
         with pytest.raises(RuntimeError, match="rewrites weights"):
-            worker_sleep.refuse_weight_rewrite("reload_weights")
+            runtime.refuse_weight_rewrite("reload_weights")
         assert _admitted()
     else:
         lifecycle.before_sleep(2)
         lifecycle.after_wake(None)
-        worker_sleep.refuse_weight_rewrite("reload_weights")
+        runtime.refuse_weight_rewrite("reload_weights")
     assert disabled == []
 
 
@@ -172,11 +171,7 @@ def real_runtime_failure(monkeypatch):
     """Route lifecycle failures to the real runtime kill switch and undo it afterwards."""
     settings = miner_settings()
     monkeypatch.setattr(runtime, "_runtime_startup_disabled", False)
-    monkeypatch.setattr(
-        worker_sleep,
-        "disable_mining_after_runtime_failure",
-        runtime.disable_mining_after_runtime_failure,
-    )
+    monkeypatch.setattr(runtime, "disable_mining_after_runtime_failure", _DISABLE_MINING)
     yield
     set_miner_settings(settings)
     open_mining_admission()
@@ -348,3 +343,94 @@ def test_a_failed_pause_releases_the_reload_latch():
     engine.pause_scheduler = lambda **kwargs: None
     assert wrapped(engine, "reload_weights") == ["ok"]
     assert events == [("rpc", "reload_weights", None, (), None), "resume"]
+
+
+# --- worker hooks ------------------------------------------------------------------------------
+
+
+def _worker_class() -> type[object]:
+    from vllm.v1.worker.gpu_worker import Worker
+
+    return Worker
+
+
+class _RecordingLifecycle:
+    def __init__(self, events: list) -> None:
+        self.events = events
+
+    def before_sleep(self, level):
+        self.events.append(("before-sleep", level))
+
+    def after_wake(self, tags):
+        self.events.append(("after-wake", tags))
+
+    def fail(self, operation):
+        self.events.append(("fail", operation))
+
+
+def _patch_worker_lifecycle(monkeypatch, events, *, sleep=None, wake=None):
+    from vllm_miner.plugin import runtime
+
+    worker_cls = _worker_class()
+    monkeypatch.setattr(
+        worker_cls,
+        "sleep",
+        sleep or (lambda _self, level=1: events.append(("sleep", level)) or "slept"),
+    )
+    monkeypatch.setattr(
+        worker_cls,
+        "wake_up",
+        wake or (lambda _self, tags=None: events.append(("wake", tags)) or "woke"),
+    )
+    monkeypatch.setattr(
+        worker_cls,
+        "reload_weights",
+        lambda _self, *args, **kwargs: events.append(("reload", args, kwargs)) or "loaded",
+    )
+    monkeypatch.setattr(runtime, "_SLEEP", _RecordingLifecycle(events))
+    monkeypatch.setattr(runtime, "refuse_weight_rewrite", lambda op: events.append(("refuse?", op)))
+    return object.__new__(worker_cls)
+
+
+def test_worker_sleep_wake_reload_hooks_use_the_lifecycle_owner(monkeypatch):
+    from vllm_miner.plugin import runtime
+
+    events = []
+    worker = _patch_worker_lifecycle(monkeypatch, events)
+    runtime._install_worker_hooks()
+
+    assert worker.sleep(level=1) == "slept"
+    assert worker.wake_up(tags=["weights"]) == "woke"
+    assert worker.reload_weights(None, None, True) == "loaded"
+
+    assert events == [
+        ("before-sleep", 1),
+        ("sleep", 1),
+        ("wake", ["weights"]),
+        ("after-wake", ["weights"]),
+        ("refuse?", "reload_weights"),
+        ("reload", (None, None, True), {}),
+    ]
+
+
+def test_native_sleep_and_wake_failures_fail_the_lifecycle(monkeypatch):
+    from vllm_miner.plugin import runtime
+
+    events = []
+
+    def fail_native(*_args, **_kwargs):
+        raise RuntimeError("cumem failure")
+
+    worker = _patch_worker_lifecycle(monkeypatch, events, sleep=fail_native, wake=fail_native)
+    runtime._install_worker_hooks()
+
+    with pytest.raises(RuntimeError, match="cumem failure"):
+        worker.sleep(level=1)
+    with pytest.raises(RuntimeError, match="cumem failure"):
+        worker.wake_up()
+
+    assert events == [
+        ("before-sleep", 1),
+        ("fail", "vLLM sleep failed"),
+        ("fail", "vLLM wake_up failed"),
+    ]

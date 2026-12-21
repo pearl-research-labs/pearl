@@ -313,7 +313,7 @@ def test_prepare_republishes_on_new_job(layer_state):
 def test_wake_tracks_the_registered_states_cuda_storage(layer_state):
     """vLLM wake-up's moved-storage check reads every CUDA tensor of a registered
     state and its buffers, and none of its host planes."""
-    from vllm_miner.plugin.worker_sleep import _state_pointers
+    from vllm_miner.plugin.runtime import _state_pointers
 
     prepare_layer(layer_state, mining_job())
     pointers = {

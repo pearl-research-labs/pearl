@@ -1,7 +1,9 @@
-"""vLLM hooks that record each captured graph's mining launches and credit them on replay.
+"""vLLM hooks that record each captured graph's mining launches, credit them on replay, and
+publish the live job's B and complete each serving step around the model runner.
 
-Wraps ``CUDAGraphWrapper``, ``BreakableCUDAGraphWrapper`` and the V2 ``CudaGraphManager``;
-encoder budget graphs capture the unmined path. A missing seam fails installation.
+Wraps ``CUDAGraphWrapper``, ``BreakableCUDAGraphWrapper``, the V2 ``CudaGraphManager`` and
+``GPUModelRunner``; encoder budget graphs capture the unmined path. A missing seam fails
+installation.
 """
 
 from collections.abc import Callable
@@ -13,10 +15,16 @@ from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-from ..plugin.register import wrap_callable_once
+from ..b_side.prepare import publish_live_job
+from ..moe import pad_plane
+from ..plugin import wrap_callable_once
+from ..plugin.runtime import try_get_async_manager
+from ..winners import record_hit_path_failure
 from . import graphs
 from .gate import register_mining_completion
+from .pipeline import replay_manifest_credit, replay_step_completion
 
 # Owner instance attribute: {descriptor: manifest}. Replaced on every
 # (re)capture, even with an empty manifest, and dropped by a capture outside
@@ -36,6 +44,8 @@ def install_graph_hooks() -> None:
     wrap_callable_once(CudaGraphManager, "run_fullgraph", _make_v2_run_fullgraph_wrapper)
     wrap_callable_once(CudaGraphManager, "release_graphs", _make_clear_wrapper)
     wrap_callable_once(EncoderCudaGraphManager, "_capture_budget_graph", _make_encoder_wrapper)
+    wrap_callable_once(GPUModelRunner, "execute_model", _make_execute_model_wrapper)
+    wrap_callable_once(GPUModelRunner, "sample_tokens", _make_sample_tokens_wrapper)
 
 
 def _manifests(owner: Any) -> dict:
@@ -199,10 +209,6 @@ def _run_mined_replay(manifest: graphs.Manifest, replay: Any) -> Any:
     submission batch (a B publication cannot land between them), fence it,
     then record its credit. Staging gives every replayed pad launch a fresh
     nonce: a record replayed twice would mine the same plane twice."""
-    from ..moe import pad_plane
-    from ..plugin.runtime import try_get_async_manager
-    from .pipeline import replay_manifest_credit
-
     inflight = _ReplayInflight()
     register_mining_completion(inflight)
     try:
@@ -222,3 +228,48 @@ def _run_mined_replay(manifest: graphs.Manifest, replay: Any) -> Any:
     graphs.add_replay_credit(credit, job)
     graphs.note_mined_replays()
     return result
+
+
+def run_serving_step_completion() -> None:
+    """Credit the step's replayed mined graphs and consume any hit.
+
+    Runs after the runner's execute_model and again after sample_tokens, where
+    drafter graphs replay. A failure, a native panic included (pyo3's
+    ``PanicException`` is a ``BaseException``), is counted and logged and the
+    serving step still returns its output.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    try:
+        replay_step_completion(device)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:
+        record_hit_path_failure("step_completion", exc)
+    # Wake the pad-record workers at step end, before the host gap, so they
+    # commit the next steps off the serving critical path.
+    pad_plane.prefetch_replay(device)
+
+
+def _make_execute_model_wrapper(original: Any) -> Any:
+    def execute_model_with_activity(
+        self: Any, scheduler_output: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        # V2 routes profiling forwards through execute_model(dummy_run=True).
+        if kwargs.get("dummy_run") or not graphs.enabled():
+            return original(self, scheduler_output, *args, **kwargs)
+        publish_live_job()
+        result = original(self, scheduler_output, *args, **kwargs)
+        run_serving_step_completion()
+        return result
+
+    return execute_model_with_activity
+
+
+def _make_sample_tokens_wrapper(original: Any) -> Any:
+    def sample_tokens_with_completion(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original(self, *args, **kwargs)
+        if graphs.enabled():
+            run_serving_step_completion()
+        return result
+
+    return sample_tokens_with_completion

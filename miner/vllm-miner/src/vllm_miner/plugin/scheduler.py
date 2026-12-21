@@ -10,7 +10,7 @@ others wait for it in the EP collectives):
 * A rank with no running decode prefills on every step. Here such a rank schedules nothing on a
   throttled step (the engine core then runs a DP dummy step), until the cadence step.
 
-Installed as vLLM's default async scheduler class by ``plugin.py``.
+Installed as vLLM's default async scheduler class by :mod:`.register`.
 """
 
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler

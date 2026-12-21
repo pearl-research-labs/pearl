@@ -5,7 +5,7 @@ the prefix cache), runs the reload once the engine is idle, and resumes
 scheduling. A failed reload leaves scheduling paused, because the weights may be
 half rewritten; the worker must be restarted. Workers refuse weight reload and
 level-2 sleep while any Pearl state is registered
-(:func:`.worker_sleep.refuse_weight_rewrite`), so the engine checks workers first
+(:func:`.runtime.refuse_weight_rewrite`), so the engine checks workers first
 and fails before aborting requests. CUDA-free: installed in every process.
 """
 
@@ -15,7 +15,7 @@ from typing import Any
 
 from miner_utils import get_logger
 
-from .register import wrap_callable_once
+from . import wrap_callable_once
 
 _LOGGER = get_logger(__name__)
 
@@ -27,13 +27,9 @@ class _ReloadFuture(Future[object]):
         return False
 
 
-def _is_reload_method(method: str | Callable[..., Any]) -> bool:
-    return method == "reload_weights" or getattr(method, "__name__", None) == "reload_weights"
-
-
 def worker_refusal(_worker: object, operation: str) -> str | None:
     """On a worker: why it refuses ``operation`` (a weight rewrite), or None."""
-    from .worker_sleep import refuse_weight_rewrite
+    from .runtime import refuse_weight_rewrite  # the worker side: CUDA-only imports
 
     try:
         refuse_weight_rewrite(operation)
@@ -50,29 +46,6 @@ def _refuse_if_any_worker_does(self: object, original: Callable[..., object], op
     refusal = next(filter(None, refusals), None)
     if refusal is not None:
         raise RuntimeError(refusal)
-
-
-def _run_reload(
-    self: object,
-    original: Callable[..., object],
-    method: str | Callable[..., Any],
-    timeout: float | None,
-    args: tuple,
-    kwargs: dict[str, Any] | None,
-    *,
-    resume_after: bool,
-) -> object:
-    try:
-        result = original(self, method, timeout, args, kwargs)
-        if resume_after:
-            self.resume_scheduler()
-    except BaseException:
-        _LOGGER.exception(
-            "Checkpoint reload failed; vLLM scheduling remains paused and the worker "
-            "must be restarted."
-        )
-        raise
-    return result
 
 
 def _defer_reload_until_paused(
@@ -119,9 +92,17 @@ def _reload_with_boundary(
     executor_sleeping = bool(getattr(getattr(self, "model_executor", None), "is_sleeping", False))
 
     def run_reload() -> object:
-        return _run_reload(
-            self, original, method, timeout, args, kwargs, resume_after=not scheduler_was_paused
-        )
+        try:
+            result = original(self, method, timeout, args, kwargs)
+            if not scheduler_was_paused:
+                self.resume_scheduler()
+        except BaseException:
+            _LOGGER.exception(
+                "Checkpoint reload failed; vLLM scheduling remains paused and the worker "
+                "must be restarted."
+            )
+            raise
+        return result
 
     if scheduler_was_paused and executor_sleeping:
         # EngineCore.sleep already owns scheduler, request and KV quiescence.
@@ -146,7 +127,7 @@ def _make_collective_rpc_wrapper(original: Callable[..., object]) -> Callable[..
         args: tuple = (),
         kwargs: dict[str, Any] | None = None,
     ) -> object:
-        if _is_reload_method(method):
+        if method == "reload_weights" or getattr(method, "__name__", None) == "reload_weights":
             return _reload_with_boundary(self, original, method, timeout, args, kwargs)
         return original(self, method, timeout, args, kwargs)
 

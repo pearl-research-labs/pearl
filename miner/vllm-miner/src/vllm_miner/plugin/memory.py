@@ -2,6 +2,7 @@
 
 import math
 
+from ..b_side.cpu_service import staging_bytes
 from ..layer_state import all_states, device_config_name
 from ..mining import graphs
 from ..mining.lottery import expert_n, max_mineable_k
@@ -57,7 +58,7 @@ def launch_bytes(m: int, n: int, k: int, device, experts: int = 0, top_k: int = 
     from miner_base.protocol import local_device
     from pearl_gemm import R, pre_quant_output_shapes, tensor_hash_workspace_bytes
 
-    from ..mining.pipeline import _configs
+    from ..mining.pipeline import _configs  # pipeline imports runtime, which imports us
 
     lottery_n = expert_n(n, experts)
     _, commit, _, _ = _configs(
@@ -104,7 +105,9 @@ def _moe_graph_bytes(states) -> int:
     return total
 
 
-def _raw_peak_mining_bytes() -> int:
+def estimate_peak_mining_bytes() -> int:
+    """Bytes vLLM must keep off the KV cache for the hit signal and the overlapping launch
+    workspaces, with a fragmentation margin, aligned up."""
     states = [state for state in all_states() if state.mineable]
     # Mining runs only in captured CUDA graphs: eager serving reserves nothing.
     if miner_settings().no_mining or not graphs.enabled() or not states:
@@ -140,13 +143,11 @@ def _raw_peak_mining_bytes() -> int:
         ),
         default=0,
     )
-    # Every captured mining launch lives in the framework's graph pool and
-    # replays one at a time.
-    from ..b_side.cpu_service import staging_bytes
-    from ..moe.decode_pad import pad_reserve_bytes
+    from ..moe.decode_pad import pad_reserve_bytes  # decode_pad imports pipeline
 
-    return (
-        # CPU B uploads each prepared B into one device staging off the serving stream.
+    # Captured launches live in vLLM's graph pool and replay one at a time; CPU B uploads
+    # each prepared B into one device staging off the serving stream.
+    raw = (
         staging_bytes(states)
         + signal_bytes
         + owned_hit_bytes
@@ -155,12 +156,5 @@ def _raw_peak_mining_bytes() -> int:
         + pad_reserve_bytes(states)
         + _moe_graph_bytes(states)
     )
-
-
-def estimate_peak_mining_bytes() -> int:
-    """Bytes vLLM must keep off the KV cache for hit signal + overlapping launch workspaces."""
-    raw = _raw_peak_mining_bytes()
-    if raw == 0:
-        return 0
     with_margin = math.ceil(raw * _FRAGMENTATION_FACTOR) + _RESERVE_ALIGNMENT
     return math.ceil(with_margin / _RESERVE_ALIGNMENT) * _RESERVE_ALIGNMENT

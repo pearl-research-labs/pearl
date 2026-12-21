@@ -1,4 +1,6 @@
-"""Per-job B-side preparation: in place, synchronous, on the caller's stream."""
+"""Per-job B-side preparation: bring a layer's steady B buffers to a job, in place and on
+the caller's stream (from the CPU B service's staging, by reusing the B of a kept ancestor,
+or by preparing B on the GPU), and publish its JobContext."""
 
 import os
 import threading
@@ -30,6 +32,8 @@ from ..mining.lottery import (
     mining_configuration,
     threshold_bytes_for,
 )
+from ..mining.pipeline import warmup_layer_variants
+from ..plugin.runtime import try_get_async_manager
 from ..settings import load_time_cpu_b, miner_settings
 from .cpu_service import (
     CpuPrepared,
@@ -349,8 +353,6 @@ def _first_job() -> MiningJob | None:
     """The first polled mining job, or None when none arrived. Every layer waits against one
     ``LOAD_TIME_JOB_TIMEOUT_S`` deadline from the first wait, so a gateway that sends no job
     delays the load only once."""
-    from ..plugin.runtime import try_get_async_manager
-
     try:
         manager = try_get_async_manager()
     except RuntimeError:
@@ -393,8 +395,6 @@ def publish_at_load(state: LayerState, job: MiningJob) -> JobContext | None:
 
 
 def current_job() -> MiningJob | None:
-    from ..plugin.runtime import try_get_async_manager
-
     try:
         manager = try_get_async_manager()
     except RuntimeError:
@@ -419,8 +419,6 @@ def publish_serving_weights(state: LayerState) -> bool:
     """Publish a B'-serving layer's B and compile its variants before its first forward
     (vLLM's profile run and captures serve it from B'); whether it was published. Without a
     job, or when publication fails, it was not."""
-    from ..mining.pipeline import warmup_layer_variants
-
     if state.b_prime_published:
         return True
     job = _first_job()
@@ -454,7 +452,10 @@ def publish_live_job() -> None:
     """
     global _published_job, _corruption_seen
     if _corruption_seen:
-        _raise_if_serving_weights_corrupted()
+        # Fail the step while any registered layer serves half-rewritten B'.
+        for state in all_states():
+            if state.serving_weights_corrupted is not None:
+                raise RuntimeError(state.serving_weights_corrupted)
     job = current_job()
     if job is None or (job == _published_job and not any_cpu_prepared_waiting()):
         return
@@ -486,14 +487,6 @@ def publish_live_job() -> None:
     _published_job = job
 
 
-def _raise_if_serving_weights_corrupted() -> None:
-    """Fail the step while any registered layer serves half-rewritten B'."""
-    for state in all_states():
-        reason = state.serving_weights_corrupted
-        if reason is not None:
-            raise RuntimeError(reason)
-
-
 def unpublish_contexts() -> None:
     """Runtime teardown: forget the published contexts, so a runtime re-initialized in this
     process prepares B for its own jobs. An evicted layer keeps its pinned context: it holds
@@ -512,8 +505,6 @@ def unpublish_contexts() -> None:
 def prepare_mining(job: MiningJob | None, *, keep_published: bool = False) -> bool:
     """Compile configured variants and prepare B for ``job`` on the worker thread.
     ``keep_published`` leaves a layer that has a published B on it, whatever its job."""
-    from ..mining.pipeline import warmup_layer_variants
-
     if miner_settings().no_mining:
         _LOGGER.warning(
             "MINER_NO_MINING is set: skipping B preparation and kernel warmup. "

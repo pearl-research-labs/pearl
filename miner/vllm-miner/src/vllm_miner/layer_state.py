@@ -1,4 +1,5 @@
-"""Per-layer GPU mining state, FP8 serving fallback, autotune lookup, and dispatch registry."""
+"""Per-layer mining state: the encoded planes, the steady per-job B buffers, the FP8 serving
+fallback, autotune lookup, and the registry the mined custom op looks layers up in."""
 
 import itertools
 import threading
@@ -27,8 +28,8 @@ from miner_base.protocol import (
 from miner_utils import get_logger
 from pearl_gateway.comm.dataclasses import MiningJob
 
-from .act_quant import open_rows, quantize_per_token
-from .b_side.cpu_service import shared_copy
+from .act_quant import _FP8_MAX, open_rows, quantize_per_token
+from .b_side import shared_copy
 from .mining.gate import cuda_device_index
 from .mining.lottery import (
     MOE_LOTTERY_N,
@@ -41,10 +42,10 @@ from .mining.lottery import (
     select_tile,
 )
 from .moe.routing import validate_moe_dims
+from .settings import miner_settings
 
 _LOGGER = get_logger(__name__)
 _NEXT_LAYER_ID = itertools.count(1)
-_FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 _BUILD_CHUNK_ROWS = 4096
 # Rows re-encoded per CPU step when a proof regenerates committed planes.
 _REGENERATE_CHUNK_ROWS = 1024
@@ -52,11 +53,6 @@ _REGENERATE_CHUNK_ROWS = 1024
 _PROBE_ROWS = 64
 # Committed-order checkpoint BF16 rows of a mined layer (row slice in, CPU ``(rows, k)`` out).
 type PlaneSource = Callable[[slice], torch.Tensor]
-
-
-# ---------------------------------------------------------------------------
-# Autotune config helpers
-# ---------------------------------------------------------------------------
 
 
 @lru_cache(maxsize=32)
@@ -110,11 +106,6 @@ def with_committed_leaf(kwargs: dict, chunk_size: int) -> dict:
     return pinned
 
 
-# ---------------------------------------------------------------------------
-# Job-independent W8A8-FP8 fallback GEMM (used by non-mined forwards & graphs)
-# ---------------------------------------------------------------------------
-
-
 def build_fp8_fallback(
     weight: torch.Tensor, weight_scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -148,11 +139,6 @@ def fp8_fallback_gemm(
         bias=bias,
         out_dtype=out_dtype,
     )
-
-
-# ---------------------------------------------------------------------------
-# Per-layer steady buffers, job context, and state registry
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -386,14 +372,6 @@ def _kernels_available() -> bool:
     return True
 
 
-def _grouped_kernel_available(device: torch.device) -> bool:
-    if not _kernels_available():
-        return False
-    from pearl_gemm import supports_grouped_mixed_gemm
-
-    return supports_grouped_mixed_gemm(device)
-
-
 @lru_cache(maxsize=256)
 def _b_configs(config_name: str, n: int, k: int):
     from pearl_gemm import (
@@ -451,24 +429,18 @@ def supports_layer_shape(n: int, k: int) -> bool:
     return k % SCALE_BLOCK == 0 and n % 16 == 0 and k % 16 == 0
 
 
-def _lottery_family_available(n: int, k: int, device: torch.device) -> bool:
-    from pearl_gemm import supports_lottery_family
-
-    tile = select_tile(n, k, device=local_device(device))
-    return tile is not None and supports_lottery_family(tile.rows, device)
-
-
 def can_mine_layer(n: int, k: int, device: torch.device, experts: int = 0) -> bool:
     if not _mines_on(device) or not _kernels_available():
         return False
-    if experts and (n % (experts * MOE_LOTTERY_N) or not _grouped_kernel_available(device)):
+    from pearl_gemm import supports_grouped_mixed_gemm, supports_lottery_family
+
+    if experts and (n % (experts * MOE_LOTTERY_N) or not supports_grouped_mixed_gemm(device)):
         return False
     n_e = expert_n(n, experts)
-    return (
-        supports_layer_shape(n, k)
-        and is_mineable_shape(n_e, k, device=local_device(device))
-        and _lottery_family_available(n_e, k, device)
-    )
+    if not supports_layer_shape(n, k) or not is_mineable_shape(n_e, k, device=local_device(device)):
+        return False
+    tile = select_tile(n_e, k, device=local_device(device))
+    return tile is not None and supports_lottery_family(tile.rows, device)
 
 
 def regenerate_planes(source: PlaneSource, rows: slice) -> tuple[torch.Tensor, torch.Tensor]:
@@ -511,9 +483,9 @@ def _plane_source_mismatch(
 def evict_resident_planes(state: LayerState) -> None:
     """Free a layer's GPU codes/scales planes in place once its B is published; proofs
     read opened rows from the host planes or regenerate them from ``plane_source``. Each
-    storage shrinks to one element and the
-    planes and their ``plane_aliases`` keep their shape with zero strides, so every view stays
-    in bounds. The registry is re-keyed under its lock. Idempotent."""
+    storage shrinks to one element and the planes and their ``plane_aliases`` keep their
+    shape with zero strides, so every view stays in bounds. The registry is re-keyed under
+    its lock. Idempotent."""
     if state.plane_source is None and state.weight_cpu is None:
         raise RuntimeError(f"{state.layer_name} cannot regenerate its planes; not evicting them")
     with state.lock, _REGISTRY_LOCK:
@@ -536,21 +508,9 @@ def evict_resident_planes(state: LayerState) -> None:
             _STATE_REGISTRY[state.weight.data_ptr()] = state
 
 
-def _interleaved_gate_up(bf16_weight: torch.Tensor, experts: int) -> torch.Tensor:
-    """Each expert's gate/up rows in the order a fused-SwiGLU launch reads them."""
-    if not experts:
-        raise ValueError("swiglu is an MoE gate/up layout")
-    from pearl_gemm.grouped_mixed_gemm import interleave_gate_up
-
-    n, k = bf16_weight.shape
-    return interleave_gate_up(bf16_weight.view(experts, n // experts, k)).view(n, k)
-
-
 def _host_plane(plane: torch.Tensor) -> torch.Tensor:
     """The host copy of an encoded plane the CPU B helper and proofs read: in memory, or
     (MINER_HOST_PLANES_DIR) mapped from a file on local disk."""
-    from .settings import miner_settings
-
     return shared_copy(plane, directory=miner_settings().host_planes_dir)
 
 
@@ -581,7 +541,12 @@ def create_layer_state(
     if experts or top_k:
         validate_moe_dims(experts, top_k)
     if swiglu:
-        bf16_weight = _interleaved_gate_up(bf16_weight, experts)
+        # Each expert's gate/up rows in the order a fused-SwiGLU launch reads them.
+        if not experts:
+            raise ValueError("swiglu is an MoE gate/up layout")
+        from pearl_gemm.grouped_mixed_gemm import interleave_gate_up
+
+        bf16_weight = interleave_gate_up(bf16_weight.view(experts, n // experts, k)).view(n, k)
 
     pq = PrequantMatrix.encode(bf16_weight)
     weight = pq.int_values.contiguous()

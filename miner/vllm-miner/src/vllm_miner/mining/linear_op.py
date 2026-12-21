@@ -1,8 +1,8 @@
-"""Opaque ``pearl::apply_linear`` torch custom op and the captured MoE mining entry point.
+"""The opaque ``pearl::apply_linear`` torch custom op and the captured MoE mining entry point.
 
-Mining runs only inside captured CUDA graphs (``graphs``): a dense layer's
-captured launch records the mined pipeline within its capture bounds, and every
-eager forward -- all of them under ``--enforce-eager`` -- serves unmined.
+Mining runs only inside captured CUDA graphs: a captured launch within its kind's capture
+bounds records the mined pipeline, and every eager forward (all of them under
+``--enforce-eager``) serves unmined.
 """
 
 from collections.abc import Callable
@@ -12,11 +12,21 @@ import torch
 from miner_utils import get_logger
 
 from ..layer_state import JobContext, LayerState, fp8_fallback_gemm, lookup_state
+from ..moe.routing import topk_ids_shape_error
+from ..serving import unmined_dense_forward
 from . import graphs
+from .pipeline import (
+    MoeCapture,
+    MoeOutput,
+    PlanesInput,
+    mine_launch_captured,
+    mine_moe_launch_captured,
+    pick_bucket,
+    variant_ready,
+)
 
 if TYPE_CHECKING:
     from ..moe.routing import MoeRouting
-    from .pipeline import MoeCapture, MoeOutput, PlanesInput
 
 _LOGGER = get_logger(__name__)
 
@@ -35,8 +45,6 @@ def _captured_admission(
         return None
     if kind == "moe" and not graphs.recording_full_graph():
         return None
-    from .pipeline import pick_bucket, variant_ready
-
     floor, ceiling = graphs.capture_bounds(kind, state.layer_name)
     bucket = pick_bucket(m_tokens)
     if m_tokens < floor or bucket is None or bucket > ceiling:
@@ -55,45 +63,37 @@ def _captured_admission(
 def captured_moe_admission(
     state: LayerState, m_tokens: int, *, rows: bool = False
 ) -> tuple[int, JobContext] | None:
-    """:func:`_captured_admission` of a decode pad launch, or with ``rows`` a gathered-row
-    launch, of ``m_tokens`` gathered rows."""
+    """The admission of a decode pad launch, or with ``rows`` a gathered-row launch."""
     return _captured_admission(state, m_tokens, "moe_rows" if rows else "moe")
 
 
 def _try_mine(
     state: LayerState, x2d: torch.Tensor, bias: torch.Tensor | None
 ) -> torch.Tensor | None:
-    """The mined forward when a CUDA graph capture records it; an eager forward
-    serves unmined (None)."""
+    """The mined forward when a CUDA graph capture records it, else None (serve unmined)."""
     if not torch.cuda.is_current_stream_capturing():
         return None
     admitted = _captured_admission(state, x2d.shape[0])
     if admitted is None:
         return None
-    from .pipeline import mine_launch_captured
-
     bucket, ctx = admitted
     return mine_launch_captured(state, ctx, bucket, x2d.contiguous(), bias)
 
 
 def moe_launch_admissible(state: LayerState, m_tokens: int) -> bool:
-    """Whether :func:`try_mine_moe` would record a captured launch over
-    ``m_tokens`` gathered rows right now, judged on the host alone: what a
-    caller checks before paying for the launch's input (the planes all-gather
-    of an EP group)."""
+    """Whether :func:`try_mine_moe` would record a captured launch over ``m_tokens`` gathered
+    rows now, judged on the host alone, before paying for its input (an EP planes all-gather)."""
     if not torch.cuda.is_current_stream_capturing():
         return False
     return _captured_moe_capture(state, m_tokens) is not None
 
 
-def _captured_moe_capture(state: LayerState, m_tokens: int) -> "tuple[int, MoeCapture] | None":
-    """The ``(bucket, capture)`` a captured gathered-row launch records with, or
-    None (not admitted, or no freeze slot / tile counter primed that holds it)."""
+def _captured_moe_capture(state: LayerState, m_tokens: int) -> tuple[int, MoeCapture] | None:
+    """The ``(bucket, capture)`` a captured gathered-row launch records with, or None (not
+    admitted, or no primed freeze slot / tile counter holds it)."""
     admitted = captured_moe_admission(state, m_tokens, rows=True)
     if admitted is None:
         return None
-    from .pipeline import MoeCapture
-
     bucket, ctx = admitted
     capture = MoeCapture.primed(state, ctx)
     if capture is None or not capture.slot.fits(
@@ -107,15 +107,13 @@ def _captured_moe_capture(state: LayerState, m_tokens: int) -> "tuple[int, MoeCa
     return bucket, capture
 
 
-def prepare_moe_planes(state: LayerState, x: torch.Tensor, m_tokens: int) -> "PlanesInput | None":
-    """This rank's rows ``x`` quantized to their committed planes, for an EP
-    group's planes all-gather, when ``state`` would mine a captured launch of
-    ``m_tokens`` gathered rows (:func:`moe_launch_admissible`); else None."""
+def prepare_moe_planes(state: LayerState, x: torch.Tensor, m_tokens: int) -> PlanesInput | None:
+    """This rank's rows ``x`` quantized to their committed planes, for an EP group's planes
+    all-gather, when ``state`` would mine a captured launch of ``m_tokens`` gathered rows;
+    else None."""
     if x.shape[0] <= 0 or not moe_launch_admissible(state, m_tokens):
         return None
     from pearl_gemm import pre_quant, pre_quant_output_shapes
-
-    from .pipeline import PlanesInput
 
     x2d = x.contiguous()
     codes_shape, scales_shape = pre_quant_output_shapes(*x2d.shape)
@@ -127,18 +125,14 @@ def prepare_moe_planes(state: LayerState, x: torch.Tensor, m_tokens: int) -> "Pl
 
 def try_mine_moe[T](
     state: LayerState,
-    planes: "PlanesInput",
+    planes: PlanesInput,
     topk_ids: torch.Tensor,
     tail: "Callable[[MoeOutput, MoeRouting], T]",
 ) -> T | None:
     """Mine one MoE layer's first grouped GEMM when admissible; else return None.
 
-    Only under a capture: a launch over gathered real rows (kind ``moe_rows``;
-    their committed planes, :class:`.pipeline.PlanesInput`) and its ``tail`` are
-    recorded into the graph (``pipeline.mine_moe_launch_captured``); every replay
-    rebuilds the routing on the device. An eager forward serves unmined."""
-    from ..moe.routing import topk_ids_shape_error
-
+    Only under a capture: a launch over the committed planes of gathered real rows and its
+    ``tail`` are recorded into the graph; every replay rebuilds the routing on the device."""
     rows = planes.codes
     m_tokens = rows.shape[0]
     problem = topk_ids_shape_error(topk_ids, m_tokens, state.top_k)
@@ -152,8 +146,6 @@ def try_mine_moe[T](
     admitted = _captured_moe_capture(state, m_tokens)
     if admitted is None:
         return None
-    from .pipeline import mine_moe_launch_captured
-
     bucket, capture = admitted
     c, routing = mine_moe_launch_captured(state, bucket, planes, topk_ids, capture)
     return tail(c, routing)
@@ -196,8 +188,6 @@ def _fallback(state: LayerState, x2d: torch.Tensor, bias: torch.Tensor | None) -
     if not state.b_prime_published:
         # Load-time publication installs the FP8 copy when it cannot publish B'.
         raise RuntimeError(f"pearl::apply_linear: {state.layer_name} has no published B'")
-    from ..serving import unmined_dense_forward
-
     return unmined_dense_forward(state, x2d, bias)
 
 

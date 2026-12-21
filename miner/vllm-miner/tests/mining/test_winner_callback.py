@@ -13,7 +13,7 @@ from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob
 from vllm_miner import winners
 from vllm_miner.layer_state import BOpening
-from vllm_miner.mining import pipeline
+from vllm_miner.mining import gate, pipeline
 from vllm_miner.mining.lottery import (
     commitment_keys_for,
     lottery_threshold,
@@ -555,7 +555,7 @@ def test_moe_hit_outside_the_expert_range_is_dropped():
 
 
 def test_winner_check_lease_underflow_is_an_error():
-    leases = pipeline.LeasePool("winner-check")
+    leases = gate.LeasePool("winner-check")
 
     with pytest.raises(RuntimeError, match="underflow"):
         leases.release()
@@ -564,7 +564,7 @@ def test_winner_check_lease_underflow_is_an_error():
 @pytest.fixture
 def completion_lease(monkeypatch):
     """A fresh completion lease pool holding the one lease a completion releases."""
-    pool = pipeline.LeasePool("test completion")
+    pool = gate.LeasePool("test completion")
     monkeypatch.setattr(pipeline, "_COMPLETION_LEASES", pool)
     assert pool.try_acquire(1)
     return pool

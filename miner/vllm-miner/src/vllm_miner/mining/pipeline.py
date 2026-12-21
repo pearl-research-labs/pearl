@@ -1,4 +1,6 @@
-"""Per-forward A-side pipeline: pre_quant -> tensor_hash_plus_stats -> noisy_quant -> (grouped_)mixed_gemm."""
+"""The mined launch: pre_quant -> tensor_hash_plus_stats -> noisy_quant -> (grouped_)mixed_gemm,
+recorded into captured graphs, and the per-step completion that credits replays and checks
+the hit signal for winners."""
 
 import math
 import queue
@@ -20,6 +22,7 @@ from ..layer_state import (
     LayerState,
     all_states,
     device_config_name,
+    lookup_state_by_layer_id,
     tuned,
     with_committed_leaf,
 )
@@ -27,8 +30,10 @@ from ..moe.pad_plane import _ZERO_SCALE_BITS
 from ..moe.routing import MoeRouting, round_robin_routing, route_tokens
 from ..plugin.runtime import try_get_async_manager
 from ..settings import runtime_settings
+from ..winners import WinnerCheckCallback
 from . import graphs
 from .gate import (
+    LeasePool,
     cuda_device_index,
     mining_producer_admission_open,
     register_mining_completion,
@@ -64,28 +69,6 @@ _worker_lock = threading.Lock()
 _pending_completions_count = 0
 _completion_thread: threading.Thread | None = None
 _MAX_COMPLETION_QUEUE = 256
-
-
-class LeasePool:
-    """Thread-safe bounded counter for in-flight completion and winner-check leases."""
-
-    def __init__(self, name: str) -> None:
-        self._name = name
-        self._lock = threading.Lock()
-        self._held = 0
-
-    def try_acquire(self, limit: int) -> bool:
-        with self._lock:
-            if self._held >= limit:
-                return False
-            self._held += 1
-            return True
-
-    def release(self) -> None:
-        with self._lock:
-            if self._held <= 0:
-                raise RuntimeError(f"{self._name} lease underflow")
-            self._held -= 1
 
 
 _COMPLETION_LEASES = LeasePool("mining completion")
@@ -231,11 +214,6 @@ def hit_signal_for(device: torch.device) -> "HitSignal":
         return signal
 
 
-def mining_buckets() -> tuple[int, ...]:
-    """Padded launch row counts: the graph buckets (mining runs only in captured graphs)."""
-    return graphs.BUCKETS
-
-
 def reserve_hit_signals() -> None:
     """Allocate every mining device's persistent hit signal before CUDA-graph
     capture: graphs keep the signal's address, and one allocated inside a
@@ -246,7 +224,8 @@ def reserve_hit_signals() -> None:
 
 
 def pick_bucket(m_tokens: int) -> int | None:
-    for bucket in mining_buckets():
+    """The smallest graph bucket holding ``m_tokens`` rows, or None."""
+    for bucket in graphs.BUCKETS:
         if m_tokens <= bucket:
             return bucket
     return None
@@ -262,22 +241,15 @@ def lottery_tile(state: LayerState) -> LotteryTileSpec:
 
 
 class _StepCredit:
-    """One serving step's replay credit, readable once its event completed:
-    the dense launches' drained manifest credit plus the exact credit of the
-    captured MoE launches replayed since the last drain.
-
-    Each MoE replay's epilogue added its whole-tile rows (each expert's rows
-    in whole lottery tiles) to its layer's device counter; credit is linear
-    in rows, so one reduction per layer covers every replay.
-    """
+    """One serving step's replay credit, readable once its event completed: the dense
+    launches' manifest credit plus the MoE launches' credit from their drained tile-row
+    counters (credit is linear in rows, so one reduction per layer covers every replay)."""
 
     def __init__(self, dense: int, moe_rows: "graphs.MoeTileRows | None") -> None:
         self.dense = dense
         self.moe_rows = moe_rows
 
     def __call__(self) -> int:
-        from ..layer_state import lookup_state_by_layer_id
-
         credited = self.dense
         drained = self.moe_rows
         if drained is None:
@@ -302,27 +274,6 @@ def _variant_key(m_bucket: int, state: LayerState) -> tuple[int, int, int, int, 
 def variant_ready(m_bucket: int, state: LayerState) -> bool:
     with _variant_lock:
         return _variant_key(m_bucket, state) in _ready_variants
-
-
-def _mixed_gemm_record_is_legal(m: int, n: int, k: int, kwargs: dict, *, device: Device) -> bool:
-    from pearl_gemm import default_mixed_gemm_config, validate_mixed_gemm_config
-
-    tile = select_tile(n, k, device=device)
-    if tile is None:
-        return False
-    if kwargs.get("ltile_cols", tile.cols) != tile.cols:
-        return False
-    if kwargs.get("ltile_rows", tile.rows) != tile.rows:
-        return False
-    try:
-        config = replace(
-            default_mixed_gemm_config(),
-            **{**kwargs, "ltile_cols": tile.cols, "ltile_rows": tile.rows},
-        )
-        validate_mixed_gemm_config(m, n, k, config)
-    except (TypeError, ValueError):
-        return False
-    return True
 
 
 @lru_cache(maxsize=256)
@@ -371,7 +322,20 @@ def _configs(
     validate_noisy_quant_config(m, k, prepare)
 
     def gemm_legal(kwargs: dict) -> bool:
-        return _mixed_gemm_record_is_legal(m, n, k, kwargs, device=device)
+        """Whether a tuned mixed_gemm record is valid at this shape under the committed tile."""
+        if kwargs.get("ltile_cols", tile.cols) != tile.cols:
+            return False
+        if kwargs.get("ltile_rows", tile.rows) != tile.rows:
+            return False
+        try:
+            config = replace(
+                default_mixed_gemm_config(),
+                **{**kwargs, "ltile_cols": tile.cols, "ltile_rows": tile.rows},
+            )
+            validate_mixed_gemm_config(m, n, k, config)
+        except (TypeError, ValueError):
+            return False
+        return True
 
     gemm_kwargs = tuned(config_name, "mixed_gemm", legal=gemm_legal, exact=True, m=m, n=n, k=k)
     if not gemm_kwargs:
@@ -441,12 +405,10 @@ def _launch_stages(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, MoeOutput]:
     """Launch all four GPU stages without host synchronization; return (codes, scales, a_keys, c).
 
-    ``a`` is the BF16 activation, or its committed planes (:class:`PlanesInput`);
-    either is zero-padded to ``m`` rows (default: ``a``'s). ``a_leaf``
-    overrides the committed A-tree leaf (a captured launch's
-    :func:`activation_commit_leaf`); the decode leaves take the single-launch
-    commit kernel. MoE only: ``swiglu`` fuses the activation into the grouped
-    GEMM's output (:func:`_grouped_mixed_gemm`).
+    ``a`` is the BF16 activation or its committed planes, zero-padded to ``m`` rows
+    (default: ``a``'s). ``a_leaf`` overrides the committed A-tree leaf; the decode leaves
+    take the single-launch commit kernel. MoE only: ``swiglu`` fuses the activation into
+    the grouped GEMM's output.
     """
     from pearl_gemm import (
         R,
@@ -586,26 +548,6 @@ def serve_tile_rows(slots: int, experts: int, global_experts: int | None) -> int
     return slots
 
 
-def _allocate_moe_output(
-    rows: int, n_e: int, device: torch.device, swiglu: bool, tile_n: int
-) -> MoeOutput:
-    """A grouped launch's output: the gate/up rows, or with ``swiglu`` the fused
-    activation, FP8 codes plus 1x128 group scales where the tile spans one
-    group pair (256 columns), else BF16. ``swiglu`` needs B committed in
-    interleaved gate/up order."""
-    from pearl_gemm.grouped_fp8_gemm import SCALE_GRANULARITY_MNK
-
-    group = SCALE_GRANULARITY_MNK[2]
-    width = n_e // 2 if swiglu else n_e
-    fp8 = swiglu and tile_n == 2 * group
-    output = torch.empty(
-        rows, width, dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16, device=device
-    )
-    if fp8:
-        return output, torch.empty(rows, width // group, dtype=torch.float32, device=device)
-    return output
-
-
 def _grouped_mixed_gemm(
     buffers: LayerBuffers,
     routing: MoeRouting,
@@ -621,15 +563,18 @@ def _grouped_mixed_gemm(
     record_hits: bool,
     swiglu: bool = False,
 ) -> MoeOutput:
-    """The MoE tail of ``_launch_stages``: ``grouped_mixed_gemm`` of the noised
-    A-side rows in expert order (``routing.tokens``) against the stacked B'
-    viewed per expert: the kernel reads A, its peel and row scale by
-    ``routing.tokens`` index (:func:`.row_kernels.indexed_rows_config`). The
-    tile follows the bucket's ``m_bucket * top_k`` rows, not this launch's
-    ``cum_m``, so the variant is fixed per bucket (and warmed). Rows past
-    ``m_indptr[-1]`` (dropped routes) are not stored."""
+    """The MoE tail of ``_launch_stages``: ``grouped_mixed_gemm`` of the noised A-side rows,
+    read by ``routing.tokens`` index in expert order, against the stacked B' viewed per
+    expert. The tile follows the bucket's ``m_bucket * top_k`` rows, not this launch's
+    ``cum_m``, so the variant is fixed per bucket (and warmed). Rows past ``m_indptr[-1]``
+    (dropped routes) are not stored.
+
+    The output is the gate/up rows, or with ``swiglu`` (B committed in interleaved gate/up
+    order) the fused activation: FP8 codes plus 1x128 group scales where the tile spans one
+    group pair (256 columns), else BF16."""
     from pearl_gemm import GroupedMixedGemmConfig, grouped_mixed_gemm
     from pearl_gemm._utils._arch import arch_of
+    from pearl_gemm.grouped_fp8_gemm import SCALE_GRANULARITY_MNK
 
     from ..moe.row_kernels import indexed_rows_config
 
@@ -651,8 +596,17 @@ def _grouped_mixed_gemm(
         experts,
         arch_of(device),
     )
-    out = _allocate_moe_output(routing.cum_m, n_e, device, swiglu, config.tile_n)
-    output, swiglu_scales = out if isinstance(out, tuple) else (out, None)
+    group = SCALE_GRANULARITY_MNK[2]
+    width = n_e // 2 if swiglu else n_e
+    fp8 = swiglu and config.tile_n == 2 * group
+    output = torch.empty(
+        routing.cum_m, width, dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16, device=device
+    )
+    swiglu_scales = (
+        torch.empty(routing.cum_m, width // group, dtype=torch.float32, device=device)
+        if fp8
+        else None
+    )
     grouped_mixed_gemm(
         a_prime,
         buffers.b_prime.view(experts, n_e, k),
@@ -674,18 +628,7 @@ def _grouped_mixed_gemm(
         swiglu_scales=swiglu_scales,
         a_rows=routing.tokens,
     )
-    return out
-
-
-def _check_captured_x2d(state: LayerState, m_bucket: int, x2d: torch.Tensor) -> None:
-    if x2d.dim() != 2 or x2d.shape[1] != state.k:
-        raise ValueError(f"expected x2d of shape [tokens, {state.k}], got {tuple(x2d.shape)}")
-    if x2d.dtype != torch.bfloat16:
-        raise ValueError(f"captured mining requires BF16 input, got {x2d.dtype}")
-    if x2d.shape[0] > m_bucket:
-        raise ValueError(f"{x2d.shape[0]} tokens exceed the {m_bucket} capture bucket")
-    if x2d.device != state.weight.device:
-        raise ValueError(f"x2d on {x2d.device}, layer on {state.weight.device}")
+    return output if swiglu_scales is None else (output, swiglu_scales)
 
 
 def mine_launch_captured(
@@ -696,12 +639,19 @@ def mine_launch_captured(
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     """Record one mined dense launch of a BF16 ``(tokens <= m_bucket, k)`` activation into
-    the CUDA graph being captured. Host-side credit and winner checks run per step instead
+    the CUDA graph being captured; credit and winner checks run per step
     (:func:`replay_step_completion`). Bad inputs fail before any kernel is recorded;
     later failures propagate so the capture fails closed."""
     if state.experts:
         raise ValueError(f"MoE layer {state.layer_name} does not record a dense launch")
-    _check_captured_x2d(state, m_bucket, x2d)
+    if x2d.dim() != 2 or x2d.shape[1] != state.k:
+        raise ValueError(f"expected x2d of shape [tokens, {state.k}], got {tuple(x2d.shape)}")
+    if x2d.dtype != torch.bfloat16:
+        raise ValueError(f"captured mining requires BF16 input, got {x2d.dtype}")
+    if x2d.shape[0] > m_bucket:
+        raise ValueError(f"{x2d.shape[0]} tokens exceed the {m_bucket} capture bucket")
+    if x2d.device != state.weight.device:
+        raise ValueError(f"x2d on {x2d.device}, layer on {state.weight.device}")
     if bias is not None and bias.device != state.weight.device:
         raise ValueError(f"bias on {bias.device}, layer on {state.weight.device}")
     assert state.buffers is not None
@@ -734,8 +684,6 @@ def replay_manifest_credit(manifest: "graphs.Manifest", job: object) -> int:
     credits only while its layer is mineable and published for ``job`` (otherwise it mines
     the previous job). An MoE launch credits through its tile counter; a replay that finds
     the layer not live taints that counter until the next drain."""
-    from ..layer_state import lookup_state_by_layer_id
-
     credited = 0
     for layer_id, credit in manifest:
         try:
@@ -809,8 +757,6 @@ def _graph_winner_check(
     """The step's event-gated winner check, or a background sweep when the
     winner slots are exhausted (the inspection must not wait another step)."""
     if WINNER_LEASES.try_acquire(runtime_settings().winner_check_inflight_limit):
-        from ..winners import WinnerCheckCallback
-
         callback = WinnerCheckCallback(signal=signal, leases=WINNER_LEASES, manager=manager)
         return callback, WINNER_LEASES.release
     _schedule_graph_hit_sweep(device)
@@ -879,8 +825,6 @@ def _schedule_graph_hit_sweep(device: torch.device) -> None:
 
 def _sweep_hit_signal(signal: "HitSignal") -> None:
     """Poll for a winner slot until the hit is inspected or the deadline passes."""
-    from ..winners import WinnerCheckCallback
-
     deadline = time.monotonic() + _HIT_SWEEP_TIMEOUT_S
     while signal.doorbell():
         if WINNER_LEASES.try_acquire(runtime_settings().winner_check_inflight_limit):
@@ -933,9 +877,9 @@ def warm_unmined_gemm(state: LayerState) -> bool:
 
 @dataclass(frozen=True)
 class MoeCapture:
-    """What a captured MoE launch's epilogue needs, primed before the capture
-    (a capture allocates nothing): the admitted job, the device's MoE freeze
-    slot and the layer's tile-rows counter, which the step completion credits."""
+    """What a captured MoE launch's epilogue needs, primed before the capture (a capture
+    allocates nothing): the admitted job, the device's MoE freeze slot and the layer's
+    tile-rows counter, which the step completion credits."""
 
     ctx: JobContext
     slot: "MoeFreezeSlot"
@@ -943,10 +887,8 @@ class MoeCapture:
 
     @classmethod
     def primed(cls, state: LayerState, ctx: JobContext) -> "MoeCapture | None":
-        """The capture of ``state``'s launches against ``ctx`` from the
-        device's primed slot and the layer's tile counter
-        (``graphs.prime_moe_launches``), or None when either is missing:
-        nothing may be allocated inside a capture."""
+        """From the primed slot and counter (``graphs.prime_moe_launches``), or None when
+        either is missing."""
         slot = graphs.moe_freeze_slot(state.weight.device)
         tile_rows = graphs.moe_tile_rows_counter(state.layer_id)
         if slot is None or tile_rows is None:
@@ -954,9 +896,22 @@ class MoeCapture:
         return cls(ctx, slot, tile_rows)
 
 
-def _check_captured_planes(state: LayerState, m_bucket: int, planes: PlanesInput) -> None:
-    from pearl_gemm import pre_quant_output_shapes
+def mine_moe_launch_captured(
+    state: LayerState,
+    m_bucket: int,
+    planes: PlanesInput,
+    topk_ids: torch.Tensor,
+    capture: MoeCapture,
+) -> tuple[MoeOutput, MoeRouting]:
+    """Record one mined MoE launch and its epilogue into the graph being captured, over
+    committed ``planes`` (zero-padded to ``m_bucket``) and local ``topk_ids`` (id
+    ``state.experts`` is a dropped route). Returns the permuted expert output and its
+    routing. The epilogue credits through ``capture.tile_rows`` and freezes a hit into
+    ``capture.slot``. Bad inputs fail before any kernel is recorded."""
+    from pearl_gemm import moe_launch_epilogue, pre_quant_output_shapes
 
+    if not state.experts:
+        raise ValueError(f"dense layer {state.layer_name} records no MoE launch")
     rows = planes.codes.shape[0]
     codes_shape, scales_shape = pre_quant_output_shapes(rows, state.k)
     if planes.codes.shape != codes_shape or planes.scales.shape != scales_shape:
@@ -970,25 +925,6 @@ def _check_captured_planes(state: LayerState, m_bucket: int, planes: PlanesInput
         raise ValueError(f"{rows} tokens exceed the {m_bucket} capture bucket")
     if planes.codes.device != state.weight.device or planes.scales.device != state.weight.device:
         raise ValueError(f"planes on {planes.codes.device}, layer on {state.weight.device}")
-
-
-def mine_moe_launch_captured(
-    state: LayerState,
-    m_bucket: int,
-    planes: PlanesInput,
-    topk_ids: torch.Tensor,
-    capture: MoeCapture,
-) -> tuple[MoeOutput, MoeRouting]:
-    """Record one mined MoE launch and its epilogue into the graph being captured, over
-    committed ``planes`` (zero-padded to ``m_bucket``) and local
-    ``topk_ids`` (id ``state.experts`` is a dropped route). Returns the permuted expert
-    output and its routing. The epilogue credits through ``gate.tile_rows`` and freezes a
-    hit into ``gate.slot``. Bad inputs fail before any kernel is recorded."""
-    from pearl_gemm import moe_launch_epilogue
-
-    if not state.experts:
-        raise ValueError(f"dense layer {state.layer_name} records no MoE launch")
-    _check_captured_planes(state, m_bucket, planes)
     if not capture.slot.fits(m_bucket, state.k, m_bucket * state.top_k, state.experts):
         raise ValueError(f"{state.layer_name}: the MoE freeze slot cannot hold this launch")
     buffers = state.buffers

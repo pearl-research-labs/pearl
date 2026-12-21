@@ -308,7 +308,7 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct --quantization pearl
 ## Running Tests
 
 The suite runs on the B200 GPU CI job. Device-heavy files such as
-`tests/test_vllm_adapter.py` and `tests/test_runtime_gpu.py` need an
+`tests/plugin/test_vllm_adapter.py` and `tests/mining/test_runtime_gpu.py` need an
 SM90, SM100 or SM120 GPU; SM90 and SM120 skip the 16x32 lottery cases.
 
 ```bash

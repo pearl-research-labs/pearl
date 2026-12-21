@@ -1,13 +1,12 @@
-"""Background CPU B-side preparation service and memfd-backed shared host tensors."""
+"""CPU B-side preparation: a helper process prepares each layer's next B off the GPU,
+ahead of its ancestor's expiration (:class:`CpuBService`), or every layer's B once at load
+(:class:`LoadTimePreparer`)."""
 
 import atexit
-import contextlib
 import math
-import mmap
 import multiprocessing
 import os
 import queue
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -24,8 +23,10 @@ from miner_base.protocol import Device
 from miner_utils import get_logger
 from pearl_gateway.comm.dataclasses import STATE_WINDOW_DEPTH, MiningJob
 
+from ..mining.gate import gpu_mining_producer
 from ..mining.lottery import JOB_B_TENSORS, job_b_tensors
 from ..settings import parse_cpu_list, runtime_settings
+from . import SharedHandle, attach, shared_empty, shared_handle
 
 if TYPE_CHECKING:
     from ..layer_state import LayerState
@@ -40,123 +41,6 @@ _HELPER_ENV = {"THP_MEM_ALLOC_ENABLE": "1"}
 _NVIDIA_GPUS = Path("/proc/driver/nvidia/gpus")
 _PCI_DEVICES = Path("/sys/bus/pci/devices")
 _SLOTS = 3
-
-# ---------------------------------------------------------------------------
-# memfd-backed shared host tensors (avoids /dev/shm tmpfs limits)
-# ---------------------------------------------------------------------------
-
-_SHARED_ATTR = "_pearl_shared_region"
-
-
-def _memfd_create(name: str) -> int:
-    if hasattr(os, "memfd_create"):
-        return os.memfd_create(name, os.MFD_CLOEXEC)
-    import ctypes
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.memfd_create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
-    libc.memfd_create.restype = ctypes.c_int
-    fd = libc.memfd_create(name.encode(), 1)  # MFD_CLOEXEC
-    if fd < 0:
-        error = ctypes.get_errno()
-        raise OSError(error, f"memfd_create: {os.strerror(error)}")
-    return fd
-
-
-class _Region:
-    def __init__(self, fd: int, nbytes: int) -> None:
-        self.fd = fd
-        self.nbytes = nbytes
-
-    def __del__(self) -> None:
-        with contextlib.suppress(OSError):
-            os.close(self.fd)
-
-
-@dataclass(frozen=True)
-class SharedHandle:
-    pid: int
-    fd: int
-    nbytes: int
-    dtype: torch.dtype
-    shape: tuple[int, ...]
-
-
-def _map_memfd(fd: int, nbytes: int, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
-    mapping = mmap.mmap(fd, nbytes, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
-    return torch.frombuffer(mapping, dtype=torch.uint8, count=nbytes).view(dtype).view(shape)
-
-
-def _unlinked_file(directory: str, nbytes: int) -> int | None:
-    """An unnamed file of ``nbytes`` in ``directory`` with its blocks reserved (it is gone
-    when its last descriptor and mapping close), or None when the directory cannot hold it."""
-    fd = None
-    try:
-        os.makedirs(directory, exist_ok=True)
-        try:
-            fd = os.open(directory, os.O_TMPFILE | os.O_RDWR | os.O_CLOEXEC, 0o600)
-        except OSError:  # a filesystem without O_TMPFILE
-            fd, path = tempfile.mkstemp(prefix="pearl-host-planes-", dir=directory)
-            os.unlink(path)
-        os.posix_fallocate(fd, 0, nbytes)
-    except OSError as exc:
-        if fd is not None:
-            os.close(fd)
-        _LOGGER.warning(
-            f"host planes cannot be kept in {directory} ({exc}); keeping them in memory"
-        )
-        return None
-    return fd
-
-
-def shared_empty(
-    shape: tuple[int, ...] | torch.Size, dtype: torch.dtype, *, directory: str | None = None
-) -> torch.Tensor:
-    """A host tensor another process can map (:func:`shared_handle`, :func:`attach`).
-
-    It is anonymous memory unless ``directory`` is given; then it maps an unnamed file
-    there, so its pages are file-backed: the kernel writes them out and may drop them under
-    memory pressure, and a later read faults them back from the disk."""
-    shape = tuple(int(dim) for dim in shape)
-    nbytes = torch.empty(0, dtype=dtype).element_size()
-    for dim in shape:
-        nbytes *= dim
-    if nbytes <= 0:
-        raise ValueError(f"a shared host tensor needs a nonempty shape, got {shape}")
-    fd = _unlinked_file(directory, nbytes) if directory else None
-    if fd is None:
-        fd = _memfd_create("pearl-host-tensor")
-        os.ftruncate(fd, nbytes)
-    region = _Region(fd, nbytes)
-    tensor = _map_memfd(fd, nbytes, dtype, shape)
-    setattr(tensor, _SHARED_ATTR, region)
-    return tensor
-
-
-def shared_copy(source: torch.Tensor, *, directory: str | None = None) -> torch.Tensor:
-    tensor = shared_empty(source.shape, source.dtype, directory=directory)
-    tensor.copy_(source)
-    return tensor
-
-
-def shared_handle(tensor: torch.Tensor) -> SharedHandle | None:
-    region = getattr(tensor, _SHARED_ATTR, None)
-    if region is None:
-        return None
-    return SharedHandle(os.getpid(), region.fd, region.nbytes, tensor.dtype, tuple(tensor.shape))
-
-
-def attach(handle: SharedHandle) -> torch.Tensor:
-    fd = os.open(f"/proc/{handle.pid}/fd/{handle.fd}", os.O_RDWR | os.O_CLOEXEC)
-    try:
-        return _map_memfd(fd, handle.nbytes, handle.dtype, handle.shape)
-    finally:
-        os.close(fd)
-
-
-# ---------------------------------------------------------------------------
-# CPU topology & helper process
-# ---------------------------------------------------------------------------
 
 
 def gpu_local_cpus(device: torch.device) -> tuple[int, ...]:
@@ -273,12 +157,6 @@ def _slot_views(slot: torch.Tensor, n: int, k: int) -> dict[str, torch.Tensor]:
     return views
 
 
-def _pack(slot: torch.Tensor, prepared: "CpuBContext") -> None:
-    n, k = prepared.b_prime.shape
-    for name, view in _slot_views(slot, n, k).items():
-        view.copy_(getattr(prepared, name))
-
-
 @dataclass(frozen=True)
 class _LayerTask:
     """One preparation of served layer ``layer`` into result slot ``slot``."""
@@ -340,7 +218,8 @@ def _run_task(
     prepared, scales_of_rows = result
     if layer is not None:
         row_scales[layer] = scales_of_rows
-    _pack(out, prepared)
+    for name, view in _slot_views(out, *prepared.b_prime.shape).items():
+        view.copy_(getattr(prepared, name))
     return None, without_b_proof(prepared) | dict.fromkeys(JOB_B_TENSORS)
 
 
@@ -687,8 +566,6 @@ class CpuBService:
         The upload holds a mining producer slot: a CUDA graph capture forbids CUDA calls
         from every thread, so it closes admission and waits for the producers to leave.
         """
-        from ..mining.gate import gpu_mining_producer
-
         n, k = prepared.b_prime.shape
         nbytes = slot_bytes(n, k)
         while True:

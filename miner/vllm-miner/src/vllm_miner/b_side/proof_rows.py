@@ -1,6 +1,6 @@
 """Re-read a mined layer's BF16 rows from its checkpoint, exactly as the load-time encode saw
-them, so a proof regenerates the committed rows it opens on the CPU (``state.regenerate_planes``)
-without a host copy of the planes.
+them: a layer's ``plane_source``, from which a proof regenerates the committed rows it opens
+on the CPU (:func:`..layer_state.regenerate_planes`) without a host copy of the planes.
 """
 
 import json

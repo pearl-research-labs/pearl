@@ -251,7 +251,7 @@ def test_capture_window_admits_captured_launches_while_the_gate_holds(monkeypatc
     monkeypatch.setattr(graphs, "miner_settings", lambda: SimpleNamespace(no_mining=False))
     monkeypatch.setattr(graphs, "_install_capture_end_hooks", lambda: None)
     monkeypatch.setattr(pipeline, "hit_signal_for", lambda _device: None)
-    monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
+    monkeypatch.setattr(linear_op, "variant_ready", lambda *_args: True)
     monkeypatch.setattr(gcs, "wait_for_mining_producers_idle", lambda _timeout: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     state = SimpleNamespace(

@@ -1,26 +1,16 @@
 """CUDA-free vLLM plugin registration and deferred post-init_device worker hook."""
 
-import functools
 import threading
 from collections.abc import Callable
 
 from miner_base.settings import MinerSettings
 from miner_utils import get_logger
 
+from . import wrap_callable_once
+from .engine_sleep import install_engine_reload_boundary
+
 _LOGGER = get_logger("vllm.pearl_miner")
 _install_lock = threading.Lock()
-
-
-def wrap_callable_once(
-    owner: object, name: str, make_wrapper: Callable, *, require: bool = True
-) -> None:
-    """Replace ``owner.<name>`` with ``make_wrapper(original)`` at most once."""
-    original = getattr(owner, name) if require else getattr(owner, name, None)
-    if original is None or getattr(original, "_pearl_wrapped_once", False):
-        return
-    wrapper = functools.wraps(original)(make_wrapper(original))
-    wrapper._pearl_wrapped_once = True
-    setattr(owner, name, wrapper)
 
 
 def _init_runtime_if_cuda(wrapper: object) -> None:
@@ -28,7 +18,7 @@ def _init_runtime_if_cuda(wrapper: object) -> None:
     device_config = getattr(vllm_config, "device_config", None)
     if getattr(device_config, "device_type", None) != "cuda":
         return
-    # Lazy import so non-CUDA/API processes never initialize the CUDA runtime.
+    # Imported here: only a CUDA worker loads the mining runtime.
     from .runtime import (
         disable_mining_after_runtime_failure,
         ensure_pearl_runtime_initialized,
@@ -75,7 +65,7 @@ def install_strict_cadence_scheduler() -> None:
     """Make ``StrictCadenceAsyncScheduler`` vLLM's default scheduler class.
 
     Wraps ``SchedulerConfig.get_scheduler_cls``, which the engine core calls once, after
-    ``VllmConfig`` has settled async scheduling. A ``--scheduler-cls`` the user gave wins.
+    ``VllmConfig`` has settled async scheduling. A user-given ``--scheduler-cls`` wins.
     """
     from vllm.config import SchedulerConfig
 
@@ -111,8 +101,6 @@ def install_strict_cadence_scheduler() -> None:
 def register_pearl_miner_layer() -> None:
     """Register the Pearl quantization method, scheduler and engine reload boundary; defer
     CUDA runtime setup to init_device."""
-    from .engine_sleep import install_engine_reload_boundary
-
     install_pearl_worker_runtime_hook()
     install_strict_cadence_scheduler()
     with _install_lock:

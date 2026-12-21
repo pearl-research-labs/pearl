@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 import pytest
 import torch
-from vllm_miner.mining import graph_hooks, graphs, linear_op, pipeline
+from vllm_miner.mining import gate, graph_hooks, graphs, linear_op, pipeline
 from vllm_miner.moe import decode_pad_down, fp8_method
 
 pytestmark = pytest.mark.no_runtime
@@ -161,7 +161,7 @@ def test_capture_window_is_thread_local_reentrant_and_suppressible(graph_mode):
 def test_dense_layer_mines_only_prefill_size_captures(graph_mode, monkeypatch, m_tokens, bucket):
     job = object()
     state = _dense_state(job=job)
-    monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
+    monkeypatch.setattr(linear_op, "variant_ready", lambda *_args: True)
     with graphs.capture_window(), graphs.full_graph_capture(False):
         admitted = linear_op._captured_admission(state, m_tokens)
     assert (None if admitted is None else admitted[0]) == bucket
@@ -171,13 +171,13 @@ def test_dense_layer_mines_only_prefill_size_captures(graph_mode, monkeypatch, m
 
 def test_captured_admission_requires_window_context_and_compiled_variant(graph_mode, monkeypatch):
     job = object()
-    monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
+    monkeypatch.setattr(linear_op, "variant_ready", lambda *_args: True)
     assert linear_op._captured_admission(_dense_state(job=job), 2048) is None
     with graphs.capture_window():
         assert linear_op._captured_admission(_dense_state(job=None), 2048) is None
         assert linear_op._captured_admission(_dense_state(job=job, mineable=False), 2048) is None
         assert linear_op._captured_admission(_dense_state(job=job, experts=8), 2048) is None
-        monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: False)
+        monkeypatch.setattr(linear_op, "variant_ready", lambda *_args: False)
         assert linear_op._captured_admission(_dense_state(job=job), 2048) is None
 
 
@@ -201,7 +201,7 @@ def test_gathered_moe_rows_mine_only_in_prefill_row_captures(graph_mode, monkeyp
     up = _moe_state("model.layers.3.mlp.experts", 2)
     down = _moe_state(decode_pad_down.down_name(up.layer_name), 4)
     dense = _dense_state(1, job=object())
-    monkeypatch.setattr(pipeline, "variant_ready", lambda *_args: True)
+    monkeypatch.setattr(linear_op, "variant_ready", lambda *_args: True)
     monkeypatch.setattr(decode_pad_down, "linked_down", lambda state: down if state is up else None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     assert graphs.layer_buckets(up) == (8192, 16384, 32768)
@@ -279,7 +279,7 @@ def test_replay_credit_counts_only_layers_published_for_the_job(monkeypatch):
             raise RuntimeError("unknown layer")
         return states[layer_id]
 
-    monkeypatch.setattr("vllm_miner.layer_state.lookup_state_by_layer_id", lookup)
+    monkeypatch.setattr(pipeline, "lookup_state_by_layer_id", lookup)
     manifest = ((1, 100), (2, 200), (3, 300), (4, 400), (1, 100))
     assert pipeline.replay_manifest_credit(manifest, live) == 200
     assert pipeline.replay_manifest_credit(manifest, retired) == 200
@@ -334,7 +334,7 @@ def host(monkeypatch):
     monkeypatch.setattr(pipeline, "_ensure_completion_worker_started", lambda: None)
     monkeypatch.setattr(pipeline, "cuda_device_index", lambda _device: 0)
     monkeypatch.setattr(pipeline, "_HIT_SIGNALS", {0: _Signal()})
-    monkeypatch.setattr(pipeline, "_COMPLETION_LEASES", pipeline.LeasePool("completion"))
+    monkeypatch.setattr(pipeline, "_COMPLETION_LEASES", gate.LeasePool("completion"))
     monkeypatch.setattr(pipeline, "_hit_sweep_active", set())
     monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda: None))
     return host
@@ -477,11 +477,10 @@ def seams(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "Event", _Event)
     monkeypatch.setattr(
-        "vllm_miner.plugin.runtime.try_get_async_manager",
-        lambda: SimpleNamespace(get_mining_job=lambda: job),
+        graph_hooks, "try_get_async_manager", lambda: SimpleNamespace(get_mining_job=lambda: job)
     )
     monkeypatch.setattr(
-        pipeline, "replay_manifest_credit", lambda manifest, _job: sum(c for _, c in manifest)
+        graph_hooks, "replay_manifest_credit", lambda manifest, _job: sum(c for _, c in manifest)
     )
     yield job
     graphs.reset()
