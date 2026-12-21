@@ -48,6 +48,8 @@ Warp roles (12 warps, 384 threads; indexed A adds warps 12-15):
 * warps 12-15 (indexed A): gather warps (A's gather4 shares)
 """
 
+from typing import NamedTuple
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -261,6 +263,141 @@ def _fold_word_shf(folded, word):
 def _rotl13(word):
     """A word's first fold step (``folded == 0``): ``rotl(word, 13)``."""
     return asm_u32("shf.l.wrap.b32 $0, $1, $1, 13;", "=r,r", Uint32(word))
+
+
+class _CtaCoord(NamedTuple):
+    """This thread's warp, lane and CTA coordinates, read once at kernel entry."""
+
+    warp_idx: Int32
+    lane_idx: Int32
+    tidx: Int32
+    bidx: Int32
+    bidy: Int32
+    grid_dim: tuple
+    mma_tile_coord_v: Int32
+    is_leader_cta: Boolean
+    cta_rank_in_cluster: Int32
+    block_in_cluster_coord_vmnk: tuple
+
+
+class _Pipelines(NamedTuple):
+    """The CTA's barrier pipelines (``None`` where the variant has none).
+    ``tile_info`` is the raw barrier pointer under ``tile_list``."""
+
+    ab: pipeline.PipelineTmaUmma
+    b: pipeline.PipelineTmaUmma | None
+    acc: pipeline.PipelineUmmaAsync
+    peel_acc: pipeline.PipelineUmmaAsync
+    f2: pipeline.PipelineUmmaAsync | None
+    tile_info: object
+
+
+class _SmemViews(NamedTuple):
+    """The shared-memory struct and its tensor views (``None`` where unused)."""
+
+    storage: object
+    sA: cute.Tensor
+    sA_box: cute.Tensor | None
+    sB: cute.Tensor
+    sC: cute.Tensor | None
+    sExt: cute.Tensor | None
+    sAlB: cute.Tensor
+    sPa: cute.Tensor
+    sPb: cute.Tensor
+    sF2: cute.Tensor | None
+    sF2A: cute.Tensor | None
+    sInfo: cute.Tensor
+
+
+class _GroupTables(NamedTuple):
+    """The group schedule's row tables and the problem extents."""
+
+    m_indptr: cute.Tensor
+    m_valid: cute.Tensor | None
+    store_rows: cute.Tensor | None
+    a_rows: cute.Tensor | None
+    cum_m: Int32
+    num_groups: Int32
+    n: Int32
+    k_tile_cnt: Int32
+
+
+class _TmaLoads(NamedTuple):
+    """The TMA warp's copy atoms, the global tensors they load and the A / B
+    multicast groups."""
+
+    a: cute.CopyAtom
+    mA: cute.Tensor
+    a_box: cute.CopyAtom | None
+    a_gather: cute.CopyAtom | None
+    pa_gather: cute.CopyAtom | None
+    b: cute.CopyAtom
+    mB: cute.Tensor
+    pa: cute.CopyAtom
+    mPa: cute.Tensor
+    pb: cute.CopyAtom
+    mPb: cute.Tensor
+    f2: cute.CopyAtom | None
+    mF2: cute.Tensor | None
+    f2a: cute.CopyAtom | None
+    a_cta_layout: cute.Layout
+    b_cta_layout: cute.Layout
+    a_mcast_mask: object
+    b_mcast_mask: object
+
+
+class _MmaFragments(NamedTuple):
+    """The MMA warp's UMMA operand fragments and accumulator layouts."""
+
+    a: cute.Tensor
+    b: cute.Tensor
+    pa: cute.Tensor
+    pb: cute.Tensor
+    a_f2: list | None
+    f2: list | None
+    acc_stage: cute.Tensor
+    acc_f2: cute.Tensor | None
+
+
+class _MineTables(NamedTuple):
+    """The lottery's operands (``mine``'s key, target, hit record, segments)."""
+
+    key: cute.Tensor
+    threshold: cute.Tensor
+    record: cute.Tensor
+    lock: cute.Tensor
+    hash_b: cute.Tensor
+    layer_id: Int32
+    record_hits: Int32
+    segments: cute.Tensor | None
+
+
+class _RouteTables(NamedTuple):
+    """``gemm_route``'s routed tables (``mine``'s ``route_*`` operands, in order)."""
+
+    ids: cute.Tensor | None
+    id_map: cute.Tensor | None
+    pad_key: cute.Tensor | None
+    d_key: cute.Tensor | None
+    real_rows: Int32 | None
+    d_real_rows: Int32 | None
+    pad_valid: cute.Tensor | None
+    d_seg: cute.Tensor | None
+    d_a_rows: cute.Tensor | None
+    d_pos: cute.Tensor | None
+    ordered: cute.Tensor | None
+    indptr: cute.Tensor | None
+
+
+class _EpilogueOperands(NamedTuple):
+    """The epilogue's output and unscale operands."""
+
+    tma_atom_c: cute.CopyAtom | None
+    mC: cute.Tensor | None
+    alpha_a: cute.Tensor | None
+    inv_alpha_b: cute.Tensor | None
+    swiglu_scales: cute.Tensor | None
+    combine_tokens: cute.Tensor | None
 
 
 class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
@@ -1898,10 +2035,29 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 mXs,
             )
 
-        #
-        # Specialized Schedule warp (``coord_tiles``: no tiles to resolve; setmaxnreg
-        # is per warpgroup, so it still joins)
-        #
+        cta = _CtaCoord(
+            warp_idx, lane_idx, tidx, bidx, bidy, grid_dim, mma_tile_coord_v, is_leader_cta,
+            cta_rank_in_cluster, block_in_cluster_coord_vmnk,
+        )  # fmt: skip
+        pipes = _Pipelines(
+            ab_pipeline,
+            b_pipeline,
+            acc_pipeline,
+            peel_acc_pipeline,
+            f2_pipeline,
+            tile_info_pipeline,
+        )
+        views = _SmemViews(storage, sA, sA_box, sB, sC, sExt, sAlB, sPa, sPb, sF2, sF2A, sInfo)
+        groups = _GroupTables(
+            m_indptr, m_valid, mStoreRows, mARows, cum_m, num_groups, n, k_tile_cnt
+        )
+        rt = _RouteTables(
+            mRIds, mRIdMap, mRPadKey, mRDKey, r_real_rows, r_d_real_rows,
+            mRPadValid, mRDSeg, mRDARows, mRDPos, mROrdered, mRIndptr,
+        )  # fmt: skip
+
+        # Scheduler warp (``coord_tiles``: no tiles to resolve; setmaxnreg is
+        # per warpgroup, so it still joins).
         if warp_idx == self.sched_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_sched_warps)
             if cutlass.const_expr(self.peel_ordered):
@@ -1909,455 +2065,27 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 self.tmem_free_barrier.arrive()
         if cutlass.const_expr(not self.coord_tiles):  # noqa: SIM102 (trace-time guard)
             if warp_idx == self.sched_warp_id:
-                # Persistent group schedule over the linear cluster-tile index
-                # (groups in order, N tiles outer, M tiles fastest).
-                # The index -> (group, m tile, n tile) lookup is a warp-cooperative
-                # scan of ``m_indptr`` with a cached current-group window, so a
-                # tile in the same group as the previous one skips the scan.
-                cluster_shape_m = self.cluster_shape_mn[0]
-                cluster_shape_n = self.cluster_shape_mn[1]
-                cluster_tile_n = self.cluster_tile_shape_mn[1]
-                num_clusters = grid_dim[0] // cluster_shape_m
-                cluster_id = bidx // cluster_shape_m
-                cta_m_in_cluster = bidx % cluster_shape_m
-                cta_n_in_cluster = bidy
-                n_tiles = (n + cluster_tile_n - 1) // cluster_tile_n
+                self._run_scheduler_warp(cta, pipes, views, groups)
 
-                linear_idx = Int32(cluster_id)
-                # Cached window: group position ``pos`` owns linear tiles
-                # [tiles_before, group_end); zero-width so the first tile scans.
-                pos = Int32(0)
-                tiles_before = Int32(0)
-                group_end = Int32(0)
-                m_tiles_g = Int32(1)
-
-                tile_info_producer_state = pipeline.make_pipeline_state(
-                    pipeline.PipelineUserType.Producer, self.num_tile_stage
-                )
-
-                list_idx = Int32(0)
-                keep_going = Boolean(True)
-                while keep_going:
-                    pos, tiles_before, group_end, m_tiles_g = self._locate_group(
-                        linear_idx,
-                        pos,
-                        tiles_before,
-                        group_end,
-                        m_tiles_g,
-                        m_indptr,
-                        num_groups,
-                        cum_m,
-                        n_tiles,
-                        lane_idx,
-                    )
-
-                    is_valid = pos < num_groups
-                    cta_tile_m = Int32(0)
-                    cta_tile_n = Int32(0)
-                    group_idx = Int32(pos)
-                    if is_valid:
-                        local_idx = linear_idx - tiles_before
-                        m_tile = local_idx % m_tiles_g
-                        n_tile = local_idx // m_tiles_g
-                        cta_tile_m = m_tile * cluster_shape_m + cta_m_in_cluster
-                        cta_tile_n = n_tile * cluster_shape_n + cta_n_in_cluster
-
-                    valid_code = Int32(is_valid)
-                    if cutlass.const_expr(self.tile_list):
-                        # The group's rows, resolved once here for every role.
-                        m_off_s, m_cnt_s = Int32(0), Int32(0)
-                        store_cnt_s, valid_rows_s = Int32(0), Int32(0)
-                        if is_valid:
-                            m_off_s, m_cnt_s = self._group_rows(m_indptr, group_idx, cum_m)
-                            store_cnt_s = m_cnt_s
-                            if cutlass.const_expr(m_valid is not None):
-                                valid_rows_s = cutlass.min(
-                                    cutlass.max(m_valid[group_idx], Int32(0)), m_cnt_s
-                                )
-                        # The last entry is always terminal. The host's bound keeps
-                        # every tile of a well-formed table below it; a malformed
-                        # one (overlapping groups) only computes less.
-                        if list_idx == TILE_LIST_CAP - 1:
-                            is_valid = Boolean(False)
-                            valid_code = Int32(0)
-                        if lane_idx == 0:
-                            words = (
-                                cta_tile_m, cta_tile_n, group_idx, valid_code,
-                                m_off_s, m_cnt_s, store_cnt_s, valid_rows_s,
-                            )  # fmt: skip
-                            for w in cutlass.range_constexpr(_LIST_INFO_WORDS):
-                                sInfo[(w, list_idx)] = words[w]
-                            # Release (mbarrier.arrive's default): the entry's
-                            # stores are visible to whoever waits.
-                            cute.arch.mbarrier_arrive(tile_info_pipeline + list_idx)
-                        list_idx = list_idx + 1
-                        linear_idx = linear_idx + num_clusters
-                        keep_going = is_valid
-                    else:
-                        tile_info_pipeline.producer_acquire(tile_info_producer_state)
-
-                        with cute.arch.elect_one():
-                            sInfo[(0, tile_info_producer_state.index)] = cta_tile_m
-                            sInfo[(1, tile_info_producer_state.index)] = cta_tile_n
-                            sInfo[(2, tile_info_producer_state.index)] = group_idx
-                            sInfo[(3, tile_info_producer_state.index)] = valid_code
-
-                        cute.arch.fence_proxy(
-                            "async.shared",
-                            space="cta",
-                        )
-                        self.sched_sync_barrier.arrive_and_wait()
-                        tile_info_pipeline.producer_commit(tile_info_producer_state)
-                        tile_info_producer_state.advance()
-
-                        linear_idx = linear_idx + num_clusters
-                        keep_going = is_valid
-
-                if cutlass.const_expr(not self.tile_list):
-                    tile_info_pipeline.producer_tail(tile_info_producer_state)
-
-        #
-        # Specialized TMA load warp
-        #
         if warp_idx == self.tma_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_uniform_warps)
-
-            ab_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.num_ab_stage
+            loads = _TmaLoads(
+                tma_atom_a, mA_mkl, tma_atom_a_box, tma_atom_a_gather, tma_atom_pa_gather,
+                tma_atom_b, mB_nkl, tma_atom_pa, mPa_mkl, tma_atom_pb, mPb_nkl,
+                tma_atom_f2, mF2_nkl, tma_atom_f2a,
+                a_cta_layout, b_cta_layout, a_full_mcast_mask, b_full_mcast_mask,
+            )  # fmt: skip
+            self._run_tma_warp(
+                cta,
+                pipes,
+                views,
+                groups,
+                loads,
+                tiled_mma,
+                thr_mma,
+                thr_mma_peel,
+                tiled_mma_f2,
+                mXs,
             )
-            b_producer_state = None
-            if cutlass.const_expr(b_pipeline is not None):
-                b_producer_state = pipeline.make_pipeline_state(
-                    pipeline.PipelineUserType.Producer, self.num_b_stage
-                )
-            # gemm_peel: the F2 job first, before (and independent of) the tile list.
-            if cutlass.const_expr(self.gemm_peel):
-                # Zero trips past the F2 jobs' clusters (no ring state in a branch).
-                ab_producer_state = self._load_f2_job(
-                    ab_pipeline,
-                    ab_producer_state,
-                    tma_atom_f2a,
-                    mA_mkl,
-                    tma_atom_f2,
-                    mF2_nkl,
-                    sF2A,
-                    sF2,
-                    mma_tile_coord_v,
-                    tiled_mma_f2.get_slice(mma_tile_coord_v),
-                    block_in_cluster_coord_vmnk,
-                    b_cta_layout,
-                    b_full_mcast_mask,
-                    self._f2_job(bidx, mXs),
-                    self._f2_k_cnt(bidx, mXs, k_tile_cnt),
-                    _l2_eviction_policy("evict_last"),
-                )
-                if cutlass.const_expr(self.a_gather and self.gather_warps > 1):
-                    self.f2_sync_barrier.arrive()
-
-            tile_info_consumer_state = self._tile_info_state()
-
-            tile_info = self._tile_info_regs()
-            tile_info_consumer_state = self._next_tile_info(
-                tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
-            )
-            is_valid_tile = tile_info[3] != 0
-
-            # Peel entry bookkeeping: the entry's ring position, whether this
-            # tile issues one and whose operands it carries (the previous
-            # tile's, so its coordinates are carried over).
-            ring_steps = k_tile_cnt
-            own_peel = cutlass.const_expr(not self.lottery)
-            peel_slot = self._first_peel_slot(k_tile_cnt, self._peel_ring_slot(k_tile_cnt))
-            if cutlass.const_expr(own_peel):
-                # The tile's own peel entry follows its last K tile.
-                peel_slot = k_tile_cnt - 1
-            peel_row_a, peel_row_b, peel_row_end = Int32(0), Int32(0), Int32(0)
-            has_pending_peel = Boolean(False)
-            pa_index = None
-            if cutlass.const_expr(self.a_gather):
-                # Indexed A gathers the whole peel entry's A_peel by index.
-                pa_index = (
-                    tma_atom_pa_gather,
-                    mARows,
-                    lane_idx,
-                    storage.sA.data_ptr(),
-                    mma_tile_coord_v,
-                )
-            # B's L2 priority (see ``_HEAD_L2_RESIDENT_K_TILES``): the head of
-            # the first tile and every B_peel slice stay resident, the sweep
-            # is hinted neutral.
-            resident_b_policy = _l2_eviction_policy("evict_last")
-            body_b_policy = _l2_eviction_policy("evict_unchanged")
-            head_k_tiles = _HEAD_L2_RESIDENT_K_TILES
-            is_first_tile = Boolean(True)
-            # gemm_peel: whether this warp has seen every F2 job's A_peel rows written.
-            peel_ready = Boolean(not self.gemm_peel)
-
-            while is_valid_tile:
-                cur_group_idx = tile_info[2]
-                m_off, m_cnt = self._tile_rows(tile_info, m_indptr, cum_m)
-                mma_tile_coord_mnl = (
-                    tile_info[0] // cute.size(tiled_mma.thr_id.shape),
-                    tile_info[1],
-                    0,
-                )
-
-                # This group's A rows and its B rows as plain row offsets
-                # through the launch-wide descriptors: A rows past ``m_cnt``
-                # are the next group's (zero past A), their accumulator rows
-                # are never stored or published. n % 128 == 0 keeps
-                # 128-wide B tiles inside the group; a 256-wide tile may
-                # overhang into the next group's rows (or zero-fill), and the
-                # epilogue never stores those columns.
-                tAsA_box = None
-                mA_g = cute.domain_offset((m_off, 0), mA_mkl[(None, None, 0, 0)])
-                # (bM, bK, loopK)
-                gA_mk = cute.local_tile(
-                    mA_g,
-                    cute.slice_(self.mma_tiler, (None, 0, None)),
-                    (mma_tile_coord_mnl[0], None),
-                )
-                mB_g = cute.domain_offset((cur_group_idx * n, 0, 0), mB_nkl)
-                # (bN, bK * b_stage_k_tiles, loop over B stages)
-                gB_nk = cute.local_tile(
-                    mB_g,
-                    cute.slice_(self.b_stage_tiler, (0, None, None)),
-                    (mma_tile_coord_mnl[1], None, 0),
-                )
-                # ((atom_v, rest_v), loopK)
-                tAsA, tAgA_slice = cpasync.tma_partition(
-                    tma_atom_a,
-                    block_in_cluster_coord_vmnk[2],
-                    a_cta_layout,
-                    cute.group_modes(sA, 0, 3),
-                    cute.group_modes(thr_mma.partition_A(gA_mk), 0, 3),
-                )
-                # A per box, ((atom_v, rest_v), box, 1, loopK): a tile whose
-                # rows end before the last box issues only the boxes that
-                # reach them; a full tile keeps the single whole-tile box.
-                a_tx = Int32(self.num_tma_a_bytes)
-                a_boxes, a_partial, a_whole = None, Boolean(False), Boolean(not self.a_gather)
-                tAgA_box = None
-                if cutlass.const_expr(self.a_box_load):
-                    cta_m = self.cta_tile_shape_mnk[0]
-                    tile_rows = m_cnt - mma_tile_coord_mnl[0] * cta_m
-                    tile_rows = cutlass.min(cutlass.max(tile_rows, Int32(1)), Int32(cta_m))
-                    a_boxes = (tile_rows + (_A_BOX_ROWS - 1)) // _A_BOX_ROWS
-                    a_partial = a_boxes < self.a_boxes_per_tile
-                    a_whole = a_boxes == self.a_boxes_per_tile
-                    if a_partial:
-                        a_tx = a_boxes * Int32(self.num_tma_a_box_bytes)
-                    tAsA_box, tAgA_box = cpasync.tma_partition(
-                        tma_atom_a_box,
-                        0,
-                        cute.make_layout(1),
-                        cute.group_modes(sA_box, 0, 2),
-                        cute.tiled_divide(gA_mk, (_A_BOX_ROWS, self.mma_tiler[2])),
-                    )
-                tBsB, tBgB_slice = cpasync.tma_partition(
-                    tma_atom_b,
-                    block_in_cluster_coord_vmnk[1],
-                    b_cta_layout,
-                    cute.group_modes(sB, 0, 3),
-                    cute.group_modes(thr_mma.partition_B(gB_nk), 0, 3),
-                )
-                # Indexed A: this warp loads share 0 of the CTA's tile rows.
-                share_issues, share_rows = None, None
-                if cutlass.const_expr(self.a_gather):
-                    share_issues, share_rows = self._gather_share_rows(
-                        mARows, m_off, m_cnt, mma_tile_coord_mnl[0], mma_tile_coord_v, 0, lane_idx
-                    )
-
-                ab_producer_state.reset_count()
-                # Peel entry: the PREVIOUS tile's operands (none on the first
-                # tile). Operands are the MMA tile's rows of A_peel (this CTA's
-                # half of them for the 2-CTA pair) and rows [group * n + tile_n
-                # * cta_n, +cta_n) of B_peel, addressed through the global
-                # descriptors by coordinate offset.
-                tile_stores = tile_info[3] == 1
-                row_a = m_off + mma_tile_coord_mnl[0] * self.mma_tiler[0]
-                row_b = cur_group_idx * n + tile_info[1] * self.cta_tile_shape_mnk[1]
-                load_peel = has_pending_peel
-                if cutlass.const_expr(own_peel):
-                    peel_row_a, peel_row_b, peel_row_end = row_a, row_b, m_off + m_cnt
-                    load_peel = Boolean(True)
-                ring_steps = k_tile_cnt
-                if load_peel:
-                    ring_steps = k_tile_cnt + 1
-                peek_ab_empty_status = Boolean(1)
-                if ab_producer_state.count < ring_steps:
-                    peek_ab_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
-
-                for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
-                    a_stage = ab_producer_state.index
-                    tma_bar = ab_pipeline.producer_get_barrier(ab_producer_state)
-
-                    # The entry opening a B stage also carries the stage's
-                    # bytes and must own the stage before the box is issued.
-                    if cutlass.const_expr(b_pipeline is None):
-                        tBsB_pipe = tBsB[(None, a_stage)]
-                        ab_pipeline.producer_acquire(
-                            ab_producer_state,
-                            peek_ab_empty_status,
-                            expected_tx=a_tx + Int32(self.num_tma_b_bytes),
-                        )
-                    else:
-                        opens_b = k_tile % self.b_stage_k_tiles == 0
-                        tBsB_pipe = tBsB[(None, b_producer_state.index)]
-                        entry_tx = a_tx
-                        if opens_b:
-                            entry_tx = a_tx + Int32(self.num_tma_b_bytes)
-                        ab_pipeline.producer_acquire(
-                            ab_producer_state, peek_ab_empty_status, expected_tx=entry_tx
-                        )
-                        if opens_b:
-                            b_pipeline.producer_acquire(b_producer_state)
-
-                    ab_producer_state.advance()
-                    peek_ab_empty_status = Boolean(1)
-                    if ab_producer_state.count < ring_steps:
-                        peek_ab_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
-
-                    if cutlass.const_expr(self.a_box_load):  # noqa: SIM102 (trace-time guard)
-                        if a_partial:
-                            for box in cutlass.range(a_boxes, unroll=1):
-                                cute.copy(
-                                    tma_atom_a_box,
-                                    tAgA_box[(None, box, 0, k_tile)],
-                                    tAsA_box[(None, a_stage * self.a_boxes_per_tile + box)],
-                                    tma_bar_ptr=tma_bar,
-                                )
-                    if a_whole:
-                        cute.copy(
-                            tma_atom_a,
-                            tAgA_slice[(None, k_tile)],
-                            tAsA[(None, a_stage)],
-                            tma_bar_ptr=tma_bar,
-                            mcast_mask=a_full_mcast_mask,
-                        )
-                    b_policy = body_b_policy
-                    if is_first_tile:  # noqa: SIM102 (DSL dynamic Boolean)
-                        if k_tile < head_k_tiles:
-                            b_policy = resident_b_policy
-                    if cutlass.const_expr(b_pipeline is None):
-                        cute.copy(
-                            tma_atom_b,
-                            tBgB_slice[(None, k_tile)],
-                            tBsB_pipe,
-                            tma_bar_ptr=tma_bar,
-                            mcast_mask=b_full_mcast_mask,
-                            cache_policy=b_policy,
-                        )
-                    else:
-                        if opens_b:
-                            cute.copy(
-                                tma_atom_b,
-                                tBgB_slice[(None, k_tile // self.b_stage_k_tiles)],
-                                tBsB_pipe,
-                                tma_bar_ptr=tma_bar,
-                                mcast_mask=b_full_mcast_mask,
-                                cache_policy=b_policy,
-                            )
-                            b_producer_state.advance()
-                    # Indexed A after B: the B stream is the latency-bound load.
-                    if cutlass.const_expr(self.a_gather):
-                        self._gather_share(
-                            tma_atom_a_gather,
-                            storage.sA.data_ptr(),
-                            a_stage,
-                            tma_bar,
-                            k_tile,
-                            0,
-                            lane_idx,
-                            share_issues,
-                            share_rows,
-                        )
-
-                    if k_tile == peel_slot:  # noqa: SIM102 (DSL dynamic Boolean)
-                        if load_peel:
-                            if cutlass.const_expr(self.peel_ordered):
-                                if not peel_ready:
-                                    self._wait_peel_ready(tile_info_pipeline)
-                                    peel_ready = Boolean(True)
-                            elif cutlass.const_expr(self.gemm_peel):  # noqa: SIM102
-                                # ``_late_first_peel``: the list publisher's F2-ready barrier.
-                                if not peel_ready:
-                                    self._wait_peel_ready(tile_info_pipeline)
-                                    peel_ready = Boolean(True)
-                                    peel_slot = self._peel_ring_slot(k_tile_cnt)
-                            self._load_peel_entry(
-                                ab_pipeline,
-                                ab_producer_state,
-                                peek_ab_empty_status,
-                                b_pipeline,
-                                b_producer_state,
-                                tma_atom_pa,
-                                mPa_mkl,
-                                tma_atom_pb,
-                                mPb_nkl,
-                                sPa,
-                                sPb,
-                                thr_mma_peel,
-                                peel_row_a,
-                                peel_row_b,
-                                resident_b_policy,
-                                peel_row_end,
-                                pa_index,
-                            )
-                            ab_producer_state.advance()
-                            if cutlass.const_expr(b_pipeline is not None):
-                                b_producer_state.advance()
-                            peek_ab_empty_status = Boolean(1)
-                            if ab_producer_state.count < ring_steps:
-                                peek_ab_empty_status = ab_pipeline.producer_try_acquire(
-                                    ab_producer_state
-                                )
-
-                is_first_tile = Boolean(False)
-                if cutlass.const_expr(not own_peel):
-                    # This tile's peel rides the next tile's ring, or the tail
-                    # entry after the last tile.
-                    peel_row_a, peel_row_b = row_a, row_b
-                    peel_row_end = m_off + m_cnt
-                    if cutlass.const_expr(self.store_rows):
-                        peel_row_end = m_off + self._tile_store_cnt(tile_info, mStoreRows, m_cnt)
-                    has_pending_peel = tile_stores
-
-                tile_info_consumer_state = self._next_tile_info(
-                    tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
-                )
-                is_valid_tile = tile_info[3] != 0
-
-            if has_pending_peel:
-                ab_producer_state.reset_count()
-                if cutlass.const_expr(self.peel_ordered or self.gemm_peel):  # noqa: SIM102 (trace-time guard)
-                    if not peel_ready:
-                        self._wait_peel_ready(tile_info_pipeline)
-                self._load_peel_entry(
-                    ab_pipeline,
-                    ab_producer_state,
-                    ab_pipeline.producer_try_acquire(ab_producer_state),
-                    b_pipeline,
-                    b_producer_state,
-                    tma_atom_pa,
-                    mPa_mkl,
-                    tma_atom_pb,
-                    mPb_nkl,
-                    sPa,
-                    sPb,
-                    thr_mma_peel,
-                    peel_row_a,
-                    peel_row_b,
-                    resident_b_policy,
-                    peel_row_end,
-                    pa_index,
-                )
-                ab_producer_state.advance()
-                if cutlass.const_expr(b_pipeline is not None):
-                    b_producer_state.advance()
-            ab_pipeline.producer_tail(ab_producer_state)
-            if cutlass.const_expr(b_pipeline is not None):
-                b_pipeline.producer_tail(b_producer_state)
 
         #
         # Warp 10 (idle, or indexed A's gather share 1) and the extra gather warps
@@ -2393,518 +2121,20 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 )  # fmt: skip
                 _warp_exit()
 
-        #
-        # Specialized MMA warp
-        #
         if warp_idx == self.mma_warp_id:
-            cute.arch.setmaxregister_decrease(self.num_regs_uniform_warps)
-            # One copy of the role per CTA of the MMA, ``leader`` a trace-time
-            # constant in each: kept as a runtime flag across the tile loop it
-            # spills (the warp is out of uniform registers there).
-            for mma_cta in cutlass.range_constexpr(cute.size(tiled_mma.thr_id.shape)):
-                leader_c = mma_cta == 0
-                leader = Boolean(leader_c)
-                if is_leader_cta == leader:
-                    tmem.wait_for_alloc()
+            frags = _MmaFragments(
+                tCrA, tCrB, tCrPa, tCrPb, tCrA_f2, tCrF2, tCtAccStage_fake, tCtAccF2_fake
+            )
+            self._run_mma_warp(
+                cta, pipes, views, groups, tmem, tiled_mma, tiled_mma_peel, tiled_mma_f2, frags, mXs
+            )
 
-                    tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-                    tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAccStage_fake.layout)
-
-                    ab_consumer_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Consumer, self.num_ab_stage
-                    )
-                    b_consumer_state = None
-                    if cutlass.const_expr(b_pipeline is not None):
-                        b_consumer_state = pipeline.make_pipeline_state(
-                            pipeline.PipelineUserType.Consumer, self.num_b_stage
-                        )
-                    acc_producer_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Producer, self.num_acc_slots
-                    )
-                    tile_info_consumer_state = self._tile_info_state()
-                    own_peel = cutlass.const_expr(not self.lottery)
-                    peel_acc_producer_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Producer, self.num_acc_stage
-                    )
-                    peel_slot = self._first_peel_slot(k_tile_cnt, self._peel_ring_slot(k_tile_cnt))
-                    if cutlass.const_expr(own_peel):
-                        peel_slot = k_tile_cnt - 1
-                    # The previous tile's accumulator stage is peeled one tile
-                    # late, so its commit slot and the fold warps' release of that
-                    # stage (which admits the peel UMMA: a consumer-phase wait on
-                    # the accumulator pipeline's empty barrier) trail the acquire
-                    # state by one tile.
-                    peel_acc_commit_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Producer, self.num_acc_stage
-                    )
-                    fold_done_state = pipeline.make_pipeline_state(
-                        pipeline.PipelineUserType.Consumer, self.num_acc_slots
-                    )
-                    pending_peel = Boolean(False)
-                    pending_unpeeled = Boolean(False)
-                    tiled_mma_peel.set(tcgen05.Field.ACCUMULATE, True)
-
-                    # gemm_peel: the F2 job first, before (and independent of) the tile list.
-                    if cutlass.const_expr(self.gemm_peel):
-                        # Zero trips past the F2 jobs' leaders (no ring state in a branch).
-                        ab_consumer_state = self._mma_f2_job(
-                            ab_pipeline,
-                            ab_consumer_state,
-                            f2_pipeline,
-                            tiled_mma_f2,
-                            cute.make_tensor(tCtAcc_base.iterator, tCtAccF2_fake.layout),
-                            tCrA_f2,
-                            tCrF2,
-                            cutlass.select_(
-                                leader, self._f2_k_cnt(bidx, mXs, k_tile_cnt), Int32(0)
-                            ),
-                        )
-
-                    tile_info = self._tile_info_regs()
-                    tile_info_consumer_state = self._next_tile_info(
-                        tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
-                    )
-                    is_valid_tile = tile_info[3] != 0
-                    num_kblocks = cute.size(tCrA, mode=[2])
-
-                    while is_valid_tile:
-                        ab_consumer_state.reset_count()
-                        # Ring entries this tile: its K tiles plus the peel entry
-                        # (the previous tile's, none on the first tile).
-                        ring_steps = k_tile_cnt
-                        if cutlass.const_expr(own_peel):
-                            ring_steps = k_tile_cnt + 1
-                        else:
-                            if pending_peel:
-                                ring_steps = k_tile_cnt + 1
-                        peek_ab_full_status = Boolean(1)
-                        if ab_consumer_state.count < ring_steps and leader:
-                            peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_consumer_state)
-
-                        acc_producer_state.reset_count()
-
-                        # Full-K chain: one accumulator stage per output tile, acquired
-                        # here and restarted (ACCUMULATE=False) only for its first
-                        # k-block; every K tile then chains into it. The stage is
-                        # free once the epilogue has stored its peeled
-                        # contents (the fold's release admits only the peel UMMA).
-                        if leader:
-                            peel_acc_pipeline.producer_acquire(peel_acc_producer_state)
-                        tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
-
-                        # The peer CTA issues nothing: every UMMA and ring wait or
-                        # release below is the leader's, and no state the K loop
-                        # advances is read outside it by the peer, so its loop runs
-                        # zero trips.
-                        k_end = Int32(k_tile_cnt if leader_c else 0)
-                        k_start = Int32(0)
-                        for k_tile in cutlass.range(k_start, k_end, 1, unroll=1):
-                            acc_tmem_index = acc_producer_state.index
-                            tCtAcc = self._tmem_stage(tCtAcc_base, acc_tmem_index)
-
-                            # A B stage holds ``b_stage_k_tiles`` K tiles; this K tile
-                            # reads its k-block span and the last one releases it.
-                            b_stage_idx, b_kblock0, closes_b = ab_consumer_state.index, 0, None
-                            if cutlass.const_expr(b_pipeline is not None):
-                                b_stage_idx = b_consumer_state.index
-                                b_kblock0 = (k_tile % self.b_stage_k_tiles) * cute.size(
-                                    tCrA, mode=[2]
-                                )
-                                closes_b = (
-                                    k_tile % self.b_stage_k_tiles == self.b_stage_k_tiles - 1
-                                    or k_tile == k_tile_cnt - 1
-                                )
-
-                            if leader:
-                                ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
-
-                                for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
-                                    cute.gemm(
-                                        tiled_mma,
-                                        tCtAcc,
-                                        tCrA[(None, None, kblock_idx, ab_consumer_state.index)],
-                                        tCrB[(None, None, b_kblock0 + kblock_idx, b_stage_idx)],
-                                        tCtAcc,
-                                    )
-                                    tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-
-                                ab_pipeline.consumer_release(ab_consumer_state)
-                                if cutlass.const_expr(b_pipeline is not None):  # noqa: SIM102 (trace-time guard)
-                                    if closes_b:
-                                        b_pipeline.consumer_release(b_consumer_state)
-
-                            ab_consumer_state.advance()
-                            if cutlass.const_expr(b_pipeline is not None):  # noqa: SIM102 (trace-time guard)
-                                if closes_b:
-                                    b_consumer_state.advance()
-                            peek_ab_full_status = Boolean(1)
-                            if ab_consumer_state.count < ring_steps:  # noqa: SIM102 (DSL dynamic Boolean)
-                                if leader:
-                                    peek_ab_full_status = ab_pipeline.consumer_try_wait(
-                                        ab_consumer_state
-                                    )
-
-                            # The peel entry follows K tile ``peel_slot`` in the ring;
-                            # its waits and issue slots hide under queued mainloop
-                            # UMMAs instead of opening a gap between tiles.
-                            if cutlass.const_expr(own_peel):  # noqa: SIM102 (trace-time guard)
-                                if k_tile == peel_slot:  # noqa: SIM102 (DSL dynamic Boolean)
-                                    # No fold reads the pre-peel stage: chain the peel
-                                    # into it now and hand it to the epilogue.
-                                    if leader:
-                                        tCtPeel = tCtAcc
-                                        if cutlass.const_expr(self.peel_stage):
-                                            tCtPeel = self._acquire_peel_stage(
-                                                tCtAcc_base,
-                                                peel_acc_pipeline,
-                                                peel_acc_commit_state,
-                                            )
-                                            tiled_mma_peel.set(tcgen05.Field.ACCUMULATE, False)
-                                        tiled_mma_peel = self._peel_entry_umma(
-                                            tiled_mma_peel,
-                                            tCtPeel,
-                                            tCrPa,
-                                            tCrPb,
-                                            ab_pipeline,
-                                            b_pipeline,
-                                            ab_consumer_state,
-                                            b_consumer_state,
-                                            peek_ab_full_status,
-                                        )
-                                        peel_acc_pipeline.producer_commit(peel_acc_commit_state)
-                                    peel_acc_commit_state.advance()
-                                    ab_consumer_state.advance()
-                                    if cutlass.const_expr(b_pipeline is not None):
-                                        b_consumer_state.advance()
-                                    peek_ab_full_status = Boolean(1)
-                            else:
-                                if k_tile == peel_slot:  # noqa: SIM102 (DSL dynamic Boolean)
-                                    if pending_peel:
-                                        if leader:
-                                            tiled_mma_peel = self._peel_in_place(
-                                                tiled_mma_peel,
-                                                tCtAcc_base,
-                                                tCrPa,
-                                                tCrPb,
-                                                acc_pipeline,
-                                                ab_pipeline,
-                                                b_pipeline,
-                                                peel_acc_pipeline,
-                                                fold_done_state,
-                                                ab_consumer_state,
-                                                b_consumer_state,
-                                                peek_ab_full_status,
-                                                peel_acc_commit_state,
-                                            )
-                                        fold_done_state.advance()
-                                        peel_acc_commit_state.advance()
-                                        pending_peel = Boolean(False)
-                                        if cutlass.const_expr(self._late_first_peel()):
-                                            peel_slot = self._peel_ring_slot(k_tile_cnt)
-                                        ab_consumer_state.advance()
-                                        if cutlass.const_expr(b_pipeline is not None):
-                                            b_consumer_state.advance()
-                                        peek_ab_full_status = Boolean(1)
-                                        if ab_consumer_state.count < ring_steps:  # noqa: SIM102 (DSL dynamic Boolean)
-                                            if leader:
-                                                peek_ab_full_status = ab_pipeline.consumer_try_wait(
-                                                    ab_consumer_state
-                                                )
-
-                        if cutlass.const_expr(self.store_rows):  # noqa: SIM102 (trace-time guard)
-                            if pending_unpeeled:
-                                if leader:
-                                    acc_pipeline.producer_acquire(fold_done_state)
-                                    peel_acc_pipeline.producer_commit(peel_acc_commit_state)
-                                fold_done_state.advance()
-                                peel_acc_commit_state.advance()
-                                pending_unpeeled = Boolean(False)
-
-                        if cutlass.const_expr(not own_peel):  # noqa: SIM102 (trace-time guard)
-                            if leader:
-                                acc_pipeline.producer_commit(acc_producer_state)
-                        acc_producer_state.advance()
-
-                        peel_acc_producer_state.advance()
-                        if cutlass.const_expr(not own_peel):
-                            if cutlass.const_expr(self.store_rows):
-                                pair_stores = tile_info[3] == 1
-                                pending_peel = pair_stores
-                                pending_unpeeled = not pair_stores
-                            else:
-                                pending_peel = Boolean(True)
-
-                        tile_info_consumer_state = self._next_tile_info(
-                            tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
-                        )
-                        is_valid_tile = tile_info[3] != 0
-
-                    # The last tile's peel has no following mainloop to hide under.
-                    if pending_peel:
-                        ab_consumer_state.reset_count()
-                        if leader:
-                            tiled_mma_peel = self._peel_in_place(
-                                tiled_mma_peel,
-                                tCtAcc_base,
-                                tCrPa,
-                                tCrPb,
-                                acc_pipeline,
-                                ab_pipeline,
-                                b_pipeline,
-                                peel_acc_pipeline,
-                                fold_done_state,
-                                ab_consumer_state,
-                                b_consumer_state,
-                                ab_pipeline.consumer_try_wait(ab_consumer_state),
-                                peel_acc_commit_state,
-                            )
-                        fold_done_state.advance()
-                        peel_acc_commit_state.advance()
-                        ab_consumer_state.advance()
-                        if cutlass.const_expr(b_pipeline is not None):
-                            b_consumer_state.advance()
-                    elif cutlass.const_expr(self.store_rows):  # noqa: SIM102 (trace-time guard)
-                        if pending_unpeeled:
-                            if leader:
-                                acc_pipeline.producer_acquire(fold_done_state)
-                                peel_acc_pipeline.producer_commit(peel_acc_commit_state)
-                            fold_done_state.advance()
-                            peel_acc_commit_state.advance()
-                    # Every fold release was consumed by a peel; only the
-                    # epilogue's releases of the peeled stages remain outstanding.
-                    peel_acc_pipeline.producer_tail(peel_acc_producer_state)
-                    # Every accumulator stage has been released back to this warp:
-                    # no MMA is in flight and no fold read of TMEM is outstanding.
-                    self.tmem_free_barrier.arrive()
-
-        #
-        # Specialized acc update warps: fold, hash, publish
-        #
         if cutlass.const_expr(self.lottery):  # noqa: SIM102 (trace-time guard)
             if warp_idx <= self.acc_update_warp_id[-1]:
-                cute.arch.setmaxregister_increase(self.num_regs_acc_update_warps)
-                if cutlass.const_expr(self.coord_tiles and self.gemm_route):
-                    # Waits on nothing outside the CTA: ahead of the TMEM allocation.
-                    self._coord_route_first(
-                        warp_idx, lane_idx, storage, mRIds, mRIdMap, mRPadKey, r_real_rows,
-                        mARows, mSeg, mStoreRows,
-                    )  # fmt: skip
-                tmem.wait_for_alloc()
-                if cutlass.const_expr(self.coord_tiles):  # noqa: SIM102 (trace-time guard)
-                    # The tile list's publisher (after the TMEM allocation barrier, which
-                    # the routing epilogue warps join first): it idles until its first
-                    # accumulator anyway.
-                    if warp_idx == self.acc_update_warp_id[-1]:
-                        self._coord_publish_list(
-                            tile_info_pipeline, sInfo, self._active_groups(storage)
-                        )
-
-                tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-                tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAccView_fake.layout)
-
-                epi_tidx = tidx % 128
-                fold_tile = self._fold_tile()
-                tiled_copy_t2r, tTR_tAcc_base, tTR_rAcc = self.acc_update_tmem_copy_and_partition(
-                    epi_tidx, tCtAcc_base, tCgC, fold_tile
+                mine = _MineTables(mKey, mThr, mRecord, mLock, mHashB, layer_id, record_hits, mSeg)
+                self._run_fold_warps(
+                    cta, pipes, views, groups, tmem, tCgC, tCtAccView_fake, mine, rt
                 )
-
-                # Static fold mapping (asserts whole-word ownership per thread),
-                # the static subtile column of every t2r register, and the dynamic
-                # accumulator row and word base this thread owns.
-                cta_m, cta_n = self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[1]
-                view_m = self.acc_view_shape_mnk[0]
-                fold_tile_n = cutlass.const_expr(cute.size(fold_tile[1]))
-                fold_groups, quad = _fold_register_groups(
-                    tiled_copy_t2r, self.words_per_row, self.ltile_cols
-                )
-                assert len(fold_groups) == 1 and not quad, (
-                    "the mining variant expects one whole row per thread"
-                )
-                words_per_class = self.words_per_row
-                fold_group = fold_groups[0]
-                cAcc = cute.make_identity_tensor((view_m, cta_n))
-                cAcc_epi = cute.flat_divide(cAcc, fold_tile)
-                tTR_cAcc = tiled_copy_t2r.get_slice(epi_tidx).partition_D(cAcc_epi)
-                tTR_cAcc = cute.group_modes(tTR_cAcc, 3, cute.rank(tTR_cAcc))
-                subtile_cnt = cutlass.const_expr(cute.size(tTR_cAcc.shape, mode=[3]))
-                tTR_cAcc_first = tTR_cAcc[(None, None, None, 0)]
-                # This thread's accumulator row and whether its lane holds one.
-                thread_row, lane_has_row = self._tile_row(tTR_cAcc_first[fold_group[0][0]][0])
-                first_column = tTR_cAcc_first[fold_group[0][0]][1]
-                word_base = (first_column >> 1) & (self.words_per_row - 1)
-                row_shift = self.ltile_rows.bit_length() - 1  # ltile_rows is 4 or 16
-                num_partials = self.column_tiles * words_per_class
-
-                chaining_value = [mKey[i] for i in range(8)]
-                threshold_words = [mThr[i] for i in range(8)]
-                publish_phase = Int32(0)
-
-                acc_consumer_state = pipeline.make_pipeline_state(
-                    pipeline.PipelineUserType.Consumer, self.num_acc_slots
-                )
-                tile_info_consumer_state = self._tile_info_state()
-
-                tile_info = self._tile_info_regs()
-                tile_info_consumer_state = self._next_tile_info(
-                    tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
-                )
-                is_valid_tile = tile_info[3] != 0
-
-                while is_valid_tile:
-                    tile_m = tile_info[0]
-                    tile_n = tile_info[1]
-                    cur_group_idx = tile_info[2]
-                    m_off, m_cnt = self._tile_rows(tile_info, m_indptr, cum_m)
-                    # Real rows of the group, clamped into its block (host
-                    # never reads m_valid; a value past the block is the block).
-                    m_valid_g = self._tile_valid_rows(tile_info, m_valid, m_cnt)
-
-                    tTR_tAcc = tTR_tAcc_base[
-                        (None, None, None, None, None, acc_consumer_state.index)
-                    ]
-                    tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
-
-                    # The lottery words' accumulators (no dependency on the stage).
-                    partials = cute.make_rmem_tensor(num_partials, Uint32)
-                    for word in cutlass.range_constexpr(num_partials):
-                        partials[word] = Uint32(0)
-                    # Fold the pre-peel accumulator into lottery words, then
-                    # release the stage: that release admits the MMA warp's
-                    # in-place peel UMMA into it.
-                    acc_pipeline.consumer_wait(acc_consumer_state)
-                    # Trace-time: the words whose first fold step was emitted.
-                    started = set()
-                    for subtile_idx in cutlass.range_constexpr(subtile_cnt):
-                        cute.copy(
-                            tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile_idx)], tTR_rAcc
-                        )
-                        if cutlass.const_expr(self.fold_quad and subtile_idx == subtile_cnt - 1):
-                            cute.arch.fence_view_async_tmem_load()
-                            with cute.arch.elect_one():
-                                acc_pipeline.consumer_release(acc_consumer_state)
-                        for value, column_offset in fold_group:
-                            # Trace-time: the partial this column feeds.
-                            column = subtile_idx * fold_tile_n + column_offset
-                            word = (column // self.ltile_cols) * words_per_class + _word_of(
-                                column, self.words_per_row, self.ltile_cols
-                            )
-                            element = tTR_rAcc[value].bitcast(Uint32)
-                            if cutlass.const_expr(word in started):
-                                partials[word] = _fold_word_shf(partials[word], element)
-                            else:
-                                partials[word] = _rotl13(element)
-                                started.add(word)
-                    if cutlass.const_expr(not self.fold_quad):
-                        cute.arch.fence_view_async_tmem_load()
-                        with cute.arch.elect_one():
-                            acc_pipeline.consumer_release(acc_consumer_state)
-                    acc_consumer_state.advance()
-
-                    words_direct = None
-                    if cutlass.const_expr(self.fold_quad):
-                        quad_lane = epi_tidx & Int32(3)
-                        words_direct = [Uint32(0)] * LANES
-                        for slot in cutlass.range_constexpr(4):
-                            q = _quad_transpose(
-                                [
-                                    partials[0 * 4 + slot],
-                                    partials[1 * 4 + slot],
-                                    partials[2 * 4 + slot],
-                                    partials[3 * 4 + slot],
-                                ],
-                                quad_lane,
-                            )
-                            for r in cutlass.range_constexpr(4):
-                                words_direct[r * 4 + slot] = q[r]
-                    else:
-                        # Stage this thread's folded words into their messages'
-                        # 64-byte blocks: word j of message (lottery row r, column
-                        # tile ct) folds the j-th of 16 consecutive chunks of the
-                        # row-major tile.
-                        # A lane without an accumulator row (64-row tile) owns no
-                        # message words.
-                        if lane_has_row:
-                            for column_tile in cutlass.range_constexpr(self.column_tiles):
-                                message = (
-                                    thread_row >> row_shift
-                                ) * self.column_tiles + column_tile
-                                for slot in cutlass.range_constexpr(words_per_class):
-                                    lane = (
-                                        self.words_per_row * (thread_row & (self.ltile_rows - 1))
-                                        + word_base
-                                        + slot
-                                    )
-                                    sExt[message, lane] = partials[
-                                        column_tile * words_per_class + slot
-                                    ]
-                        # Publishes sExt across the four warps.
-                        self.acc_sync_barrier.arrive_and_wait()
-
-                    # Keyed BLAKE3 over the staged messages; it overlaps the
-                    # next tile's mainloop (and the epilogue).
-                    # In the N pair, rank 1 hashes concurrently with rank 0
-                    # and waits for rank 0's decision only before its own
-                    # publish.
-                    self._compress_and_publish(
-                        sExt,
-                        chaining_value,
-                        threshold_words,
-                        mRecord,
-                        mLock,
-                        mHashB,
-                        layer_id,
-                        record_hits,
-                        tile_m,
-                        tile_n,
-                        cur_group_idx,
-                        m_off,
-                        m_cnt,
-                        m_valid_g,
-                        epi_tidx,
-                        storage.publish_mbar_ptr.data_ptr() if self.publish_token else None,
-                        cta_rank_in_cluster != 0,
-                        publish_phase,
-                        mSeg,
-                        m_indptr.shape[0],
-                        words_direct,
-                    )
-                    if cutlass.const_expr(self.publish_token):
-                        publish_phase ^= 1
-
-                    # Separates this tile's sExt reads from the next tile's staging
-                    # (and, in rank 1, joins every hash thread's token wait).
-                    if cutlass.const_expr(not self.fold_quad or self.publish_token):
-                        self.acc_sync_barrier.arrive_and_wait()
-                    if cutlass.const_expr(self.publish_token):  # noqa: SIM102 (trace-time guard over a runtime predicate)
-                        if epi_tidx == 0:
-                            if cta_rank_in_cluster == 0:
-                                # An mbarrier phase must be observed before the
-                                # next one is armed: wait for rank 1 to have
-                                # consumed the previous token (the first wait,
-                                # parity 1 on a fresh barrier, passes).
-                                cute.arch.mbarrier_wait(
-                                    storage.publish_mbar_ptr.data_ptr() + 1, publish_phase
-                                )
-                                cute.arch.mbarrier_arrive(
-                                    storage.publish_mbar_ptr.data_ptr(), Int32(1)
-                                )
-                            else:
-                                cute.arch.mbarrier_arrive(
-                                    storage.publish_mbar_ptr.data_ptr() + 1, Int32(0)
-                                )
-
-                    tile_info_consumer_state = self._next_tile_info(
-                        tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
-                    )
-                    is_valid_tile = tile_info[3] != 0
-                if cutlass.const_expr(self.publish_token):  # noqa: SIM102 (trace-time guard over a runtime predicate)
-                    if cta_rank_in_cluster == 0 and epi_tidx == 0:
-                        # Drain: rank 1 has acked the last token, so its remote
-                        # arrive never targets an exited CTA.
-                        cute.arch.mbarrier_wait(
-                            storage.publish_mbar_ptr.data_ptr() + 1, publish_phase ^ 1
-                        )
-                self.tmem_free_barrier.arrive()
 
         #
         # Specialized acc update warps without a lottery: no work besides
@@ -2919,400 +2149,1459 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 self._walk_tile_info(tile_info_pipeline, sInfo)
                 self.tmem_free_barrier.arrive()
 
-        #
-        # Specialized epilogue warps. Each committed
-        # accumulator stage is read straight from TMEM, unscaled (row /
-        # column), converted and stored -- from
-        # registers, or (wide tile) staged in SMEM and TMA-stored; the stage
-        # is released right after its last TMEM load.
-        #
         if warp_idx <= self.epilog_warp_id[-1] and warp_idx >= self.epilog_warp_id[0]:
-            cute.arch.setmaxregister_increase(self.num_regs_epilogue_warps)
+            outs = _EpilogueOperands(tma_atom_c, mC_mnl, mAlA, mAlB, mSwScales, mCombineTokens)
+            self._run_epilogue_warps(
+                cta, pipes, views, groups, tmem, tCgC, tCtAccView_fake, tiled_mma, thr_mma,
+                use_2cta_instrs, epi_tile, outs, rt, mSeg, mFlags, mXs, mPeelA, mPeelOrd,
+                mDownFlags, mROverflow,
+            )  # fmt: skip
 
-            tmem.allocate(self.num_tmem_alloc_cols)
-            tmem.wait_for_alloc()
+    @cute.jit
+    def _run_scheduler_warp(  # noqa: C901
+        self,
+        cta: _CtaCoord,
+        pipes: _Pipelines,
+        views: _SmemViews,
+        groups: _GroupTables,
+    ):
+        """Scheduler warp: resolve the persistent tile schedule and publish each
+        tile's coordinates to the other roles (ring or tile list)."""
+        bidx, bidy, grid_dim, lane_idx = cta.bidx, cta.bidy, cta.grid_dim, cta.lane_idx
+        tile_info_pipeline, sInfo = pipes.tile_info, views.sInfo
+        m_indptr, m_valid, cum_m = groups.m_indptr, groups.m_valid, groups.cum_m
+        num_groups, n = groups.num_groups, groups.n
+        # Persistent group schedule over the linear cluster-tile index
+        # (groups in order, N tiles outer, M tiles fastest).
+        # The index -> (group, m tile, n tile) lookup is a warp-cooperative
+        # scan of ``m_indptr`` with a cached current-group window, so a
+        # tile in the same group as the previous one skips the scan.
+        cluster_shape_m = self.cluster_shape_mn[0]
+        cluster_shape_n = self.cluster_shape_mn[1]
+        cluster_tile_n = self.cluster_tile_shape_mn[1]
+        num_clusters = grid_dim[0] // cluster_shape_m
+        cluster_id = bidx // cluster_shape_m
+        cta_m_in_cluster = bidx % cluster_shape_m
+        cta_n_in_cluster = bidy
+        n_tiles = (n + cluster_tile_n - 1) // cluster_tile_n
 
-            tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
-            tCtAcc_base_ = cute.make_tensor(tmem_ptr, tCtAccView_fake.layout)
-            # Before any tile-list wait: the list publisher's later entries wait
-            # for every group's routing.
-            if cutlass.const_expr(self.gemm_route):
-                # One epilogue warp per group in the grid's first CTAs (idle until
-                # their first accumulator; apart from the F2 jobs' last clusters).
-                warps = len(self.epilog_warp_id)
-                route_e = bidx * warps + (warp_idx - self.epilog_warp_id[0])
-                rt = (
-                    mRIds, mRIdMap, mRPadKey, mRDKey, r_real_rows, r_d_real_rows,
-                    mRPadValid, mRDSeg, mRDARows, mRDPos, mROrdered, mRIndptr,
-                )  # fmt: skip
-                if cutlass.const_expr(self.alias_route_smem):
-                    s_map = cute.make_tensor(
-                        cute.make_ptr(
-                            cutlass.Int8,
-                            storage.sAlB.data_ptr().toint(),
-                            cute.AddressSpace.smem,
-                            assumed_align=16,
-                        ),
-                        cute.make_layout(_ROUTE_MAP_BYTES),
-                    )
-                    if bidx * warps < num_groups:
-                        epi_tid = (warp_idx - self.epilog_warp_id[0]) * 32 + lane_idx
-                        map_len = mRIdMap.shape[0]
-                        for i in cutlass.range_constexpr((_ROUTE_MAP_BYTES + 127) // 128):
-                            idx = i * 128 + epi_tid
-                            if idx < map_len:
-                                s_map[idx] = mRIdMap[idx].to(cutlass.Int8)
-                        self.epilog_sync_barrier.arrive_and_wait()
-                else:
-                    s_maps = storage.sIdMap.get_tensor(cute.make_layout((_ROUTE_MAP_BYTES, 5)))
-                    s_map = s_maps[None, warp_idx - self.epilog_warp_id[0]]
-                if route_e >= 0 and route_e < num_groups:
-                    self._route_expert(
-                        route_e,
-                        lane_idx,
-                        rt,
-                        mARows,
-                        mSeg,
-                        mStoreRows,
-                        mFlags,
-                        num_groups,
-                        s_map,
-                    )
-                    # The down rows' tables now: these warps idle until their
-                    # first accumulator.
-                    self._route_ordered(
-                        route_e,
-                        lane_idx,
-                        rt,
-                        mARows,
-                        mStoreRows,
-                        mFlags,
-                        num_groups,
-                        s_map,
-                        mDownFlags,
-                        mROverflow,
-                    )
+        linear_idx = Int32(cluster_id)
+        # Cached window: group position ``pos`` owns linear tiles
+        # [tiles_before, group_end); zero-width so the first tile scans.
+        pos = Int32(0)
+        tiles_before = Int32(0)
+        group_end = Int32(0)
+        m_tiles_g = Int32(1)
 
-            epi_tidx = tidx % 128
-            (
-                tiled_copy_t2r,
-                tTR_tAcc_base,
-                tTR_rAcc,
-            ) = self.epilog_tmem_copy_and_partition(
-                epi_tidx, tCtAcc_base_, tCgC, epi_tile, use_2cta_instrs
+        tile_info_producer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Producer, self.num_tile_stage
+        )
+
+        list_idx = Int32(0)
+        keep_going = Boolean(True)
+        while keep_going:
+            pos, tiles_before, group_end, m_tiles_g = self._locate_group(
+                linear_idx,
+                pos,
+                tiles_before,
+                group_end,
+                m_tiles_g,
+                m_indptr,
+                num_groups,
+                cum_m,
+                n_tiles,
+                lane_idx,
             )
-            tiled_copy_r2s, tRS_rC, tRS_sC, bSG_sC, c_pipeline = (None,) * 5
-            if cutlass.const_expr(tma_store_c):
-                tiled_copy_r2s, tRS_rC, tRS_sC, bSG_sC, c_pipeline = self._c_store_setup(
-                    tiled_copy_t2r,
-                    tTR_rAcc,
-                    epi_tidx,
-                    sC,
-                    mC_mnl,
-                    tma_atom_c,
-                    thr_mma,
-                    epi_tile,
+
+            is_valid = pos < num_groups
+            cta_tile_m = Int32(0)
+            cta_tile_n = Int32(0)
+            group_idx = Int32(pos)
+            if is_valid:
+                local_idx = linear_idx - tiles_before
+                m_tile = local_idx % m_tiles_g
+                n_tile = local_idx // m_tiles_g
+                cta_tile_m = m_tile * cluster_shape_m + cta_m_in_cluster
+                cta_tile_n = n_tile * cluster_shape_n + cta_n_in_cluster
+
+            valid_code = Int32(is_valid)
+            if cutlass.const_expr(self.tile_list):
+                # The group's rows, resolved once here for every role.
+                m_off_s, m_cnt_s = Int32(0), Int32(0)
+                store_cnt_s, valid_rows_s = Int32(0), Int32(0)
+                if is_valid:
+                    m_off_s, m_cnt_s = self._group_rows(m_indptr, group_idx, cum_m)
+                    store_cnt_s = m_cnt_s
+                    if cutlass.const_expr(m_valid is not None):
+                        valid_rows_s = cutlass.min(
+                            cutlass.max(m_valid[group_idx], Int32(0)), m_cnt_s
+                        )
+                # The last entry is always terminal. The host's bound keeps
+                # every tile of a well-formed table below it; a malformed
+                # one (overlapping groups) only computes less.
+                if list_idx == TILE_LIST_CAP - 1:
+                    is_valid = Boolean(False)
+                    valid_code = Int32(0)
+                if lane_idx == 0:
+                    words = (
+                        cta_tile_m, cta_tile_n, group_idx, valid_code,
+                        m_off_s, m_cnt_s, store_cnt_s, valid_rows_s,
+                    )  # fmt: skip
+                    for w in cutlass.range_constexpr(_LIST_INFO_WORDS):
+                        sInfo[(w, list_idx)] = words[w]
+                    # Release (mbarrier.arrive's default): the entry's
+                    # stores are visible to whoever waits.
+                    cute.arch.mbarrier_arrive(tile_info_pipeline + list_idx)
+                list_idx = list_idx + 1
+                linear_idx = linear_idx + num_clusters
+                keep_going = is_valid
+            else:
+                tile_info_pipeline.producer_acquire(tile_info_producer_state)
+
+                with cute.arch.elect_one():
+                    sInfo[(0, tile_info_producer_state.index)] = cta_tile_m
+                    sInfo[(1, tile_info_producer_state.index)] = cta_tile_n
+                    sInfo[(2, tile_info_producer_state.index)] = group_idx
+                    sInfo[(3, tile_info_producer_state.index)] = valid_code
+
+                cute.arch.fence_proxy(
+                    "async.shared",
+                    space="cta",
                 )
-            cta_m, cta_n = self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[1]
-            epi_tile_n = cutlass.const_expr(cute.size(epi_tile[1]))
-            tTR_tAcc_stage0 = tTR_tAcc_base[(None, None, None, None, None, 0)]
-            tTR_tAcc_stage0 = cute.group_modes(tTR_tAcc_stage0, 3, cute.rank(tTR_tAcc_stage0))
-            subtile_cnt = cutlass.const_expr(cute.size(tTR_tAcc_stage0.shape, mode=[3]))
-            # store_rows tiles (always direct-store) go through one compact
-            # epilogue: a subtile loop that is not unrolled (the epilogue body costs the
-            # whole kernel instruction-cache space), output by the first epilogue warp
-            # alone when every stored row of the CTA tile sits in its TMEM lane quarter.
-            compact_stg_epi = cutlass.const_expr(self.store_rows and self.direct_store_epi)
+                self.sched_sync_barrier.arrive_and_wait()
+                tile_info_pipeline.producer_commit(tile_info_producer_state)
+                tile_info_producer_state.advance()
 
-            # Every lane of the 128-lane view is one thread; a lane that
-            # holds an accumulator row owns that row's ``epi_tile_n``
-            # consecutive columns per subtile. The row index drives the
-            # ragged store bound and the row unscale.
-            reg_columns = self._register_columns(tiled_copy_t2r)
-            assert reg_columns == list(range(epi_tile_n)), (
-                "t2r registers must hold the subtile's consecutive columns"
-            )
-            cAcc = cute.make_identity_tensor((self.acc_view_shape_mnk[0], cta_n))
-            cAcc_epi = cute.flat_divide(cAcc, epi_tile)
-            tTR_cAcc = tiled_copy_t2r.get_slice(epi_tidx).partition_D(cAcc_epi)
-            tTR_cAcc = cute.group_modes(tTR_cAcc, 3, cute.rank(tTR_cAcc))
-            thread_row, lane_has_row = self._tile_row(tTR_cAcc[(None, None, None, 0)][0][0])
+                linear_idx = linear_idx + num_clusters
+                keep_going = is_valid
 
-            acc_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.num_acc_slots
-            )
-            # The accumulator stage arrives already
-            # peeled through this pipeline.
-            peel_acc_consumer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Consumer, self.num_acc_stage
-            )
-            # ``peel_stage``: the peel is read next to the accumulator and added
-            # in registers.
-            tTR_tPeel, tTR_rPeel = None, None
-            if cutlass.const_expr(self.peel_stage):
-                tTR_tPeel = tTR_tAcc_base[(None, None, None, None, None, self.num_acc_stage)]
-                tTR_tPeel = cute.group_modes(tTR_tPeel, 3, cute.rank(tTR_tPeel))
-                tTR_rPeel = cute.make_rmem_tensor(tTR_rAcc.shape, self.acc_dtype)
+        if cutlass.const_expr(not self.tile_list):
+            tile_info_pipeline.producer_tail(tile_info_producer_state)
 
-            # gemm_peel: the F2 job first, before (and independent of) the tile list.
-            if cutlass.const_expr(self.gemm_peel):  # noqa: SIM102 (trace-time guard)
-                f2_job = self._f2_job(bidx, mXs)
-                if f2_job >= 0:
-                    self._f2_job_epilogue(
-                        f2_pipeline,
-                        tTR_tAcc_base,
-                        tTR_rAcc,
-                        tiled_copy_t2r,
-                        f2_job * 2 * _F2_ROWS + mma_tile_coord_v * _F2_ROWS + thread_row,
-                        lane_has_row & (thread_row < _F2_ROWS),
-                        mPeelA,
-                        mXs,
-                        mFlags,
-                        epi_tidx,
-                        mPeelOrd,
+    @cute.jit
+    def _run_tma_warp(  # noqa: C901
+        self,
+        cta: _CtaCoord,
+        pipes: _Pipelines,
+        views: _SmemViews,
+        groups: _GroupTables,
+        loads: _TmaLoads,
+        tiled_mma: cute.TiledMma,
+        thr_mma,
+        thr_mma_peel,
+        tiled_mma_f2: cute.TiledMma | None,
+        mXs: cute.Tensor | None,
+    ):
+        """TMA load warp: the F2 job (``gemm_peel``), then every tile's A/B K tiles
+        and its peel entry through the A/B ring."""
+        bidx, lane_idx, mma_tile_coord_v = cta.bidx, cta.lane_idx, cta.mma_tile_coord_v
+        block_in_cluster_coord_vmnk = cta.block_in_cluster_coord_vmnk
+        ab_pipeline, b_pipeline, tile_info_pipeline = pipes.ab, pipes.b, pipes.tile_info
+        storage, sA, sA_box, sB = views.storage, views.sA, views.sA_box, views.sB
+        sPa, sPb, sF2, sF2A, sInfo = views.sPa, views.sPb, views.sF2, views.sF2A, views.sInfo
+        m_indptr, mStoreRows, mARows = groups.m_indptr, groups.store_rows, groups.a_rows
+        cum_m, n, k_tile_cnt = groups.cum_m, groups.n, groups.k_tile_cnt
+        tma_atom_a, mA_mkl, tma_atom_a_box = loads.a, loads.mA, loads.a_box
+        tma_atom_a_gather, tma_atom_pa_gather = loads.a_gather, loads.pa_gather
+        tma_atom_b, mB_nkl, tma_atom_pa, mPa_mkl = loads.b, loads.mB, loads.pa, loads.mPa
+        tma_atom_pb, mPb_nkl, tma_atom_f2, mF2_nkl = loads.pb, loads.mPb, loads.f2, loads.mF2
+        tma_atom_f2a, a_cta_layout, b_cta_layout = loads.f2a, loads.a_cta_layout, loads.b_cta_layout
+        a_full_mcast_mask, b_full_mcast_mask = loads.a_mcast_mask, loads.b_mcast_mask
+        cute.arch.setmaxregister_decrease(self.num_regs_uniform_warps)
+
+        ab_producer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Producer, self.num_ab_stage
+        )
+        b_producer_state = None
+        if cutlass.const_expr(b_pipeline is not None):
+            b_producer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, self.num_b_stage
+            )
+        # gemm_peel: the F2 job first, before (and independent of) the tile list.
+        if cutlass.const_expr(self.gemm_peel):
+            # Zero trips past the F2 jobs' clusters (no ring state in a branch).
+            ab_producer_state = self._load_f2_job(
+                ab_pipeline,
+                ab_producer_state,
+                tma_atom_f2a,
+                mA_mkl,
+                tma_atom_f2,
+                mF2_nkl,
+                sF2A,
+                sF2,
+                mma_tile_coord_v,
+                tiled_mma_f2.get_slice(mma_tile_coord_v),
+                block_in_cluster_coord_vmnk,
+                b_cta_layout,
+                b_full_mcast_mask,
+                self._f2_job(bidx, mXs),
+                self._f2_k_cnt(bidx, mXs, k_tile_cnt),
+                _l2_eviction_policy("evict_last"),
+            )
+            if cutlass.const_expr(self.a_gather and self.gather_warps > 1):
+                self.f2_sync_barrier.arrive()
+
+        tile_info_consumer_state = self._tile_info_state()
+
+        tile_info = self._tile_info_regs()
+        tile_info_consumer_state = self._next_tile_info(
+            tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
+        )
+        is_valid_tile = tile_info[3] != 0
+
+        # Peel entry bookkeeping: the entry's ring position, whether this
+        # tile issues one and whose operands it carries (the previous
+        # tile's, so its coordinates are carried over).
+        ring_steps = k_tile_cnt
+        own_peel = cutlass.const_expr(not self.lottery)
+        peel_slot = self._first_peel_slot(k_tile_cnt, self._peel_ring_slot(k_tile_cnt))
+        if cutlass.const_expr(own_peel):
+            # The tile's own peel entry follows its last K tile.
+            peel_slot = k_tile_cnt - 1
+        peel_row_a, peel_row_b, peel_row_end = Int32(0), Int32(0), Int32(0)
+        has_pending_peel = Boolean(False)
+        pa_index = None
+        if cutlass.const_expr(self.a_gather):
+            # Indexed A gathers the whole peel entry's A_peel by index.
+            pa_index = (
+                tma_atom_pa_gather,
+                mARows,
+                lane_idx,
+                storage.sA.data_ptr(),
+                mma_tile_coord_v,
+            )
+        # B's L2 priority (see ``_HEAD_L2_RESIDENT_K_TILES``): the head of
+        # the first tile and every B_peel slice stay resident, the sweep
+        # is hinted neutral.
+        resident_b_policy = _l2_eviction_policy("evict_last")
+        body_b_policy = _l2_eviction_policy("evict_unchanged")
+        head_k_tiles = _HEAD_L2_RESIDENT_K_TILES
+        is_first_tile = Boolean(True)
+        # gemm_peel: whether this warp has seen every F2 job's A_peel rows written.
+        peel_ready = Boolean(not self.gemm_peel)
+
+        while is_valid_tile:
+            cur_group_idx = tile_info[2]
+            m_off, m_cnt = self._tile_rows(tile_info, m_indptr, cum_m)
+            mma_tile_coord_mnl = (
+                tile_info[0] // cute.size(tiled_mma.thr_id.shape),
+                tile_info[1],
+                0,
+            )
+
+            # This group's A rows and its B rows as plain row offsets
+            # through the launch-wide descriptors: A rows past ``m_cnt``
+            # are the next group's (zero past A), their accumulator rows
+            # are never stored or published. n % 128 == 0 keeps
+            # 128-wide B tiles inside the group; a 256-wide tile may
+            # overhang into the next group's rows (or zero-fill), and the
+            # epilogue never stores those columns.
+            tAsA_box = None
+            mA_g = cute.domain_offset((m_off, 0), mA_mkl[(None, None, 0, 0)])
+            # (bM, bK, loopK)
+            gA_mk = cute.local_tile(
+                mA_g,
+                cute.slice_(self.mma_tiler, (None, 0, None)),
+                (mma_tile_coord_mnl[0], None),
+            )
+            mB_g = cute.domain_offset((cur_group_idx * n, 0, 0), mB_nkl)
+            # (bN, bK * b_stage_k_tiles, loop over B stages)
+            gB_nk = cute.local_tile(
+                mB_g,
+                cute.slice_(self.b_stage_tiler, (0, None, None)),
+                (mma_tile_coord_mnl[1], None, 0),
+            )
+            # ((atom_v, rest_v), loopK)
+            tAsA, tAgA_slice = cpasync.tma_partition(
+                tma_atom_a,
+                block_in_cluster_coord_vmnk[2],
+                a_cta_layout,
+                cute.group_modes(sA, 0, 3),
+                cute.group_modes(thr_mma.partition_A(gA_mk), 0, 3),
+            )
+            # A per box, ((atom_v, rest_v), box, 1, loopK): a tile whose
+            # rows end before the last box issues only the boxes that
+            # reach them; a full tile keeps the single whole-tile box.
+            a_tx = Int32(self.num_tma_a_bytes)
+            a_boxes, a_partial, a_whole = None, Boolean(False), Boolean(not self.a_gather)
+            tAgA_box = None
+            if cutlass.const_expr(self.a_box_load):
+                cta_m = self.cta_tile_shape_mnk[0]
+                tile_rows = m_cnt - mma_tile_coord_mnl[0] * cta_m
+                tile_rows = cutlass.min(cutlass.max(tile_rows, Int32(1)), Int32(cta_m))
+                a_boxes = (tile_rows + (_A_BOX_ROWS - 1)) // _A_BOX_ROWS
+                a_partial = a_boxes < self.a_boxes_per_tile
+                a_whole = a_boxes == self.a_boxes_per_tile
+                if a_partial:
+                    a_tx = a_boxes * Int32(self.num_tma_a_box_bytes)
+                tAsA_box, tAgA_box = cpasync.tma_partition(
+                    tma_atom_a_box,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sA_box, 0, 2),
+                    cute.tiled_divide(gA_mk, (_A_BOX_ROWS, self.mma_tiler[2])),
+                )
+            tBsB, tBgB_slice = cpasync.tma_partition(
+                tma_atom_b,
+                block_in_cluster_coord_vmnk[1],
+                b_cta_layout,
+                cute.group_modes(sB, 0, 3),
+                cute.group_modes(thr_mma.partition_B(gB_nk), 0, 3),
+            )
+            # Indexed A: this warp loads share 0 of the CTA's tile rows.
+            share_issues, share_rows = None, None
+            if cutlass.const_expr(self.a_gather):
+                share_issues, share_rows = self._gather_share_rows(
+                    mARows, m_off, m_cnt, mma_tile_coord_mnl[0], mma_tile_coord_v, 0, lane_idx
+                )
+
+            ab_producer_state.reset_count()
+            # Peel entry: the PREVIOUS tile's operands (none on the first
+            # tile). Operands are the MMA tile's rows of A_peel (this CTA's
+            # half of them for the 2-CTA pair) and rows [group * n + tile_n
+            # * cta_n, +cta_n) of B_peel, addressed through the global
+            # descriptors by coordinate offset.
+            tile_stores = tile_info[3] == 1
+            row_a = m_off + mma_tile_coord_mnl[0] * self.mma_tiler[0]
+            row_b = cur_group_idx * n + tile_info[1] * self.cta_tile_shape_mnk[1]
+            load_peel = has_pending_peel
+            if cutlass.const_expr(own_peel):
+                peel_row_a, peel_row_b, peel_row_end = row_a, row_b, m_off + m_cnt
+                load_peel = Boolean(True)
+            ring_steps = k_tile_cnt
+            if load_peel:
+                ring_steps = k_tile_cnt + 1
+            peek_ab_empty_status = Boolean(1)
+            if ab_producer_state.count < ring_steps:
+                peek_ab_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
+
+            for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                a_stage = ab_producer_state.index
+                tma_bar = ab_pipeline.producer_get_barrier(ab_producer_state)
+
+                # The entry opening a B stage also carries the stage's
+                # bytes and must own the stage before the box is issued.
+                if cutlass.const_expr(b_pipeline is None):
+                    tBsB_pipe = tBsB[(None, a_stage)]
+                    ab_pipeline.producer_acquire(
+                        ab_producer_state,
+                        peek_ab_empty_status,
+                        expected_tx=a_tx + Int32(self.num_tma_b_bytes),
+                    )
+                else:
+                    opens_b = k_tile % self.b_stage_k_tiles == 0
+                    tBsB_pipe = tBsB[(None, b_producer_state.index)]
+                    entry_tx = a_tx
+                    if opens_b:
+                        entry_tx = a_tx + Int32(self.num_tma_b_bytes)
+                    ab_pipeline.producer_acquire(
+                        ab_producer_state, peek_ab_empty_status, expected_tx=entry_tx
+                    )
+                    if opens_b:
+                        b_pipeline.producer_acquire(b_producer_state)
+
+                ab_producer_state.advance()
+                peek_ab_empty_status = Boolean(1)
+                if ab_producer_state.count < ring_steps:
+                    peek_ab_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
+
+                if cutlass.const_expr(self.a_box_load):  # noqa: SIM102 (trace-time guard)
+                    if a_partial:
+                        for box in cutlass.range(a_boxes, unroll=1):
+                            cute.copy(
+                                tma_atom_a_box,
+                                tAgA_box[(None, box, 0, k_tile)],
+                                tAsA_box[(None, a_stage * self.a_boxes_per_tile + box)],
+                                tma_bar_ptr=tma_bar,
+                            )
+                if a_whole:
+                    cute.copy(
+                        tma_atom_a,
+                        tAgA_slice[(None, k_tile)],
+                        tAsA[(None, a_stage)],
+                        tma_bar_ptr=tma_bar,
+                        mcast_mask=a_full_mcast_mask,
+                    )
+                b_policy = body_b_policy
+                if is_first_tile:  # noqa: SIM102 (DSL dynamic Boolean)
+                    if k_tile < head_k_tiles:
+                        b_policy = resident_b_policy
+                if cutlass.const_expr(b_pipeline is None):
+                    cute.copy(
+                        tma_atom_b,
+                        tBgB_slice[(None, k_tile)],
+                        tBsB_pipe,
+                        tma_bar_ptr=tma_bar,
+                        mcast_mask=b_full_mcast_mask,
+                        cache_policy=b_policy,
+                    )
+                else:
+                    if opens_b:
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB_slice[(None, k_tile // self.b_stage_k_tiles)],
+                            tBsB_pipe,
+                            tma_bar_ptr=tma_bar,
+                            mcast_mask=b_full_mcast_mask,
+                            cache_policy=b_policy,
+                        )
+                        b_producer_state.advance()
+                # Indexed A after B: the B stream is the latency-bound load.
+                if cutlass.const_expr(self.a_gather):
+                    self._gather_share(
+                        tma_atom_a_gather,
+                        storage.sA.data_ptr(),
+                        a_stage,
+                        tma_bar,
+                        k_tile,
+                        0,
+                        lane_idx,
+                        share_issues,
+                        share_rows,
                     )
 
-            tile_info_consumer_state = self._tile_info_state()
+                if k_tile == peel_slot:  # noqa: SIM102 (DSL dynamic Boolean)
+                    if load_peel:
+                        if cutlass.const_expr(self.peel_ordered):
+                            if not peel_ready:
+                                self._wait_peel_ready(tile_info_pipeline)
+                                peel_ready = Boolean(True)
+                        elif cutlass.const_expr(self.gemm_peel):  # noqa: SIM102
+                            # ``_late_first_peel``: the list publisher's F2-ready barrier.
+                            if not peel_ready:
+                                self._wait_peel_ready(tile_info_pipeline)
+                                peel_ready = Boolean(True)
+                                peel_slot = self._peel_ring_slot(k_tile_cnt)
+                        self._load_peel_entry(
+                            ab_pipeline,
+                            ab_producer_state,
+                            peek_ab_empty_status,
+                            b_pipeline,
+                            b_producer_state,
+                            tma_atom_pa,
+                            mPa_mkl,
+                            tma_atom_pb,
+                            mPb_nkl,
+                            sPa,
+                            sPb,
+                            thr_mma_peel,
+                            peel_row_a,
+                            peel_row_b,
+                            resident_b_policy,
+                            peel_row_end,
+                            pa_index,
+                        )
+                        ab_producer_state.advance()
+                        if cutlass.const_expr(b_pipeline is not None):
+                            b_producer_state.advance()
+                        peek_ab_empty_status = Boolean(1)
+                        if ab_producer_state.count < ring_steps:
+                            peek_ab_empty_status = ab_pipeline.producer_try_acquire(
+                                ab_producer_state
+                            )
 
-            tile_info = self._tile_info_regs()
+            is_first_tile = Boolean(False)
+            if cutlass.const_expr(not own_peel):
+                # This tile's peel rides the next tile's ring, or the tail
+                # entry after the last tile.
+                peel_row_a, peel_row_b = row_a, row_b
+                peel_row_end = m_off + m_cnt
+                if cutlass.const_expr(self.store_rows):
+                    peel_row_end = m_off + self._tile_store_cnt(tile_info, mStoreRows, m_cnt)
+                has_pending_peel = tile_stores
+
             tile_info_consumer_state = self._next_tile_info(
                 tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
             )
             is_valid_tile = tile_info[3] != 0
-            # TMA-stored C: staging buffers rotate across tiles.
-            num_prev_subtiles = Int32(0)
 
-            while is_valid_tile:
-                cur_group_idx = tile_info[2]
-                m_off, m_cnt = self._tile_rows(tile_info, m_indptr, cum_m)
-                store_cnt = m_cnt
-                # This thread's output row within the group and its first
-                # column of the tile. Rows past ``m_cnt`` belong to the
-                # next group and are never stored; a lane without a row
-                # (64-row tile) stores nothing.
-                row_local = tile_info[0] * cta_m + thread_row
-                row_valid = lane_has_row
-                if row_local >= m_cnt:
-                    row_valid = Boolean(False)
-                cta_stores = Boolean(True)
-                if cutlass.const_expr(self.store_rows):  # noqa: SIM102 (trace-time guard)
-                    store_cnt = self._tile_store_cnt(tile_info, mStoreRows, m_cnt)
-                    cta_stores = tile_info[0] * cta_m < store_cnt
-                col_base = tile_info[1] * cta_n
-                if cta_stores:
-                    bSG_gC = None
-                    if cutlass.const_expr(tma_store_c):
-                        bSG_gC = self._c_tile_partition(
-                            mC_mnl,
-                            m_off,
-                            store_cnt,
-                            tile_info,
-                            tiled_mma,
-                            thr_mma,
-                            tma_atom_c,
-                            epi_tile,
-                            sC,
-                        )
+        if has_pending_peel:
+            ab_producer_state.reset_count()
+            if cutlass.const_expr(self.peel_ordered or self.gemm_peel):  # noqa: SIM102 (trace-time guard)
+                if not peel_ready:
+                    self._wait_peel_ready(tile_info_pipeline)
+            self._load_peel_entry(
+                ab_pipeline,
+                ab_producer_state,
+                ab_pipeline.producer_try_acquire(ab_producer_state),
+                b_pipeline,
+                b_producer_state,
+                tma_atom_pa,
+                mPa_mkl,
+                tma_atom_pb,
+                mPb_nkl,
+                sPa,
+                sPb,
+                thr_mma_peel,
+                peel_row_a,
+                peel_row_b,
+                resident_b_policy,
+                peel_row_end,
+                pa_index,
+            )
+            ab_producer_state.advance()
+            if cutlass.const_expr(b_pipeline is not None):
+                b_producer_state.advance()
+        ab_pipeline.producer_tail(ab_producer_state)
+        if cutlass.const_expr(b_pipeline is not None):
+            b_pipeline.producer_tail(b_producer_state)
 
-                    acc_tmem_index = acc_consumer_state.index
-                    tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_tmem_index)]
-                    tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
+    @cute.jit
+    def _run_mma_warp(  # noqa: C901
+        self,
+        cta: _CtaCoord,
+        pipes: _Pipelines,
+        views: _SmemViews,
+        groups: _GroupTables,
+        tmem: utils.TmemAllocator,
+        tiled_mma: cute.TiledMma,
+        tiled_mma_peel: cute.TiledMma,
+        tiled_mma_f2: cute.TiledMma | None,
+        frags: _MmaFragments,
+        mXs: cute.Tensor | None,
+    ):
+        """MMA warp: the F2 job's UMMAs (``gemm_peel``), then every tile's full-K
+        chain into its accumulator stage and the peel UMMA."""
+        bidx, is_leader_cta = cta.bidx, cta.is_leader_cta
+        ab_pipeline, b_pipeline, acc_pipeline = pipes.ab, pipes.b, pipes.acc
+        peel_acc_pipeline, f2_pipeline = pipes.peel_acc, pipes.f2
+        tile_info_pipeline, sInfo, k_tile_cnt = pipes.tile_info, views.sInfo, groups.k_tile_cnt
+        tCrA, tCrB, tCrPa, tCrPb = frags.a, frags.b, frags.pa, frags.pb
+        tCrA_f2, tCrF2 = frags.a_f2, frags.f2
+        tCtAccStage_fake, tCtAccF2_fake = frags.acc_stage, frags.acc_f2
+        cute.arch.setmaxregister_decrease(self.num_regs_uniform_warps)
+        # One copy of the role per CTA of the MMA, ``leader`` a trace-time
+        # constant in each: kept as a runtime flag across the tile loop it
+        # spills (the warp is out of uniform registers there).
+        for mma_cta in cutlass.range_constexpr(cute.size(tiled_mma.thr_id.shape)):
+            leader_c = mma_cta == 0
+            leader = Boolean(leader_c)
+            if is_leader_cta == leader:
+                tmem.wait_for_alloc()
 
-                    inv_alpha_row = Float32(1.0)
-                    # Stage this tile's column unscale slice (one element
-                    # per thread) and fetch this thread's row scale; the
-                    # barriers order the slot's reuse after every warp's
-                    # reads of the previous tile and publish the new slice.
-                    self.epilog_sync_barrier.arrive_and_wait()
-                    for chunk in cutlass.range_constexpr(cta_n // 128):
-                        column = chunk * 128 + epi_tidx
-                        # The tile may overhang n; those columns are never
-                        # stored, any finite value will do.
-                        unscale = Float32(0.0)
-                        if col_base + column < n:
-                            unscale = mAlB[cur_group_idx * n + col_base + column]
-                        sAlB[column] = unscale
-                    if row_valid:
-                        if cutlass.const_expr(self.a_gather):
-                            # An index outside the source gathered zero A
-                            # rows (TMA out-of-bounds fill): store zeros.
-                            inv_alpha_row = Float32(0.0)
-                            src = mARows[m_off + row_local]
-                            if src >= 0:  # noqa: SIM102 (DSL dynamic Boolean)
-                                if src < mAlA.shape[0]:
-                                    if cutlass.const_expr(self.reduce_combine):
-                                        # Folded fp32 row scale (scale * w_r): avoids
-                                        # bf16 reciprocal round-trip and MUFU.RCP.
-                                        inv_alpha_row = mAlA[src]
-                                    else:
-                                        alpha_row = mAlA[src].to(Float32)
-                                        if cutlass.const_expr(  # noqa: SIM102
-                                            self.gemm_peel and not self.peel_ordered
-                                        ):
-                                            # A peeled row's alpha_a, bf16(1 / x_scale).
-                                            if src < mXs.shape[0]:
-                                                alpha_row = (
-                                                    cute.arch.rcp_approx(mXs[src])
-                                                    .to(cutlass.BFloat16)
-                                                    .to(Float32)
-                                                )
-                                        inv_alpha_row = cute.arch.rcp_approx(alpha_row)
-                        else:
-                            inv_alpha_row = cute.arch.rcp_approx(
-                                mAlA[m_off + row_local].to(Float32)
-                            )
-                    self.epilog_sync_barrier.arrive_and_wait()
+                tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+                tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAccStage_fake.layout)
 
-                    if cutlass.const_expr(compact_stg_epi):
-                        solo = store_cnt - tile_info[0] * cta_m <= _TMEM_LANE_QUARTER
-                        store_row_valid = row_valid & Boolean(row_local < store_cnt)
-                        dst_row = m_off + row_local
-                        if cutlass.const_expr(self.reduce_combine):  # noqa: SIM102
-                            if store_row_valid:
-                                dst_row = mCombineTokens[m_off + row_local]
-                            # An index outside ``out``'s rows adds nothing.
-                            store_row_valid = (
-                                store_row_valid & (dst_row >= 0) & (dst_row < mC_mnl.shape[0])
-                            )
-                        self._compact_stg_epilogue_tile(
-                            tTR_tAcc,
-                            tTR_rAcc,
-                            tiled_copy_t2r,
-                            mC_mnl,
-                            peel_acc_pipeline,
-                            peel_acc_consumer_state,
-                            sAlB,
-                            inv_alpha_row,
-                            dst_row,
-                            col_base,
-                            n,
-                            store_row_valid,
-                            warp_idx,
-                            solo,
-                            subtile_cnt,
-                            epi_tile_n,
-                            mDownFlags,
-                            cur_group_idx,
-                            num_groups,
-                            lane_idx,
-                        )
-                    else:
-                        # swiglu_fp8: the row's FP8_GROUP SwiGLU outputs as bf16x2
-                        # words, quantized once the whole tile row is in.
-                        rAct = None
-                        if cutlass.const_expr(self.swiglu_fp8):
-                            rAct = cute.make_rmem_tensor((cta_n // 4,), Uint32)
-                        # The stage to read: the already peeled accumulator stage.
-                        peel_acc_pipeline.consumer_wait(peel_acc_consumer_state)
+                ab_consumer_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Consumer, self.num_ab_stage
+                )
+                b_consumer_state = None
+                if cutlass.const_expr(b_pipeline is not None):
+                    b_consumer_state = pipeline.make_pipeline_state(
+                        pipeline.PipelineUserType.Consumer, self.num_b_stage
+                    )
+                acc_producer_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, self.num_acc_slots
+                )
+                tile_info_consumer_state = self._tile_info_state()
+                own_peel = cutlass.const_expr(not self.lottery)
+                peel_acc_producer_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, self.num_acc_stage
+                )
+                peel_slot = self._first_peel_slot(k_tile_cnt, self._peel_ring_slot(k_tile_cnt))
+                if cutlass.const_expr(own_peel):
+                    peel_slot = k_tile_cnt - 1
+                # The previous tile's accumulator stage is peeled one tile
+                # late, so its commit slot and the fold warps' release of that
+                # stage (which admits the peel UMMA: a consumer-phase wait on
+                # the accumulator pipeline's empty barrier) trail the acquire
+                # state by one tile.
+                peel_acc_commit_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Producer, self.num_acc_stage
+                )
+                fold_done_state = pipeline.make_pipeline_state(
+                    pipeline.PipelineUserType.Consumer, self.num_acc_slots
+                )
+                pending_peel = Boolean(False)
+                pending_unpeeled = Boolean(False)
+                tiled_mma_peel.set(tcgen05.Field.ACCUMULATE, True)
 
-                        for subtile_idx in cutlass.range_constexpr(subtile_cnt):
-                            cute.copy(
-                                tiled_copy_t2r,
-                                tTR_tAcc[(None, None, None, subtile_idx)],
-                                tTR_rAcc,
-                            )
-                            if cutlass.const_expr(self.peel_stage):
-                                cute.copy(
-                                    tiled_copy_t2r,
-                                    tTR_tPeel[(None, None, None, subtile_idx)],
-                                    tTR_rPeel,
-                                )
-                            if cutlass.const_expr(subtile_idx == subtile_cnt - 1):
-                                # Last TMEM load of the stage: hand it back to the
-                                # MMA warp before converting and storing.
-                                cute.arch.fence_view_async_tmem_load()
-                                with cute.arch.elect_one():
-                                    peel_acc_pipeline.consumer_release(peel_acc_consumer_state)
+                # gemm_peel: the F2 job first, before (and independent of) the tile list.
+                if cutlass.const_expr(self.gemm_peel):
+                    # Zero trips past the F2 jobs' leaders (no ring state in a branch).
+                    ab_consumer_state = self._mma_f2_job(
+                        ab_pipeline,
+                        ab_consumer_state,
+                        f2_pipeline,
+                        tiled_mma_f2,
+                        cute.make_tensor(tCtAcc_base.iterator, tCtAccF2_fake.layout),
+                        tCrA_f2,
+                        tCrF2,
+                        cutlass.select_(leader, self._f2_k_cnt(bidx, mXs, k_tile_cnt), Int32(0)),
+                    )
 
-                            if cutlass.const_expr(self.peel_stage):
-                                tTR_rAcc.store(tTR_rAcc.load() + tTR_rPeel.load())
-                            # One vector expression over the subtile's columns, so
-                            # the compiler pairs the multiplies into packed f32x2.
-                            sAlB_subtile = cute.make_tensor(
-                                sAlB.iterator + subtile_idx * epi_tile_n,
-                                cute.make_layout(tTR_rAcc.shape),
-                            )
-                            tTR_rAcc.store(tTR_rAcc.load() * inv_alpha_row * sAlB_subtile.load())
-
-                            if cutlass.const_expr(self.swiglu_fp8):
-                                self._swiglu_words(tTR_rAcc, rAct, subtile_idx * epi_tile_n // 4)
-                            elif cutlass.const_expr(self.swiglu):
-                                self._store_swiglu_row(
-                                    tTR_rAcc,
-                                    mC_mnl,
-                                    m_off + row_local,
-                                    (col_base + subtile_idx * epi_tile_n) // 2,
-                                    n // 2,
-                                    row_valid,
-                                )
-                            elif cutlass.const_expr(tma_store_c):
-                                num_prev_subtiles = self._stage_and_store_subtile(
-                                    tTR_rAcc,
-                                    tiled_copy_r2s,
-                                    tRS_rC,
-                                    tRS_sC,
-                                    bSG_sC,
-                                    bSG_gC,
-                                    subtile_idx,
-                                    num_prev_subtiles,
-                                    c_pipeline,
-                                    tma_atom_c,
-                                    warp_idx,
-                                )
-                            else:
-                                self._store_c_subtile(
-                                    tTR_rAcc,
-                                    mC_mnl,
-                                    m_off + row_local,
-                                    col_base + subtile_idx * epi_tile_n,
-                                    n,
-                                    row_valid,
-                                )
-
-                        if cutlass.const_expr(self.swiglu_fp8):
-                            self._store_fp8_group(
-                                rAct,
-                                mC_mnl,
-                                mSwScales,
-                                m_off + row_local,
-                                col_base // 2,
-                                n // 2,
-                                row_valid,
-                            )
-                else:
-                    peel_acc_pipeline.consumer_wait(peel_acc_consumer_state)
-                    with cute.arch.elect_one():
-                        peel_acc_pipeline.consumer_release(peel_acc_consumer_state)
-                acc_consumer_state.advance()
-                peel_acc_consumer_state.advance()
-
+                tile_info = self._tile_info_regs()
                 tile_info_consumer_state = self._next_tile_info(
                     tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
                 )
                 is_valid_tile = tile_info[3] != 0
+                num_kblocks = cute.size(tCrA, mode=[2])
 
-            tmem.relinquish_alloc_permit()
-            # Joins the other epilogue warps' last TMEM loads and the
-            # MMA/fold warps' last stage before deallocating.
-            self.tmem_free_barrier.arrive_and_wait()
-            self._tmem_free(tmem_ptr, storage, use_2cta_instrs)
-            # gemm_peel / gemm_route: the last CTA to finish leaves every
-            # launch flag zeroed for the next launch (every flag wait
-            # precedes its CTA's last stored stage).
-            if cutlass.const_expr(self.gemm_peel or self.gemm_route):  # noqa: SIM102
-                if epi_tidx < cute.arch.WARP_SIZE:
-                    done = Int32(0)
-                    if epi_tidx == 0:
-                        done = cute.arch.atomic_add(
-                            mFlags.iterator + _CTAS_DONE, Int32(1), sem="acq_rel", scope="gpu"
+                while is_valid_tile:
+                    ab_consumer_state.reset_count()
+                    # Ring entries this tile: its K tiles plus the peel entry
+                    # (the previous tile's, none on the first tile).
+                    ring_steps = k_tile_cnt
+                    if cutlass.const_expr(own_peel):
+                        ring_steps = k_tile_cnt + 1
+                    else:
+                        if pending_peel:
+                            ring_steps = k_tile_cnt + 1
+                    peek_ab_full_status = Boolean(1)
+                    if ab_consumer_state.count < ring_steps and leader:
+                        peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_consumer_state)
+
+                    acc_producer_state.reset_count()
+
+                    # Full-K chain: one accumulator stage per output tile, acquired
+                    # here and restarted (ACCUMULATE=False) only for its first
+                    # k-block; every K tile then chains into it. The stage is
+                    # free once the epilogue has stored its peeled
+                    # contents (the fold's release admits only the peel UMMA).
+                    if leader:
+                        peel_acc_pipeline.producer_acquire(peel_acc_producer_state)
+                    tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+
+                    # The peer CTA issues nothing: every UMMA and ring wait or
+                    # release below is the leader's, and no state the K loop
+                    # advances is read outside it by the peer, so its loop runs
+                    # zero trips.
+                    k_end = Int32(k_tile_cnt if leader_c else 0)
+                    k_start = Int32(0)
+                    for k_tile in cutlass.range(k_start, k_end, 1, unroll=1):
+                        acc_tmem_index = acc_producer_state.index
+                        tCtAcc = self._tmem_stage(tCtAcc_base, acc_tmem_index)
+
+                        # A B stage holds ``b_stage_k_tiles`` K tiles; this K tile
+                        # reads its k-block span and the last one releases it.
+                        b_stage_idx, b_kblock0, closes_b = ab_consumer_state.index, 0, None
+                        if cutlass.const_expr(b_pipeline is not None):
+                            b_stage_idx = b_consumer_state.index
+                            b_kblock0 = (k_tile % self.b_stage_k_tiles) * cute.size(tCrA, mode=[2])
+                            closes_b = (
+                                k_tile % self.b_stage_k_tiles == self.b_stage_k_tiles - 1
+                                or k_tile == k_tile_cnt - 1
+                            )
+
+                        if leader:
+                            ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
+
+                            for kblock_idx in cutlass.range(num_kblocks, unroll_full=True):
+                                cute.gemm(
+                                    tiled_mma,
+                                    tCtAcc,
+                                    tCrA[(None, None, kblock_idx, ab_consumer_state.index)],
+                                    tCrB[(None, None, b_kblock0 + kblock_idx, b_stage_idx)],
+                                    tCtAcc,
+                                )
+                                tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+
+                            ab_pipeline.consumer_release(ab_consumer_state)
+                            if cutlass.const_expr(b_pipeline is not None):  # noqa: SIM102 (trace-time guard)
+                                if closes_b:
+                                    b_pipeline.consumer_release(b_consumer_state)
+
+                        ab_consumer_state.advance()
+                        if cutlass.const_expr(b_pipeline is not None):  # noqa: SIM102 (trace-time guard)
+                            if closes_b:
+                                b_consumer_state.advance()
+                        peek_ab_full_status = Boolean(1)
+                        if ab_consumer_state.count < ring_steps:  # noqa: SIM102 (DSL dynamic Boolean)
+                            if leader:
+                                peek_ab_full_status = ab_pipeline.consumer_try_wait(
+                                    ab_consumer_state
+                                )
+
+                        # The peel entry follows K tile ``peel_slot`` in the ring;
+                        # its waits and issue slots hide under queued mainloop
+                        # UMMAs instead of opening a gap between tiles.
+                        if cutlass.const_expr(own_peel):  # noqa: SIM102 (trace-time guard)
+                            if k_tile == peel_slot:  # noqa: SIM102 (DSL dynamic Boolean)
+                                # No fold reads the pre-peel stage: chain the peel
+                                # into it now and hand it to the epilogue.
+                                if leader:
+                                    tCtPeel = tCtAcc
+                                    if cutlass.const_expr(self.peel_stage):
+                                        tCtPeel = self._acquire_peel_stage(
+                                            tCtAcc_base,
+                                            peel_acc_pipeline,
+                                            peel_acc_commit_state,
+                                        )
+                                        tiled_mma_peel.set(tcgen05.Field.ACCUMULATE, False)
+                                    tiled_mma_peel = self._peel_entry_umma(
+                                        tiled_mma_peel,
+                                        tCtPeel,
+                                        tCrPa,
+                                        tCrPb,
+                                        ab_pipeline,
+                                        b_pipeline,
+                                        ab_consumer_state,
+                                        b_consumer_state,
+                                        peek_ab_full_status,
+                                    )
+                                    peel_acc_pipeline.producer_commit(peel_acc_commit_state)
+                                peel_acc_commit_state.advance()
+                                ab_consumer_state.advance()
+                                if cutlass.const_expr(b_pipeline is not None):
+                                    b_consumer_state.advance()
+                                peek_ab_full_status = Boolean(1)
+                        else:
+                            if k_tile == peel_slot:  # noqa: SIM102 (DSL dynamic Boolean)
+                                if pending_peel:
+                                    if leader:
+                                        tiled_mma_peel = self._peel_in_place(
+                                            tiled_mma_peel,
+                                            tCtAcc_base,
+                                            tCrPa,
+                                            tCrPb,
+                                            acc_pipeline,
+                                            ab_pipeline,
+                                            b_pipeline,
+                                            peel_acc_pipeline,
+                                            fold_done_state,
+                                            ab_consumer_state,
+                                            b_consumer_state,
+                                            peek_ab_full_status,
+                                            peel_acc_commit_state,
+                                        )
+                                    fold_done_state.advance()
+                                    peel_acc_commit_state.advance()
+                                    pending_peel = Boolean(False)
+                                    if cutlass.const_expr(self._late_first_peel()):
+                                        peel_slot = self._peel_ring_slot(k_tile_cnt)
+                                    ab_consumer_state.advance()
+                                    if cutlass.const_expr(b_pipeline is not None):
+                                        b_consumer_state.advance()
+                                    peek_ab_full_status = Boolean(1)
+                                    if ab_consumer_state.count < ring_steps:  # noqa: SIM102 (DSL dynamic Boolean)
+                                        if leader:
+                                            peek_ab_full_status = ab_pipeline.consumer_try_wait(
+                                                ab_consumer_state
+                                            )
+
+                    if cutlass.const_expr(self.store_rows):  # noqa: SIM102 (trace-time guard)
+                        if pending_unpeeled:
+                            if leader:
+                                acc_pipeline.producer_acquire(fold_done_state)
+                                peel_acc_pipeline.producer_commit(peel_acc_commit_state)
+                            fold_done_state.advance()
+                            peel_acc_commit_state.advance()
+                            pending_unpeeled = Boolean(False)
+
+                    if cutlass.const_expr(not own_peel):  # noqa: SIM102 (trace-time guard)
+                        if leader:
+                            acc_pipeline.producer_commit(acc_producer_state)
+                    acc_producer_state.advance()
+
+                    peel_acc_producer_state.advance()
+                    if cutlass.const_expr(not own_peel):
+                        if cutlass.const_expr(self.store_rows):
+                            pair_stores = tile_info[3] == 1
+                            pending_peel = pair_stores
+                            pending_unpeeled = not pair_stores
+                        else:
+                            pending_peel = Boolean(True)
+
+                    tile_info_consumer_state = self._next_tile_info(
+                        tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
+                    )
+                    is_valid_tile = tile_info[3] != 0
+
+                # The last tile's peel has no following mainloop to hide under.
+                if pending_peel:
+                    ab_consumer_state.reset_count()
+                    if leader:
+                        tiled_mma_peel = self._peel_in_place(
+                            tiled_mma_peel,
+                            tCtAcc_base,
+                            tCrPa,
+                            tCrPb,
+                            acc_pipeline,
+                            ab_pipeline,
+                            b_pipeline,
+                            peel_acc_pipeline,
+                            fold_done_state,
+                            ab_consumer_state,
+                            b_consumer_state,
+                            ab_pipeline.consumer_try_wait(ab_consumer_state),
+                            peel_acc_commit_state,
                         )
-                    done = cute.arch.shuffle_sync(done, 0)
-                    if done == grid_dim[0] * grid_dim[1] - 1:  # noqa: SIM102
-                        words = ROUTE_FLAG_WORDS if self.gemm_route else PEEL_FLAG_WORDS
-                        if epi_tidx < words:
-                            mFlags[epi_tidx] = Int32(0)
-            if cutlass.const_expr(tma_store_c):
-                c_pipeline.producer_tail()
+                    fold_done_state.advance()
+                    peel_acc_commit_state.advance()
+                    ab_consumer_state.advance()
+                    if cutlass.const_expr(b_pipeline is not None):
+                        b_consumer_state.advance()
+                elif cutlass.const_expr(self.store_rows):  # noqa: SIM102 (trace-time guard)
+                    if pending_unpeeled:
+                        if leader:
+                            acc_pipeline.producer_acquire(fold_done_state)
+                            peel_acc_pipeline.producer_commit(peel_acc_commit_state)
+                        fold_done_state.advance()
+                        peel_acc_commit_state.advance()
+                # Every fold release was consumed by a peel; only the
+                # epilogue's releases of the peeled stages remain outstanding.
+                peel_acc_pipeline.producer_tail(peel_acc_producer_state)
+                # Every accumulator stage has been released back to this warp:
+                # no MMA is in flight and no fold read of TMEM is outstanding.
+                self.tmem_free_barrier.arrive()
+
+    @cute.jit
+    def _run_fold_warps(  # noqa: C901
+        self,
+        cta: _CtaCoord,
+        pipes: _Pipelines,
+        views: _SmemViews,
+        groups: _GroupTables,
+        tmem: utils.TmemAllocator,
+        tCgC: cute.Tensor,
+        tCtAccView_fake: cute.Tensor,
+        mine: _MineTables,
+        rt: _RouteTables,
+    ):
+        """Accumulator-update warps (``lottery``): fold every pre-peel accumulator
+        stage into lottery words, then hash and publish them."""
+        warp_idx, lane_idx, tidx = cta.warp_idx, cta.lane_idx, cta.tidx
+        cta_rank_in_cluster = cta.cta_rank_in_cluster
+        acc_pipeline, tile_info_pipeline = pipes.acc, pipes.tile_info
+        storage, sExt, sInfo = views.storage, views.sExt, views.sInfo
+        m_indptr, m_valid, mStoreRows = groups.m_indptr, groups.m_valid, groups.store_rows
+        mARows, cum_m = groups.a_rows, groups.cum_m
+        mKey, mThr, mRecord, mLock = mine.key, mine.threshold, mine.record, mine.lock
+        mHashB, layer_id, record_hits, mSeg = (
+            mine.hash_b,
+            mine.layer_id,
+            mine.record_hits,
+            mine.segments,
+        )
+        mRIds, mRIdMap, mRPadKey, r_real_rows = rt.ids, rt.id_map, rt.pad_key, rt.real_rows
+        cute.arch.setmaxregister_increase(self.num_regs_acc_update_warps)
+        if cutlass.const_expr(self.coord_tiles and self.gemm_route):
+            # Waits on nothing outside the CTA: ahead of the TMEM allocation.
+            self._coord_route_first(
+                warp_idx, lane_idx, storage, mRIds, mRIdMap, mRPadKey, r_real_rows,
+                mARows, mSeg, mStoreRows,
+            )  # fmt: skip
+        tmem.wait_for_alloc()
+        if cutlass.const_expr(self.coord_tiles):  # noqa: SIM102 (trace-time guard)
+            # The tile list's publisher (after the TMEM allocation barrier, which
+            # the routing epilogue warps join first): it idles until its first
+            # accumulator anyway.
+            if warp_idx == self.acc_update_warp_id[-1]:
+                self._coord_publish_list(tile_info_pipeline, sInfo, self._active_groups(storage))
+
+        tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+        tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAccView_fake.layout)
+
+        epi_tidx = tidx % 128
+        fold_tile = self._fold_tile()
+        tiled_copy_t2r, tTR_tAcc_base, tTR_rAcc = self.acc_update_tmem_copy_and_partition(
+            epi_tidx, tCtAcc_base, tCgC, fold_tile
+        )
+
+        # Static fold mapping (asserts whole-word ownership per thread),
+        # the static subtile column of every t2r register, and the dynamic
+        # accumulator row and word base this thread owns.
+        cta_n = self.cta_tile_shape_mnk[1]
+        view_m = self.acc_view_shape_mnk[0]
+        fold_tile_n = cutlass.const_expr(cute.size(fold_tile[1]))
+        fold_groups, quad = _fold_register_groups(
+            tiled_copy_t2r, self.words_per_row, self.ltile_cols
+        )
+        assert len(fold_groups) == 1 and not quad, (
+            "the mining variant expects one whole row per thread"
+        )
+        words_per_class = self.words_per_row
+        fold_group = fold_groups[0]
+        cAcc = cute.make_identity_tensor((view_m, cta_n))
+        cAcc_epi = cute.flat_divide(cAcc, fold_tile)
+        tTR_cAcc = tiled_copy_t2r.get_slice(epi_tidx).partition_D(cAcc_epi)
+        tTR_cAcc = cute.group_modes(tTR_cAcc, 3, cute.rank(tTR_cAcc))
+        subtile_cnt = cutlass.const_expr(cute.size(tTR_cAcc.shape, mode=[3]))
+        tTR_cAcc_first = tTR_cAcc[(None, None, None, 0)]
+        # This thread's accumulator row and whether its lane holds one.
+        thread_row, lane_has_row = self._tile_row(tTR_cAcc_first[fold_group[0][0]][0])
+        first_column = tTR_cAcc_first[fold_group[0][0]][1]
+        word_base = (first_column >> 1) & (self.words_per_row - 1)
+        row_shift = self.ltile_rows.bit_length() - 1  # ltile_rows is 4 or 16
+        num_partials = self.column_tiles * words_per_class
+
+        chaining_value = [mKey[i] for i in range(8)]
+        threshold_words = [mThr[i] for i in range(8)]
+        publish_phase = Int32(0)
+
+        acc_consumer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.num_acc_slots
+        )
+        tile_info_consumer_state = self._tile_info_state()
+
+        tile_info = self._tile_info_regs()
+        tile_info_consumer_state = self._next_tile_info(
+            tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
+        )
+        is_valid_tile = tile_info[3] != 0
+
+        while is_valid_tile:
+            tile_m = tile_info[0]
+            tile_n = tile_info[1]
+            cur_group_idx = tile_info[2]
+            m_off, m_cnt = self._tile_rows(tile_info, m_indptr, cum_m)
+            # Real rows of the group, clamped into its block (host
+            # never reads m_valid; a value past the block is the block).
+            m_valid_g = self._tile_valid_rows(tile_info, m_valid, m_cnt)
+
+            tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_consumer_state.index)]
+            tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
+
+            # The lottery words' accumulators (no dependency on the stage).
+            partials = cute.make_rmem_tensor(num_partials, Uint32)
+            for word in cutlass.range_constexpr(num_partials):
+                partials[word] = Uint32(0)
+            # Fold the pre-peel accumulator into lottery words, then
+            # release the stage: that release admits the MMA warp's
+            # in-place peel UMMA into it.
+            acc_pipeline.consumer_wait(acc_consumer_state)
+            # Trace-time: the words whose first fold step was emitted.
+            started = set()
+            for subtile_idx in cutlass.range_constexpr(subtile_cnt):
+                cute.copy(tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile_idx)], tTR_rAcc)
+                if cutlass.const_expr(self.fold_quad and subtile_idx == subtile_cnt - 1):
+                    cute.arch.fence_view_async_tmem_load()
+                    with cute.arch.elect_one():
+                        acc_pipeline.consumer_release(acc_consumer_state)
+                for value, column_offset in fold_group:
+                    # Trace-time: the partial this column feeds.
+                    column = subtile_idx * fold_tile_n + column_offset
+                    word = (column // self.ltile_cols) * words_per_class + _word_of(
+                        column, self.words_per_row, self.ltile_cols
+                    )
+                    element = tTR_rAcc[value].bitcast(Uint32)
+                    if cutlass.const_expr(word in started):
+                        partials[word] = _fold_word_shf(partials[word], element)
+                    else:
+                        partials[word] = _rotl13(element)
+                        started.add(word)
+            if cutlass.const_expr(not self.fold_quad):
+                cute.arch.fence_view_async_tmem_load()
+                with cute.arch.elect_one():
+                    acc_pipeline.consumer_release(acc_consumer_state)
+            acc_consumer_state.advance()
+
+            words_direct = None
+            if cutlass.const_expr(self.fold_quad):
+                quad_lane = epi_tidx & Int32(3)
+                words_direct = [Uint32(0)] * LANES
+                for slot in cutlass.range_constexpr(4):
+                    q = _quad_transpose(
+                        [
+                            partials[0 * 4 + slot],
+                            partials[1 * 4 + slot],
+                            partials[2 * 4 + slot],
+                            partials[3 * 4 + slot],
+                        ],
+                        quad_lane,
+                    )
+                    for r in cutlass.range_constexpr(4):
+                        words_direct[r * 4 + slot] = q[r]
+            else:
+                # Stage this thread's folded words into their messages'
+                # 64-byte blocks: word j of message (lottery row r, column
+                # tile ct) folds the j-th of 16 consecutive chunks of the
+                # row-major tile.
+                # A lane without an accumulator row (64-row tile) owns no
+                # message words.
+                if lane_has_row:
+                    for column_tile in cutlass.range_constexpr(self.column_tiles):
+                        message = (thread_row >> row_shift) * self.column_tiles + column_tile
+                        for slot in cutlass.range_constexpr(words_per_class):
+                            lane = (
+                                self.words_per_row * (thread_row & (self.ltile_rows - 1))
+                                + word_base
+                                + slot
+                            )
+                            sExt[message, lane] = partials[column_tile * words_per_class + slot]
+                # Publishes sExt across the four warps.
+                self.acc_sync_barrier.arrive_and_wait()
+
+            # Keyed BLAKE3 over the staged messages; it overlaps the
+            # next tile's mainloop (and the epilogue).
+            # In the N pair, rank 1 hashes concurrently with rank 0
+            # and waits for rank 0's decision only before its own
+            # publish.
+            self._compress_and_publish(
+                sExt,
+                chaining_value,
+                threshold_words,
+                mRecord,
+                mLock,
+                mHashB,
+                layer_id,
+                record_hits,
+                tile_m,
+                tile_n,
+                cur_group_idx,
+                m_off,
+                m_cnt,
+                m_valid_g,
+                epi_tidx,
+                storage.publish_mbar_ptr.data_ptr() if self.publish_token else None,
+                cta_rank_in_cluster != 0,
+                publish_phase,
+                mSeg,
+                m_indptr.shape[0],
+                words_direct,
+            )
+            if cutlass.const_expr(self.publish_token):
+                publish_phase ^= 1
+
+            # Separates this tile's sExt reads from the next tile's staging
+            # (and, in rank 1, joins every hash thread's token wait).
+            if cutlass.const_expr(not self.fold_quad or self.publish_token):
+                self.acc_sync_barrier.arrive_and_wait()
+            if cutlass.const_expr(self.publish_token):  # noqa: SIM102 (trace-time guard over a runtime predicate)
+                if epi_tidx == 0:
+                    if cta_rank_in_cluster == 0:
+                        # An mbarrier phase must be observed before the
+                        # next one is armed: wait for rank 1 to have
+                        # consumed the previous token (the first wait,
+                        # parity 1 on a fresh barrier, passes).
+                        cute.arch.mbarrier_wait(
+                            storage.publish_mbar_ptr.data_ptr() + 1, publish_phase
+                        )
+                        cute.arch.mbarrier_arrive(storage.publish_mbar_ptr.data_ptr(), Int32(1))
+                    else:
+                        cute.arch.mbarrier_arrive(storage.publish_mbar_ptr.data_ptr() + 1, Int32(0))
+
+            tile_info_consumer_state = self._next_tile_info(
+                tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
+            )
+            is_valid_tile = tile_info[3] != 0
+        if cutlass.const_expr(self.publish_token):  # noqa: SIM102 (trace-time guard over a runtime predicate)
+            if cta_rank_in_cluster == 0 and epi_tidx == 0:
+                # Drain: rank 1 has acked the last token, so its remote
+                # arrive never targets an exited CTA.
+                cute.arch.mbarrier_wait(storage.publish_mbar_ptr.data_ptr() + 1, publish_phase ^ 1)
+        self.tmem_free_barrier.arrive()
+
+    @cute.jit
+    def _run_epilogue_warps(  # noqa: C901
+        self,
+        cta: _CtaCoord,
+        pipes: _Pipelines,
+        views: _SmemViews,
+        groups: _GroupTables,
+        tmem: utils.TmemAllocator,
+        tCgC: cute.Tensor,
+        tCtAccView_fake: cute.Tensor,
+        tiled_mma: cute.TiledMma,
+        thr_mma,
+        use_2cta_instrs: bool,
+        epi_tile: cute.Tile,
+        outs: _EpilogueOperands,
+        rt: _RouteTables,
+        mSeg: cute.Tensor | None,
+        mFlags: cute.Tensor | None,
+        mXs: cute.Tensor | None,
+        mPeelA: cute.Tensor | None,
+        mPeelOrd: cute.Tensor | None,
+        mDownFlags: cute.Tensor | None,
+        mROverflow: cute.Tensor | None,
+    ):
+        """Epilogue warps: allocate TMEM, route (``gemm_route``), store the F2 job
+        (``gemm_peel``), then read each peeled accumulator stage straight from
+        TMEM, unscale it (row / column), convert and store it -- from registers,
+        or (wide tile) staged in SMEM and TMA-stored; the stage is released
+        right after its last TMEM load."""
+        tma_store_c = cutlass.const_expr(self.tma_store_c)
+        warp_idx, lane_idx, tidx = cta.warp_idx, cta.lane_idx, cta.tidx
+        bidx, grid_dim, mma_tile_coord_v = cta.bidx, cta.grid_dim, cta.mma_tile_coord_v
+        f2_pipeline, peel_acc_pipeline = pipes.f2, pipes.peel_acc
+        tile_info_pipeline, sInfo = pipes.tile_info, views.sInfo
+        storage, sC, sAlB = views.storage, views.sC, views.sAlB
+        m_indptr, mStoreRows, mARows = groups.m_indptr, groups.store_rows, groups.a_rows
+        cum_m, num_groups, n = groups.cum_m, groups.num_groups, groups.n
+        tma_atom_c, mC_mnl, mAlA, mAlB = outs.tma_atom_c, outs.mC, outs.alpha_a, outs.inv_alpha_b
+        mSwScales, mCombineTokens = outs.swiglu_scales, outs.combine_tokens
+        mRIdMap = rt.id_map
+        cute.arch.setmaxregister_increase(self.num_regs_epilogue_warps)
+
+        tmem.allocate(self.num_tmem_alloc_cols)
+        tmem.wait_for_alloc()
+
+        tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+        tCtAcc_base_ = cute.make_tensor(tmem_ptr, tCtAccView_fake.layout)
+        # Before any tile-list wait: the list publisher's later entries wait
+        # for every group's routing.
+        if cutlass.const_expr(self.gemm_route):
+            # One epilogue warp per group in the grid's first CTAs (idle until
+            # their first accumulator; apart from the F2 jobs' last clusters).
+            warps = len(self.epilog_warp_id)
+            route_e = bidx * warps + (warp_idx - self.epilog_warp_id[0])
+            if cutlass.const_expr(self.alias_route_smem):
+                s_map = cute.make_tensor(
+                    cute.make_ptr(
+                        cutlass.Int8,
+                        storage.sAlB.data_ptr().toint(),
+                        cute.AddressSpace.smem,
+                        assumed_align=16,
+                    ),
+                    cute.make_layout(_ROUTE_MAP_BYTES),
+                )
+                if bidx * warps < num_groups:
+                    epi_tid = (warp_idx - self.epilog_warp_id[0]) * 32 + lane_idx
+                    map_len = mRIdMap.shape[0]
+                    for i in cutlass.range_constexpr((_ROUTE_MAP_BYTES + 127) // 128):
+                        idx = i * 128 + epi_tid
+                        if idx < map_len:
+                            s_map[idx] = mRIdMap[idx].to(cutlass.Int8)
+                    self.epilog_sync_barrier.arrive_and_wait()
+            else:
+                s_maps = storage.sIdMap.get_tensor(cute.make_layout((_ROUTE_MAP_BYTES, 5)))
+                s_map = s_maps[None, warp_idx - self.epilog_warp_id[0]]
+            if route_e >= 0 and route_e < num_groups:
+                self._route_expert(
+                    route_e,
+                    lane_idx,
+                    rt,
+                    mARows,
+                    mSeg,
+                    mStoreRows,
+                    mFlags,
+                    num_groups,
+                    s_map,
+                )
+                # The down rows' tables now: these warps idle until their
+                # first accumulator.
+                self._route_ordered(
+                    route_e,
+                    lane_idx,
+                    rt,
+                    mARows,
+                    mStoreRows,
+                    mFlags,
+                    num_groups,
+                    s_map,
+                    mDownFlags,
+                    mROverflow,
+                )
+
+        epi_tidx = tidx % 128
+        (
+            tiled_copy_t2r,
+            tTR_tAcc_base,
+            tTR_rAcc,
+        ) = self.epilog_tmem_copy_and_partition(
+            epi_tidx, tCtAcc_base_, tCgC, epi_tile, use_2cta_instrs
+        )
+        tiled_copy_r2s, tRS_rC, tRS_sC, bSG_sC, c_pipeline = (None,) * 5
+        if cutlass.const_expr(tma_store_c):
+            tiled_copy_r2s, tRS_rC, tRS_sC, bSG_sC, c_pipeline = self._c_store_setup(
+                tiled_copy_t2r,
+                tTR_rAcc,
+                epi_tidx,
+                sC,
+                mC_mnl,
+                tma_atom_c,
+                thr_mma,
+                epi_tile,
+            )
+        cta_m, cta_n = self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[1]
+        epi_tile_n = cutlass.const_expr(cute.size(epi_tile[1]))
+        tTR_tAcc_stage0 = tTR_tAcc_base[(None, None, None, None, None, 0)]
+        tTR_tAcc_stage0 = cute.group_modes(tTR_tAcc_stage0, 3, cute.rank(tTR_tAcc_stage0))
+        subtile_cnt = cutlass.const_expr(cute.size(tTR_tAcc_stage0.shape, mode=[3]))
+        # store_rows tiles (always direct-store) go through one compact
+        # epilogue: a subtile loop that is not unrolled (the epilogue body costs the
+        # whole kernel instruction-cache space), output by the first epilogue warp
+        # alone when every stored row of the CTA tile sits in its TMEM lane quarter.
+        compact_stg_epi = cutlass.const_expr(self.store_rows and self.direct_store_epi)
+
+        # Every lane of the 128-lane view is one thread; a lane that
+        # holds an accumulator row owns that row's ``epi_tile_n``
+        # consecutive columns per subtile. The row index drives the
+        # ragged store bound and the row unscale.
+        reg_columns = self._register_columns(tiled_copy_t2r)
+        assert reg_columns == list(range(epi_tile_n)), (
+            "t2r registers must hold the subtile's consecutive columns"
+        )
+        cAcc = cute.make_identity_tensor((self.acc_view_shape_mnk[0], cta_n))
+        cAcc_epi = cute.flat_divide(cAcc, epi_tile)
+        tTR_cAcc = tiled_copy_t2r.get_slice(epi_tidx).partition_D(cAcc_epi)
+        tTR_cAcc = cute.group_modes(tTR_cAcc, 3, cute.rank(tTR_cAcc))
+        thread_row, lane_has_row = self._tile_row(tTR_cAcc[(None, None, None, 0)][0][0])
+
+        acc_consumer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.num_acc_slots
+        )
+        # The accumulator stage arrives already
+        # peeled through this pipeline.
+        peel_acc_consumer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.num_acc_stage
+        )
+        # ``peel_stage``: the peel is read next to the accumulator and added
+        # in registers.
+        tTR_tPeel, tTR_rPeel = None, None
+        if cutlass.const_expr(self.peel_stage):
+            tTR_tPeel = tTR_tAcc_base[(None, None, None, None, None, self.num_acc_stage)]
+            tTR_tPeel = cute.group_modes(tTR_tPeel, 3, cute.rank(tTR_tPeel))
+            tTR_rPeel = cute.make_rmem_tensor(tTR_rAcc.shape, self.acc_dtype)
+
+        # gemm_peel: the F2 job first, before (and independent of) the tile list.
+        if cutlass.const_expr(self.gemm_peel):  # noqa: SIM102 (trace-time guard)
+            f2_job = self._f2_job(bidx, mXs)
+            if f2_job >= 0:
+                self._f2_job_epilogue(
+                    f2_pipeline,
+                    tTR_tAcc_base,
+                    tTR_rAcc,
+                    tiled_copy_t2r,
+                    f2_job * 2 * _F2_ROWS + mma_tile_coord_v * _F2_ROWS + thread_row,
+                    lane_has_row & (thread_row < _F2_ROWS),
+                    mPeelA,
+                    mXs,
+                    mFlags,
+                    epi_tidx,
+                    mPeelOrd,
+                )
+
+        tile_info_consumer_state = self._tile_info_state()
+
+        tile_info = self._tile_info_regs()
+        tile_info_consumer_state = self._next_tile_info(
+            tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
+        )
+        is_valid_tile = tile_info[3] != 0
+        # TMA-stored C: staging buffers rotate across tiles.
+        num_prev_subtiles = Int32(0)
+
+        while is_valid_tile:
+            cur_group_idx = tile_info[2]
+            m_off, m_cnt = self._tile_rows(tile_info, m_indptr, cum_m)
+            store_cnt = m_cnt
+            # This thread's output row within the group and its first
+            # column of the tile. Rows past ``m_cnt`` belong to the
+            # next group and are never stored; a lane without a row
+            # (64-row tile) stores nothing.
+            row_local = tile_info[0] * cta_m + thread_row
+            row_valid = lane_has_row
+            if row_local >= m_cnt:
+                row_valid = Boolean(False)
+            cta_stores = Boolean(True)
+            if cutlass.const_expr(self.store_rows):  # noqa: SIM102 (trace-time guard)
+                store_cnt = self._tile_store_cnt(tile_info, mStoreRows, m_cnt)
+                cta_stores = tile_info[0] * cta_m < store_cnt
+            col_base = tile_info[1] * cta_n
+            if cta_stores:
+                bSG_gC = None
+                if cutlass.const_expr(tma_store_c):
+                    bSG_gC = self._c_tile_partition(
+                        mC_mnl,
+                        m_off,
+                        store_cnt,
+                        tile_info,
+                        tiled_mma,
+                        thr_mma,
+                        tma_atom_c,
+                        epi_tile,
+                        sC,
+                    )
+
+                acc_tmem_index = acc_consumer_state.index
+                tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_tmem_index)]
+                tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
+
+                inv_alpha_row = Float32(1.0)
+                # Stage this tile's column unscale slice (one element
+                # per thread) and fetch this thread's row scale; the
+                # barriers order the slot's reuse after every warp's
+                # reads of the previous tile and publish the new slice.
+                self.epilog_sync_barrier.arrive_and_wait()
+                for chunk in cutlass.range_constexpr(cta_n // 128):
+                    column = chunk * 128 + epi_tidx
+                    # The tile may overhang n; those columns are never
+                    # stored, any finite value will do.
+                    unscale = Float32(0.0)
+                    if col_base + column < n:
+                        unscale = mAlB[cur_group_idx * n + col_base + column]
+                    sAlB[column] = unscale
+                if row_valid:
+                    if cutlass.const_expr(self.a_gather):
+                        # An index outside the source gathered zero A
+                        # rows (TMA out-of-bounds fill): store zeros.
+                        inv_alpha_row = Float32(0.0)
+                        src = mARows[m_off + row_local]
+                        if src >= 0:  # noqa: SIM102 (DSL dynamic Boolean)
+                            if src < mAlA.shape[0]:
+                                if cutlass.const_expr(self.reduce_combine):
+                                    # Folded fp32 row scale (scale * w_r): avoids
+                                    # bf16 reciprocal round-trip and MUFU.RCP.
+                                    inv_alpha_row = mAlA[src]
+                                else:
+                                    alpha_row = mAlA[src].to(Float32)
+                                    if cutlass.const_expr(  # noqa: SIM102
+                                        self.gemm_peel and not self.peel_ordered
+                                    ):
+                                        # A peeled row's alpha_a, bf16(1 / x_scale).
+                                        if src < mXs.shape[0]:
+                                            alpha_row = (
+                                                cute.arch.rcp_approx(mXs[src])
+                                                .to(cutlass.BFloat16)
+                                                .to(Float32)
+                                            )
+                                    inv_alpha_row = cute.arch.rcp_approx(alpha_row)
+                    else:
+                        inv_alpha_row = cute.arch.rcp_approx(mAlA[m_off + row_local].to(Float32))
+                self.epilog_sync_barrier.arrive_and_wait()
+
+                if cutlass.const_expr(compact_stg_epi):
+                    solo = store_cnt - tile_info[0] * cta_m <= _TMEM_LANE_QUARTER
+                    store_row_valid = row_valid & Boolean(row_local < store_cnt)
+                    dst_row = m_off + row_local
+                    if cutlass.const_expr(self.reduce_combine):  # noqa: SIM102
+                        if store_row_valid:
+                            dst_row = mCombineTokens[m_off + row_local]
+                        # An index outside ``out``'s rows adds nothing.
+                        store_row_valid = (
+                            store_row_valid & (dst_row >= 0) & (dst_row < mC_mnl.shape[0])
+                        )
+                    self._compact_stg_epilogue_tile(
+                        tTR_tAcc,
+                        tTR_rAcc,
+                        tiled_copy_t2r,
+                        mC_mnl,
+                        peel_acc_pipeline,
+                        peel_acc_consumer_state,
+                        sAlB,
+                        inv_alpha_row,
+                        dst_row,
+                        col_base,
+                        n,
+                        store_row_valid,
+                        warp_idx,
+                        solo,
+                        subtile_cnt,
+                        epi_tile_n,
+                        mDownFlags,
+                        cur_group_idx,
+                        num_groups,
+                        lane_idx,
+                    )
+                else:
+                    # swiglu_fp8: the row's FP8_GROUP SwiGLU outputs as bf16x2
+                    # words, quantized once the whole tile row is in.
+                    rAct = None
+                    if cutlass.const_expr(self.swiglu_fp8):
+                        rAct = cute.make_rmem_tensor((cta_n // 4,), Uint32)
+                    # The stage to read: the already peeled accumulator stage.
+                    peel_acc_pipeline.consumer_wait(peel_acc_consumer_state)
+
+                    for subtile_idx in cutlass.range_constexpr(subtile_cnt):
+                        cute.copy(
+                            tiled_copy_t2r,
+                            tTR_tAcc[(None, None, None, subtile_idx)],
+                            tTR_rAcc,
+                        )
+                        if cutlass.const_expr(self.peel_stage):
+                            cute.copy(
+                                tiled_copy_t2r,
+                                tTR_tPeel[(None, None, None, subtile_idx)],
+                                tTR_rPeel,
+                            )
+                        if cutlass.const_expr(subtile_idx == subtile_cnt - 1):
+                            # Last TMEM load of the stage: hand it back to the
+                            # MMA warp before converting and storing.
+                            cute.arch.fence_view_async_tmem_load()
+                            with cute.arch.elect_one():
+                                peel_acc_pipeline.consumer_release(peel_acc_consumer_state)
+
+                        if cutlass.const_expr(self.peel_stage):
+                            tTR_rAcc.store(tTR_rAcc.load() + tTR_rPeel.load())
+                        # One vector expression over the subtile's columns, so
+                        # the compiler pairs the multiplies into packed f32x2.
+                        sAlB_subtile = cute.make_tensor(
+                            sAlB.iterator + subtile_idx * epi_tile_n,
+                            cute.make_layout(tTR_rAcc.shape),
+                        )
+                        tTR_rAcc.store(tTR_rAcc.load() * inv_alpha_row * sAlB_subtile.load())
+
+                        if cutlass.const_expr(self.swiglu_fp8):
+                            self._swiglu_words(tTR_rAcc, rAct, subtile_idx * epi_tile_n // 4)
+                        elif cutlass.const_expr(self.swiglu):
+                            self._store_swiglu_row(
+                                tTR_rAcc,
+                                mC_mnl,
+                                m_off + row_local,
+                                (col_base + subtile_idx * epi_tile_n) // 2,
+                                n // 2,
+                                row_valid,
+                            )
+                        elif cutlass.const_expr(tma_store_c):
+                            num_prev_subtiles = self._stage_and_store_subtile(
+                                tTR_rAcc,
+                                tiled_copy_r2s,
+                                tRS_rC,
+                                tRS_sC,
+                                bSG_sC,
+                                bSG_gC,
+                                subtile_idx,
+                                num_prev_subtiles,
+                                c_pipeline,
+                                tma_atom_c,
+                                warp_idx,
+                            )
+                        else:
+                            self._store_c_subtile(
+                                tTR_rAcc,
+                                mC_mnl,
+                                m_off + row_local,
+                                col_base + subtile_idx * epi_tile_n,
+                                n,
+                                row_valid,
+                            )
+
+                    if cutlass.const_expr(self.swiglu_fp8):
+                        self._store_fp8_group(
+                            rAct,
+                            mC_mnl,
+                            mSwScales,
+                            m_off + row_local,
+                            col_base // 2,
+                            n // 2,
+                            row_valid,
+                        )
+            else:
+                peel_acc_pipeline.consumer_wait(peel_acc_consumer_state)
+                with cute.arch.elect_one():
+                    peel_acc_pipeline.consumer_release(peel_acc_consumer_state)
+            acc_consumer_state.advance()
+            peel_acc_consumer_state.advance()
+
+            tile_info_consumer_state = self._next_tile_info(
+                tile_info_pipeline, sInfo, tile_info_consumer_state, tile_info
+            )
+            is_valid_tile = tile_info[3] != 0
+
+        tmem.relinquish_alloc_permit()
+        # Joins the other epilogue warps' last TMEM loads and the
+        # MMA/fold warps' last stage before deallocating.
+        self.tmem_free_barrier.arrive_and_wait()
+        self._tmem_free(tmem_ptr, storage, use_2cta_instrs)
+        # gemm_peel / gemm_route: the last CTA to finish leaves every
+        # launch flag zeroed for the next launch (every flag wait
+        # precedes its CTA's last stored stage).
+        if cutlass.const_expr(self.gemm_peel or self.gemm_route):  # noqa: SIM102
+            if epi_tidx < cute.arch.WARP_SIZE:
+                done = Int32(0)
+                if epi_tidx == 0:
+                    done = cute.arch.atomic_add(
+                        mFlags.iterator + _CTAS_DONE, Int32(1), sem="acq_rel", scope="gpu"
+                    )
+                done = cute.arch.shuffle_sync(done, 0)
+                if done == grid_dim[0] * grid_dim[1] - 1:  # noqa: SIM102
+                    words = ROUTE_FLAG_WORDS if self.gemm_route else PEEL_FLAG_WORDS
+                    if epi_tidx < words:
+                        mFlags[epi_tidx] = Int32(0)
+        if cutlass.const_expr(tma_store_c):
+            c_pipeline.producer_tail()
 
     # ------------------------------------------------------------------
     # Mining helpers
@@ -3643,7 +3932,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
 
     @cute.jit
     def _route_ordered(  # noqa: C901 (the down launch's every routed table)
-        self, e: Int32, lane_idx: Int32, rt: tuple, mARows: cute.Tensor, mStoreRows: cute.Tensor,
+        self, e: Int32, lane_idx: Int32, rt: _RouteTables, mARows: cute.Tensor, mStoreRows: cute.Tensor,
         mFlags: cute.Tensor, num_groups: Int32, s_map: cute.Tensor,
         mDownFlags: cute.Tensor | None = None, mROverflow: cute.Tensor | None = None,
     ):  # fmt: skip
@@ -3739,7 +4028,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
         self,
         e: Int32,
         lane_idx: Int32,
-        rt: tuple,
+        rt: _RouteTables,
         mARows: cute.Tensor,
         mSeg: cute.Tensor,
         mStoreRows: cute.Tensor,
