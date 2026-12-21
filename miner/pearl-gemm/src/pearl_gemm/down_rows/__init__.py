@@ -1,5 +1,5 @@
-"""The mined down projection's real-row operands: SwiGLU, per-token FP8 quant,
-the B2' peel and alpha in one launch."""
+"""The mined down projection's real-row operands: SwiGLU, per-token FP8 quant
+and the folded row scale in one launch."""
 
 from ._host import (
     MAX_BLOCK_EXPERTS,

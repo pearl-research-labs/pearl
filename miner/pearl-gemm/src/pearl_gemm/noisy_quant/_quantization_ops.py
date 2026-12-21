@@ -5,8 +5,7 @@ import struct
 import cutlass
 import cutlass.cute as cute
 
-from .._utils._ptx import asm_n
-from .._utils._stats_ops import _asm_f32, _asm_u32
+from .._utils._ptx import asm_f32, asm_n, asm_u32, bf16x2_hi_f32, bf16x2_lo_f32
 from ..protocol_constants import (
     _INT_SQRT_PREC,
     NOISE_TARGET_NORM,
@@ -86,7 +85,7 @@ def _rndb(x):
 
 def _e4m3x2_to_f16x2(v):
     """Packed exact widening of two e4m3 codes to f16x2 (register-direct peel operands)."""
-    return _asm_u32("cvt.rn.f16x2.e4m3x2 $0, $1;", "=r,h", cutlass.Uint16(v))
+    return asm_u32("cvt.rn.f16x2.e4m3x2 $0, $1;", "=r,h", cutlass.Uint16(v))
 
 
 def _widen_e4m3_to_f16(codes, values):
@@ -103,7 +102,7 @@ def _widen_e4m3_to_f16(codes, values):
 
 def _f32x2_to_bf16x2(hi, lo):
     """Pack {hi, lo} fp32 into a bf16x2 register (two RTNE roundings)."""
-    return _asm_u32(
+    return asm_u32(
         "cvt.rn.bf16x2.f32 $0, $1, $2;",
         "=r,f,f",
         cutlass.Float32(hi),
@@ -115,7 +114,7 @@ def _opaque_u32(value):
     """``value`` in a per-thread register ptxas cannot constant-fold or
     treat as warp-uniform. ``%warpid`` is below 2**16, so the shifted term
     is zero and only blocks the fold."""
-    return _asm_u32(
+    return asm_u32(
         "{\n\t"
         ".reg .b32 t;\n\t"
         "mov.u32 t, %warpid;\n\t"
@@ -134,7 +133,7 @@ def _bias_codes(word):
 
 def _scale_bits(scale):
     """A block's BF16 scale bits (low half of ``scale``) as fp32 bits."""
-    return _asm_u32("prmt.b32 $0, $1, 0, 0x1044;", "=r,r", cutlass.Uint32(scale))
+    return asm_u32("prmt.b32 $0, $1, 0, 0x1044;", "=r,r", cutlass.Uint32(scale))
 
 
 def _f32_hex(x: float) -> str:
@@ -147,7 +146,7 @@ def _strip_state(alpha, l2, strip_g):
     ``safe exponent | 1`` in code position in the high half. ``strip_g`` is the device's
     ``(g, g for s < STRIP_SMALL_RMS)``."""
     g, g_small = strip_g
-    return _asm_u32(
+    return asm_u32(
         "{\n\t"
         ".reg .f32 s, g, w;\n\t"
         ".reg .b32 b, e, m;\n\t"
@@ -288,7 +287,7 @@ def _quantize_word(biased, scale, alpha, beta, noise, strip_bound, strip_code, a
                 f"fma.rn.f32 x{i}, $4, ${5 + i}, s{i};\n\t"
             )
     body += _round_and_strip("$9", "$10", apply_strip)
-    return _asm_u32(
+    return asm_u32(
         "{\n\t" + regs + body + "}",
         "=r,r,r,f,f,f,f,f,f,r,r",
         cutlass.Uint32(biased),
@@ -333,7 +332,7 @@ def _quantize_zero_word(beta, noise, strip_bound, strip_code, apply_strip, packe
     else:
         body = "".join(f"mul.rn.f32 x{i}, $1, ${2 + i};\n\t" for i in range(4))
     body += _round_and_strip("$6", "$7", apply_strip)
-    return _asm_u32(
+    return asm_u32(
         "{\n\t" + regs + body + "}",
         "=r,f,f,f,f,f,r,r",
         cutlass.Float32(beta),
@@ -347,14 +346,14 @@ def _strip_words(strip):
     """``_strip_state``'s per-row bound and code bytes, each replicated over
     a code word's four byte lanes."""
     strip = cutlass.Uint32(strip)
-    bound = _asm_u32("prmt.b32 $0, $1, $1, 0x0000;", "=r,r", strip)
-    code = _asm_u32("prmt.b32 $0, $1, $1, 0x2222;", "=r,r", strip)
+    bound = asm_u32("prmt.b32 $0, $1, $1, 0x0000;", "=r,r", strip)
+    code = asm_u32("prmt.b32 $0, $1, $1, 0x2222;", "=r,r", strip)
     return bound, code
 
 
 def _l2_grid_round_f32(x):
     """Round non-negative fp32 through BF16 to the nearest 4-bit grid step."""
-    return _asm_f32(
+    return asm_f32(
         "{\n\t"
         ".reg .b16 h;\n\t"
         ".reg .b32 t;\n\t"
@@ -397,7 +396,7 @@ def _scale_chain(ssq, amax, kf, delta_r, delta_over_std):
 
 def _select_u32(pred, a, b):
     """``a`` when the u32 ``pred`` is nonzero, else ``b``."""
-    return _asm_u32(
+    return asm_u32(
         "{\n\t.reg .pred p;\n\tsetp.ne.u32 p, $3, 0;\n\tselp.b32 $0, $1, $2, p;\n\t}",
         "=r,r,r,r",
         cutlass.Uint32(a),
@@ -420,7 +419,7 @@ def _line_scale(ssq):
     ``R * 128**2``.
     """
     v = cutlass.Float32(ssq * _LINE_SQRT_SQ)
-    root = _asm_f32(
+    root = asm_f32(
         "{\n\t.reg .f32 s, up, nv, d;\n\t.reg .pred p;\n\t"
         "sqrt.approx.ftz.f32 s, $1;\n\t"
         "cvt.rmi.f32.f32 s, s;\n\t"
@@ -446,14 +445,14 @@ def _splat_bf16x2(s):
     A ``mov`` of the half rather than a ``prmt``: ptxas folds it into the
     consuming packed multiply as an ``.H0_H0`` operand select, so the splat
     costs no instruction; a ``prmt`` splat is always issued."""
-    return _asm_u32("mov.b32 $0, {$1, $1};", "=r,h", cutlass.Uint16(s))
+    return asm_u32("mov.b32 $0, {$1, $1};", "=r,h", cutlass.Uint16(s))
 
 
 def _noise_ssq_dp4a(word, acc):
     """``acc + sum(((b & 0x7F) + 1)**2)`` over the four bytes of ``word``:
     every ``(b & 0x7F) + 1`` is at most 0x80, so the byte-wise add carries
     into no neighbour."""
-    return _asm_u32(
+    return asm_u32(
         "{\n\t.reg .b32 m;\n\t"
         "and.b32 m, $1, 0x7F7F7F7F;\n\t"
         "add.u32 m, m, 0x01010101;\n\t"
@@ -476,7 +475,7 @@ def _noise_pair_bf16x2(word, scale2, byte_selector):
     line's scale, already bf16) times a magnitude of at most 8 bits is exact
     before its one RTNE, the same rounding as the fp32 product's ``rndb``.
     """
-    return _asm_u32(
+    return asm_u32(
         "{\n\t.reg .b32 u, mg, v, k;\n\t"
         f"prmt.b32 u, $1, 0, 0x{byte_selector:04X};\n\t"
         "lop3.b32 mg, u, 0x007F007F, 0x43004300, 0xEA;\n\t"
@@ -487,24 +486,6 @@ def _noise_pair_bf16x2(word, scale2, byte_selector):
         "=r,r,r",
         cutlass.Uint32(word),
         cutlass.Uint32(scale2),
-    )
-
-
-def _bf16x2_lo_f32(pair):
-    """The low bf16 lane of ``pair`` widened to fp32."""
-    return _asm_f32(
-        "{\n\t.reg .b32 t;\n\tshl.b32 t, $1, 16;\n\tmov.b32 $0, t;\n\t}",
-        "=f,r",
-        cutlass.Uint32(pair),
-    )
-
-
-def _bf16x2_hi_f32(pair):
-    """The high bf16 lane of ``pair`` widened to fp32."""
-    return _asm_f32(
-        "{\n\t.reg .b32 t;\n\tand.b32 t, $1, 0xFFFF0000;\n\tmov.b32 $0, t;\n\t}",
-        "=f,r",
-        cutlass.Uint32(pair),
     )
 
 
@@ -546,5 +527,5 @@ def _generate_noise_line(key, index_u32, msg_base, output, parts=1, part=0):
     for j, word in enumerate(words):
         for half, selector in enumerate((0x1100, 0x3322)):
             pair = _noise_pair_bf16x2(word, scale2, selector)
-            output[4 * j + 2 * half] = _bf16x2_lo_f32(pair)
-            output[4 * j + 2 * half + 1] = _bf16x2_hi_f32(pair)
+            output[4 * j + 2 * half] = bf16x2_lo_f32(pair)
+            output[4 * j + 2 * half + 1] = bf16x2_hi_f32(pair)

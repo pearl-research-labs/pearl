@@ -5,7 +5,7 @@ or e4m3x2 codes out."""
 from cutlass import Float32, Uint32
 
 from .._utils._ptx import GROUP_AMAX as _GROUP_AMAX
-from .._utils._stats_ops import _asm_f32, _asm_u32
+from .._utils._ptx import asm_f32, asm_u32
 
 # Two (gate, up) fp32 pairs -> one bf16x2 word of silu(gate) * up in vLLM's
 # rounding order: the GEMM output rounded to bf16, silu(x) = x / (1 + exp(-x))
@@ -58,18 +58,18 @@ _BF16X2_SCALED_E4M3X2 = (
 
 def swiglu_bf16x2(gate0: Float32, up0: Float32, gate1: Float32, up1: Float32) -> Uint32:
     """``silu(gate) * up`` of two (gate, up) pairs as one bf16x2 word (lane 0 low)."""
-    return _asm_u32(_SWIGLU_PAIR, "=r,f,f,f,f", gate0, up0, gate1, up1)
+    return asm_u32(_SWIGLU_PAIR, "=r,f,f,f,f", gate0, up0, gate1, up1)
 
 
 def scaled_e4m3x2(word: Uint32, inv_scale: Float32) -> Uint32:
     """Two bf16 lanes times ``inv_scale`` as satfinite e4m3 codes (low byte first)."""
-    return _asm_u32(_BF16X2_SCALED_E4M3X2, "=r,r,f", word, inv_scale)
+    return asm_u32(_BF16X2_SCALED_E4M3X2, "=r,r,f", word, inv_scale)
 
 
 def group_amax(w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32) -> Float32:
     """``max |x|`` over the eight bf16 lanes of four words (pre_quant's group amax)."""
-    return _asm_f32(_GROUP_AMAX, "=f,r,r,r,r", w0, w1, w2, w3)
+    return asm_f32(_GROUP_AMAX, "=f,r,r,r,r", w0, w1, w2, w3)
 
 
 def max_f32(a: Float32, b: Float32) -> Float32:
-    return _asm_f32("max.f32 $0, $1, $2;", "=f,f,f", a, b)
+    return asm_f32("max.f32 $0, $1, $2;", "=f,f,f", a, b)

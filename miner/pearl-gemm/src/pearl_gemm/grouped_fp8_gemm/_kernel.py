@@ -59,8 +59,7 @@ from cutlass._mlir.dialects import nvvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from .._utils._ptx import asm_n
-from .._utils._stats_ops import _asm_u32
+from .._utils._ptx import asm_n, asm_u32
 from ..mixed_gemm._kernel import _fold_register_groups, _thread_fold_cells, _word_of
 from ..mixed_gemm._lottery import (
     _FOLD_MUL,
@@ -242,7 +241,7 @@ def _red_release_add1(addr: Int64):
 
 def _fold_word_shf(folded, word):
     """``_fold_word`` as one ``mad.lo`` and one ``shf.l.wrap`` (``rotr 19 == rotl 13``)."""
-    return _asm_u32(
+    return asm_u32(
         "{\n\t.reg .b32 t;\n\t"
         f"mad.lo.u32 t, $1, {_FOLD_MUL:#x}, $2;\n\t"
         "shf.l.wrap.b32 $0, t, t, 13;\n\t}",
@@ -254,7 +253,7 @@ def _fold_word_shf(folded, word):
 
 def _rotl13(word):
     """A word's first fold step (``folded == 0``): ``rotl(word, 13)``."""
-    return _asm_u32("shf.l.wrap.b32 $0, $1, $1, 13;", "=r,r", Uint32(word))
+    return asm_u32("shf.l.wrap.b32 $0, $1, $1, 13;", "=r,r", Uint32(word))
 
 
 class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
@@ -5279,7 +5278,7 @@ class GroupedGemmSm100(GroupScheduleMixin, _HitPublishMixin):
                 for p in cutlass.range_constexpr(4):
                     c0 = j * 8 + p * 2
                     packed.append(
-                        _asm_u32(
+                        asm_u32(
                             "cvt.rn.bf16x2.f32 $0, $1, $2;",
                             "=r,f,f",
                             Float32(tTR_rAcc[c0 + 1]),

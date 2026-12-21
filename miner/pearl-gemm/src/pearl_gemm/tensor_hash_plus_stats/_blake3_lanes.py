@@ -9,7 +9,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Uint32
 
-from .._utils._stats_ops import _asm_u32
+from .._utils._ptx import asm_u32
 from ._blake3 import IV0, IV1, IV2, IV3, MSG_BLOCK_SIZE_U32, _blake3_permute, _rotr32
 
 QUAD_LANES = 4
@@ -21,17 +21,17 @@ _PRMT_ROTR_CTL = {16: 4146, 8: 801}
 
 def _prmt_rotr32(x, n):
     """An independent byte rotation keeps rotate-plus-add eligible for LEA.HI."""
-    return _asm_u32(f"prmt.b32 $0, $1, $1, {_PRMT_ROTR_CTL[n]:#06x};", "=r,r", Uint32(x))
+    return asm_u32(f"prmt.b32 $0, $1, $1, {_PRMT_ROTR_CTL[n]:#06x};", "=r,r", Uint32(x))
 
 
 def _reg_rotr32(x, amount):
     """A register shift amount prevents folding with the immediate rotation."""
-    return _asm_u32("shf.r.wrap.b32 $0, $1, $1, $2;", "=r,r,r", Uint32(x), Uint32(amount))
+    return asm_u32("shf.r.wrap.b32 $0, $1, $1, $2;", "=r,r,r", Uint32(x), Uint32(amount))
 
 
 def _opaque_amount(n: int):
     """min(blockDim.z, 1) is one for every legal launch, opaque to ptxas."""
-    return _asm_u32(
+    return asm_u32(
         f"{{\n\t.reg .b32 t;\n\tmov.u32 t, %ntid.z;\n\tmin.u32 t, t, 1;\n\tadd.u32 $0, t, {n - 1};\n\t}}",
         "=r",
     )

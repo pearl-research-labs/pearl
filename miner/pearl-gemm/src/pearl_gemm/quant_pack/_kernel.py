@@ -8,26 +8,30 @@ non-negative float orders as its bits).
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Int32, Int64, Uint32
 from cutlass.cutlass_dsl import dsl_user_op
 
 from .._utils._ptx import (
-    RCP_SPLIT,
+    abs_max_bf16x2,
+    asm_f32,
     asm_n,
+    asm_u32,
     ld_global_u32,
     ld_global_v4,
+    ld_shared_u32,
     per_token_scale,
     quant4,
+    rcp_split,
     st_global_u32,
     st_global_v4,
     st_shared_u32,
     warp_amax_bits,
 )
-from .._utils._stats_ops import _asm_f32, _asm_u32, abs_max_bf16x2
 
 
 @dsl_user_op
 def _ld_global_i64_to_u32(addr: Int64, loc=None) -> Uint32:
+    """The low word of an int64 in global memory."""
     return asm_n(
         "{\n\t.reg .s64 t;\n\tld.global.s64 t, [$1];\n\tcvt.u32.s64 $0, t;\n\t}",
         "=r,l",
@@ -37,11 +41,6 @@ def _ld_global_i64_to_u32(addr: Int64, loc=None) -> Uint32:
         side_effects=True,
         loc=loc,
     )[0]
-
-
-@dsl_user_op
-def _ld_shared_u32(addr: Int32, loc=None) -> Uint32:
-    return asm_n("ld.shared.b32 $0, [$1];", "=r,r", 1, Uint32, addr, side_effects=True, loc=loc)[0]
 
 
 @cute.kernel
@@ -101,14 +100,14 @@ def _quant_pack_cute_kernel(  # noqa: C901 (one pass: quant, pack, tail words)
     cute.arch.sync_threads()
 
     # Cross-warp u32 max (order-isomorphic to IEEE fmax on non-negative floats).
-    best = _ld_shared_u32(amax_base)
+    best = ld_shared_u32(amax_base)
     for w in cutlass.range_constexpr(1, num_warps):
-        best = _asm_u32("max.u32 $0, $1, $2;", "=r,r,r", best, _ld_shared_u32(amax_base + w * 4))
-    amax = _asm_f32("mov.b32 $0, $1;", "=f,r", best)
+        best = asm_u32("max.u32 $0, $1, $2;", "=r,r,r", best, ld_shared_u32(amax_base + w * 4))
+    amax = asm_f32("mov.b32 $0, $1;", "=f,r", best)
     scale = per_token_scale(amax)
 
     # 8+16 = 24-bit exact-split quant of all 16 elements -> 1 coalesced STG.128.
-    r_hi, r_lo = asm_n(RCP_SPLIT, "=f,=f,f", 2, Float32, scale)
+    r_hi, r_lo = rcp_split(scale)
     c0 = quant4(a[0], a[1], r_hi, r_lo)
     c1 = quant4(a[2], a[3], r_hi, r_lo)
     c2 = quant4(b[0], b[1], r_hi, r_lo)
@@ -119,7 +118,7 @@ def _quant_pack_cute_kernel(  # noqa: C901 (one pass: quant, pack, tail words)
 
     if warp == 0:
         if lane == 0:
-            tail_val = _asm_u32("mov.b32 $0, $1;", "=r,f", scale)
+            tail_val = asm_u32("mov.b32 $0, $1;", "=r,f", scale)
         if lane < pad:
             st_global_u32(out_row + Int64((code_words + lane) * 4), tail_val)
 

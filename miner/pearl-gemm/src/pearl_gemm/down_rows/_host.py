@@ -58,12 +58,11 @@ class DownRowsFoldWeight(NamedTuple):
 
 
 @single_flight_compile
-def _compile_variant(capability, inter, interleave, blocked):
+def _compile_variant(capability, interleave, blocked):
     del capability  # keys the cache per device architecture
     z = Int64(0)
     return cute.compile(
         _down_rows_launch,
-        z,
         z,
         z,
         z,
@@ -84,7 +83,6 @@ def _compile_variant(capability, inter, interleave, blocked):
         z,
         z,
         make_fake_stream(),
-        inter=inter,
         interleave=interleave,
         blocked=blocked,
         options="--enable-tvm-ffi",
@@ -112,8 +110,8 @@ def _require_rows(name, tensor, dtype, rows, cols, device, alignment):
         raise ValueError(f"down rows: {name} must have {cols} columns")
 
 
-def _validate_width(x, interleave: int) -> int:
-    """``I``: x is ``(rows, 2 I)`` at a supported ``(I, R)``, and ``interleave``
+def _validate_width(x, interleave: int) -> None:
+    """x is ``(rows, 2 I)`` at a supported ``(I, R)``, and ``interleave``
     blocks hold whole 16-byte gate and up loads (8 columns)."""
     if x.ndim != 2 or x.shape[1] % 2:
         raise ValueError(f"down rows: x must be (rows, 2 I), got {tuple(x.shape)}")
@@ -125,7 +123,6 @@ def _validate_width(x, interleave: int) -> int:
             f"down rows: interleave must be 0 or a multiple of 8 dividing I = {inter}, "
             f"got {interleave}"
         )
-    return inter
 
 
 def _row_groups(x, blocks, device) -> int:
@@ -169,8 +166,6 @@ def _early_words(early: DownRowsEarly, device) -> tuple:
     stored = _word("early.stored", early.stored, device, groups)
     store_rows = _word("early.store_rows", early.store_rows, device, groups)
     tables = _word("early.tables", early.tables, device)
-    if early.done is None:
-        raise ValueError("down rows: early mode needs a done word")
     done = _word("early.done", early.done, device)
     return tables, groups, stored, store_rows, done
 
@@ -237,12 +232,10 @@ def down_rows(
     """
     if not pdl:
         raise ValueError("down rows: only the programmatic dependent launch is built")
-    early = DownRowsEarly(*early)
-    fold_weight = DownRowsFoldWeight(*fold_weight)
     device = x.device
-    inter = _validate_width(x, interleave)
+    _validate_width(x, interleave)
     _validate_operands(x, routed, row_index, out, device)
-    a_prime, alpha = out
+    a_prime = out[0]
     tables, groups, stored, store_rows, done = _early_words(early, device)
     row_groups = _row_groups(x, blocks, device)
     if groups < row_groups:
@@ -259,7 +252,7 @@ def down_rows(
         raise ValueError("down rows: early mode needs at least one slot")
     require_arch("down_rows", device, Arch.SM100)
     compiled = _compile_variant(
-        torch.cuda.get_device_capability(device), inter, interleave, blocks is not None
+        torch.cuda.get_device_capability(device), interleave, blocks is not None
     )
     grid = min(EARLY_GRID, torch.cuda.get_device_properties(device).multi_processor_count, slots)
     compiled(
@@ -268,7 +261,6 @@ def down_rows(
         Int64(row_index.data_ptr()),
         Int64((routed if blocks is None else blocks).data_ptr()),
         Int64(a_prime.data_ptr()),
-        Int64(alpha.data_ptr()),
         Int32(slots),
         Int32(grid),
         Int64(tables),
