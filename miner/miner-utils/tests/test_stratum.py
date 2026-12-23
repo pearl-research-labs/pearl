@@ -147,6 +147,15 @@ class TestAsyncJSONRPCClient:
         client.handle_response({"id": 2, "result": "authorized"})
         assert await next_task == "authorized"
 
+    @pytest.mark.asyncio
+    async def test_call_times_out_when_the_peer_stops_reading(self):
+        writer = FakeStreamWriter()
+        writer.drain = asyncio.Event().wait
+        client = AsyncJSONRPCClient(writer, request_timeout_seconds=0.01)
+
+        with pytest.raises(TimeoutError, match="mining.submit timed out"):
+            await asyncio.wait_for(client.call("mining.submit", []), 5)
+
     def test_is_response_message_ignores_notifications(self):
         assert AsyncJSONRPCClient.is_response_message({"id": 1, "result": True})
         assert not AsyncJSONRPCClient.is_response_message({"method": "mining.notify", "params": []})

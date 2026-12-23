@@ -211,20 +211,15 @@ class AsyncJSONRPCClient:
         self._pending_requests[request_id] = future
 
         try:
-            self._writer.write(payload.encode())
-            await self._writer.drain()
-        except Exception:
-            self._pending_requests.pop(request_id, None)
-            raise
-
-        try:
-            return await asyncio.wait_for(future, timeout=self._request_timeout_seconds)
+            # Covers the write too: a peer that stops reading blocks drain() forever.
+            async with asyncio.timeout(self._request_timeout_seconds):
+                self._writer.write(payload.encode())
+                await self._writer.drain()
+                return await future
         except TimeoutError:
-            self._pending_requests.pop(request_id, None)
             raise TimeoutError(f"JSON-RPC call {method} timed out") from None
-        except asyncio.CancelledError:
+        finally:
             self._pending_requests.pop(request_id, None)
-            raise
 
     def handle_response(self, message: dict[str, Any]) -> None:
         """Resolve a pending request from a JSON-RPC response message."""
@@ -320,8 +315,9 @@ class AsyncStratumConnection:
 
     def disconnect(self) -> None:
         """Drop the current connection; the connection loop reconnects."""
-        if self._writer is not None and not self._writer.is_closing():
-            self._writer.close()
+        if self._writer is not None:
+            # Not close(): that waits to flush, which a stalled peer never allows.
+            self._writer.transport.abort()
 
     async def _connection_loop(self) -> None:
         backoff = self._reconnect_delay_seconds
