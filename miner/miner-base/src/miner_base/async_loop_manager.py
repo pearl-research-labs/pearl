@@ -329,8 +329,16 @@ class AsyncLoopManager:
         with self._hash_counter_lock:
             return self._inner_hash_counter
 
-    def _report_credited_hashes(self, client: MiningClient) -> None:
-        """Send the gateway the hashes credited since the last successful report."""
+    def _report_credited_hashes(self) -> None:
+        """Send the gateway the hashes credited since the last successful report.
+
+        Called from the poll thread, which owns ``self._client``; skipped while
+        disconnected, and the amount is sent once the poll reconnects.
+        """
+        with self._lifecycle_cond:
+            client = self._client
+        if client is None:
+            return
         with self._hash_counter_lock:
             credited = self._inner_hash_counter
             amount = credited - self._reported_hashes
@@ -679,7 +687,6 @@ class AsyncLoopManager:
                 self._publish_mining_job(None)
         else:
             self._publish_mining_job(new_job)
-            self._report_credited_hashes(client)
         return True
 
     def _teardown_after_poll_crash(self) -> None:
@@ -705,6 +712,7 @@ class AsyncLoopManager:
             while not stop_event.is_set():
                 if not self._poll_once(stop_event):
                     return
+                self._report_credited_hashes()
                 stop_event.wait(_POLL_INTERVAL_SECONDS)
         except Exception:
             _LOGGER.exception("Async loop manager thread crashed")
