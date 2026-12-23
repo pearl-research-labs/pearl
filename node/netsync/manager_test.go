@@ -53,6 +53,7 @@ func newTestSyncManager(t *testing.T, params *chaincfg.Params) *SyncManager {
 	chain, err := blockchain.New(&blockchain.Config{
 		DB:          db,
 		ChainParams: &paramsCopy,
+		Checkpoints: paramsCopy.Checkpoints,
 		TimeSource:  blockchain.NewMedianTime(),
 		SigCache:    txscript.NewSigCache(0),
 		HashCache:   txscript.NewHashCache(0),
@@ -164,38 +165,64 @@ func expectNone[T any](t *testing.T, ch <-chan T, what string) {
 	}
 }
 
-// TestInvGateWithoutSyncPeer pins block-inv handling while not current and no sync peer is set: low-quality peers
-// are probed, high-quality peers are served directly, and once a sync peer exists other peers are ignored.
+// TestBlockInvGate pins how block announcements are handled past the last checkpoint. While catching up with a sync
+// peer, only the sync peer's are acted on. With no sync peer, or once current, low-quality peers are probed with a
+// cert-less getheaders and high-quality peers are served directly.
 //
 // Not parallel: blockchain.New mutates deployment starters shared by every copy of the same params.
-func TestInvGateWithoutSyncPeer(t *testing.T) {
+func TestBlockInvGate(t *testing.T) {
 	tests := []struct {
 		name           string
+		current        bool
 		inbound        bool
 		witnessInv     bool
 		withSyncPeer   bool
+		isSyncPeer     bool
 		wantGetHeaders bool
 		wantGetData    bool
 	}{
-		{name: "low-quality peer is probed", inbound: true, wantGetHeaders: true},
-		{name: "low-quality peer is probed for witness invs", inbound: true, witnessInv: true, wantGetHeaders: true},
-		{name: "high-quality peer is served directly", wantGetData: true},
-		{name: "non-sync peer is dropped once a sync peer exists", inbound: true, withSyncPeer: true},
+		{name: "catching up without sync peer: low-quality peer is probed", inbound: true, wantGetHeaders: true},
+		{
+			name:    "catching up without sync peer: low-quality peer is probed for witness invs",
+			inbound: true, witnessInv: true, wantGetHeaders: true,
+		},
+		{name: "catching up without sync peer: high-quality peer is served directly", wantGetData: true},
+		{name: "catching up: non-sync peer is ignored once a sync peer exists", inbound: true, withSyncPeer: true},
+		{name: "catching up: sync peer is served directly", isSyncPeer: true, wantGetData: true},
+		{name: "current: low-quality peer is probed", current: true, inbound: true, wantGetHeaders: true},
+		{
+			name:    "current: low-quality peer is probed for witness invs",
+			current: true, inbound: true, witnessInv: true, wantGetHeaders: true,
+		},
+		{name: "current: high-quality peer is served directly", current: true, wantGetData: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sm := newTestSyncManager(t, &chaincfg.RegressionNetParams)
-			require.False(t, sm.current(), "a genesis-only chain must not be current")
+			params := chaincfg.RegressionNetParams
+			if tt.current {
+				genesis := params.GenesisBlock.Copy()
+				genesis.BlockHeader().Timestamp = time.Now().UTC().Truncate(time.Second)
+				genesisHash := genesis.BlockHash()
+				params.GenesisBlock = genesis
+				params.GenesisHash = &genesisHash
+			}
+			sm := newTestSyncManager(t, &params)
+			require.Equal(t, tt.current, sm.current())
 
 			p, inbox := connectedTestPeer(t, sm.chainParams, tt.inbound)
 			sm.handleNewPeerMsg(p)
 			require.Nil(t, sm.syncPeer, "a peer at our height must not be picked as sync peer")
 
+			var syncPeer *peer.Peer
 			if tt.withSyncPeer {
-				syncPeer, _ := connectedTestPeer(t, sm.chainParams, false)
+				syncPeer, _ = connectedTestPeer(t, sm.chainParams, false)
 				sm.handleNewPeerMsg(syncPeer)
 				sm.syncPeer = syncPeer
+			}
+			if tt.isSyncPeer {
+				syncPeer = p
+				sm.syncPeer = p
 			}
 
 			announced := chainhash.Hash{0x01}
@@ -206,6 +233,8 @@ func TestInvGateWithoutSyncPeer(t *testing.T) {
 			inv := wire.NewMsgInv()
 			require.NoError(t, inv.AddInvVect(wire.NewInvVect(invType, &announced)))
 			sm.handleInvMsg(&invMsg{inv: inv, peer: p})
+
+			assert.Equal(t, syncPeer, sm.syncPeer, "the sync peer must not change")
 
 			if tt.wantGetHeaders {
 				select {
@@ -329,8 +358,12 @@ type testPeer struct {
 // sync that resets the global request map and hide whether a timeout released a request.
 func newTestNode(t *testing.T) *testNode {
 	t.Helper()
+	return newCurrentTestNode(t, chaincfg.SimNetParams)
+}
 
-	params := chaincfg.SimNetParams
+func newCurrentTestNode(t *testing.T, params chaincfg.Params) *testNode {
+	t.Helper()
+
 	genesis := params.GenesisBlock.Copy()
 	genesis.BlockHeader().Timestamp = time.Now().UTC().Truncate(time.Second)
 	genesisHash := genesis.BlockHash()
@@ -441,11 +474,16 @@ func (p *testPeer) deliver(b *btcutil.Block) {
 
 func (p *testPeer) deliverDuplicate(b *btcutil.Block) {
 	p.node.t.Helper()
+	p.deliverRejected(b, blockchain.ErrDuplicateBlock)
+}
+
+func (p *testPeer) deliverRejected(b *btcutil.Block, code blockchain.ErrorCode) {
+	p.node.t.Helper()
 
 	err := p.node.sm.handleBlockMsg(&blockMsg{block: b, peer: p.peer})
 	var ruleErr blockchain.RuleError
 	require.ErrorAs(p.node.t, err, &ruleErr)
-	require.Equal(p.node.t, blockchain.ErrDuplicateBlock, ruleErr.ErrorCode)
+	require.Equal(p.node.t, code, ruleErr.ErrorCode)
 }
 
 func (p *testPeer) notFound(invs ...*wire.InvVect) {
@@ -795,7 +833,8 @@ func TestMissingAncestorIsRequestedOnlyAtTip(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			node := tt.newNode(t)
 			sender := node.outboundPeer()
-			if tt.syncPeerAhead {
+			// While catching up, only the sync peer's announcements are acted on.
+			if tt.syncPeerAhead || !node.sm.current() {
 				sender.peer.UpdateLastBlockHeight(10)
 				node.sm.syncPeer = sender.peer
 				require.False(t, node.sm.current())
@@ -859,6 +898,10 @@ func TestReleasedBlockIsRequestedOnlyFromOutboundAnnouncers(t *testing.T) {
 					node := newNode(t)
 					holder := node.outboundPeer()
 					candidate := node.connect(tt.inbound)
+					// While catching up, only the sync peer's announcements are acted on.
+					if tt.catchingUp {
+						node.sm.syncPeer = holder.peer
+					}
 					b := node.block(nil, 0)
 					if !tt.announced {
 						other := node.block(nil, 1)
@@ -886,6 +929,135 @@ func TestReleasedBlockIsRequestedOnlyFromOutboundAnnouncers(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestStaleNodeFetchesBlockFromInboundAnnouncer pins that a node past the last checkpoint with a tip over a day old
+// takes a new block from an inbound peer. When the whole network is that stale, the outbound peer has nothing new, so
+// it is never picked as sync peer and waiting for one would lose the block.
+func TestStaleNodeFetchesBlockFromInboundAnnouncer(t *testing.T) {
+	node := newCatchingUpTestNode(t)
+	node.outboundPeer()
+	miner := node.inboundPeer()
+	require.Nil(t, node.sm.syncPeer, "a peer at our height must not be picked as sync peer")
+
+	b := node.block(nil, 0)
+	miner.announce(b)
+	miner.expectProbed()
+	miner.sendHeaders(b)
+	miner.expectAskedFor(b)
+	miner.deliver(b)
+	assert.Equal(t, *b.Hash(), node.tip())
+}
+
+// TestZeroHashIsNotRequestedFromSilentPeers pins that a peer which announced nothing is not taken for an announcer of
+// the zero hash. Its honest notfound would be penalized and pass the request on to the next such peer.
+func TestZeroHashIsNotRequestedFromSilentPeers(t *testing.T) {
+	node := newTestNode(t)
+	holder := node.outboundPeer()
+	silent := node.outboundPeer()
+
+	zero := wire.NewInvVect(wire.InvTypeWitnessBlock, &chainhash.Hash{})
+	inv := wire.NewMsgInv()
+	require.NoError(t, inv.AddInvVect(zero))
+	node.sm.handleInvMsg(&invMsg{inv: inv, peer: holder.peer})
+	select {
+	case <-holder.inbox.getData:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected a getdata for the announced hash")
+	}
+
+	holder.notFound(zero)
+	silent.expectNotAsked("getdata for a hash the peer never announced")
+}
+
+// TestRejectedBlockIsNotRequestedWithoutLimit pins that two outbound announcers of a block the node keeps rejecting
+// cannot have it fetched from each other in turn without end.
+func TestRejectedBlockIsNotRequestedWithoutLimit(t *testing.T) {
+	node := newTestNode(t)
+	first, second := node.outboundPeer(), node.outboundPeer()
+
+	addr, err := btcutil.NewAddressTaproot(bytes.Repeat([]byte{0}, 32), node.sm.chainParams)
+	require.NoError(t, err)
+	// A block ahead of our clock is rejected without punishing its sender.
+	tooNew := time.Now().Add(3 * time.Hour).Truncate(time.Second)
+	b, err := rpctest.CreateBlock(nil, nil, rpctest.BlockVersion, tooNew, addr, nil, node.sm.chainParams)
+	require.NoError(t, err)
+
+	first.announce(b)
+	second.announce(b)
+
+	// Each peer gets lowQualityStrikeLimit rejected blocks before its fetches come out of the shared budget.
+	limit := 2*lowQualityStrikeLimit + lowQualityFetchBurst
+	requests := 0
+	for requests < 100 {
+		sender := first
+		if second.owes(b) {
+			sender = second
+		}
+		if !sender.owes(b) {
+			break
+		}
+		requests++
+
+		sender.deliverRejected(b, blockchain.ErrTimeTooNew)
+	}
+	require.LessOrEqual(t, requests, limit, "the same rejected block was requested again and again")
+}
+
+// TestCorruptProofCopyDoesNotCancelBlockRequest pins that a peer holding the request for a block cannot cancel it by
+// answering with a copy whose proof bytes are corrupted. The proof is outside the block hash, so the copy carries the
+// requested hash; once it fails verification the block must be asked for from an outbound peer that announced it.
+func TestCorruptProofCopyDoesNotCancelBlockRequest(t *testing.T) {
+	node := newCurrentTestNode(t, chaincfg.RegressionNetParams)
+	attacker := node.inboundPeer()
+	honest := node.outboundPeer()
+	b := node.block(nil, 0)
+
+	attacker.announce(b)
+	attacker.expectProbed()
+	attacker.sendHeaders(b)
+	attacker.expectAskedFor(b)
+	honest.announce(b)
+	honest.expectNotAsked("getdata while another peer holds the block")
+
+	attacker.deliverCorruptProof(b)
+
+	// The server bans the sender of a block that fails proof verification.
+	attacker.leave()
+	honest.expectAskedFor(b)
+	honest.deliver(b)
+	assert.Equal(t, *b.Hash(), node.tip())
+}
+
+// deliverCorruptProof sends a copy of b with one proof byte flipped, which keeps b's hash but fails verification.
+func (p *testPeer) deliverCorruptProof(b *btcutil.Block) {
+	p.node.t.Helper()
+
+	corrupt := corruptProofCopy(p.node.t, b)
+	require.Equal(p.node.t, *b.Hash(), *corrupt.Hash(), "the proof bytes must not change the block hash")
+	err := p.node.sm.handleBlockMsg(&blockMsg{block: corrupt, peer: p.peer})
+	var ruleErr blockchain.RuleError
+	require.ErrorAs(p.node.t, err, &ruleErr)
+	require.Equal(p.node.t, blockchain.ErrHighHash, ruleErr.ErrorCode, "the corrupt copy must fail proof verification")
+}
+
+// corruptProofCopy re-encodes b as a peer would send it, with one proof byte flipped.
+func corruptProofCopy(t *testing.T, b *btcutil.Block) *btcutil.Block {
+	t.Helper()
+
+	var buf bytes.Buffer
+	require.NoError(t, b.MsgBlock().Serialize(&buf))
+	var msg wire.MsgBlock
+	require.NoError(t, msg.Deserialize(bytes.NewReader(buf.Bytes())))
+	proof := msg.BlockCertificate().ProofBytes()
+	require.NotEmpty(t, proof)
+	proof[len(proof)/2] ^= 0x01
+
+	buf.Reset()
+	require.NoError(t, msg.Serialize(&buf))
+	corrupt, err := btcutil.NewBlockFromBytes(buf.Bytes())
+	require.NoError(t, err)
+	return corrupt
 }
 
 // TestOwedBlockIsNotRequestedAgain pins that a peer is not asked again for a block it still owes, even after another
@@ -969,4 +1141,182 @@ func TestLowQualityFetchesShareOneBudget(t *testing.T) {
 	honest.expectAskedFor(b)
 	honest.deliver(b)
 	assert.Equal(t, *b.Hash(), node.tip())
+}
+
+// newCheckpointedV1Chain builds an honest chain of V1 blocks under mainnet's certificate schedule (V1 below the
+// MoE fork) and returns params with a checkpoint at its tip. The params keep SimNet's magic, so proofs are not
+// verified: any V1 certificate passes, as a forged one does on mainnet.
+func newCheckpointedV1Chain(t *testing.T, length int) (chaincfg.Params, []*btcutil.Block) {
+	t.Helper()
+
+	params := chaincfg.SimNetParams
+	params.MoEForkHeight = chaincfg.MainNetParams.MoEForkHeight
+	params.SaltedSeedForkHeight = chaincfg.MainNetParams.SaltedSeedForkHeight
+	params.Fp8ForkHeight = chaincfg.MainNetParams.Fp8ForkHeight
+	require.Equal(t, wire.CertificateVersionV1, params.RequiredCertVersion(int32(length)))
+
+	addr, err := btcutil.NewAddressTaproot(bytes.Repeat([]byte{0x01}, 32), &params)
+	require.NoError(t, err)
+	blocks := make([]*btcutil.Block, 0, length)
+	var parent *btcutil.Block
+	for i := 0; i < length; i++ {
+		parent = createV1Block(t, parent, addr, &params)
+		blocks = append(blocks, parent)
+	}
+	params.Checkpoints = []chaincfg.Checkpoint{{Height: int32(length), Hash: blocks[length-1].Hash()}}
+
+	return params, blocks
+}
+
+// createV1Block builds a block on parent carrying an unverified V1 certificate. The test miner only produces V4, so the
+// block is mined with FP8 forced on and then recertified; SimNet's magic means the V1 proof is never checked.
+func createV1Block(t *testing.T, parent *btcutil.Block, addr btcutil.Address, params *chaincfg.Params) *btcutil.Block {
+	t.Helper()
+
+	gen := *params
+	gen.Fp8ForkHeight = 1
+	b, err := rpctest.CreateBlock(parent, nil, rpctest.BlockVersion, time.Time{}, addr, nil, &gen)
+	require.NoError(t, err)
+
+	msg := b.MsgBlock()
+	cert := &wire.CertificateV1{ProofData: []byte{0x00}}
+	msg.MsgHeader.BlockHeader.ProofCommitment = cert.ProofCommitment()
+	cert.Hash = msg.BlockHash()
+	msg.MsgHeader.MsgCertificate = wire.MsgCertificate{Certificate: cert}
+
+	v1 := btcutil.NewBlock(msg)
+	v1.SetHeight(b.Height())
+	return v1
+}
+
+// TestNodeBelowCheckpointIgnoresAnnouncedBlocks pins that a node below the last checkpoint does not fetch a block on
+// a peer's word: unsolicited headers and announcements are ignored, and the announcer as sync peer only gets a
+// headers-first sync toward the next checkpoint. Otherwise a forged V1 block at height 1 can become the tip; once
+// the header state resets onto it, every honest sync peer's headers fail to connect and the node stalls for good.
+func TestNodeBelowCheckpointIgnoresAnnouncedBlocks(t *testing.T) {
+	for _, inbound := range []bool{false, true} {
+		name := "outbound"
+		if inbound {
+			name = "inbound"
+		}
+		t.Run(name, func(t *testing.T) {
+			params, _ := newCheckpointedV1Chain(t, 10)
+			addr, err := btcutil.NewAddressTaproot(bytes.Repeat([]byte{0x02}, 32), &params)
+			require.NoError(t, err)
+			forged := createV1Block(t, nil, addr, &params)
+
+			n := &testNode{t: t, sm: newTestSyncManager(t, &params)}
+			attacker := n.connect(inbound)
+			require.Nil(t, n.sm.syncPeer, "the attacker reports no new blocks, so the node shouldn't set a sync peer yet")
+
+			// try toprovide unsolicited block by sending header or inv messge.
+			attacker.sendHeaders(forged)
+			attacker.expectNotAsked("getdata for unsolicited headers outside the sync")
+
+			attacker.announce(forged) // send inv
+			attacker.expectNotAsked("getdata for a block announced outside the sync")
+			expectNone(t, attacker.inbox.getHeaders, "getheaders probe below the checkpoint")
+
+			// trigger stall so n picks a syncPeer.
+			n.stallCheck()
+			require.Equal(t, attacker.peer, n.sm.syncPeer, "the announcer is a sync candidate")
+			require.True(t, n.sm.headersFirstMode)
+			select {
+			case gh := <-attacker.inbox.getHeaders:
+				assert.Equal(t, *params.Checkpoints[0].Hash, gh.HashStop, "sync must head for the checkpoint")
+				assert.True(t, gh.IncludeCertificates, "headers-first sync, not a cert-less probe")
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "expected getheaders toward the checkpoint")
+			}
+			attacker.expectNotAsked("getdata for a block announced outside the sync")
+			require.False(t, n.fetching(forged))
+		})
+	}
+}
+
+// TestCheckpointedV1SyncCompletes pins that honest V1 blocks still sync through headers-first to the checkpoint.
+func TestCheckpointedV1SyncCompletes(t *testing.T) {
+	params, blocks := newCheckpointedV1Chain(t, 10)
+	n := &testNode{t: t, sm: newTestSyncManager(t, &params)}
+
+	p, inbox := connectedTestPeer(t, n.sm.chainParams, false)
+	p.UpdateLastBlockHeight(int32(len(blocks)))
+	n.sm.handleNewPeerMsg(p)
+	require.Equal(t, p, n.sm.syncPeer)
+	require.True(t, n.sm.headersFirstMode)
+	select {
+	case <-inbox.getHeaders:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected getheaders from the sync peer")
+	}
+
+	msg := wire.NewMsgHeaders()
+	for _, b := range blocks {
+		require.NoError(t, msg.AddBlockHeader(*b.MsgBlock().BlockHeader(), b.MsgBlock().BlockCertificate()))
+	}
+	n.sm.handleHeadersMsg(&headersMsg{headers: msg, peer: p})
+	syncer := &testPeer{node: n, peer: p, inbox: inbox}
+	syncer.expectAskedFor(blocks...)
+
+	for _, b := range blocks {
+		syncer.deliver(b)
+	}
+	require.Equal(t, *blocks[len(blocks)-1].Hash(), n.tip())
+	require.False(t, n.sm.headersFirstMode, "reaching the final checkpoint must leave headers-first mode")
+}
+
+// TestOutOfOrderCheckpointKeepsHeadersFirst pins that a sync peer that delivers the checkpoint block before its
+// parent cannot leave the next sync in getblocks mode below the following checkpoint, where any sync peer could feed
+// forged V1 blocks.
+func TestOutOfOrderCheckpointKeepsHeadersFirst(t *testing.T) {
+	params, blocks := newCheckpointedV1Chain(t, 10)
+	params.Checkpoints = []chaincfg.Checkpoint{
+		{Height: 5, Hash: blocks[4].Hash()}, {Height: 10, Hash: blocks[9].Hash()},
+	}
+	n := &testNode{t: t, sm: newTestSyncManager(t, &params)}
+
+	ap, aInbox := connectedTestPeer(t, n.sm.chainParams, false)
+	ap.UpdateLastBlockHeight(10)
+	n.sm.handleNewPeerMsg(ap)
+	require.Equal(t, ap, n.sm.syncPeer)
+	select {
+	case <-aInbox.getHeaders:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected getheaders toward checkpoint 5")
+	}
+	first := &testPeer{node: n, peer: ap, inbox: aInbox}
+
+	msg := wire.NewMsgHeaders()
+	for _, b := range blocks[:5] {
+		require.NoError(t, msg.AddBlockHeader(*b.MsgBlock().BlockHeader(), b.MsgBlock().BlockCertificate()))
+	}
+	n.sm.handleHeadersMsg(&headersMsg{headers: msg, peer: ap})
+	first.expectAskedFor(blocks[:5]...)
+	for _, i := range []int{0, 1, 2, 4, 3} {
+		first.deliver(blocks[i])
+	}
+	require.Equal(t, *blocks[4].Hash(), n.tip(), "the checkpoint block connects from the orphan pool")
+
+	bp, bInbox := connectedTestPeer(t, n.sm.chainParams, false)
+	bp.UpdateLastBlockHeight(20)
+	n.sm.handleNewPeerMsg(bp)
+	second := &testPeer{node: n, peer: bp, inbox: bInbox}
+
+	n.sm.lastProgressTime = time.Now().Add(-maxStallDuration - time.Minute)
+	n.sm.handleStallSample()
+	require.Equal(t, bp, n.sm.syncPeer)
+	require.True(t, n.sm.headersFirstMode, "below checkpoint 10 the next sync must be headers-first")
+	select {
+	case gh := <-bInbox.getHeaders:
+		assert.Equal(t, *params.Checkpoints[1].Hash, gh.HashStop)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "expected getheaders toward checkpoint 10")
+	}
+
+	addr, err := btcutil.NewAddressTaproot(bytes.Repeat([]byte{0x07}, 32), &params)
+	require.NoError(t, err)
+	forged := createV1Block(t, blocks[4], addr, &params)
+	second.announce(forged)
+	second.expectNotAsked("getdata for a block announced during headers-first sync")
+	require.Equal(t, *blocks[4].Hash(), n.tip())
 }

@@ -204,6 +204,9 @@ type taprootSigHashOptions struct {
 	// codeSepPos is the op code position of the last code separator. This
 	// is used for the BIP 342 sighash message extension.
 	codeSepPos uint32
+
+	// singleOutputHash, if set, is the precomputed sha256 of the SIGHASH_SINGLE output.
+	singleOutputHash []byte
 }
 
 // writeDigestExtensions writes out the sighash message extension defined by the
@@ -254,6 +257,22 @@ func withAnnexHash(annexHash []byte) TaprootSigHashOption {
 	return func(o *taprootSigHashOptions) {
 		o.annexHash = annexHash
 	}
+}
+
+// withSingleOutputHash supplies the SIGHASH_SINGLE output's hash so it is not recomputed per signature.
+func withSingleOutputHash(outputHash []byte) TaprootSigHashOption {
+	return func(o *taprootSigHashOptions) {
+		o.singleOutputHash = outputHash
+	}
+}
+
+// hashTxOut returns the sha256 of the output's wire serialization, as the SIGHASH_SINGLE digest commits to it.
+func hashTxOut(txOut *wire.TxOut) ([]byte, error) {
+	shaWriter := sha256.New()
+	if err := wire.WriteTxOut(shaWriter, 0, 0, txOut); err != nil {
+		return nil, err
+	}
+	return shaWriter.Sum(nil), nil
 }
 
 // WithAnnex is a functional option that allows the caller to specify the
@@ -420,19 +439,15 @@ func calcTaprootSignatureHashRaw(sigHashes *TxSigHashes, hType SigHashType,
 			return nil, fmt.Errorf("invalid sighash type for input")
 		}
 
-		// Now that we know this is a valid sighash input combination,
-		// we'll write out the information specific to this input.
-		// We'll write the wire serialization of the output and compute
-		// the sha256 in a single step.
-		shaWriter := sha256.New()
-		txOut := tx.TxOut[idx]
-		if err := wire.WriteTxOut(shaWriter, 0, 0, txOut); err != nil {
-			return nil, err
+		outputHash := opts.singleOutputHash
+		if outputHash == nil {
+			var err error
+			outputHash, err = hashTxOut(tx.TxOut[idx])
+			if err != nil {
+				return nil, err
+			}
 		}
-
-		// With the digest obtained, we'll write this out into our
-		// signature message.
-		if _, err := sigMsg.Write(shaWriter.Sum(nil)); err != nil {
+		if _, err := sigMsg.Write(outputHash); err != nil {
 			return nil, err
 		}
 	}

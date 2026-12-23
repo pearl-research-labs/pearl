@@ -77,6 +77,8 @@ def test_vllm_mines_block_verified_by_regtest_node(tmp_path):
         "MINER_RPC_SOCKET_PATH": str(socket_path),
         "MINER_NO_GATEWAY": "false",
         "MINER_NO_MINING": "false",
+        # The test never scrapes metrics; don't compete for the fixed port.
+        "GATEWAY_METRICS_BIND": "",
     }
 
     def node_rpc(method: str, *params):

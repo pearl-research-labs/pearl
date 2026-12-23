@@ -21,6 +21,7 @@ dependencies = [
   "bitcoin-utils>=0.7.0",
   "fastjsonschema>=2.16.0",
   "miner-utils",
+  "prometheus-client>=0.23.1",
   "py-pearl-mining",
   "pydantic>=2.12.5",
   "pydantic-settings>=2.12.0",

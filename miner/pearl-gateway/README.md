@@ -109,6 +109,20 @@ All configuration can be set via environment variables:
 **Logging:**
 - `LOGGING_LEVEL` - Log level: `debug`, `info`, `warning`, `error` (default: `info`)
 
+**Metrics:**
+- `GATEWAY_METRICS_BIND` - Prometheus endpoint address, served at `/metrics` (default: `127.0.0.1:8339`; empty disables it). `/metrics` is unauthenticated, so firewall it if you bind beyond loopback.
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| `pearl_gateway_total_hash_count_total` | Counter | Difficulty-normalized mining work reported by miners (`m * n * k` per dense launch), in trillions of work units. Work rate per second: `rate(pearl_gateway_total_hash_count_total[5m]) * 1e12`. Approximate: a report whose reply is lost is resent after reconnecting, so it can overcount by one poll interval of work |
+| `pearl_gateway_connected_miners` | Gauge | Connected miner processes |
+| `pearl_gateway_blocks_submitted_total` | Counter | Blocks submitted to the node (shares sent to the pool in pool mode) |
+| `pearl_gateway_blocks_accepted_total` | Counter | Blocks (or shares) accepted |
+| `pearl_gateway_blocks_rejected_total` | Counter | Blocks rejected by the node (pool share attempts without confirmed acceptance, including timeouts and disconnects) |
+| `pearl_gateway_getblocktemplate_errors_total` | Counter | Failed `getblocktemplate` calls (solo mode) |
+
+The standard `python_*` and `process_*` metrics are exported too.
+
 **Pool Mode:**
 
 Setting `POOL_STRATUM_URL` switches the gateway from solo mode (templates from
@@ -119,8 +133,8 @@ changes: their job target becomes the pool's share target. pearld is not used,
 so the `PEARLD_RPC_*` settings are ignored.
 
 - `POOL_STRATUM_URL` - Pool endpoint, e.g. `stratum+ssl://host:3443` (`ssl`/`tls` = TLS, `tcp` = plaintext; port defaults to `3333`)
-- `POOL_ADDRESS` - Payout address sent as the Stratum username (default: `PEARLD_MINING_ADDRESS`; one of the two is required)
-- `POOL_WORKER` - Worker name, appended as `address.worker` (default: `gateway`)
+- `POOL_MINING_ADDRESS` - Your mining address, from your wallet: the pool pays it, and it is sent as the Stratum username (default: `PEARLD_MINING_ADDRESS`). Required by a real pool; leave both unset behind a [pearl-stratum-proxy](../pearl-stratum-proxy/README.md), which pays its own wallet, and the gateway sends just `POOL_WORKER`.
+- `POOL_WORKER` - Required. Names this rig on the pool (sent as `address.worker`) and in a proxy's per-worker metrics
 - `POOL_PASSWORD` - Stratum password (default: `x`)
 - `POOL_DIFFICULTY` - Start share difficulty, a whole number ≥ 1 in the pool's difficulty unit (the one its dashboard shows). Sent as `d=N` appended to the password, e.g. `x;d=128`. Unset: the pool default. The pool then adjusts it.
 - `POOL_RECONNECT_DELAY_SECONDS` / `POOL_MAX_RECONNECT_DELAY_SECONDS` - Reconnect backoff (defaults: `1` / `60`)
@@ -131,6 +145,9 @@ export POOL_STRATUM_URL="stratum+ssl://pool.example.com:3443"
 export POOL_WORKER="rig-01"
 pearl-gateway start
 ```
+
+Running many gateways? Point them at a [pearl-stratum-proxy](../pearl-stratum-proxy/README.md)
+instead of the pool: it relays the whole fleet over one pool connection.
 
 ## Usage
 

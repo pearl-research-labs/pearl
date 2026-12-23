@@ -28,7 +28,7 @@ from miner_base.protocol import (
     tall_tile_mining_config,
 )
 from miner_base.settings import MinerSettings
-from pearl_gateway.blockchain_utils.blockchain_utils import bits_to_target
+from miner_utils.stratum import bits_to_target
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob
 from pearl_gateway.config import MinerRpcConfig

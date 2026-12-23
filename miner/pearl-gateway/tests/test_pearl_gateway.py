@@ -248,6 +248,7 @@ class TestPearlGatewayPoolMode:
     def pool_env(self, monkeypatch, mining_address):
         monkeypatch.setenv("PEARLD_MINING_ADDRESS", mining_address)
         monkeypatch.setenv("POOL_STRATUM_URL", "stratum+tcp://pool.example.com:3333")
+        monkeypatch.setenv("POOL_WORKER", "rig-1")
 
     @pytest.fixture
     def pool_components(self, mock_pearl_gateway_components):
@@ -263,7 +264,7 @@ class TestPearlGatewayPoolMode:
 
         gateway = PearlGateway(debug_mode=True)
 
-        # Payout address falls back to PEARLD_MINING_ADDRESS when POOL_ADDRESS is unset.
+        # Payout address falls back to PEARLD_MINING_ADDRESS when POOL_MINING_ADDRESS is unset.
         pool_client_cls.assert_called_once_with(
             gateway.config.pool, mining_address, mocks["work_cache"]
         )
@@ -278,7 +279,7 @@ class TestPearlGatewayPoolMode:
 
     def test_pool_address_overrides_mining_address(self, pool_components, pool_env, monkeypatch):
         _, pool_client_cls, _ = pool_components
-        monkeypatch.setenv("POOL_ADDRESS", "prl1payout")
+        monkeypatch.setenv("POOL_MINING_ADDRESS", "prl1payout")
 
         gateway = PearlGateway()
 

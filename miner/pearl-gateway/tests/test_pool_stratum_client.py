@@ -3,9 +3,8 @@ import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from pearl_gateway.blockchain_utils.blockchain_utils import bits_to_target
+from miner_utils.stratum import AsyncJSONRPCClient, bits_to_target
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
-from pearl_gateway.comm.stratum import AsyncJSONRPCClient
 from pearl_gateway.config import PoolConfig
 from pearl_gateway.pool_stratum_client import PoolStratumClient
 from pearl_gateway.work_cache import WorkCache
@@ -71,7 +70,7 @@ def mining_notify_params(
 
 @pytest.fixture
 def pool_config() -> PoolConfig:
-    return PoolConfig(stratum_url="stratum+tcp://127.0.0.1:3333")
+    return PoolConfig(worker="gateway", stratum_url="stratum+tcp://127.0.0.1:3333")
 
 
 @pytest.fixture
@@ -80,9 +79,9 @@ def work_cache() -> WorkCache:
 
 
 def make_connected_client(
-    config: PoolConfig, work_cache: WorkCache
+    config: PoolConfig, work_cache: WorkCache, mining_address: str | None = "prl1miner1"
 ) -> tuple[PoolStratumClient, FakeStreamReader, FakeStreamWriter]:
-    client = PoolStratumClient(config, "prl1miner1", work_cache)
+    client = PoolStratumClient(config, mining_address, work_cache)
     reader = FakeStreamReader()
     writer = FakeStreamWriter()
     client._conn._reader = reader
@@ -145,6 +144,56 @@ class TestPoolStratumClient:
         await stop_listener(listen_task)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "authorize_response",
+        [
+            {"result": None, "error": [24, "Unauthorized worker", None]},
+            {"result": False, "error": None},
+        ],
+    )
+    async def test_pool_rejecting_a_walletless_gateway_names_the_missing_wallet(
+        self, pool_config: PoolConfig, work_cache: WorkCache, authorize_response
+    ):
+        """A gateway with no wallet pointed at a pool, not a proxy, says what to set."""
+        client, reader, writer = make_connected_client(pool_config, work_cache, None)
+        listen_task = start_listener(client)
+
+        handshake = asyncio.create_task(client._subscribe_and_authorize())
+        await wait_for_write_count(writer, 1)
+        reader.feed_line({"id": latest_request(writer)["id"], "result": [[], "deadbeef", 4]})
+        await wait_for_write_count(writer, 2)
+        authorize_req = latest_request(writer)
+        assert authorize_req["params"][0] == "gateway"
+        reader.feed_line({"id": authorize_req["id"], **authorize_response})
+
+        with pytest.raises(ConnectionError, match="POOL_MINING_ADDRESS"):
+            await handshake
+
+        await stop_listener(listen_task)
+
+    @pytest.mark.asyncio
+    async def test_walletless_gateway_keeps_a_dropped_connections_own_error(
+        self, pool_config: PoolConfig, work_cache: WorkCache, monkeypatch
+    ):
+        """Only the pool's refusal is blamed on the missing wallet, not a lost connection."""
+
+        async def dropped(*_):
+            raise ConnectionError("connection reset")
+
+        monkeypatch.setattr("pearl_gateway.pool_stratum_client.authorize", dropped)
+        client, reader, writer = make_connected_client(pool_config, work_cache, None)
+        listen_task = start_listener(client)
+
+        handshake = asyncio.create_task(client._subscribe_and_authorize())
+        await wait_for_write_count(writer, 1)
+        reader.feed_line({"id": latest_request(writer)["id"], "result": [[], "deadbeef", 4]})
+
+        with pytest.raises(ConnectionError, match="^connection reset$"):
+            await handshake
+
+        await stop_listener(listen_task)
+
+    @pytest.mark.asyncio
     async def test_subscribe_captures_extranonce2_size_when_advertised(
         self, pool_config: PoolConfig, work_cache: WorkCache
     ):
@@ -194,6 +243,7 @@ class TestPoolStratumClient:
     @pytest.mark.asyncio
     async def test_authorize_sends_password_when_configured(self, work_cache: WorkCache):
         config = PoolConfig(
+            worker="gateway",
             stratum_url="stratum+tcp://127.0.0.1:3333",
             password="hunter2",
         )
@@ -339,7 +389,9 @@ class TestPoolStratumClient:
     async def test_subscribe_and_authorize_sends_difficulty_in_password(
         self, work_cache: WorkCache
     ):
-        config = PoolConfig(stratum_url="stratum+tcp://127.0.0.1:3333", difficulty=128)
+        config = PoolConfig(
+            worker="gateway", stratum_url="stratum+tcp://127.0.0.1:3333", difficulty=128
+        )
         client, reader, writer = make_connected_client(config, work_cache)
         listen_task = start_listener(client)
 
@@ -367,7 +419,10 @@ class TestPoolStratumClient:
     )
     def test_authorize_password(self, work_cache: WorkCache, password, difficulty, expected):
         config = PoolConfig(
-            stratum_url="stratum+tcp://127.0.0.1:3333", password=password, difficulty=difficulty
+            worker="gateway",
+            stratum_url="stratum+tcp://127.0.0.1:3333",
+            password=password,
+            difficulty=difficulty,
         )
         client, _, _ = make_connected_client(config, work_cache)
         assert client.authorize_password == expected
@@ -639,3 +694,4 @@ class TestPoolStratumClient:
         assert (
             PoolStratumClient(config, "prl1miner1", work_cache).stratum_user == "prl1miner1.myrig"
         )
+        assert PoolStratumClient(config, None, work_cache).stratum_user == "myrig"

@@ -92,4 +92,9 @@ ENV PATH="/usr/local/venv/bin:${PATH}" \
 # vLLM native libs need libcudart from the NVIDIA CUDA image; PyTorch ships its own libs under torch/lib.
 ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/venv/lib/python3.12/site-packages/torch/lib:${LD_LIBRARY_PATH:-}
 
+# Metrics stay on the gateway's loopback default (unauthenticated endpoint).
+# To scrape from the host, run with -e GATEWAY_METRICS_BIND=0.0.0.0:8339
+# -p 127.0.0.1:8339:8339 (bridge network), or 127.0.0.1:8339 with --network host.
+EXPOSE 8339
+
 ENTRYPOINT ["./entrypoint.sh"]

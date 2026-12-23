@@ -175,7 +175,10 @@ until then instead of prefilling alone. Without `--prefill-schedule-interval`
 ## Running the Docker image
 
 ```bash
-docker run --rm -it --gpus all -p 8000:8000 -p 8337:8337 -p 8339:8339 \
+# /metrics is unauthenticated: the image keeps it on loopback, so this binds it
+# inside the container and publishes it on the host's loopback only.
+docker run --rm -it --gpus all -p 8000:8000 -p 8337:8337 \
+  -p 127.0.0.1:8339:8339 -e GATEWAY_METRICS_BIND=0.0.0.0:8339 \
   -e MINER_NO_GATEWAY=0 -e PEARLD_RPC_URL=http://172.17.0.1:44107/ -e HF_TOKEN=<TOKEN> \
   -v /.cache/huggingface:/root/.cache/huggingface --shm-size 8g \
   vllm_miner:latest meta-llama/Llama-3.1-8B-Instruct \

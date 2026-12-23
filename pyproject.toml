@@ -38,6 +38,7 @@ py-pearl-mining = {workspace = true}
 miner-utils = {workspace = true}
 pearl-gateway = {workspace = true}
 miner-base = {workspace = true}
+pearl-stratum-proxy = {workspace = true}
 vllm-miner = {workspace = true}
 pearl-gemm = {workspace = true}
 
@@ -68,6 +69,7 @@ members = [
   "miner/miner-utils",
   "miner/pearl-gateway",
   "miner/miner-base",
+  "miner/pearl-stratum-proxy",
   "miner/vllm-miner",
   "miner/pearl-gemm",
 ]

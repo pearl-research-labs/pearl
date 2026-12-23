@@ -35,15 +35,6 @@ def reconstruct_stratum_merkle_root(coinbase_hash: bytes, merkle_branch: list[by
     return current[::-1]
 
 
-def bits_to_target(bits: int) -> int:
-    """Convert compact nBits representation to 256-bit target."""
-    exponent = (bits >> 24) & 0xFF
-    mantissa = bits & 0xFFFFFF
-    if exponent < 3:
-        return mantissa >> (8 * (3 - exponent))
-    return mantissa * (1 << (8 * (exponent - 3)))
-
-
 def target_to_bits(target: int) -> int:
     """Convert a 256-bit target to compact nBits (inverse of bits_to_target for valid encodings)."""
     if target <= 0:
