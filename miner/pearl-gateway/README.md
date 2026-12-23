@@ -109,6 +109,20 @@ All configuration can be set via environment variables:
 **Logging:**
 - `LOGGING_LEVEL` - Log level: `debug`, `info`, `warning`, `error` (default: `info`)
 
+**Metrics:**
+- `GATEWAY_METRICS_BIND` - Prometheus endpoint address, served at `/metrics` (default: `127.0.0.1:8339`; empty disables it). `/metrics` is unauthenticated, so firewall it if you bind beyond loopback.
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| `pearl_gateway_total_hash_count_total` | Counter | Difficulty-normalized mining work reported by miners (`m * n * k` per dense launch), in trillions of work units. Work rate per second: `rate(pearl_gateway_total_hash_count_total[5m]) * 1e12`. Approximate: a report whose reply is lost is resent after reconnecting, so it can overcount by one poll interval of work |
+| `pearl_gateway_connected_miners` | Gauge | Connected miner processes |
+| `pearl_gateway_blocks_submitted_total` | Counter | Blocks submitted to the node (shares sent to the pool in pool mode) |
+| `pearl_gateway_blocks_accepted_total` | Counter | Blocks (or shares) accepted |
+| `pearl_gateway_blocks_rejected_total` | Counter | Blocks rejected by the node (pool share attempts without confirmed acceptance, including timeouts and disconnects) |
+| `pearl_gateway_getblocktemplate_errors_total` | Counter | Failed `getblocktemplate` calls (solo mode) |
+
+The standard `python_*` and `process_*` metrics are exported too.
+
 **Pool Mode:**
 
 Setting `POOL_STRATUM_URL` switches the gateway from solo mode (templates from

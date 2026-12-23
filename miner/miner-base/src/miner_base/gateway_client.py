@@ -165,6 +165,10 @@ class MiningClient(AbstractContextManager):
             {"plain_proof": plain_proof.to_base64(), "mining_job": mining_job.to_dict()},
         )
 
+    def increment_inner_hash_counter(self, amount: int) -> None:
+        """Report inner hashes performed since the last report."""
+        self.client.call("incrementInnerHashCounter", {"amount": amount})
+
     def close(self) -> None:
         self.client.close()
 
@@ -193,6 +197,9 @@ class DummyMiningClient(MiningClient):
 
     def submit_plain_proof(self, plain_proof: PlainProofV4, mining_job: MiningJob) -> None:
         raise RuntimeError("DummyMiningClient does not submit proofs")
+
+    def increment_inner_hash_counter(self, amount: int) -> None:
+        pass  # No gateway to report to.
 
     def close(self) -> None:
         pass
