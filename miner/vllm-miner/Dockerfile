@@ -87,4 +87,8 @@ ENV PATH="/usr/local/venv/bin:${PATH}"
 # vLLM native libs need libcudart from the NVIDIA CUDA image; PyTorch ships its own libs under torch/lib.
 ENV LD_LIBRARY_PATH=/usr/local/cuda/lib64:/usr/local/venv/lib/python3.12/site-packages/torch/lib:${LD_LIBRARY_PATH:-}
 
+# Reachable through `-p 8339:8339`; loopback inside the container would not be.
+ENV GATEWAY_METRICS_BIND=0.0.0.0:8339
+EXPOSE 8339
+
 ENTRYPOINT ["./entrypoint.sh"]

@@ -1,3 +1,4 @@
+import asyncio
 import threading
 import time
 from unittest.mock import Mock, patch
@@ -189,3 +190,44 @@ class TestAsyncLoopManagerMiningJobCallbacks:
         assert len(manager._mining_job_changed_callbacks) == 2
         assert callback1 in manager._mining_job_changed_callbacks
         assert callback2 in manager._mining_job_changed_callbacks
+
+
+class TestReportInnerHashes:
+    def test_report_sends_drained_amount(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        manager._client = Mock(spec=MiningClient)
+
+        manager.increment_inner_hashes(5)
+        asyncio.run(manager._report_inner_hashes())
+
+        manager._client.increment_inner_hash_counter.assert_called_once_with(5)
+        assert manager._unreported_hashes == 0
+
+    def test_failed_report_keeps_amount_for_retry(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        manager._client = Mock(spec=MiningClient)
+        manager._client.increment_inner_hash_counter.side_effect = ConnectionError
+
+        manager.increment_inner_hashes(5)
+        asyncio.run(manager._report_inner_hashes())
+
+        assert manager._unreported_hashes == 5
+
+    def test_increments_during_a_failed_report_are_not_lost(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        client = Mock(spec=MiningClient)
+        manager._client = client
+
+        def fail_first(_amount):
+            if fail_first.calls == 0:
+                fail_first.calls += 1
+                manager.increment_inner_hashes(3)  # arrives during the failed await
+                raise ConnectionError
+
+        fail_first.calls = 0
+        client.increment_inner_hash_counter.side_effect = fail_first
+
+        manager.increment_inner_hashes(5)
+        asyncio.run(manager._report_inner_hashes())  # fails; must keep 5 + 3
+
+        assert manager._unreported_hashes == 8

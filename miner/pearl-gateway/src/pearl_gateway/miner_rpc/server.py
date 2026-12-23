@@ -10,10 +10,12 @@ import fastjsonschema
 from miner_utils import get_logger
 from pearl_mining import IncompleteBlockHeader, PlainProof, verify_plain_proof_for_cert_version
 
+from pearl_gateway import metrics
 from pearl_gateway.comm.dataclasses import MiningJob, MiningPausedError
 from pearl_gateway.config import MinerRpcConfig
 from pearl_gateway.miner_rpc.schemas import (
     validate_get_mining_info,
+    validate_increment_inner_hash_counter,
     validate_jsonrpc,
     validate_submit_plain_proof,
 )
@@ -128,6 +130,7 @@ class MinerRpcServer:
                     with contextlib.suppress(asyncio.CancelledError):
                         await client_info.writer.wait_closed()
             self.clients.clear()
+            metrics.connected_miners.set(0)
 
             # Close the server
             self.server.close()
@@ -152,6 +155,7 @@ class MinerRpcServer:
         client_id = self._allocate_client_id()
         client_info = ClientInfo(client_id=client_id, writer=writer)
         self.clients[client_id] = client_info
+        metrics.connected_miners.set(len(self.clients))
         logger.debug(f"New client connected: {client_id}")
 
         try:
@@ -185,6 +189,7 @@ class MinerRpcServer:
         finally:
             # Clean up client - single point of removal
             self.clients.pop(client_id, None)
+            metrics.connected_miners.set(len(self.clients))
 
             if not writer.is_closing():
                 writer.close()
@@ -230,6 +235,14 @@ class MinerRpcServer:
 
             elif method == "submitPlainProof":
                 return self._accept_plain_proof(params, request_id)
+
+            elif method == "incrementInnerHashCounter":
+                if error := self._validate_params(
+                    validate_increment_inner_hash_counter, params, request_id
+                ):
+                    return error
+                metrics.total_hash_count.inc(params["amount"] / metrics.TERA_HASH)
+                return self._jsonrpc_success("reported", request_id)
 
             else:
                 return self._jsonrpc_error(-32601, f"Method {method} not found", request_id)

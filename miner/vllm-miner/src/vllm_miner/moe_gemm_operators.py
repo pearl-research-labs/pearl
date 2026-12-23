@@ -4,6 +4,7 @@ import torch
 from blake3 import blake3
 from miner_base.commitment_hash import CommitmentHasher
 from miner_base.gpu_matmul_config import GPUMatmulConfigFactory
+from miner_base.matmul_config import MatmulConfig
 from miner_utils import get_logger
 from pearl_gateway.comm.dataclasses import MiningJob
 from pearl_gateway.comm.mining_configuration import MoEConfig
@@ -86,6 +87,7 @@ class MoENoiseContext:
     pow_target: torch.Tensor  # (8,) uint32
     pow_key: torch.Tensor  # (8,) uint32 (view of commitment_hash_A)
     noise_rank: int
+    matmul_config: MatmulConfig
 
 
 def _to_gpu_u8(b: bytes, device: torch.device) -> torch.Tensor:
@@ -231,6 +233,7 @@ def prepare_moe_noising(
         pow_target=pow_target,
         pow_key=commitment_hash_A.view(torch.uint32),
         noise_rank=noise_rank,
+        matmul_config=matmul_config,
     )
 
 
