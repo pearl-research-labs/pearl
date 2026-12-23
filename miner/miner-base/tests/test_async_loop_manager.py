@@ -651,6 +651,14 @@ class TestPinnedMiningJob:
         assert self._run_poll_loop(manager, poll_once)
         poll_once.assert_not_called()
 
+    def test_poll_loop_keeps_reporting_hashes_once_pinned(self, manager, monkeypatch):
+        monkeypatch.setattr("miner_base.async_loop_manager._POLL_INTERVAL_SECONDS", 0.01)
+        assert manager._publish_mining_job(self._job())
+        client = manager._client = Mock(spec=MiningClient)
+        manager.increment_credited_hashes(7)
+        assert self._run_poll_loop(manager, Mock(return_value=True))
+        client.increment_inner_hash_counter.assert_called_once_with(7)
+
     def test_poll_loop_polls_until_the_first_job_is_pinned(self, manager):
         job = self._job()
 

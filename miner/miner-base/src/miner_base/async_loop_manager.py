@@ -565,8 +565,9 @@ class AsyncLoopManager:
         try:
             while not stop_event.is_set():
                 if self._job_pinned():
-                    # A pinned job ignores every later poll result: idle until stopped.
-                    stop_event.wait()
+                    # A pinned job ignores every later poll result: only report hashes.
+                    while not stop_event.wait(_POLL_INTERVAL_SECONDS):
+                        self._report_credited_hashes()
                     return
                 if not self._poll_once(stop_event):
                     return
