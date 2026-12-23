@@ -6,22 +6,29 @@
 package txauthor
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"iter"
+	"math/big"
+	"slices"
 
+	"github.com/pearl-research-labs/pearl/node/blockchain"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
-	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/mempool"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
-	"github.com/pearl-research-labs/pearl/wallet/wallet/txsizes"
 )
 
-// ErrOutputValueOverflow is returned when summing TxOut values wraps int64.
-var ErrOutputValueOverflow = errors.New("sum of output values overflows")
+// ErrNoOutputs rejects requests that would pay only change and a fee.
+var ErrNoOutputs = errors.New("at least one recipient is required")
 
-// SumOutputValues sums TxOut values. A wrap would become targetAmount and
-// under-fund the authored transaction.
+// ErrOutputValueOverflow is returned when the TxOut values sum to more than btcutil.MaxGrain.
+var ErrOutputValueOverflow = errors.New("sum of transaction output amounts exceeds maximum value")
+
+// SumOutputValues sums TxOut values. A total above btcutil.MaxGrain is refused, as consensus rejects such a
+// transaction.
 func SumOutputValues(outputs []*wire.TxOut) (btcutil.Amount, error) {
 	var totalOutput btcutil.Amount
 	for _, txOut := range outputs {
@@ -29,358 +36,254 @@ func SumOutputValues(outputs []*wire.TxOut) (btcutil.Amount, error) {
 		if v < 0 {
 			return 0, txrules.ErrAmountNegative
 		}
-
-		sum := totalOutput + v
-		if sum < totalOutput {
+		if v > btcutil.MaxGrain-totalOutput {
 			return 0, ErrOutputValueOverflow
 		}
-		totalOutput = sum
+		totalOutput += v
 	}
 	return totalOutput, nil
 }
 
-// InputSource provides transaction inputs referencing spendable outputs to
-// construct a transaction outputting some target amount.  If the target amount
-// can not be satisified, this can be signaled by returning a total amount less
-// than the target or by returning a more detailed error implementing
-// InputSourceError.
-type InputSource func(target btcutil.Amount) (total btcutil.Amount, inputs []*wire.TxIn,
-	inputValues []btcutil.Amount, scripts [][]byte, err error)
+var (
+	ErrInsufficientFunds = errors.New("insufficient funds available to construct transaction")
+	ErrTxTooLarge        = errors.New("payment exceeds maximum standard transaction size")
+)
 
-// InputSourceError describes the failure to provide enough input value from
-// unspent transaction outputs to meet a target amount.  A typed error is used
-// so input sources can provide their own implementations describing the reason
-// for the error, for example, due to spendable policies or locked coins rather
-// than the wallet not having enough available input value.
-type InputSourceError interface {
-	error
-	InputSourceError()
+// MinimumPaymentVSize is the smallest signed payment we author, one
+// Taproot input, one 32-byte witness program and no change.
+func MinimumPaymentVSize() int64 {
+	const stripped = 10 + 41 + 43 // transaction overhead, input, output
+	return blockchain.CalcVsize(stripped, 2+TaprootSigner{}.WitnessSize())
 }
 
-// Default implementation of InputSourceError.
-type insufficientFundsError struct{}
-
-func (insufficientFundsError) InputSourceError() {}
-func (insufficientFundsError) Error() string {
-	return "insufficient funds available to construct transaction"
+// Input keeps the outpoint, previous output and its spending rules together.
+type Input struct {
+	OutPoint wire.OutPoint
+	Previous wire.TxOut
+	Signer   InputSigner
+	// Fits optionally checks package limits for the proposed inputs,
+	// including this candidate, at the estimated signed size.
+	Fits func(inputs []*wire.TxIn, vsize int64) bool
 }
 
-// AuthoredTx holds the state of a newly-created transaction and the change
-// output (if one was added).
+// InputSigner describes a native witness spend. Sizing must not consume signing
+// state. SignInput is called only after the inputs, outputs and ordering are final.
+type InputSigner interface {
+	WitnessSize() int // serialized stack including item count and lengths
+	SignInput(tx *wire.MsgTx, hashes *txscript.TxSigHashes, index int, prev *wire.TxOut) (wire.TxWitness, error)
+}
+
 type AuthoredTx struct {
-	Tx              *wire.MsgTx
-	PrevScripts     [][]byte
-	PrevInputValues []btcutil.Amount
-	TotalInput      btcutil.Amount
-	ChangeIndex     int // negative if no change
+	Tx          *wire.MsgTx
+	TotalInput  btcutil.Amount
+	Fee         btcutil.Amount
+	VSize       int64
+	ChangeIndex int // -1 when no change is needed
+	inputs      []Input
+	needsChange bool
 }
 
-// ChangeSource provides change output scripts for transaction creation.
-type ChangeSource struct {
-	// NewScript is a closure that produces unique change output scripts per
-	// invocation.
-	NewScript func() ([]byte, error)
-
-	// ScriptSize is the size in bytes of scripts produced by `NewScript`.
-	ScriptSize int
+// PreviousOutputs iterates over the exact outpoints, values and scripts
+// used to sign. Callers must treat the scripts as read-only.
+func (a *AuthoredTx) PreviousOutputs(yield func(wire.OutPoint, wire.TxOut) bool) {
+	for _, input := range a.inputs {
+		if !yield(input.OutPoint, input.Previous) {
+			return
+		}
+	}
 }
 
-// NewUnsignedTransaction creates an unsigned transaction paying to one or more
-// non-change outputs.  An appropriate transaction fee is included based on the
-// transaction size.
-//
-// Transaction inputs are chosen from repeated calls to fetchInputs with
-// increasing targets amounts.
-//
-// If any remaining output value can be returned to the wallet via a change
-// output without violating mempool dust rules, a P2TR change output is
-// appended to the transaction outputs.  Since the change output may not be
-// necessary, fetchChange is called zero or one times to generate this script.
-// This function must return a P2TR script or smaller, otherwise fee estimation
-// will be incorrect.
-//
-// If successful, the transaction, total input value spent, and all previous
-// output scripts are returned.  If the input source was unable to provide
-// enough input value to pay for every output any any necessary fees, an
-// InputSourceError is returned.
-func NewUnsignedTransaction(outputs []*wire.TxOut, feeRatePerKb btcutil.Amount,
-	fetchInputs InputSource, changeSource *ChangeSource) (*AuthoredTx, error) {
+// NewUnsignedTransaction selects inputs in the caller's order. Stop as soon
+// as a payment fits, even if its remainder cannot fund a change output.
+// The template sizes change. Call SetChange before signing if ChangeIndex >= 0.
+func NewUnsignedTransaction(outputs []*wire.TxOut, rate btcutil.Amount, candidates iter.Seq[Input],
+	changeTemplate []byte) (*AuthoredTx, error) {
 
-	targetAmount, err := SumOutputValues(outputs)
+	if len(changeTemplate) == 0 {
+		return nil, errors.New("missing change template")
+	}
+	return selectInputs(outputs, rate, candidates, changeTemplate)
+}
+
+// NewMaxTransaction pays one recipient the net value of economic inputs.
+// The caller's output is never modified.
+func NewMaxTransaction(script []byte, rate btcutil.Amount, candidates iter.Seq[Input]) (*AuthoredTx, error) {
+	return selectInputs([]*wire.TxOut{wire.NewTxOut(0, script)}, rate, candidates, nil)
+}
+
+// A nil change template means to maximize the single recipient output.
+func selectInputs(outputs []*wire.TxOut,
+	rate btcutil.Amount, candidates iter.Seq[Input], change []byte) (*AuthoredTx, error) {
+
+	if len(outputs) == 0 {
+		return nil, ErrNoOutputs
+	}
+	amount, err := SumOutputValues(outputs)
 	if err != nil {
 		return nil, err
 	}
-	estimatedSize := txsizes.EstimateVirtualSize(
-		0, 0, 1, 0, outputs, changeSource.ScriptSize,
-	)
-	targetFee := txrules.FeeForSerializeSize(feeRatePerKb, estimatedSize)
+	tx := &wire.MsgTx{Version: wire.TxVersion, TxOut: outputs}
+	a := &AuthoredTx{Tx: tx, ChangeIndex: -1}
 
-	for {
-		inputAmount, inputs, inputValues, scripts, err := fetchInputs(targetAmount + targetFee)
-		if err != nil {
-			return nil, err
+	// Track the stripped size incrementally, excluding the input count.
+	base := tx.SerializeSizeStripped() - wire.VarIntSerializeSize(0)
+	witness := 2 // witness marker and flag
+	// Round the combined witness once. A borderline input may only pay
+	// for itself together with the next input. Keep the best funded
+	// prefix for Max so a trailing input can never reduce the payment.
+	var total btcutil.Amount
+	var bestCount int
+	for input := range candidates {
+		if input.Signer == nil {
+			return nil, fmt.Errorf("unsupported input script for %v", input.OutPoint)
 		}
-		if inputAmount < targetAmount+targetFee {
-			return nil, insufficientFundsError{}
+		if input.Previous.Value < 0 || btcutil.Amount(input.Previous.Value) > btcutil.MaxGrain-total {
+			return nil, errors.New("input value out of range")
 		}
-
-		for _, pkScript := range scripts {
-			if !txscript.IsPayToTaproot(pkScript) &&
-				!txscript.IsPayToMerkleRoot(pkScript) {
-				return nil, errors.New(
-					"script is not a supported address type (p2tr or p2mr)")
-			}
-		}
-
-		maxSignedSize := txsizes.EstimateVirtualSize(
-			0, len(scripts), 0, 0, outputs, changeSource.ScriptSize,
-		)
-		maxRequiredFee := txrules.FeeForSerializeSize(feeRatePerKb, maxSignedSize)
-		remainingAmount := inputAmount - targetAmount
-		if remainingAmount < maxRequiredFee {
-			targetFee = maxRequiredFee
+		in := wire.NewTxIn(&input.OutPoint, nil, nil)
+		witnessSize := input.Signer.WitnessSize()
+		// This lower bound excludes any extra vbyte due to rounding.
+		minSize := in.SerializeSize() + witnessSize/blockchain.WitnessScaleFactor
+		if btcutil.Amount(input.Previous.Value) <= txrules.FeeForSerializeSize(rate, minSize) {
 			continue
 		}
-
-		unsignedTransaction := &wire.MsgTx{
-			Version:  wire.TxVersion,
-			TxIn:     inputs,
-			TxOut:    outputs,
-			LockTime: 0,
-		}
-
-		changeIndex := -1
-		changeAmount := inputAmount - targetAmount - maxRequiredFee
-		changeScript, err := changeSource.NewScript()
-		if err != nil {
-			return nil, err
-		}
-		change := wire.NewTxOut(int64(changeAmount), changeScript)
-		if changeAmount != 0 && !txrules.IsDustOutput(change,
-			txrules.DefaultRelayFeePerKb) {
-
-			l := len(outputs)
-			unsignedTransaction.TxOut = append(outputs[:l:l], change)
-			changeIndex = l
-		}
-
-		return &AuthoredTx{
-			Tx:              unsignedTransaction,
-			PrevScripts:     scripts,
-			PrevInputValues: inputValues,
-			TotalInput:      inputAmount,
-			ChangeIndex:     changeIndex,
-		}, nil
-	}
-}
-
-// RandomizeOutputPosition randomizes the position of a transaction's output by
-// swapping it with a random output.  The new index is returned.  This should be
-// done before signing.
-func RandomizeOutputPosition(outputs []*wire.TxOut, index int) int {
-	r := cprng.Int31n(int32(len(outputs)))
-	outputs[r], outputs[index] = outputs[index], outputs[r]
-	return int(r)
-}
-
-// RandomizeChangePosition randomizes the position of an authored transaction's
-// change output.  This should be done before signing.
-func (tx *AuthoredTx) RandomizeChangePosition() {
-	tx.ChangeIndex = RandomizeOutputPosition(tx.Tx.TxOut, tx.ChangeIndex)
-}
-
-// SecretsSource provides private keys and redeem scripts necessary for
-// constructing transaction input signatures.  Secrets are looked up by the
-// corresponding Address for the previous output script.  Addresses for lookup
-// are created using the source's blockchain parameters and means a single
-// SecretsSource can only manage secrets for a single chain.
-//
-// TODO: Rewrite this interface to look up private keys and redeem scripts for
-// pubkeys, pubkey hashes, script hashes, etc. as separate interface methods.
-// This would remove the ChainParams requirement of the interface and could
-// avoid unnecessary conversions from previous output scripts to Addresses.
-// This can not be done without modifications to the txscript package.
-type SecretsSource interface {
-	txscript.KeyDB
-	txscript.ScriptDB
-	ChainParams() *chaincfg.Params
-}
-
-// AddAllInputScripts modifies transaction a transaction by adding inputs
-// scripts for each input.  Previous output scripts being redeemed by each input
-// are passed in prevPkScripts and the slice length must match the number of
-// inputs.  Private keys and redeem scripts are looked up using a SecretsSource
-// based on the previous output script.
-func AddAllInputScripts(tx *wire.MsgTx, prevPkScripts [][]byte,
-	inputValues []btcutil.Amount, secrets SecretsSource) error {
-
-	inputFetcher, err := TXPrevOutFetcher(tx, prevPkScripts, inputValues)
-	if err != nil {
-		return err
-	}
-
-	inputs := tx.TxIn
-	hashCache := txscript.NewTxSigHashes(tx, inputFetcher)
-	chainParams := secrets.ChainParams()
-
-	if len(inputs) != len(prevPkScripts) {
-		return errors.New("tx.TxIn and prevPkScripts slices must " +
-			"have equal length")
-	}
-
-	for i := range inputs {
-		pkScript := prevPkScripts[i]
-
-		switch {
-		case txscript.IsPayToTaproot(pkScript):
-			err := spendTaprootKey(
-				inputs[i], pkScript, int64(inputValues[i]),
-				chainParams, secrets, tx, hashCache, i,
-			)
-			if err != nil {
-				return err
+		nextBase := base + in.SerializeSize()
+		nextWitness := witness + witnessSize
+		stripped := nextBase + wire.VarIntSerializeSize(uint64(len(tx.TxIn)+1))
+		vsize := blockchain.CalcVsize(stripped, nextWitness)
+		if vsize > mempool.MaxStandardTxVsize {
+			if change == nil {
+				break
 			}
-
-		case txscript.IsPayToMerkleRoot(pkScript):
-			err := spendMerkleRoot(
-				inputs[i], pkScript, int64(inputValues[i]),
-				chainParams, secrets, tx, hashCache, i,
-			)
-			if err != nil {
-				return err
+			return nil, ErrTxTooLarge
+		}
+		fee := txrules.FeeForSerializeSize(rate, int(vsize))
+		nextTotal := total + btcutil.Amount(input.Previous.Value)
+		remaining := nextTotal - amount
+		funded := change != nil && remaining >= fee
+		var changeOut *wire.TxOut
+		if funded {
+			out := wire.NewTxOut(0, change)
+			n := uint64(len(outputs))
+			withChange := stripped + out.SerializeSize() + wire.VarIntSerializeSize(n+1) - wire.VarIntSerializeSize(n)
+			changeSize := blockchain.CalcVsize(withChange, nextWitness)
+			changeFee := txrules.FeeForSerializeSize(rate, int(changeSize))
+			out.Value = int64(remaining - changeFee)
+			if out.Value <= 0 || txrules.IsDustOutput(out, txrules.DefaultRelayFeePerKb) {
+				fee = remaining
+			} else {
+				changeOut, fee, vsize = out, changeFee, changeSize
 			}
+		}
 
-		default:
-			return fmt.Errorf("input %d: unsupported script type", i)
+		inputs := append(tx.TxIn, in)
+		if input.Fits != nil && !input.Fits(inputs, vsize) {
+			continue
+		}
+		if vsize > mempool.MaxStandardTxVsize {
+			return nil, ErrTxTooLarge
+		}
+		tx.TxIn = inputs
+		base, witness, total = nextBase, nextWitness, nextTotal
+		input.Fits = nil // Selection is complete for this input. Release the spend view.
+		a.inputs = append(a.inputs, input)
+		if funded || total-fee > a.TotalInput-a.Fee {
+			a.TotalInput, a.VSize, a.Fee = total, vsize, fee
+			bestCount = len(a.inputs)
+		}
+		if !funded {
+			continue
+		}
+		if changeOut != nil {
+			a.ChangeIndex = len(outputs)
+			tx.TxOut = append(slices.Clip(outputs), changeOut)
+			a.needsChange = true
+		}
+		return a, nil
+	}
+	if change == nil && bestCount > 0 {
+		tx.TxIn = tx.TxIn[:bestCount]
+		a.inputs = a.inputs[:bestCount]
+		tx.TxOut[0].Value = int64(a.TotalInput - a.Fee)
+		if !txrules.IsDustOutput(tx.TxOut[0], txrules.DefaultRelayFeePerKb) {
+			return a, nil
 		}
 	}
+	return nil, ErrInsufficientFunds
+}
 
+// SetChange replaces the sizing template only after the wallet has
+// approved a real payment. A quote does not need a key or randomness.
+func (a *AuthoredTx) SetChange(script []byte) error {
+	i := a.ChangeIndex
+	if !a.needsChange || i < 0 || i >= len(a.Tx.TxOut) {
+		return errors.New("no change output to replace")
+	}
+	out := a.Tx.TxOut[i]
+	if len(script) != len(out.PkScript) || txscript.GetScriptClass(script) != txscript.GetScriptClass(out.PkScript) {
+		return errors.New("change script does not match fee estimate")
+	}
+	position, err := rand.Int(rand.Reader, big.NewInt(int64(len(a.Tx.TxOut))))
+	if err != nil {
+		return err
+	}
+	out.PkScript = script
+	a.needsChange = false
+	a.ChangeIndex = int(position.Int64())
+	a.Tx.TxOut[i], a.Tx.TxOut[a.ChangeIndex] = a.Tx.TxOut[a.ChangeIndex], out
 	return nil
 }
 
-// spendTaprootKey generates, and sets a valid witness for spending the passed
-// pkScript with the specified input amount. The input amount *must*
-// correspond to the output value of the previous pkScript, or else verification
-// will fail since the new sighash digest algorithm defined in BIP0341 includes
-// the input value in the sighash.
-func spendTaprootKey(txIn *wire.TxIn, pkScript []byte,
-	inputValue int64, chainParams *chaincfg.Params, secrets SecretsSource,
-	tx *wire.MsgTx, hashCache *txscript.TxSigHashes, idx int) error {
-
-	// First obtain the key pair associated with this p2tr address. If the
-	// pkScript is incorrect or derived from a different internal key or
-	// with a script root, we simply won't find a corresponding private key
-	// here.
-	_, addrs, _, err := txscript.ExtractPkScriptAddrs(pkScript, chainParams)
-	if err != nil {
-		return err
+// Sign builds and verifies all witnesses against the same previous outputs.
+func (a *AuthoredTx) Sign() error {
+	if a.needsChange {
+		return errors.New("set the change script before signing")
 	}
-	privKey, _, err := secrets.GetKey(addrs[0])
-	if err != nil {
-		return err
+	tx := a.Tx
+	if len(a.inputs) != len(tx.TxIn) {
+		return errors.New("transaction input count changed after selection")
 	}
-
-	witnessScript, err := txscript.TaprootWitnessSignature(
-		tx, hashCache, idx, inputValue, pkScript,
-		txscript.SigHashDefault, privKey,
-	)
-	if err != nil {
-		return err
-	}
-
-	txIn.SetWitness(witnessScript)
-
-	return nil
-}
-
-// spendMerkleRoot generates and sets a valid witness for spending a P2MR
-// (BIP 360) output via script-path. The secrets source must provide the
-// signing key and the script tree metadata (via GetScript) for constructing
-// the Merkle inclusion proof and control block.
-func spendMerkleRoot(txIn *wire.TxIn, pkScript []byte,
-	inputValue int64, chainParams *chaincfg.Params, secrets SecretsSource,
-	tx *wire.MsgTx, hashCache *txscript.TxSigHashes, idx int) error {
-
-	_, addrs, _, err := txscript.ExtractPkScriptAddrs(pkScript, chainParams)
-	if err != nil {
-		return err
-	}
-	if len(addrs) == 0 {
-		return fmt.Errorf("no address found in P2MR pkScript")
-	}
-
-	privKey, _, err := secrets.GetKey(addrs[0])
-	if err != nil {
-		return fmt.Errorf("P2MR spend: unable to get signing key: %w", err)
-	}
-
-	// Retrieve the spending script (leaf script + control block) from the
-	// secrets source. For P2MR, the script DB stores the pre-built witness
-	// leaf script that will be executed.
-	redeemScript, err := secrets.GetScript(addrs[0])
-	if err != nil {
-		return fmt.Errorf("P2MR spend: unable to get redeem script: %w", err)
-	}
-
-	// Build the script tree from the single leaf to get the Merkle proof.
-	// For multi-leaf trees, the wallet would store the full tree and select
-	// the appropriate leaf.
-	leaf := txscript.NewBaseTapLeaf(redeemScript)
-	tree := txscript.AssembleTaprootScriptTree(leaf)
-	proof := tree.LeafMerkleProofs[0]
-
-	cb := &txscript.MerkleRootControlBlock{
-		LeafVersion:    txscript.BaseLeafVersion,
-		InclusionProof: proof.InclusionProof,
-	}
-	cbBytes, err := cb.ToBytes()
-	if err != nil {
-		return err
-	}
-
-	sig, err := txscript.RawTxInTapscriptSignature(
-		tx, hashCache, idx, inputValue, pkScript,
-		leaf, txscript.SigHashDefault, privKey,
-	)
-	if err != nil {
-		return err
-	}
-
-	txIn.SetWitness(wire.TxWitness{sig, redeemScript, cbBytes})
-
-	return nil
-}
-
-// AddAllInputScripts modifies an authored transaction by adding inputs scripts
-// for each input of an authored transaction.  Private keys and redeem scripts
-// are looked up using a SecretsSource based on the previous output script.
-func (tx *AuthoredTx) AddAllInputScripts(secrets SecretsSource) error {
-	return AddAllInputScripts(
-		tx.Tx, tx.PrevScripts, tx.PrevInputValues, secrets,
-	)
-}
-
-// TXPrevOutFetcher creates a txscript.PrevOutFetcher from a given slice of
-// previous pk scripts and input values.
-func TXPrevOutFetcher(tx *wire.MsgTx, prevPkScripts [][]byte,
-	inputValues []btcutil.Amount) (*txscript.MultiPrevOutFetcher, error) {
-
-	if len(tx.TxIn) != len(prevPkScripts) {
-		return nil, errors.New("tx.TxIn and prevPkScripts slices " +
-			"must have equal length")
-	}
-	if len(tx.TxIn) != len(inputValues) {
-		return nil, errors.New("tx.TxIn and inputValues slices " +
-			"must have equal length")
-	}
-
 	fetcher := txscript.NewMultiPrevOutFetcher(nil)
-	for idx, txin := range tx.TxIn {
-		fetcher.AddPrevOut(txin.PreviousOutPoint, &wire.TxOut{
-			Value:    int64(inputValues[idx]),
-			PkScript: prevPkScripts[idx],
-		})
+	for i := range a.inputs {
+		input := &a.inputs[i]
+		if input.OutPoint != tx.TxIn[i].PreviousOutPoint {
+			return errors.New("transaction inputs changed after selection")
+		}
+		fetcher.AddPrevOut(input.OutPoint, &input.Previous)
 	}
-
-	return fetcher, nil
+	hashes := txscript.NewTxSigHashes(tx, fetcher)
+	for i, input := range a.inputs {
+		prev := &input.Previous
+		witness, err := input.Signer.SignInput(tx, hashes, i, prev)
+		if err != nil {
+			return fmt.Errorf("sign input %d: %w", i, err)
+		}
+		if witness.SerializeSize() > input.Signer.WitnessSize() {
+			return fmt.Errorf("input %d exceeds estimated witness size", i)
+		}
+		tx.TxIn[i].SetWitness(witness)
+		vm, err := txscript.NewEngine(prev.PkScript, tx, i, txscript.StandardVerifyFlags, nil,
+			hashes, prev.Value, fetcher)
+		if err != nil {
+			return fmt.Errorf("cannot create script engine: %w", err)
+		}
+		if err := vm.Execute(); err != nil {
+			return fmt.Errorf("cannot validate transaction input %d: %w", i, err)
+		}
+	}
+	actual := btcutil.NewTx(tx)
+	if err := blockchain.CheckTransactionSanity(actual); err != nil {
+		return err
+	}
+	if blockchain.GetTransactionVsize(actual) != a.VSize {
+		return errors.New("signed transaction size differs from estimate")
+	}
+	outputs, err := SumOutputValues(tx.TxOut)
+	if err != nil {
+		return err
+	}
+	if a.Fee < 0 || a.TotalInput-outputs != a.Fee {
+		return errors.New("signed transaction fee differs from estimate")
+	}
+	return nil
 }

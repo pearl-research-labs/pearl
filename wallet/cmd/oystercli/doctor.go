@@ -216,26 +216,30 @@ func checkRPC(cfg *config, c *client) []checkResult {
 	}
 	results = append(results, checkResult{"Wallet lock", checkPass, lockDetail})
 
-	if si, err := c.fetchSyncInfo(); err != nil {
+	si, err := c.syncStatus()
+	switch {
+	case err != nil:
 		results = append(results, checkResult{"Chain sync", checkFail,
 			"sync state unavailable: " + friendlyError(err)})
-	} else if si.synced {
+	case si.Synced:
 		detail := "synced"
-		if si.height > 0 {
-			detail = fmt.Sprintf("synced at height %d", si.height)
+		if si.BlockHeight > 0 {
+			detail = fmt.Sprintf("synced at height %d", si.BlockHeight)
 		}
 		results = append(results, checkResult{"Chain sync", checkPass, detail})
-	} else {
+	default:
 		results = append(results, checkResult{"Chain sync", checkWarn,
 			"still syncing: " + syncPercent(si)})
 	}
 
-	if info, err := c.info(); err == nil {
-		results = append(results, checkResult{"pearld", checkPass,
-			fmt.Sprintf("version %d, %d peer(s)", info.Version, info.Connections)})
-	} else {
-		results = append(results, checkResult{"pearld", checkWarn,
-			"getinfo failed (oyster cannot reach pearld): " + friendlyError(err)})
+	if si != nil {
+		level := checkPass
+		detail := fmt.Sprintf("%d connected, %d relay peers", si.Connections, si.RelayPeers)
+		if si.SendUnavailable != "" {
+			level = checkWarn
+			detail += ". " + si.SendUnavailable + ". Check the configured P2P endpoint and node services."
+		}
+		results = append(results, checkResult{"P2P", level, detail})
 	}
 	return results
 }

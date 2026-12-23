@@ -31,8 +31,6 @@ var (
 
 // Various constants needed for encryption scheme.
 const (
-	// Expose secretbox's Overhead const here for convenience.
-	Overhead  = secretbox.Overhead
 	KeySize   = 32
 	NonceSize = 24
 	DefaultN  = 16384 // 2^14
@@ -109,8 +107,18 @@ type SecretKey struct {
 	Parameters Parameters
 }
 
+// Bound both memory and work before converting on-disk uint64 values to
+// native ints. Released wallets use N=2^14 or 2^18, r=8, p=1.
+func validCost(n, r, p uint64) bool {
+	const maxBlocks = 1 << 22 // 512 MiB of 128-byte blocks.
+	return n > 1 && n&(n-1) == 0 && r > 0 && p > 0 && n <= maxBlocks/r && p <= maxBlocks/(n*r)
+}
+
 // deriveKey fills out the Key field.
 func (sk *SecretKey) deriveKey(password *[]byte) error {
+	if !validCost(uint64(sk.Parameters.N), uint64(sk.Parameters.R), uint64(sk.Parameters.P)) {
+		return ErrMalformed
+	}
 	key, err := scrypt.Key(*password, sk.Parameters.Salt[:],
 		sk.Parameters.N,
 		sk.Parameters.R,
@@ -178,12 +186,13 @@ func (sk *SecretKey) Unmarshal(marshalled []byte) error {
 	marshalled = marshalled[KeySize:]
 	copy(params.Digest[:], marshalled[:sha256.Size])
 	marshalled = marshalled[sha256.Size:]
-	params.N = int(binary.LittleEndian.Uint64(marshalled[:8]))
-	marshalled = marshalled[8:]
-	params.R = int(binary.LittleEndian.Uint64(marshalled[:8]))
-	marshalled = marshalled[8:]
-	params.P = int(binary.LittleEndian.Uint64(marshalled[:8]))
-
+	n := binary.LittleEndian.Uint64(marshalled)
+	r := binary.LittleEndian.Uint64(marshalled[8:])
+	p := binary.LittleEndian.Uint64(marshalled[16:])
+	if !validCost(n, r, p) {
+		return ErrMalformed
+	}
+	params.N, params.R, params.P = int(n), int(r), int(p)
 	return nil
 }
 

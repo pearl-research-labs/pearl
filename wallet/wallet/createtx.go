@@ -1,567 +1,320 @@
 // Copyright (c) 2025-2026 The Pearl Research Labs
-// Copyright (c) 2025-2026 The Pearl Research Labs
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
 package wallet
 
 import (
+	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
-	"math/rand"
-	"sort"
+	"iter"
+	"slices"
 
-	"github.com/pearl-research-labs/pearl/node/btcec"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
+	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
+	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet/txauthor"
-	"github.com/pearl-research-labs/pearl/wallet/wallet/txsizes"
+	"github.com/pearl-research-labs/pearl/wallet/wallet/txrules"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
-	"github.com/pearl-research-labs/pearl/wallet/wtxmgr"
 )
 
-func makeInputSource(eligible []Coin) txauthor.InputSource {
-	// Current inputs and their total value. These are closed over by the
-	// returned input source and reused across multiple calls.
-	currentTotal := btcutil.Amount(0)
-	currentInputs := make([]*wire.TxIn, 0, len(eligible))
-	currentScripts := make([][]byte, 0, len(eligible))
-	currentInputValues := make([]btcutil.Amount, 0, len(eligible))
-
-	return func(target btcutil.Amount) (btcutil.Amount, []*wire.TxIn,
-		[]btcutil.Amount, [][]byte, error) {
-
-		for currentTotal < target && len(eligible) != 0 {
-			nextCredit := eligible[0]
-			prevOut := nextCredit.TxOut
-			outpoint := nextCredit.OutPoint
-			eligible = eligible[1:]
-
-			nextInput := wire.NewTxIn(&outpoint, nil, nil)
-			currentTotal += btcutil.Amount(prevOut.Value)
-			currentInputs = append(currentInputs, nextInput)
-			currentScripts = append(
-				currentScripts, prevOut.PkScript,
-			)
-			currentInputValues = append(
-				currentInputValues,
-				btcutil.Amount(prevOut.Value),
-			)
+// inputCandidates binds each credit to the signer that knows its witness format.
+func (v *spendView) inputCandidates(credits []*ownedOutput) iter.Seq[txauthor.Input] {
+	return func(yield func(txauthor.Input) bool) {
+		var pending bool
+		for _, c := range credits {
+			input := txauthor.Input{
+				OutPoint: c.OutPoint,
+				Previous: wire.TxOut{Value: int64(c.Amount), PkScript: c.PkScript},
+			}
+			if tr, ok := c.ManagedAddress.(waddrmgr.ManagedTaprootAddress); ok {
+				input.Signer = txauthor.TaprootSigner{Key: tr.PrivKey, Root: tr.TapscriptRoot()}
+			}
+			pending = pending || c.Height < 0
+			if pending {
+				input.Fits = v.fitsInputs
+			}
+			if !yield(input) {
+				return
+			}
 		}
-
-		return currentTotal, currentInputs, currentInputValues,
-			currentScripts, nil
 	}
 }
 
-// constantInputSource creates an input source function that always returns the
-// static set of user-selected UTXOs.
-func constantInputSource(eligible []wtxmgr.Credit) txauthor.InputSource {
-	// Current inputs and their total value. These won't change over
-	// different invocations as we want our inputs to remain static since
-	// they're selected by the user.
-	currentTotal := btcutil.Amount(0)
-	currentInputs := make([]*wire.TxIn, 0, len(eligible))
-	currentScripts := make([][]byte, 0, len(eligible))
-	currentInputValues := make([]btcutil.Amount, 0, len(eligible))
+// authorPayment tries confirmed funds first. With pending change, try
+// bounded alternatives for package and fee constraints. These attempts
+// only build unsigned transactions, never retry signing or publication.
+func (v *spendView) authorPayment(coins []*ownedOutput, outputs []*wire.TxOut,
+	rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
 
-	for _, credit := range eligible {
-		nextInput := wire.NewTxIn(&credit.OutPoint, nil, nil)
-		currentTotal += credit.Amount
-		currentInputs = append(currentInputs, nextInput)
-		currentScripts = append(currentScripts, credit.PkScript)
-		currentInputValues = append(currentInputValues, credit.Amount)
-	}
-
-	return func(target btcutil.Amount) (btcutil.Amount, []*wire.TxIn,
-		[]btcutil.Amount, [][]byte, error) {
-
-		return currentTotal, currentInputs, currentInputValues,
-			currentScripts, nil
-	}
-}
-
-// secretSource is an implementation of txauthor.SecretSource for the wallet's
-// address manager.
-type secretSource struct {
-	*waddrmgr.Manager
-	addrmgrNs walletdb.ReadBucket
-}
-
-func (s secretSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool, error) {
-	ma, err := s.Address(s.addrmgrNs, addr)
-	if err != nil {
-		return nil, false, err
-	}
-
-	mpka, ok := ma.(waddrmgr.ManagedPubKeyAddress)
-	if !ok {
-		e := fmt.Errorf("managed address type for %v is `%T` but "+
-			"want waddrmgr.ManagedPubKeyAddress", addr, ma)
-		return nil, false, e
-	}
-	privKey, err := mpka.PrivKey()
-	if err != nil {
-		return nil, false, err
-	}
-	return privKey, ma.Compressed(), nil
-}
-
-func (s secretSource) GetScript(addr btcutil.Address) ([]byte, error) {
-	ma, err := s.Address(s.addrmgrNs, addr)
-	if err != nil {
-		return nil, err
-	}
-
-	msa, ok := ma.(waddrmgr.ManagedScriptAddress)
-	if !ok {
-		e := fmt.Errorf("managed address type for %v is `%T` but "+
-			"want waddrmgr.ManagedScriptAddress", addr, ma)
-		return nil, e
-	}
-	return msa.Script()
-}
-
-// txToOutputs creates a signed transaction which includes each output from
-// outputs. Previous outputs to redeem are chosen from the passed account's
-// UTXO set and minconf policy. An additional output may be added to return
-// change to the wallet. This output will have an address generated from the
-// given key scope and account. If a key scope is not specified, the address
-// will always be generated from the P2WKH key scope. An appropriate fee is
-// included based on the wallet's current relay fee. The wallet must be
-// unlocked to create the transaction.
-//
-// NOTE: The dryRun argument can be set true to create a tx that doesn't alter
-// the database. A tx created with this set to true will intentionally have no
-// input scripts added and SHOULD NOT be broadcasted.
-func (w *Wallet) txToOutputs(outputs []*wire.TxOut,
-	coinSelectKeyScope, changeKeyScope *waddrmgr.KeyScope,
-	account uint32, minconf int32, feeSatPerKb btcutil.Amount,
-	strategy CoinSelectionStrategy, dryRun bool,
-	selectedUtxos []wire.OutPoint,
-	allowUtxo func(utxo wtxmgr.Credit) bool) (
-	*txauthor.AuthoredTx, error) {
-
-	chainClient, err := w.requireChainClient()
-	if err != nil {
-		return nil, err
-	}
-
-	// Get current block's height and hash.
-	bs, err := chainClient.BlockStamp()
-	if err != nil {
-		return nil, err
-	}
-
-	// Fall back to default coin selection strategy if none is supplied.
-	if strategy == nil {
-		strategy = CoinSelectionLargest
-	}
-
-	// The addrMgrWithChangeSource function of the wallet creates a
-	// new change address. The address manager uses OnCommit on the
-	// walletdb tx to update the in-memory state of the account
-	// state. But because the commit happens _after_ the account
-	// manager internal lock has been released, there is a chance
-	// for the address index to be accessed concurrently, even
-	// though the closure in OnCommit re-acquires the lock. To avoid
-	// this issue, we surround the whole address creation process
-	// with a lock.
-	w.newAddrMtx.Lock()
-	defer w.newAddrMtx.Unlock()
-
-	var tx *txauthor.AuthoredTx
-	err = walletdb.Update(w.db, func(dbtx walletdb.ReadWriteTx) error {
-		addrmgrNs, changeSource, err := w.addrMgrWithChangeSource(
-			dbtx, changeKeyScope, account,
-		)
-		if err != nil {
-			return err
+	author := func() (*txauthor.AuthoredTx, error) {
+		inputs := v.inputCandidates(coins)
+		if maximum {
+			return txauthor.NewMaxTransaction(outputs[0].PkScript, rate, inputs)
 		}
-
-		eligible, err := w.findEligibleOutputs(
-			dbtx, coinSelectKeyScope, account, minconf,
-			bs, allowUtxo,
-		)
-		if err != nil {
-			return err
-		}
-
-		var inputSource txauthor.InputSource
-		if len(selectedUtxos) > 0 {
-			seen := make(map[wire.OutPoint]struct{}, len(selectedUtxos))
-			for _, op := range selectedUtxos {
-				if _, dup := seen[op]; dup {
-					return errors.New("selected UTXOs contain " +
-						"duplicate values")
-				}
-				seen[op] = struct{}{}
-			}
-
-			eligibleByOutpoint := make(
-				map[wire.OutPoint]wtxmgr.Credit,
-			)
-
-			for _, e := range eligible {
-				eligibleByOutpoint[e.OutPoint] = e
-			}
-
-			var eligibleSelectedUtxo []wtxmgr.Credit
-			for _, outpoint := range selectedUtxos {
-				e, ok := eligibleByOutpoint[outpoint]
-
-				if !ok {
-					return fmt.Errorf("selected outpoint "+
-						"not eligible for "+
-						"spending: %v", outpoint)
-				}
-				eligibleSelectedUtxo = append(
-					eligibleSelectedUtxo, e,
-				)
-			}
-
-			inputSource = constantInputSource(eligibleSelectedUtxo)
-
-		} else {
-			// Wrap our coins in a type that implements the
-			// SelectableCoin interface, so we can arrange them
-			// according to the selected coin selection strategy.
-			wrappedEligible := make([]Coin, len(eligible))
-			for i := range eligible {
-				wrappedEligible[i] = Coin{
-					TxOut: wire.TxOut{
-						Value: int64(
-							eligible[i].Amount,
-						),
-						PkScript: eligible[i].PkScript,
-					},
-					OutPoint: eligible[i].OutPoint,
-				}
-			}
-
-			arrangedCoins, err := strategy.ArrangeCoins(
-				wrappedEligible, feeSatPerKb,
-			)
-			if err != nil {
-				return err
-			}
-			inputSource = makeInputSource(arrangedCoins)
-		}
-
-		tx, err = txauthor.NewUnsignedTransaction(
-			outputs, feeSatPerKb, inputSource, changeSource,
-		)
-		if err != nil {
-			return err
-		}
-
-		// Randomize change position, if change exists, before signing.
-		// This doesn't affect the serialize size, so the change amount
-		// will still be valid.
-		if tx.ChangeIndex >= 0 {
-			tx.RandomizeChangePosition()
-		}
-
-		// If a dry run was requested, we return now before adding the
-		// input scripts, and don't commit the database transaction.
-		// By returning an error, we make sure the walletdb.Update call
-		// rolls back the transaction. But we'll react to this specific
-		// error outside of the DB transaction so we can still return
-		// the produced chain TX.
-		if dryRun {
-			return walletdb.ErrDryRunRollBack
-		}
-
-		// Before committing the transaction, we'll sign our inputs. If
-		// the inputs are part of a watch-only account, there's no
-		// private key information stored, so we'll skip signing such.
-		var watchOnly bool
-		if coinSelectKeyScope == nil {
-			// If a key scope wasn't specified, then coin selection
-			// was performed from the default wallet accounts
-			// (NP2WKH, P2WKH, P2TR), so any key scope provided
-			// doesn't impact the result of this call.
-			watchOnly, err = w.Manager.IsWatchOnlyAccount(
-				addrmgrNs, waddrmgr.KeyScopeBIP0086, account,
-			)
-		} else {
-			watchOnly, err = w.Manager.IsWatchOnlyAccount(
-				addrmgrNs, *coinSelectKeyScope, account,
-			)
-		}
-		if err != nil {
-			return err
-		}
-		if !watchOnly {
-			err = tx.AddAllInputScripts(
-				secretSource{w.Manager, addrmgrNs},
-			)
-			if err != nil {
-				return err
-			}
-
-			err = validateMsgTx(
-				tx.Tx, tx.PrevScripts, tx.PrevInputValues,
-			)
-			if err != nil {
-				return err
-			}
-		}
-
-		if tx.ChangeIndex >= 0 && account == waddrmgr.ImportedAddrAccount {
-			changeAmount := btcutil.Amount(
-				tx.Tx.TxOut[tx.ChangeIndex].Value,
-			)
-			log.Warnf("Spend from imported account produced "+
-				"change: moving %v from imported account into "+
-				"default account.", changeAmount)
-		}
-
-		// Finally, we'll request the backend to notify us of the
-		// transaction that pays to the change address, if there is one,
-		// when it confirms.
-		if tx.ChangeIndex >= 0 {
-			changePkScript := tx.Tx.TxOut[tx.ChangeIndex].PkScript
-			_, addrs, _, err := txscript.ExtractPkScriptAddrs(
-				changePkScript, w.chainParams,
-			)
-			if err != nil {
-				return err
-			}
-			if err := chainClient.NotifyReceived(addrs); err != nil {
-				return err
-			}
-		}
-
-		return nil
-	})
-	if err != nil && !errors.Is(err, walletdb.ErrDryRunRollBack) {
-		return nil, err
+		template := [34]byte{txscript.OP_1, txscript.OP_DATA_32}
+		return txauthor.NewUnsignedTransaction(outputs, rate, inputs, template[:])
 	}
-
-	return tx, nil
-}
-
-func (w *Wallet) findEligibleOutputs(dbtx walletdb.ReadTx,
-	keyScope *waddrmgr.KeyScope, account uint32, minconf int32,
-	bs *waddrmgr.BlockStamp,
-	allowUtxo func(utxo wtxmgr.Credit) bool) ([]wtxmgr.Credit, error) {
-
-	addrmgrNs := dbtx.ReadBucket(waddrmgrNamespaceKey)
-	txmgrNs := dbtx.ReadBucket(wtxmgrNamespaceKey)
-
-	unspent, err := w.TxStore.UnspentOutputs(txmgrNs)
-	if err != nil {
-		return nil, err
+	retryable := func(err error) bool {
+		return errors.Is(err, txauthor.ErrInsufficientFunds) || errors.Is(err, txauthor.ErrTxTooLarge)
 	}
-
-	// TODO: Eventually all of these filters (except perhaps output locking)
-	// should be handled by the call to UnspentOutputs (or similar).
-	// Because one of these filters requires matching the output script to
-	// the desired account, this change depends on making wtxmgr a waddrmgr
-	// dependency and requesting unspent outputs for a single account.
-	eligible := make([]wtxmgr.Credit, 0, len(unspent))
-	for i := range unspent {
-		output := &unspent[i]
-
-		// Restrict the selected utxos if a filter function is provided.
-		if allowUtxo != nil &&
-			!allowUtxo(*output) {
-
+	best, err := author()
+	if len(coins) < 2 ||
+		coins[len(coins)-1].Height >= 0 ||
+		(err == nil && !maximum) ||
+		(err != nil && !retryable(err)) {
+		return best, err
+	}
+	// Try the most valuable coins at each depth before preferring
+	// smaller packages. Either count or size can be the binding limit.
+	sizes := make(map[chainhash.Hash]int64)
+	for id, ids := range v.verified {
+		sizes[id] = v.ancestorSize(ids)
+	}
+	byCount := func(a, b *ownedOutput) int {
+		return cmp.Compare(len(v.verified[a.Hash]), len(v.verified[b.Hash]))
+	}
+	byPackage := func(a, b *ownedOutput) int {
+		return cmp.Or(byCount(a, b), cmp.Compare(sizes[a.Hash], sizes[b.Hash]))
+	}
+	byValue := func(a, b *ownedOutput) int { return cmp.Compare(b.Amount, a.Amount) }
+	for _, order := range []func(a, b *ownedOutput) int{byCount, byPackage, byValue} {
+		if best != nil && !maximum {
+			break
+		}
+		if slices.IsSortedFunc(coins, order) {
 			continue
 		}
-
-		// Only include this output if it meets the required number of
-		// confirmations. Coinbase transactions must have reached
-		// maturity before their outputs may be spent.
-		if !hasMinConfs(minconf, output.Height, bs.Height) {
-			continue
-		}
-		if output.FromCoinBase {
-			target := int32(w.chainParams.CoinbaseMaturity)
-			if !hasMinConfs(target, output.Height, bs.Height) {
+		slices.SortStableFunc(coins, order)
+		next, nextErr := author()
+		if nextErr != nil {
+			if retryable(nextErr) {
 				continue
 			}
+			return nil, nextErr
 		}
-
-		// Locked unspent outputs are skipped.
-		if w.LockedOutpoint(output.OutPoint) {
-			continue
+		if best == nil || next.TotalInput-next.Fee > best.TotalInput-best.Fee {
+			best, err = next, nil
 		}
-
-		// Only include the output if it is associated with the passed
-		// account.
-		//
-		// TODO: Handle multisig outputs by determining if enough of the
-		// addresses are controlled.
-		_, addrs, _, err := txscript.ExtractPkScriptAddrs(
-			output.PkScript, w.chainParams)
-		if err != nil || len(addrs) != 1 {
-			continue
-		}
-		scopedMgr, addrAcct, err := w.Manager.AddrAccount(addrmgrNs, addrs[0])
-		if err != nil {
-			continue
-		}
-		if keyScope != nil && scopedMgr.Scope() != *keyScope {
-			continue
-		}
-		if addrAcct != account {
-			continue
-		}
-		eligible = append(eligible, *output)
 	}
-	return eligible, nil
+	return best, err
 }
 
-// inputYieldsPositively returns a boolean indicating whether this input yields
-// positively if added to a transaction. This determination is based on the
-// best-case added virtual size. For edge cases this function can return true
-// while the input is yielding slightly negative as part of the final
-// transaction.
-func inputYieldsPositively(credit *wire.TxOut,
-	feeRatePerKb btcutil.Amount) bool {
-
-	inputSize := txsizes.GetMinInputVirtualSize(credit.PkScript)
-	inputFee := feeRatePerKb * btcutil.Amount(inputSize) / 1000
-
-	return inputFee < btcutil.Amount(credit.Value)
+// PaymentQuote reports the cost of a proposed payment in grains. Quoting
+// never derives a change address, unlocks keys or reserves any inputs.
+type PaymentQuote struct {
+	Amount, Fee, Change btcutil.Amount
+	InputCount          int
+	VSize               int64
+	Tip                 waddrmgr.BlockStamp
+	Ancestors           []chainhash.Hash
+	// Inputs lists the planned inputs in transaction order. A review must
+	// repeat them, so it approves one payment from these inputs only.
+	Inputs []wire.OutPoint
 }
 
-// addrMgrWithChangeSource returns the address manager bucket and a change
-// source that returns change addresses from said address manager. The change
-// addresses will come from the specified key scope and account, unless a key
-// scope is not specified. In that case, change addresses will always come from
-// the P2WKH key scope.
-func (w *Wallet) addrMgrWithChangeSource(dbtx walletdb.ReadWriteTx,
-	changeKeyScope *waddrmgr.KeyScope, account uint32) (
-	walletdb.ReadWriteBucket, *txauthor.ChangeSource, error) {
-
-	// Determine the address type for change addresses of the given
-	// account.
-	if changeKeyScope == nil {
-		changeKeyScope = &waddrmgr.KeyScopeBIP0086
-	}
-	addrType := waddrmgr.ScopeAddrMap[*changeKeyScope].InternalAddrType
-	if addrType != waddrmgr.TaprootPubKey {
-		return nil, nil, fmt.Errorf("unsupported address type: %v", addrType)
-	}
-
-	// It's possible for the account to have an address schema override, so
-	// prefer that if it exists.
-	addrmgrNs := dbtx.ReadWriteBucket(waddrmgrNamespaceKey)
-
-	newChangeScript := func() ([]byte, error) {
-		// Derive the change output script. As a hack to allow spending
-		// from the imported account, change addresses are created from
-		// account 0.
-		var (
-			changeAddr btcutil.Address
-			err        error
-		)
-		if account == waddrmgr.ImportedAddrAccount {
-			changeAddr, err = w.newChangeAddress(
-				addrmgrNs, 0, *changeKeyScope,
-			)
-		} else {
-			changeAddr, err = w.newChangeAddress(
-				addrmgrNs, account, *changeKeyScope,
-			)
-		}
-		if err != nil {
-			return nil, err
-		}
-		return txscript.PayToAddrScript(changeAddr)
-	}
-
-	return addrmgrNs, &txauthor.ChangeSource{
-		ScriptSize: txsizes.P2TRPkScriptSize,
-		NewScript:  newChangeScript,
-	}, nil
+type paymentPlan struct {
+	PaymentQuote
+	authored *txauthor.AuthoredTx
+	account  *uint32 // nil pays from all accounts
+	minconf  int32
+	proofs   map[chainhash.Hash]chainhash.Hash
 }
 
-// validateMsgTx verifies transaction input scripts for tx.  All previous output
-// scripts from outputs redeemed by the transaction, in the same order they are
-// spent, must be passed in the prevScripts slice.
-func validateMsgTx(tx *wire.MsgTx, prevScripts [][]byte,
-	inputValues []btcutil.Amount) error {
+// QuotePayment accepts one output. For Max only its script is used. It pays
+// from all accounts, as SendPayment does with a nil account.
+func (w *Wallet) QuotePayment(output *wire.TxOut, minconf int32,
+	rate btcutil.Amount, maximum bool) (*PaymentQuote, error) {
 
-	inputFetcher, err := txauthor.TXPrevOutFetcher(
-		tx, prevScripts, inputValues,
-	)
+	plan, err := w.planPayment([]*wire.TxOut{output}, nil, minconf, rate, maximum)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	return &plan.PaymentQuote, nil
+}
 
-	hashCache := txscript.NewTxSigHashes(tx, inputFetcher)
-	for i, prevScript := range prevScripts {
-		vm, err := txscript.NewEngine(
-			prevScript, tx, i, txscript.StandardVerifyFlags, nil,
-			hashCache, int64(inputValues[i]), inputFetcher,
-		)
-		if err != nil {
-			return fmt.Errorf("cannot create script engine: %w", err)
+// ErrFeeRateTooLow is returned for rates below the local relay floor.
+var ErrFeeRateTooLow = errors.New("fee rate below the minimum relay rate")
+
+func (w *Wallet) planPayment(outputs []*wire.TxOut, account *uint32, minconf int32,
+	rate btcutil.Amount, maximum bool) (*paymentPlan, error) {
+
+	if len(outputs) == 0 {
+		return nil, txauthor.ErrNoOutputs
+	}
+	if maximum && len(outputs) != 1 {
+		return nil, errors.New("Max requires exactly one recipient")
+	}
+	if rate < txrules.DefaultRelayFeePerKb {
+		return nil, ErrFeeRateTooLow
+	}
+	if !maximum {
+		for _, out := range outputs {
+			if err := txrules.CheckOutput(out, txrules.DefaultRelayFeePerKb); err != nil {
+				return nil, err
+			}
 		}
-		err = vm.Execute()
-		if err != nil {
-			return fmt.Errorf("cannot validate transaction: %w", err)
+	}
+	v, err := w.spendSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	a, err := w.selectPayment(v, outputs, account, minconf, rate, maximum)
+	if err != nil {
+		return nil, err
+	}
+	ancestors := v.ancestors(a.Tx.TxIn)
+	if !v.fits(ancestors, a.VSize) {
+		return nil, errors.New("payment exceeds pending transaction limits")
+	}
+	var change btcutil.Amount
+	if a.ChangeIndex >= 0 {
+		change = btcutil.Amount(a.Tx.TxOut[a.ChangeIndex].Value)
+	}
+	inputs := make([]wire.OutPoint, len(a.Tx.TxIn))
+	for i, in := range a.Tx.TxIn {
+		inputs[i] = in.PreviousOutPoint
+	}
+	plan := &paymentPlan{
+		PaymentQuote: PaymentQuote{
+			Amount:     a.TotalInput - a.Fee - change,
+			Fee:        a.Fee,
+			Change:     change,
+			InputCount: len(a.Tx.TxIn),
+			VSize:      a.VSize,
+			Tip:        v.tip,
+			Ancestors:  ancestors,
+			Inputs:     inputs,
+		},
+		authored: a,
+		account:  account,
+		minconf:  minconf,
+		proofs:   make(map[chainhash.Hash]chainhash.Hash, len(ancestors)),
+	}
+	for _, id := range ancestors {
+		plan.proofs[id] = v.pending[id].WitnessHash()
+	}
+	return plan, nil
+}
+
+// selectPayment authors from the eligible coins of one account, or of the
+// whole wallet when account is nil. A payment from the whole wallet tries
+// each account alone in account order, so it joins coins of several
+// accounts, which links them on-chain, only when no single account can pay.
+// Max spends every eligible coin of the wallet.
+func (w *Wallet) selectPayment(v *spendView, outputs []*wire.TxOut, account *uint32, minconf int32,
+	rate btcutil.Amount, maximum bool) (*txauthor.AuthoredTx, error) {
+
+	eligible, err := w.candidates(v, account, minconf)
+	if err != nil {
+		return nil, err
+	}
+	if account == nil && !maximum {
+		var accounts []uint32
+		for _, out := range eligible {
+			if !slices.Contains(accounts, out.InternalAccount()) {
+				accounts = append(accounts, out.InternalAccount())
+			}
 		}
+		slices.Sort(accounts)
+		for _, id := range accounts {
+			coins := slices.DeleteFunc(slices.Clone(eligible), func(out *ownedOutput) bool {
+				return out.InternalAccount() != id
+			})
+			a, err := v.authorPayment(coins, outputs, rate, false)
+			if !errors.Is(err, txauthor.ErrInsufficientFunds) {
+				return a, err
+			}
+		}
+	}
+	return v.authorPayment(eligible, outputs, rate, maximum)
+}
+
+// PaymentReview is the user's approval for this submission only.
+type PaymentReview struct {
+	Max       bool
+	FeeLimit  btcutil.Amount
+	Ancestors []chainhash.Hash
+	// Inputs repeats the quoted inputs. Once a payment from them is
+	// recorded they are reserved, so the same review cannot pay again.
+	Inputs []wire.OutPoint
+}
+
+var ErrReviewRequired = errors.New("payment changed, review a new quote before sending")
+
+func (p *paymentPlan) checkReview(outputs []*wire.TxOut, review *PaymentReview) error {
+	if review == nil {
+		if len(p.Ancestors) != 0 {
+			return fmt.Errorf("%w: pending parents may be missing from peers and will not be sent automatically",
+				ErrReviewRequired)
+		}
+		return nil
+	}
+	if p.Fee > review.FeeLimit ||
+		!slices.Equal(p.Ancestors, review.Ancestors) ||
+		!slices.Equal(p.Inputs, review.Inputs) ||
+		(review.Max && p.Amount != btcutil.Amount(outputs[0].Value)) {
+		return ErrReviewRequired
 	}
 	return nil
 }
 
-// sortByAmount is a generic sortable type for sorting coins by their amount.
-type sortByAmount []Coin
-
-func (s sortByAmount) Len() int { return len(s) }
-func (s sortByAmount) Less(i, j int) bool {
-	return s[i].Value < s[j].Value
-}
-func (s sortByAmount) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
-
-// LargestFirstCoinSelector is an implementation of the CoinSelectionStrategy
-// that always selects the largest coins first.
-type LargestFirstCoinSelector struct{}
-
-// ArrangeCoins takes a list of coins and arranges them according to the
-// specified coin selection strategy and fee rate.
-func (*LargestFirstCoinSelector) ArrangeCoins(eligible []Coin,
-	_ btcutil.Amount) ([]Coin, error) {
-
-	sort.Sort(sort.Reverse(sortByAmount(eligible)))
-
-	return eligible, nil
-}
-
-// RandomCoinSelector is an implementation of the CoinSelectionStrategy that
-// selects coins at random. This prevents the creation of ever smaller UTXOs
-// over time that may never become economical to spend.
-type RandomCoinSelector struct{}
-
-// ArrangeCoins takes a list of coins and arranges them according to the
-// specified coin selection strategy and fee rate.
-func (*RandomCoinSelector) ArrangeCoins(eligible []Coin,
-	feeSatPerKb btcutil.Amount) ([]Coin, error) {
-
-	// Skip inputs that do not raise the total transaction output
-	// value at the requested fee rate.
-	positivelyYielding := make([]Coin, 0, len(eligible))
-	for _, output := range eligible {
-		output := output
-
-		if !inputYieldsPositively(&output.TxOut, feeSatPerKb) {
-			continue
-		}
-
-		positivelyYielding = append(positivelyYielding, output)
+// Revalidate after signing against the write transaction that reserves
+// the inputs. Never silently substitute a different input or ancestor.
+func (w *Wallet) recheckPayment(tx walletdb.ReadTx, p *paymentPlan, progress *chain.SyncProgress) error {
+	v, err := w.spendView(tx, spendLocks{w.submitting, w.lockedOutpoints})
+	if err != nil {
+		return err
 	}
+	if reason := syncStatus(progress, v.tip, w.ChainSynced()).SendUnavailable; reason != "" {
+		// The transaction was signed but never recorded. Reserve the
+		// preflight error for failures before signing.
+		return fmt.Errorf("%w: %s", ErrReviewRequired, reason)
+	}
+	v.proofs = p.proofs
+	for op, previous := range p.authored.PreviousOutputs {
+		current := v.outputs[op]
+		if !w.eligible(v, current, p.minconf) ||
+			(p.account != nil && current.InternalAccount() != *p.account) ||
+			int64(current.Amount) != previous.Value ||
+			!bytes.Equal(current.PkScript, previous.PkScript) {
+			return fmt.Errorf("%w: input %v is no longer available", ErrReviewRequired, op)
+		}
+	}
+	if !slices.Equal(v.ancestors(p.authored.Tx.TxIn), p.Ancestors) || !v.fits(p.Ancestors, p.VSize) {
+		return ErrReviewRequired
+	}
+	return nil
+}
 
-	rand.Shuffle(len(positivelyYielding), func(i, j int) {
-		positivelyYielding[i], positivelyYielding[j] =
-			positivelyYielding[j], positivelyYielding[i]
-	})
-
-	return positivelyYielding, nil
+func (w *Wallet) signPayment(plan *paymentPlan) error {
+	a := plan.authored
+	if a.ChangeIndex >= 0 {
+		account := uint32(waddrmgr.DefaultAccountNum)
+		if plan.account != nil {
+			account = *plan.account
+		}
+		w.newAddrMtx.Lock()
+		err := walletdb.Update(w.db, func(tx walletdb.ReadWriteTx) error {
+			addr, err := w.newChangeAddress(tx.ReadWriteBucket(waddrmgrNamespaceKey), account)
+			if err != nil {
+				return err
+			}
+			script, err := txscript.PayToAddrScript(addr)
+			if err != nil {
+				return err
+			}
+			return a.SetChange(script)
+		})
+		w.newAddrMtx.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return a.Sign()
 }

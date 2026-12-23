@@ -32,7 +32,7 @@ func TestAutoProvisionWritesSecureConfWhenAbsent(t *testing.T) {
 	// Secure defaults: SPV on, TLS untouched, and no pinned listener —
 	// oyster defaults to loopback on the active network's port, so the
 	// same conf must serve mainnet and testnet.
-	assert.Contains(t, text, "usespv=1")
+	assert.NotContains(t, text, "usespv")
 	assert.NotContains(t, text, "rpclisten=")
 	assert.NotContains(t, text, "noservertls")
 }
@@ -57,7 +57,7 @@ func TestAutoProvisionAppendsOnlyMissingCreds(t *testing.T) {
 	cfg.activeNet = mainNetForTest()
 	// A conf that configures the backend but has no credentials (the
 	// "ran with flags, lost the creds" case).
-	original := "[Application Options]\nusespv=1\naddpeer=seed.example.com:44108\n"
+	original := "[Application Options]\nconnect=seed.example.com:44108\n"
 	require.NoError(t, os.WriteFile(cfg.oysterConfPath(), []byte(original), 0o600))
 
 	require.NoError(t, autoProvision(cfg))
@@ -66,8 +66,8 @@ func TestAutoProvisionAppendsOnlyMissingCreds(t *testing.T) {
 	require.NoError(t, err)
 	text := string(content)
 	// Existing settings preserved verbatim; only creds appended.
-	assert.Contains(t, text, "usespv=1")
-	assert.Contains(t, text, "addpeer=seed.example.com:44108")
+	assert.NotContains(t, text, "usespv")
+	assert.Contains(t, text, "connect=seed.example.com:44108")
 	assert.NotEmpty(t, cfg.RPCUser)
 	assert.NotEmpty(t, cfg.RPCPass)
 	got := scrapeOysterConf(cfg.oysterConfPath())
@@ -87,7 +87,7 @@ func TestAutoProvisionTightensPermsBeforeAppendingCreds(t *testing.T) {
 	// A world-readable conf without credentials: os.WriteFile alone would
 	// leave the generated password readable by every local user.
 	require.NoError(t, os.WriteFile(cfg.oysterConfPath(),
-		[]byte("[Application Options]\nusespv=1\n"), 0o644))
+		[]byte("[Application Options]\n"), 0o644))
 
 	require.NoError(t, autoProvision(cfg))
 
@@ -101,8 +101,9 @@ func TestInsecureConfWarnings(t *testing.T) {
 	tests := []struct {
 		name    string
 		conf    string
-		wantSub string
+		wantSub string // empty when the conf is secure
 	}{
+		{"loopback listener is secure", "username=u\npassword=p\nrpclisten=127.0.0.1:44207\n", ""},
 		{"noservertls", "username=u\npassword=p\nnoservertls=1\n", "without TLS"},
 		{"wildcard listener", "username=u\npassword=p\nrpclisten=0.0.0.0:44207\n", "beyond localhost"},
 		{"empty host listener", "username=u\npassword=p\nrpclisten=:44207\n", "beyond localhost"},
@@ -113,18 +114,14 @@ func TestInsecureConfWarnings(t *testing.T) {
 			cfg.activeNet = mainNetForTest()
 			require.NoError(t, os.WriteFile(cfg.oysterConfPath(), []byte(tt.conf), 0o600))
 			warnings := insecureConfWarnings(cfg)
+			if tt.wantSub == "" {
+				assert.Empty(t, warnings)
+				return
+			}
 			require.NotEmpty(t, warnings)
 			assert.Contains(t, warnings[0], tt.wantSub)
 		})
 	}
-}
-
-func TestInsecureConfWarningsSecureConf(t *testing.T) {
-	cfg := &config{AppData: t.TempDir()}
-	cfg.activeNet = mainNetForTest()
-	require.NoError(t, os.WriteFile(cfg.oysterConfPath(),
-		[]byte("username=u\npassword=p\nrpclisten=127.0.0.1:44207\n"), 0o600))
-	assert.Empty(t, insecureConfWarnings(cfg))
 }
 
 func TestIsLoopbackListener(t *testing.T) {
@@ -152,4 +149,14 @@ func TestRandomHex(t *testing.T) {
 	b := randomHex(24)
 	assert.Len(t, a, 48)
 	assert.NotEqual(t, a, b)
+}
+
+func TestObsoleteConfigNotModified(t *testing.T) {
+	cfg := &config{AppData: t.TempDir(), RPCUser: "user", RPCPass: "pass"}
+	original := []byte("[Application Options]\nusername=user\npassword=pass\nusespv=1\npearldpassword=secret\n")
+	require.NoError(t, os.WriteFile(cfg.oysterConfPath(), original, 0600))
+	require.ErrorContains(t, autoProvision(cfg), "usespv")
+	got, err := os.ReadFile(cfg.oysterConfPath())
+	require.NoError(t, err)
+	require.Equal(t, original, got)
 }

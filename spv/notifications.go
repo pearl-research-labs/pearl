@@ -108,6 +108,10 @@ func (s *ChainService) handleQuery(state *peerState, querymsg interface{}) {
 		}
 
 	case connectNodeMsg:
+		if s.exclusive {
+			msg.reply <- errors.New("cannot add peers in exclusive mode")
+			return
+		}
 		// TODO: duplicate oneshots?
 		// Limit max number of total peers.
 		if state.Count() >= MaxPeers {

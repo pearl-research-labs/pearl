@@ -9,11 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
-	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
 	"github.com/pearl-research-labs/pearl/node/wire"
 )
@@ -77,7 +77,7 @@ func traced[T any](c *client, method string, fn func() (T, error)) (T, error) {
 
 // rawCall invokes an RPC method with positional params and decodes the result into out (skipped when out is nil). It
 // exists for the oyster extension methods that have no typed rpcclient binding.
-func (c *client) rawCall(method string, out interface{}, params ...interface{}) error {
+func (c *client) rawCall(method string, out any, params ...any) error {
 	rawParams := make([]json.RawMessage, 0, len(params))
 	for _, p := range params {
 		raw, err := json.Marshal(p)
@@ -102,8 +102,8 @@ func (c *client) rawCall(method string, out interface{}, params ...interface{}) 
 // isRPCErrorCode reports whether err is a btcjson RPC error with the given
 // code.
 func isRPCErrorCode(err error, code btcjson.RPCErrorCode) bool {
-	var rpcErr *btcjson.RPCError
-	return errors.As(err, &rpcErr) && rpcErr.Code == code
+	rpcErr, ok := errors.AsType[*btcjson.RPCError](err)
+	return ok && rpcErr.Code == code
 }
 
 // --- Status ---
@@ -124,70 +124,10 @@ func (c *client) walletLocked() (bool, error) {
 	return locked, err
 }
 
-// chainSynced reports the wallet's own caught-up flag. Unlike
-// getsyncprogress it works for both SPV and pearld-backed daemons.
-func (c *client) chainSynced() (bool, error) {
-	var synced bool
-	err := c.rawCall("chainsynced", &synced)
-	return synced, err
-}
-
-// syncInfo is a backend-agnostic view of the wallet's sync state.
-type syncInfo struct {
-	synced     bool
-	height     int32 // wallet height (best effort; 0 when unknown)
-	peerHeight int32 // best known peer height; only meaningful in SPV mode
-	peers      int32 // connected peer count; only meaningful in SPV mode
-	spv        bool  // true when getsyncprogress (SPV detail) was available
-}
-
-// fetchSyncInfo prefers the detailed SPV progress and falls back to the
-// chainsynced flag plus the wallet's best block for pearld-backed daemons,
-// where getsyncprogress always errors.
-func (c *client) fetchSyncInfo() (*syncInfo, error) {
-	if sp, err := c.syncStatus(); err == nil {
-		return &syncInfo{
-			synced:     sp.Synced,
-			height:     sp.BlockHeight,
-			peerHeight: sp.BestPeerHeight,
-			peers:      sp.Connections,
-			spv:        true,
-		}, nil
-	}
-
-	synced, err := c.chainSynced()
-	if err != nil {
-		return nil, err
-	}
-	info := &syncInfo{synced: synced}
-	if _, height, err := c.bestBlock(); err == nil {
-		info.height = height
-	}
-	return info, nil
-}
-
-func (c *client) info() (*btcjson.InfoWalletResult, error) {
-	return traced(c, "getinfo", c.rpc.GetInfo)
-}
-
-func (c *client) bestBlock() (*chainhash.Hash, int32, error) {
-	type result struct {
-		hash   *chainhash.Hash
-		height int32
-	}
-	res, err := traced(c, "getbestblock", func() (result, error) {
-		hash, height, err := c.rpc.GetBestBlock()
-		return result{hash, height}, err
-	})
-	return res.hash, res.height, err
-}
-
-// --- Balances and accounts ---
-
-func (c *client) balance(minConf int) (btcutil.Amount, error) {
-	return traced(c, "getbalance", func() (btcutil.Amount, error) {
-		return c.rpc.GetBalanceMinConf("*", minConf)
-	})
+func (c *client) snapshot() (*btcjson.GetBalanceSnapshotResult, error) {
+	var result btcjson.GetBalanceSnapshotResult
+	err := c.rawCall("getbalancesnapshot", &result, 1)
+	return &result, err
 }
 
 func (c *client) listAccounts(minConf int) (map[string]btcutil.Amount, error) {
@@ -204,20 +144,6 @@ func (c *client) accountNames() ([]string, error) {
 	return sortedKeys(accounts), nil
 }
 
-func (c *client) createAccount(name string) error {
-	_, err := traced(c, "createnewaccount", func() (struct{}, error) {
-		return struct{}{}, c.rpc.CreateNewAccount(name)
-	})
-	return err
-}
-
-func (c *client) renameAccount(oldName, newName string) error {
-	_, err := traced(c, "renameaccount", func() (struct{}, error) {
-		return struct{}{}, c.rpc.RenameAccount(oldName, newName)
-	})
-	return err
-}
-
 func (c *client) addressesByAccount(account string) ([]btcutil.Address, error) {
 	return traced(c, "getaddressesbyaccount", func() ([]btcutil.Address, error) {
 		return c.rpc.GetAddressesByAccount(account)
@@ -232,12 +158,6 @@ func (c *client) newAddress(account string) (btcutil.Address, error) {
 	})
 }
 
-func (c *client) currentAddress(account string) (btcutil.Address, error) {
-	return traced(c, "getaccountaddress", func() (btcutil.Address, error) {
-		return c.rpc.GetAccountAddress(account)
-	})
-}
-
 // --- Transactions ---
 
 func (c *client) listTransactions(count, from int) ([]btcjson.ListTransactionsResult, error) {
@@ -247,54 +167,78 @@ func (c *client) listTransactions(count, from int) ([]btcjson.ListTransactionsRe
 }
 
 func (c *client) transaction(txid string) (*btcjson.GetTransactionResult, error) {
-	hash, err := chainhash.NewHashFromStr(txid)
-	if err != nil {
-		return nil, err
-	}
-	return traced(c, "gettransaction", func() (*btcjson.GetTransactionResult, error) {
-		return c.rpc.GetTransaction(hash)
-	})
+	var tx btcjson.GetTransactionResult
+	err := c.rawCall("gettransaction", &tx, txid, false, true)
+	return &tx, err
 }
 
-// removeTransaction forgets a pending transaction and its pending dependents
-// on the daemon; the returned hashes are the removed ones, txid first.
-func (c *client) removeTransaction(txid string) ([]string, error) {
+func (c *client) removeTransaction(txid string, descendants []string) ([]string, error) {
 	var res btcjson.RemoveTransactionResult
-	if err := c.rawCall("removetransaction", &res, txid); err != nil {
+	err := c.rawCall("removetransaction", &res, txid, descendants)
+	if _, ok := errors.AsType[*btcjson.RPCError](err); ok {
 		return nil, err
 	}
-	return res.Removed, nil
+	if err == nil && slices.Contains(res.Removed, txid) {
+		return res.Removed, nil
+	}
+
+	// A missing reply may follow a successful commit. Only read back state.
+	tx, err := c.transaction(txid)
+	switch {
+	case isRPCErrorCode(err, btcjson.ErrRPCNoTxInfo):
+		return nil, errors.New("payment is absent locally but may still confirm on the network")
+	case err != nil || tx.TxID != txid:
+		return nil, errors.New("removal outcome unknown. Check Transactions before reusing the funds")
+	case tx.Confirmations > 0:
+		return nil, errors.New("payment has confirmed")
+	case tx.BlockHash != "":
+		return nil, errors.New("wallet lists a block for this payment. Wait for synchronization")
+	default:
+		return nil, errors.New("payment is still pending in this wallet")
+	}
 }
 
-// rebroadcastTransaction announces a pending transaction again, pending
-// ancestors first; the returned hashes are the ones a peer requested.
-func (c *client) rebroadcastTransaction(txid string) ([]string, error) {
+func (c *client) rebroadcastTransaction(txid string, parents []string) (*btcjson.RebroadcastTransactionResult, error) {
 	var res btcjson.RebroadcastTransactionResult
-	if err := c.rawCall("rebroadcasttransaction", &res, txid); err != nil {
+	err := c.rawCall("rebroadcasttransaction", &res, txid, parents)
+	if _, ok := errors.AsType[*btcjson.RPCError](err); ok {
 		return nil, err
 	}
-	return res.Announced, nil
+	if err != nil || res.Announced == nil {
+		return nil, errors.New("missing rebroadcast reply. Some or all transactions may already have been announced")
+	}
+	return &res, nil
 }
 
-// isNotRelayedError recognizes the fresh-send preflight code, which guarantees no transaction was signed.
-func isNotRelayedError(err error) bool {
-	return isRPCErrorCode(err, btcjson.ErrRPCClientNotConnected)
-}
+// quote asks for a payment from the whole wallet.
+func (c *client) quote(address string,
+	amount, rate btcutil.Amount, maximum bool) (*btcjson.GetPaymentQuoteResult, error) {
 
-func (c *client) send(fromAccount, toAddress string, amount btcutil.Amount, feeRatePerKb float64, minConf int) (*chainhash.Hash, error) {
-	addr, err := btcutil.DecodeAddress(toAddress, c.cfg.activeNet.Params)
-	if err != nil {
+	var res btcjson.GetPaymentQuoteResult
+	if err := c.rawCall("getpaymentquote", &res, address, int64(amount), int64(rate), 1, maximum); err != nil {
 		return nil, err
 	}
-	// Use sendmany rather than sendfrom: oyster gates sendfrom on an
-	// RPC-typed chain client, so it fails with "Chain RPC is inactive" in
-	// SPV mode even though the broadcast itself goes out over P2P. sendmany
-	// takes the same from-account, fee rate, and minconf and works with
-	// either backend (it is also what the desktop wallet uses).
-	amounts := map[btcutil.Address]btcutil.Amount{addr: amount}
-	return traced(c, "sendmany", func() (*chainhash.Hash, error) {
-		return c.rpc.SendManyMinConf(fromAccount, amounts, feeRatePerKb, minConf)
-	})
+	// The CLI requests confirmed inputs. Never approve an unexpected
+	// dependency that the user did not see in the review.
+	if len(res.Ancestors) != 0 {
+		return nil, errors.New("wallet returned unconfirmed parents for a confirmed-only payment")
+	}
+	if res.Amount <= 0 || (!maximum && res.Amount != int64(amount)) {
+		return nil, errors.New("wallet returned an unexpected payment amount")
+	}
+	return &res, nil
+}
+
+func (c *client) send(address string, rate btcutil.Amount,
+	maximum bool, q *btcjson.GetPaymentQuoteResult) (*btcjson.ReviewedSendResult, error) {
+
+	review := btcjson.PaymentReview{FeeLimit: q.Fee, Max: maximum, Ancestors: q.Ancestors, Inputs: q.Inputs}
+	var res btcjson.ReviewedSendResult
+	err := c.rawCall("sendpayment", &res, address, q.Amount, int64(rate), 1, review)
+	if err == nil && res.TxID == "" {
+		return nil, errors.New("missing payment ID in the wallet reply")
+	}
+	return &res, err
 }
 
 // --- Coins ---
@@ -341,17 +285,6 @@ func (c *client) lock() error {
 func (c *client) changePassphrase(old, new string) error {
 	_, err := traced(c, "walletpassphrasechange", func() (struct{}, error) {
 		return struct{}{}, c.rpc.WalletPassphraseChange(old, new)
-	})
-	return err
-}
-
-func (c *client) importPrivKey(wif string, rescan bool) error {
-	decoded, err := btcutil.DecodeWIF(wif)
-	if err != nil {
-		return fmt.Errorf("invalid WIF key: %w", err)
-	}
-	_, err = traced(c, "importprivkey", func() (struct{}, error) {
-		return struct{}{}, c.rpc.ImportPrivKeyRescan(decoded, "imported", rescan)
 	})
 	return err
 }

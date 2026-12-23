@@ -1,6 +1,7 @@
 package wallet
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
@@ -23,8 +24,7 @@ type pendingChain struct {
 func newPendingChain(t *testing.T) *pendingChain {
 	t.Helper()
 
-	w, cleanup := testWallet(t)
-	t.Cleanup(cleanup)
+	w := testWallet(t)
 	client := &scriptedChainClient{}
 	w.chainClient = client
 	funding := fundWallet(t, w, 100_000)
@@ -43,7 +43,7 @@ func TestRemoveTransaction(t *testing.T) {
 	t.Run("takes pending dependents and frees the inputs", func(t *testing.T) {
 		pc := newPendingChain(t)
 
-		removed, err := pc.w.RemoveTransaction(pc.parent.TxHash())
+		removed, err := pc.w.RemoveTransaction(pc.parent.TxHash(), pc.child.TxHash())
 		require.NoError(t, err)
 		assert.Equal(t, []chainhash.Hash{pc.parent.TxHash(), pc.child.TxHash()}, removed)
 
@@ -71,7 +71,7 @@ func TestRemoveTransaction(t *testing.T) {
 func TestPendingTxOpsRefuseNonPending(t *testing.T) {
 	tests := []struct {
 		name string
-		op   func(*Wallet, chainhash.Hash) ([]chainhash.Hash, error)
+		op   func(*Wallet, chainhash.Hash, ...chainhash.Hash) ([]chainhash.Hash, error)
 	}{
 		{"remove", (*Wallet).RemoveTransaction},
 		{"rebroadcast", (*Wallet).RebroadcastTransaction},
@@ -94,6 +94,10 @@ func TestPendingTxOpsRefuseNonPending(t *testing.T) {
 
 func TestRebroadcastTransaction(t *testing.T) {
 	notRelayed := fmt.Errorf("%w: no peer requested", chain.ErrTxNotRelayed)
+	inMempool := fmt.Errorf("%w: in a peer's mempool", chain.ErrTxAlreadyInMempool)
+	confirmed := fmt.Errorf("%w: in a peer's chain", chain.ErrTxAlreadyConfirmed)
+	rejected := spvInvalid(t)
+	local := errors.New("local failure")
 
 	// replies are the backend's verdicts in announcement order, parent first; wantAnnounced indexes that order.
 	tests := []struct {
@@ -105,15 +109,16 @@ func TestRebroadcastTransaction(t *testing.T) {
 		{name: "announces pending ancestors first", replies: []error{nil, nil}, wantAnnounced: []int{0, 1}},
 		{name: "a silent parent does not stop the child", replies: []error{notRelayed, nil}, wantAnnounced: []int{1}},
 		{name: "a silent child fails", replies: []error{notRelayed, notRelayed}, wantErr: chain.ErrTxNotRelayed},
-		{name: "a rejected parent stops it", replies: []error{chain.ErrMissingInputs}, wantErr: chain.ErrMissingInputs},
+		{name: "a rejected parent stops it", replies: []error{rejected}, wantAnnounced: []int{0}, wantErr: rejected},
+		{name: "a local failure has no requester", replies: []error{local}, wantErr: local},
 		{
-			name:          "already known counts as announced",
-			replies:       []error{chain.ErrTxAlreadyKnown, chain.ErrTxAlreadyKnown},
+			name:          "already in mempool counts as announced",
+			replies:       []error{inMempool, inMempool},
 			wantAnnounced: []int{0, 1},
 		},
 		{
 			name:          "already confirmed counts as announced",
-			replies:       []error{chain.ErrTxAlreadyConfirmed, chain.ErrTxAlreadyConfirmed},
+			replies:       []error{confirmed, confirmed},
 			wantAnnounced: []int{0, 1},
 		},
 	}
@@ -131,18 +136,18 @@ func TestRebroadcastTransaction(t *testing.T) {
 				return tt.replies[len(sent)-1]
 			}
 
-			announced, err := pc.w.RebroadcastTransaction(pc.child.TxHash())
+			announced, err := pc.w.RebroadcastTransaction(pc.child.TxHash(), pc.parent.TxHash())
 			assert.Equal(t, order[:len(tt.replies)], sent)
 			if tt.wantErr != nil {
 				assert.ErrorIs(t, err, tt.wantErr)
 			} else {
 				require.NoError(t, err)
-				want := make([]chainhash.Hash, 0, len(tt.wantAnnounced))
-				for _, i := range tt.wantAnnounced {
-					want = append(want, order[i])
-				}
-				assert.Equal(t, want, announced)
 			}
+			var want []chainhash.Hash
+			for _, i := range tt.wantAnnounced {
+				want = append(want, order[i])
+			}
+			assert.Equal(t, want, announced)
 
 			unmined, unspent := walletTxState(t, pc.w)
 			assert.Len(t, unmined, 2, "a rebroadcast never drops a record")
@@ -170,4 +175,94 @@ func TestUnminedAncestry(t *testing.T) {
 	assert.Equal(t, []*wire.MsgTx{a, b, c}, unminedAncestry(c.TxHash(), unmined))
 	assert.Equal(t, []*wire.MsgTx{a}, unminedAncestry(a.TxHash(), unmined))
 	assert.Empty(t, unminedAncestry(chainhash.Hash{0xdd}, unmined))
+}
+
+// Peer rejections still identify a requester. Duplicates need no warning.
+func TestRebroadcastTransactionBackendErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		reply     func(*testing.T) error
+		duplicate bool
+	}{
+		{
+			name: "spv in mempool", duplicate: true,
+			reply: func(t *testing.T) error {
+				return spvPeerReject(t, wire.RejectDuplicate, "already have transaction in mempool")
+			},
+		},
+		{
+			name: "spv already confirmed", duplicate: true,
+			reply: func(t *testing.T) error {
+				return spvPeerReject(t, wire.RejectDuplicate, "transaction already exists in blockchain")
+			},
+		},
+		{
+			name: "spv database assertion",
+			reply: func(t *testing.T) error {
+				return spvPeerReject(t, wire.RejectInvalid,
+					"rejected: assertion failed: database contains entry for spent tx output")
+			},
+		},
+		{name: "spv invalid", reply: spvInvalid},
+		{name: "spv not relayed", reply: spvNotRelayed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pc := newPendingChain(t)
+			reply := tt.reply(t)
+			pc.client.send = func(*wire.MsgTx) error { return reply }
+
+			announced, err := pc.w.RebroadcastTransaction(pc.parent.TxHash())
+			if tt.duplicate {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, reply)
+			}
+			if errors.Is(reply, chain.ErrTxNotRelayed) {
+				assert.Nil(t, announced)
+			} else {
+				assert.Equal(t, []chainhash.Hash{pc.parent.TxHash()}, announced)
+			}
+
+			unmined, unspent := walletTxState(t, pc.w)
+			assert.Len(t, unmined, 2, "a rebroadcast never removes a pending transaction")
+			assert.False(t, hasOutPoint(unspent, pc.funding))
+			assert.False(t, hasOutPoint(unspent, pc.child.TxIn[0].PreviousOutPoint))
+		})
+	}
+}
+
+func TestPendingReviewChangesAndPartialRelay(t *testing.T) {
+	pc := newPendingChain(t)
+	pc.w.Lock()
+	parent, child := pc.parent.TxHash(), pc.child.TxHash()
+	preview, err := pc.w.TransactionDetails(&parent, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{child.String()}, preview.Descendants)
+	preview, err = pc.w.TransactionDetails(&child, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{parent.String()}, preview.Ancestors)
+	_, err = pc.w.RemoveTransaction(parent)
+	require.ErrorIs(t, err, ErrDependenciesChanged)
+	var sent []chainhash.Hash
+	pc.client.send = func(tx *wire.MsgTx) error {
+		sent = append(sent, tx.WitnessHash())
+		if len(sent) == 2 {
+			return chain.ErrTxNotRelayed
+		}
+		return nil
+	}
+	_, err = pc.w.RebroadcastTransaction(child)
+	require.ErrorIs(t, err, ErrDependenciesChanged)
+	require.Empty(t, sent)
+	announced, err := pc.w.RebroadcastTransaction(child, parent)
+	require.ErrorIs(t, err, chain.ErrTxNotRelayed)
+	require.Equal(t, []chainhash.Hash{parent}, announced)
+	require.Equal(t, []chainhash.Hash{pc.parent.WitnessHash(), pc.child.WitnessHash()}, sent)
+	_, err = pc.w.RemoveTransaction(child)
+	require.NoError(t, err)
+	_, err = pc.w.RemoveTransaction(parent, child)
+	require.ErrorIs(t, err, ErrDependenciesChanged)
+	pending, _ := walletTxState(t, pc.w)
+	require.Len(t, pending, 1)
 }
