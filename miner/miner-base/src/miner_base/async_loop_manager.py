@@ -333,7 +333,9 @@ class AsyncLoopManager:
         """Send the gateway the hashes credited since the last successful report.
 
         Called from the poll thread, which owns ``self._client``; skipped while
-        disconnected, and the amount is sent once the poll reconnects.
+        disconnected, and the amount is sent once the poll reconnects. At least
+        once: if the gateway counts a report but its reply is lost, the amount
+        is sent again, so the gateway's total can overcount by one interval.
         """
         with self._lifecycle_cond:
             client = self._client
