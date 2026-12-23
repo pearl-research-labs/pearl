@@ -151,6 +151,8 @@ Shared miner knobs (`MINER_`-prefixed, `miner_base.settings`): `MINER_NO_MINING`
 ## Running the Docker image
 
 ```bash
+# /metrics is unauthenticated: the image keeps it on loopback, so this binds it
+# inside the container and publishes it on the host's loopback only.
 docker run --rm -it --gpus all -p 8000:8000 -p 8337:8337 \
   -p 127.0.0.1:8339:8339 -e GATEWAY_METRICS_BIND=0.0.0.0:8339 \
   -e MINER_NO_GATEWAY=0 -e PEARLD_RPC_URL=http://172.17.0.1:44107/ -e HF_TOKEN=<TOKEN> \
@@ -162,9 +164,7 @@ docker run --rm -it --gpus all -p 8000:8000 -p 8337:8337 \
 
 `--quantization pearl` encodes the mineable layers and every eligible served
 forward mines; the container passes `"$@"` through to `vllm serve` unchanged.
-Set `MINER_NO_MINING=true` to run serve-only. The image keeps the gateway's
-unauthenticated `/metrics` endpoint on loopback; the example above binds it
-inside the container and publishes it on the host's loopback only.
+Set `MINER_NO_MINING=true` to run serve-only.
 
 ### Container lifecycle
 
