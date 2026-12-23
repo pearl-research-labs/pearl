@@ -1,4 +1,9 @@
-from pearl_stratum_proxy.protocol import POOL_DIFF_MAX_BITS, share_difficulty, valid_submit
+from pearl_stratum_proxy.protocol import (
+    POOL_DIFF_MAX_BITS,
+    encode_line,
+    share_difficulty,
+    valid_submit,
+)
 
 SUBMIT = ["gw1.rig", "job1", "0a0b0c0d", "6650a1b2", "ab" * 100]
 
@@ -9,9 +14,11 @@ def test_valid_submit():
     assert not valid_submit([*SUBMIT[:4], "zz"], 4)
     assert not valid_submit([*SUBMIT[:3], "6650a1b", SUBMIT[4]], 4)
     assert not valid_submit(SUBMIT[:4], 4)
-    # A full submit line must fit the pool's 128 KiB line limit.
-    assert valid_submit([*SUBMIT[:4], "ab" * 63_000], 4)
-    assert not valid_submit([*SUBMIT[:4], "ab" * 63_001], 4)
+    # The largest V4 cert passes, and its submit line fits the pool's 128 KiB limit.
+    largest = [f"{'p' * 90}.{'w' * 64}", *SUBMIT[1:4], "ab" * 63_201]
+    assert valid_submit(largest, 4)
+    assert len(encode_line({"id": 2**32, "method": "mining.submit", "params": largest})) < 2**17
+    assert not valid_submit([*SUBMIT[:4], "ab" * 63_202], 4)
 
 
 def test_share_difficulty():

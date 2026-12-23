@@ -17,9 +17,10 @@ ERR_UNAUTHORIZED = [24, "Unauthorized worker", None]
 ERR_NOT_SUBSCRIBED = [25, "Not subscribed", None]
 
 NTIME_HEX_LEN = 8
-# Keeps a full submit line under the pool's 128 KiB line limit: an oversized cert
-# would sever the shared pool connection for the whole fleet.
-MAX_ZKCERT_HEX_LEN = 126_000
+# The largest cert the node accepts: V4, with full public data, proof and three
+# ancestor headers. It must fit the pool's 128 KiB line limit, since an oversized
+# line would sever the shared pool connection for the whole fleet.
+MAX_ZKCERT_HEX_LEN = 2 * (4 + 32 + 4 + 832 + 4 + 62_000 + 1 + 3 * 108)
 
 # The pool's difficulty-1 target (Pearl's PoW limit).
 POOL_DIFF_MAX_BITS = 0x1B00FFFF

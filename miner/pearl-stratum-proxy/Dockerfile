@@ -10,7 +10,6 @@ COPY pyproject.toml uv.lock ./
 COPY miner/miner-base/pyproject.toml miner/miner-base/
 COPY miner/pearl-gateway/pyproject.toml miner/pearl-gateway/
 COPY miner/vllm-miner/pyproject.toml miner/vllm-miner/
-COPY miner/pearl-gemm-build-utils/pyproject.toml miner/pearl-gemm-build-utils/
 COPY miner/pearl-gemm/pyproject.toml miner/pearl-gemm/
 COPY py-pearl-mining/pyproject.toml py-pearl-mining/
 COPY miner/miner-utils miner/miner-utils

@@ -8,6 +8,8 @@ from pearl_stratum_proxy.server import StratumProxy
 from prometheus_client import REGISTRY
 
 SUBMIT = ["gw1.rig", "job1", "0a0b0c0d", "6650a1b2", "ab" * 100]
+# A cert-v4 job: the 11th param carries the 108-byte ancestor headers.
+NOTIFY_V4 = ["job1", "00" * 32, "", "", [], "", "", "", True, 4, ["11" * 108, "22" * 108]]
 
 
 class FakePool:
@@ -30,7 +32,7 @@ class FakePool:
             if msg["method"] == "mining.authorize":
                 for method, params in (
                     ("mining.set_difficulty", [0x1D00FFFF]),
-                    ("mining.notify", ["job1", "00" * 32, "", "", [], "", "", "", True, 0]),
+                    ("mining.notify", NOTIFY_V4),
                 ):
                     writer.write(
                         json.dumps({"id": None, "method": method, "params": params}).encode()
@@ -108,7 +110,7 @@ async def _attached(port: int) -> Gateway:
     assert (await gw.call("mining.subscribe", ["pearl-gateway/1.0"]))["result"] == [[], "abcd", 4]
     assert (await gw.call("mining.authorize", ["gw1.rig", "secret;d=64"]))["result"] is True
     assert (await gw.recv())["method"] == "mining.set_difficulty"
-    assert (await gw.recv())["params"][0] == "job1"
+    assert (await gw.recv())["params"] == NOTIFY_V4
     return gw
 
 
