@@ -47,15 +47,14 @@ by Merkle leaf size (``chunk_size``):
 Both shapes produce the balanced in-order tree over the block's 64 group
 terms, so the partials are bit-identical across leaves and load paths; the
 fp32 cross-group sum order is the only ulp-level freedom, absorbed by the
-protocol's ``_round_l2_to_grid`` exactly as for the previous accumulation
-orders.
+protocol's ``_round_l2_to_grid``.
 """
 
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Uint32
 
-from .._utils._stats_ops import _asm_f32, _asm_u32, bf16x2_hi_f32, bf16x2_lo_f32
+from .._utils._ptx import asm_f32, asm_u32, bf16x2_hi_f32, bf16x2_lo_f32
 from ..pre_quant._kernel import CHUNK_ELEMS as _CHUNK_ELEMS
 from ._blake3 import MSG_BLOCK_SIZE as _MSG_BLOCK_SIZE
 
@@ -75,25 +74,25 @@ _GROUPS_PER_UNIT = 2
 
 def _dp4a(a, b, c):
     """c + dot(a, b) over packed signed bytes (exact integer)."""
-    return _asm_u32("dp4a.s32.s32 $0, $1, $2, $3;", "=r,r,r,r", Uint32(a), Uint32(b), Uint32(c))
+    return asm_u32("dp4a.s32.s32 $0, $1, $2, $3;", "=r,r,r,r", Uint32(a), Uint32(b), Uint32(c))
 
 
 def _prmt(a, ctl):
     """Byte-permute of ``a`` (second source 0); nibble 8|i sign-replicates."""
-    return _asm_u32("prmt.b32 $0, $1, $2, $3;", "=r,r,r,r", Uint32(a), Uint32(0), Uint32(ctl))
+    return asm_u32("prmt.b32 $0, $1, $2, $3;", "=r,r,r,r", Uint32(a), Uint32(0), Uint32(ctl))
 
 
 def _max_s16x2(a, b):
-    return _asm_u32("max.s16x2 $0, $1, $2;", "=r,r,r", Uint32(a), Uint32(b))
+    return asm_u32("max.s16x2 $0, $1, $2;", "=r,r,r", Uint32(a), Uint32(b))
 
 
 def _min_s16x2(a, b):
-    return _asm_u32("min.s16x2 $0, $1, $2;", "=r,r,r", Uint32(a), Uint32(b))
+    return asm_u32("min.s16x2 $0, $1, $2;", "=r,r,r", Uint32(a), Uint32(b))
 
 
 def _neg_s16x2(a):
     """Per-lane negate: ~a + 1 (no cross-lane carry: |lane| <= 127)."""
-    return _asm_u32(
+    return asm_u32(
         "{\n\t"
         ".reg .b32 t, o;\n\t"
         "xor.b32 t, $1, 0xFFFFFFFF;\n\t"
@@ -107,7 +106,7 @@ def _neg_s16x2(a):
 
 def _select_f32(pred, a, b):
     """``a`` when ``pred`` (a 0/1 u32) is set, else ``b``; never rounds."""
-    return _asm_f32(
+    return asm_f32(
         "{\n\t.reg .pred p;\n\tsetp.ne.u32 p, $3, 0;\n\tselp.f32 $0, $1, $2, p;\n\t}",
         "=f,f,f,r",
         Float32(a),
@@ -135,7 +134,7 @@ def _group_absmax_q(w0, w1):
 
 def _u32_f32(v):
     """Exact u32 -> fp32 conversion (values stay far below 2^24)."""
-    return _asm_f32("cvt.rn.f32.u32 $0, $1;", "=f,r", Uint32(v))
+    return asm_f32("cvt.rn.f32.u32 $0, $1;", "=f,r", Uint32(v))
 
 
 def _unit_stats(rCodes, word, scale_word):

@@ -11,7 +11,7 @@ __all__ = ["register_pearl_miner_layer"]
 
 def __getattr__(name: str) -> object:
     if name == "register_pearl_miner_layer":
-        return importlib.import_module(".plugin", __name__).register_pearl_miner_layer
+        return importlib.import_module(".plugin.register", __name__).register_pearl_miner_layer
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

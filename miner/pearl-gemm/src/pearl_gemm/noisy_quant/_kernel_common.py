@@ -147,7 +147,12 @@ class _NoisyQuant:
     # block is narrower than the warp; the family's ``_e1_operand_row`` must
     # be a plain K slice.
     share_e1_rows = False
-    # The SM100 pad-plane variant omits the peel. See ``_NoisyQuantSm100``.
+    # The SM100 pad-plane variant (see ``_NoisyQuantSm100``): no peel, and A
+    # is all zeros except the nonce tail in its last row, so only the last
+    # (row_block, k_slice) CTA loads and opens A; every other CTA substitutes
+    # the exact opened value of a zero group, bf16(0 * s) == +0, without
+    # touching the blobs. The caller owns the zero-outside-that-slice
+    # precondition.
     pad_only = False
 
     def __init__(
@@ -160,7 +165,6 @@ class _NoisyQuant:
         consts: tuple = (0.0, 0.0),
         load_mode: NoiseLoadMode = NoiseLoadMode.RESIDENT,
         rows: int = 16,
-        nonce_tail_only: bool = False,
         factor_stages: int = 0,
     ):
         # bk == 64 would need an M=64 noise UMMA whose interleaved TMEM
@@ -177,13 +181,6 @@ class _NoisyQuant:
         assert msg_base
         assert rows in (16, 32, 64)
         assert isinstance(load_mode, NoiseLoadMode)
-        # In this variant, A is all zeros except the nonce tail in
-        # its last row, so only the last (row_block, k_slice) CTA loads and
-        # opens A; every other CTA substitutes the exact opened value of a
-        # zero group, bf16(0 * s) == +0, without touching the blobs. The
-        # caller owns the zero-outside-that-slice precondition.
-        assert isinstance(nonce_tail_only, bool)
-        self.nonce_tail_only = nonce_tail_only
         self.load_mode = load_mode
         self.rows = rows
         self.bk = bk
@@ -1001,7 +998,7 @@ class _NoisyQuant:
         so its producer is untouched. Architecture-neutral: the TMA producer
         is the same on every family.
         """
-        if cutlass.const_expr(self.nonce_tail_only):
+        if cutlass.const_expr(self.pad_only):
             if has_a:
                 self._produce_factors_and_a(
                     tma_aq,

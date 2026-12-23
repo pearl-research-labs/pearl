@@ -136,29 +136,29 @@ jobs:
       run: >-
         uv run pytest -n 8 --dist loadfile -v -m "$PYTEST_UNIT_MARKER"
         miner/vllm-miner
-        --ignore=miner/vllm-miner/tests/test_capture_gate.py
-        --ignore=miner/vllm-miner/tests/test_fp8_fallback.py
-        --ignore=miner/vllm-miner/tests/test_mining_config.py
-        --ignore=miner/vllm-miner/tests/test_no_mining_kill_switch.py
-        --ignore=miner/vllm-miner/tests/test_runtime_gpu.py
-        --ignore=miner/vllm-miner/tests/test_winner_callback.py
-        --ignore=miner/vllm-miner/tests/test_vllm_adapter.py
+        --ignore=miner/vllm-miner/tests/mining/test_gate.py
+        --ignore=miner/vllm-miner/tests/plugin/test_fp8_fallback.py
+        --ignore=miner/vllm-miner/tests/mining/test_lottery.py
+        --ignore=miner/vllm-miner/tests/mining/test_no_mining_kill_switch.py
+        --ignore=miner/vllm-miner/tests/mining/test_runtime_gpu.py
+        --ignore=miner/vllm-miner/tests/mining/test_winner_callback.py
+        --ignore=miner/vllm-miner/tests/plugin/test_vllm_adapter.py
 
     - name: Run GPU device tests (serial)
       run: >-
         uv run pytest -v
-        miner/vllm-miner/tests/test_capture_gate.py
-        miner/vllm-miner/tests/test_fp8_fallback.py
-        miner/vllm-miner/tests/test_mining_config.py
-        miner/vllm-miner/tests/test_no_mining_kill_switch.py
-        miner/vllm-miner/tests/test_runtime_gpu.py
-        miner/vllm-miner/tests/test_winner_callback.py
-        miner/vllm-miner/tests/test_vllm_adapter.py
+        miner/vllm-miner/tests/mining/test_gate.py
+        miner/vllm-miner/tests/plugin/test_fp8_fallback.py
+        miner/vllm-miner/tests/mining/test_lottery.py
+        miner/vllm-miner/tests/mining/test_no_mining_kill_switch.py
+        miner/vllm-miner/tests/mining/test_runtime_gpu.py
+        miner/vllm-miner/tests/mining/test_winner_callback.py
+        miner/vllm-miner/tests/plugin/test_vllm_adapter.py
 
     - name: Run vLLM reference output tests
       env:
         HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      run: uv run pytest -v -m integration miner/vllm-miner/tests/test_vllm_execution.py
+      run: uv run pytest -v -m integration miner/vllm-miner/tests/e2e/test_vllm_execution.py
 
     - name: Setup environment
       uses: ./.github/actions/setup
@@ -169,7 +169,7 @@ jobs:
     - name: Run end-to-end regtest mining test
       env:
         HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      run: uv run pytest -v -s -m integration miner/vllm-miner/tests/test_e2e_regtest.py
+      run: uv run pytest -v -s -m integration miner/vllm-miner/tests/e2e/test_e2e_regtest.py
 
   stop-runner:
     name: Stop EC2 GPU Runner

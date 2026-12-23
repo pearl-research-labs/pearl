@@ -169,21 +169,16 @@ class _NoisyQuantSm100(_NoisyQuant):
         consts: tuple = (0.0, 0.0),
         load_mode: NoiseLoadMode = NoiseLoadMode.RESIDENT,
         rows: int = 16,
-        nonce_tail_only: bool = False,
         factor_stages: int = 0,
         cluster_rendezvous: bool = False,
         pad_only: bool = False,
         tile_groups: int = 1,
     ):
         assert not cluster_rendezvous or 1 < ksplit <= _CLUSTER_KSPLIT_MAX
-        # Pad plane (``pad_only``): the launch reads zero A except for
-        # the nonce tail of its last row, with no peel (``a_peel`` is left
-        # untouched), so no k-slice rendezvous. Its zero rows' scales are
-        # the zero-stats chain's, computed in registers: CTAs without the
-        # last row load no stats and skip the prologue barrier. It first
-        # scatters its staged pad record into place. Transposed orientation
-        # only (rows < 64).
-        assert not pad_only or (nonce_tail_only and not cluster_rendezvous and rows < 64)
+        # Pad plane (``pad_only``): zero A except its last row's nonce tail,
+        # no peel and so no k-slice rendezvous (see ``_pad_row_scales``).
+        # Transposed orientation only (rows < 64).
+        assert not pad_only or (not cluster_rendezvous and rows < 64)
         self.pad_only = pad_only
         super().__init__(
             bk,
@@ -194,7 +189,6 @@ class _NoisyQuantSm100(_NoisyQuant):
             consts,
             load_mode,
             rows,
-            nonce_tail_only,
             factor_stages,
         )
         # A row block's k-slices form one cluster whose rendezvous moves the
@@ -228,10 +222,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         # With tile_groups=2, transposed tiles interleave across two consumer
         # groups, each keeping four drain warps per 128-column panel.
         assert tile_groups == 1 or (
-            tile_groups == 2
-            and not self.direct
-            and not nonce_tail_only
-            and ksplit <= _CLUSTER_KSPLIT_MAX
+            tile_groups == 2 and not self.direct and not pad_only and ksplit <= _CLUSTER_KSPLIT_MAX
         )
         self.tile_groups = tile_groups
         self.tile_group_warps = 4 * self.nblk * self.col_split
@@ -242,7 +233,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         # The direct orientation runs the merged (tile-granular) A pipe only
         # (``resolve_noisy_quant_config`` rejects the others) and never the pad
         # plane's nonce tail (``pad_only`` is transposed only).
-        assert not self.direct or (self.a_tile_pipe and not nonce_tail_only)
+        assert not self.direct or (self.a_tile_pipe and not pad_only)
         if self.tile_groups > 1 and self.load_mode == NoiseLoadMode.RING:
             # Keep each tile group's stages fixed across the A ring's wraps.
             row_halves = self.rows // HALF_TILE_ROWS
@@ -617,6 +608,333 @@ class _NoisyQuantSm100(_NoisyQuant):
                 barrier_id=_NamedBarrier.CONSUMER_G1, number_of_threads=self.tile_group_threads
             )
 
+    @cute.jit
+    def _stage_row_scales(self, globals_, shared, coords, mE1, mKey, sE1B, consumer_warp):
+        """Combine the tile rows' stats into shared (alpha, beta, strip), with
+        E1 generation on the other consumer warps, then sync the consumers."""
+        thread_idx, k_slice, row_block = coords.thread, coords.k_slice, coords.row_block
+        total_k_tiles = coords.total_k_tiles
+        if thread_idx < self.rows:
+            global_row = row_block * self.rows + thread_idx
+            alpha, beta, l2 = self._combine_row_stats(
+                globals_.stats,
+                global_row,
+                total_k_tiles * self.bk // 512,
+                total_k_tiles * self.bk,
+            )
+            shared.alpha[thread_idx] = alpha
+            shared.beta[thread_idx] = beta
+            shared.strip[thread_idx] = _strip_state(alpha, l2, self._strip_g)
+            if k_slice == 0:
+                globals_.alpha[global_row] = alpha.to(bf16)
+                globals_.beta[global_row] = beta.to(bf16)
+        elif cutlass.const_expr(self.consumer_e1):  # noqa: SIM102
+            if consumer_warp >= self.e1_warps.start and consumer_warp < self.e1_warps.stop:
+                self._generate_e1_rows(
+                    mE1,
+                    mKey,
+                    shared.e1,
+                    sE1B,
+                    32 // self.e1_lanes * (consumer_warp - self.e1_warps.start),
+                    coords.lane,
+                    k_slice,
+                    row_block,
+                    self.e1_lanes,
+                )
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.barrier(
+            barrier_id=_NamedBarrier.CONSUMER,
+            number_of_threads=self.consumer_threads,
+        )
+
+    # noqa C901: the pad plane's last-row / zero-row split.
+    @cute.jit
+    def _pad_row_scales(  # noqa: C901
+        self, globals_, shared, coords, first_fragment_row, has_last_row, pad_stats
+    ):
+        """A pad plane's fragment-row (alpha, beta, strip) pairs.
+
+        Zero rows take the all-zero stats chain, computed in registers. Only
+        the CTAs holding the plane's last row (``has_last_row``) combine that
+        row's stats (``pad_stats`` standing in for its record pair) and stage
+        them; the rest skip the loads and the barrier. Returns the per
+        row-half alpha, beta and strip pairs and the zero rows' beta and strip.
+        """
+        mAlpha, mBeta = globals_.alpha, globals_.beta
+        sAlpha, sBeta, sStrip = shared.alpha, shared.beta, shared.strip
+        thread_idx, k_slice, row_block = coords.thread, coords.k_slice, coords.row_block
+        total_k_tiles = coords.total_k_tiles
+        row_halves = self.rows // HALF_TILE_ROWS
+        zero = Float32(0.0)
+        alpha0, beta0, l2_0 = _scale_chain(
+            zero, zero, Float32(total_k_tiles * self.bk), self.consts[0], self.consts[1]
+        )
+        strip0 = _strip_state(alpha0, l2_0, self._strip_g)
+        # The fragment rows' (alpha, beta, strip), zero rows' by default.
+        r_alpha = cute.make_rmem_tensor(2 * row_halves, Float32)
+        r_beta = cute.make_rmem_tensor(2 * row_halves, Float32)
+        r_strip = cute.make_rmem_tensor(2 * row_halves, cutlass.Uint32)
+        for slot in cutlass.range_constexpr(2 * row_halves):
+            r_alpha[slot] = alpha0
+            r_beta[slot] = beta0
+            r_strip[slot] = strip0
+        if has_last_row:
+            if thread_idx < self.rows:
+                global_row = row_block * self.rows + thread_idx
+                alpha, beta, strip = alpha0, beta0, strip0
+                if thread_idx == self.rows - 1:
+                    alpha, beta, l2 = self._combine_row_stats(
+                        globals_.stats,
+                        global_row,
+                        total_k_tiles * self.bk // 512,
+                        total_k_tiles * self.bk,
+                        pad_stats,
+                    )
+                    strip = _strip_state(alpha, l2, self._strip_g)
+                sAlpha[thread_idx] = alpha
+                sBeta[thread_idx] = beta
+                sStrip[thread_idx] = strip
+                if k_slice == 0:
+                    mAlpha[global_row] = alpha.to(bf16)
+                    mBeta[global_row] = beta.to(bf16)
+            cute.arch.barrier(
+                barrier_id=_NamedBarrier.CONSUMER,
+                number_of_threads=self.consumer_threads,
+            )
+            for row_half in cutlass.range_constexpr(row_halves):
+                for fragment_half in cutlass.range_constexpr(2):
+                    row = row_half * 16 + first_fragment_row + 8 * fragment_half
+                    slot = 2 * row_half + fragment_half
+                    r_alpha[slot] = sAlpha[row]
+                    r_beta[slot] = sBeta[row]
+                    r_strip[slot] = sStrip[row]
+        elif k_slice == 0:  # noqa: SIM102
+            if thread_idx < self.rows:
+                global_row = row_block * self.rows + thread_idx
+                mAlpha[global_row] = alpha0.to(bf16)
+                mBeta[global_row] = beta0.to(bf16)
+        alpha_word_pairs = []
+        beta_word_pairs = []
+        strip_word_pairs = []
+        for row_half in cutlass.range_constexpr(row_halves):
+            slots = (2 * row_half, 2 * row_half + 1)
+            alpha_word_pairs.append(tuple(r_alpha[slot] for slot in slots))
+            beta_word_pairs.append(tuple(r_beta[slot] for slot in slots))
+            strip_word_pairs.append(tuple(r_strip[slot] for slot in slots))
+        return alpha_word_pairs, beta_word_pairs, strip_word_pairs, beta0, strip0
+
+    @cute.jit
+    def _retrieve_tmem_views(
+        self, tmem, tCtNoise_fake, tCtPeel_fake, noise_cols: cutlass.Constexpr
+    ):
+        """Wait for E1_READY, whose passage orders the MMA warp's TMEM
+        allocation before this read, and return the noise and peel views."""
+        cute.arch.barrier(
+            barrier_id=_NamedBarrier.E1_READY,
+            number_of_threads=self.e1_ready_threads,
+        )
+        acc_ptr = tmem.retrieve_ptr(Float32)
+        tCtNoiseBase = cute.make_tensor(acc_ptr, tCtNoise_fake.layout)
+        tCtPeel = None
+        if cutlass.const_expr(not self.pad_only):
+            tCtPeel = cute.make_tensor(acc_ptr + noise_cols, tCtPeel_fake.layout)[
+                ((None, None), 0, 0, 0)
+            ]
+        return tCtNoiseBase, tCtPeel
+
+    @cute.jit
+    def _wait_a_stage(self, a_pipe, a_read, has_a):
+        """Wait for ``a_read``; a pad plane's zero CTAs never touch the pipe."""
+        if cutlass.const_expr(self.pad_only):
+            if has_a:
+                a_pipe.consumer_wait(a_read)
+        else:
+            a_pipe.consumer_wait(a_read)
+
+    @cute.jit
+    def _load_a_half_tile(
+        self,
+        a_pipe,
+        a_read,
+        tile_index,
+        row_half,
+        tiled_copy_aq,
+        shared_code_partition,
+        code_words,
+        carried_ring: cutlass.Constexpr,
+    ):
+        """Ldmatrix one A half-tile's codes and return its stage. The carried
+        ring waits per half-tile here; the tile pipe has already waited."""
+        tile_stage = None
+        if cutlass.const_expr(self.a_tile_pipe or carried_ring):
+            tile_stage = a_read.index
+        if cutlass.const_expr(carried_ring):
+            a_pipe.consumer_wait(a_read)
+        return self._load_a_codes(
+            a_pipe,
+            tile_index,
+            row_half,
+            tiled_copy_aq,
+            shared_code_partition,
+            code_words,
+            tile_stage=tile_stage,
+        )
+
+    @cute.jit
+    def _gather_noise_pairs(self, sNoiseF, noise_coords, noise_words, row_half, first_fragment_row):
+        """Read the half-tile's noise pairs: two f32 staging reads each."""
+        for block in cutlass.range_constexpr(2 * self.bk // self.n_group):
+            col_lo = noise_coords[4 * block][1]
+            col_hi = noise_coords[4 * block + 1][1]
+            for fragment_half in cutlass.range_constexpr(2):
+                noise_row = 16 * row_half + first_fragment_row + 8 * fragment_half
+                pair = fragment_half + 2 * block
+                noise_words[2 * pair] = sNoiseF[(noise_row, col_lo)]
+                noise_words[2 * pair + 1] = sNoiseF[(noise_row, col_hi)]
+
+    @cute.jit
+    def _quantize_half_tile(
+        self,
+        noise_words,
+        a_words,
+        quantized_words,
+        alpha_pair,
+        beta_pair,
+        strip_pair,
+        has_last_row,
+        beta0,
+        strip0,
+    ):
+        """Quantize one half-tile; a pad plane's all-zero CTAs take the
+        zero-row shortcut."""
+        if cutlass.const_expr(self.pad_only):
+            if has_last_row:
+                self._quantize_fragment(
+                    noise_words, a_words, quantized_words, alpha_pair, beta_pair, strip_pair
+                )
+            else:
+                self._quantize_fragment_zero(noise_words, quantized_words, beta0, strip0)
+        else:
+            self._quantize_fragment(
+                noise_words, a_words, quantized_words, alpha_pair, beta_pair, strip_pair
+            )
+
+    @cute.jit
+    def _release_a_stage(
+        self, a_pipe, a_read, has_a, tile_index, row_half, carried_ring: cutlass.Constexpr
+    ):
+        """Release the A stage after a half-tile's quantize and return the
+        advanced read state: per tile on the tile pipe, per half-tile on the
+        carried ring, derived from the tile index otherwise."""
+        row_halves = self.rows // HALF_TILE_ROWS
+        if cutlass.const_expr(self.a_tile_pipe):
+            if cutlass.const_expr(row_half == row_halves - 1):
+                if cutlass.const_expr(self.pad_only):
+                    if has_a:
+                        a_pipe.consumer_release(a_read)
+                else:
+                    a_pipe.consumer_release(a_read)
+                a_read = _advanced(a_read, self.tile_groups)
+        elif cutlass.const_expr(carried_ring):
+            if cutlass.const_expr(self.pad_only):
+                if has_a:
+                    a_pipe.consumer_release(a_read)
+            else:
+                a_pipe.consumer_release(a_read)
+            a_read = _advanced(a_read, 1)
+        elif cutlass.const_expr(self.pad_only):
+            if has_a:
+                self._release_a_half_tile(a_pipe, tile_index, row_half)
+        else:
+            self._release_a_half_tile(a_pipe, tile_index, row_half)
+        return a_read
+
+    @cute.jit
+    def _drain_noise_tile(
+        self,
+        acc_pipe,
+        acc_read,
+        tiled_t2r_noise,
+        thr_t2r_noise,
+        tCtNoiseBase,
+        noise_rmem,
+        sNoiseT,
+        drain_block,
+        group,
+    ):
+        """Drain one tile's noise accumulator: TMEM -> registers -> the
+        (rows, bk) f32 staging tile, transposed on the way through."""
+        acc_pipe.consumer_wait(acc_read)
+        cute.copy(
+            tiled_t2r_noise,
+            thr_t2r_noise.partition_S(
+                tCtNoiseBase[((None, None), 0, 0, acc_read.index * self.nblk + drain_block)]
+            ),
+            noise_rmem,
+        )
+        # WAR guard: no warp may overwrite the staging tile until every
+        # warp has finished the previous tile's noise reads (quantize
+        # reads rows other warps drained). Sits after the tcgen05.ld
+        # issues so the wait hides under load latency.
+        self._tile_group_barrier(group)
+        cute.autovec_copy(noise_rmem, thr_t2r_noise.partition_D(sNoiseT[(None, None, drain_block)]))
+        cute.arch.fence_view_async_tmem_load()
+        acc_pipe.consumer_release(acc_read)
+
+    @cute.jit
+    def _store_quantized_half_tile(
+        self,
+        output_pipe,
+        peel_pipe,
+        write_state,
+        tiled_copy_output,
+        quantized_words,
+        shared_output_partition,
+        row_half,
+    ):
+        """Stmatrix one half-tile of A' into the write stage, acquired at the
+        first half-tile and committed after the last; returns the state."""
+        row_halves = self.rows // HALF_TILE_ROWS
+        if cutlass.const_expr(row_half == 0):
+            output_pipe.producer_acquire(write_state)
+            if cutlass.const_expr(not self.pad_only):
+                peel_pipe.producer_acquire(write_state)
+        cute.copy(
+            tiled_copy_output,
+            tiled_copy_output.retile(quantized_words)[(None, 0, None)],
+            shared_output_partition[(None, row_half, None, write_state.index)],
+        )
+        if cutlass.const_expr(row_half == row_halves - 1):
+            cute.arch.fence_proxy("async.shared", space="cta")
+            output_pipe.producer_commit(write_state)
+            if cutlass.const_expr(not self.pad_only):
+                peel_pipe.producer_commit(write_state)
+            write_state = _advanced(write_state, self.tile_groups)
+        return write_state
+
+    @cute.jit
+    def _finalize_consumer(
+        self, globals_, shared, coords, tiled_t2r_peel, tCtPeel, peel_done, partials
+    ):
+        """The peel readback and k-slice rendezvous: 128-thread constructs,
+        run by the first consumer warpgroup."""
+        if coords.thread < WG_THREADS:
+            self._finalize_peel_sm100(
+                tiled_t2r_peel,
+                tCtPeel,
+                peel_done,
+                shared.e1,
+                shared.beta,
+                globals_.peel,
+                globals_.partials,
+                globals_.counters,
+                shared.completion,
+                coords.thread,
+                coords.k_slice,
+                coords.row_block,
+                partials,
+            )
+
     # noqa C901: compile-time load-mode dispatch in the hot tile loop.
     @cute.jit
     def _run_consumer_warpgroup_sm100(  # noqa: C901
@@ -648,32 +966,16 @@ class _NoisyQuantSm100(_NoisyQuant):
     ):
         """Stats, TMEM noise drain, decode, quantize, and peel readback.
 
-        A pad plane (``pad_only``) skips the peel. Its zero rows' scales are
-        the zero-stats chain's, computed in registers, so only the CTAs
-        holding the plane's last row (``has_last_row``) combine stats (the
-        last row's, with ``pad_stats`` standing in for its record pair) and
-        stage them; the rest skip the loads and the prologue barrier.
-
-        TMEM is allocated by the MMA warp while this warpgroup runs its
-        stats/E1 prologue; the pointer is retrieved after the E1_READY
-        barrier, whose passage orders the allocator's smem write before
-        every read here.
+        A pad plane (``pad_only``) takes its scales from ``_pad_row_scales``
+        and skips the peel. TMEM is allocated by the MMA warp while this
+        warpgroup runs its stats/E1 prologue (see ``_retrieve_tmem_views``).
         """
-        mAlpha, mBeta = globals_.alpha, globals_.beta
-        mPeel, mPart, mStat, mCnt = (
-            globals_.peel,
-            globals_.partials,
-            globals_.stats,
-            globals_.counters,
-        )
+        mPeel = globals_.peel
         sAq, sAs = shared.a_codes, shared.a_scales
         sAp = shared.a_prime
         sE1, sAlpha, sBeta, sStrip = shared.e1, shared.alpha, shared.beta, shared.strip
-        completion_flag = shared.completion
         thread_idx, lane = coords.thread, coords.lane
-        k_slice, row_block = coords.k_slice, coords.row_block
-        tile_count = coords.tile_count
-        total_k_tiles = coords.total_k_tiles
+        row_block, tile_count = coords.row_block, coords.tile_count
         row_halves = self.rows // HALF_TILE_ROWS
 
         group = i32(0)
@@ -693,7 +995,7 @@ class _NoisyQuantSm100(_NoisyQuant):
         a_fragment_shape = noise_thread.partition_C(cute.make_identity_tensor((16, self.bk))).shape
         a_fragment = cute.make_rmem_tensor(a_fragment_shape, bf16)
         a_words = cute.recast_tensor(a_fragment, cutlass.Uint32)
-        if cutlass.const_expr(self.nonce_tail_only):
+        if cutlass.const_expr(self.pad_only):
             # The zero-CTA substitute: the exact opened value of an all-zero
             # group is bf16(0 * s) == +0. The has-A CTA overwrites every
             # element per tile, so one fill covers both cases.
@@ -758,117 +1060,28 @@ class _NoisyQuantSm100(_NoisyQuant):
         tiled_copy_output = cute.make_tiled_copy_C(output_copy_atom, tiled_mma_u16)
         shared_output_partition = tiled_copy_output.get_slice(group_thread).partition_D(sAp)
 
-        alpha_word_pairs = []
-        beta_word_pairs = []
-        strip_word_pairs = []
         beta0 = None
         strip0 = None
         if cutlass.const_expr(self.pad_only):
-            # Zero rows: the chain of all-zero stats, the same in every row.
-            zero = Float32(0.0)
-            alpha0, beta0, l2_0 = _scale_chain(
-                zero, zero, Float32(total_k_tiles * self.bk), self.consts[0], self.consts[1]
-            )
-            strip0 = _strip_state(alpha0, l2_0, self._strip_g)
-            # The fragment rows' (alpha, beta, strip), zero rows' by default.
-            r_alpha = cute.make_rmem_tensor(2 * row_halves, Float32)
-            r_beta = cute.make_rmem_tensor(2 * row_halves, Float32)
-            r_strip = cute.make_rmem_tensor(2 * row_halves, cutlass.Uint32)
-            for slot in cutlass.range_constexpr(2 * row_halves):
-                r_alpha[slot] = alpha0
-                r_beta[slot] = beta0
-                r_strip[slot] = strip0
-            if has_last_row:
-                if thread_idx < self.rows:
-                    global_row = row_block * self.rows + thread_idx
-                    alpha, beta, strip = alpha0, beta0, strip0
-                    if thread_idx == self.rows - 1:
-                        alpha, beta, l2 = self._combine_row_stats(
-                            mStat,
-                            global_row,
-                            total_k_tiles * self.bk // 512,
-                            total_k_tiles * self.bk,
-                            pad_stats,
-                        )
-                        strip = _strip_state(alpha, l2, self._strip_g)
-                    sAlpha[thread_idx] = alpha
-                    sBeta[thread_idx] = beta
-                    sStrip[thread_idx] = strip
-                    if k_slice == 0:
-                        mAlpha[global_row] = alpha.to(bf16)
-                        mBeta[global_row] = beta.to(bf16)
-                cute.arch.barrier(
-                    barrier_id=_NamedBarrier.CONSUMER,
-                    number_of_threads=self.consumer_threads,
+            alpha_word_pairs, beta_word_pairs, strip_word_pairs, beta0, strip0 = (
+                self._pad_row_scales(
+                    globals_, shared, coords, first_fragment_row, has_last_row, pad_stats
                 )
-                for row_half in cutlass.range_constexpr(row_halves):
-                    for fragment_half in cutlass.range_constexpr(2):
-                        row = row_half * 16 + first_fragment_row + 8 * fragment_half
-                        slot = 2 * row_half + fragment_half
-                        r_alpha[slot] = sAlpha[row]
-                        r_beta[slot] = sBeta[row]
-                        r_strip[slot] = sStrip[row]
-            elif k_slice == 0:  # noqa: SIM102
-                if thread_idx < self.rows:
-                    global_row = row_block * self.rows + thread_idx
-                    mAlpha[global_row] = alpha0.to(bf16)
-                    mBeta[global_row] = beta0.to(bf16)
-            for row_half in cutlass.range_constexpr(row_halves):
-                slots = (2 * row_half, 2 * row_half + 1)
-                alpha_word_pairs.append(tuple(r_alpha[slot] for slot in slots))
-                beta_word_pairs.append(tuple(r_beta[slot] for slot in slots))
-                strip_word_pairs.append(tuple(r_strip[slot] for slot in slots))
+            )
         else:
-            if thread_idx < self.rows:
-                global_row = row_block * self.rows + thread_idx
-                alpha, beta, l2 = self._combine_row_stats(
-                    mStat,
-                    global_row,
-                    total_k_tiles * self.bk // 512,
-                    total_k_tiles * self.bk,
-                )
-                sAlpha[thread_idx] = alpha
-                sBeta[thread_idx] = beta
-                sStrip[thread_idx] = _strip_state(alpha, l2, self._strip_g)
-                if k_slice == 0:
-                    mAlpha[global_row] = alpha.to(bf16)
-                    mBeta[global_row] = beta.to(bf16)
-            elif cutlass.const_expr(self.consumer_e1):  # noqa: SIM102
-                if consumer_warp >= self.e1_warps.start and consumer_warp < self.e1_warps.stop:
-                    self._generate_e1_rows(
-                        mE1,
-                        mKey,
-                        sE1,
-                        sE1B,
-                        32 // self.e1_lanes * (consumer_warp - self.e1_warps.start),
-                        lane,
-                        k_slice,
-                        row_block,
-                        self.e1_lanes,
-                    )
-            cute.arch.fence_proxy("async.shared", space="cta")
-            cute.arch.barrier(
-                barrier_id=_NamedBarrier.CONSUMER,
-                number_of_threads=self.consumer_threads,
-            )
-
+            self._stage_row_scales(globals_, shared, coords, mE1, mKey, sE1B, consumer_warp)
+            alpha_word_pairs = []
+            beta_word_pairs = []
+            strip_word_pairs = []
             for row_half in cutlass.range_constexpr(row_halves):
                 rows = (row_half * 16 + first_fragment_row, row_half * 16 + first_fragment_row + 8)
                 alpha_word_pairs.append(tuple(sAlpha[row] for row in rows))
                 beta_word_pairs.append(tuple(sBeta[row] for row in rows))
                 strip_word_pairs.append(tuple(sStrip[row] for row in rows))
 
-        cute.arch.barrier(
-            barrier_id=_NamedBarrier.E1_READY,
-            number_of_threads=self.e1_ready_threads,
+        tCtNoiseBase, tCtPeel = self._retrieve_tmem_views(
+            tmem, tCtNoise_fake, tCtPeel_fake, noise_cols
         )
-        acc_ptr = tmem.retrieve_ptr(Float32)
-        tCtNoiseBase = cute.make_tensor(acc_ptr, tCtNoise_fake.layout)
-        tCtPeel = None
-        if cutlass.const_expr(not self.pad_only):
-            tCtPeel = cute.make_tensor(acc_ptr + noise_cols, tCtPeel_fake.layout)[
-                ((None, None), 0, 0, 0)
-            ]
 
         # The bit-exact beta * E1 peel half needs only sE1 and sBeta, both
         # final at this barrier -- write it here, hidden under the first
@@ -903,26 +1116,17 @@ class _NoisyQuantSm100(_NoisyQuant):
                 self.a_stage_count, first_half_tile, first_half_tile, zero
             )
         for tile_index in cutlass.range(group, tile_count, self.tile_groups, unroll=1):
-            # Drain this tile's noise accumulator: TMEM -> registers -> the
-            # (rows, bk) f32 staging tile, transposed on the way through.
-            acc_pipe.consumer_wait(acc_read)
-            cute.copy(
+            self._drain_noise_tile(
+                acc_pipe,
+                acc_read,
                 tiled_t2r_noise,
-                thr_t2r_noise.partition_S(
-                    tCtNoiseBase[((None, None), 0, 0, acc_read.index * self.nblk + drain_block)]
-                ),
+                thr_t2r_noise,
+                tCtNoiseBase,
                 noise_rmem,
+                sNoiseT,
+                drain_block,
+                group,
             )
-            # WAR guard: no warp may overwrite the staging tile until every
-            # warp has finished the previous tile's noise reads (quantize
-            # reads rows other warps drained). Sits after the tcgen05.ld
-            # issues so the wait hides under load latency.
-            self._tile_group_barrier(group)
-            cute.autovec_copy(
-                noise_rmem, thr_t2r_noise.partition_D(sNoiseT[(None, None, drain_block)])
-            )
-            cute.arch.fence_view_async_tmem_load()
-            acc_pipe.consumer_release(acc_read)
             if cutlass.const_expr(self.tile_groups == 1):
                 acc_read.advance()
             else:
@@ -930,137 +1134,71 @@ class _NoisyQuantSm100(_NoisyQuant):
             self._tile_group_barrier(group)
 
             if cutlass.const_expr(self.a_tile_pipe):
-                if cutlass.const_expr(self.nonce_tail_only):
-                    if has_a:
-                        a_pipe.consumer_wait(a_read)
-                else:
-                    a_pipe.consumer_wait(a_read)
+                self._wait_a_stage(a_pipe, a_read, has_a)
             for row_half in cutlass.range_constexpr(row_halves):
-                tile_stage = None
-                if cutlass.const_expr(self.a_tile_pipe or carried_ring):
-                    tile_stage = a_read.index
-                if cutlass.const_expr(self.nonce_tail_only):
+                if cutlass.const_expr(self.pad_only):
                     # The has-A CTA loads and opens before the noise staging
                     # (a one-CTA schedule change); zero CTAs keep a_words at
                     # the +0 fill and touch neither the pipe nor the blobs.
                     if has_a:
-                        if cutlass.const_expr(carried_ring):
-                            a_pipe.consumer_wait(a_read)
-                        stage = self._load_a_codes(
+                        stage = self._load_a_half_tile(
                             a_pipe,
+                            a_read,
                             tile_index,
                             row_half,
                             tiled_copy_aq,
                             shared_code_partition,
                             code_words,
-                            tile_stage=tile_stage,
+                            carried_ring,
                         )
                         self._open_a_fragment_sm100(lane_scales, stage, code_words, a_words)
                 else:
-                    if cutlass.const_expr(carried_ring):
-                        a_pipe.consumer_wait(a_read)
-                    stage = self._load_a_codes(
+                    stage = self._load_a_half_tile(
                         a_pipe,
+                        a_read,
                         tile_index,
                         row_half,
                         tiled_copy_aq,
                         shared_code_partition,
                         code_words,
-                        tile_stage=tile_stage,
+                        carried_ring,
                     )
-                # Noise pairs: two f32 staging reads.
-                for block in cutlass.range_constexpr(2 * self.bk // self.n_group):
-                    col_lo = noise_coords[4 * block][1]
-                    col_hi = noise_coords[4 * block + 1][1]
-                    for fragment_half in cutlass.range_constexpr(2):
-                        noise_row = 16 * row_half + first_fragment_row + 8 * fragment_half
-                        pair = fragment_half + 2 * block
-                        noise_words[2 * pair] = sNoiseF[(noise_row, col_lo)]
-                        noise_words[2 * pair + 1] = sNoiseF[(noise_row, col_hi)]
-                if cutlass.const_expr(not self.nonce_tail_only):
-                    self._open_a_fragment_sm100(lane_scales, stage, code_words, a_words)
-                if cutlass.const_expr(self.pad_only):
-                    if has_last_row:
-                        self._quantize_fragment(
-                            noise_words,
-                            a_words,
-                            quantized_word_fragments[row_half],
-                            alpha_word_pairs[row_half],
-                            beta_word_pairs[row_half],
-                            strip_word_pairs[row_half],
-                        )
-                    else:
-                        self._quantize_fragment_zero(
-                            noise_words, quantized_word_fragments[row_half], beta0, strip0
-                        )
-                else:
-                    self._quantize_fragment(
-                        noise_words,
-                        a_words,
-                        quantized_word_fragments[row_half],
-                        alpha_word_pairs[row_half],
-                        beta_word_pairs[row_half],
-                        strip_word_pairs[row_half],
-                    )
-                if cutlass.const_expr(self.a_tile_pipe):
-                    if cutlass.const_expr(row_half == row_halves - 1):
-                        if cutlass.const_expr(self.nonce_tail_only):
-                            if has_a:
-                                a_pipe.consumer_release(a_read)
-                        else:
-                            a_pipe.consumer_release(a_read)
-                        a_read = _advanced(a_read, self.tile_groups)
-                elif cutlass.const_expr(carried_ring):
-                    if cutlass.const_expr(self.nonce_tail_only):
-                        if has_a:
-                            a_pipe.consumer_release(a_read)
-                    else:
-                        a_pipe.consumer_release(a_read)
-                    a_read = _advanced(a_read, 1)
-                elif cutlass.const_expr(self.nonce_tail_only):
-                    if has_a:
-                        self._release_a_half_tile(a_pipe, tile_index, row_half)
-                else:
-                    self._release_a_half_tile(a_pipe, tile_index, row_half)
-
-                if cutlass.const_expr(row_half == 0):
-                    output_pipe.producer_acquire(write_state)
-                    if cutlass.const_expr(not self.pad_only):
-                        peel_pipe.producer_acquire(write_state)
-                cute.copy(
-                    tiled_copy_output,
-                    tiled_copy_output.retile(quantized_word_fragments[row_half])[(None, 0, None)],
-                    shared_output_partition[(None, row_half, None, write_state.index)],
+                self._gather_noise_pairs(
+                    sNoiseF, noise_coords, noise_words, row_half, first_fragment_row
                 )
-                if cutlass.const_expr(row_half == row_halves - 1):
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    output_pipe.producer_commit(write_state)
-                    if cutlass.const_expr(not self.pad_only):
-                        peel_pipe.producer_commit(write_state)
-                    write_state = _advanced(write_state, self.tile_groups)
+                if cutlass.const_expr(not self.pad_only):
+                    self._open_a_fragment_sm100(lane_scales, stage, code_words, a_words)
+                self._quantize_half_tile(
+                    noise_words,
+                    a_words,
+                    quantized_word_fragments[row_half],
+                    alpha_word_pairs[row_half],
+                    beta_word_pairs[row_half],
+                    strip_word_pairs[row_half],
+                    has_last_row,
+                    beta0,
+                    strip0,
+                )
+                a_read = self._release_a_stage(
+                    a_pipe, a_read, has_a, tile_index, row_half, carried_ring
+                )
+
+                write_state = self._store_quantized_half_tile(
+                    output_pipe,
+                    peel_pipe,
+                    write_state,
+                    tiled_copy_output,
+                    quantized_word_fragments[row_half],
+                    shared_output_partition,
+                    row_half,
+                )
             if cutlass.const_expr(carried_ring and self.tile_groups > 1):
                 # The next tile belongs to the other group.
                 a_read = _advanced(a_read, row_halves)
 
-        # The peel readback and the k-slice rendezvous are 128-thread
-        # constructs; the first drain group runs them.
-        if cutlass.const_expr(self.pad_only):
-            pass
-        elif thread_idx < WG_THREADS:
-            self._finalize_peel_sm100(
-                tiled_t2r_peel,
-                tCtPeel,
-                peel_done,
-                sE1,
-                sBeta,
-                mPeel,
-                mPart,
-                mCnt,
-                completion_flag,
-                thread_idx,
-                k_slice,
-                row_block,
-                partials,
+        if cutlass.const_expr(not self.pad_only):
+            self._finalize_consumer(
+                globals_, shared, coords, tiled_t2r_peel, tCtPeel, peel_done, partials
             )
 
     # noqa C901: the fixed-order k-slice rendezvous; the nesting is the
@@ -1304,21 +1442,12 @@ class _NoisyQuantSm100(_NoisyQuant):
         swapping which operand feeds which port cannot
         change a bit.
         """
-        mAlpha, mBeta = globals_.alpha, globals_.beta
-        mPeel, mPart, mStat, mCnt = (
-            globals_.peel,
-            globals_.partials,
-            globals_.stats,
-            globals_.counters,
-        )
+        mPeel = globals_.peel
         sAq, sAs = shared.a_codes, shared.a_scales
         sAp = shared.a_prime
         sE1, sAlpha, sBeta, sStrip = shared.e1, shared.alpha, shared.beta, shared.strip
-        completion_flag = shared.completion
         thread_idx, lane = coords.thread, coords.lane
-        k_slice, row_block = coords.k_slice, coords.row_block
-        tile_count = coords.tile_count
-        total_k_tiles = coords.total_k_tiles
+        row_block, tile_count = coords.row_block, coords.tile_count
         consumer_warp = cute.arch.make_warp_uniform(thread_idx // 32)
         # Row quad (TMEM lane quad / A half-tile rows) and F1 panel of this warp.
         row_quad = consumer_warp % 4
@@ -1392,52 +1521,15 @@ class _NoisyQuantSm100(_NoisyQuant):
         # Ld16x256b value i = pair + 2*row_half + 4*step (8-column steps).
         assert cute.size(panel_coords) == 4 * (self.bk_mma // 8)
 
-        if thread_idx < self.rows:
-            global_row = row_block * self.rows + thread_idx
-            alpha, beta, l2 = self._combine_row_stats(
-                mStat,
-                global_row,
-                total_k_tiles * self.bk // 512,
-                total_k_tiles * self.bk,
-            )
-            sAlpha[thread_idx] = alpha
-            sBeta[thread_idx] = beta
-            sStrip[thread_idx] = _strip_state(alpha, l2, self._strip_g)
-            if k_slice == 0:
-                mAlpha[global_row] = alpha.to(bf16)
-                mBeta[global_row] = beta.to(bf16)
-        elif cutlass.const_expr(self.consumer_e1):  # noqa: SIM102
-            if consumer_warp >= self.e1_warps.start and consumer_warp < self.e1_warps.stop:
-                self._generate_e1_rows(
-                    mE1,
-                    mKey,
-                    sE1,
-                    sE1B,
-                    32 // self.e1_lanes * (consumer_warp - self.e1_warps.start),
-                    lane,
-                    k_slice,
-                    row_block,
-                    self.e1_lanes,
-                )
-        cute.arch.fence_proxy("async.shared", space="cta")
-        cute.arch.barrier(
-            barrier_id=_NamedBarrier.CONSUMER,
-            number_of_threads=self.consumer_threads,
-        )
+        self._stage_row_scales(globals_, shared, coords, mE1, mKey, sE1B, consumer_warp)
         row_0 = 16 * row_quad + first_fragment_row
         alpha_pairs = (sAlpha[row_0], sAlpha[row_0 + 8])
         beta_pairs = (sBeta[row_0], sBeta[row_0 + 8])
         strip_pairs = (sStrip[row_0], sStrip[row_0 + 8])
 
-        cute.arch.barrier(
-            barrier_id=_NamedBarrier.E1_READY,
-            number_of_threads=self.e1_ready_threads,
+        tCtNoiseBase, tCtPeel = self._retrieve_tmem_views(
+            tmem, tCtNoise_fake, tCtPeel_fake, noise_cols
         )
-        acc_ptr = tmem.retrieve_ptr(Float32)
-        tCtNoiseBase = cute.make_tensor(acc_ptr, tCtNoise_fake.layout)
-        tCtPeel = cute.make_tensor(acc_ptr + noise_cols, tCtPeel_fake.layout)[
-            ((None, None), 0, 0, 0)
-        ]
 
         if cutlass.const_expr(self.ksplit == 1):
             self._write_e1_peel_rows(
@@ -1461,26 +1553,21 @@ class _NoisyQuantSm100(_NoisyQuant):
             i32(panel % self.acc_stages),
             i32((panel // self.acc_stages) % 2),
         )
-        a_read = None
-        if cutlass.const_expr(self.a_tile_pipe):
-            a_read = pipeline.PipelineState(self.a_pipe_stages, zero, zero, zero)
+        # The direct orientation always runs the tile-granular A pipe.
+        a_read = pipeline.PipelineState(self.a_pipe_stages, zero, zero, zero)
         for tile_index in cutlass.range(tile_count, unroll=1):
             # This warp's panel of its half-tile's codes -- issued before
             # the TMEM wait so the ldmatrix latency hides under it.
-            load_a = cutlass.Boolean(True)
-            stage = cutlass.Int32(0)
-            if load_a:
-                if cutlass.const_expr(self.a_tile_pipe):
-                    a_pipe.consumer_wait(a_read)
-                stage = self._load_a_codes(
-                    a_pipe,
-                    tile_index,
-                    row_quad,
-                    tiled_copy_aq,
-                    shared_code_partition,
-                    code_words,
-                    tile_stage=a_read.index if cutlass.const_expr(self.a_tile_pipe) else None,
-                )
+            a_pipe.consumer_wait(a_read)
+            stage = self._load_a_codes(
+                a_pipe,
+                tile_index,
+                row_quad,
+                tiled_copy_aq,
+                shared_code_partition,
+                code_words,
+                tile_stage=a_read.index,
+            )
             acc_pipe.consumer_wait(acc_read)
             cute.copy(
                 tiled_t2r_noise,
@@ -1495,13 +1582,7 @@ class _NoisyQuantSm100(_NoisyQuant):
             # otherwise sink it to the wait to shorten the 64-register
             # live range); the wait below is where the pack may start.
             _tcgen05_issue_fence()
-            if load_a:
-                self._open_a_panel(
-                    lane_scales,
-                    stage,
-                    code_words,
-                    a_words,
-                )
+            self._open_a_panel(lane_scales, stage, code_words, a_words)
             cute.arch.fence_view_async_tmem_load()
             acc_pipe.consumer_release(acc_read)
             # Pack the panel's noise: step 2s (+1) of the panel is the lo
@@ -1521,10 +1602,8 @@ class _NoisyQuantSm100(_NoisyQuant):
                 beta_pairs,
                 strip_pairs,
             )
-            if load_a:
-                a_pipe.consumer_release(a_read)
-            if cutlass.const_expr(self.a_tile_pipe):
-                a_read = _advanced(a_read, 1)
+            a_pipe.consumer_release(a_read)
+            a_read = _advanced(a_read, 1)
             # The A' stage is needed only by the stmatrix below, so its
             # acquire sits after the quantize chain.
             output_pipe.producer_acquire(write_state)
@@ -1538,24 +1617,9 @@ class _NoisyQuantSm100(_NoisyQuant):
             write_state = _advanced(write_state, 1)
             acc_read = _advanced(acc_read, self.nblk)
 
-        # The peel readback and the k-slice rendezvous are 128-thread
-        # constructs; the first consumer group runs them.
-        if thread_idx < WG_THREADS:
-            self._finalize_peel_sm100(
-                tiled_t2r_peel,
-                tCtPeel,
-                peel_done,
-                sE1,
-                sBeta,
-                mPeel,
-                mPart,
-                mCnt,
-                completion_flag,
-                thread_idx,
-                k_slice,
-                row_block,
-                partials,
-            )
+        self._finalize_consumer(
+            globals_, shared, coords, tiled_t2r_peel, tCtPeel, peel_done, partials
+        )
 
     @cute.jit
     def _scatter_pad_record(self, record, keys, routing, codes, scales, stats, lane):
@@ -1598,90 +1662,16 @@ class _NoisyQuantSm100(_NoisyQuant):
                 a_words[row_half + 2 * (0 + 2 * s)] = _bias_codes(word32)
                 a_words[row_half + 2 * (1 + 2 * s)] = scale
 
-    # -- launch -------------------------------------------------------------
-
     @cute.jit
-    def __call__(
-        self,
-        mAqCodes: cute.Tensor,  # (m, k) i8: committed activation codes blob
-        mAs: cute.Tensor,  # (m, k/8) bf16: committed group-scales blob
-        mAlpha: cute.Tensor,  # (m,) bf16 out
-        mBeta: cute.Tensor,  # (m,) bf16 out
-        mE1: cute.Tensor,  # (m*r,) e4m3 flat out
-        mF1e4: cute.Tensor,  # (k, 2r) s8 view: zero-padded e4m3 F1 (pack_noise_factor)
-        mF2: cute.Tensor,  # (r, k) e4m3: original codes
-        mAp: cute.Tensor,  # (m, k) e4m3 out
-        mPeel: cute.Tensor,  # (m, 2r) bf16 out
-        mPart: cute.Tensor,  # (ksplit, m, r) f32 scratch (dummy if ksplit == 1)
-        mKey: cute.Tensor,  # (8,) u32: cA
-        mStat: cute.Tensor,  # (2*m*k/512,) f32: commit per-chunk (ssq, absmax)
-        mCnt: cute.Tensor,  # (m/rows,) i32 peel counters (dummy when ksplit == 1)
-        stream,
-        # The pad-record scatter (``pad_only``), all u32 words: the record,
-        # then its destinations a_keys, HR || HO, and the last row's codes,
-        # scales and stats tails.
-        mPadRecord: cute.Tensor | None = None,
-        mPadKeys: cute.Tensor | None = None,
-        mPadRouting: cute.Tensor | None = None,
-        mPadCodes: cute.Tensor | None = None,
-        mPadScales: cute.Tensor | None = None,
-        mPadStats: cute.Tensor | None = None,
+    def _make_smem_layouts(
+        self, tiled_mma_noise, tiled_mma_peel, tiler_noise, tiler_peel, a_stage_count
     ):
-        m, k = mAqCodes.shape
-        # Static chunk count for the batched stats combine (k is a
-        # trace-time int: the compile cache is keyed on (m, k)).
-        self.stats_chunks = k // 512
-        bk, ks = self.bk, self.ksplit
+        """The staged shared-memory layouts: A codes and scales, F1, E1, F2
+        and the three views of A'."""
+        bk = self.bk
         out_stages, factor_stages = self.out_stages, self.factor_stages
-        row_halves = self.rows // HALF_TILE_ROWS
         f8 = cutlass.Float8E4M3FN
         u16 = cutlass.Uint16
-
-        # -- tcgen05 tiled MMAs (the only MMA atoms the kernel executes) --
-        tiled_mma_noise = sm100_utils.make_trivial_tiled_mma(
-            f8,
-            f8,
-            cute.nvgpu.OperandMajorMode.K,
-            cute.nvgpu.OperandMajorMode.K,
-            Float32,
-            tcgen05.CtaGroup.ONE,
-            (64, 128) if self.direct else (self.bk_mma, self.rows),
-        )
-        tiled_mma_peel = sm100_utils.make_trivial_tiled_mma(
-            f8,
-            f8,
-            cute.nvgpu.OperandMajorMode.K,
-            cute.nvgpu.OperandMajorMode.K,
-            Float32,
-            tcgen05.CtaGroup.ONE,
-            (64, R),
-        )
-        tiler_noise = (64, 128, 32) if self.direct else (self.bk_mma, self.rows, 32)
-        tiler_peel = (64, R, bk)
-
-        # -- layout scaffolding (issues no MMA; see module docstring) --
-        op16 = cute.nvgpu.warp.MmaF16BF16Op(cutlass.Float16, Float32, (16, 8, 16))
-        tiled_mma_n = cute.make_tiled_mma(
-            op16,
-            (1, self.tile_group_warps, 1),
-            permutation_mnk=(
-                None,
-                _noise_n_permutation(self.tile_group_warps),
-                None,
-            ),
-        )
-        # Direct orientation: one warp's atom over its column part of a
-        # 16-row half-tile (``warp_cols`` columns, not every column). The
-        # N tile is a strip pair (same value order), so the code and A'
-        # moves are one x4 per pair.
-        tiled_mma_u16 = cute.make_tiled_mma(
-            op16,
-            (1, 1, 1) if self.direct else (1, self.tile_group_warps, 1),
-            permutation_mnk=(None, _STRIP_PAIR_U16_COLS, None) if self.direct else None,
-        )
-
-        a_stage_count = self._a_stage_count(k)
-
         # A codes/scales staging (opened in registers).
         sAq_layout = sm90_utils.make_smem_layout_a(
             utils.LayoutEnum.ROW_MAJOR, (16, 16, bk // 2), u16, a_stage_count
@@ -1738,6 +1728,112 @@ class _NoisyQuantSm100(_NoisyQuant):
         # over the element-recast strides.
         sApU16_layout = cute.make_composed_layout(
             sAp_store_layout.inner, 0, cute.recast_layout(16, 8, sAp_store_layout).outer
+        )
+        return (
+            sAq_layout,
+            sAs_layout,
+            sF1_layout,
+            sE1B_layout,
+            sF2_layout,
+            sAp_layout,
+            sAp_store_layout,
+            sApU16_layout,
+        )
+
+    # -- launch -------------------------------------------------------------
+
+    @cute.jit
+    def __call__(
+        self,
+        mAqCodes: cute.Tensor,  # (m, k) i8: committed activation codes blob
+        mAs: cute.Tensor,  # (m, k/8) bf16: committed group-scales blob
+        mAlpha: cute.Tensor,  # (m,) bf16 out
+        mBeta: cute.Tensor,  # (m,) bf16 out
+        mE1: cute.Tensor,  # (m*r,) e4m3 flat out
+        mF1e4: cute.Tensor,  # (k, 2r) s8 view: zero-padded e4m3 F1 (pack_noise_factor)
+        mF2: cute.Tensor,  # (r, k) e4m3: original codes
+        mAp: cute.Tensor,  # (m, k) e4m3 out
+        mPeel: cute.Tensor,  # (m, 2r) bf16 out
+        mPart: cute.Tensor,  # (ksplit, m, r) f32 scratch (dummy if ksplit == 1)
+        mKey: cute.Tensor,  # (8,) u32: cA
+        mStat: cute.Tensor,  # (2*m*k/512,) f32: commit per-chunk (ssq, absmax)
+        mCnt: cute.Tensor,  # (m/rows,) i32 peel counters (dummy when ksplit == 1)
+        stream,
+        # The pad-record scatter (``pad_only``), all u32 words: the record,
+        # then its destinations a_keys, HR || HO, and the last row's codes,
+        # scales and stats tails.
+        mPadRecord: cute.Tensor | None = None,
+        mPadKeys: cute.Tensor | None = None,
+        mPadRouting: cute.Tensor | None = None,
+        mPadCodes: cute.Tensor | None = None,
+        mPadScales: cute.Tensor | None = None,
+        mPadStats: cute.Tensor | None = None,
+    ):
+        m, k = mAqCodes.shape
+        # Static chunk count for the batched stats combine (k is a
+        # trace-time int: the compile cache is keyed on (m, k)).
+        self.stats_chunks = k // 512
+        bk, ks = self.bk, self.ksplit
+        row_halves = self.rows // HALF_TILE_ROWS
+        f8 = cutlass.Float8E4M3FN
+        u16 = cutlass.Uint16
+
+        # -- tcgen05 tiled MMAs (the only MMA atoms the kernel executes) --
+        tiled_mma_noise = sm100_utils.make_trivial_tiled_mma(
+            f8,
+            f8,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            Float32,
+            tcgen05.CtaGroup.ONE,
+            (64, 128) if self.direct else (self.bk_mma, self.rows),
+        )
+        tiled_mma_peel = sm100_utils.make_trivial_tiled_mma(
+            f8,
+            f8,
+            cute.nvgpu.OperandMajorMode.K,
+            cute.nvgpu.OperandMajorMode.K,
+            Float32,
+            tcgen05.CtaGroup.ONE,
+            (64, R),
+        )
+        tiler_noise = (64, 128, 32) if self.direct else (self.bk_mma, self.rows, 32)
+        tiler_peel = (64, R, bk)
+
+        # -- layout scaffolding (issues no MMA; see module docstring) --
+        op16 = cute.nvgpu.warp.MmaF16BF16Op(cutlass.Float16, Float32, (16, 8, 16))
+        tiled_mma_n = cute.make_tiled_mma(
+            op16,
+            (1, self.tile_group_warps, 1),
+            permutation_mnk=(
+                None,
+                _noise_n_permutation(self.tile_group_warps),
+                None,
+            ),
+        )
+        # Direct orientation: one warp's atom over its column part of a
+        # 16-row half-tile (``warp_cols`` columns, not every column). The
+        # N tile is a strip pair (same value order), so the code and A'
+        # moves are one x4 per pair.
+        tiled_mma_u16 = cute.make_tiled_mma(
+            op16,
+            (1, 1, 1) if self.direct else (1, self.tile_group_warps, 1),
+            permutation_mnk=(None, _STRIP_PAIR_U16_COLS, None) if self.direct else None,
+        )
+
+        a_stage_count = self._a_stage_count(k)
+
+        (
+            sAq_layout,
+            sAs_layout,
+            sF1_layout,
+            sE1B_layout,
+            sF2_layout,
+            sAp_layout,
+            sAp_store_layout,
+            sApU16_layout,
+        ) = self._make_smem_layouts(
+            tiled_mma_noise, tiled_mma_peel, tiler_noise, tiler_peel, a_stage_count
         )
 
         def _tma_load(tensor, smem_layout_staged, tile_shape):
@@ -1900,94 +1996,17 @@ class _NoisyQuantSm100(_NoisyQuant):
             min_blocks_per_mp=0 if self.direct else 1,
         )
 
-    # noqa C901: warp-role dispatch; the branches are the topology.
-    @cute.kernel
-    def kernel(  # noqa: C901
+    @cute.jit
+    def _make_pipelines(
         self,
-        tma_aq: cute.CopyAtom,
-        mAqCodes: cute.Tensor,
-        tma_as: cute.CopyAtom,
-        mAqScales: cute.Tensor,
-        tma_f1: cute.CopyAtom,
-        mF1e4: cute.Tensor,
-        tma_f2: cute.CopyAtom,
-        mF2: cute.Tensor,
-        tma_q: cute.CopyAtom,
-        mAp: cute.Tensor,
-        mAlpha: cute.Tensor,
-        mBeta: cute.Tensor,
-        mE1: cute.Tensor,
-        mPeel: cute.Tensor,
-        mPart: cute.Tensor,
-        mKey: cute.Tensor,
-        mStat: cute.Tensor,
-        mCnt: cute.Tensor,
-        tiled_mma_noise: cute.TiledMma,
-        tiled_mma_peel: cute.TiledMma,
-        tiled_mma_n: cute.TiledMma,
-        tiled_mma_u16: cute.TiledMma,
-        sAq_layout: cute.ComposedLayout,
-        sAs_layout: cute.ComposedLayout,
-        sAq_load_layout: cute.ComposedLayout,
-        sAs_load_layout: cute.ComposedLayout,
-        sF1_layout: cute.ComposedLayout,
-        sE1B_layout: cute.ComposedLayout,
-        sF2_layout: cute.ComposedLayout,
-        sAp_layout: cute.ComposedLayout,
-        sApU16_layout: cute.ComposedLayout,
-        sAp_store_layout: cute.ComposedLayout,
+        storage,
         factor_tx_bytes: cutlass.Constexpr,
         f2_tx_bytes: cutlass.Constexpr,
         a_tile_bytes: cutlass.Constexpr,
-        mPadRecord: cute.Tensor | None = None,
-        mPadKeys: cute.Tensor | None = None,
-        mPadRouting: cute.Tensor | None = None,
-        mPadCodes: cute.Tensor | None = None,
-        mPadScales: cute.Tensor | None = None,
-        mPadStats: cute.Tensor | None = None,
     ):
-        bk, ks = self.bk, self.ksplit
-        cluster_ks = self.cluster_ks
+        """Create the kernel's mbarrier pipelines (init deferred to the
+        caller's ``pipeline_init_arrive``)."""
         row_halves = self.rows // HALF_TILE_ROWS
-
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-        if warp_idx == self.producer_warp:
-            self._prefetch_tma_descriptors(tma_aq, tma_as, tma_f1, tma_f2, tma_q)
-
-        k_slice, row_block, _ = cute.arch.block_idx()
-        thread_idx, _, _ = cute.arch.thread_idx()
-        lane = thread_idx % 32
-        # With a zero-filled input, the nonce tail lives in A's last row and last k
-        # columns, so exactly one CTA has nonzero A data; every other CTA
-        # substitutes the zero-group opened value and never touches A.
-        if cutlass.const_expr(self.nonce_tail_only):
-            _, row_blocks, _ = cute.arch.grid_dim()
-            has_last_row = row_block == row_blocks - 1
-            has_a = (k_slice == ks - 1) & has_last_row
-        else:
-            has_last_row = cutlass.Boolean(True)
-            has_a = cutlass.Boolean(True)
-        # A scattered pad record's stats pair: the last row's, read from the
-        # record because the scatter writes the plane's copy concurrently.
-        pad_stats = None
-        if cutlass.const_expr(self.pad_only):
-            pad_stats = cute.make_tensor(
-                cute.recast_ptr(mPadRecord.iterator + _PAD_STATS_WORD, dtype=Float32),
-                cute.make_layout(2),
-            )
-
-        smem = cutlass.utils.SmemAllocator()
-        storage = smem.allocate(self.shared_storage)
-
-        tmem_alloc_barrier = pipeline.NamedBarrier(
-            barrier_id=_NamedBarrier.TMEM_PTR,
-            num_threads=32 * (self.consumer_warps + 1),  # consumer warps + MMA warp
-        )
-        tmem = cutlass.utils.TmemAllocator(
-            barrier_for_retrieve=tmem_alloc_barrier,
-            allocator_warp_id=self.mma_warp,
-        )
-
         producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         consumer_warpgroup = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, self.tile_group_threads
@@ -2078,6 +2097,161 @@ class _NoisyQuantSm100(_NoisyQuant):
             consumer_group=consumer_warpgroup,
             defer_sync=True,
         )
+        return factor_pipe, f2_pipe, a_pipe, output_pipe, peel_pipe, acc_pipe, peel_done
+
+    @cute.jit
+    def _make_tmem_layouts(self, tiled_mma_noise, tiled_mma_peel):
+        """The TMEM accumulator layouts and their TMEM -> register copies.
+
+        Returns the noise and peel accumulator layouts, the noise columns
+        (the peel accumulator's offset), the allocation size and the noise
+        and peel copies.
+        """
+        # TMEM accumulators: noise (2 stages x nblk column blocks) + peel.
+        if cutlass.const_expr(self.direct):
+            # The interleaved M=64 fragment has no derivable stage stride
+            # (make_fragment_C leaves it dynamic), so stage the one-slot
+            # layout by hand: one bk_mma-column panel per stage.
+            acc_shape_noise = tiled_mma_noise.partition_shape_C((64, 128))
+            fake_one = tiled_mma_noise.make_fragment_C(cute.append(acc_shape_noise, 1))
+            tCtNoise_fake = cute.make_tensor(
+                fake_one.iterator,
+                cute.make_layout(
+                    (*fake_one.layout.shape[:3], self.acc_stages),
+                    stride=(*fake_one.layout.stride[:3], 128),
+                ),
+            )
+            noise_cols = 128 * self.acc_stages
+        else:
+            acc_shape_noise = tiled_mma_noise.partition_shape_C((self.bk_mma, self.rows))
+            noise_slots = self.acc_stages * self.nblk
+            tCtNoise_fake = tiled_mma_noise.make_fragment_C(
+                cute.append(acc_shape_noise, noise_slots)
+            )
+            noise_cols = compute_tmem_cols_from_layout(tCtNoise_fake.layout, Float32)
+        acc_shape_peel = tiled_mma_peel.partition_shape_C((64, R))
+        tCtPeel_fake = tiled_mma_peel.make_fragment_C(cute.append(acc_shape_peel, 1))
+        peel_cols = compute_tmem_cols_from_layout(tCtPeel_fake.layout, Float32)
+        if cutlass.const_expr(self.pad_only):
+            peel_cols = 0
+        total_cols = max(32, 1 << (int(noise_cols) + int(peel_cols) - 1).bit_length())
+
+        if cutlass.const_expr(self.direct):
+            # 16-dp loads: the M=64 accumulator interleaves rows into lane
+            # quads (row r -> lane r%16 + 32*(r//16)), so warp w's quad holds
+            # rows 16w..16w+15 -- exactly its A half-tile's rows. One
+            # repetition covers eight columns; a warp loads its warp_cols.
+            tiled_t2r_noise = tcgen05.make_tmem_copy(
+                cute.make_copy_atom(
+                    tcgen05.Ld16x256bOp(tcgen05.Repetition(16 // self.col_split)), Float32
+                ),
+                tCtNoise_fake[((None, None), 0, 0, 0)],
+            )
+        else:
+            tiled_t2r_noise = tcgen05.make_tmem_copy(
+                cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(self.rows)), Float32),
+                tCtNoise_fake[((None, None), 0, 0, 0)],
+            )
+        # 16x256b: a thread's values pair up as adjacent columns of a row
+        # (``_finalize_peel_sm100`` stores them as bf16x2 words); one
+        # repetition covers eight columns.
+        tiled_t2r_peel = tcgen05.make_tmem_copy(
+            cute.make_copy_atom(tcgen05.Ld16x256bOp(tcgen05.Repetition(R // 8)), Float32),
+            tCtPeel_fake[((None, None), 0, 0, 0)],
+        )
+        return tCtNoise_fake, tCtPeel_fake, noise_cols, total_cols, tiled_t2r_noise, tiled_t2r_peel
+
+    # noqa C901: warp-role dispatch; the branches are the topology.
+    @cute.kernel
+    def kernel(  # noqa: C901
+        self,
+        tma_aq: cute.CopyAtom,
+        mAqCodes: cute.Tensor,
+        tma_as: cute.CopyAtom,
+        mAqScales: cute.Tensor,
+        tma_f1: cute.CopyAtom,
+        mF1e4: cute.Tensor,
+        tma_f2: cute.CopyAtom,
+        mF2: cute.Tensor,
+        tma_q: cute.CopyAtom,
+        mAp: cute.Tensor,
+        mAlpha: cute.Tensor,
+        mBeta: cute.Tensor,
+        mE1: cute.Tensor,
+        mPeel: cute.Tensor,
+        mPart: cute.Tensor,
+        mKey: cute.Tensor,
+        mStat: cute.Tensor,
+        mCnt: cute.Tensor,
+        tiled_mma_noise: cute.TiledMma,
+        tiled_mma_peel: cute.TiledMma,
+        tiled_mma_n: cute.TiledMma,
+        tiled_mma_u16: cute.TiledMma,
+        sAq_layout: cute.ComposedLayout,
+        sAs_layout: cute.ComposedLayout,
+        sAq_load_layout: cute.ComposedLayout,
+        sAs_load_layout: cute.ComposedLayout,
+        sF1_layout: cute.ComposedLayout,
+        sE1B_layout: cute.ComposedLayout,
+        sF2_layout: cute.ComposedLayout,
+        sAp_layout: cute.ComposedLayout,
+        sApU16_layout: cute.ComposedLayout,
+        sAp_store_layout: cute.ComposedLayout,
+        factor_tx_bytes: cutlass.Constexpr,
+        f2_tx_bytes: cutlass.Constexpr,
+        a_tile_bytes: cutlass.Constexpr,
+        mPadRecord: cute.Tensor | None = None,
+        mPadKeys: cute.Tensor | None = None,
+        mPadRouting: cute.Tensor | None = None,
+        mPadCodes: cute.Tensor | None = None,
+        mPadScales: cute.Tensor | None = None,
+        mPadStats: cute.Tensor | None = None,
+    ):
+        bk, ks = self.bk, self.ksplit
+        cluster_ks = self.cluster_ks
+        row_halves = self.rows // HALF_TILE_ROWS
+
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        if warp_idx == self.producer_warp:
+            self._prefetch_tma_descriptors(tma_aq, tma_as, tma_f1, tma_f2, tma_q)
+
+        k_slice, row_block, _ = cute.arch.block_idx()
+        thread_idx, _, _ = cute.arch.thread_idx()
+        lane = thread_idx % 32
+        # With a zero-filled input, the nonce tail lives in A's last row and last k
+        # columns, so exactly one CTA has nonzero A data; every other CTA
+        # substitutes the zero-group opened value and never touches A.
+        if cutlass.const_expr(self.pad_only):
+            _, row_blocks, _ = cute.arch.grid_dim()
+            has_last_row = row_block == row_blocks - 1
+            has_a = (k_slice == ks - 1) & has_last_row
+        else:
+            has_last_row = cutlass.Boolean(True)
+            has_a = cutlass.Boolean(True)
+        # A scattered pad record's stats pair: the last row's, read from the
+        # record because the scatter writes the plane's copy concurrently.
+        pad_stats = None
+        if cutlass.const_expr(self.pad_only):
+            pad_stats = cute.make_tensor(
+                cute.recast_ptr(mPadRecord.iterator + _PAD_STATS_WORD, dtype=Float32),
+                cute.make_layout(2),
+            )
+
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(self.shared_storage)
+
+        tmem_alloc_barrier = pipeline.NamedBarrier(
+            barrier_id=_NamedBarrier.TMEM_PTR,
+            num_threads=32 * (self.consumer_warps + 1),  # consumer warps + MMA warp
+        )
+        tmem = cutlass.utils.TmemAllocator(
+            barrier_for_retrieve=tmem_alloc_barrier,
+            allocator_warp_id=self.mma_warp,
+        )
+
+        factor_pipe, f2_pipe, a_pipe, output_pipe, peel_pipe, acc_pipe, peel_done = (
+            self._make_pipelines(storage, factor_tx_bytes, f2_tx_bytes, a_tile_bytes)
+        )
         part_mbar = storage.part_mbar.data_ptr()
         if cutlass.const_expr(cluster_ks > 1):  # noqa: SIM102 (trace-time guard)
             if warp_idx == self.mma_warp:
@@ -2166,57 +2340,8 @@ class _NoisyQuantSm100(_NoisyQuant):
             cute.group_modes(gAp, 0, 2),
         )
 
-        # TMEM accumulators: noise (2 stages x nblk column blocks) + peel.
-        if cutlass.const_expr(self.direct):
-            # The interleaved M=64 fragment has no derivable stage stride
-            # (make_fragment_C leaves it dynamic), so stage the one-slot
-            # layout by hand: one bk_mma-column panel per stage.
-            acc_shape_noise = tiled_mma_noise.partition_shape_C((64, 128))
-            fake_one = tiled_mma_noise.make_fragment_C(cute.append(acc_shape_noise, 1))
-            tCtNoise_fake = cute.make_tensor(
-                fake_one.iterator,
-                cute.make_layout(
-                    (*fake_one.layout.shape[:3], self.acc_stages),
-                    stride=(*fake_one.layout.stride[:3], 128),
-                ),
-            )
-            noise_cols = 128 * self.acc_stages
-        else:
-            acc_shape_noise = tiled_mma_noise.partition_shape_C((self.bk_mma, self.rows))
-            noise_slots = self.acc_stages * self.nblk
-            tCtNoise_fake = tiled_mma_noise.make_fragment_C(
-                cute.append(acc_shape_noise, noise_slots)
-            )
-            noise_cols = compute_tmem_cols_from_layout(tCtNoise_fake.layout, Float32)
-        acc_shape_peel = tiled_mma_peel.partition_shape_C((64, R))
-        tCtPeel_fake = tiled_mma_peel.make_fragment_C(cute.append(acc_shape_peel, 1))
-        peel_cols = compute_tmem_cols_from_layout(tCtPeel_fake.layout, Float32)
-        if cutlass.const_expr(self.pad_only):
-            peel_cols = 0
-        total_cols = max(32, 1 << (int(noise_cols) + int(peel_cols) - 1).bit_length())
-
-        if cutlass.const_expr(self.direct):
-            # 16-dp loads: the M=64 accumulator interleaves rows into lane
-            # quads (row r -> lane r%16 + 32*(r//16)), so warp w's quad holds
-            # rows 16w..16w+15 -- exactly its A half-tile's rows. One
-            # repetition covers eight columns; a warp loads its warp_cols.
-            tiled_t2r_noise = tcgen05.make_tmem_copy(
-                cute.make_copy_atom(
-                    tcgen05.Ld16x256bOp(tcgen05.Repetition(16 // self.col_split)), Float32
-                ),
-                tCtNoise_fake[((None, None), 0, 0, 0)],
-            )
-        else:
-            tiled_t2r_noise = tcgen05.make_tmem_copy(
-                cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition(self.rows)), Float32),
-                tCtNoise_fake[((None, None), 0, 0, 0)],
-            )
-        # 16x256b: a thread's values pair up as adjacent columns of a row
-        # (``_finalize_peel_sm100`` stores them as bf16x2 words); one
-        # repetition covers eight columns.
-        tiled_t2r_peel = tcgen05.make_tmem_copy(
-            cute.make_copy_atom(tcgen05.Ld16x256bOp(tcgen05.Repetition(R // 8)), Float32),
-            tCtPeel_fake[((None, None), 0, 0, 0)],
+        tCtNoise_fake, tCtPeel_fake, noise_cols, total_cols, tiled_t2r_noise, tiled_t2r_peel = (
+            self._make_tmem_layouts(tiled_mma_noise, tiled_mma_peel)
         )
 
         pipeline_init_wait(cluster_shape_mn=(cluster_ks, 1))
@@ -2326,22 +2451,18 @@ class _NoisyQuantSm100(_NoisyQuant):
             tmem_alloc_barrier.arrive_and_wait()
             tmem.free(tmem.retrieve_ptr(Float32))
         elif warp_idx < self.producer_warp:
+            consumer_globals = _ConsumerGlobals(mAlpha, mBeta, mPeel, mPart, mStat, mCnt)
+            consumer_shared = _ConsumerShared(
+                sAq, sAsPlain, sF1, sF2, sApU16, sE1, sAlpha, sBeta, completion_flag, sStrip
+            )
+            consumer_coords = _ConsumerCoords(
+                thread_idx, lane, k_slice, row_block, tile_count, total_k_tiles
+            )
             if cutlass.const_expr(self.direct):
                 self._run_consumer_warpgroup_direct(
-                    _ConsumerGlobals(mAlpha, mBeta, mPeel, mPart, mStat, mCnt),
+                    consumer_globals,
                     tiled_mma_u16,
-                    _ConsumerShared(
-                        sAq,
-                        sAsPlain,
-                        sF1,
-                        sF2,
-                        sApU16,
-                        sE1,
-                        sAlpha,
-                        sBeta,
-                        completion_flag,
-                        sStrip,
-                    ),
+                    consumer_shared,
                     mE1,
                     mKey,
                     sE1B,
@@ -2355,33 +2476,15 @@ class _NoisyQuantSm100(_NoisyQuant):
                     acc_pipe,
                     output_pipe,
                     peel_done,
-                    _ConsumerCoords(
-                        thread_idx,
-                        lane,
-                        k_slice,
-                        row_block,
-                        tile_count,
-                        total_k_tiles,
-                    ),
+                    consumer_coords,
                     (sPart, part_mbar),
                 )
             else:
                 self._run_consumer_warpgroup_sm100(
-                    _ConsumerGlobals(mAlpha, mBeta, mPeel, mPart, mStat, mCnt),
+                    consumer_globals,
                     tiled_mma_n,
                     tiled_mma_u16,
-                    _ConsumerShared(
-                        sAq,
-                        sAsPlain,
-                        sF1,
-                        sF2,
-                        sApU16,
-                        sE1,
-                        sAlpha,
-                        sBeta,
-                        completion_flag,
-                        sStrip,
-                    ),
+                    consumer_shared,
                     mE1,
                     mKey,
                     sE1B,
@@ -2397,14 +2500,7 @@ class _NoisyQuantSm100(_NoisyQuant):
                     output_pipe,
                     peel_pipe,
                     peel_done,
-                    _ConsumerCoords(
-                        thread_idx,
-                        lane,
-                        k_slice,
-                        row_block,
-                        tile_count,
-                        total_k_tiles,
-                    ),
+                    consumer_coords,
                     has_a,
                     (sPart, part_mbar),
                     has_last_row,

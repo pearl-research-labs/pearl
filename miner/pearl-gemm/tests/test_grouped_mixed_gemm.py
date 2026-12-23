@@ -28,6 +28,7 @@ from pearl_gemm.grouped_fp8_gemm import (
     SMALL_TILE_MAX_TOKENS_PER_GROUP,
     WIDE_TILE_MIN_TOKENS_PER_GROUP,
 )
+from pearl_gemm.grouped_mixed_gemm import ASide, BSide, Groups, Lottery, launch_cluster_n
 from tests.helpers.grouped_mixed import (
     LTILE_ROWS,
     SM100_TILES,
@@ -35,6 +36,7 @@ from tests.helpers.grouped_mixed import (
     hit_coords,
     lottery_hashes,
     make_inputs,
+    output_reference,
     reference_acc,
     threshold_bytes,
     tile_digests,
@@ -77,11 +79,7 @@ def _config(config: GroupedMixedGemmConfig | None = None) -> GroupedMixedGemmCon
     """The test's config with the parametrized tile shape applied (a pinned
     config keeps its pins)."""
     config = GroupedMixedGemmConfig() if config is None else config
-    tiled = dataclasses.replace(config, **_TILE_KW)
-    if config.cluster_n is None:
-        return tiled
-    knobs = {f.name: getattr(tiled, f.name) for f in dataclasses.fields(tiled) if f.init}
-    return GroupedMixedGemmConfig.pinned(tile_m=config.tile_m, cluster_n=config.cluster_n, **knobs)
+    return dataclasses.replace(config, **_TILE_KW)
 
 
 # (expert token counts, n, k). Counts mix whole CTA tiles, multi-CTA experts,
@@ -109,27 +107,39 @@ _UNALIGNED_CASES = {
 
 
 _SENTINEL = 12345.0
-# ``grouped_mixed_gemm``'s positional operands, by their ``make_inputs`` names.
-_OPERANDS = (
-    "a_prime",
-    "b_prime",
-    "a_peel",
-    "b_peel",
-    "alpha_a",
-    "inv_alpha_b",
-    "pow_key",
-    "threshold",
-    "out",
-    "m_indptr",
-    "hit_signal",
-    "commitment_hash_b",
-    "m_valid",
-)
 
 
-def _operands(inputs, **override) -> list:
-    """The positional operands of a launch over ``inputs``, ``override`` replacing some."""
-    return [override[name] if name in override else inputs[name] for name in _OPERANDS]
+def _operands(inputs, *, layer_id: int = 0, record_hits: bool = True, **override) -> tuple:
+    """``grouped_mixed_gemm``'s positional operands over ``inputs`` (by their
+    ``make_inputs`` names, plus ``out``), ``override`` replacing some."""
+    ops = inputs | override
+    return (
+        ASide(ops["a_prime"], ops["a_peel"], ops["alpha_a"]),
+        BSide(ops["b_prime"], ops["b_peel"], ops["inv_alpha_b"]),
+        Groups(ops["m_indptr"], ops["m_valid"]),
+        ops["out"],
+        Lottery(
+            ops["pow_key"],
+            ops["threshold"],
+            ops["hit_signal"],
+            ops["commitment_hash_b"],
+            layer_id=layer_id,
+            record_hits=record_hits,
+        ),
+    )
+
+
+def _shape_only(a_prime, b_prime, config=None) -> None:
+    """A launch of ``a_prime`` against ``b_prime`` with no other operand: refused
+    on their shapes before any other operand is read."""
+    grouped_mixed_gemm(
+        ASide(a_prime, None, None),
+        BSide(b_prime, None, None),
+        Groups(None, None),
+        None,
+        Lottery(None, None, None, None),
+        config=config,
+    )
 
 
 def _run(
@@ -153,25 +163,12 @@ def _run(
     thr = inputs["threshold"] if threshold is None else threshold_bytes(threshold)
     if hit_signal.doorbell():
         hit_signal.reset_hit()
-    override = {"threshold": thr, "out": out}
     grouped_mixed_gemm(
-        *_operands(inputs, **override),
+        *_operands(inputs, threshold=thr, out=out, layer_id=layer_id, record_hits=record_hits),
         config=config,
-        layer_id=layer_id,
-        record_hits=record_hits,
     )
     torch.cuda.synchronize()
     return out, hit_signal
-
-
-def _output_reference(inputs, acc: torch.Tensor) -> torch.Tensor:
-    """Host FP8-upcast accumulator + peel + unscale. Not bit-exact to the MMA peel."""
-    out = acc.cuda().clone()
-    for g, s, e in expert_blocks(inputs):
-        peel = inputs["a_peel"][s:e].float() @ inputs["b_peel"][g].float().T
-        out[s:e] = (out[s:e] + peel) * inputs["inv_alpha_b"][g].reshape(1, -1)
-    out *= torch.reciprocal(inputs["alpha_a"].float()).reshape(-1, 1)
-    return out
 
 
 def _assert_output_close(got, ref):
@@ -184,7 +181,7 @@ def test_output_matches_peel_unscale_reference(case):
     counts, n, k = _CASES[case]
     inputs = make_inputs(counts, n, k, seed=sum(counts) + n + k, out_tail=128)
     out, _ = _run(inputs)
-    _assert_output_close(out, _output_reference(inputs, reference_acc(inputs)))
+    _assert_output_close(out, output_reference(inputs, reference_acc(inputs)))
     assert torch.all(inputs["out_big"][out.shape[0] :] == _SENTINEL)
 
 
@@ -400,10 +397,15 @@ def test_auto_config_selects_the_tile_by_average_tokens_per_group():
     e = 32
     auto = GroupedMixedGemmConfig.auto
     below, at = WIDE_TILE_MIN_TOKENS_PER_GROUP * e - 1, WIDE_TILE_MIN_TOKENS_PER_GROUP * e
-    assert auto(below, e, arch=Arch.SM100) == GroupedMixedGemmConfig()
-    assert auto(at, e, arch=Arch.SM100) == GroupedMixedGemmConfig(mma_sm=2, tile_n=256)
+    # SM100 also pins the tile height and cluster N extent (below: the N pair).
+    assert auto(below, e, arch=Arch.SM100) == GroupedMixedGemmConfig(tile_m=128, cluster_n=2)
+    assert auto(at, e, arch=Arch.SM100) == GroupedMixedGemmConfig(
+        mma_sm=2, tile_n=256, tile_m=128, cluster_n=1
+    )
     # Explicit tile knobs override the rule instead of clashing with it.
-    assert auto(at, e, arch=Arch.SM100, mma_sm=1, tile_n=128) == GroupedMixedGemmConfig()
+    assert auto(at, e, arch=Arch.SM100, mma_sm=1, tile_n=128) == GroupedMixedGemmConfig(
+        tile_m=128, cluster_n=1
+    )
     assert auto(below, e, arch=Arch.SM90) == GroupedMixedGemmConfig()
     assert auto(at, e, arch=Arch.SM90) == GroupedMixedGemmConfig(mma_sm=2)
     assert auto(at, e, arch=Arch.SM120) == GroupedMixedGemmConfig()
@@ -435,8 +437,8 @@ def test_auto_config_pairs_the_1sm_tile_between_the_small_and_the_wide_tile():
     assert (wide.mma_sm, wide.tile_m, wide.cluster_n) == (2, 128, 1)
 
 
-def test_pinned_config_takes_only_the_pins_auto_can_choose():
-    pinned = GroupedMixedGemmConfig.pinned
+def test_config_takes_only_the_pins_auto_can_choose():
+    pinned = GroupedMixedGemmConfig
     unpaired = pinned(tile_m=128, cluster_n=1, mma_sm=2, tile_n=256)
     assert (unpaired.tile_m, unpaired.cluster_n) == (128, 1)
     assert pinned(tile_m=64, cluster_n=2).tile_m == 64
@@ -446,6 +448,8 @@ def test_pinned_config_takes_only_the_pins_auto_can_choose():
         pinned(tile_m=96, cluster_n=1)
     with pytest.raises(ValueError, match="cluster_n"):
         pinned(tile_m=128, cluster_n=2, mma_sm=2, tile_n=256)
+    # Unpairing keeps the tile: the same bytes without the A multicast.
+    assert dataclasses.replace(pinned(tile_m=64, cluster_n=2), cluster_n=1).tile_m == 64
 
 
 def test_default_config_is_auto_and_matches_the_explicit_tile():
@@ -462,7 +466,7 @@ def test_default_config_is_auto_and_matches_the_explicit_tile():
         outs.append(out)
     torch.cuda.synchronize()
     assert torch.equal(outs[0], outs[1])
-    _assert_output_close(outs[0], _output_reference(inputs, reference_acc(inputs)))
+    _assert_output_close(outs[0], output_reference(inputs, reference_acc(inputs)))
 
 
 def test_partial_output_operands_raise():
@@ -513,11 +517,7 @@ def test_zero_extents_are_rejected_before_launch(extent):
         "cum_m": {"a_prime": inputs["a_prime"][:0]},
     }[extent]
     with pytest.raises(ValueError, match="positive"):
-        grouped_mixed_gemm(
-            zero.get("a_prime", inputs["a_prime"]),
-            zero.get("b_prime", inputs["b_prime"]),
-            *([None] * 11),
-        )
+        _shape_only(zero.get("a_prime", inputs["a_prime"]), zero.get("b_prime", inputs["b_prime"]))
 
 
 def test_rejects_groups_past_the_ragged_descriptor_rows():
@@ -530,7 +530,7 @@ def test_rejects_groups_past_the_ragged_descriptor_rows():
     huge = torch.empty(1, 64, dtype=torch.float8_e4m3fn, device="cuda")
     a_prime = huge.expand(MAX_GROUPED_ROWS + 4, 64)  # the shape without the 64 GiB
     with pytest.raises(ValueError, match="exceeds the .* rows the ragged TMA views address"):
-        grouped_mixed_gemm(a_prime, inputs["b_prime"], *([None] * 11))
+        _shape_only(a_prime, inputs["b_prime"])
     assert _problem_dims(huge.expand(MAX_GROUPED_ROWS, 64), inputs["b_prime"])[0] == (
         MAX_GROUPED_ROWS
     )
@@ -545,11 +545,8 @@ def test_rejects_tile_schedules_past_the_int32_scheduler():
     m, n = 2**22, 2**23
     one = torch.empty(1, 1, 64, dtype=torch.float8_e4m3fn, device="cuda")
     with pytest.raises(ValueError, match="signed 32-bit scheduler"):
-        grouped_mixed_gemm(
-            one[0].expand(m, 64),
-            one.expand(1, n, 64),
-            *([None] * 11),
-            config=GroupedMixedGemmConfig(mma_sm=1, tile_n=128),
+        _shape_only(
+            one[0].expand(m, 64), one.expand(1, n, 64), GroupedMixedGemmConfig(mma_sm=1, tile_n=128)
         )
     tile = GroupedMixedGemmConfig(mma_sm=2, tile_n=256).cluster_tile_shape_mn
     assert tile == (256, 256)
@@ -558,11 +555,10 @@ def test_rejects_tile_schedules_past_the_int32_scheduler():
         _require_scheduler_geometry(m, 1, 2 * n, tile)
     # The pinned 64-row tile doubles the M tiles: half the columns leave no headroom.
     with pytest.raises(ValueError, match="no headroom"):
-        grouped_mixed_gemm(
+        _shape_only(
             one[0].expand(m, 64),
             one.expand(1, n // 4, 64),
-            *([None] * 11),
-            config=GroupedMixedGemmConfig.pinned(tile_m=64, cluster_n=1, mma_sm=1, tile_n=128),
+            GroupedMixedGemmConfig(tile_m=64, cluster_n=1, mma_sm=1, tile_n=128),
         )
 
 
@@ -574,13 +570,21 @@ def test_written_signal_buffers_cannot_alias_an_input():
     signal = inputs["hit_signal"]
     record_as_bytes = signal.record_device_view.view(torch.uint8)
     aliases = [
-        ("hit_signal.record", "commitment_hash_b", record_as_bytes[:32]),  # other dtype
-        ("hit_signal.record", "pow_key", record_as_bytes[16:48]),  # offset, partial
-        ("hit_signal.lock", "m_valid", signal.lock),  # one group: the latch's exact shape
+        # other dtype
+        (
+            "hit_signal.record",
+            "commitment_hash_b",
+            "lottery.commitment_hash_b",
+            record_as_bytes[:32],
+        ),
+        # offset, partial
+        ("hit_signal.record", "pow_key", "lottery.pow_key", record_as_bytes[16:48]),
+        # one group: the latch's exact shape
+        ("hit_signal.lock", "m_valid", "groups.valid", signal.lock),
     ]
-    for written, name, alias in aliases:
-        with pytest.raises(ValueError, match=f"{written} is written and must not overlap {name}"):
-            _run({**inputs, name: alias}, threshold=None if name == "threshold" else 0)
+    for written, name, label, alias in aliases:
+        with pytest.raises(ValueError, match=f"{written} is written and must not overlap {label}"):
+            _run({**inputs, name: alias}, threshold=0)
     # Two reads of one buffer are harmless.
     _run({**inputs, "commitment_hash_b": inputs["pow_key"]}, threshold=_EASY_THRESHOLD)
 
@@ -593,7 +597,7 @@ def test_unaligned_experts_output_and_untouched_rows(case):
     counts, n, k = _UNALIGNED_CASES[case]
     inputs = make_inputs(counts, n, k, seed=sum(counts) + n, aligned=False, out_tail=128)
     out, _ = _run(inputs)
-    _assert_output_close(out, _output_reference(inputs, reference_acc(inputs)))
+    _assert_output_close(out, output_reference(inputs, reference_acc(inputs)))
     cum_m = inputs["a_prime"].shape[0]
     assert torch.all(inputs["out_big"][cum_m:] == _SENTINEL), (
         "rows behind the last expert were written"
@@ -683,13 +687,11 @@ def test_mining_n_pair_reuses_its_publish_token_across_tiles():
     and single-winner record, launch after launch."""
     if _TILE_KW["mma_sm"] != 1:
         pytest.skip("the N pair is the 1-SM tile's cluster shape")
-    from pearl_gemm.grouped_mixed_gemm._host import launch_cluster_n
-
     counts = [96 + 8 * (g % 5) for g in range(48)]
     n, k = 2048, 512
     inputs = make_inputs(counts, n, k, seed=71)
     paired = GroupedMixedGemmConfig()
-    unpaired = GroupedMixedGemmConfig.pinned(tile_m=128, cluster_n=1)
+    unpaired = GroupedMixedGemmConfig(tile_m=128, cluster_n=1)
     assert launch_cluster_n(_config(paired), sum(counts), len(counts)) == 2
     assert launch_cluster_n(_config(unpaired), sum(counts), len(counts)) == 1
     only_winner = min(lottery_hashes(inputs, reference_acc(inputs), default_config(k)).values())

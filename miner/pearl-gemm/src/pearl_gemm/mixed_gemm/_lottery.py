@@ -7,7 +7,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Boolean, Int32, Int64, Uint32, const_expr
 
-from .._utils._stats_ops import _asm_u32
+from .._utils._ptx import asm_u32
 from ..pow._hit_signal import HIT_RECORD_MAGIC_WORDS, HitRecordLayout
 from ..protocol_constants import PEEL_COLS
 
@@ -32,7 +32,7 @@ def _fold_word(folded, word):
 
     Uses an explicit funnel shift (``shf.r.wrap.b32``).
     """
-    return _asm_u32(
+    return asm_u32(
         "shf.r.wrap.b32 $0, $1, $1, 19;",
         "=r,r",
         Uint32(folded * Uint32(_FOLD_MUL) + word),

@@ -9,7 +9,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Uint32
 
-from .._utils._stats_ops import _asm_u32
+from .._utils._ptx import asm_u32
 from ._blake3 import IV0, IV1, IV2, IV3, MSG_BLOCK_SIZE_U32, _blake3_permute, _rotr32
 
 QUAD_LANES = 4
@@ -21,17 +21,17 @@ _PRMT_ROTR_CTL = {16: 4146, 8: 801}
 
 def _prmt_rotr32(x, n):
     """An independent byte rotation keeps rotate-plus-add eligible for LEA.HI."""
-    return _asm_u32(f"prmt.b32 $0, $1, $1, {_PRMT_ROTR_CTL[n]:#06x};", "=r,r", Uint32(x))
+    return asm_u32(f"prmt.b32 $0, $1, $1, {_PRMT_ROTR_CTL[n]:#06x};", "=r,r", Uint32(x))
 
 
 def _reg_rotr32(x, amount):
     """A register shift amount prevents folding with the immediate rotation."""
-    return _asm_u32("shf.r.wrap.b32 $0, $1, $1, $2;", "=r,r,r", Uint32(x), Uint32(amount))
+    return asm_u32("shf.r.wrap.b32 $0, $1, $1, $2;", "=r,r,r", Uint32(x), Uint32(amount))
 
 
 def _opaque_amount(n: int):
     """min(blockDim.z, 1) is one for every legal launch, opaque to ptxas."""
-    return _asm_u32(
+    return asm_u32(
         f"{{\n\t.reg .b32 t;\n\tmov.u32 t, %ntid.z;\n\tmin.u32 t, t, 1;\n\tadd.u32 $0, t, {n - 1};\n\t}}",
         "=r",
     )
@@ -95,18 +95,30 @@ def _quad_words(w, sel):
     )
 
 
+def quad_lane_select(lane):
+    """``_quad_pick``'s three select masks for ``lane`` of a quad."""
+    return (_quad_lane_mask(lane, 1), _quad_lane_mask(lane, 3), _quad_lane_mask(lane, 7))
+
+
+def _quad_state(cv, counter, block_len, flags, lane):
+    """A quad lane's state row ``a, b, c, d`` (from two distributed or eight
+    replicated CV words), its message-word selects, its shuffle sources and
+    the opaque rotate amount."""
+    sel = quad_lane_select(lane)
+    if len(cv) == 2:
+        a, b = cv
+    else:
+        a = _quad_pick(cv[0], cv[1], cv[2], cv[3], sel)
+        b = _quad_pick(cv[4], cv[5], cv[6], cv[7], sel)
+    c = _quad_pick(Uint32(IV0), Uint32(IV1), Uint32(IV2), Uint32(IV3), sel)
+    d = _quad_pick(Uint32(counter), Uint32(0), Uint32(block_len), Uint32(flags), sel)
+    return a, b, c, d, sel, lane + 1, lane + 2, lane + 3, _opaque_amount(12)
+
+
 @cute.jit
 def compress_quad_rolled(cv, m, counter, block_len, flags, lane):
     """One compression per four converged lanes; returns words lane and lane+4."""
-    sel = (_quad_lane_mask(lane, 1), _quad_lane_mask(lane, 3), _quad_lane_mask(lane, 7))
-    a = _quad_pick(cv[0], cv[1], cv[2], cv[3], sel)
-    b = _quad_pick(cv[4], cv[5], cv[6], cv[7], sel)
-    c = _quad_pick(Uint32(IV0), Uint32(IV1), Uint32(IV2), Uint32(IV3), sel)
-    d = _quad_pick(Uint32(counter), Uint32(0), Uint32(block_len), Uint32(flags), sel)
-    up1 = lane + 1
-    up2 = lane + 2
-    up3 = lane + 3
-    rot12 = _opaque_amount(12)
+    a, b, c, d, sel, up1, up2, up3, rot12 = _quad_state(cv, counter, block_len, flags, lane)
     # Scalars, not a list: the rolled loop carries each word in a register.
     m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15 = (
         m[i] for i in range(MSG_BLOCK_SIZE_U32)
@@ -122,18 +134,7 @@ def compress_quad_rolled(cv, m, counter, block_len, flags, lane):
 @cute.jit
 def compress_quad_unrolled(cv, m, counter, block_len, flags, lane):
     """Unrolled rounds with either two distributed or eight replicated CV words."""
-    sel = (_quad_lane_mask(lane, 1), _quad_lane_mask(lane, 3), _quad_lane_mask(lane, 7))
-    if cutlass.const_expr(len(cv) == 2):
-        a, b = cv
-    else:
-        a = _quad_pick(cv[0], cv[1], cv[2], cv[3], sel)
-        b = _quad_pick(cv[4], cv[5], cv[6], cv[7], sel)
-    c = _quad_pick(Uint32(IV0), Uint32(IV1), Uint32(IV2), Uint32(IV3), sel)
-    d = _quad_pick(Uint32(counter), Uint32(0), Uint32(block_len), Uint32(flags), sel)
-    up1 = lane + 1
-    up2 = lane + 2
-    up3 = lane + 3
-    rot12 = _opaque_amount(12)
+    a, b, c, d, sel, up1, up2, up3, rot12 = _quad_state(cv, counter, block_len, flags, lane)
     w = [m[i] for i in range(MSG_BLOCK_SIZE_U32)]
     for r in range(7):
         cx, cy, dx, dy = _quad_words(w, sel)

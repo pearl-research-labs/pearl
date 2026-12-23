@@ -63,8 +63,8 @@ def select_cluster_n(mma_sm: int, cum_m: int, num_groups: int) -> int:
 
 
 def launch_tile_m(config, cum_m: int, num_groups: int) -> int:
-    """The tile height a launch compiles for: the one ``auto`` pinned from the rows
-    it was given, or -- for an explicitly constructed config -- the launch's own.
+    """The tile height a launch compiles for: the config's pin (``auto`` pins it from
+    the rows it was given), or -- unpinned -- the launch's own.
 
     The height is part of the compile-variant key, so a config built by ``auto``
     from a padded row bucket keeps one variant for every launch under that bucket
@@ -192,7 +192,7 @@ def _validate_indptr(m_indptr: torch.Tensor, num_groups: int, device: torch.devi
     The values are not read on the host: ``m_indptr`` comes from the caller's
     routing kernels moments before this launch, so a ``.cpu()`` here would
     stall the stream once per call. Memory safety is the kernel's
-    (``GroupedGemmSm100._clamp_rows`` clamps every group into ``[0, cum_m)``);
+    (``_schedule.group_rows`` clamps every group into ``[0, cum_m)``);
     a malformed table yields unspecified rows, never an out-of-bounds access.
     """
     require_tensor(

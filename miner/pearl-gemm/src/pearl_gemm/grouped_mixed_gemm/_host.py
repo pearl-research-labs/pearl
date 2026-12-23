@@ -2,17 +2,16 @@
 
 The grouped counterpart of ``mixed_gemm``: one launch runs every expert's
 ``A'[rows_e] @ B'[e].T`` with the mining fold, keyed BLAKE3 lottery, first-hit
-publish and (output mode) the BF16 peel and the per-row / per-column unscale.
-Operands are the protocol's MoE inputs with A rows permuted so each expert's
-tokens are contiguous and in ascending token order (the protocol's
-``R[w]``), so a lottery tile's rows are ``R[w][4r : 4r + 4]``. SM100 runs
+publish and the BF16 peel and the per-row / per-column unscale. Operands are
+the protocol's MoE inputs with A rows permuted so each expert's tokens are
+contiguous and in ascending token order (the protocol's ``R[w]``), so a
+lottery tile's rows are ``R[w][4r : 4r + 4]``. SM100 runs
 ``GroupedGemmSm100``, SM90 / SM120 the grouped mode of their fused kernel.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
-from typing import NamedTuple
+from dataclasses import dataclass, fields
 
 import cutlass
 import cutlass.cute as cute
@@ -32,17 +31,12 @@ from .._utils._validation import (
 )
 from ..grouped_fp8_gemm._host import (
     _INT32_MAX,
-    _SMALL_TILE_M_ROWS,
-    _TILE_M_ROWS,
-    WIDE_TILE_MIN_TOKENS_PER_GROUP,
     _problem_dims,
     _require_scheduler_geometry,
     _sym,
     _validate_indptr,
     launch_clusters,
     launch_tile_m,
-    select_cluster_n,
-    select_tile_m,
     tile_list_fits,
 )
 from ..grouped_fp8_gemm._kernel import (
@@ -62,17 +56,29 @@ from ..grouped_fp8_gemm._kernel import (
 )
 from ..grouped_fp8_gemm._schedule import CTA_TILE_M
 from ..mixed_gemm._kernel_register_acc import LTILE_ROWS
-from ..mixed_gemm._lottery import (
-    DEFAULT_LTILE_COLS,
-    DEFAULT_LTILE_ROWS,
-    R2,
-    SUPPORTED_LTILE_COLS,
-    SUPPORTED_LTILE_ROWS,
-)
-from ..pow import HIT_PAYLOAD_K_ALIGN, HitSignal
+from ..mixed_gemm._lottery import R2
+from ..pow import HIT_PAYLOAD_K_ALIGN
+from ._config import GroupedMixedGemmConfig, launch_cluster_n, supports_a_rows
 from ._kernel import _GroupedFusedGemmSm90, _GroupedFusedGemmSm120
+from ._spec import (
+    ASide,
+    BSide,
+    Combine,
+    GemmRoute,
+    Groups,
+    Lottery,
+    PeelRoutedRows,
+    PeelRows,
+    Prologue,
+    SwiGLU,
+    Unmined,
+)
 
 _SUPPORTED_ARCHS = (Arch.SM90, Arch.SM100, Arch.SM120)
+
+# The lottery column lattice: ``n`` is a multiple of it, so a lottery tile
+# never straddles experts whatever the CTA tile width.
+_LOTTERY_N = 128
 
 
 def supports_grouped_mixed_gemm(
@@ -89,213 +95,181 @@ def supports_grouped_mixed_gemm(
         return False
 
 
-# The lottery column lattice: ``n`` is a multiple of it, so a lottery tile
-# never straddles experts whatever the CTA tile width.
-_LOTTERY_N = 128
+def grouped_mixed_gemm(
+    a: ASide,
+    b: BSide,
+    groups: Groups,
+    out: torch.Tensor | SwiGLU | Combine,
+    lottery: Lottery | Unmined,
+    *,
+    config: GroupedMixedGemmConfig | None = None,
+    segments: torch.Tensor | None = None,
+    store_rows: torch.Tensor | None = None,
+    prologue: Prologue | None = None,
+) -> None:
+    """Launch the MoE mining grouped GEMM into caller-owned outputs.
 
+    ``a`` (:class:`ASide`) holds ``cum_m`` permuted rows (or indexes them),
+    ``b`` (:class:`BSide`) the ``num_groups`` stacked ``(n, k)`` experts and
+    ``groups`` (:class:`Groups`) each expert's row block. ``out`` is the bf16
+    ``(cum_m, n)`` output, or a :class:`SwiGLU` or :class:`Combine` epilogue.
+    ``n`` is a multiple of 128 and ``k`` of ``HIT_PAYLOAD_K_ALIGN``. Written
+    buffers must not share bytes with any other operand. The host never reads
+    device values.
 
-class GemmRoute(NamedTuple):
-    """``grouped_mixed_gemm``'s ``route``: a segmented launch routes its gathered
-    rows itself. ``ids`` are the ``(T, 8)`` int32 router ids (unit-stride rows at any
-    row stride), ``id_map`` the ``(global experts + 1,)`` int32 global-to-local id
-    map, the keys the pad and down pad planes' ``(8,)`` int32 jackpot key words
-    and the row counts both pad planes' first source rows. The launch writes the
-    tables: ``pad_valid`` ``(G,)`` (pad rows mined), the down launch's
-    ``down_segments`` / ``down_a_rows`` (shaped as ``segments`` / ``a_rows``) and
-    its router-slot ``down_positions`` ``(T * 8,)``, ``ordered`` ``(T * 8,)`` (the
-    routed rows' source rows, group order) and ``routed_indptr`` ``(G + 1,)``
-    (their exclusive prefix). Up to 256 tokens every group fits its one block;
-    past it (the 512-row variant) a group routing more rows than its block keeps
-    the block's first rows, drops the rest's router slots and adds them to
-    ``overflow``, a ``(1,)`` int32 word the launch never resets (``None`` up to
-    256 tokens)."""
+    SM100 only:
 
-    ids: torch.Tensor
-    id_map: torch.Tensor
-    pad_key: torch.Tensor
-    down_key: torch.Tensor
-    real_rows: int
-    down_real_rows: int
-    pad_valid: torch.Tensor
-    down_segments: torch.Tensor
-    down_a_rows: torch.Tensor
-    down_positions: torch.Tensor
-    ordered: torch.Tensor
-    routed_indptr: torch.Tensor
-    overflow: torch.Tensor | None = None
+    - ``segments`` (int32 table laid out as in ``GroupedGemmSm100.mine``):
+      independently committed A segments per group, each with its own jackpot
+      key, lottery lattice and credited rows; starts are multiples of
+      ``ltile_rows`` within the group, a hit records the segment's key as its A
+      commitment hash, and ``Lottery.pow_key`` is unused.
+    - ``store_rows`` ``(num_groups,)`` int32, at most 32 groups, a tile wider
+      than 128 and no SwiGLU: the constant-block launch. Every group is one
+      whole cluster tile of rows, only its first ``store_rows[g]`` rows of
+      ``out`` are written (every row is still mined), and groups without
+      stored rows are not mined at all.
+    - ``prologue`` (:class:`Prologue`, on an indexed-A segmented ``store_rows``
+      launch): the in-grid routing (:class:`GemmRoute`, which writes
+      ``a.rows``, ``segments`` and ``store_rows``) and / or the in-launch peel
+      (:class:`PeelRows`, :class:`PeelRoutedRows`).
 
-    @property
-    def rows(self) -> int:
-        """The launch's router rows: the compile variant (256 or 512) the tokens need."""
-        return ROUTE_ROWS[0] if self.ids.shape[0] <= _ROUTE_ONE_BLOCK_ROWS else ROUTE_ROWS[-1]
-
-    def tables(self) -> tuple[tuple[str, torch.Tensor], ...]:
-        """The tables the launch writes, by name."""
-        return (
-            ("route.pad_valid", self.pad_valid),
-            ("route.down_segments", self.down_segments),
-            ("route.down_a_rows", self.down_a_rows),
-            ("route.down_positions", self.down_positions),
-            ("route.ordered", self.ordered),
-            ("route.routed_indptr", self.routed_indptr),
-            ("route.overflow", self.overflow),
-        )
-
-
-@dataclass(frozen=True)
-class GroupedMixedGemmConfig:
-    """Compile-time knobs of the MoE mining kernel.
-
-    SM100: ``mma_sm`` / ``tile_n`` select the UMMA shape and the per-CTA tile
-    width (``tile_m`` x ``tile_n`` per CTA, the 2-CTA pair covering 256 rows);
-    SM120 has no CTA pairs (``mma_sm=1``). SM90 runs ``tile_n=128``;
-    ``mma_sm=2`` selects the 256-row tile, one CTA with two consumer
-    warpgroups. Every arch runs the static persistent schedule in expert
-    order.
-    The lottery observables are the same for every tile shape: the lottery
-    lattice is expert-local and in ``ltile_rows x ltile_cols`` units, and hit
-    records report lottery-tile coordinates.
+    Hits publish into ``lottery.hit_signal`` with ``M`` the expert's (or
+    segment's) row count, ``TILE_ROW`` local to it and ``GROUP_ID`` the
+    expert. ``config=None`` picks the tile shape from the average tokens per
+    expert (``GroupedMixedGemmConfig.auto``).
     """
+    cum_m, num_groups, n, k = _problem_dims(a.prime, b.prime)
+    if a.rows is not None:
+        cum_m = _indexed_rows(a.rows)
+    device = a.prime.device
+    arch = require_arch("grouped_mixed_gemm", device, *_SUPPORTED_ARCHS)
+    if config is None:
+        config = GroupedMixedGemmConfig.auto(cum_m, num_groups, n=n, arch=arch)
+    _require_fused_kernel_config(arch, config)
+    _require_extents(cum_m, num_groups, n, k)
+    sm100 = arch is Arch.SM100
+    # SM90/SM120 compile a fixed tile shape; a row-dependent key would only
+    # add compile variants.
+    cluster_n = launch_cluster_n(config, cum_m, num_groups) if sm100 else 1
+    tile_m = launch_tile_m(config, cum_m, num_groups) if sm100 else CTA_TILE_M
+    cluster_tile_shape_mn = (tile_m * config.mma_sm, config.tile_n * cluster_n)
+    _require_scheduler_geometry(cum_m, num_groups, n, cluster_tile_shape_mn)
 
-    ltile_rows: int = DEFAULT_LTILE_ROWS
-    ltile_cols: int = DEFAULT_LTILE_COLS
-    mma_sm: int = 1
-    tile_n: int = 128
-    # CTA tile height and cluster N extent, pinned by ``auto`` from the rows it
-    # was given (see ``grouped_fp8_gemm._host.launch_tile_m`` and
-    # ``launch_cluster_n``); None on every explicitly constructed config. Not
-    # knobs: neither changes any observable; both are compile-variant keys, so
-    # ``auto`` fixes them once per row bucket. Ignored by equality and repr.
-    # ``dataclasses.replace`` yields an explicit config (both pins reset and
-    # each launch decides them); call ``auto`` again with the changed knob to
-    # keep the bucket's variant.
-    tile_m: int | None = field(default=None, init=False, compare=False, repr=False)
-    cluster_n: int | None = field(default=None, init=False, compare=False, repr=False)
+    swiglu = out if isinstance(out, SwiGLU) else None
+    combine = out if isinstance(out, Combine) else None
+    c = out if swiglu is None and combine is None else out.out
+    peel = route = None
+    if prologue is not None:
+        peel, route = prologue.peel, prologue.route
+    # The lottery-free kernel is the unmined serve's on the tiles that have one.
+    unmined = isinstance(lottery, Unmined)
+    if unmined:
+        lottery = lottery.as_lottery()
+        if segments is not None or store_rows is not None or a.zero_peel_head:
+            raise ValueError("an unmined launch takes no segments, store_rows or zero peel head")
+    if not sm100:
+        _reject_sm100_features(arch, a, swiglu, combine, segments, store_rows, prologue)
 
-    def __post_init__(self) -> None:
-        if type(self.mma_sm) is not int or self.mma_sm not in (1, 2):
-            raise ValueError("mma_sm must be 1 or 2")
-        if type(self.tile_n) is not int or self.tile_n not in (128, 256):
-            raise ValueError("tile_n must be 128 or 256")
-        for name, value in (("ltile_rows", self.ltile_rows), ("ltile_cols", self.ltile_cols)):
-            if type(value) is not int:
-                raise ValueError(f"{name} must be an int, got {value!r}")
-        if self.ltile_rows not in SUPPORTED_LTILE_ROWS:
-            raise ValueError(f"ltile_rows must be one of {SUPPORTED_LTILE_ROWS}")
-        if self.ltile_cols not in SUPPORTED_LTILE_COLS[self.ltile_rows]:
-            raise ValueError(
-                f"ltile_cols must be one of {SUPPORTED_LTILE_COLS[self.ltile_rows]} "
-                f"for ltile_rows={self.ltile_rows}"
-            )
-        if self.tile_n % self.ltile_cols:
-            raise ValueError(f"ltile_cols must divide the {self.tile_n}-wide CTA tile")
+    _require_a_side(a, config, cum_m, num_groups, k, arch)
+    _require_output(
+        c, a, b, swiglu, combine, cum_m, num_groups, n, device, config, store_rows, route
+    )
+    _require_store_rows(store_rows, swiglu, config, num_groups, device)
+    _require_prologue(prologue, a, segments, store_rows, num_groups, k, device)
+    _require_route(route, a.rows, segments, num_groups, cluster_tile_shape_mn[0], device)
+    _require_lottery(lottery, device)
+    _validate_indptr(groups.indptr, num_groups, device)
+    # Values are the kernel's to clamp into the group's block (see
+    # ``_validate_indptr``); no host read.
+    require_tensor(
+        "groups.valid",
+        groups.valid,
+        dtype=torch.int32,
+        shape=(num_groups,),
+        device=device,
+        alignment=4,
+    )
+    _require_segments(segments, num_groups, device)
+    _require_disjoint_operands(
+        a, b, groups, c, lottery, swiglu, combine, segments, store_rows, prologue
+    )
 
-    @property
-    def cluster_tile_shape_mn(self) -> tuple[int, int]:
-        """Output tile of one cluster at the pinned tile height and cluster N extent
-        (128 rows and no N pair unpinned)."""
-        return (self.tile_m or CTA_TILE_M) * self.mma_sm, self.tile_n * (self.cluster_n or 1)
-
-    @classmethod
-    def auto(
-        cls,
-        cum_m: int,
-        num_groups: int,
-        *,
-        n: int | None = None,
-        arch: Arch | None = None,
-        device: torch.device | int | None = None,
-        **knobs,
-    ) -> GroupedMixedGemmConfig:
-        """Tile shape for ``arch`` from the host-known average tokens per expert.
-
-        SM100: the 2-CTA 256-wide tile from
-        ``WIDE_TILE_MIN_TOKENS_PER_GROUP`` tokens per expert on average, the
-        1-SM 128-wide tile below -- 64 rows up to
-        ``SMALL_TILE_MAX_TOKENS_PER_GROUP`` tokens per expert on average, else
-        128, and between the two thresholds run as the N-adjacent cluster pair
-        with A multicast (``select_cluster_n``); both pinned on the config.
-        SM90: the same rule picks the 256- or 128-row tile, always 128 wide.
-        SM120: the 128x128 tile. Explicit tile knobs win. ``arch`` defaults
-        to ``device``'s.
-
-        ``n`` (the expert width) clamps the auto-selected ``tile_n`` so the
-        CTA tile never exceeds the expert: pass the per-expert ``n_e``, not
-        the stacked ``num_groups * n_e``.
-        """
-        if arch is None:
-            arch = arch_of(device)
-        if arch is Arch.SM120:
-            return cls(**knobs)
-        wide = cum_m >= WIDE_TILE_MIN_TOKENS_PER_GROUP * num_groups
-        knobs.setdefault("mma_sm", 2 if wide else 1)
-        default_tile_n = 256 if wide and arch is Arch.SM100 else 128
-        if n is not None and default_tile_n > n:
-            default_tile_n = 128
-        knobs.setdefault("tile_n", default_tile_n)
-        cfg = cls(**knobs)
-        if arch is Arch.SM100:
-            # Only the SM100 kernel has the 64-row tile and the N-adjacent
-            # cluster pair; SM90/SM120 compile their own fixed tile shape.
-            object.__setattr__(
-                cfg, "tile_m", select_tile_m(cfg.mma_sm, cfg.tile_n, cum_m, num_groups)
-            )
-            object.__setattr__(cfg, "cluster_n", select_cluster_n(cfg.mma_sm, cum_m, num_groups))
-        return cfg
-
-    @classmethod
-    def pinned(cls, *, tile_m: int, cluster_n: int, **knobs) -> GroupedMixedGemmConfig:
-        """An SM100 config with its CTA tile height and cluster N extent pinned
-        as ``auto`` pins them, for a launch whose rows are only known on the
-        device (a segmented launch over constant expert blocks). Only pins
-        ``auto`` can choose: the 64-row tile on the 1-SM 128-wide tile, the
-        N pair (``cluster_n=2``) on the 1-SM tile."""
-        cfg = cls(**knobs)
-        small = cfg.mma_sm == 1 and cfg.tile_n == 128
-        if tile_m not in ((_SMALL_TILE_M_ROWS, _TILE_M_ROWS) if small else (_TILE_M_ROWS,)):
-            raise ValueError(
-                f"tile_m={tile_m!r} is no tile height of mma_sm={cfg.mma_sm}, tile_n={cfg.tile_n}"
-            )
-        if cluster_n not in ((1, 2) if cfg.mma_sm == 1 else (1,)):
-            raise ValueError(f"cluster_n={cluster_n!r}: 1, or 2 on the 1-SM tile")
-        object.__setattr__(cfg, "tile_m", tile_m)
-        object.__setattr__(cfg, "cluster_n", cluster_n)
-        return cfg
-
-
-def launch_cluster_n(config: GroupedMixedGemmConfig, cum_m: int, num_groups: int) -> int:
-    """The cluster N extent a launch compiles for: the one ``auto`` pinned, or -- for
-    an explicitly constructed config -- the launch's own (``select_cluster_n``)."""
-    if config.cluster_n is not None:
-        return config.cluster_n
-    return select_cluster_n(config.mma_sm, cum_m, num_groups)
-
-
-# The output and the operands that exist only to produce it: the BF16 peel
-# matrices and the row/column unscale vectors.
-_OUTPUT_OPERANDS = ("out", "a_peel", "b_peel", "alpha_a", "inv_alpha_b")
-
-
-def _route_fakes():
-    """``gemm_route``'s operand placeholders, in ``grouped_mixed_gemm``'s ``route`` order."""
-    return (
-        make_fake_tensor(cutlass.Int32, (_sym(), ROUTE_TOP_K), leading_dim=1, divisibility=1),
-        _i32_fake(),
-        _u32_fake(),
-        _u32_fake(),
-        Int32(0),
-        Int32(0),
-        _i32_fake(),
-        make_fake_tensor(cutlass.Uint32, (_sym(),), leading_dim=0, divisibility=1),
-        _i32_fake(),
-        _i32_fake(),
-        _i32_fake(),
-        _i32_fake(),
+    # An SM90 256-row tile is one CTA, not a CTA pair.
+    max_active_clusters = get_max_active_clusters(
+        1 if arch is Arch.SM90 else config.mma_sm * cluster_n
+    )
+    if prologue is not None:
+        _require_launch_grid(
+            launch_clusters(cum_m, num_groups, n, cluster_tile_shape_mn, max_active_clusters),
+            config.mma_sm,
+            num_groups,
+            route,
+            peel,
+        )
+    variant = _Variant(
+        ltile_rows=config.ltile_rows,
+        ltile_cols=config.ltile_cols,
+        mma_sm=config.mma_sm,
+        tile_n=config.tile_n,
+        cluster_n=cluster_n,
+        tile_m=tile_m,
+        max_active_clusters=max_active_clusters,
+        swiglu=swiglu is not None,
+        swiglu_fp8=swiglu is not None and swiglu.scales is not None,
+        segmented=segments is not None,
+        a_gather=a.rows is not None,
+        store_rows=store_rows is not None,
+        peel_half=a.zero_peel_head or peel is not None,
+        tile_list=sm100
+        and tile_list_fits(cum_m, num_groups, n, cluster_tile_shape_mn, max_active_clusters),
+        lottery=not (unmined and sm100 and cluster_n == 1),
+        gemm_peel=peel is not None,
+        gemm_route=route is not None,
+        # A route lays its groups out in whole blocks itself.
+        const_blocks=store_rows is not None and route is None,
+        peel_ordered=isinstance(peel, PeelRoutedRows),
+        signal_down=route is not None and route.down_flags is not None,
+        reduce_combine=combine is not None,
+        route_rows=ROUTE_ROWS[0] if route is None else route.rows,
+    )
+    _compile_variant(torch.cuda.get_device_capability(device), variant)(
+        a.prime,
+        b.prime.view(num_groups * n, k),
+        c,
+        groups.indptr,
+        groups.valid,
+        a.peel,
+        b.peel.view(num_groups * n, R2),
+        a.alpha,
+        b.inv_alpha.view(num_groups * n),
+        lottery.pow_key.view(torch.uint32),
+        lottery.threshold.view(torch.uint32),
+        lottery.hit_signal.record_device_view,
+        lottery.hit_signal.lock,
+        lottery.commitment_hash_b.view(torch.uint32),
+        Int32(n),
+        Int32(lottery.layer_id),
+        Int32(lottery.record_hits),
+        get_stream(device.index or 0),
+        *_trailing_operands(
+            swiglu_scales=None if swiglu is None else swiglu.scales,
+            segments=None if segments is None else segments.view(torch.uint32),
+            a_rows=a.rows,
+            store_rows=store_rows,
+            f2=None if peel is None else peel.f2,
+            x_scale=_f2_count_operand(peel),
+            launch_flags=None if prologue is None else prologue.flags,
+            route=_route_operands(route),
+            peel_order=peel.order if isinstance(peel, PeelRoutedRows) else None,
+            down_flags=None if route is None else route.down_flags,
+            combine_tokens=None if combine is None else combine.tokens,
+            route_overflow=None if route is None else route.overflow,
+        ),
     )
 
 
-def _u32_fake():
-    return make_fake_tensor(cutlass.Uint32, (_sym(),), leading_dim=0, divisibility=4)
+# -- the compiled kernel --------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -321,7 +295,6 @@ class _Variant:
     gemm_route: bool
     const_blocks: bool
     peel_ordered: bool
-    active_experts: bool
     signal_down: bool
     reduce_combine: bool
     route_rows: int
@@ -337,13 +310,104 @@ def _make_kernel(arch: Arch, v: _Variant):
     if arch is Arch.SM90:
         return _GroupedFusedGemmSm90(CTA_TILE_M * v.mma_sm, v.tile_n, **lottery_flags)
     # Every other switch is a same-named ``GroupedGemmSm100`` keyword; the
-    # cluster budget only sizes the launch.
+    # cluster budget only sizes the launch. The stored-row launches mine only
+    # their active groups (and only they do).
     switches = {f.name: getattr(v, f.name) for f in fields(v) if f.name != "max_active_clusters"}
-    return GroupedGemmSm100(**switches)
+    return GroupedGemmSm100(**switches, active_experts=v.store_rows)
 
 
 def _i32_fake():
     return make_fake_tensor(cutlass.Int32, (_sym(),), leading_dim=0, divisibility=1)
+
+
+def _u32_fake():
+    return make_fake_tensor(cutlass.Uint32, (_sym(),), leading_dim=0, divisibility=4)
+
+
+def _route_fakes():
+    """``mine``'s ``route_*`` operand placeholders, in :func:`_route_operands` order."""
+    return (
+        make_fake_tensor(cutlass.Int32, (_sym(), ROUTE_TOP_K), leading_dim=1, divisibility=1),
+        _i32_fake(),
+        _u32_fake(),
+        _u32_fake(),
+        Int32(0),
+        Int32(0),
+        _i32_fake(),
+        make_fake_tensor(cutlass.Uint32, (_sym(),), leading_dim=0, divisibility=1),
+        _i32_fake(),
+        _i32_fake(),
+        _i32_fake(),
+        _i32_fake(),
+    )
+
+
+_NO_ROUTE = (None,) * 12
+
+
+def _route_operands(route: GemmRoute | None) -> tuple:
+    """``route`` as ``mine``'s ``route_ids`` .. ``route_indptr`` (u32 key words,
+    Int32 row offsets)."""
+    if route is None:
+        return _NO_ROUTE
+    return (
+        route.ids,
+        route.id_map,
+        route.pad_key.view(torch.uint32),
+        route.down_key.view(torch.uint32),
+        Int32(route.real_rows),
+        Int32(route.down_real_rows),
+        route.pad_valid,
+        route.down_segments.view(torch.uint32),
+        route.down_a_rows,
+        route.down_positions,
+        route.ordered,
+        route.routed_indptr,
+    )
+
+
+def _f2_count_operand(peel: PeelRows | PeelRoutedRows | None) -> torch.Tensor | None:
+    """``mine``'s one operand counting the in-launch peel's rows (its ``x_scale``):
+    the row scales, or for routed rows the routed prefix whose last word counts them."""
+    if peel is None:
+        return None
+    return peel.indptr if isinstance(peel, PeelRoutedRows) else peel.x_scale
+
+
+def _trailing_operands(
+    *,
+    swiglu_scales=None,
+    segments=None,
+    a_rows=None,
+    store_rows=None,
+    f2=None,
+    x_scale=None,
+    launch_flags=None,
+    route=_NO_ROUTE,
+    peel_order=None,
+    down_flags=None,
+    combine_tokens=None,
+    route_overflow=None,
+) -> tuple:
+    """``mine``'s optional trailing operands, named as its parameters, in its
+    order; absent ones before a present one stay None, trailing ones are dropped."""
+    operands = [
+        swiglu_scales,
+        segments,
+        a_rows,
+        store_rows,
+        f2,
+        x_scale,
+        launch_flags,
+        *route,
+        peel_order,
+        down_flags,
+        combine_tokens,
+        route_overflow,
+    ]
+    while operands and operands[-1] is None:
+        operands.pop()
+    return tuple(operands)
 
 
 @single_flight_compile
@@ -391,16 +455,18 @@ def _compile_variant(capability: tuple, v: _Variant):
         v.max_active_clusters,
         make_fake_stream(),
         *_trailing_operands(
-            make_fake_tensor(cutlass.Float32, (_sym(), _sym()), leading_dim=1, divisibility=1)
+            swiglu_scales=make_fake_tensor(
+                cutlass.Float32, (_sym(), _sym()), leading_dim=1, divisibility=1
+            )
             if v.swiglu_fp8
             else None,
-            _u32_fake() if v.segmented else None,
-            _i32_fake() if v.a_gather else None,
-            _i32_fake() if v.store_rows else None,
-            make_fake_tensor(fp8, (R2 // 2, _sym(16)), leading_dim=1, divisibility=16)
+            segments=_u32_fake() if v.segmented else None,
+            a_rows=_i32_fake() if v.a_gather else None,
+            store_rows=_i32_fake() if v.store_rows else None,
+            f2=make_fake_tensor(fp8, (R2 // 2, _sym(16)), leading_dim=1, divisibility=16)
             if v.gemm_peel
             else None,
-            make_fake_tensor(
+            x_scale=make_fake_tensor(
                 cutlass.Int32 if v.peel_ordered else cutlass.Float32,
                 (_sym(),),
                 leading_dim=None,
@@ -408,91 +474,18 @@ def _compile_variant(capability: tuple, v: _Variant):
             )
             if v.gemm_peel
             else None,
-            _i32_fake() if v.gemm_peel or v.gemm_route else None,
-            *(_route_fakes() if v.gemm_route else (None,) * 12),
-            _i32_fake() if v.peel_ordered else None,
-            _i32_fake() if v.signal_down else None,
-            _i32_fake() if v.reduce_combine else None,
-            _i32_fake() if v.route_rows > _ROUTE_ONE_BLOCK_ROWS else None,
+            launch_flags=_i32_fake() if v.gemm_peel or v.gemm_route else None,
+            route=_route_fakes() if v.gemm_route else _NO_ROUTE,
+            peel_order=_i32_fake() if v.peel_ordered else None,
+            down_flags=_i32_fake() if v.signal_down else None,
+            combine_tokens=_i32_fake() if v.reduce_combine else None,
+            route_overflow=_i32_fake() if v.route_rows > _ROUTE_ONE_BLOCK_ROWS else None,
         ),
         options="--enable-tvm-ffi",
     )
 
 
-def _route_operands(route: GemmRoute | None) -> tuple:
-    """``route`` as ``mine``'s trailing operands (u32 key words, Int32 row offsets)."""
-    if route is None:
-        return (None,) * 12
-    return (
-        route.ids,
-        route.id_map,
-        route.pad_key.view(torch.uint32),
-        route.down_key.view(torch.uint32),
-        Int32(route.real_rows),
-        Int32(route.down_real_rows),
-        route.pad_valid,
-        route.down_segments.view(torch.uint32),
-        route.down_a_rows,
-        route.down_positions,
-        route.ordered,
-        route.routed_indptr,
-    )
-
-
-def _trailing_operands(*operands):
-    """``mine``'s optional trailing operands (SwiGLU scales, segment table,
-    indexed-A row index, stored rows) positionally: an absent one keeps its
-    slot as None when a later one is present, and trailing absent ones are
-    dropped."""
-    operands = list(operands)
-    while operands and operands[-1] is None:
-        operands.pop()
-    return tuple(operands)
-
-
-def _require_output_operands(
-    out: torch.Tensor,
-    a_peel: torch.Tensor,
-    b_peel: torch.Tensor,
-    alpha_a: torch.Tensor,
-    inv_alpha_b: torch.Tensor,
-    cum_m: int,
-    num_groups: int,
-    n: int,
-    device: torch.device,
-    swiglu: bool = False,
-    swiglu_fp8: bool = False,
-    source_rows: int | None = None,
-    reduce_combine: bool = False,
-) -> None:
-    """Validate the output, peel and unscale operands, all required.
-
-    ``source_rows`` (indexed A): ``a_peel`` / ``alpha_a`` are the
-    unpermuted ``source_rows``-row operands the kernel reads by index.
-    """
-    if any(t is None for t in (out, a_peel, b_peel, alpha_a, inv_alpha_b)):
-        raise ValueError(f"{', '.join(_OUTPUT_OPERANDS)} are required")
-    out_rows = out.shape[0] if reduce_combine and out.dim() == 2 else cum_m
-    for name, tensor, dtype, shape in (
-        ("a_peel", a_peel, torch.bfloat16, (source_rows or cum_m, R2)),
-        ("b_peel", b_peel, torch.bfloat16, (num_groups, n, R2)),
-        (
-            "alpha_a",
-            alpha_a,
-            torch.float32 if reduce_combine else torch.bfloat16,
-            (source_rows or cum_m,),
-        ),
-        ("inv_alpha_b", inv_alpha_b, torch.float32, (num_groups, n)),
-        (
-            "out",
-            out,
-            torch.float8_e4m3fn if swiglu_fp8 else torch.bfloat16,
-            (out_rows, n // 2 if swiglu else n),
-        ),
-    ):
-        # The FP8 SwiGLU epilogue stores each 128-code group as 32-byte words.
-        alignment = 32 if name == "out" and swiglu_fp8 else 16
-        require_tensor(name, tensor, dtype=dtype, shape=shape, device=device, alignment=alignment)
+# -- validation -----------------------------------------------------------------
 
 
 def _require_fused_kernel_config(arch: Arch, config: GroupedMixedGemmConfig) -> None:
@@ -511,378 +504,6 @@ def _require_fused_kernel_config(arch: Arch, config: GroupedMixedGemmConfig) -> 
         )
 
 
-def _validate_segments(segments: torch.Tensor, num_groups: int, arch: Arch, device) -> None:
-    """The segmented lottery's preconditions (see ``grouped_mixed_gemm``)."""
-    if arch is not Arch.SM100:
-        raise ValueError("segments are implemented on SM100 only")
-    require_tensor("segments", segments, dtype=torch.int32, device=device, alignment=4)
-    words = segments.numel() - num_groups - 1
-    if segments.dim() != 1 or words < 0 or words % SEGMENT_WORDS:
-        raise ValueError(
-            f"segments must be flat: {num_groups + 1} group words then {SEGMENT_WORDS} per segment"
-        )
-
-
-def grouped_mixed_gemm(
-    a_prime: torch.Tensor,
-    b_prime: torch.Tensor,
-    a_peel: torch.Tensor,
-    b_peel: torch.Tensor,
-    alpha_a: torch.Tensor,
-    inv_alpha_b: torch.Tensor,
-    pow_key: torch.Tensor,
-    threshold: torch.Tensor,
-    out: torch.Tensor,
-    m_indptr: torch.Tensor,
-    hit_signal: HitSignal,
-    commitment_hash_b: torch.Tensor,
-    m_valid: torch.Tensor,
-    *,
-    config: GroupedMixedGemmConfig | None = None,
-    layer_id: int = 0,
-    record_hits: bool = True,
-    swiglu: bool = False,
-    swiglu_scales: torch.Tensor | None = None,
-    segments: torch.Tensor | None = None,
-    a_rows: torch.Tensor | None = None,
-    store_rows: torch.Tensor | None = None,
-    peel_zero_head: bool = False,
-    lottery: bool = True,
-    f2: torch.Tensor | None = None,
-    x_scale: torch.Tensor | None = None,
-    launch_flags: torch.Tensor | None = None,
-    route: GemmRoute | None = None,
-    const_blocks: bool = False,
-    peel_order: torch.Tensor | None = None,
-    peel_indptr: torch.Tensor | None = None,
-    active_experts: bool = False,
-    down_flags: torch.Tensor | None = None,
-    combine_tokens: torch.Tensor | None = None,
-) -> None:
-    """Launch the MoE mining grouped GEMM into caller-owned outputs.
-
-    Operands. A-side tensors (``a_prime`` ``(cum_m, k)`` e4m3, ``a_peel``,
-    ``alpha_a``) are permuted so expert ``e`` owns rows
-    ``[m_indptr[e], m_indptr[e + 1])`` in ascending token order; B-side tensors
-    (``b_prime`` ``(num_groups, n, k)`` e4m3, ``b_peel``, ``inv_alpha_b``) are
-    stacked per expert. ``m_valid`` ``(num_groups,)`` int32 is each expert's real
-    row count; tiles reaching past it are hashed but never published. ``n`` is a
-    multiple of 128 and ``k`` of ``HIT_PAYLOAD_K_ALIGN``. Written buffers must not
-    share bytes with any other operand. The host never reads device values.
-
-    Variants (SM100 unless noted; each a compile variant):
-
-    - ``swiglu``: ``out`` is the bf16 ``(cum_m, n / 2)`` silu(gate) * up of
-      gate/up-interleaved B rows (:func:`interleave_gate_up`); with
-      ``swiglu_scales`` ``(cum_m, n / 256)`` f32 it is quantized to e4m3 in 1x128
-      groups (``tile_n == 256``).
-    - ``segments`` (int32 table laid out as in
-      ``GroupedGemmSm100.mine``): independently
-      committed A segments per group, each with its own jackpot key, lottery
-      lattice and credited rows; starts are multiples of ``ltile_rows`` within
-      the group, a hit records the segment's key as its A commitment hash, and
-      ``pow_key`` is unused.
-    - ``a_rows``: indexed A. ``a_prime``, ``a_peel``, ``alpha_a`` are unpermuted
-      sources and permuted row ``r`` is source row ``a_rows[r]``; an entry outside
-      ``[0, rows)`` gathers zeros and stores zeros. No N pair.
-    - ``store_rows`` ``(num_groups,)`` int32: only each group's first
-      ``store_rows[g]`` rows of ``out`` are written; every row is still mined.
-    - ``const_blocks``: every group is one whole cluster tile of rows; ``route``
-      implies it.
-    - ``peel_zero_head``: ``a_peel[:, :R]`` is zero, so the peel issues only the
-      second half of its K.
-    - ``lottery=False``: an unmined serve (no fold, hash or publish), same ``out``.
-    - ``f2`` with ``x_scale`` and ``launch_flags`` (indexed-A ``store_rows`` with
-      ``peel_zero_head``): the launch writes the first ``m = len(x_scale)`` source
-      rows' ``a_peel = [0 | bf16(A' F2^T)]`` itself; the grid's first
-      ``ceil(m / 64)`` clusters run one 64-row F2 job each, so ``m`` is bounded by
-      the grid. ``launch_flags`` (at least ``PEEL_FLAG_WORDS`` int32 words) is zero
-      before the first launch and left zero by every launch.
-    - ``peel_order`` with ``peel_indptr`` (with ``f2`` and ``const_blocks``, no
-      ``route`` or ``x_scale``): the in-launch peel's rows are source rows
-      ``peel_order[s]`` for ``s < peel_indptr[-1] <= len(peel_order)``.
-    - ``active_experts`` (``const_blocks`` or ``route`` with ``store_rows``, at
-      most 32 groups): only groups with routed rows are mined. ``store_rows``,
-      ``const_blocks`` and ``route`` each need it.
-    - ``route`` (a :class:`GemmRoute`, with ``launch_flags`` of at least
-      ``ROUTE_FLAG_WORDS`` words; indexed-A segmented ``store_rows``, at most 32
-      groups): the launch routes its rows itself and writes ``a_rows``,
-      ``segments``, ``store_rows`` and ``route``'s tables.
-    - ``down_flags`` (``route`` with ``store_rows``; ``peel_flag_words(G)`` words,
-      zero before the first launch): signals the down launch's ``down_rows``.
-    - ``combine_tokens`` ``(cum_m,)`` int32 (indexed-A ``store_rows`` output on a
-      tile wider than 128, no SwiGLU or ``route``): row ``r``'s output is added
-      into ``out`` row ``combine_tokens[r]`` (an entry outside ``out``'s rows adds
-      nothing), and ``alpha_a`` is the fp32 factor applied in place of
-      ``1 / alpha_a``.
-
-    Hits publish into ``hit_signal`` with ``M`` the expert's (or segment's) row
-    count, ``TILE_ROW`` local to it and ``GROUP_ID`` the expert. ``config=None``
-    picks the tile shape from the average tokens per expert
-    (``GroupedMixedGemmConfig.auto``).
-    """
-    cum_m, num_groups, n, k = _problem_dims(a_prime, b_prime)
-    cum_m = _indexed_cum_m(a_rows, cum_m)
-    device = a_prime.device
-    arch = require_arch("grouped_mixed_gemm", device, *_SUPPORTED_ARCHS)
-    capability = torch.cuda.get_device_capability(device)
-    if config is None:
-        config = GroupedMixedGemmConfig.auto(cum_m, num_groups, n=n, arch=arch)
-    _require_fused_kernel_config(arch, config)
-    _require_extents(cum_m, num_groups, n, k)
-    sm100 = arch is Arch.SM100
-    # SM90/SM120 compile a fixed tile shape; a row-dependent key would only
-    # add compile variants.
-    cluster_n = launch_cluster_n(config, cum_m, num_groups) if sm100 else 1
-    tile_m = launch_tile_m(config, cum_m, num_groups) if sm100 else CTA_TILE_M
-    cluster_tile_shape_mn = (tile_m * config.mma_sm, config.tile_n * cluster_n)
-    _require_scheduler_geometry(cum_m, num_groups, n, cluster_tile_shape_mn)
-    _require_swiglu(swiglu, swiglu_scales, arch, config, cum_m, n, device)
-    # Before the output checks: under indexed A they size against a_rows'
-    # length, so a config that cannot take a_rows must fail here first.
-    _require_a_rows(a_prime, a_rows, config, cum_m, num_groups, k, arch)
-    _require_sm100_variants(
-        arch, lottery=lottery, peel_zero_head=peel_zero_head, const_blocks=const_blocks
-    )
-    _require_unmined_output(
-        lottery=lottery,
-        record_hits=record_hits,
-        out=out,
-        segments=segments,
-        store_rows=store_rows,
-        peel_zero_head=peel_zero_head,
-    )
-    reduce_combine = _require_combine(
-        combine_tokens, arch, a_rows, swiglu, store_rows, route, config, cum_m, device
-    )
-    _require_output_operands(
-        out,
-        a_peel,
-        b_peel,
-        alpha_a,
-        inv_alpha_b,
-        cum_m,
-        num_groups,
-        n,
-        device,
-        swiglu,
-        swiglu_scales is not None,
-        a_prime.shape[0] if a_rows is not None else None,
-        reduce_combine=reduce_combine,
-    )
-    require_u32("layer_id", layer_id)
-    require_bool("record_hits", record_hits)
-    require_hit_signal(hit_signal, device)
-    gemm_peel = _require_gemm_peel(
-        f2=f2,
-        x_scale=x_scale,
-        launch_flags=launch_flags,
-        a_prime=a_prime,
-        a_rows=a_rows,
-        segments=segments,
-        peel_zero_head=peel_zero_head,
-        arch=arch,
-        peel_order=peel_order,
-        peel_indptr=peel_indptr,
-        num_groups=num_groups,
-    )
-    _require_peel_order(peel_order, route, const_blocks)
-    _require_gemm_route(
-        route, launch_flags, a_rows, segments, store_rows, num_groups, cluster_tile_shape_mn[0]
-    )
-    store_rows = _resolve_store_rows(store_rows, swiglu, config, num_groups, device, arch)
-    _require_active_experts(
-        active_experts, const_blocks or route is not None, store_rows, num_groups
-    )
-    _require_down_flags(down_flags, route is not None, store_rows, num_groups, arch, device)
-    require_tensor(
-        "b_prime",
-        b_prime,
-        dtype=torch.float8_e4m3fn,
-        shape=(num_groups, n, k),
-        device=device,
-        alignment=16,
-    )
-    for name, tensor in (
-        ("pow_key", pow_key),
-        ("threshold", threshold),
-        ("commitment_hash_b", commitment_hash_b),
-    ):
-        require_tensor(name, tensor, dtype=torch.uint8, shape=(32,), device=device, alignment=16)
-    _validate_indptr(m_indptr, num_groups, device)
-    if segments is not None:
-        _validate_segments(segments, num_groups, arch, device)
-    # Values are the kernel's to clamp into the group's block (see
-    # ``_validate_indptr``); no host read.
-    require_tensor(
-        "m_valid", m_valid, dtype=torch.int32, shape=(num_groups,), device=device, alignment=4
-    )
-    # Every buffer the kernel writes, the signal's record (published fields;
-    # its CUDA alias shares the pinned record's address) and claim latch
-    # included: an input carved from either would be overwritten mid-launch.
-    # The routing launch writes its own a_rows / segments / store_rows tables;
-    # the in-launch peel writes a_peel's rows.
-    written = [
-        ("out", out),
-        ("swiglu_scales", swiglu_scales),
-        ("launch_flags", launch_flags),
-        ("down_flags", down_flags),
-        ("hit_signal.record", hit_signal.record_device_view),
-        ("hit_signal.lock", hit_signal.lock),
-    ]
-    read = [
-        ("a_prime", a_prime),
-        ("b_prime", b_prime),
-        ("b_peel", b_peel),
-        ("alpha_a", alpha_a),
-        ("inv_alpha_b", inv_alpha_b),
-        ("pow_key", pow_key),
-        ("threshold", threshold),
-        ("m_indptr", m_indptr),
-        ("m_valid", m_valid),
-        ("commitment_hash_b", commitment_hash_b),
-        ("combine_tokens", combine_tokens),
-        ("f2", f2),
-        ("x_scale", x_scale),
-        ("peel_order", peel_order),
-        ("peel_indptr", peel_indptr),
-    ]
-    (written if gemm_peel else read).append(("a_peel", a_peel))
-    route_tables = [("a_rows", a_rows), ("segments", segments), ("store_rows", store_rows)]
-    if route is None:
-        read += route_tables
-    else:
-        written += route_tables + list(route.tables())
-        read += [("route.ids", route.ids), ("route.id_map", route.id_map)]
-        read += [("route.pad_key", route.pad_key), ("route.down_key", route.down_key)]
-    require_disjoint_writes(written, read)
-
-    # An SM90 256-row tile is one CTA, not a CTA pair.
-    max_active_clusters = get_max_active_clusters(
-        1 if arch is Arch.SM90 else config.mma_sm * cluster_n
-    )
-    if gemm_peel or route is not None:
-        _require_launch_grid(
-            launch_clusters(cum_m, num_groups, n, cluster_tile_shape_mn, max_active_clusters),
-            config.mma_sm,
-            num_groups,
-            route,
-            x_scale if peel_order is None else peel_order,
-        )
-    variant = _Variant(
-        ltile_rows=config.ltile_rows,
-        ltile_cols=config.ltile_cols,
-        mma_sm=config.mma_sm,
-        tile_n=config.tile_n,
-        cluster_n=cluster_n,
-        tile_m=tile_m,
-        max_active_clusters=max_active_clusters,
-        swiglu=swiglu,
-        swiglu_fp8=swiglu_scales is not None,
-        segmented=segments is not None,
-        a_gather=a_rows is not None,
-        store_rows=store_rows is not None,
-        peel_half=bool(peel_zero_head),
-        tile_list=sm100
-        and tile_list_fits(cum_m, num_groups, n, cluster_tile_shape_mn, max_active_clusters),
-        lottery=lottery,
-        gemm_peel=gemm_peel,
-        gemm_route=route is not None,
-        const_blocks=const_blocks,
-        peel_ordered=peel_order is not None,
-        active_experts=active_experts,
-        signal_down=down_flags is not None,
-        reduce_combine=reduce_combine,
-        route_rows=ROUTE_ROWS[0] if route is None else route.rows,
-    )
-    _compile_variant(capability, variant)(
-        a_prime,
-        b_prime.view(num_groups * n, k),
-        out,
-        m_indptr,
-        m_valid,
-        a_peel,
-        None if b_peel is None else b_peel.view(num_groups * n, R2),
-        alpha_a,
-        None if inv_alpha_b is None else inv_alpha_b.view(num_groups * n),
-        pow_key.view(torch.uint32),
-        threshold.view(torch.uint32),
-        hit_signal.record_device_view,
-        hit_signal.lock,
-        commitment_hash_b.view(torch.uint32),
-        Int32(n),
-        Int32(layer_id),
-        Int32(record_hits),
-        get_stream(device.index or 0),
-        *_trailing_operands(
-            swiglu_scales,
-            None if segments is None else segments.view(torch.uint32),
-            a_rows,
-            store_rows,
-            f2,
-            # The kernel's one F2-job operand: the routed prefix under peel_order.
-            x_scale if peel_order is None else peel_indptr,
-            launch_flags,
-            *_route_operands(route),
-            peel_order,
-            down_flags,
-            combine_tokens,
-            None if route is None else route.overflow,
-        ),
-    )
-
-
-def _require_gemm_peel(
-    *,
-    f2: torch.Tensor | None,
-    x_scale: torch.Tensor | None,
-    launch_flags: torch.Tensor | None,
-    a_prime: torch.Tensor,
-    a_rows: torch.Tensor | None,
-    segments: torch.Tensor | None,
-    peel_zero_head: bool,
-    arch: Arch,
-    peel_order: torch.Tensor | None,
-    peel_indptr: torch.Tensor | None,
-    num_groups: int,
-) -> bool:
-    """Validate the in-launch peel operands (``f2`` / ``x_scale`` / ``launch_flags``, or
-    ``peel_order`` / ``peel_indptr``); whether the launch computes the real rows' peel."""
-    if f2 is None:
-        if any(t is not None for t in (x_scale, peel_order, peel_indptr)):
-            raise ValueError("x_scale, peel_order and peel_indptr need f2 (the in-launch peel)")
-        return False
-    if a_rows is None or segments is None or not peel_zero_head or arch is not Arch.SM100:
-        raise ValueError("f2 (the in-launch peel) needs an SM100 indexed-A segmented launch")
-    device, k = a_prime.device, a_prime.shape[1]
-    require_tensor(
-        "f2", f2, dtype=torch.float8_e4m3fn, shape=(R2 // 2, k), device=device, alignment=16
-    )
-    if (peel_order is None) != (peel_indptr is None):
-        raise ValueError("peel_order and peel_indptr come together")
-    if peel_order is not None:
-        if x_scale is not None:
-            raise ValueError("peel_order reads alpha_a as given: pass no x_scale")
-        require_tensor("peel_order", peel_order, dtype=torch.int32, device=device)
-        require_tensor(
-            "peel_indptr",
-            peel_indptr,
-            dtype=torch.int32,
-            shape=(num_groups + 1,),
-            device=device,
-            contiguous=False,
-        )
-        if peel_order.dim() != 1:
-            raise ValueError("peel_order must be (slots,)")
-        _require_flags("launch_flags", launch_flags, PEEL_FLAG_WORDS, device)
-        return True
-    require_tensor("x_scale", x_scale, dtype=torch.float32, device=device, contiguous=False)
-    _require_flags("launch_flags", launch_flags, PEEL_FLAG_WORDS, device)
-    if x_scale.dim() != 1 or not 0 < x_scale.shape[0] <= a_prime.shape[0]:
-        raise ValueError("x_scale must be (m,) with 0 < m <= a_prime's rows")
-    return True
-
-
 def _require_extents(cum_m: int, num_groups: int, n: int, k: int) -> None:
     # ``_problem_dims`` only checks divisibility; the mining launch has no
     # empty-problem policy, so every extent must be positive.
@@ -896,80 +517,244 @@ def _require_extents(cum_m: int, num_groups: int, n: int, k: int) -> None:
         raise ValueError(f"k must be divisible by {HIT_PAYLOAD_K_ALIGN}")
 
 
-def _require_combine(
-    combine_tokens, arch, a_rows, swiglu, store_rows, route, config, cum_m, device
-) -> bool:
-    """Whether the launch reduces its rows into ``combine_tokens``' tokens."""
-    if combine_tokens is None:
-        return False
-    if (
-        arch is not Arch.SM100
-        or a_rows is None
-        or store_rows is None
-        or swiglu
-        or route is not None
-        or config.tile_n <= 128
+def _reject_sm100_features(arch, a, swiglu, combine, segments, store_rows, prologue) -> None:
+    """SM90 / SM120 run the plain mined (or unmined) launch only."""
+    used = [
+        name
+        for name, present in (
+            ("SwiGLU", swiglu is not None),
+            ("Combine", combine is not None),
+            ("indexed A", a.rows is not None),
+            ("zero_peel_head", a.zero_peel_head),
+            ("segments", segments is not None),
+            ("store_rows", store_rows is not None),
+            ("prologue", prologue is not None),
+        )
+        if present
+    ]
+    if used:
+        raise ValueError(f"{', '.join(used)}: SM100-only, got {arch.name}")
+
+
+def _indexed_rows(a_rows: torch.Tensor) -> int:
+    """The permuted row count under indexed A: ``a.rows``' length."""
+    if a_rows.dim() != 1:
+        raise ValueError(f"a.rows must be 1-D, got shape {tuple(a_rows.shape)}")
+    return a_rows.shape[0]
+
+
+def _require_a_side(
+    a: ASide, config: GroupedMixedGemmConfig, cum_m: int, num_groups: int, k: int, arch: Arch
+) -> None:
+    """``a.prime`` is ``(cum_m, k)``, or under indexed A any ``(rows, k)``
+    source with its ``a.rows`` index, rows at any 16-byte-aligned stride."""
+    device = a.prime.device
+    require_tensor(
+        "a.prime",
+        a.prime,
+        dtype=torch.float8_e4m3fn,
+        shape=(cum_m if a.rows is None else a.prime.shape[0], k),
+        device=device,
+        alignment=16,
+        contiguous=a.rows is None,
+    )
+    require_bool("a.zero_peel_head", a.zero_peel_head)
+    if a.rows is None:
+        return
+    if a.prime.stride(1) != 1 or a.prime.stride(0) % 16:
+        raise ValueError("indexed A rows must be unit-stride with a 16-byte-aligned row stride")
+    if not supports_a_rows(config, cum_m, num_groups, arch):
+        raise ValueError("indexed A needs an SM100 tile without the N pair")
+    require_tensor("a.rows", a.rows, dtype=torch.int32, shape=(cum_m,), device=device, alignment=4)
+
+
+def _require_output(
+    c: torch.Tensor,
+    a: ASide,
+    b: BSide,
+    swiglu: SwiGLU | None,
+    combine: Combine | None,
+    cum_m: int,
+    num_groups: int,
+    n: int,
+    device: torch.device,
+    config: GroupedMixedGemmConfig,
+    store_rows: torch.Tensor | None,
+    route: GemmRoute | None,
+) -> None:
+    """The output with its epilogue's operands, and the peel and unscale operands
+    it is computed from (all required). Under indexed A ``a.peel`` / ``a.alpha``
+    are the unpermuted sources the kernel reads by index."""
+    if any(t is None for t in (c, a.peel, b.peel, a.alpha, b.inv_alpha)):
+        raise ValueError("out, a.peel, a.alpha, b.peel and b.inv_alpha are required")
+    fp8 = swiglu is not None and swiglu.scales is not None
+    if fp8:
+        if config.tile_n != 2 * FP8_GROUP:
+            raise ValueError(f"SwiGLU scales need config.tile_n={2 * FP8_GROUP}")
+        # Each output row is whole FP8_GROUP groups: a partial group would mix in
+        # the next expert's columns and write past the row.
+        if n % (2 * FP8_GROUP):
+            raise ValueError(f"SwiGLU scales need n % {2 * FP8_GROUP} == 0, got {n}")
+        require_tensor(
+            "swiglu.scales",
+            swiglu.scales,
+            dtype=torch.float32,
+            shape=(cum_m, n // (2 * FP8_GROUP)),
+            device=device,
+            alignment=4,
+        )
+    out_rows = cum_m
+    if combine is not None:
+        if a.rows is None or store_rows is None or route is not None or config.tile_n <= 128:
+            raise ValueError(
+                "Combine needs an indexed-A store_rows launch on a tile wider than 128, "
+                "without a route"
+            )
+        require_tensor(
+            "combine.tokens", combine.tokens, dtype=torch.int32, shape=(cum_m,), device=device
+        )
+        out_rows = c.shape[0] if c.dim() == 2 else cum_m
+    source_rows = cum_m if a.rows is None else a.prime.shape[0]
+    for name, tensor, dtype, shape in (
+        ("a.peel", a.peel, torch.bfloat16, (source_rows, R2)),
+        ("b.peel", b.peel, torch.bfloat16, (num_groups, n, R2)),
+        (
+            "a.alpha",
+            a.alpha,
+            torch.float32 if combine is not None else torch.bfloat16,
+            (source_rows,),
+        ),
+        ("b.inv_alpha", b.inv_alpha, torch.float32, (num_groups, n)),
+        (
+            "out",
+            c,
+            torch.float8_e4m3fn if fp8 else torch.bfloat16,
+            (out_rows, n // 2 if swiglu is not None else n),
+        ),
     ):
+        # The FP8 SwiGLU epilogue stores each 128-code group as 32-byte words.
+        alignment = 32 if name == "out" and fp8 else 16
+        require_tensor(name, tensor, dtype=dtype, shape=shape, device=device, alignment=alignment)
+
+
+def _require_lottery(lottery: Lottery, device: torch.device) -> None:
+    require_u32("lottery.layer_id", lottery.layer_id)
+    require_bool("lottery.record_hits", lottery.record_hits)
+    require_hit_signal(lottery.hit_signal, device)
+    for name, tensor in (
+        ("lottery.pow_key", lottery.pow_key),
+        ("lottery.threshold", lottery.threshold),
+        ("lottery.commitment_hash_b", lottery.commitment_hash_b),
+    ):
+        require_tensor(name, tensor, dtype=torch.uint8, shape=(32,), device=device, alignment=16)
+
+
+def _require_segments(segments: torch.Tensor | None, num_groups: int, device) -> None:
+    """The segmented lottery's table (see ``grouped_mixed_gemm``)."""
+    if segments is None:
+        return
+    require_tensor("segments", segments, dtype=torch.int32, device=device, alignment=4)
+    words = segments.numel() - num_groups - 1
+    if segments.dim() != 1 or words < 0 or words % SEGMENT_WORDS:
         raise ValueError(
-            "combine_tokens needs an SM100 indexed-A store_rows output launch on a tile wider "
-            "than 128, without swiglu or route"
+            f"segments must be flat: {num_groups + 1} group words then {SEGMENT_WORDS} per segment"
+        )
+
+
+def _require_store_rows(
+    store_rows: torch.Tensor | None,
+    swiglu: SwiGLU | None,
+    config: GroupedMixedGemmConfig,
+    num_groups: int,
+    device,
+) -> None:
+    """The constant-block launch: the TMA-stored C's ragged bound per group, and
+    one mask word of active groups."""
+    if store_rows is None:
+        return
+    if swiglu is not None or config.tile_n <= 128:
+        raise ValueError(
+            "store_rows needs a TMA-stored tile (tile_n > 128) without the fused SwiGLU"
+        )
+    # The active-group mask is one 32-bit word (and the router's duplicate check
+    # and shared id map hold int8 local ids).
+    if num_groups > _ACTIVE_MAX_GROUPS:
+        raise ValueError(
+            f"a store_rows launch mines at most {_ACTIVE_MAX_GROUPS} groups, got {num_groups}"
         )
     require_tensor(
-        "combine_tokens", combine_tokens, dtype=torch.int32, shape=(cum_m,), device=device
+        "store_rows", store_rows, dtype=torch.int32, shape=(num_groups,), device=device, alignment=4
     )
-    return True
 
 
-def _require_peel_order(
-    peel_order: torch.Tensor | None, route: GemmRoute | None, const_blocks: bool
-) -> None:
-    if peel_order is not None and (route is not None or not const_blocks):
-        raise ValueError("peel_order needs const_blocks and no route")
-
-
-def _require_active_experts(
-    active_experts: bool, whole_blocks: bool, store_rows, num_groups: int
-) -> None:
-    if active_experts and (
-        not whole_blocks or store_rows is None or num_groups > _ACTIVE_MAX_GROUPS
-    ):
-        raise ValueError(
-            f"active_experts needs const_blocks or route, store_rows and at most "
-            f"{_ACTIVE_MAX_GROUPS} groups"
-        )
-    # The stored-row launches are the LPS ones, which mine only their active groups.
-    if not active_experts and (whole_blocks or store_rows is not None):
-        raise ValueError("store_rows, const_blocks and route need active_experts")
-
-
-def _require_down_flags(down_flags, gemm_route: bool, store_rows, num_groups: int, arch, device):
-    if down_flags is None:
-        return
-    if not gemm_route or store_rows is None or arch is not Arch.SM100:
-        raise ValueError("down_flags needs an SM100 route launch with store_rows")
-    _require_flags("down_flags", down_flags, peel_flag_words(num_groups), device)
-
-
-def _require_gemm_route(
-    route: GemmRoute | None,
-    launch_flags: torch.Tensor | None,
-    a_rows: torch.Tensor | None,
+def _require_prologue(
+    prologue: Prologue | None,
+    a: ASide,
     segments: torch.Tensor | None,
     store_rows: torch.Tensor | None,
     num_groups: int,
-    block: int,
+    k: int,
+    device,
 ) -> None:
-    """Validate the in-launch routing operands (``route``); every group is one
-    ``block``-row cluster tile."""
+    """The in-grid jobs' flags and the in-launch peel's operands."""
+    if prologue is None:
+        return
+    peel, route = prologue.peel, prologue.route
+    if peel is None and route is None:
+        raise ValueError("a prologue runs a route, an in-launch peel or both")
+    if a.rows is None or segments is None or store_rows is None:
+        raise ValueError("a prologue needs an indexed-A segmented store_rows launch")
+    _require_flags(
+        "prologue.flags",
+        prologue.flags,
+        PEEL_FLAG_WORDS if route is None else ROUTE_FLAG_WORDS,
+        device,
+    )
+    if peel is None:
+        return
+    require_tensor(
+        "peel.f2",
+        peel.f2,
+        dtype=torch.float8_e4m3fn,
+        shape=(R2 // 2, k),
+        device=device,
+        alignment=16,
+    )
+    if isinstance(peel, PeelRows):
+        require_tensor(
+            "peel.x_scale", peel.x_scale, dtype=torch.float32, device=device, contiguous=False
+        )
+        if peel.x_scale.dim() != 1 or not 0 < peel.x_scale.shape[0] <= a.prime.shape[0]:
+            raise ValueError("peel.x_scale must be (m,) with 0 < m <= a.prime's rows")
+        return
+    if route is not None:
+        raise ValueError("PeelRoutedRows peels a constant-block launch's rows: no route")
+    require_tensor("peel.order", peel.order, dtype=torch.int32, device=device)
+    if peel.order.dim() != 1:
+        raise ValueError("peel.order must be (slots,)")
+    require_tensor(
+        "peel.indptr",
+        peel.indptr,
+        dtype=torch.int32,
+        shape=(num_groups + 1,),
+        device=device,
+        contiguous=False,
+    )
+
+
+def _require_route(
+    route: GemmRoute | None,
+    a_rows: torch.Tensor | None,
+    segments: torch.Tensor | None,
+    num_groups: int,
+    block: int,
+    device,
+) -> None:
+    """The in-launch routing's operands (after :func:`_require_prologue`, which
+    requires ``a_rows`` and ``segments``); every group is one ``block``-row
+    cluster tile."""
     if route is None:
         return
-    if not isinstance(route, GemmRoute):
-        raise ValueError("route must be a GemmRoute")
-    if a_rows is None or segments is None or store_rows is None:
-        raise ValueError(
-            "route (the in-launch routing) needs an indexed-A segmented store_rows launch"
-        )
-    device = a_rows.device
     _require_route_bounds(route, a_rows, segments, num_groups, block)
     ids = route.ids
     max_rows = ROUTE_ROWS[-1]
@@ -995,21 +780,18 @@ def _require_gemm_route(
     ):
         if tensor is not None:
             require_tensor(name, tensor, dtype=torch.int32, shape=shape, device=device)
-    _require_flags("launch_flags", launch_flags, ROUTE_FLAG_WORDS, device)
+    if route.down_flags is not None:
+        _require_flags("route.down_flags", route.down_flags, peel_flag_words(num_groups), device)
 
 
 def _require_route_bounds(
     route: GemmRoute, a_rows: torch.Tensor, segments: torch.Tensor, num_groups: int, block: int
 ) -> None:
-    """The route's extents: its groups, the tables it writes and its row offsets."""
-    # The router's duplicate check is one 32-bit mask and its shared id map
-    # holds int8 local ids.
-    if num_groups > _ACTIVE_MAX_GROUPS:
-        raise ValueError(f"route supports at most {_ACTIVE_MAX_GROUPS} groups, got {num_groups}")
+    """The route's extents: its id map, the tables it writes and its row offsets."""
     if route.id_map.dim() != 1 or not 0 < route.id_map.numel() <= _ROUTE_MAP_BYTES:
         raise ValueError(f"route.id_map must be 1-D with 1 to {_ROUTE_MAP_BYTES} entries")
     if a_rows.numel() < num_groups * block:
-        raise ValueError(f"route needs a_rows to hold {num_groups} blocks of {block} rows")
+        raise ValueError(f"route needs a.rows to hold {num_groups} blocks of {block} rows")
     if segments.numel() < num_groups + 1 + 2 * num_groups * SEGMENT_WORDS:
         raise ValueError(
             f"route writes two segments per group: segments needs at least "
@@ -1031,186 +813,81 @@ def _require_flags(name: str, flags, words: int, device) -> None:
         raise ValueError(f"{name} must be 1-D with at least {words} int32 words")
 
 
+def _require_disjoint_operands(
+    a, b, groups, c, lottery, swiglu, combine, segments, store_rows, prologue
+) -> None:
+    """Every buffer the kernel writes, the signal's record (published fields; its
+    CUDA alias shares the pinned record's address) and claim latch included,
+    shares no byte with another operand: an input carved from one would be
+    overwritten mid-launch. A route writes its own ``a.rows`` / ``segments`` /
+    ``store_rows`` tables; the in-launch peel writes ``a.peel``'s rows."""
+    peel = None if prologue is None else prologue.peel
+    route = None if prologue is None else prologue.route
+    written = [
+        ("out", c),
+        ("swiglu.scales", None if swiglu is None else swiglu.scales),
+        ("prologue.flags", None if prologue is None else prologue.flags),
+        ("hit_signal.record", lottery.hit_signal.record_device_view),
+        ("hit_signal.lock", lottery.hit_signal.lock),
+    ]
+    read = [
+        ("a.prime", a.prime),
+        ("b.prime", b.prime),
+        ("b.peel", b.peel),
+        ("a.alpha", a.alpha),
+        ("b.inv_alpha", b.inv_alpha),
+        ("lottery.pow_key", lottery.pow_key),
+        ("lottery.threshold", lottery.threshold),
+        ("groups.indptr", groups.indptr),
+        ("groups.valid", groups.valid),
+        ("lottery.commitment_hash_b", lottery.commitment_hash_b),
+        ("combine.tokens", None if combine is None else combine.tokens),
+    ]
+    if peel is not None:
+        read.append(("peel.f2", peel.f2))
+        if isinstance(peel, PeelRows):
+            read.append(("peel.x_scale", peel.x_scale))
+        else:
+            read += [("peel.order", peel.order), ("peel.indptr", peel.indptr)]
+    (written if peel is not None else read).append(("a.peel", a.peel))
+    route_tables = [("a.rows", a.rows), ("segments", segments), ("store_rows", store_rows)]
+    if route is None:
+        read += route_tables
+    else:
+        written += route_tables + list(route.tables())
+        read += [("route.ids", route.ids), ("route.id_map", route.id_map)]
+        read += [("route.pad_key", route.pad_key), ("route.down_key", route.down_key)]
+    require_disjoint_writes(written, read)
+
+
 def _require_launch_grid(
     num_clusters: int,
     mma_sm: int,
     num_groups: int,
     route: GemmRoute | None,
-    f2_rows: torch.Tensor | None,
+    peel: PeelRows | PeelRoutedRows | None,
 ) -> None:
-    """The persistent grid's CTAs cover the launch's in-grid jobs, which every CTA
-    waits for: ``route``'s routing warps (four per CTA, one per group) and the F2
-    jobs (one per cluster, ``2 * _F2_ROWS`` source rows each; ``f2_rows`` is
-    ``x_scale``, or ``peel_order``, whose length bounds the routed rows)."""
+    """The persistent grid's CTAs cover the prologue's jobs, which every CTA waits
+    for: ``route``'s routing warps (four per CTA, one per group) and the F2 jobs
+    (one per cluster, ``2 * _F2_ROWS`` source rows each, as many as ``x_scale``'s
+    rows or -- bounding the routed rows -- ``order``'s)."""
     ctas = num_clusters * mma_sm
     if route is not None and num_groups > 4 * ctas:
         raise ValueError(f"route needs at most {4 * ctas} groups on this grid, got {num_groups}")
-    if f2_rows is not None:
-        jobs = -(-f2_rows.shape[0] // (2 * _F2_ROWS))
+    if peel is not None:
+        rows = (peel.order if isinstance(peel, PeelRoutedRows) else peel.x_scale).shape[0]
+        jobs = -(-rows // (2 * _F2_ROWS))
         if jobs > num_clusters:
             raise ValueError(
-                f"the in-launch peel's {f2_rows.shape[0]} rows need {jobs} F2 jobs, past the "
+                f"the in-launch peel's {rows} rows need {jobs} F2 jobs, past the "
                 f"grid's {num_clusters} clusters (at most {2 * _F2_ROWS * num_clusters} rows)"
             )
-
-
-def _resolve_store_rows(
-    store_rows: torch.Tensor | None,
-    swiglu: bool,
-    config: GroupedMixedGemmConfig,
-    num_groups: int,
-    device,
-    arch: Arch,
-) -> torch.Tensor | None:
-    """Validate ``store_rows``: the rows of each group the kernel stores (the
-    TMA-stored C's ragged bound)."""
-    if store_rows is None:
-        return None
-    if arch is not Arch.SM100 or swiglu or config.tile_n <= 128:
-        raise ValueError(
-            "store_rows needs SM100 and a TMA-stored tile (tile_n > 128) without the fused SwiGLU"
-        )
-    require_tensor(
-        "store_rows", store_rows, dtype=torch.int32, shape=(num_groups,), device=device, alignment=4
-    )
-    return store_rows
-
-
-def supports_unmined_output(
-    config: GroupedMixedGemmConfig, cum_m: int, num_groups: int, arch: Arch
-) -> bool:
-    """Whether a launch of ``config`` over ``cum_m`` rows can take
-    ``lottery=False``: SM100 without the N cluster pair (whose publish token
-    pairs the two ranks' lottery) -- the tiles that take indexed A."""
-    return supports_a_rows(config, cum_m, num_groups, arch)
-
-
-def _require_sm100_variants(
-    arch: Arch, *, lottery: bool, peel_zero_head: bool, const_blocks: bool
-) -> None:
-    """``lottery=False``, ``peel_zero_head`` and ``const_blocks`` are SM100 compile variants."""
-    if arch is not Arch.SM100 and (not lottery or peel_zero_head or const_blocks):
-        raise ValueError(
-            f"lottery=False, peel_zero_head and const_blocks are SM100-only, got {arch.name}"
-        )
-
-
-def _require_unmined_output(
-    *,
-    lottery: bool,
-    record_hits: bool,
-    out: torch.Tensor | None,
-    segments: torch.Tensor | None,
-    store_rows: torch.Tensor | None,
-    peel_zero_head: bool,
-) -> None:
-    """``lottery=False``'s launch: ``record_hits`` off, ``out`` given, and none
-    of ``segments``, ``store_rows`` or ``peel_zero_head``."""
-    if lottery:
-        return
-    if (
-        record_hits
-        or out is None
-        or peel_zero_head
-        or segments is not None
-        or store_rows is not None
-    ):
-        raise ValueError(
-            "lottery=False is an unmined output launch: record_hits=False with out, and no "
-            "segments, store_rows or peel_zero_head"
-        )
-
-
-def _indexed_cum_m(a_rows: torch.Tensor | None, cum_m: int) -> int:
-    """The permuted row count: ``a_rows``' length under indexed A."""
-    if a_rows is None:
-        return cum_m
-    if a_rows.dim() != 1:
-        raise ValueError(f"a_rows must be 1-D, got shape {tuple(a_rows.shape)}")
-    return a_rows.shape[0]
-
-
-def _require_a_rows(
-    a_prime: torch.Tensor,
-    a_rows: torch.Tensor | None,
-    config: GroupedMixedGemmConfig,
-    cum_m: int,
-    num_groups: int,
-    k: int,
-    arch: Arch,
-) -> None:
-    """``a_prime`` is ``(cum_m, k)``, or under indexed A any ``(rows, k)``
-    source with its ``a_rows`` index, rows at any 16-byte-aligned stride."""
-    device = a_prime.device
-    rows = cum_m if a_rows is None else a_prime.shape[0]
-    require_tensor(
-        "a_prime",
-        a_prime,
-        dtype=torch.float8_e4m3fn,
-        shape=(rows, k),
-        device=device,
-        alignment=16,
-        contiguous=a_rows is None,
-    )
-    if a_rows is None:
-        return
-    if a_prime.stride(1) != 1 or a_prime.stride(0) % 16:
-        raise ValueError("indexed A rows must be unit-stride with a 16-byte-aligned row stride")
-    if not supports_a_rows(config, cum_m, num_groups, arch):
-        raise ValueError("indexed A needs an SM100 tile without the N pair")
-    require_tensor("a_rows", a_rows, dtype=torch.int32, shape=(cum_m,), device=device, alignment=4)
-
-
-def unpaired_config(config: GroupedMixedGemmConfig) -> GroupedMixedGemmConfig:
-    """An ``auto`` config with its pinned CTA tile height and the cluster N extent 1
-    (no N pair): the same tile without the A multicast, so it takes indexed A
-    (:func:`supports_a_rows`). Any cluster extent computes the same bytes."""
-    knobs = {f.name: getattr(config, f.name) for f in fields(config) if f.init}
-    return GroupedMixedGemmConfig.pinned(tile_m=config.tile_m, cluster_n=1, **knobs)
-
-
-def supports_a_rows(
-    config: GroupedMixedGemmConfig, cum_m: int, num_groups: int, arch: Arch
-) -> bool:
-    """Whether a launch of ``config`` over ``cum_m`` rows can take indexed A:
-    an SM100 tile (2-CTA or 1-SM) without the N cluster pair, whose A
-    multicast has no gather form here."""
-    return arch is Arch.SM100 and launch_cluster_n(config, cum_m, num_groups) == 1
-
-
-def _require_swiglu(
-    swiglu: bool,
-    swiglu_scales: torch.Tensor | None,
-    arch: Arch,
-    config: GroupedMixedGemmConfig,
-    cum_m: int,
-    n: int,
-    device: torch.device,
-) -> None:
-    if swiglu and arch is not Arch.SM100:
-        raise ValueError(f"swiglu requires SM100, got {arch.name}")
-    if swiglu_scales is None:
-        return
-    if not swiglu or config.tile_n != 2 * FP8_GROUP:
-        raise ValueError(f"swiglu_scales needs swiglu and config.tile_n={2 * FP8_GROUP}")
-    # Each output row is whole FP8_GROUP groups: a partial group would mix in
-    # the next expert's columns and write past the row.
-    if n % (2 * FP8_GROUP):
-        raise ValueError(f"swiglu_scales needs n % {2 * FP8_GROUP} == 0, got {n}")
-    require_tensor(
-        "swiglu_scales",
-        swiglu_scales,
-        dtype=torch.float32,
-        shape=(cum_m, n // (2 * FP8_GROUP)),
-        device=device,
-        alignment=4,
-    )
 
 
 def interleave_gate_up(t: torch.Tensor) -> torch.Tensor:
     """``(groups, 2I, ...)`` with gate rows ``[0, I)`` and up rows ``[I, 2I)`` ->
     blocks of ``SWIGLU_INTERLEAVE`` gate rows then the matching up rows: the
-    B-side row order ``grouped_mixed_gemm(swiglu=True)`` reads.
+    B-side row order a :class:`SwiGLU` launch reads.
 
     A mining integration permutes the bf16 expert weights before the layer is
     committed (commitment, seedB and noise), so the committed B is the

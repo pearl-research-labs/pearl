@@ -59,7 +59,7 @@ def moe_config(**overrides):
 def new_method(**overrides):
     """A ``PearlFp8MoEMethod`` with the fields its host-side paths read (its constructor
     needs a device and a loaded delegate)."""
-    from vllm_miner.fp8_moe import PearlFp8MoEMethod
+    from vllm_miner.moe.fp8_method import PearlFp8MoEMethod
 
     method = object.__new__(PearlFp8MoEMethod)
     fields = {
@@ -71,9 +71,9 @@ def new_method(**overrides):
         "_unmineable": None,
         "_local_ids": None,
         "_local_ids_source": None,
-        "_lps_id_map": None,
-        "_lps_id_maps": [],
-        "_lps_row_words": None,
+        "_pad_id_map": None,
+        "_pad_id_maps": [],
+        "_pad_row_words": None,
         "_fuses_swiglu": True,
         "block_quant": True,
         "weight_block_size": [128, 128],
@@ -90,13 +90,13 @@ def new_method(**overrides):
 
 def bare_method(monkeypatch, *, capability=(10, 0), mineable_shape=True, **overrides):
     """:func:`new_method` on a patched device capability."""
-    from vllm_miner import fp8_moe, lps
+    from vllm_miner.moe import decode_pad, fp8_method
 
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: capability)
-    monkeypatch.setattr(fp8_moe, "can_mine_layer", lambda *_args: mineable_shape)
-    # The LPS warm-up's id-map registry (lps.set_id_map) keys real layer states.
-    monkeypatch.setattr(lps, "set_id_map", lambda *_args: None)
+    monkeypatch.setattr(fp8_method, "can_mine_layer", lambda *_args: mineable_shape)
+    # The decode pad warm-up's id-map registry (decode_pad.set_id_map) keys real layer states.
+    monkeypatch.setattr(decode_pad, "set_id_map", lambda *_args: None)
     return new_method(**overrides)
 
 
@@ -124,9 +124,9 @@ def make_moe_layer(
     weights times ``scale``: serving from B', registered, prepared for a job no tile wins and
     linked. ``swiglu`` commits the gate/up rows interleaved. Undo with :func:`drop_moe_layer`."""
     from _mining_jobs import mining_job
-    from vllm_miner import w2_lps
-    from vllm_miner.job_prep import prepare_layer
-    from vllm_miner.state import create_layer_state, register_state
+    from vllm_miner.b_side.prepare import prepare_layer
+    from vllm_miner.layer_state import create_layer_state, register_state
+    from vllm_miner.moe import decode_pad
 
     torch.manual_seed(seed)
     w13 = (torch.randn(experts * 2 * inter, hidden, dtype=torch.bfloat16) * scale).cuda()
@@ -135,16 +135,16 @@ def make_moe_layer(
     if global_experts is not None:
         common["global_experts"] = global_experts
     up = create_layer_state(prefix, w13, swiglu=swiglu, **common)
-    down = create_layer_state(w2_lps.down_name(prefix), w2, **common)
+    down = create_layer_state(decode_pad.down_name(prefix), w2, **common)
     for state in (up, down):
         register_state(state)
         assert prepare_layer(state, mining_job()) is not None
-    w2_lps.link(up, down)
+    decode_pad.link(up, down)
     return up, down
 
 
 def drop_moe_layer(up, down) -> None:
-    from vllm_miner.state import unregister_state
+    from vllm_miner.layer_state import unregister_state
 
     for state in (up, down):
         unregister_state(state)

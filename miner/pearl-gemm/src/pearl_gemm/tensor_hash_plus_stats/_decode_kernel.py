@@ -28,6 +28,7 @@ from ._blake3_lanes import (
     compress_duo_unrolled,
     compress_quad_rolled,
     compress_quad_unrolled,
+    quad_lane_select,
 )
 from ._blake3_ops import SINGLE_BLOCK_KEYED_FLAGS, compress_rolled
 from ._block_stats import _STATS_CODE_BYTES, _UNIT_CODE_WORDS, _msg_block_stats, _pairwise_sum
@@ -298,6 +299,46 @@ def _stats_cta(
 
 
 @cute.jit
+def _load_key(mKey: cute.Tensor):
+    """The BLAKE3 key's eight words, in registers."""
+    rKey = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32, Uint32)
+    mKeyWords = cute.make_tensor(
+        cute.recast_ptr(mKey.iterator, dtype=Uint32), cute.make_layout(CHAINING_VALUE_SIZE_U32)
+    )
+    for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
+        rKey[i] = mKeyWords[i]
+    return rKey
+
+
+@cute.jit
+def _load_children(rChunk, sLeaves, left, right):
+    """A parent's 16 message words: the chaining values in columns ``left``
+    and ``right`` of ``sLeaves``."""
+    for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
+        rChunk[i] = sLeaves[i, left]
+        rChunk[i + CHAINING_VALUE_SIZE_U32] = sLeaves[i, right]
+
+
+@cute.jit
+def _compress_node(
+    sLeaves, rKey, rChunk, flags, lane, active, dst, rolled: cutlass.Constexpr[bool] = False
+):
+    """Compress ``rChunk`` on each quad (every warp with an active quad runs
+    the shuffles) and store the active quads' chaining values in column
+    ``dst``."""
+    if cute.arch.vote_ballot_sync(active) != 0:
+        key = [rKey[i] for i in range(CHAINING_VALUE_SIZE_U32)]
+        words = [rChunk[i] for i in range(MSG_BLOCK_SIZE_U32)]
+        if cutlass.const_expr(rolled):
+            out = compress_quad_rolled(key, words, Uint32(0), MSG_BLOCK_SIZE, flags, lane)
+        else:
+            out = compress_quad_unrolled(key, words, Uint32(0), MSG_BLOCK_SIZE, flags, lane)
+        if active:
+            sLeaves[lane, dst] = out[0]
+            sLeaves[lane + QUAD_LANES, dst] = out[1]
+
+
+@cute.jit
 def _quad_tree_levels(sLeaves, rKey, tidx: Int32, live_in: Int32, levels: cutlass.Constexpr[int]):
     """The CTA's Merkle tree above its leaf columns (shared by every leaf
     plan): ``levels`` levels, each parent compression on a quad
@@ -314,22 +355,9 @@ def _quad_tree_levels(sLeaves, rKey, tidx: Int32, live_in: Int32, levels: cutlas
         num_pairs = live >> 1
         active = quad < num_pairs
         rChunk = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32 * 2, Uint32)
-        for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
-            rChunk[i] = sLeaves[i, src0]
-            rChunk[i + CHAINING_VALUE_SIZE_U32] = sLeaves[i, src0 + 1]
+        _load_children(rChunk, sLeaves, src0, src0 + 1)
         cute.arch.barrier()
-        if cute.arch.vote_ballot_sync(active) != 0:
-            out = compress_quad_unrolled(
-                [rKey[i] for i in range(CHAINING_VALUE_SIZE_U32)],
-                [rChunk[i] for i in range(MSG_BLOCK_SIZE_U32)],
-                Uint32(0),
-                MSG_BLOCK_SIZE,
-                Uint32(FLAGS_INNER_NODE),
-                lane,
-            )
-            if active:
-                sLeaves[lane, quad] = out[0]
-                sLeaves[lane + QUAD_LANES, quad] = out[1]
+        _compress_node(sLeaves, rKey, rChunk, Uint32(FLAGS_INNER_NODE), lane, active, quad)
         cute.arch.barrier()
         live = live >> 1
 
@@ -350,7 +378,7 @@ def _quad_leaf_blocks(
     lane = tidx % QUAD_LANES
     active = leaf < num_leaves
     counter = Uint32(leaf)
-    sel = (_quad_lane_mask(lane, 1), _quad_lane_mask(lane, 3), _quad_lane_mask(lane, 7))
+    sel = quad_lane_select(lane)
     cv0 = _quad_pick(rKey[0], rKey[1], rKey[2], rKey[3], sel)
     cv1 = _quad_pick(rKey[4], rKey[5], rKey[6], rKey[7], sel)
     rLeaf = _read_leaf(plan, sStage, col)
@@ -595,18 +623,7 @@ def _forest_first_level(
     flags = Uint32(FLAGS_INNER_NODE)
     if is_final:
         flags = Uint32(FLAGS_ROOT)
-    if cute.arch.vote_ballot_sync(active) != 0:
-        out = compress_quad_rolled(
-            [rKey[i] for i in range(CHAINING_VALUE_SIZE_U32)],
-            [rChunk[i] for i in range(MSG_BLOCK_SIZE_U32)],
-            Uint32(0),
-            MSG_BLOCK_SIZE,
-            flags,
-            lane,
-        )
-        if active:
-            sLeaves[lane, dst] = out[0]
-            sLeaves[lane + QUAD_LANES, dst] = out[1]
+    _compress_node(sLeaves, rKey, rChunk, flags, lane, active, dst, rolled=True)
 
 
 @cute.jit
@@ -647,25 +664,12 @@ def _reduce_root_forest(  # noqa: C901
             pairs = codes_pairs
         active = job < pairs
         is_final = pairs == 1
-        for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
-            rChunk[i] = sLeaves[i, src0]
-            rChunk[i + CHAINING_VALUE_SIZE_U32] = sLeaves[i, src0 + 1]
+        _load_children(rChunk, sLeaves, src0, src0 + 1)
         cute.arch.barrier()
         flags = Uint32(FLAGS_INNER_NODE)
         if is_final:
             flags = Uint32(FLAGS_ROOT)
-        if cute.arch.vote_ballot_sync(active) != 0:
-            out = compress_quad_unrolled(
-                [rKey[i] for i in range(CHAINING_VALUE_SIZE_U32)],
-                [rChunk[i] for i in range(MSG_BLOCK_SIZE_U32)],
-                Uint32(0),
-                MSG_BLOCK_SIZE,
-                flags,
-                lane,
-            )
-            if active:
-                sLeaves[lane, dst] = out[0]
-                sLeaves[lane + QUAD_LANES, dst] = out[1]
+        _compress_node(sLeaves, rKey, rChunk, flags, lane, active, dst)
         cute.arch.barrier()
         if codes_pairs > 0:
             codes_live = codes_pairs
@@ -864,25 +868,12 @@ def _fold_forest_pair_carry(  # noqa: C901
             src0 = codes_roots + 2 * pair
             dst = codes_roots + pair
             is_final = scales_root_level
-        for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
-            rChunk[i] = sLeaves[i, src0]
-            rChunk[i + CHAINING_VALUE_SIZE_U32] = sLeaves[i, src0 + 1]
+        _load_children(rChunk, sLeaves, src0, src0 + 1)
         cute.arch.barrier()
         flags = Uint32(FLAGS_INNER_NODE)
         if is_final:
             flags = Uint32(FLAGS_ROOT)
-        if cute.arch.vote_ballot_sync(active) != 0:
-            out = compress_quad_unrolled(
-                [rKey[i] for i in range(CHAINING_VALUE_SIZE_U32)],
-                [rChunk[i] for i in range(MSG_BLOCK_SIZE_U32)],
-                Uint32(0),
-                MSG_BLOCK_SIZE,
-                flags,
-                lane,
-            )
-            if active:
-                sLeaves[lane, dst] = out[0]
-                sLeaves[lane + QUAD_LANES, dst] = out[1]
+        _compress_node(sLeaves, rKey, rChunk, flags, lane, active, dst)
         if tidx < 2 * CHAINING_VALUE_SIZE_U32:
             carry = Boolean(False)
             carry_dst = Int32(0)
@@ -960,25 +951,12 @@ def _fold_forest_blocks(
             dst = comb_dst
             is_final = Boolean(True)
         rChunk = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32 * 2, Uint32)
-        for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
-            rChunk[i] = sLeaves[i, src0]
-            rChunk[i + CHAINING_VALUE_SIZE_U32] = sLeaves[i, src1]
+        _load_children(rChunk, sLeaves, src0, src1)
         cute.arch.barrier()
         flags = Uint32(FLAGS_INNER_NODE)
         if is_final:
             flags = Uint32(FLAGS_ROOT)
-        if cute.arch.vote_ballot_sync(active) != 0:
-            out = compress_quad_unrolled(
-                [rKey[i] for i in range(CHAINING_VALUE_SIZE_U32)],
-                [rChunk[i] for i in range(MSG_BLOCK_SIZE_U32)],
-                Uint32(0),
-                MSG_BLOCK_SIZE,
-                flags,
-                lane,
-            )
-            if active:
-                sLeaves[lane, dst] = out[0]
-                sLeaves[lane + QUAD_LANES, dst] = out[1]
+        _compress_node(sLeaves, rKey, rChunk, flags, lane, active, dst)
         cute.arch.barrier()
         shift_next = shift - 1
         if shift_next < 0:
@@ -1021,7 +999,7 @@ def _finalize_commitment(  # noqa: C901
         for i in range(MSG_BLOCK_SIZE_U32)
     ]
     label_len = Uint32(len(LABEL_NOISE_LINE)) if is_noise else Uint32(len(LABEL_JACKPOT))
-    sel = (_quad_lane_mask(lane, 1), _quad_lane_mask(lane, 3), _quad_lane_mask(lane, 7))
+    sel = quad_lane_select(lane)
     cv0 = _quad_pick(rKey[0], rKey[1], rKey[2], rKey[3], sel)
     cv1 = _quad_pick(rKey[4], rKey[5], rKey[6], rKey[7], sel)
     m0 = rRootCodes[0]
@@ -1198,12 +1176,7 @@ def _commit_cta(  # noqa: C901
         max(codes_leaves, scales_leaves),
         stage_passes(plan, slice_size),
     )
-    rKey = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32, Uint32)
-    mKeyWords = cute.make_tensor(
-        cute.recast_ptr(mKey.iterator, dtype=Uint32), cute.make_layout(CHAINING_VALUE_SIZE_U32)
-    )
-    for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
-        rKey[i] = mKeyWords[i]
+    rKey = _load_key(mKey)
     _await_leaves()
     _hash_cta(
         plan,
@@ -1237,27 +1210,22 @@ def _arrive_and_finalize(  # noqa: C901
     tidx,
     codes_ctas: cutlass.Constexpr[int],
     scales_ctas: cutlass.Constexpr[int],
-    publishers: cutlass.Constexpr[int],
     p_a: cutlass.Constexpr,
 ):
-    """The last plane publisher finalizes; no CTA waits."""
+    """The last of the ``codes_ctas + scales_ctas`` plane publishers
+    finalizes; no CTA waits."""
     hash_ctas: cutlass.Constexpr = codes_ctas + scales_ctas
     # The same thread publishes the root and releases it through this atomic.
     if tidx == 0:
         old = cute.arch.atomic_add(mCounter.iterator, Int32(1), sem="acq_rel", scope="gpu")
-        is_closer = old == publishers - 1
+        is_closer = old == hash_ctas - 1
         sClose[0] = is_closer.to(Int32)
         if is_closer:
             # The counter is caller-initialized to zero and reused only on this stream.
             cute.arch.store(mCounter.iterator, Int32(0), sem="relaxed", scope="gpu")
     cute.arch.barrier()
     if sClose[0] != 0:
-        rKey = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32, Uint32)
-        mKeyWords = cute.make_tensor(
-            cute.recast_ptr(mKey.iterator, dtype=Uint32), cute.make_layout(CHAINING_VALUE_SIZE_U32)
-        )
-        for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
-            rKey[i] = mKeyWords[i]
+        rKey = _load_key(mKey)
         rSeedB = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32, Uint32)
         for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
             rSeedB[i] = mSeedB[i]
@@ -1266,12 +1234,6 @@ def _arrive_and_finalize(  # noqa: C901
             rRouting = cute.make_rmem_tensor(2 * CHAINING_VALUE_SIZE_U32, Uint32)
             for i in cutlass.range_constexpr(2 * CHAINING_VALUE_SIZE_U32):
                 rRouting[i] = mRouting[i]
-        mRootsView = cute.make_tensor(
-            cute.recast_ptr(mRoots.iterator, dtype=Uint32),
-            cute.make_layout(
-                (CHAINING_VALUE_SIZE_U32, hash_ctas), stride=(1, CHAINING_VALUE_SIZE_U32)
-            ),
-        )
         both_perfect: cutlass.Constexpr = (
             codes_ctas & codes_ctas - 1 == 0 and scales_ctas & scales_ctas - 1 == 0
         )
@@ -1289,16 +1251,15 @@ def _arrive_and_finalize(  # noqa: C901
             _forest_first_level(sLeaves, mRootsFlat, rKey, tidx, codes_ctas, scales_ctas)
             cute.arch.barrier()
             _reduce_root_forest(sLeaves, rKey, tidx, codes_ctas // 2, scales_ctas // 2)
-            rRootCodes = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32, Uint32)
-            rRootScales = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32, Uint32)
-            for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
-                rRootCodes[i] = sLeaves[i, 0]
-                rRootScales[i] = sLeaves[i, codes_ctas // 2]
-            if tidx < CHAINING_VALUE_SIZE_U32:
-                mRootCodes[tidx] = sLeaves[tidx, 0]
-                mRootScales[tidx] = sLeaves[tidx, codes_ctas // 2]
+            root_cols: cutlass.Constexpr = (0, codes_ctas // 2)
         else:
             root_cols: cutlass.Constexpr = _ragged_root_cols(codes_ctas, scales_ctas)
+            mRootsView = cute.make_tensor(
+                cute.recast_ptr(mRoots.iterator, dtype=Uint32),
+                cute.make_layout(
+                    (CHAINING_VALUE_SIZE_U32, hash_ctas), stride=(1, CHAINING_VALUE_SIZE_U32)
+                ),
+            )
             if cutlass.const_expr(_forest_blocks_fit(codes_ctas, scales_ctas)):
                 _stage_block_roots(sLeaves, mRootsView, tidx, codes_ctas, scales_ctas)
                 cute.arch.barrier()
@@ -1307,14 +1268,14 @@ def _arrive_and_finalize(  # noqa: C901
                 _stage_published_roots(sLeaves, mRootsView, tidx, hash_ctas)
                 cute.arch.barrier()
                 _fold_forest_pair_carry(sLeaves, rKey, tidx, codes_ctas, scales_ctas)
-            rRootCodes = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32, Uint32)
-            rRootScales = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32, Uint32)
-            for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
-                rRootCodes[i] = sLeaves[i, root_cols[0]]
-                rRootScales[i] = sLeaves[i, root_cols[1]]
-            if tidx < CHAINING_VALUE_SIZE_U32:
-                mRootCodes[tidx] = sLeaves[tidx, root_cols[0]]
-                mRootScales[tidx] = sLeaves[tidx, root_cols[1]]
+        rRootCodes = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32, Uint32)
+        rRootScales = cute.make_rmem_tensor(CHAINING_VALUE_SIZE_U32, Uint32)
+        for i in cutlass.range_constexpr(CHAINING_VALUE_SIZE_U32):
+            rRootCodes[i] = sLeaves[i, root_cols[0]]
+            rRootScales[i] = sLeaves[i, root_cols[1]]
+        if tidx < CHAINING_VALUE_SIZE_U32:
+            mRootCodes[tidx] = sLeaves[tidx, root_cols[0]]
+            mRootScales[tidx] = sLeaves[tidx, root_cols[1]]
         _finalize_commitment(rKey, rRootCodes, rRootScales, rSeedB, rRouting, mAKeys, tidx, p_a)
 
 
@@ -1361,10 +1322,7 @@ def decode_commit_kernel(
     bidx, _, _ = cute.arch.block_idx()
     hash_ctas: cutlass.Constexpr = codes_ctas + scales_ctas
     publishes = Int32(0)
-    # Unreachable (bidx >= 0); kept so the traced control flow is unchanged.
-    if bidx < 0:
-        pass
-    elif bidx >= hash_ctas:
+    if bidx >= hash_ctas:
         _stats_cta(plan, mCodes, mScales, mStats, tidx, bidx - hash_ctas, codes_leaves)
     else:
         _commit_cta(
@@ -1396,6 +1354,5 @@ def decode_commit_kernel(
             tidx,
             codes_ctas,
             scales_ctas,
-            hash_ctas,
             p_a,
         )

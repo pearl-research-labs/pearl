@@ -14,7 +14,7 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64, Uint32
 
 from .._utils._ptx import GROUP_AMAX as _GROUP_AMAX
-from .._utils._stats_ops import _asm_f32, _asm_u32
+from .._utils._ptx import asm_f32, asm_u32
 from ..protocol_constants import BLOCK_SCALE_GROUP
 
 CHUNK_ELEMS = 512  # elements per packed block (and per (sumsq, absmax) pair)
@@ -114,16 +114,16 @@ def _pre_quant_kernel(
     cute.autovec_copy(cute.local_tile(mA, (_IN_WORDS,), (cutlass.min(unit, num_units - 1),)), rIn)
 
     amax = [
-        _asm_f32(_GROUP_AMAX, "=f,r,r,r,r", *(rIn[_GROUP_WORDS * g + w] for w in range(4)))
+        asm_f32(_GROUP_AMAX, "=f,r,r,r,r", *(rIn[_GROUP_WORDS * g + w] for w in range(4)))
         for g in range(2)
     ]
-    scale_pair = _asm_u32(_SCALE_PAIR, "=r,f,f", amax[0], amax[1])
-    inv = [_asm_f32(_RCP_LO, "=f,r", scale_pair), _asm_f32(_RCP_HI, "=f,r", scale_pair)]
+    scale_pair = asm_u32(_SCALE_PAIR, "=r,f,f", amax[0], amax[1])
+    inv = [asm_f32(_RCP_LO, "=f,r", scale_pair), asm_f32(_RCP_HI, "=f,r", scale_pair)]
 
     code_word = _CODE_WORD_F32X2 if cutlass.const_expr(paired_f32) else _CODE_WORD_SCALAR
     rCodes = cute.make_rmem_tensor(_CODE_WORDS, Uint32)
     for c in cutlass.range_constexpr(_CODE_WORDS):
-        rCodes[c] = _asm_u32(
+        rCodes[c] = asm_u32(
             code_word, "=r,r,r,f", rIn[2 * c], rIn[2 * c + 1], inv[c * 2 // _CODE_WORDS]
         )
 
