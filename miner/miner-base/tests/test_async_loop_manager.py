@@ -536,3 +536,84 @@ class TestSubmissionBackpressureAndDrain:
                 assert manager.started
             finally:
                 manager.stop()
+
+
+class TestReportInnerHashes:
+    def test_report_sends_unreported_amount(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        client = Mock(spec=MiningClient)
+
+        manager.increment_credited_hashes(5)
+        manager._report_credited_hashes(client)
+        manager._report_credited_hashes(client)  # nothing new: no second call
+
+        client.increment_inner_hash_counter.assert_called_once_with(5)
+        assert manager.credited_hashes == 5
+
+    def test_failed_report_is_retried(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        client = Mock(spec=MiningClient)
+        client.increment_inner_hash_counter.side_effect = [ConnectionError, None]
+
+        manager.increment_credited_hashes(5)
+        manager._report_credited_hashes(client)
+        manager._report_credited_hashes(client)
+
+        assert [c.args for c in client.increment_inner_hash_counter.call_args_list] == [(5,), (5,)]
+
+    def test_increments_during_a_failed_report_are_not_lost(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        client = Mock(spec=MiningClient)
+        calls: list[int] = []
+
+        def fail_first(amount):
+            calls.append(amount)
+            if len(calls) == 1:
+                manager.increment_credited_hashes(3)  # arrives during the failed report
+                raise ConnectionError
+
+        client.increment_inner_hash_counter.side_effect = fail_first
+
+        manager.increment_credited_hashes(5)
+        manager._report_credited_hashes(client)  # fails; must keep 5 + 3
+        manager._report_credited_hashes(client)
+
+        assert calls == [5, 8]
+
+    def test_increments_during_a_successful_report_are_sent_next(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        client = Mock(spec=MiningClient)
+        calls: list[int] = []
+
+        def report(amount):
+            calls.append(amount)
+            if len(calls) == 1:
+                manager.increment_credited_hashes(3)
+
+        client.increment_inner_hash_counter.side_effect = report
+
+        manager.increment_credited_hashes(5)
+        manager._report_credited_hashes(client)
+        manager._report_credited_hashes(client)
+
+        assert calls == [5, 3]
+
+    @patch("miner_base.async_loop_manager._make_client")
+    def test_poll_loop_reports_credited_hashes(
+        self, mock_make_client, miner_config, mock_mining_job, monkeypatch
+    ):
+        monkeypatch.setattr("miner_base.async_loop_manager._POLL_INTERVAL_SECONDS", 0.01)
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.return_value = mock_mining_job
+        reported = threading.Event()
+        client.increment_inner_hash_counter.side_effect = lambda _amount: reported.set()
+        mock_make_client.return_value = client
+
+        manager = AsyncLoopManager(miner_config, MinerSettings(no_gateway=False))
+        manager.start()
+        try:
+            manager.increment_credited_hashes(7)
+            assert reported.wait(timeout=_TIMEOUT_S)
+            client.increment_inner_hash_counter.assert_called_with(7)
+        finally:
+            manager.stop()

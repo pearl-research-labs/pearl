@@ -15,10 +15,12 @@ from pearl_mining import (
     verify_plain_proof_for_cert_version,
 )
 
+from pearl_gateway import metrics
 from pearl_gateway.comm.dataclasses import MiningJob, MiningPausedError
 from pearl_gateway.config import MinerRpcConfig
 from pearl_gateway.miner_rpc.schemas import (
     validate_get_mining_info,
+    validate_increment_inner_hash_counter,
     validate_jsonrpc,
     validate_submit_plain_proof,
 )
@@ -92,6 +94,7 @@ class MinerRpcServer:
                     with contextlib.suppress(asyncio.CancelledError):
                         await writer.wait_closed()
             self.clients.clear()
+            metrics.connected_miners.set(0)
             self.server.close()
             await self.server.wait_closed()
             self.server = None
@@ -115,6 +118,7 @@ class MinerRpcServer:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         self.clients.add(writer)
+        metrics.connected_miners.set(len(self.clients))
         try:
             while True:
                 try:
@@ -135,6 +139,7 @@ class MinerRpcServer:
             logger.exception(f"Client handler error: {e}")
         finally:
             self.clients.discard(writer)
+            metrics.connected_miners.set(len(self.clients))
             if not writer.is_closing():
                 writer.close()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -171,6 +176,14 @@ class MinerRpcServer:
 
             if method == "submitPlainProof":
                 return self._accept_plain_proof(params, request_id)
+
+            if method == "incrementInnerHashCounter":
+                if error := self._validate_params(
+                    validate_increment_inner_hash_counter, params, request_id
+                ):
+                    return error
+                metrics.total_hash_count.inc(params["amount"] / metrics.TERA_HASH)
+                return self._jsonrpc_success("reported", request_id)
 
             return self._jsonrpc_error(-32601, f"Method {method} not found", request_id)
 

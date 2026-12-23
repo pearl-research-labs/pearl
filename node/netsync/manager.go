@@ -300,6 +300,7 @@ func (sm *SyncManager) resetHeaderState(newestHash *chainhash.Hash, newestHeight
 	sm.headersFirstMode = false
 	sm.headerList.Init()
 	sm.startHeader = nil
+	sm.nextCheckpoint = sm.findNextHeaderCheckpoint(newestHeight)
 
 	// When there is a next checkpoint, add an entry for the latest known
 	// block into the header pool.  This allows the next downloaded header
@@ -451,6 +452,7 @@ func (sm *SyncManager) startSync() {
 	// and fully validate them.  Finally, regression test mode does
 	// not support the headers-first approach so do normal block
 	// downloads when in regression test mode.
+	sm.resetHeaderState(&best.Hash, best.Height)
 	if sm.nextCheckpoint != nil &&
 		best.Height < sm.nextCheckpoint.Height &&
 		sm.chainParams.Name != chaincfg.RegressionNetParams.Name {
@@ -725,6 +727,13 @@ func (sm *SyncManager) requestReleasedBlock(hash chainhash.Hash, except *peerpkg
 			announced == nil || *announced != hash {
 			continue
 		}
+		if _, owed := state.requestedBlocks[hash]; owed {
+			continue // no reason to request twice.
+		}
+		// A low-quality announcer is asked only within the shared fetch budget.
+		if !isPeerHighQuality(state) && !sm.lowQualityFetches.Allow() {
+			continue
+		}
 		if sm.requestBlock(peer, state, hash) {
 			return
 		}
@@ -847,6 +856,14 @@ func (sm *SyncManager) current() bool {
 	return true
 }
 
+// belowCheckpoints reports whether the tip is under the last checkpoint, where only headers-first sync may pick the
+// blocks to fetch.
+func (sm *SyncManager) belowCheckpoints() bool {
+	// Regtest has no headers-first sync.
+	return sm.chainParams.Name != chaincfg.RegressionNetParams.Name &&
+		sm.findNextHeaderCheckpoint(sm.chain.BestSnapshot().Height) != nil
+}
+
 // requestMissingAncestor asks the orphan's sender, which must hold the missing
 // ancestor to have relayed the orphan, even while another peer is fetching it:
 // that peer may be withholding the ancestor while refreshing its deadline, and
@@ -920,7 +937,7 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) error {
 
 	// Remove block from request maps. Either chain will know about it and
 	// so we shouldn't have any more instances of trying to fetch it, or we
-	// will fail the insert and thus we'll retry next time we get an inv.
+	// will fail the insert and ask an announcer for it below.
 	delete(state.requestedBlocks, *blockHash)
 	delete(sm.requestedBlocks, *blockHash)
 
@@ -964,6 +981,10 @@ func (sm *SyncManager) handleBlockMsg(bmsg *blockMsg) error {
 		// send it.
 		code, reason := mempool.ErrToRejectErr(err)
 		peer.PushRejectMsg(wire.CmdBlock, code, reason, blockHash, false)
+
+		// A copy rejected before it was stored, such as one with corrupted proof bytes or witness, carries the same
+		// hash as the genuine block, which an honest announcer may still have.
+		sm.requestReleasedBlock(*blockHash, peer)
 		return err
 	}
 	if isMainChain {
@@ -1171,6 +1192,9 @@ func (sm *SyncManager) handleHeadersMsg(hmsg *headersMsg) {
 	// block we already have, then request getdata for any headers we
 	// don't yet have and haven't already requested.
 	if !sm.headersFirstMode {
+		if sm.belowCheckpoints() {
+			return
+		}
 		if msg.Headers[0].BlockCertificate() != nil {
 			log.Warnf("Peer %s sent certificate-bearing headers outside "+
 				"headersFirst mode -- disconnecting", peer.Addr())
@@ -1465,6 +1489,10 @@ func (sm *SyncManager) handleInvMsg(imsg *invMsg) {
 	// previously announced.
 	if lastBlock != -1 && (peer != sm.syncPeer || sm.current()) {
 		peer.UpdateLastAnnouncedBlock(&invVects[lastBlock].Hash)
+	}
+
+	if sm.belowCheckpoints() {
+		return
 	}
 
 	// Ignore invs from peers that aren't the sync peer if we are not current. Helps prevent fetching a mass of
@@ -2059,13 +2087,8 @@ func New(config *Config) (*SyncManager, error) {
 	}
 
 	best := sm.chain.BestSnapshot()
-	if !config.DisableCheckpoints {
-		// Initialize the next checkpoint based on the current height.
-		sm.nextCheckpoint = sm.findNextHeaderCheckpoint(best.Height)
-		if sm.nextCheckpoint != nil {
-			sm.resetHeaderState(&best.Hash, best.Height)
-		}
-	} else {
+	sm.resetHeaderState(&best.Hash, best.Height)
+	if config.DisableCheckpoints {
 		log.Info("Checkpoints are disabled")
 	}
 

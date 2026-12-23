@@ -84,6 +84,9 @@ class AsyncLoopManager:
         self._consecutive_job_failures = 0
 
         self._inner_hash_counter = 0
+        # Part of _inner_hash_counter already reported to the gateway; the poll
+        # thread sends the rest and advances this only once the report succeeds.
+        self._reported_hashes = 0
         self._hash_counter_lock = threading.Lock()
 
         self._submission_executor: concurrent.futures.ThreadPoolExecutor | None = None
@@ -325,6 +328,22 @@ class AsyncLoopManager:
     def credited_hashes(self) -> int:
         with self._hash_counter_lock:
             return self._inner_hash_counter
+
+    def _report_credited_hashes(self, client: MiningClient) -> None:
+        """Send the gateway the hashes credited since the last successful report."""
+        with self._hash_counter_lock:
+            credited = self._inner_hash_counter
+            amount = credited - self._reported_hashes
+        if amount <= 0:
+            return
+        try:
+            client.increment_inner_hash_counter(amount)
+        except Exception:
+            # Not marked reported, so the next poll sends it again.
+            _LOGGER.opt(exception=True).warning("Failed to report inner hashes")
+            return
+        with self._hash_counter_lock:
+            self._reported_hashes = credited
 
     def _reserve_submission(
         self,
@@ -660,6 +679,7 @@ class AsyncLoopManager:
                 self._publish_mining_job(None)
         else:
             self._publish_mining_job(new_job)
+            self._report_credited_hashes(client)
         return True
 
     def _teardown_after_poll_crash(self) -> None:
