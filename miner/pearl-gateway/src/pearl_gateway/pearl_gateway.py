@@ -28,7 +28,7 @@ class PearlGateway:
         pool = self.config.pool
         if pool is not None:
             self.pool_client = PoolStratumClient(
-                pool, pool.address or self.config.pearl.mining_address, self.work_cache
+                pool, pool.mining_address or self.config.pearl.mining_address, self.work_cache
             )
             self.submission_service: SubmissionService = PoolSubmissionService(
                 self.pool_client, self.proof_pool, self.work_cache

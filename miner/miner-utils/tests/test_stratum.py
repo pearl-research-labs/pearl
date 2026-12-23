@@ -1,4 +1,4 @@
-"""Tests for the pool-mode Stratum transport (comm/stratum.py): URL dialect,
+"""Tests for the pool-mode Stratum transport (miner_utils.stratum): URL dialect,
 extranonce2 size validation, the JSON-RPC multiplexer, and the connection
 lifecycle over real sockets."""
 
@@ -6,7 +6,7 @@ import asyncio
 import json
 
 import pytest
-from pearl_gateway.comm.stratum import (
+from miner_utils.stratum import (
     AsyncJSONRPCClient,
     AsyncStratumConnection,
     JSONRPCError,
@@ -14,6 +14,8 @@ from pearl_gateway.comm.stratum import (
     stratum_host,
     stratum_port,
     stratum_uses_tls,
+    strip_difficulty,
+    with_difficulty,
 )
 
 
@@ -144,6 +146,15 @@ class TestAsyncJSONRPCClient:
 
         client.handle_response({"id": 2, "result": "authorized"})
         assert await next_task == "authorized"
+
+    @pytest.mark.asyncio
+    async def test_call_times_out_when_the_peer_stops_reading(self):
+        writer = FakeStreamWriter()
+        writer.drain = asyncio.Event().wait
+        client = AsyncJSONRPCClient(writer, request_timeout_seconds=0.01)
+
+        with pytest.raises(TimeoutError, match="mining.submit timed out"):
+            await asyncio.wait_for(client.call("mining.submit", []), 5)
 
     def test_is_response_message_ignores_notifications(self):
         assert AsyncJSONRPCClient.is_response_message({"id": 1, "result": True})
@@ -393,3 +404,12 @@ class TestAsyncStratumConnection:
         finally:
             await conn.stop()
             await server.stop()
+
+
+@pytest.mark.parametrize(
+    ("password", "difficulty", "expected"),
+    [("x", None, "x"), ("x", 128, "x;d=128"), ("", 128, "d=128")],
+)
+def test_with_difficulty_round_trips(password, difficulty, expected):
+    assert with_difficulty(password, difficulty) == expected
+    assert strip_difficulty(expected) == password
