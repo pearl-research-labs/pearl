@@ -215,19 +215,6 @@ func TestWalletSvrCmds(t *testing.T) {
 			},
 		},
 		{
-			name: "estimatefee",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("estimatefee", 6)
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewEstimateFeeCmd(6)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"estimatefee","params":[6],"id":1}`,
-			unmarshalled: &btcjson.EstimateFeeCmd{
-				NumBlocks: 6,
-			},
-		},
-		{
 			name: "estimatesmartfee - no mode",
 			newCmd: func() (interface{}, error) {
 				return btcjson.NewCmd("estimatesmartfee", 6)
@@ -411,48 +398,6 @@ func TestWalletSvrCmds(t *testing.T) {
 			},
 			marshalled: `{"jsonrpc":"1.0","method":"getnewaddress","params":["acct","legacy"],"id":1}`,
 			unmarshalled: &btcjson.GetNewAddressCmd{
-				Account:     btcjson.String("acct"),
-				AddressType: btcjson.String("legacy"),
-			},
-		},
-		{
-			name: "getrawchangeaddress",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("getrawchangeaddress")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewGetRawChangeAddressCmd(nil, nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"getrawchangeaddress","params":[],"id":1}`,
-			unmarshalled: &btcjson.GetRawChangeAddressCmd{
-				Account:     nil,
-				AddressType: nil,
-			},
-		},
-		{
-			name: "getrawchangeaddress optional acct",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("getrawchangeaddress", "acct")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewGetRawChangeAddressCmd(btcjson.String("acct"), nil)
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"getrawchangeaddress","params":["acct"],"id":1}`,
-			unmarshalled: &btcjson.GetRawChangeAddressCmd{
-				Account:     btcjson.String("acct"),
-				AddressType: nil,
-			},
-		},
-		{
-			name: "getrawchangeaddress optional acct and type",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("getrawchangeaddress", "acct", "legacy")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewGetRawChangeAddressCmd(btcjson.String("acct"), btcjson.String("legacy"))
-			},
-			marshalled: `{"jsonrpc":"1.0","method":"getrawchangeaddress","params":["acct","legacy"],"id":1}`,
-			unmarshalled: &btcjson.GetRawChangeAddressCmd{
 				Account:     btcjson.String("acct"),
 				AddressType: btcjson.String("legacy"),
 			},

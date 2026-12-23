@@ -24,10 +24,8 @@ import (
 
 func serverMethods() map[string]struct{} {
 	m := make(map[string]struct{})
-	for method, handlerData := range rpcHandlers {
-		if !handlerData.noHelp {
-			m[method] = struct{}{}
-		}
+	for method := range rpcHandlers {
+		m[method] = struct{}{}
 	}
 	return m
 }
