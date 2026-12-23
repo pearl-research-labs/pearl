@@ -32,12 +32,11 @@ type replyPeer struct {
 	*peer.Peer
 	blockCh    chan *wire.MsgBlock
 	notFoundCh chan *wire.MsgNotFound
-	merkleCh   chan *wire.MsgMerkleBlock
 	filterCh   chan *wire.MsgCFilter
 }
 
 // newReplyPeer dials the victim, completes the v2 handshake, and returns a
-// peer that records every block / notfound / merkleblock / cfilter it
+// peer that records every block / notfound / cfilter it
 // receives. The peer advertises LastBlock=0 so the victim never demotes
 // itself out of current() on its account.
 func newReplyPeer(t *testing.T, nodeAddr string) *replyPeer {
@@ -49,7 +48,6 @@ func newReplyPeer(t *testing.T, nodeAddr string) *replyPeer {
 	rp := &replyPeer{
 		blockCh:    make(chan *wire.MsgBlock, 64),
 		notFoundCh: make(chan *wire.MsgNotFound, 64),
-		merkleCh:   make(chan *wire.MsgMerkleBlock, 64),
 		filterCh:   make(chan *wire.MsgCFilter, 64),
 	}
 
@@ -68,12 +66,6 @@ func newReplyPeer(t *testing.T, nodeAddr string) *replyPeer {
 			OnNotFound: func(_ *peer.Peer, msg *wire.MsgNotFound) {
 				select {
 				case rp.notFoundCh <- msg:
-				default:
-				}
-			},
-			OnMerkleBlock: func(_ *peer.Peer, msg *wire.MsgMerkleBlock) {
-				select {
-				case rp.merkleCh <- msg:
 				default:
 				}
 			},
@@ -138,11 +130,9 @@ func setupGetData(t *testing.T, blocks uint32) (*rpctest.Harness, *replyPeer) {
 	return victim, rp
 }
 
-// TestGetData verifies the getdata reply contract: a known block hash yields
-// one block, unknown tx/block hashes yield a single notfound carrying exactly
-// those hashes, and a filtered block for a peer with no bloom filter loaded
-// yields nothing. A second getdata afterwards must still be answered, proving
-// the read loop was not parked.
+// TestGetData verifies the getdata reply contract: a known block hash yields one block, unknown tx/block hashes yield a
+// single notfound carrying exactly those hashes plus any request of an unsupported type, such as a BIP0037 filtered
+// block. A second getdata afterwards must still be answered, proving the read loop was not parked.
 func TestGetData(t *testing.T) {
 	victim, rp := setupGetData(t, 1)
 
@@ -158,15 +148,17 @@ func TestGetData(t *testing.T) {
 		unknownBlock[i] = byte(0xff - i)
 	}
 
+	// MSG_FILTERED_BLOCK, which the node does not support.
+	const filteredBlock = wire.InvType(3)
+
 	gd := wire.NewMsgGetData()
 	require.NoError(t, gd.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, blockHash)))
 	require.NoError(t, gd.AddInvVect(wire.NewInvVect(wire.InvTypeTx, &unknownTx)))
-	require.NoError(t, gd.AddInvVect(wire.NewInvVect(wire.InvTypeFilteredBlock, blockHash)))
+	require.NoError(t, gd.AddInvVect(wire.NewInvVect(filteredBlock, blockHash)))
 	require.NoError(t, gd.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, &unknownBlock)))
 	rp.QueueMessage(gd, nil)
 
-	// Ordering: block first, then notfound. No merkleblock because no
-	// filter is loaded on this peer.
+	// Ordering: block first, then notfound.
 	select {
 	case <-rp.blockCh:
 	case <-time.After(pqMessageBudget):
@@ -174,20 +166,14 @@ func TestGetData(t *testing.T) {
 	}
 	select {
 	case nf := <-rp.notFoundCh:
-		require.Len(t, nf.InvList, 2, "notfound must carry {unknown tx, unknown block}")
-		for _, iv := range nf.InvList {
-			require.True(t, iv.Hash.IsEqual(&unknownTx) || iv.Hash.IsEqual(&unknownBlock),
-				"notfound carried unexpected hash %v", iv.Hash)
-		}
+		require.Equal(t, []*wire.InvVect{
+			wire.NewInvVect(wire.InvTypeTx, &unknownTx),
+			wire.NewInvVect(filteredBlock, blockHash),
+			wire.NewInvVect(wire.InvTypeBlock, &unknownBlock),
+		}, nf.InvList, "notfound must carry {unknown tx, filtered block, unknown block}")
 	case <-time.After(pqMessageBudget):
 		t.Fatal("getdata: timed out waiting for notfound")
 	}
-	select {
-	case mb := <-rp.merkleCh:
-		t.Fatalf("getdata: unexpected merkleblock: %+v", mb)
-	case <-time.After(pqDrainBudget):
-	}
-
 	// A second getdata for the known block must still be answered.
 	gd2 := wire.NewMsgGetData()
 	require.NoError(t, gd2.AddInvVect(wire.NewInvVect(wire.InvTypeBlock, blockHash)))
