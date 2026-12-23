@@ -8,6 +8,7 @@ import os
 import selectors
 import socket
 import threading
+import time
 from contextlib import AbstractContextManager, suppress
 from types import TracebackType
 from typing import Any, TextIO
@@ -26,25 +27,33 @@ _CONNECT_POLL_INTERVAL_SECONDS = 0.05
 # Valid 76-byte header + linked parent for MINER_NO_GATEWAY offline runs;
 # hard difficulty so benchmarks do not constantly hit the lottery.
 _DUMMY_NBITS = 0x1D00FFFF
-_DUMMY_PARENT = BlockHeader(
-    IncompleteBlockHeader(
+
+
+def _dummy_job(epoch: int) -> MiningJob:
+    """The offline job for ``epoch``: each epoch builds on a different parent block."""
+    parent = BlockHeader(
+        IncompleteBlockHeader(
+            version=1,
+            prev_block=b"\xde\xad\xba\xbe" * 8,
+            merkle_root=b"\x00" * 32,
+            timestamp=epoch,
+            nbits=_DUMMY_NBITS,
+        ),
+        bytes(32),
+    )
+    header = IncompleteBlockHeader(
         version=1,
-        prev_block=b"\xde\xad\xba\xbe" * 8,
+        prev_block=bytes(parent.block_hash()),
         merkle_root=b"\x00" * 32,
-        timestamp=0,
+        timestamp=epoch,
         nbits=_DUMMY_NBITS,
-    ),
-    bytes(32),
-)
-_DUMMY_HEADER_BYTES = bytes(
-    IncompleteBlockHeader(
-        version=1,
-        prev_block=bytes(_DUMMY_PARENT.block_hash()),
-        merkle_root=b"\x00" * 32,
-        timestamp=0,
-        nbits=_DUMMY_NBITS,
-    ).to_bytes()
-)
+    )
+    return MiningJob(
+        bytes(header.to_bytes()),
+        bits_to_target(_DUMMY_NBITS),
+        CertificateVersion.PLAIN_FP8,
+        [bytes(parent.to_bytes())],
+    )
 
 
 class JSONRPCClient:
@@ -182,18 +191,19 @@ class MiningClient(AbstractContextManager):
 
 
 class DummyMiningClient(MiningClient):
-    """Offline client for ``MINER_NO_GATEWAY=true`` runs."""
+    """Offline client for ``MINER_NO_GATEWAY=true`` runs.
 
-    def __init__(self) -> None:
-        pass
+    With ``rotate_s`` > 0 the job moves to a new parent block every ``rotate_s`` seconds,
+    as a gateway's would when the chain advances; otherwise the job never changes.
+    """
+
+    def __init__(self, rotate_s: float = 0.0) -> None:
+        self._rotate_s = rotate_s
+        self._start = time.monotonic()
 
     def get_mining_info(self) -> MiningJob:
-        return MiningJob(
-            _DUMMY_HEADER_BYTES,
-            bits_to_target(_DUMMY_NBITS),
-            CertificateVersion.PLAIN_FP8,
-            [bytes(_DUMMY_PARENT.to_bytes())],
-        )
+        epoch = int((time.monotonic() - self._start) // self._rotate_s) if self._rotate_s > 0 else 0
+        return _dummy_job(epoch)
 
     def submit_plain_proof(self, plain_proof: PlainProofV4, mining_job: MiningJob) -> None:
         raise RuntimeError("DummyMiningClient does not submit proofs")

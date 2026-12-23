@@ -37,7 +37,7 @@ def _make_client(
     stop_event: threading.Event | None = None,
 ) -> MiningClient:
     return (
-        DummyMiningClient()
+        DummyMiningClient(miner_settings.offline_job_rotate_s)
         if miner_settings.no_gateway
         else MiningClient(config, stop_event=stop_event)
     )
