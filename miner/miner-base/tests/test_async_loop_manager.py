@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from miner_base.async_loop_manager import AsyncLoopManager
-from miner_base.gateway_client import MiningClient
+from miner_base.gateway_client import DummyMiningClient, MiningClient
 from miner_base.settings import MinerSettings
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob
@@ -289,6 +289,17 @@ class TestReportInnerHashes:
             client.increment_inner_hash_counter.assert_called_with(7)
         finally:
             manager.stop()
+
+    def test_offline_client_accepts_reports(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        manager._client = DummyMiningClient()
+        manager.increment_credited_hashes(5)
+
+        with patch("miner_base.async_loop_manager._LOGGER") as logger:
+            manager._report_credited_hashes()
+
+        logger.opt.assert_not_called()
+        assert manager._reported_hashes == 5
 
     def test_no_report_while_disconnected(self, miner_config):
         manager = AsyncLoopManager(miner_config, None)

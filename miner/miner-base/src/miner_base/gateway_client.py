@@ -198,5 +198,8 @@ class DummyMiningClient(MiningClient):
     def submit_plain_proof(self, plain_proof: PlainProofV4, mining_job: MiningJob) -> None:
         raise RuntimeError("DummyMiningClient does not submit proofs")
 
+    def increment_inner_hash_counter(self, amount: int) -> None:
+        pass  # No gateway to report to.
+
     def close(self) -> None:
         pass
