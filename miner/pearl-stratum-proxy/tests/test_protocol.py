@@ -14,11 +14,11 @@ def test_valid_submit():
     assert not valid_submit([*SUBMIT[:4], "zz"], 4)
     assert not valid_submit([*SUBMIT[:3], "6650a1b", SUBMIT[4]], 4)
     assert not valid_submit(SUBMIT[:4], 4)
-    # The largest V4 cert passes, and its submit line fits the pool's 128 KiB limit.
-    largest = [f"{'p' * 90}.{'w' * 64}", *SUBMIT[1:4], "ab" * 63_201]
+    # The largest cert passes, and its submit line fits the pool's 128 KiB limit.
+    largest = [f"{'p' * 90}.{'w' * 64}", *SUBMIT[1:4], "ab" * 65_000]
     assert valid_submit(largest, 4)
     assert len(encode_line({"id": 2**32, "method": "mining.submit", "params": largest})) < 2**17
-    assert not valid_submit([*SUBMIT[:4], "ab" * 63_202], 4)
+    assert not valid_submit([*SUBMIT[:4], "ab" * 65_001], 4)
 
 
 def test_share_difficulty():
