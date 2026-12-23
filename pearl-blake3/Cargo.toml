@@ -2,6 +2,7 @@
 name = "pearl-blake3"
 version = "0.1.0"
 edition = "2021"
+license = "ISC"
 description = "Blake3 utilities for pearl"
 
 [lib]

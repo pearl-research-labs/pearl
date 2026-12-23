@@ -13,6 +13,7 @@ dev = [
 name = "py-pearl-mining"
 version = "0.3.1"
 requires-python = ">=3.12"
+license = { text = "ISC" }
 description = "Unified Python bindings for Pearl mining"
 authors = [
   {name = "Pearl Team"}

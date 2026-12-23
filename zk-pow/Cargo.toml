@@ -2,6 +2,7 @@
 name = "zk-pow"
 version = "0.1.0"
 edition = "2024"
+license = "ISC"
 
 [lib]
 name = "zk_pow"
