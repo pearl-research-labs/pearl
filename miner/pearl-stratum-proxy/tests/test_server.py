@@ -1,5 +1,6 @@
 import asyncio
 import json
+import socket
 
 import pytest
 from pearl_stratum_proxy import metrics
@@ -198,10 +199,12 @@ async def test_drops_connection_that_never_authorizes(setup):
 async def test_drops_gateway_that_stops_reading(setup):
     pool, agg, port = setup
     await _wait(lambda: agg.job_id)
-    await _attached(port)  # Then never reads again.
+    gw = await _attached(port)  # Then never reads again.
+    # Linux would otherwise grow the socket buffers enough to hold the whole flood.
+    gw.writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     before = _sample("sessions_dropped_total", reason=metrics.DROP_WEDGED)
 
-    await pool.flood(lines=40, size=100_000)
+    await pool.flood(lines=100, size=100_000)
     await _wait(lambda: not agg.sessions)
     assert agg.authorized_count == 0
     assert _sample("sessions_dropped_total", reason=metrics.DROP_WEDGED) == before + 1
