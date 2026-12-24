@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import os
 import selectors
@@ -15,7 +16,7 @@ from typing import Any, TextIO
 
 from miner_utils import get_logger
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
-from pearl_gateway.comm.dataclasses import MiningJob
+from pearl_gateway.comm.dataclasses import STATE_WINDOW_DEPTH, MiningJob
 from pearl_gateway.config import MinerRpcConfig
 from pearl_mining import BlockHeader, IncompleteBlockHeader, PlainProofV4
 
@@ -31,18 +32,27 @@ _CONNECT_POLL_INTERVAL_SECONDS = 0.05
 _DUMMY_NBITS = 0x03000001
 
 
-def _dummy_job(epoch: int) -> MiningJob:
-    """The offline job for ``epoch``: each epoch builds on a different parent block."""
-    parent = BlockHeader(
+@functools.cache
+def _dummy_block(height: int) -> BlockHeader:
+    """Block ``height`` of the offline chain; each extends the one before it."""
+    prev = b"\xde\xad\xba\xbe" * 8 if height == 0 else _dummy_block(height - 1).block_hash()
+    return BlockHeader(
         IncompleteBlockHeader(
             version=1,
-            prev_block=b"\xde\xad\xba\xbe" * 8,
+            prev_block=prev,
             merkle_root=b"\x00" * 32,
-            timestamp=epoch,
+            timestamp=height,
             nbits=_DUMMY_NBITS,
         ),
         bytes(32),
     )
+
+
+def _dummy_job(epoch: int) -> MiningJob:
+    """The offline job for ``epoch``: it builds on block ``epoch`` of one growing chain and,
+    as on a live chain, carries its recent ancestors, so a B keyed to one of them stays
+    valid for a few job changes and the next B can be prepared ahead."""
+    parent = _dummy_block(epoch)
     header = IncompleteBlockHeader(
         version=1,
         prev_block=bytes(parent.block_hash()),
@@ -50,11 +60,15 @@ def _dummy_job(epoch: int) -> MiningJob:
         timestamp=epoch,
         nbits=_DUMMY_NBITS,
     )
+    ancestors = [
+        bytes(_dummy_block(h).to_bytes())
+        for h in range(epoch, max(epoch - STATE_WINDOW_DEPTH, -1), -1)
+    ]
     return MiningJob(
         bytes(header.to_bytes()),
         bits_to_target(_DUMMY_NBITS),
         CertificateVersion.PLAIN_FP8,
-        [bytes(parent.to_bytes())],
+        ancestors,
     )
 
 
