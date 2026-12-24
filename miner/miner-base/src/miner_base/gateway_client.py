@@ -24,9 +24,11 @@ from .protocol import bits_to_target
 _LOGGER = get_logger(__name__)
 _CONNECT_POLL_INTERVAL_SECONDS = 0.05
 
-# Valid 76-byte header + linked parent for MINER_NO_GATEWAY offline runs;
-# hard difficulty so benchmarks do not constantly hit the lottery.
-_DUMMY_NBITS = 0x1D00FFFF
+# Valid 76-byte header + linked parent for MINER_NO_GATEWAY offline runs. Target 1, so
+# offline mining never wins: an offline run cannot submit, and each win would still open
+# a proof on the host and slow serving (a tile's lottery threshold is the target times
+# its rows, columns and k, so even 0x1D00FFFF let GLM-5.3 win tens of times a second).
+_DUMMY_NBITS = 0x03000001
 
 
 def _dummy_job(epoch: int) -> MiningJob:
