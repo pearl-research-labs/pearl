@@ -35,6 +35,9 @@ METHOD_SET_DIFFICULTY = "mining.set_difficulty"
 # ";"-separated "d=N" part.
 _DIFFICULTY_PREFIX = "d="
 
+# The pool's generic Stratum error code.
+_ERR_OTHER = 20
+
 
 def with_difficulty(password: str, difficulty: int | None) -> str:
     """Append ``d=N`` to a Stratum password; unchanged when difficulty is None."""
@@ -57,8 +60,20 @@ def stratum_port(url: str) -> int:
     return urlsplit(url).port or DEFAULT_STRATUM_PORT
 
 
+_TLS_SCHEMES = frozenset({"stratum+ssl", "stratum+tls"})
+_PLAINTEXT_SCHEMES = frozenset({"stratum+tcp", "stratum"})
+
+
 def stratum_uses_tls(url: str) -> bool:
-    return urlsplit(url).scheme.endswith(("ssl", "tls"))
+    """Raises ValueError on an unknown scheme: a typo such as ``stratums://``
+    must not silently mean plaintext."""
+    scheme = urlsplit(url).scheme
+    if scheme not in _TLS_SCHEMES | _PLAINTEXT_SCHEMES:
+        raise ValueError(
+            f"Unknown Stratum URL scheme {scheme!r}: use stratum+ssl:// or stratum+tls:// "
+            "for TLS, stratum+tcp:// or stratum:// for plaintext"
+        )
+    return scheme in _TLS_SCHEMES
 
 
 def bits_to_target(bits: int) -> int:
@@ -101,6 +116,7 @@ class PoolConfig(BaseSettings):
     def validate_stratum_url(self) -> "PoolConfig":
         if stratum_host(self.stratum_url) is None:
             raise ValueError("POOL_STRATUM_URL must include a host, e.g. stratum+ssl://host:3333")
+        stratum_uses_tls(self.stratum_url)  # Fail at load, not at connect.
         if self.max_reconnect_delay_seconds < self.reconnect_delay_seconds:
             raise ValueError(
                 "POOL_MAX_RECONNECT_DELAY_SECONDS must be >= POOL_RECONNECT_DELAY_SECONDS"
@@ -162,6 +178,7 @@ def build_request(request_id: int, method: str, params: Any) -> dict[str, Any]:
 class JSONRPCError(Exception):
     def __init__(self, error: Any) -> None:
         self.error = error
+        self.code: Any = None
         if isinstance(error, dict):
             code = error.get("code")
             message = error.get("message", str(error))
@@ -171,6 +188,7 @@ class JSONRPCError(Exception):
         else:
             code = None
             message = str(error)
+        self.code = code
         super().__init__(f"JSON-RPC error {code}: {message}")
 
 
@@ -443,9 +461,10 @@ async def submit_share(
     ntime_hex: str,
     zkcert_hex: str,
     extranonce2_hex: str | None = None,
-) -> bool:
+) -> bool | None:
     """mining.submit [user, job_id, extranonce2?, ntime, zkcert]; extranonce2 only
-    when the pool advertised one. True only if the pool accepts the share."""
+    when the pool advertised one. True if the pool accepts the share, False if it
+    refuses it, None when there is no verdict on the share itself."""
     params = [user, job_id]
     if extranonce2_hex is not None:
         params.append(extranonce2_hex)
@@ -454,13 +473,15 @@ async def submit_share(
         return await conn.call(METHOD_SUBMIT, params) is True
     except JSONRPCError as e:
         logger.warning(f"Pool rejected share: {e}")
-        return False
+        # Pearl pools answer their own faults ("verifier busy, retry") with the
+        # generic code and do not hold them against the miner.
+        return None if e.code == _ERR_OTHER else False
     except (TimeoutError, ConnectionError, OSError):
         # A pool that stops answering without closing the socket would otherwise
         # keep us on a dead session; drop it so the connection loop reconnects.
         logger.warning("Pool did not answer mining.submit; reconnecting")
         conn.disconnect()
-        return False
+        return None
     except Exception:
         logger.exception("Error submitting proof to pool")
-        return False
+        return None
