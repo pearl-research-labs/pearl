@@ -1,6 +1,8 @@
 import ctypes
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -13,6 +15,7 @@ from miner_base.block_submission import (
     MoEBlockInfo,
     OpenedBlockInfo,
     PrebuiltCommitment,
+    _format_tile_digests,
     create_proof,
     submit_opened_block,
 )
@@ -29,6 +32,7 @@ from miner_base.protocol import (
 )
 from miner_base.settings import MinerSettings
 from miner_utils.stratum import bits_to_target
+from pearl_blake3 import MerkleTree
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob
 from pearl_gateway.config import MinerRpcConfig
@@ -37,7 +41,9 @@ from pearl_mining import (
     BlockHeader,
     IncompleteBlockHeader,
     PlainProofV4,
+    diagnose_jackpot_policy_v4,
     verify_plain_proof_for_cert_version,
+    verify_plain_proof_v4,
 )
 from pearl_mining import (
     Device as NativeDevice,
@@ -907,3 +913,178 @@ def test_regenerated_b_rejects_another_job_and_host_planes():
     lazy = _regenerated(opening, key_b)
     with pytest.raises(ValueError, match="no host planes"):
         create_proof(replace(lazy, b_codes=opening.b_codes), header, PARENT_BYTES)
+
+
+def _opening_without_b_planes(opening: OpenedBlockInfo, header) -> OpenedBlockInfo:
+    _, key_b = commitment_keys(bytes(header.to_bytes()), PARENT_BYTES)
+    commitment = commit_planes(
+        [opening.b_codes, opening.b_scales], key_b, opening.mining_config.b_hash_id
+    )
+    return replace(
+        opening,
+        b_codes=None,
+        b_scales=None,
+        b_commitment=PrebuiltCommitment(commitment=commitment, key=key_b),
+    )
+
+
+def test_opening_without_b_planes_builds_the_same_proof():
+    header = make_plain_peel_header(nbits=ALWAYS_WIN_NBITS)
+    opening = _opening()
+    omitted = _opening_without_b_planes(opening, header)
+
+    owned = omitted.owned_copy()
+    assert owned.b_codes is None
+    assert owned.b_scales is None
+    assert owned.b_commitment is omitted.b_commitment
+    assert (
+        create_proof(owned, header, PARENT_BYTES).to_base64()
+        == create_proof(opening, header, PARENT_BYTES).to_base64()
+    )
+    accepted, message = verify_plain_proof_for_cert_version(
+        CERT_VERSION_PLAIN_FP8, header, create_proof(omitted, header, PARENT_BYTES)
+    )
+    assert accepted, message
+    assert "B codes omitted" in _format_tile_digests(omitted)
+    assert "B scales omitted" in _format_tile_digests(omitted)
+
+
+def test_opening_without_b_planes_requires_b_commitment_or_regenerated():
+    opening = replace(_opening(), b_codes=None, b_scales=None)
+    with pytest.raises(ValueError, match="without B planes needs b_commitment or b_regenerated"):
+        opening.owned_copy()
+    with pytest.raises(ValueError, match="without B planes needs b_commitment or b_regenerated"):
+        create_proof(opening, make_plain_peel_header(), PARENT_BYTES)
+
+
+def test_opening_rejects_a_single_omitted_b_plane():
+    opening = replace(_opening(), b_codes=None)
+    with pytest.raises(ValueError, match="b_codes must be a torch.Tensor"):
+        create_proof(opening, make_plain_peel_header(), PARENT_BYTES)
+
+
+def test_a_planes_remain_required_when_b_planes_are_omitted():
+    header = make_plain_peel_header()
+    omitted = _opening_without_b_planes(_opening(), header)
+    with pytest.raises(ValueError, match="a_codes must be a torch.Tensor"):
+        create_proof(replace(omitted, a_codes=None), header, PARENT_BYTES)
+
+
+def test_omitted_b_planes_with_commitment_reject_regenerated_b():
+    header = make_plain_peel_header(nbits=ALWAYS_WIN_NBITS)
+    _, key_b = commitment_keys(bytes(header.to_bytes()), PARENT_BYTES)
+    omitted = _opening_without_b_planes(_opening(), header)
+    lazy = _regenerated(_opening(), key_b)
+    with pytest.raises(ValueError, match="carries its own commitment"):
+        create_proof(replace(omitted, b_regenerated=lazy.b_regenerated), header, PARENT_BYTES)
+
+
+def _another_thread_runs_during(call, prepare=lambda: None) -> bool:
+    """Whether a waiting Python thread gets to run before ``call`` returns, in any of 50 attempts.
+
+    A call that releases the GIL can take it back before the woken thread is scheduled, so one
+    miss proves nothing. A call that holds it never lets that thread in. ``prepare`` runs before
+    each attempt, outside the measured window.
+
+    What ``call`` returns outlives the check: freeing a large tree releases the GIL too.
+    """
+    interval = sys.getswitchinterval()
+    for _ in range(50):
+        result = None  # frees the last attempt's, outside the measured window
+        prepare()
+        ran = []
+        gate = threading.Lock()
+        gate.acquire()
+
+        def wait_then_run(gate=gate, ran=ran):
+            with gate:
+                ran.append(True)
+
+        thread = threading.Thread(target=wait_then_run)
+        # The interpreter now never preempts this thread: only ``call`` can let the other one in.
+        sys.setswitchinterval(1000)
+        try:
+            thread.start()
+            gate.release()
+            # Keep the GIL until that thread is queued for it. Otherwise a busy machine may not
+            # even wake it within a release of a few milliseconds.
+            queued = time.perf_counter() + 0.01
+            while time.perf_counter() < queued:
+                pass
+            result = call()  # noqa: F841
+            if ran:
+                return True
+        finally:
+            sys.setswitchinterval(interval)
+            thread.join()
+    return False
+
+
+def test_win_handover_lets_other_threads_run():
+    # A miner hands its wins over inside the serving process: every call here can take tens
+    # of milliseconds, and holding the GIL for it would stall the server's threads.
+    header = make_plain_peel_header(nbits=ALWAYS_WIN_NBITS)
+    proof = create_proof(_opening(), header, PARENT_BYTES)
+    plane = bytes(64 << 20)
+    trees = []
+    calls = {
+        "MerkleTree": lambda: MerkleTree(plane, bytes(32)),
+        "verify_plain_proof_for_cert_version": lambda: verify_plain_proof_for_cert_version(
+            CERT_VERSION_PLAIN_FP8, header, proof
+        ),
+        "verify_plain_proof_v4": lambda: verify_plain_proof_v4(header, proof),
+        "diagnose_jackpot_policy_v4": lambda: diagnose_jackpot_policy_v4(header, proof),
+    }
+    # Control: a pure-Python call holds the GIL, so the check detects blocking.
+    assert not _another_thread_runs_during(lambda: sum(range(1_000_000)))
+    blocking = [name for name, call in calls.items() if not _another_thread_runs_during(call)]
+    if not _another_thread_runs_during(
+        trees.clear, prepare=lambda: trees.append(MerkleTree(plane, bytes(32)))
+    ):
+        blocking.append("freeing a MerkleTree")
+    assert blocking == []
+
+
+def test_dropping_a_small_tree_keeps_the_gil():
+    # Routing trees are freed often, and freeing one takes microseconds: releasing the GIL
+    # would only let another thread take it.
+    trees = []
+    assert not _another_thread_runs_during(
+        trees.clear,
+        prepare=lambda: trees.extend(MerkleTree(bytes(1024), bytes(32)) for _ in range(1_000)),
+    )
+
+
+# Builds large trees, then prints the names of the other threads that did the work (Linux).
+_BUILD_THREADS_SCRIPT = """
+import threading
+from pathlib import Path
+
+from pearl_blake3 import MerkleTree
+
+def thread_cpu_ns():
+    return {
+        task.name: ((task / "comm").read_text().strip(), int((task / "schedstat").read_text().split()[0]))
+        for task in Path("/proc/self/task").iterdir()
+    }
+
+data = bytes(64 << 20)
+before = thread_cpu_ns()
+for _ in range(3):
+    MerkleTree(data, bytes(32))
+for tid, (name, ns) in thread_cpu_ns().items():
+    if tid != str(threading.get_native_id()) and ns - before.get(tid, (name, 0))[1] > 1_000_000:
+        print(name)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+def test_a_large_tree_is_built_on_at_most_eight_threads():
+    # A miner builds trees inside the serving process, so a build must not take every core. A
+    # fresh process: threads left over from other tests would count.
+    result = subprocess.run(
+        [sys.executable, "-c", _BUILD_THREADS_SCRIPT], capture_output=True, text=True, check=True
+    )
+    worked = result.stdout.split()
+    assert 0 < len(worked) <= 8
+    assert all(name.startswith("merkle-") for name in worked), worked

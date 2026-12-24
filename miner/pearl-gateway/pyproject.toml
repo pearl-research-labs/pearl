@@ -4,6 +4,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+  "pearl-stratum-proxy",
   "pytest-asyncio>=1.2.0",
   "pytest-xdist>=3.8.0",
   "pytest>=8.3.0",

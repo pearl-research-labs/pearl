@@ -2,6 +2,8 @@
 
 Run after ``maturin develop`` in this directory: ``pytest tests``."""
 
+import random
+
 import pytest
 from pearl_blake3 import ALLOWED_CHUNK_LENS, MerkleTree, chunk_cvs, parent_cvs, root_cv
 
@@ -44,6 +46,48 @@ def test_leaves_hash_at_their_own_position():
     whole = chunk_cvs(data, KEY, 0, 256)
     assert chunk_cvs(data[5 * 256 :], KEY, 5, 256) == whole[5 * 32 :]
     assert chunk_cvs(data[5 * 256 :], KEY, 0, 256) != whole[5 * 32 :]
+
+
+@pytest.mark.parametrize(
+    "buffer", [bytearray, memoryview, lambda data: memoryview(bytearray(data))]
+)
+def test_a_tree_owns_a_copy_of_any_contiguous_buffer(buffer):
+    data = _data(5 * 256)
+    want = MerkleTree(data, KEY, 256)
+    source = buffer(data)
+    tree = MerkleTree(source, KEY, 256)
+    if not memoryview(source).readonly:
+        source[:] = bytes(len(source))
+    assert tree.root == want.root
+    leaves = [0, 3, 4]
+    got, expected = tree.get_multileaf_proof(leaves), want.get_multileaf_proof(leaves)
+    assert (got.leaf_data, got.root) == (expected.leaf_data, expected.root)
+    assert got.verify(KEY)
+
+
+@pytest.mark.parametrize("chunk_len", ALLOWED_CHUNK_LENS)
+# Either side of the size that moves a build to the pool, and several copied pieces.
+@pytest.mark.parametrize("size", [1, 4095, 4096, 4097, (3 << 20) - 1024, (3 << 20) + 5])
+def test_a_tree_holds_every_byte_in_place(size, chunk_len):
+    data = random.Random(size).randbytes(size)
+    tree = MerkleTree(data, KEY, chunk_len)
+    proof = tree.get_multileaf_proof(list(range(len(tree.leaf_hashes))))
+    assert b"".join(proof.leaf_data) == data + bytes(-size % chunk_len)
+    if size % chunk_len == 0:  # a proof of a partial leaf carries it zero-padded
+        assert proof.verify(KEY)
+    if size > chunk_len:
+        whole = size - size % chunk_len
+        cvs = chunk_cvs(data[:whole], KEY, 0, chunk_len)
+        assert b"".join(tree.leaf_hashes[: whole // chunk_len]) == cvs
+
+
+def test_an_empty_tree_has_no_leaves():
+    assert MerkleTree(b"", KEY).leaf_hashes == []
+
+
+def test_a_tree_refuses_a_strided_buffer():
+    with pytest.raises(ValueError, match="C-contiguous"):
+        MerkleTree(memoryview(_data(1024))[::2], KEY, 256)
 
 
 def test_bad_arguments_raise():

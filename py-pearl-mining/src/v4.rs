@@ -20,11 +20,14 @@ use crate::common::IncompleteBlockHeader;
 #[pyfunction]
 #[pyo3(signature = (block_header, plain_proof, nbits_override=None))]
 pub fn verify_plain_proof_v4(
+    py: Python<'_>,
     block_header: IncompleteBlockHeader,
     plain_proof: PlainProofV4,
     nbits_override: Option<u32>,
 ) -> PyResult<(bool, String)> {
-    match fp8_verify::verify_plain_proof(&block_header, &plain_proof, nbits_override) {
+    match py.allow_threads(|| {
+        fp8_verify::verify_plain_proof(&block_header, &plain_proof, nbits_override)
+    }) {
         Ok(()) => Ok((true, "Mining solution verified successfully".into())),
         Err(e) => Ok((false, e.to_string())),
     }
@@ -33,10 +36,11 @@ pub fn verify_plain_proof_v4(
 /// Diagnostic report naming every jackpot policy check for a v4 plain proof.
 #[pyfunction]
 pub fn diagnose_jackpot_policy_v4(
+    py: Python<'_>,
     block_header: IncompleteBlockHeader,
     plain_proof: PlainProofV4,
 ) -> PyResult<String> {
-    fp8_verify::diagnose_jackpot_policy(&block_header, &plain_proof)
+    py.allow_threads(|| fp8_verify::diagnose_jackpot_policy(&block_header, &plain_proof))
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
 }
 

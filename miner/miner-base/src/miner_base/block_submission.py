@@ -113,8 +113,9 @@ class OpenedBlockInfo:
     b_column_indices: tuple[int, ...] | list[int]
     a_codes: torch.Tensor  # (m, k) int8
     a_scales: torch.Tensor  # (m, k/8) bfloat16
-    b_codes: torch.Tensor | None  # (n, k) int8; None with ``b_regenerated``
-    b_scales: torch.Tensor | None  # (n, k/8) bfloat16; None with ``b_regenerated``
+    # (n, k) int8 and (n, k/8) bfloat16. Both None with ``b_regenerated`` or ``b_commitment``.
+    b_codes: torch.Tensor | None
+    b_scales: torch.Tensor | None
     mining_config: MiningConfiguration
     b_commitment: PrebuiltCommitment | None = None
     a_commitment: PrebuiltCommitment | None = None
@@ -219,9 +220,33 @@ def _validate_regenerated_b(
     return n, k
 
 
+def _b_shape_from_commitment(opened: OpenedBlockInfo) -> tuple[int, int]:
+    """B's ``(n, k)`` from ``b_commitment`` when both host planes are omitted."""
+    if opened.b_commitment is None:
+        raise ValueError("an opening without B planes needs b_commitment or b_regenerated")
+    parts = opened.b_commitment.commitment.parts
+    if len(parts) != 2:
+        raise ValueError(f"B commitment has {len(parts)} planes, expected 2")
+    n, k = parts[0].rows, parts[0].row_nbytes
+    if (
+        n <= 0
+        or k <= 0
+        or k % DEFAULT_BLOCK_SIZE
+        or (parts[1].rows, parts[1].row_nbytes) != (n, k // DEFAULT_BLOCK_SIZE * 2)
+    ):
+        raise ValueError(
+            f"B commitment planes {parts[0].rows}x{parts[0].row_nbytes}B / "
+            f"{parts[1].rows}x{parts[1].row_nbytes}B are not int8 codes and BF16 scales"
+        )
+    return n, k
+
+
 def _validate_b(opened: OpenedBlockInfo) -> tuple[int, int]:
     if opened.b_regenerated is None:
-        return _validate_planes("B", opened.b_codes, opened.b_scales)
+        codes, scales = opened.b_codes, opened.b_scales
+        if codes is not None or scales is not None:
+            return _validate_planes("B", codes, scales)
+        return _b_shape_from_commitment(opened)
     if opened.b_codes is not None or opened.b_scales is not None:
         raise ValueError("a regenerated B carries no host planes")
     if opened.b_commitment is not None:
@@ -292,24 +317,26 @@ def _validate_routing_witness(moe: MoEBlockInfo, experts: int, m: int) -> None:
 def _checked_commitment(
     prebuilt: PrebuiltCommitment,
     expected_key: bytes,
-    planes: tuple[torch.Tensor, ...],
+    planes: tuple[torch.Tensor, ...] | None,
     hash_id: HashId,
 ) -> PlanarCommitment:
     if prebuilt.key != expected_key:
         raise ValueError("prebuilt commitment belongs to another job")
     commitment = prebuilt.commitment
-    if len(commitment.parts) != len(planes):
+    if planes is not None and len(commitment.parts) != len(planes):
         raise ValueError(
             f"prebuilt commitment has {len(commitment.parts)} planes, expected {len(planes)}"
         )
-    for index, (part, plane) in enumerate(zip(commitment.parts, planes, strict=True)):
-        row_nbytes = plane.shape[1] * plane.element_size()
-        if (part.rows, part.row_nbytes) != (plane.shape[0], row_nbytes):
-            raise ValueError(
-                f"prebuilt commitment plane {index} covers "
-                f"{part.rows}x{part.row_nbytes}B rows, but the supplied plane is "
-                f"{plane.shape[0]}x{row_nbytes}B"
-            )
+    for index, part in enumerate(commitment.parts):
+        plane = None if planes is None else planes[index]
+        if plane is not None:
+            row_nbytes = plane.shape[1] * plane.element_size()
+            if (part.rows, part.row_nbytes) != (plane.shape[0], row_nbytes):
+                raise ValueError(
+                    f"prebuilt commitment plane {index} covers "
+                    f"{part.rows}x{part.row_nbytes}B rows, but the supplied plane is "
+                    f"{plane.shape[0]}x{row_nbytes}B"
+                )
         if part.hash_id is not hash_id:
             raise ValueError(
                 f"prebuilt commitment plane {index} uses leaf {part.hash_id.chunk_len}, "
@@ -327,11 +354,13 @@ def _checked_commitment(
 
 def _resolve_commitment(
     prebuilt: PrebuiltCommitment | None,
-    planes: tuple[torch.Tensor, ...],
+    planes: tuple[torch.Tensor, ...] | None,
     key: bytes,
     hash_id: HashId,
 ) -> PlanarCommitment:
     if prebuilt is None:
+        if planes is None:
+            raise ValueError("an opening without B planes needs b_commitment or b_regenerated")
         return commit_planes(planes, key, hash_id)
     return _checked_commitment(prebuilt, key, planes, hash_id)
 
@@ -401,9 +430,15 @@ def create_proof(
     b_rows = list(opened_block_info.b_column_indices)
     regenerated = opened_block_info.b_regenerated
     if regenerated is None:
+        b_codes, b_scales = opened_block_info.b_codes, opened_block_info.b_scales
+        if b_codes is None and b_scales is None:
+            b_planes = None
+        else:
+            assert b_codes is not None and b_scales is not None
+            b_planes = (b_codes, b_scales)
         comm_b = _resolve_commitment(
             opened_block_info.b_commitment,
-            (opened_block_info.b_codes, opened_block_info.b_scales),
+            b_planes,
             key_b,
             config.b_hash_id,
         )
@@ -452,6 +487,9 @@ def _format_tile_digests(opened: OpenedBlockInfo) -> str:
         ("B codes", b_codes, b_idx),
         ("B scales", b_scales, b_idx),
     ):
+        if plane is None:
+            parts.append(f"{label} omitted")
+            continue
         tile = plane.index_select(0, idx)
         dtype = str(tile.dtype).removeprefix("torch.")
         parts.append(

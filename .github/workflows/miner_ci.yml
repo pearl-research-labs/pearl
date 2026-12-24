@@ -16,7 +16,7 @@ jobs:
   detect-changes:
     runs-on: ubuntu-latest
     outputs:
-      pearl_gateway: ${{ steps.filter.outputs.common == 'true' || steps.filter.outputs.pearl_gateway_src == 'true' }}
+      pearl_gateway: ${{ steps.filter.outputs.common == 'true' || steps.filter.outputs.pearl_gateway_src == 'true' || steps.filter.outputs.pearl_stratum_proxy_src == 'true' }}
       miner_base: ${{ steps.filter.outputs.common == 'true' || steps.filter.outputs.pearl_gateway_src == 'true' || steps.filter.outputs.miner_base_src == 'true' }}
       pearl_stratum_proxy: ${{ steps.filter.outputs.common == 'true' || steps.filter.outputs.pearl_stratum_proxy_src == 'true' }}
     steps:

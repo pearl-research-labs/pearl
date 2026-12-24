@@ -2498,6 +2498,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "pearl-stratum-proxy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-xdist" },
@@ -2518,6 +2519,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "pearl-stratum-proxy", editable = "miner/pearl-stratum-proxy" },
     { name = "pytest", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", specifier = ">=1.2.0" },
     { name = "pytest-xdist", specifier = ">=3.8.0" },
