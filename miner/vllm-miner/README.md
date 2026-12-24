@@ -308,6 +308,90 @@ PEARL_RECON_CHUNK_ROWS=4096 \
 vllm serve meta-llama/Llama-3.1-8B-Instruct --quantization pearl
 ```
 
+## Benchmarking with AgentX
+
+`bench/agentx.sh` runs SemiAnalysis InferenceX's AgentX benchmark (393 recorded
+Claude Code sessions) against this plugin while it mines. The server mines the
+miner's built-in offline job (`MINER_NO_GATEWAY=true`), so no node or gateway is
+needed. The client is the released `agentx-harness`, run the way
+[InferenceX's standalone AgentX guide](https://github.com/SemiAnalysisAI/InferenceX/blob/main/inferencex-e2e/docs/agentx-standalone.md)
+runs it, so results compare with InferenceX's.
+
+Setup, once per machine (Linux, CUDA 13 driver, B200-class GPUs):
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh                  # uv
+curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y     # Rust, builds py-pearl-mining
+git clone https://github.com/pearl-research-labs/pearl.git && cd pearl
+uv sync --package vllm-miner                                      # vLLM, torch and the plugin
+uvx --from huggingface_hub hf download zai-org/GLM-5.3 \
+    --revision aca966e4e02791568aa6a4ced368624b3d897f42           # the model (FP8, about 760 GB)
+```
+
+`agentx-harness` and the AgentX corpus need no separate step: the script runs the
+pinned harness with `uvx`, and the harness downloads the corpus from Hugging Face
+on its first run. Then, from the repository root:
+
+```bash
+CONCURRENCY=8 miner/vllm-miner/bench/agentx.sh zai-org/GLM-5.3 \
+    --data-parallel-size 8 --enable-expert-parallel
+```
+
+Arguments after the model go to `vllm serve`. The corpus is the full one, whose
+longest sessions need a 1M context. `DURATION` shortens the one-hour measured
+window (at least 900 s). Run one concurrency per server start. Results land in
+`bench-agentx/c<concurrency>-<time>/`: the AgentX artifacts under
+`aiperf_artifacts/`, the server and LMCache logs and the commit.
+`LMCACHE_L1_GB` adds an LMCache multiprocess server with a CPU tier of that many
+GiB, and `MINER_NO_MINING=true` serves the same setup without mining.
+
+`bench/agentx-glm53.sh` runs it with a GLM-5.3 FP8 serving setup on one 8xB200
+node: DP8 + EP8, a 1M context with the NVFP4 MLA KV cache and
+sparse FlashMLA, MTP with 5 draft tokens at a synthetic acceptance length of
+3.61, 4096-token steps with the strict-48 prefill cadence, and a 1000 GiB
+LMCache tier, mining the routed experts and attention `o_proj` on a pinned job.
+For example, mined and unmined at concurrency 32:
+
+```bash
+CONCURRENCY=32 DURATION=1800 miner/vllm-miner/bench/agentx-glm53.sh
+CONCURRENCY=32 DURATION=1800 MINER_NO_MINING=true miner/vllm-miner/bench/agentx-glm53.sh
+```
+
+The offline job never wins the lottery (its target is 1), so mining costs the
+same work as on a live chain without opening proofs that could never be
+submitted.
+
+### Mining without a pinned job
+
+On a live chain the job changes with every block. To measure that, run without
+the pinned job and let the offline job move to a new block on a timer. At this
+context length, B for later jobs has to be prepared on the CPU, with its host
+planes on local disk:
+
+```bash
+CONCURRENCY=32 DURATION=1800 MINER_PIN_MINING_JOB=false MINER_CPU_B_ONLY=true \
+    MINER_HOST_PLANES_DIR=/path/to/local/disk MINER_OFFLINE_JOB_ROTATE_S=180 \
+    miner/vllm-miner/bench/agentx-glm53.sh
+```
+
+The rotating offline jobs form one chain and carry their recent ancestors, as a
+live chain does, so each layer prepares its next B before the current one
+expires.
+
+### Results
+
+GLM-5.3 FP8 on one 8xB200 node, `agentx-glm53.sh` at concurrency 32 with a
+30-minute measured window (`DURATION=1800`):
+
+| Mining | ITL p90 | p90 interactivity | Input tok/s | Output tok/s | Errors |
+|---|---|---|---|---|---|
+| Off | 14.54 ms | 68.8 | 121,800 | 898 | 0.8% |
+| Pinned job | 14.99 ms | 66.7 | 117,450 | 871 | 1.5% |
+| Job every 180 s, CPU B | 15.61 ms | 64.1 | 118,245 | 857 | 0.8% |
+
+Interactivity is 1 / ITL in tokens per second per user. One run per row;
+identical runs can differ by a few percent.
+
 ## Running Tests
 
 The suite runs on the B200 GPU CI job. Device-heavy files such as
