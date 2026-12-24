@@ -24,6 +24,8 @@ pub use merkle::{
     is_allowed_chunk_len, pad_to_chunk_boundary, padded_chunk_len, subtree_cvs, MerkleProof,
     MerkleTree, ALLOWED_CHUNK_LENS,
 };
+#[cfg(feature = "pyo3")]
+pub use merkle_py::PyMerkleTree;
 
 #[cfg(feature = "extension-module")]
 #[pyo3::pymodule]
@@ -33,7 +35,7 @@ fn pearl_blake3(module: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResu
 
     module.add("BLAKE3_CHUNK_LEN", BLAKE3_CHUNK_LEN)?;
     module.add("ALLOWED_CHUNK_LENS", ALLOWED_CHUNK_LENS)?;
-    module.add_class::<MerkleTree>()?;
+    module.add_class::<PyMerkleTree>()?;
     module.add_class::<MerkleProof>()?;
     module.add_function(wrap_pyfunction!(merkle_py::chunk_cvs, module)?)?;
     module.add_function(wrap_pyfunction!(merkle_py::parent_cvs, module)?)?;

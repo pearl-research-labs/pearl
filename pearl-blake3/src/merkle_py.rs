@@ -1,15 +1,21 @@
 //! Python bindings for [`MerkleTree`] and [`MerkleProof`], and the tree's
 //! keyed chunk and parent compressions.
 //!
-//! Provides `#[pymethods]` implementations that extend the pyo3 classes defined in [`merkle`],
+//! Provides the Python `MerkleTree` class and `#[pymethods]` for [`MerkleProof`],
 //! and [`chunk_cvs`], [`parent_cvs`] and [`root_cv`]: a caller that holds only part of a
 //! tree's leaves (an expert-parallel miner's slice of B) rebuilds and opens its nodes with
 //! them, exactly as [`MerkleTree`] hashes them.
 
 use blake3::{CHUNK_LEN, OUT_LEN};
 use pyo3::{
-    exceptions::PyValueError, pyfunction, pymethods, types::PyBytes, Bound, PyResult, Python,
+    buffer::PyBuffer,
+    exceptions::{PyMemoryError, PyRuntimeError, PyValueError},
+    pyfunction, pymethods,
+    types::PyBytes,
+    Bound, PyResult, Python,
 };
+use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
+use std::sync::OnceLock;
 
 use crate::hasher::{Blake3Hasher, Digest};
 use crate::merkle::{subtree_cvs, MerkleProof, MerkleTree};
@@ -109,23 +115,118 @@ pub(crate) fn root_cv<'py>(
     ))
 }
 
+/// Threads in the pool that builds Python's large trees. A miner builds them inside a serving
+/// process, so they must not take every core; more than eight cost more CPU for little time.
+const BUILD_THREADS: usize = 8;
+
+/// Smaller trees skip the pool. At 1024-byte leaves, one of up to 2 KiB never leaves the calling
+/// thread and takes under 2 µs, about a tenth of the pool's handoff. From 4 KiB the pool is as fast.
+const POOL_BYTES: usize = 4 << 10;
+
+/// Each task of a large build copies this much.
+const COPY_BYTES: usize = 1 << 20;
+
+/// The pool, started on first use. A failed start is not cached, so the next build retries.
+fn build_pool() -> PyResult<&'static ThreadPool> {
+    static POOL: OnceLock<ThreadPool> = OnceLock::new();
+    if let Some(pool) = POOL.get() {
+        return Ok(pool);
+    }
+    let pool = ThreadPoolBuilder::new()
+        .num_threads(BUILD_THREADS)
+        .thread_name(|i| format!("merkle-{i}"))
+        .build()
+        .map_err(|e| PyRuntimeError::new_err(format!("cannot start the tree build pool: {e}")))?;
+    Ok(POOL.get_or_init(|| pool))
+}
+
+/// A tree over its own copy of `data`, copied and hashed on the current rayon pool. Only for
+/// `py_new`, whose caller keeps `data`'s memory as that contract requires.
+fn copy_and_build(data: &PyBuffer<u8>, key: Digest, chunk_len: usize) -> PyResult<MerkleTree> {
+    let len = data.len_bytes();
+    let mut owned = Vec::<u8>::new();
+    owned
+        .try_reserve_exact(len)
+        .map_err(|_| PyMemoryError::new_err(format!("cannot allocate {len} bytes for the tree")))?;
+    owned.spare_capacity_mut()[..len]
+        .par_chunks_mut(COPY_BYTES)
+        .enumerate()
+        .for_each(|(i, piece)| {
+            // SAFETY: `data` has `len` contiguous bytes, which the caller of `py_new` keeps in
+            // place and unwritten until it returns (the export alone does not), and `piece` is
+            // as long as the part of them it starts at. No reference to the shared bytes is made.
+            unsafe {
+                let source = data.buf_ptr().cast::<u8>().add(i * COPY_BYTES);
+                std::ptr::copy_nonoverlapping(source, piece.as_mut_ptr().cast(), piece.len());
+            }
+        });
+    // SAFETY: the pieces cover the first `len` bytes, and every one has been written.
+    unsafe { owned.set_len(len) };
+    MerkleTree::from_vec(owned, key, chunk_len).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+/// Trees of at least this many bytes are freed without the GIL. A smaller one is freed in well
+/// under a millisecond, too little to be worth handing the GIL to another thread.
+const RELEASE_GIL_BYTES: usize = 4 << 20;
+
+/// Python's `MerkleTree`. It is a class of its own because dropping a large one takes the GIL,
+/// which a [`MerkleTree`] dropped by Rust code, perhaps on a worker thread, must never wait for.
+#[pyo3::pyclass(name = "MerkleTree")]
+pub struct PyMerkleTree(Option<MerkleTree>);
+
+impl PyMerkleTree {
+    fn tree(&self) -> &MerkleTree {
+        self.0.as_ref().expect("only drop takes the tree")
+    }
+}
+
+impl Drop for PyMerkleTree {
+    /// Frees a large tree without the GIL: unmapping hundreds of MiB takes milliseconds.
+    fn drop(&mut self) {
+        if self.tree().data_len() >= RELEASE_GIL_BYTES {
+            let tree = self.0.take();
+            Python::with_gil(|py| py.allow_threads(|| drop(tree)));
+        }
+    }
+}
+
 #[pymethods]
-impl MerkleTree {
+impl PyMerkleTree {
+    /// Copies and hashes `data`, any C-contiguous byte buffer, without the GIL. A large one is
+    /// built on a pool of [`BUILD_THREADS`] threads, which all such calls in this module share.
+    ///
+    /// Until the call returns, nothing may write to, resize, move or free `data`'s memory: no
+    /// other thread, no other process that shares it, and no unfinished GPU copy into it. In
+    /// practice a write leaves a mix of old and new bytes in the copy (the tree hashes and opens
+    /// only that copy, so its proofs still match its root); the rest can make the copy read freed
+    /// memory. The buffer export prevents that for `bytes` and `bytearray`, but not for a view of
+    /// a torch tensor: `share_memory_()` still moves its storage.
     #[new]
     #[pyo3(signature = (data, key, chunk_len = CHUNK_LEN))]
-    fn py_new(data: &[u8], key: &[u8], chunk_len: usize) -> PyResult<Self> {
+    fn py_new(py: Python<'_>, data: PyBuffer<u8>, key: &[u8], chunk_len: usize) -> PyResult<Self> {
         let key = parse_key(key)?;
-        Self::with_chunk_len(data, key, chunk_len).map_err(|e| PyValueError::new_err(e.to_string()))
+        if !data.is_c_contiguous() {
+            return Err(PyValueError::new_err("data must be C-contiguous"));
+        }
+        py.allow_threads(|| {
+            if data.len_bytes() < POOL_BYTES {
+                copy_and_build(&data, key, chunk_len)
+            } else {
+                build_pool()?.install(|| copy_and_build(&data, key, chunk_len))
+            }
+        })
+        .map(|tree| Self(Some(tree)))
     }
 
     #[getter(root)]
     fn py_root<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.root())
+        PyBytes::new(py, &self.tree().root())
     }
 
     #[getter(leaf_hashes)]
     fn py_leaf_hashes<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyBytes>> {
-        self.leaf_hashes()
+        self.tree()
+            .leaf_hashes()
             .iter()
             .map(|h| PyBytes::new(py, h))
             .collect()
@@ -133,7 +234,7 @@ impl MerkleTree {
 
     #[pyo3(name = "get_multileaf_proof")]
     fn py_get_multileaf_proof(&self, leaf_indices: Vec<usize>) -> MerkleProof {
-        self.get_multileaf_proof(&leaf_indices)
+        self.tree().get_multileaf_proof(&leaf_indices)
     }
 
     #[staticmethod]
@@ -144,7 +245,7 @@ impl MerkleTree {
         shape: (usize, usize),
         chunk_len: usize,
     ) -> PyResult<Vec<usize>> {
-        Self::compute_leaf_indices_from_rows(&row_indices, shape, chunk_len)
+        MerkleTree::compute_leaf_indices_from_rows(&row_indices, shape, chunk_len)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 }

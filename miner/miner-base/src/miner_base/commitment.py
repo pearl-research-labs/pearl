@@ -47,13 +47,20 @@ class MatrixCommitment:
 
 
 def commit_matrix(t: torch.Tensor, key: bytes, hash_id: HashId) -> MatrixCommitment:
+    """Commit one 2D host plane under ``key``.
+
+    The tree reads a whole-leaf plane's memory without the GIL. During the call, nothing may
+    write to, resize, move or free that memory: no other thread, no other process that shares
+    it, and no unfinished GPU copy into it.
+    """
     assert t.dim() == 2
     row_nbytes = t.shape[1] * t.element_size()
-    tree = MerkleTree(
-        data=hash_id.pad(tensor_bytes(t)),
-        key=key,
-        chunk_len=hash_id.chunk_len,
-    )
+    # The tree reads the plane's own memory: copying it into ``bytes`` would hold the GIL.
+    # Planes are whole leaves at the mining shapes; only one ending in a partial leaf is padded.
+    data = _host_bytes(t)
+    if data.size % hash_id.chunk_len:
+        data = hash_id.pad(data.tobytes())
+    tree = MerkleTree(data=data, key=key, chunk_len=hash_id.chunk_len)
     return MatrixCommitment(tree, bytes(tree.root), t.shape[0], row_nbytes, hash_id)
 
 
@@ -71,7 +78,11 @@ def commit_planes(
     key: bytes,
     hash_id: HashId | int,
 ) -> PlanarCommitment:
-    """Commit each 2D plane under ``key`` and combine their roots into ``HA``/``HB``."""
+    """Commit each 2D plane under ``key`` and combine their roots into ``HA``/``HB``.
+
+    Nothing may write to, resize, move or free any plane's memory during the call (see
+    ``commit_matrix``).
+    """
     resolved = hash_id if isinstance(hash_id, HashId) else hash_id_for_leaf(hash_id)
     assert len(planes) >= 1
     rows = planes[0].shape[0]
@@ -135,7 +146,7 @@ def _layers_to_one(layer: bytes, key: bytes) -> list[bytes]:
 
 def _host_bytes(plane: torch.Tensor) -> np.ndarray:
     if plane.device.type != "cpu":
-        raise ValueError("retained commitments hash host planes")
+        raise ValueError("commitments hash host planes")
     return plane.contiguous().view(torch.uint8).flatten().numpy()
 
 

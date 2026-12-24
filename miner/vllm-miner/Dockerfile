@@ -41,6 +41,7 @@ COPY miner/vllm-miner/pyproject.toml ./miner/vllm-miner/
 COPY miner/miner-utils/pyproject.toml ./miner/miner-utils/
 COPY miner/miner-base/pyproject.toml ./miner/miner-base/
 COPY miner/pearl-gateway/pyproject.toml ./miner/pearl-gateway/
+COPY miner/pearl-stratum-proxy/pyproject.toml ./miner/pearl-stratum-proxy/
 COPY pearl-blake3/ ./pearl-blake3/
 
 # Sync remote packages ONLY (mainly download torch and vLLM)
@@ -86,6 +87,7 @@ COPY miner/vllm-miner/entrypoint.sh /app/entrypoint.sh
 
 # Venv bin/ contains python symlink and installed scripts (pearl-gateway, etc.)
 # RAYON_NUM_THREADS=0 means use all available cores (rayon default). Override at runtime with -e RAYON_NUM_THREADS=N.
+# Python's MerkleTree(...) ignores it: it builds trees on its own pool of 8 threads.
 ENV PATH="/usr/local/venv/bin:${PATH}" \
     RAYON_NUM_THREADS=0
 

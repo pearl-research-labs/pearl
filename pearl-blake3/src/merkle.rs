@@ -114,7 +114,6 @@ pub fn subtree_cvs(
 // ============================================================================
 
 /// BLAKE3 Merkle tree with multi-leaf proof generation.
-#[cfg_attr(feature = "pyo3", pyo3::pyclass(name = "MerkleTree"))]
 pub struct MerkleTree {
     key: Digest,
     layers: Vec<Vec<Digest>>,
@@ -130,6 +129,11 @@ impl MerkleTree {
 
     /// Build a Merkle tree whose leaf size is `chunk_len` (must be in [`ALLOWED_CHUNK_LENS`]).
     pub fn with_chunk_len(data: &[u8], key: Digest, chunk_len: usize) -> Result<Self> {
+        Self::from_vec(data.to_vec(), key, chunk_len)
+    }
+
+    /// [`Self::with_chunk_len`] over bytes the tree takes over.
+    pub(crate) fn from_vec(data: Vec<u8>, key: Digest, chunk_len: usize) -> Result<Self> {
         ensure!(
             is_allowed_chunk_len(chunk_len),
             "chunk_len {chunk_len} is not in {ALLOWED_CHUNK_LENS:?}"
@@ -139,9 +143,9 @@ impl MerkleTree {
             vec![vec![]]
         } else if data.len() <= chunk_len {
             // One leaf: the root is the ROOT-finalized keyed hash, not a chunk CV.
-            vec![vec![hasher.hash(data)]]
+            vec![vec![hasher.hash(&data)]]
         } else {
-            let mut layers = vec![hash_leaves(&hasher, data, chunk_len)];
+            let mut layers = vec![hash_leaves(&hasher, &data, chunk_len)];
             while layers.last().unwrap().len() > 2 {
                 let prev = layers.last().unwrap();
                 layers.push(hasher.combine_layer(prev));
@@ -156,7 +160,7 @@ impl MerkleTree {
         Ok(Self {
             key,
             layers,
-            data: data.to_vec(),
+            data,
             chunk_len,
         })
     }
@@ -176,6 +180,12 @@ impl MerkleTree {
 
     pub fn num_leaves(&self) -> usize {
         self.layers[0].len()
+    }
+
+    /// Length of the bytes the tree holds.
+    #[cfg(feature = "pyo3")]
+    pub(crate) fn data_len(&self) -> usize {
+        self.data.len()
     }
 
     /// Generate a multi-leaf proof. Returns a complete `MerkleProof`.

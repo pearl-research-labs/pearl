@@ -1,6 +1,7 @@
 """Tests for cert-v4 protocol parameters, commitments, and device mapping."""
 
 import random
+import tracemalloc
 
 import pytest
 import torch
@@ -122,6 +123,26 @@ def test_matrix_commitment_is_keyed_and_records_its_geometry():
         commit_matrix(flat.reshape(2, 4), b"j" * 32, HashId.BLAKE3_CHUNK_1024).digest
         != first.digest
     )
+
+
+def test_a_plane_that_requires_grad_commits_to_the_same_root():
+    # numpy() refuses a requires-grad tensor; the uint8 view already drops the flag.
+    plane = torch.arange(4096, dtype=torch.bfloat16).reshape(2, 2048)
+    wanted = commit_matrix(plane, bytes(32), HashId.BLAKE3_CHUNK_1024).digest
+    plane.requires_grad_()
+    assert commit_matrix(plane, bytes(32), HashId.BLAKE3_CHUNK_1024).digest == wanted
+
+
+def test_a_commitment_does_not_copy_its_plane_through_python():
+    # Python copies while holding the GIL, which stalls a serving process.
+    plane = torch.zeros(4096, 1024, dtype=torch.int8)
+    tracemalloc.start()
+    try:
+        commit_matrix(plane, bytes(32), HashId.BLAKE3_CHUNK_1024)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < plane.nbytes // 16
 
 
 def test_planar_commitment_combines_the_plane_digests():

@@ -114,7 +114,7 @@ All configuration can be set via environment variables:
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `pearl_gateway_total_hash_count_total` | Counter | Difficulty-normalized mining work reported by miners (`m * n * k` per dense launch), in trillions of work units. Work rate per second: `rate(pearl_gateway_total_hash_count_total[5m]) * 1e12`. Approximate: a report whose reply is lost is resent after reconnecting, so it can overcount by one poll interval of work |
+| `pearl_gateway_total_hash_count_total` | Counter | Difficulty-normalized mining work reported by miners (`m * n * k` per dense launch), in trillions of work units. Work rate per second: `rate(pearl_gateway_total_hash_count_total[5m]) * 1e12`. Approximate: a report whose reply is lost is resent after reconnecting, so it can overcount by one report interval of work |
 | `pearl_gateway_connected_miners` | Gauge | Connected miner processes |
 | `pearl_gateway_blocks_submitted_total` | Counter | Blocks submitted to the node (shares sent to the pool in pool mode) |
 | `pearl_gateway_blocks_accepted_total` | Counter | Blocks (or shares) accepted |

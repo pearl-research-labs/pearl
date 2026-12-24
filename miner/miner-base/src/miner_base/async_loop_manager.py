@@ -18,8 +18,11 @@ from .gateway_client import DummyMiningClient, MiningClient
 from .settings import MinerSettings
 
 _LOGGER = get_logger(__name__)
-_MAX_STALE_JOB_POLLS = 3
-_POLL_INTERVAL_SECONDS = 1.0
+_POLL_INTERVAL_SECONDS = 0.1
+_RETRY_INTERVAL_SECONDS = 1.0
+_REPORT_INTERVAL_SECONDS = 1.0
+# A job is retired when a poll fails this long after the last successful one.
+_STALE_JOB_SECONDS = 3.0
 
 
 def _deadline_from_timeout(timeout: float | None) -> float | None:
@@ -70,7 +73,8 @@ class AsyncLoopManager:
         self._mining_job_lock = threading.RLock()
         self._submission_condition = threading.Condition(self._mining_job_lock)
         self._mining_job_changed_callbacks: list[Callable[[], None]] = []
-        self._consecutive_job_failures = 0
+        self._last_poll_ok_at = 0.0
+        self._last_poll_failed = False
 
         self._inner_hash_counter = 0
         # Part of _inner_hash_counter already reported to the gateway; the poll
@@ -159,7 +163,6 @@ class AsyncLoopManager:
             return True, None
 
     def _start(self, stop_event: threading.Event) -> None:
-        self._consecutive_job_failures = 0
         with self._submission_condition:
             self._pending_submissions = 0
             self._accepting_submissions = False
@@ -176,6 +179,7 @@ class AsyncLoopManager:
         if not continue_start:
             return
 
+        self._last_poll_ok_at = time.monotonic()
         self._publish_mining_job(initial_job)
         thread = threading.Thread(
             target=self._poll_loop, args=(stop_event,), name="gateway-poll", daemon=True
@@ -281,6 +285,31 @@ class AsyncLoopManager:
         with self._mining_job_lock:
             return self._mining_job
 
+    def pending_submission_count(self) -> int:
+        """Proof submissions queued or running, each holding its opening's buffers.
+
+        A finished one may hold them for a moment after it leaves the count.
+        """
+        with self._submission_condition:
+            return self._pending_submissions
+
+    def wait_until_drained(self, timeout: float | None = None) -> bool:
+        """True once no proof submission is pending. False when ``timeout`` expires first.
+
+        Admission stays open: first stop calling ``handle_submit_block``, and let calls already
+        in it return. A finished submission may hold its opening's buffers for a moment after
+        ``True``. With ``timeout=None``, a hung gateway RPC blocks this until
+        ``abort_pending_submissions()``, which also ends polling and admission.
+        """
+        deadline = _deadline_from_timeout(timeout)
+        with self._submission_condition:
+            while self._pending_submissions > 0:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return False
+                self._submission_condition.wait(timeout=remaining)
+            return True
+
     def wait_for_mining_job(self, timeout: float) -> MiningJob | None:
         """The current mining job, waiting up to ``timeout`` seconds for one to be published."""
         with self._submission_condition:
@@ -333,7 +362,7 @@ class AsyncLoopManager:
         Called from the poll thread, which owns ``self._client``; skipped while
         disconnected, and the amount is sent once the poll reconnects. At least
         once: if the gateway counts a report but its reply is lost, the amount
-        is sent again, so the gateway's total can overcount by one interval.
+        is sent again, so the gateway's total can overcount by one report interval.
         """
         with self._lifecycle_cond:
             client = self._client
@@ -347,7 +376,7 @@ class AsyncLoopManager:
         try:
             client.increment_inner_hash_counter(amount)
         except Exception:
-            # Not marked reported, so the next poll sends it again.
+            # Not marked reported, so the next report sends it again.
             _LOGGER.opt(exception=True).warning("Failed to report inner hashes")
             return
         with self._hash_counter_lock:
@@ -525,21 +554,24 @@ class AsyncLoopManager:
             if client is None:
                 return False
             new_job = client.get_mining_info()
-            self._consecutive_job_failures = 0
         except Exception:
             if client is not None:
                 self._discard_client(client)
             if stop_event.is_set():
                 return False
-            self._consecutive_job_failures += 1
+            self._last_poll_failed = True
             _LOGGER.exception("Failed to get mining info")
             if (
                 self.get_mining_job() is not None
-                and self._consecutive_job_failures >= _MAX_STALE_JOB_POLLS
+                and time.monotonic() - self._last_poll_ok_at >= _STALE_JOB_SECONDS
             ):
-                _LOGGER.warning("Retiring a stale mining job after repeated poll failures.")
+                _LOGGER.warning(
+                    f"Retiring a stale mining job: no successful poll for {_STALE_JOB_SECONDS:g}s."
+                )
                 self._publish_mining_job(None)
         else:
+            self._last_poll_failed = False
+            self._last_poll_ok_at = time.monotonic()
             self._publish_mining_job(new_job)
         return True
 
@@ -563,16 +595,21 @@ class AsyncLoopManager:
 
     def _poll_loop(self, stop_event: threading.Event) -> None:
         try:
+            next_report_at = time.monotonic()
             while not stop_event.is_set():
                 if self._job_pinned():
                     # A pinned job ignores every later poll result: only report hashes.
-                    while not stop_event.wait(_POLL_INTERVAL_SECONDS):
+                    while not stop_event.wait(_REPORT_INTERVAL_SECONDS):
                         self._report_credited_hashes()
                     return
                 if not self._poll_once(stop_event):
                     return
-                self._report_credited_hashes()
-                stop_event.wait(_POLL_INTERVAL_SECONDS)
+                if time.monotonic() >= next_report_at:
+                    next_report_at = time.monotonic() + _REPORT_INTERVAL_SECONDS
+                    self._report_credited_hashes()
+                stop_event.wait(
+                    _RETRY_INTERVAL_SECONDS if self._last_poll_failed else _POLL_INTERVAL_SECONDS
+                )
         except Exception:
             _LOGGER.exception("Async loop manager thread crashed")
             self._teardown_after_poll_crash()

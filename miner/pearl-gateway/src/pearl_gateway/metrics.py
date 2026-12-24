@@ -27,7 +27,7 @@ connected_miners = Gauge(
 # Exported as pearl_gateway_total_hash_count_total. Multiply its per-second
 # rate by 1e12 to get effective work units per second. Approximate: a report
 # whose reply is lost is sent again after the miner reconnects, so the counter
-# can overcount by up to one poll interval of work per lost reply.
+# can overcount by up to one report interval of work per lost reply.
 total_hash_count = Counter(
     "pearl_gateway_total_hash_count",
     "Difficulty-normalized mining work reported by miners, in trillions of work units",
