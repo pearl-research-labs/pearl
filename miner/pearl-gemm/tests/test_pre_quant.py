@@ -2,8 +2,8 @@
 
 Bit-exact gate: the ``(m, k)`` int8 codes and ``(m, k/8)`` BF16 scales equal
 ``PrequantMatrix.int_values`` / ``.scales`` (the vendored ``int8 blk8 bf16s``
-input dtype). Shape coverage follows q8 ``test_quantization`` spirit: a grid
-of legal (m, k) sizes, edge fill patterns, config invariance, and determinism.
+input dtype), over a grid of legal (m, k) sizes, edge fill patterns, config
+invariance, and determinism.
 The ``(sumsq, absmax)`` commit-stats partials are produced by
 ``tensor_hash_plus_stats`` and gated there; ``alpha``/``beta`` bit-exactness
 over random data is covered end-to-end in ``test_noisy_quant``.
@@ -16,7 +16,7 @@ from miner_base.prequant import PrequantMatrix
 from pearl_gemm import PreQuantConfig, pre_quant, pre_quant_output_shapes
 
 # k % 512 == 0 (stats/commit chunks). Include production-ish widths and
-# non-power-of-2 multiples of 512 (q8 quantization spirit).
+# non-power-of-2 multiples of 512.
 _SHAPES = [
     (1, 512),
     (4, 512),
@@ -69,7 +69,7 @@ def test_blobs_bit_exact(m, k):
     ["zeros", "ones", "max", "random"],
 )
 def test_edge_fill_patterns(fill):
-    """Edge tensors mirroring q8 / inner-hash edge coverage."""
+    """Constant and extreme-valued edge tensors."""
     m, k = 64, 1024
     if fill == "zeros":
         a = torch.zeros(m, k, dtype=torch.bfloat16, device="cuda")
@@ -84,6 +84,50 @@ def test_edge_fill_patterns(fill):
     pre_quant(a, codes, scales)
     torch.cuda.synchronize()
     _assert_blobs_match(codes, scales, a.cpu())
+
+
+def _finite_bf16_patterns():
+    patterns = torch.arange(1 << 16, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    return patterns[patterns.float().isfinite()]
+
+
+@pytest.mark.parametrize("lane", [0, 5, None], ids=["lane0", "lane5", "alone"])
+def test_every_finite_bf16_pattern_is_bit_exact(lane):
+    """Each finite BF16 bit pattern (denormals and +-0 included) in a scale group.
+
+    Placed beside random lanes it hits rounding of arbitrary products; alone
+    in an otherwise zero group it sets the scale itself, so ``x * rcp(scale)``
+    lands just above 127 whenever the BF16 scale rounded down (the clamp).
+    """
+    patterns = _finite_bf16_patterns()  # 65280 patterns = 1020 whole 512-element rows
+    torch.manual_seed(3)
+    if lane is None:
+        groups = torch.zeros(patterns.numel(), 8, dtype=torch.bfloat16)
+        groups[:, 3] = patterns
+    else:
+        groups = torch.randn(patterns.numel(), 8).to(torch.bfloat16)
+        groups[:, lane] = patterns
+    a = groups.reshape(-1, 512)
+    codes, scales = _blob_buffers(*a.shape)
+    pre_quant(a.cuda(), codes, scales)
+    torch.cuda.synchronize()
+    _assert_blobs_match(codes, scales, a)
+
+
+def test_exact_half_ties_round_to_even():
+    """Groups with amax 127 (scale 1.0) whose other lanes are exact n + 0.5 ties."""
+    ties = torch.arange(-127, 127, dtype=torch.float32) + 0.5  # -126.5 .. 126.5
+    ties = torch.cat([ties, -ties])
+    groups = torch.empty(ties.numel() // 7 + 1, 8)
+    groups[:, 0] = torch.where(torch.arange(groups.shape[0]) % 2 == 0, 127.0, -127.0)
+    groups[:, 1:] = torch.cat([ties, ties[: groups[:, 1:].numel() - ties.numel()]]).view(-1, 7)
+    rows = -groups.shape[0] % 64
+    a = torch.cat([groups, groups[:rows]]).to(torch.bfloat16).reshape(-1, 512)
+    codes, scales = _blob_buffers(*a.shape)
+    pre_quant(a.cuda(), codes, scales)
+    torch.cuda.synchronize()
+    assert torch.equal(scales.cpu(), torch.ones_like(scales.cpu()))
+    _assert_blobs_match(codes, scales, a)
 
 
 @pytest.mark.parametrize("threads_per_block", [128, 256, 512])
@@ -155,3 +199,11 @@ def test_rejects_malformed_buffers():
         pre_quant(a.to(torch.float32), codes, scales)
     with pytest.raises(ValueError, match="threads_per_block"):
         PreQuantConfig(threads_per_block=64)
+
+
+@pytest.mark.parametrize("m,k", [(0, 512), (4, 0)])
+def test_empty_input_is_a_no_op(m, k):
+    a = torch.empty(m, k, dtype=torch.bfloat16, device="cuda")
+    codes, scales = _blob_buffers(m, k)
+    pre_quant(a, codes, scales)
+    torch.cuda.synchronize()

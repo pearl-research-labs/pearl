@@ -9,9 +9,11 @@ device kernel is ``noisy_quant``'s, launched on mirrored operands.
 from ._host import (
     NoisyQuantBConfig,
     noisy_quant_b,
+    noisy_quant_b_workspace_shapes,
 )
 
 __all__ = [
     "NoisyQuantBConfig",
     "noisy_quant_b",
+    "noisy_quant_b_workspace_shapes",
 ]

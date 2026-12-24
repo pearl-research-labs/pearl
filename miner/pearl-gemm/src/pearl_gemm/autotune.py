@@ -15,8 +15,8 @@ wins, so signal publication does not affect timing.
 Run ``python -m pearl_gemm.autotune --shapes 4096x4096x4096,...`` on the
 target device to (re)generate its config. Winners merge into the existing
 file by ``(kernel, shape)``, so tuning a subset leaves the rest alone.
-``tensor_hash_plus_stats`` reads those records at launch when ``config`` is
-omitted (nearest legal ``(m, k)`` if the shape was not swept).
+``tensor_hash_plus_stats`` and ``activation_peel`` read those records at launch when
+``config`` is omitted (nearest legal ``(m, k)`` if the shape was not swept).
 """
 
 import argparse
@@ -43,8 +43,6 @@ from .tensor_hash_plus_stats._merkle_host import (
     SUPPORTED_THREAD_LOAD_SIZES,
     SUPPORTED_THREADS_PER_BLOCK,
     _effective_chunks_per_thread,
-    _validate_stats_compatible,
-    supported_chunk_sizes,
     tensor_hash_smem_fits,
 )
 from .tensor_hash_plus_stats._merkle_tree_roots_kernel import SUPPORTED_CHUNKS_PER_THREAD
@@ -60,19 +58,15 @@ STEPS_PER_GRAPH = 10
 
 PRE_QUANT_SPACE: list[dict] = [{"threads_per_block": threads} for threads in (128, 256, 512)]
 
-
-def _stats_chunk_sizes() -> tuple[int, ...]:
-    """The Merkle leaves the stats fusion can launch (sub-block leaves and
-    whole multiples of a stats block). Derived from the kernel gate, so a
-    lifted stats restriction widens the sweep without touching the space."""
-    legal = []
-    for chunk in supported_chunk_sizes():
-        try:
-            _validate_stats_compatible(chunk)
-        except ValueError:
-            continue
-        legal.append(chunk)
-    return tuple(legal)
+# splits=0 lets the host pick the split count per launch; explicit counts are
+# kept only where they divide k.
+ACTIVATION_PEEL_SPACE: list[dict] = [
+    {"block_m": block_m, "block_k": block_k, "splits": splits, "num_warps": num_warps}
+    for block_m in (16, 32, 64, 128)
+    for block_k in (128, 256, 512)
+    for splits in (0, 4, 8, 16, 32)
+    for num_warps in (4, 8)
+]
 
 
 def tensor_hash_launch_space() -> list[dict]:
@@ -157,77 +151,72 @@ def tensor_hash_plus_stats_space() -> list[dict]:
     ]
 
 
-# The config families that win on the standard shapes (see the standard-shape
-# records in autotune_configs/): rows=64 with the tcgen05 kernel on large shapes,
-# MERGED bk=256 on mid shapes, smaller row blocks (denser grids) on small-m.
-# Non-standard shapes sweep over these plus the incumbents.
-NOISY_QUANT_SPACE: list[dict] = [
-    {
-        "noise_rows": 64,
-        "noise_bk": 256,
-        "noise_stages": 2,
-        "noise_out_stages": 3,
-        "noise_load_mode": "merged",
-    },
-    {
-        "noise_rows": 64,
-        "noise_bk": 256,
-        "noise_stages": 3,
-        "noise_out_stages": 2,
-        "noise_load_mode": "merged",
-    },
-    {
-        "noise_rows": 64,
-        "noise_bk": 128,
-        "noise_stages": 2,
-        "noise_out_stages": 3,
-        "noise_load_mode": "merged",
-    },
-    {
-        "noise_rows": 32,
-        "noise_bk": 128,
-        "noise_stages": 3,
-        "noise_out_stages": 2,
-        "noise_load_mode": "ring",
-    },
-    {
-        "noise_rows": 32,
-        "noise_bk": 256,
-        "noise_stages": 3,
-        "noise_out_stages": 3,
-        "noise_load_mode": "merged",
-    },
-    {
-        "noise_rows": 32,
-        "noise_bk": 256,
-        "noise_stages": 4,
-        "noise_out_stages": 2,
-        "noise_load_mode": "merged",
-    },
-    {
-        "noise_rows": 16,
-        "noise_bk": 128,
-        "noise_stages": 2,
-        "noise_out_stages": 2,
-        "noise_load_mode": "merged",
-    },
-    {
-        "noise_rows": 16,
-        "noise_bk": 256,
-        "noise_stages": 3,
-        "noise_out_stages": 2,
-        "noise_load_mode": "ring",
-    },
-    {
-        "noise_rows": 16,
-        "noise_bk": 256,
-        "noise_stages": 4,
-        "noise_out_stages": 2,
-        "noise_load_mode": "merged",
-    },
-]
+# Per-architecture sweep space: (rows, bk, stages, out_stages, load_mode,
+# ksplit values[, factor_stages values]).
+_NOISY_QUANT_FAMILIES: dict[Arch, list[tuple]] = {
+    # The optional seventh entry sweeps the SM100 factor-ring depth
+    # (``noise_factor_stages``; absent: derived from the A ring by
+    # ``noisy_quant._host._sm100_launch_shape``). List explicit depths: 0
+    # derives one of them, so the tuner would time that kernel twice.
+    Arch.SM90: [
+        (64, 256, 2, 3, "merged", (1,)),
+        (64, 128, 2, 3, "merged", (1, 4)),
+        (32, 128, 3, 2, "ring", (1, 2, 4)),
+        (32, 256, 3, 3, "merged", (1, 4)),
+        (32, 256, 4, 2, "merged", (1,)),
+        (16, 128, 2, 2, "merged", (1, 8)),
+        (16, 256, 3, 2, "ring", (1, 4)),
+        (16, 256, 4, 2, "merged", (1,)),
+    ],
+    Arch.SM100: [
+        (64, 256, 2, 3, "merged", (1,)),
+        (64, 256, 3, 2, "merged", (1, 2)),
+        # Factor ring at the A ring's depth or one stage deeper.
+        (64, 256, 4, 2, "merged", (1, 2), (4, 5)),
+        (64, 128, 2, 3, "merged", (1, 4)),
+        (32, 128, 3, 2, "ring", (1, 2, 4)),
+        (32, 256, 3, 3, "merged", (1, 4)),
+        (32, 256, 4, 2, "merged", (1,)),
+        (16, 128, 2, 2, "merged", (1, 8)),
+        (16, 256, 3, 2, "ring", (1, 4)),
+        (16, 256, 4, 2, "merged", (1,)),
+    ],
+    Arch.SM120: [
+        (64, 128, 3, 2, "merged", (1,)),
+        (64, 128, 2, 3, "merged", (1, 4)),
+        (64, 256, 2, 2, "ring", (1,)),
+        (32, 128, 3, 2, "merged", (1, 2, 4)),
+        (32, 128, 3, 2, "ring", (1, 2, 4)),
+        (32, 256, 2, 2, "merged", (1, 4)),
+        (32, 256, 3, 2, "ring", (1,)),
+        (16, 128, 2, 2, "merged", (1, 8)),
+        (16, 256, 3, 2, "ring", (1, 4)),
+        (16, 256, 3, 2, "merged", (1,)),
+    ],
+}
 
-# Historical 128-wide shortlist kept as the @slow bit-identical gate. The
+
+def noisy_quant_space(arch: Arch | None = None) -> list[dict]:
+    """The ``noisy_quant`` sweep space of ``arch`` (the current device's when omitted)."""
+    return [
+        {
+            "noise_rows": rows,
+            "noise_bk": bk,
+            "noise_stages": stages,
+            "noise_ksplit": ksplit,
+            "noise_out_stages": out_stages,
+            "noise_load_mode": mode,
+            "noise_factor_stages": factor_stages,
+        }
+        for rows, bk, stages, out_stages, mode, ksplits, *factor_ring in _NOISY_QUANT_FAMILIES[
+            arch_of() if arch is None else arch
+        ]
+        for ksplit in ksplits
+        for factor_stages in (factor_ring[0] if factor_ring else (0,))
+    ]
+
+
+# A 128-wide shortlist kept as the @slow bit-identical gate. The
 # tuner walks ``mixed_gemm_space`` at the shape's committed lottery instead.
 MIXED_GEMM_SPACE: list[dict] = [
     {"tile_m": 256, "tile_n": 128, "cluster_m": 2, "cluster_n": 1},
@@ -238,7 +227,7 @@ MIXED_GEMM_SPACE: list[dict] = [
     {"tile_m": 128, "tile_n": 128, "cluster_m": 1, "cluster_n": 1},
 ]
 
-# Must stay in sync with ``vllm_miner.mining_config.select_tile``:
+# Must stay in sync with ``vllm_miner.mining.lottery.select_tile``:
 # 4x64 wherever it fits, 16x32 next, 4x128 fallback. ltile_cols is a job-key
 # commitment, not a free knob; the sweep injects it so n=576 / n=2752 are
 # launchable.
@@ -419,6 +408,41 @@ def tune_pre_quant(m: int, k: int) -> list[dict]:
     return _sweep(PRE_QUANT_SPACE, {"m": m, "k": k}, build_launch)
 
 
+def tune_activation_peel(m: int, k: int) -> list[dict]:
+    """``m`` is the padded bucket (the record key the runtime looks up). Half
+    the slots launch it fully live and half with one live row: a decode
+    launch is mostly padding, which skips A loads but still streams F2."""
+    import triton
+
+    from .activation_peel import (
+        ActivationPeelConfig,
+        activation_peel,
+        activation_peel_config_is_legal,
+        activation_peel_counters_shape,
+    )
+
+    fp8 = torch.float8_e4m3fn
+    slots = [_rand_bf16(m, k).to(fp8) for _ in range(NUM_SLOTS)]
+    live = [m if i % 2 else 1 for i in range(NUM_SLOTS)]
+    x_scales = [torch.ones(rows, 1, dtype=torch.float32, device="cuda") for rows in live]
+    f2 = _rand_bf16(R, k).to(fp8)
+
+    def build_launch(cfg):
+        if not activation_peel_config_is_legal(cfg, k):
+            raise ValueError(f"illegal for k={k}")
+        config = ActivationPeelConfig(**cfg)
+        peel = torch.empty(m, 2 * R, dtype=torch.bfloat16, device="cuda")
+        alpha = torch.empty(m, dtype=torch.bfloat16, device="cuda")
+        counters = torch.zeros(activation_peel_counters_shape(m), dtype=torch.int32, device="cuda")
+        return lambda i: activation_peel(
+            slots[i], f2, x_scales[i], peel, alpha, counters, live[i], config=config
+        )
+
+    # OutOfResources: a tile that exceeds this device's shared memory.
+    catch = (ValueError, triton.runtime.errors.OutOfResources)
+    return _sweep(ACTIVATION_PEEL_SPACE, {"m": m, "k": k}, build_launch, catch=catch)
+
+
 def tune_tensor_hash_plus_stats(m: int, k: int) -> list[dict]:
     from .pre_quant import pre_quant_output_shapes
     from .tensor_hash_plus_stats import (
@@ -490,8 +514,43 @@ def tune_tensor_hash_plus_stats(m: int, k: int) -> list[dict]:
     )
 
 
+def _noisy_quant_sweep_space(m: int, k: int) -> list[dict]:
+    """The current device's ``noisy_quant_space`` after host resolution, deduped.
+
+    ``resolve_noisy_quant_config`` can change ``noise_ksplit`` so ``bk * ksplit``
+    divides ``k`` or so the CTA fits shared memory. Persisting the requested
+    entry would attach that runtime to a topology the shape never launched.
+    """
+    from .noisy_quant import (
+        NoisyQuantConfig,
+        noisy_quant_config_kwargs,
+        resolve_noisy_quant_config,
+    )
+
+    seen: set[tuple] = set()
+    space: list[dict] = []
+    for cfg in noisy_quant_space():
+        try:
+            resolved = noisy_quant_config_kwargs(
+                resolve_noisy_quant_config(m, k, NoisyQuantConfig(**cfg))
+            )
+        except (TypeError, ValueError):
+            continue
+        key = tuple(sorted(resolved.items()))
+        if key in seen:
+            continue
+        seen.add(key)
+        space.append(resolved)
+    return space
+
+
 def tune_noisy_quant(m: int, k: int) -> list[dict]:
-    from .noisy_quant import NoisyQuantConfig, noisy_quant, pack_noise_factor
+    from .noisy_quant import (
+        NoisyQuantConfig,
+        noisy_quant,
+        noisy_quant_workspace_shapes,
+        pack_noise_factor,
+    )
     from .pre_quant import pre_quant, pre_quant_output_shapes
 
     # Noising timing is data-independent, but the blob slots come from
@@ -507,7 +566,7 @@ def tune_noisy_quant(m: int, k: int) -> list[dict]:
     # plausible commit partials (values do not affect kernel timing)
     stats = torch.rand(2 * (m * k // 512), device="cuda") * 512 + 1
     # Noise-line-like values (+-[0.5, ~200]): pack_noise_factor asserts the
-    # noise-line value grid, which plain randn codes do not satisfy.
+    # noise lines' value grid, which plain randn codes do not satisfy.
     f1 = (
         (torch.rand(R, k, device="cuda") * 200 + 0.5)
         * (torch.randint(0, 2, (R, k), device="cuda") * 2 - 1)
@@ -517,11 +576,14 @@ def tune_noisy_quant(m: int, k: int) -> list[dict]:
 
     def build_launch(cfg):
         config = NoisyQuantConfig(**cfg)
+        partial_shape, counter_shape = noisy_quant_workspace_shapes(m, k, config)
         alpha = torch.zeros(m, dtype=torch.bfloat16, device="cuda")
         beta = torch.zeros_like(alpha)
         e1 = torch.zeros(m, R, dtype=torch.float8_e4m3fn, device="cuda")
         a_prime = torch.zeros(m, k, dtype=torch.float8_e4m3fn, device="cuda")
         a_peel = torch.zeros(m, 2 * R, dtype=torch.bfloat16, device="cuda")
+        partials = torch.zeros(partial_shape, dtype=torch.float32, device="cuda")
+        counters = torch.zeros(counter_shape, dtype=torch.int32, device="cuda")
         return lambda i: noisy_quant(
             *slots[i],
             cA,
@@ -533,11 +595,13 @@ def tune_noisy_quant(m: int, k: int) -> list[dict]:
             e1,
             a_prime,
             a_peel,
+            partials,
+            counters,
             config=config,
         )
 
     return _sweep(
-        NOISY_QUANT_SPACE,
+        _noisy_quant_sweep_space(m, k),
         {"m": m, "k": k},
         build_launch,
         catch=(AssertionError, ValueError),
@@ -601,6 +665,7 @@ def tune_mixed_gemm(m: int, n: int, k: int) -> list[dict]:
 
 TUNERS = {
     "pre_quant": tune_pre_quant,
+    "activation_peel": tune_activation_peel,
     "tensor_hash_plus_stats": tune_tensor_hash_plus_stats,
     "noisy_quant": tune_noisy_quant,
     "mixed_gemm": tune_mixed_gemm,
@@ -643,27 +708,8 @@ def _shape_key(shape: dict) -> tuple:
     return tuple(sorted(shape.items()))
 
 
-# Constructor fields the kernel no longer accepts. Dropped at read/merge so a
-# historical JSON still resolves; the rest of the record is kept as-is.
-_RETIRED_RECORD_FIELDS = {
-    "noisy_quant": frozenset({"noise_ksplit"}),
-}
-
-
-def _without_retired_fields(kernel: str, record: dict) -> dict:
-    retired = _RETIRED_RECORD_FIELDS.get(kernel)
-    if not retired or not any(key in record for key in retired):
-        return record
-    return {key: value for key, value in record.items() if key not in retired}
-
-
-def _record_kwargs(kernel: str, record: dict) -> dict:
-    retired = _RETIRED_RECORD_FIELDS.get(kernel, ())
-    return {
-        key: value
-        for key, value in record.items()
-        if key not in ("shape", "runtime") and key not in retired
-    }
+def _record_kwargs(record: dict) -> dict:
+    return {key: value for key, value in record.items() if key not in ("shape", "runtime")}
 
 
 def merge_records(saved: dict, swept: dict) -> dict:
@@ -692,14 +738,11 @@ def merge_records(saved: dict, swept: dict) -> dict:
         return kept
 
     saved = saved if isinstance(saved, dict) else {}
-    merged = {
-        kernel: [_without_retired_fields(kernel, record) for record in mergeable(records)]
-        for kernel, records in saved.items()
-    }
+    merged = {kernel: mergeable(records) for kernel, records in saved.items()}
     for kernel, records in swept.items():
         by_shape = {_shape_key(record["shape"]): record for record in merged.get(kernel, [])}
         by_shape.update({_shape_key(record["shape"]): record for record in records})
-        merged[kernel] = [_without_retired_fields(kernel, record) for record in by_shape.values()]
+        merged[kernel] = list(by_shape.values())
     return merged
 
 
@@ -720,8 +763,8 @@ def autotune(
 
     ``mixed_gemm`` injects the committed lottery for ``(n, k)`` and walks
     ``mixed_gemm_sweep_space`` at that width (the committed lattice plus the
-    routed 64-row decode tile when it applies), so GLM n=576 / n=2752 are
-    in-space.
+    routed 64-row decode tile when it applies), so narrow widths such as
+    n=576 / n=2752 are in-space.
 
     A shape that did produce a winner is replaced by it even if the saved
     runtime was lower. A winner can also be faster at the shape it swept while
@@ -772,6 +815,9 @@ def autotune(
     # In-process readers cache resolved configs; a retune must not leave them
     # serving the pre-sweep records.
     _host._device_config.cache_clear()
+    from .activation_peel import _host as activation_peel_host
+
+    activation_peel_host._device_config.cache_clear()
     print(f"[autotune] wrote {out_path}: {updated} record(s) from this sweep, {total} in the file")
     return merged
 
@@ -812,9 +858,6 @@ def get_tuned(
     records = config.get(kernel) if isinstance(config, dict) else None
     records = records if isinstance(records, list) else []
 
-    def kwargs(record: dict) -> dict:
-        return _record_kwargs(kernel, record)
-
     def rankable(record) -> bool:
         if not isinstance(record, dict) or not isinstance(record.get("shape"), dict):
             return False
@@ -827,7 +870,7 @@ def get_tuned(
     candidates = [
         record
         for record in records
-        if rankable(record) and (legal is None or legal(kwargs(record)))
+        if rankable(record) and (legal is None or legal(_record_kwargs(record)))
     ]
     if exact:
         candidates = [
@@ -846,14 +889,12 @@ def get_tuned(
             for dimension, value in shape.items()
         )
 
-    return kwargs(min(candidates, key=dist))
+    return _record_kwargs(min(candidates, key=dist))
 
 
 # Per family: the largest m routed to the 64-row kernel tile, and that tile's
-# narrowest tile_n (SM90: the narrowest ``SM90_TILE_NS``). On H100 the 64x128
-# cooperative tile matched or beat every larger tile up to m = 128. Callers
-# that have an exact autotune record should prefer that record (see
-# pipeline._configs).
+# narrowest tile_n (SM90: the narrowest ``SM90_TILE_NS``). Callers that have
+# an exact autotune record should prefer that record.
 SMALL_M_LIMIT: dict[Arch, int] = {Arch.SM90: 128, Arch.SM100: 256, Arch.SM120: 256}
 _SMALL_M_MIN_TILE_N: dict[Arch, int] = {Arch.SM90: 128, Arch.SM100: 64, Arch.SM120: 64}
 _SMALL_TILE_M = 64

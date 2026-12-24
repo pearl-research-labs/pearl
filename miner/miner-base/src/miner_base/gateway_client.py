@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import os
 import selectors
 import socket
 import threading
+import time
 from contextlib import AbstractContextManager, suppress
 from types import TracebackType
 from typing import Any, TextIO
 
 from miner_utils import get_logger
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
-from pearl_gateway.comm.dataclasses import MiningJob
+from pearl_gateway.comm.dataclasses import STATE_WINDOW_DEPTH, MiningJob
 from pearl_gateway.config import MinerRpcConfig
 from pearl_mining import BlockHeader, IncompleteBlockHeader, PlainProofV4
 
@@ -23,28 +25,51 @@ from .protocol import bits_to_target
 _LOGGER = get_logger(__name__)
 _CONNECT_POLL_INTERVAL_SECONDS = 0.05
 
-# Valid 76-byte header + linked parent for MINER_NO_GATEWAY offline runs;
-# hard difficulty so benchmarks do not constantly hit the lottery.
-_DUMMY_NBITS = 0x1D00FFFF
-_DUMMY_PARENT = BlockHeader(
-    IncompleteBlockHeader(
+# Valid 76-byte header + linked parent for MINER_NO_GATEWAY offline runs. Target 1, so
+# offline mining never wins: an offline run cannot submit, and each win would still open
+# a proof on the host and slow serving (a tile's lottery threshold is the target times
+# its rows, columns and k, so even 0x1D00FFFF let GLM-5.3 win tens of times a second).
+_DUMMY_NBITS = 0x03000001
+
+
+@functools.cache
+def _dummy_block(height: int) -> BlockHeader:
+    """Block ``height`` of the offline chain; each extends the one before it."""
+    prev = b"\xde\xad\xba\xbe" * 8 if height == 0 else _dummy_block(height - 1).block_hash()
+    return BlockHeader(
+        IncompleteBlockHeader(
+            version=1,
+            prev_block=prev,
+            merkle_root=b"\x00" * 32,
+            timestamp=height,
+            nbits=_DUMMY_NBITS,
+        ),
+        bytes(32),
+    )
+
+
+def _dummy_job(epoch: int) -> MiningJob:
+    """The offline job for ``epoch``: it builds on block ``epoch`` of one growing chain and,
+    as on a live chain, carries its recent ancestors, so a B keyed to one of them stays
+    valid for a few job changes and the next B can be prepared ahead."""
+    parent = _dummy_block(epoch)
+    header = IncompleteBlockHeader(
         version=1,
-        prev_block=b"\xde\xad\xba\xbe" * 8,
+        prev_block=bytes(parent.block_hash()),
         merkle_root=b"\x00" * 32,
-        timestamp=0,
+        timestamp=epoch,
         nbits=_DUMMY_NBITS,
-    ),
-    bytes(32),
-)
-_DUMMY_HEADER_BYTES = bytes(
-    IncompleteBlockHeader(
-        version=1,
-        prev_block=bytes(_DUMMY_PARENT.block_hash()),
-        merkle_root=b"\x00" * 32,
-        timestamp=0,
-        nbits=_DUMMY_NBITS,
-    ).to_bytes()
-)
+    )
+    ancestors = [
+        bytes(_dummy_block(h).to_bytes())
+        for h in range(epoch, max(epoch - STATE_WINDOW_DEPTH, -1), -1)
+    ]
+    return MiningJob(
+        bytes(header.to_bytes()),
+        bits_to_target(_DUMMY_NBITS),
+        CertificateVersion.PLAIN_FP8,
+        ancestors,
+    )
 
 
 class JSONRPCClient:
@@ -182,18 +207,19 @@ class MiningClient(AbstractContextManager):
 
 
 class DummyMiningClient(MiningClient):
-    """Offline client for ``MINER_NO_GATEWAY=true`` runs."""
+    """Offline client for ``MINER_NO_GATEWAY=true`` runs.
 
-    def __init__(self) -> None:
-        pass
+    With ``rotate_s`` > 0 the job moves to a new parent block every ``rotate_s`` seconds,
+    as a gateway's would when the chain advances; otherwise the job never changes.
+    """
+
+    def __init__(self, rotate_s: float = 0.0) -> None:
+        self._rotate_s = rotate_s
+        self._start = time.monotonic()
 
     def get_mining_info(self) -> MiningJob:
-        return MiningJob(
-            _DUMMY_HEADER_BYTES,
-            bits_to_target(_DUMMY_NBITS),
-            CertificateVersion.PLAIN_FP8,
-            [bytes(_DUMMY_PARENT.to_bytes())],
-        )
+        epoch = int((time.monotonic() - self._start) // self._rotate_s) if self._rotate_s > 0 else 0
+        return _dummy_job(epoch)
 
     def submit_plain_proof(self, plain_proof: PlainProofV4, mining_job: MiningJob) -> None:
         raise RuntimeError("DummyMiningClient does not submit proofs")

@@ -21,8 +21,9 @@ from pearl_gemm import (
     validate_noisy_quant_config,
 )
 from pearl_gemm._utils._arch import Arch, arch_of
-from pearl_gemm.autotune import NOISY_QUANT_SPACE
+from pearl_gemm.autotune import noisy_quant_space
 from pearl_gemm.protocol_constants import R
+from tests.helpers.preprocess import a_workspaces as _workspaces
 
 _ARCH = arch_of()
 _DEFAULT = default_noisy_quant_config(_ARCH)
@@ -39,10 +40,11 @@ _BK_MODE_MATRIX = {
     + [{"noise_bk": 256, "noise_stages": 2, "noise_load_mode": mode} for mode in NoiseLoadMode],
 }[_ARCH]
 # The rows=64 path matrix: SM120's shared memory holds rows=64 at bk=128, and
-# at bk=256 only behind the half-tile ring.
+# at bk=256 only behind the half-tile ring; SM100's rows=64 (direct) orientation
+# runs the merged load mode only.
 _ROWS64_MATRIX = {
     Arch.SM90: [(bk, mode) for bk in (128, 256) for mode in NoiseLoadMode],
-    Arch.SM100: [(bk, mode) for bk in (128, 256) for mode in NoiseLoadMode],
+    Arch.SM100: [(bk, NoiseLoadMode.MERGED) for bk in (128, 256)],
     Arch.SM120: [(128, mode) for mode in NoiseLoadMode] + [(256, NoiseLoadMode.RING)],
 }[_ARCH]
 
@@ -66,7 +68,7 @@ _SPACE_PARAMS = [
         if _fits(fields)
         else pytest.mark.skip(reason=f"exceeds {_ARCH.name}'s shared-memory budget"),
     )
-    for fields in NOISY_QUANT_SPACE
+    for fields in noisy_quant_space(_ARCH)
 ]
 
 
@@ -134,6 +136,7 @@ def _run(inputs, config):
         outputs["e1"],
         outputs["a_prime"],
         outputs["a_peel"],
+        *_workspaces(m, k, config),
         config=config,
     )
     torch.cuda.synchronize()
@@ -193,7 +196,10 @@ def test_autotune_space_matches_default(inputs, config_fields):
 @pytest.mark.parametrize("rows", [16, 32, 64])
 def test_row_block_sizes_match(inputs, rows):
     reference = _run(inputs, _DEFAULT)
-    got = _run(inputs, replace(_DEFAULT, noise_rows=rows))
+    config = replace(_DEFAULT, noise_rows=rows)
+    if rows == 64 and _ARCH is Arch.SM100:
+        config = replace(config, noise_load_mode=NoiseLoadMode.MERGED)
+    got = _run(inputs, config)
     _assert_same(got, reference)
 
 
@@ -203,8 +209,7 @@ _CONSISTENCY_ITERS = 10_000
 @pytest.mark.slow
 @pytest.mark.parametrize("config_fields", _SPACE_PARAMS)
 def test_consistency_across_tuning_space(inputs, config_fields):
-    """Relaunches under every tuned config are bit-identical (q8 noise-A
-    consistency). Unlike cross-config parity, this holds for every output
+    """Relaunches under every tuned config are bit-identical. Unlike cross-config parity, this holds for every output
     including the deviable ``A' @ F2.T`` columns."""
     config = NoisyQuantConfig(**config_fields)
     first = _run(inputs, config)

@@ -33,6 +33,6 @@ dependencies = [
   "pearl-gateway",
   "py-pearl-mining",
   "pydantic-settings>=2.8.1",
-  "torch>=2.13,<2.14"
+  "torch>=2.14,<2.15"
 ]
 

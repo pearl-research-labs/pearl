@@ -1,131 +1,150 @@
-"""Block-scale INT8 quantization of the BF16 activation (BF16 -> codes, scales).
+"""Block-scale INT8 quantization of BF16 activations into the committed blobs:
+``(m, k)`` int8 codes and ``(m, k/8)`` BF16 scales, one thread per 16-element
+unit (two scale groups) over a flat, coalesced 1D grid. Bit-exact against
+``PrequantMatrix.encode`` for finite, non-denormal inputs:
 
-One warp quantizes one 512-element pack block: each lane owns 16
-consecutive BF16 elements (two 8-element scale groups), so the packed BF16
-words a lane loads are exactly the groups it scales. The only job here is
-producing the two committed blobs; the ``(sumsq, absmax)`` commit-stats
-partials over the dequantized values are fused into the byte hasher
-(``tensor_hash_plus_stats``), which re-derives them from the codes and
-scales.
-
-Output layout (``int8 blk8 bf16s``): two separate tensors, ``(m, k)`` int8
-codes and ``(m, k/8)`` BF16 scales, each committed with its own keyed
-Merkle tree. Both blob strides are powers of two, so a 512-element block
-is 512 code bytes (exactly half a 1024-byte BLAKE3 chunk) plus 128 scale
-bytes. Rows are whole blocks (``k % 512 == 0``); the global block index is
-the row-major 512-element chunk index.
-
-Quantization contract (bit-exact against ``PrequantMatrix.encode``
-for finite, non-denormal inputs):
-
-    amax  = max(amax(|group|), 2^-100)       # all-zero blocks get a tiny floor
-    scale = bf16_rtne(amax / 127)            # fp32 IEEE division, never zero
-    code  = clamp(rne(x * rcp(scale)), -127, 127)  # fp32 rcp then mul
-
-Matches the reference's ``blocks * reciprocal(scales)`` (not ``blocks /
-scales``): the two differ by 1 ULP for some inputs. The amax floor keeps the
-reciprocal well-defined for all-zero groups, whose codes still quantize to 0.
+    amax  = max(amax(|group|), 2^-100)             # all-zero groups get a floor
+    scale = bf16_rtne(amax / 127)                  # never zero, fp32-normal
+    code  = clamp(rne(x * rcp(scale)), -127, 127)  # x * reciprocal, not x / scale
 """
 
 import cuda.bindings.driver as cuda_drv
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Int32, Int64, Uint32
 
-from .._utils._stats_ops import (
-    abs_max_bf16x2,
-    bf16x2_hi_f32,
-    bf16x2_lo_f32,
-    hmax_bf16x2_f32,
-)
-from ..noisy_quant._quantization_ops import _f32x2_to_bf16x2
+from .._utils._ptx import GROUP_AMAX as _GROUP_AMAX
+from .._utils._ptx import asm_f32, asm_u32
 from ..protocol_constants import BLOCK_SCALE_GROUP
 
 CHUNK_ELEMS = 512  # elements per packed block (and per (sumsq, absmax) pair)
-_GROUPS_PER_THREAD = 2  # 16 elements per lane -> one pack block per warp
-_CODE_MAX = 127.0  # symmetric int8 ceiling; -128 is never produced
-_AMAX_FLOOR = 2.0**-100  # reference clamp_min: all-zero blocks get a tiny scale
-_WARP = 32
+UNIT_ELEMS = 2 * BLOCK_SCALE_GROUP  # elements per thread
+_IN_WORDS = UNIT_ELEMS // 2  # bf16x2 words in per unit
+_GROUP_WORDS = BLOCK_SCALE_GROUP // 2  # bf16x2 words per scale group
+_CODE_WORDS = UNIT_ELEMS // 4  # int8x4 code words out per unit
+
+# Two group amax -> packed bf16x2 scales (group 0 in the low half).
+# 0f3C010204 = rn(1/127): a reachable amax / 127 lies >= ~2^-22 (relative)
+# from any BF16 midpoint and the multiply errs < 2^-23, so the BF16 RTNE cast
+# equals div.rn's.
+_SCALE_PAIR = (
+    "{\n\t"
+    ".reg .f32 s0, s1;\n\t"
+    "mul.rn.f32 s0, $1, 0f3C010204;\n\t"
+    "mul.rn.f32 s1, $2, 0f3C010204;\n\t"
+    "cvt.rn.bf16x2.f32 $0, s1, s0;\n\t"
+    "}"
+)
+
+# One bf16 scale lane of a packed pair -> its fp32 reciprocal, rcp.rn-exact:
+# an 8-bit-significand, fp32-normal scale's reciprocal sits >= ~2^-8 ulp from
+# any fp32 midpoint, beyond one Newton step's ~2^-45 error.
+_RCP_BODY = (
+    ".reg .f32 s, r, e;\n\t"
+    "mov.b32 s, t;\n\t"
+    "rcp.approx.ftz.f32 r, s;\n\t"
+    "neg.f32 e, s;\n\t"
+    "fma.rn.f32 e, e, r, 0f3F800000;\n\t"
+    "fma.rn.f32 $0, r, e, r;\n\t"
+    "}"
+)
+_RCP_LO = "{\n\t.reg .b32 t;\n\tshl.b32 t, $1, 16;\n\t" + _RCP_BODY
+_RCP_HI = "{\n\t.reg .b32 t;\n\tand.b32 t, $1, 0xFFFF0000;\n\t" + _RCP_BODY
+
+# Two bf16x2 words ($1, $2 = elements 0-1, 2-3) and their group's reciprocal
+# ($3) -> one int8x4 code word. ``mul.rn`` keeps the product from contracting
+# into the add (the reference rounds twice); adding 0x4B400000 = 1.5 * 2^23
+# rounds |p| < 127.5 to the nearest even integer, whose low byte is its int8.
+_WIDEN_PAIR = (
+    "shl.b32 a0, $1, 16;\n\t"
+    "and.b32 a1, $1, 0xFFFF0000;\n\t"
+    "shl.b32 b0, $2, 16;\n\t"
+    "and.b32 b1, $2, 0xFFFF0000;\n\t"
+)
+_GATHER_BYTES = (
+    "prmt.b32 a0, a0, a1, 0x0040;\n\t"
+    "prmt.b32 b0, b0, b1, 0x0040;\n\t"
+    "prmt.b32 $0, a0, b0, 0x5410;\n\t"
+    "}"
+)
+_CODE_WORD_F32X2 = (
+    "{\n\t"
+    ".reg .b32 a0, a1, b0, b1;\n\t"
+    ".reg .b64 xa, xb, ii, mm;\n\t" + _WIDEN_PAIR + "mov.b64 xa, {a0, a1};\n\t"
+    "mov.b64 xb, {b0, b1};\n\t"
+    "mov.b64 ii, {$3, $3};\n\t"
+    "mov.b64 mm, 0x4B4000004B400000;\n\t"
+    "mul.rn.f32x2 xa, xa, ii;\n\t"
+    "mul.rn.f32x2 xb, xb, ii;\n\t"
+    "add.rn.f32x2 xa, xa, mm;\n\t"
+    "add.rn.f32x2 xb, xb, mm;\n\t"
+    "mov.b64 {a0, a1}, xa;\n\t"
+    "mov.b64 {b0, b1}, xb;\n\t" + _GATHER_BYTES
+)
+_CODE_WORD_SCALAR = (
+    "{\n\t"
+    ".reg .b32 a0, a1, b0, b1;\n\t"
+    + _WIDEN_PAIR
+    + "".join(
+        f"mul.rn.f32 {r}, {r}, $3;\n\tadd.rn.f32 {r}, {r}, 0f4B400000;\n\t"
+        for r in ("a0", "a1", "b0", "b1")
+    )
+    + _GATHER_BYTES
+)
 
 
 @cute.kernel
 def _pre_quant_kernel(
-    mA: cute.Tensor,  # (m, k) BF16 activation
-    mCodeWords: cute.Tensor,  # codes blob as u32 words (m * k / 4)
-    mScaleWords: cute.Tensor,  # scales blob as u32 words (m * k / 16)
+    mA: cute.Tensor,  # BF16 activation as flat u32 words (m * k / 2)
+    mCodes: cute.Tensor,  # codes blob as flat u32 words (m * k / 4)
+    mScales: cute.Tensor,  # scales blob as flat u32 words (m * k / 16)
+    num_units: Int64,  # m * k / 16
     threads_per_block: cutlass.Constexpr[int],
+    paired_f32: cutlass.Constexpr[bool],  # f32x2 code chain (sm_100+)
 ):
-    m, k = mA.shape
-    num_chunks: cutlass.Constexpr = m * k // CHUNK_ELEMS
-    warps_per_block: cutlass.Constexpr = threads_per_block // _WARP
-
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
-    lane = tidx % _WARP
-    chunk = bidx * warps_per_block + tidx // _WARP
+    # Unit offsets can exceed 2^31 words for large activations; keep them
+    # 64-bit.
+    unit = Int64(bidx) * threads_per_block + Int64(tidx)
+    # Out-of-range threads of the last CTA re-read the final unit and skip
+    # the stores: guarding the loads instead serializes the bounds check (a
+    # constant-bank load) ahead of the pointer loads and LDGs.
+    rIn = cute.make_rmem_tensor(_IN_WORDS, Uint32)
+    cute.autovec_copy(cute.local_tile(mA, (_IN_WORDS,), (cutlass.min(unit, num_units - 1),)), rIn)
 
-    # Warp-uniform guard (one chunk per warp).
-    if chunk < num_chunks:
-        # 16 consecutive BF16 elements = 8 packed words per lane.
-        a_words = cute.make_tensor(
-            cute.recast_ptr(mA.iterator, dtype=Uint32),
-            cute.make_layout(m * k // 2),
+    amax = [
+        asm_f32(_GROUP_AMAX, "=f,r,r,r,r", *(rIn[_GROUP_WORDS * g + w] for w in range(4)))
+        for g in range(2)
+    ]
+    scale_pair = asm_u32(_SCALE_PAIR, "=r,f,f", amax[0], amax[1])
+    inv = [asm_f32(_RCP_LO, "=f,r", scale_pair), asm_f32(_RCP_HI, "=f,r", scale_pair)]
+
+    code_word = _CODE_WORD_F32X2 if cutlass.const_expr(paired_f32) else _CODE_WORD_SCALAR
+    rCodes = cute.make_rmem_tensor(_CODE_WORDS, Uint32)
+    for c in cutlass.range_constexpr(_CODE_WORDS):
+        rCodes[c] = asm_u32(
+            code_word, "=r,r,r,f", rIn[2 * c], rIn[2 * c + 1], inv[c * 2 // _CODE_WORDS]
         )
-        rIn = cute.make_rmem_tensor(2 * 4 * _GROUPS_PER_THREAD, Uint32)
-        cute.autovec_copy(cute.local_tile(a_words, (8,), (chunk * _WARP + lane,)), rIn)
 
-        rCodes = cute.make_rmem_tensor(2 * _GROUPS_PER_THREAD, Uint32)
-        scales = [Float32(0.0)] * _GROUPS_PER_THREAD
-        for g in cutlass.range_constexpr(_GROUPS_PER_THREAD):
-            # amax over the group's 8 |bf16| lanes, widened exactly to fp32.
-            absw = abs_max_bf16x2(Uint32(0), rIn[4 * g])
-            for w in cutlass.range_constexpr(1, 4):
-                absw = abs_max_bf16x2(absw, rIn[4 * g + w])
-            # Reference chain (PrequantMatrix.encode): amax floored at 2^-100
-            # (all-zero blocks store a tiny positive scale and their codes
-            # quantize to 0), fp32 divide, BF16 RTNE, widen back exactly.
-            amax = cute.arch.fmax(hmax_bf16x2_f32(absw), Float32(_AMAX_FLOOR))
-            s = (amax / Float32(_CODE_MAX)).to(cutlass.BFloat16).to(Float32)
-            scales[g] = s
-            # Match the reference's reciprocal-multiply (blocks * rcp(scales));
-            # true division differs by 1 ULP for some inputs.
-            inv = Float32(1.0) / s
-            for cw in cutlass.range_constexpr(2):  # one packed code word per 2 input words
-                packed = Uint32(0)
-                for j in cutlass.range_constexpr(2):
-                    word = rIn[4 * g + 2 * cw + j]
-                    lo = cute.math.roundeven(bf16x2_lo_f32(word) * inv)
-                    hi = cute.math.roundeven(bf16x2_hi_f32(word) * inv)
-                    lo = cute.math.clamp(lo, Float32(-_CODE_MAX), Float32(_CODE_MAX))
-                    hi = cute.math.clamp(hi, Float32(-_CODE_MAX), Float32(_CODE_MAX))
-                    pair = (Uint32(lo.to(Int32)) & 0xFF) | ((Uint32(hi.to(Int32)) & 0xFF) << 8)
-                    packed = packed | (pair << (16 * j))
-                rCodes[2 * g + cw] = packed
-
-        # A block is 512 code bytes (128 u32 words, 4 per lane) and 128 scale
-        # bytes (32 u32 words, 1 per lane), so both blobs index off the same
-        # slot. Offsets can exceed 2^31 for large activations; keep them
-        # 64-bit.
-        slot = Int64(chunk) * _WARP + lane
-        cute.autovec_copy(rCodes, cute.local_tile(mCodeWords, (4,), (slot,)))
-        # Two BF16 scales -> one u32 word (exact: values are bf16-valued).
-        mScaleWords[slot] = _f32x2_to_bf16x2(scales[1], scales[0])
+    if unit < num_units:
+        cute.autovec_copy(rCodes, cute.local_tile(mCodes, (_CODE_WORDS,), (unit,)))
+        mScales[unit] = scale_pair
 
 
 @cute.jit
 def _pre_quant_launch(
     mA: cute.Tensor,
-    mCodeWords: cute.Tensor,
-    mScaleWords: cute.Tensor,
+    mCodes: cute.Tensor,
+    mScales: cute.Tensor,
+    num_units: Int64,
     stream: cuda_drv.CUstream,
     threads_per_block: cutlass.Constexpr[int],
+    paired_f32: cutlass.Constexpr[bool],
 ):
-    m, k = mA.shape
-    assert k % CHUNK_ELEMS == 0 and k % BLOCK_SCALE_GROUP == 0
-    num_chunks = m * k // CHUNK_ELEMS
-    warps_per_block = threads_per_block // _WARP
-    _pre_quant_kernel(mA, mCodeWords, mScaleWords, threads_per_block).launch(
-        grid=[cute.ceil_div(num_chunks, warps_per_block), 1, 1],
+    num_blocks = Int32(cute.ceil_div(num_units, threads_per_block))
+    _pre_quant_kernel(mA, mCodes, mScales, num_units, threads_per_block, paired_f32).launch(
+        grid=[num_blocks, 1, 1],
         block=[threads_per_block, 1, 1],
         stream=stream,
     )

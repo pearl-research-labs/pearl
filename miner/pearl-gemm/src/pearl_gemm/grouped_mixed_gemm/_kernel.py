@@ -22,6 +22,7 @@ from quack.tile_scheduler import (
     VarlenMTileSchedulerArguments,
 )
 
+from ..grouped_fp8_gemm._schedule import group_rows
 from ..mixed_gemm._kernel_register_acc import (
     _RASTER_GROUP_SIZE,
     LTILE_ROWS,
@@ -33,21 +34,9 @@ from ..mixed_gemm._kernel_sm120 import WARP_ROWS, _FusedGemmSm120
 from ..mixed_gemm._lottery import _HitGroup
 
 
-@cute.jit
-def _group_rows(m_indptr: cute.Tensor, group: Int32, cum_m: Int32):
-    """Expert ``group``'s ``(row0, row1)`` clamped into ``[0, cum_m]`` with
-    ``row1 >= row0``: the host never reads ``m_indptr``, so a malformed table
-    must still keep every expert inside the operands. ``cum_m`` fits Int32
-    (the host bounds it by ``MAX_GROUPED_ROWS``)."""
-    cum_m = Int32(cum_m)
-    row0 = cutlass.min(cutlass.max(m_indptr[group], Int32(0)), cum_m)
-    row1 = cutlass.min(cutlass.max(m_indptr[group + 1], row0), cum_m)
-    return row0, row1
-
-
 class _GroupedTileScheduler(VarlenMTileScheduler):
     """Quack's varlen-M static schedule over experts, with expert rows clamped
-    (``_group_rows``) because the host never reads ``m_indptr``. The work
+    (``group_rows``) because the host never reads ``m_indptr``. The work
     tile's L coordinate is the expert."""
 
     @cute.jit
@@ -60,7 +49,7 @@ class _GroupedTileScheduler(VarlenMTileScheduler):
         group = lane + bidb_start
         m_blocks = Int32(0)
         if Boolean(group < num_groups) & Boolean(lane < cute.arch.WARP_SIZE - 1):
-            row0, row1 = _group_rows(self.params.cu_seqlens_m, group, self.params.total_m)
+            row0, row1 = group_rows(self.params.cu_seqlens_m, group, self.params.total_m)
             m_blocks = cute.ceil_div(row1 - row0, block_size)
         return m_blocks
 
@@ -101,7 +90,7 @@ class _GroupedFusedGemm:
         """The expert a work tile belongs to (its L coordinate), with
         ``m_valid`` clamped into ``[0, rows]``."""
         index = tile_coord_mnkl[3]
-        row0, row1 = _group_rows(grouping.m_indptr, index, self.problem_m)
+        row0, row1 = group_rows(grouping.m_indptr, index, self.problem_m)
         rows = row1 - row0
         valid_rows = cutlass.min(cutlass.max(grouping.m_valid[index], Int32(0)), rows)
         return _TileGroup(index, row0, rows, valid_rows)
@@ -150,7 +139,7 @@ class _GroupedFusedGemm:
         in_bounds = Boolean((tile_row + 1) * LTILE_ROWS <= group.valid_rows) & Boolean(
             (tile_column + 1) * self.ltile_cols <= self.problem_n
         )
-        return in_bounds, _HitGroup(group.index, group.row0, group.rows)
+        return in_bounds, _HitGroup(group.index, group.rows)
 
     @cute.jit
     def mine(
@@ -160,8 +149,6 @@ class _GroupedFusedGemm:
         c: cute.Tensor,
         m_indptr: cute.Tensor,
         m_valid: cute.Tensor,
-        sched_counter: cute.Tensor | None,
-        group_order: cute.Tensor | None,
         a_peel: cute.Tensor,
         b_peel: cute.Tensor,
         alpha_a: cute.Tensor,
@@ -171,10 +158,6 @@ class _GroupedFusedGemm:
         record: cute.Tensor,
         lock: cute.Tensor,
         hash_b: cute.Tensor,
-        codes_src: cute.Tensor | None,
-        scales_src: cute.Tensor | None,
-        codes_dst: cute.Tensor | None,
-        scales_dst: cute.Tensor | None,
         n: Int32,
         layer_id: Int32,
         record_hits: Int32,
@@ -182,10 +165,8 @@ class _GroupedFusedGemm:
         stream: cuda_driver.CUstream,
     ):
         """Launch over ``grouped_mixed_gemm``'s operands (see
-        ``GroupedGemmSm100.mine`` for each argument)."""
-        assert sched_counter is None and group_order is None, (
-            "the fused grouped kernels run the static schedule in expert order"
-        )
+        ``GroupedGemmSm100.mine`` for each argument); grouped hits publish
+        payload-less."""
         self.__call__(
             a,
             b,
@@ -199,10 +180,10 @@ class _GroupedFusedGemm:
             record,
             lock,
             hash_b,
-            codes_src,
-            scales_src,
-            codes_dst,
-            scales_dst,
+            None,
+            None,
+            None,
+            None,
             layer_id,
             record_hits,
             max_active_clusters,

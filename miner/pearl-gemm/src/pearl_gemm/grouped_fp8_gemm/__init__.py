@@ -1,19 +1,16 @@
-"""SM100 FP8 grouped GEMM (CuTe DSL blockwise-scaled grouped kernel)."""
+"""SM100 MoE mining grouped GEMM kernel (``GroupedGemmSm100``) and its host-side
+tile selection; launched through ``pearl_gemm.grouped_mixed_gemm``."""
 
 from ._host import (
     MAX_GROUPED_ROWS,
     SCALE_GRANULARITY_MNK,
+    SMALL_TILE_MAX_TOKENS_PER_GROUP,
     WIDE_TILE_MIN_TOKENS_PER_GROUP,
-    GroupedFp8GemmConfig,
-    grouped_fp8_gemm,
-    grouped_fp8_gemm_scale_shapes,
 )
 
 __all__ = [
     "MAX_GROUPED_ROWS",
     "SCALE_GRANULARITY_MNK",
+    "SMALL_TILE_MAX_TOKENS_PER_GROUP",
     "WIDE_TILE_MIN_TOKENS_PER_GROUP",
-    "GroupedFp8GemmConfig",
-    "grouped_fp8_gemm",
-    "grouped_fp8_gemm_scale_shapes",
 ]

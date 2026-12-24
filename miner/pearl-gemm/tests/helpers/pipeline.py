@@ -37,6 +37,7 @@ from pearl_gemm import (
     mixed_gemm,
     noise_lines,
     noisy_quant,
+    noisy_quant_workspace_shapes,
     pre_quant,
     pre_quant_output_shapes,
     tensor_hash_plus_stats,
@@ -147,6 +148,9 @@ class MinerPipeline:
         self.e1 = torch.zeros(m, R, dtype=torch.float8_e4m3fn, device=device)
         self.a_prime = torch.zeros(m, ctx.k, dtype=torch.float8_e4m3fn, device=device)
         self.a_peel = torch.zeros(m, 2 * R, dtype=torch.bfloat16, device=device)
+        partial_shape, counter_shape = noisy_quant_workspace_shapes(m, ctx.k, self.prepare_config)
+        self.af2_partials = torch.zeros(partial_shape, dtype=torch.float32, device=device)
+        self.counters = torch.zeros(counter_shape, dtype=torch.int32, device=device)
         self.f2 = ctx.f2.contiguous()
         # F_A: the job-constant Side.A draw under B's noise-line key; at
         # R == PACKED_NOISE_K its int8 view is noisy_quant's packed operand.
@@ -213,6 +217,8 @@ class MinerPipeline:
             self.e1,
             self.a_prime,
             self.a_peel,
+            self.af2_partials,
+            self.counters,
             config=self.prepare_config,
         )
 

@@ -42,6 +42,8 @@ from pearl_gemm import (
     TensorHashConfig,
     noise_lines,
     noisy_quant_b,
+    noisy_quant_b_workspace_shapes,
+    noisy_quant_workspace_shapes,
     pack_noise_factor,
     pre_quant,
     pre_quant_output_shapes,
@@ -177,6 +179,25 @@ def _f_bases(noise_key_b: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Ten
     return f_a, lines.t().contiguous()
 
 
+def a_workspaces(m: int, k: int, config=None, device="cuda") -> tuple[torch.Tensor, torch.Tensor]:
+    """``noisy_quant``'s k-slice workspaces (partials, zeroed counters)."""
+    partials, counters = noisy_quant_workspace_shapes(m, k, config)
+    return (
+        torch.zeros(partials, dtype=torch.float32, device=device),
+        torch.zeros(counters, dtype=torch.int32, device=device),
+    )
+
+
+def _b_workspaces(n: int, k: int, config, device) -> tuple[torch.Tensor, ...]:
+    """``noisy_quant_b``'s (bf1_partials, counters, gram) workspaces, zeroed."""
+    partials, counters, gram = noisy_quant_b_workspace_shapes(n, k, config)
+    return (
+        torch.zeros(partials, dtype=torch.float32, device=device),
+        torch.zeros(counters, dtype=torch.int32, device=device),
+        torch.zeros(gram, dtype=torch.float32, device=device),
+    )
+
+
 def _noisy_quant_b(
     codes: torch.Tensor,
     scales: torch.Tensor,
@@ -206,7 +227,7 @@ def _noisy_quant_b(
         e_b,
         b_prime,
         b_peel,
-        torch.zeros(R, R, dtype=torch.float32, device=device),
+        *_b_workspaces(n, k, NoisyQuantBConfig(), device),
         config=NoisyQuantBConfig(),
     )
     return b_prime, b_peel, alpha_b

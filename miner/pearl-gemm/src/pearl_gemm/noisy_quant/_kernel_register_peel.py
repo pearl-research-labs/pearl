@@ -3,13 +3,6 @@
 Four consumer warps own the noise dot, the quantize chain, and a
 register-direct ``A' @ F2^T`` peel; subclasses supply only the noise dot,
 the E1 operand image, and the noise-staging shared memory.
-
-The peel is register-direct: exact packed e4m3 -> f16 widenings of the
-still-live A' fragments feed warp-level f16 MMAs with f32 accumulators
-(every e4m3 value is exact in f16, so the products are exact), each warp
-accumulating its own 16-column strips of every k-tile. The four warp
-partials are combined in a fixed order (the reference peel is a near-exact
-f32 path gated at tolerance, not bit-exact).
 """
 
 import cutlass
@@ -42,7 +35,7 @@ from ._kernel_common import (
     _noise_n_permutation,
     _NoisyQuant,
 )
-from ._quantization_ops import _e4m3x2_to_f16x2, _strip_state
+from ._quantization_ops import _e4m3x2_to_f16x2, _strip_state, _widen_e4m3_to_f16
 
 
 class _NoisyQuantRegisterPeel(_NoisyQuant):
@@ -52,7 +45,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
     A' staging, and the register-direct ``A' @ F2^T`` peel), the TMA
     producer warp, and the E1 / A'-store output warp. Subclasses supply the
     noise MMA through ``_make_noise_mma``, ``_make_noise_operands``,
-    ``_load_e1_operand``, ``_stage_noise_tile`` and ``_noise_values``, and the
+    ``_load_e1_operand``, ``_stage_noise_tile`` and ``_noise_words``, and the
     E1 operand and noise-staging shared memory through
     ``_e1_operand_layout``, ``_noise_staging_storage`` and
     ``_noise_smem_views``.
@@ -64,13 +57,14 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         self,
         bk: int,
         stages: int,
+        ksplit: int,
         out_stages: int = _OUT_STAGES,
         msg_base: tuple = (),
         consts: tuple = (0.0, 0.0),
-        load_mode: NoiseLoadMode = NoiseLoadMode.MERGED,
+        load_mode: NoiseLoadMode = NoiseLoadMode.RESIDENT,
         rows: int = 16,
     ):
-        super().__init__(bk, stages, out_stages, msg_base, consts, load_mode, rows)
+        super().__init__(bk, stages, ksplit, out_stages, msg_base, consts, load_mode, rows)
         # Warp-level (mma.sync) or warpgroup (WGMMA) atoms: no MMA warp, no
         # TMEM drain, and no wide 8-warp consumer group.
         self.consumer_warps = _REGISTER_PEEL_WARPS
@@ -118,8 +112,8 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         """Consume one F1 factor stage and release it."""
         raise NotImplementedError
 
-    def _noise_values(self, noise, row_half, first_fragment_row, noise_values):
-        """One 16-row half's fp32 noise pairs into ``noise_values``."""
+    def _noise_words(self, noise, row_half, first_fragment_row, noise_words):
+        """One 16-row half's fp32 noise pairs into ``noise_words`` (lo, hi per pair)."""
         raise NotImplementedError
 
     # -- device helpers -------------------------------------------------------
@@ -159,18 +153,13 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         are the strips ``w + consumer_warps * group``.
         """
         row_halves = self.rows // HALF_TILE_ROWS
-        f2_code_words = cute.recast_tensor(f2_codes, cutlass.Uint16)
-        f2_value_words = cute.recast_tensor(f2_values, cutlass.Uint32)
         for column_group in cutlass.range_constexpr(self.bk // self.n_group):
             factor_k_block = consumer_warp + self.consumer_warps * column_group
             cute.autovec_copy(
                 shared_f2_partition[(None, None, factor_k_block, f2_stage)],
                 f2_codes,
             )
-            # Packed exact widening: every e4m3 value is representable in f16,
-            # so one cvt per pair replaces the scalar f32 round trip.
-            for word in cutlass.range_constexpr(cute.size(f2_value_words)):
-                f2_value_words[word] = _e4m3x2_to_f16x2(f2_code_words[word])
+            _widen_e4m3_to_f16(f2_codes, f2_values)
             for row_half in cutlass.range_constexpr(row_halves):
                 for packed_pair in cutlass.range_constexpr(4):
                     # The quantized words are stored in the u16 copy order;
@@ -241,15 +230,22 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         self,
         peel_accumulators,
         shared_partials,
+        sE1,
+        sBeta,
         mPeel,
+        mPart,
+        mCnt,
+        completion_flag,
+        thread_idx,
         lane,
         consumer_warp,
         first_fragment_row,
+        k_slice,
         row_block,
     ):
-        """Combine the warp partials in their fixed order, then write the row
-        block's AF2 columns (the beta * E1 half is written before the tile
-        loop)."""
+        """Combine the warp partials in their fixed order, then write this
+        k-slice's AF2 columns (or its partial, followed by the k-slice
+        rendezvous when the row block is split)."""
         bf16 = cutlass.BFloat16
         row_halves = self.rows // HALF_TILE_ROWS
         warp_partial = cute.make_rmem_tensor(_C_FRAGMENT_VALUES, Float32)
@@ -270,9 +266,19 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
                             )
                             local_row = 16 * half + first_fragment_row + 8 * row_half
                             peel_col = _ATOM_N * column_block + 2 * (lane & 3) + column
-                            peel_output[(local_row, R + peel_col)] = peel_accumulators[half][
-                                fragment_index
-                            ].to(bf16)
+                            partial = peel_accumulators[half][fragment_index]
+                            if cutlass.const_expr(self.ksplit == 1):
+                                # The beta * E1 half was written before the
+                                # tile loop; only the AF2 columns remain.
+                                peel_output[(local_row, R + peel_col)] = partial.to(bf16)
+                            else:
+                                mPart[(k_slice, row_block * self.rows + local_row, peel_col)] = (
+                                    partial
+                                )
+        if cutlass.const_expr(self.ksplit > 1):
+            self._complete_k_slices(
+                sE1, sBeta, mPeel, mPart, mCnt, completion_flag, thread_idx, k_slice, row_block
+            )
 
     # -- consumers ------------------------------------------------------------
 
@@ -286,7 +292,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         tiled_mma_n,
         tiled_mma_u16,
         shared: _ConsumerShared,
-        shared_peel_partials: cute.Tensor,
+        shared_peel_partials,
         mE1,
         mKey,
         sE1B_rows,
@@ -299,12 +305,20 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
     ):
         """Stats, noise dot, decode, quantize, and register-direct peel."""
         mAlpha, mBeta = globals_.alpha, globals_.beta
-        mPeel, mStat = globals_.peel, globals_.stats
+        mPeel, mPart, mStat, mCnt = (
+            globals_.peel,
+            globals_.partials,
+            globals_.stats,
+            globals_.counters,
+        )
         sAq, sAs = shared.a_codes, shared.a_scales
         sF1, sF2, sAp = shared.f1, shared.f2, shared.a_prime
         sE1, sAlpha, sBeta, sStrip = shared.e1, shared.alpha, shared.beta, shared.strip
+        completion_flag = shared.completion
         thread_idx, lane = coords.thread, coords.lane
-        row_block, tile_count = coords.row_block, coords.tile_count
+        k_slice, row_block = coords.k_slice, coords.row_block
+        tile_count = coords.tile_count
+        total_k_tiles = coords.total_k_tiles
         row_halves = self.rows // HALF_TILE_ROWS
         bf16 = cutlass.BFloat16
         f16 = cutlass.Float16
@@ -321,7 +335,9 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         fragment_coords = tiled_mma_n.get_slice(thread_idx).partition_C(
             cute.make_identity_tensor((16, self.bk))
         )
-        noise_values = cute.make_rmem_tensor(8 * self.bk // self.n_group, Float32)
+        a_fragment = cute.make_rmem_tensor(fragment_coords.shape, bf16)
+        a_words = cute.recast_tensor(a_fragment, cutlass.Uint32)
+        noise_words = cute.make_rmem_tensor(8 * self.bk // self.n_group, Float32)
 
         consumer_warp = cute.arch.make_warp_uniform(thread_idx // 32)
         scale_group_base = 2 * consumer_warp + ((lane >> 1) & 1)
@@ -331,8 +347,8 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
             tiled_mma_noise, fragment_coords, thread_idx, sF1, noise_smem
         )
 
-        # -- register-direct peel scaffolding (see the module docstring for
-        # why the peel is f16 MMA). The A operand is one m16k16 A' fragment
+        # -- register-direct peel scaffolding (an f16 MMA). The A operand is
+        # one m16k16 A' fragment
         # per k-step, shaped from a (16, 16) f16 template.
         peel_thread = tiled_mma_p.get_slice(lane)
         peel_a_fragment = cute.make_fragment_like(
@@ -362,12 +378,18 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
 
         if thread_idx < self.rows:
             global_row = row_block * self.rows + thread_idx
-            alpha, beta, l2 = self._combine_row_stats(mStat, global_row, tile_count * self.bk)
+            alpha, beta, l2 = self._combine_row_stats(
+                mStat,
+                global_row,
+                total_k_tiles * self.bk // 512,
+                total_k_tiles * self.bk,
+            )
             sAlpha[thread_idx] = alpha
             sBeta[thread_idx] = beta
             sStrip[thread_idx] = _strip_state(alpha, l2, self._strip_g)
-            mAlpha[global_row] = alpha.to(bf16)
-            mBeta[global_row] = beta.to(bf16)
+            if k_slice == 0:
+                mAlpha[global_row] = alpha.to(bf16)
+                mBeta[global_row] = beta.to(bf16)
         elif cutlass.const_expr(self.consumer_e1):  # noqa: SIM102
             # E1 on threads 64..127 (warps 2-3), overlapping the stats combine.
             if thread_idx >= 64:
@@ -378,6 +400,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
                     sE1B_rows,
                     32 * (consumer_warp - 2),
                     lane,
+                    k_slice,
                     row_block,
                 )
         cute.arch.fence_proxy("async.shared", space="cta")
@@ -386,11 +409,14 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
             number_of_threads=self.consumer_threads,
         )
 
-        row_scales = []
+        alpha_word_pairs = []
+        beta_word_pairs = []
+        strip_word_pairs = []
         for row_half in cutlass.range_constexpr(row_halves):
-            row_scales.append(
-                self._row_scales(sAlpha, sBeta, sStrip, row_half * 16 + first_fragment_row)
-            )
+            rows = (row_half * 16 + first_fragment_row, row_half * 16 + first_fragment_row + 8)
+            alpha_word_pairs.append(tuple(sAlpha[row] for row in rows))
+            beta_word_pairs.append(tuple(sBeta[row] for row in rows))
+            strip_word_pairs.append(tuple(sStrip[row] for row in rows))
             peel_accumulators[row_half].fill(0.0)
 
         # E1 is final past this barrier.
@@ -402,15 +428,18 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
 
         # The bit-exact beta * E1 peel half needs only sE1 and sBeta, both
         # final here -- write it under the first tile's TMA latency.
-        if thread_idx < self.rows:
-            self._write_e1_peel_row(
-                sE1,
-                sBeta,
-                cute.local_tile(
-                    mPeel, (16, PEEL_COLS), (row_block * row_halves + thread_idx // 16, 0)
-                ),
-                thread_idx,
-            )
+        # (ksplit > 1 keeps it in the rendezvous: only the completing CTA may
+        # write it there.)
+        if cutlass.const_expr(self.ksplit == 1):  # noqa: SIM102 (constexpr over dynamic)
+            if thread_idx < self.rows:
+                self._write_e1_peel_row(
+                    sE1,
+                    sBeta,
+                    cute.local_tile(
+                        mPeel, (16, PEEL_COLS), (row_block * row_halves + thread_idx // 16, 0)
+                    ),
+                    thread_idx,
+                )
 
         factor_read = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
         f2_read = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stages)
@@ -435,16 +464,22 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
                     shared_code_partition,
                     code_words,
                 )
-                self._noise_values(noise, row_half, first_fragment_row, noise_values)
-                self._quantize_fragment(
-                    noise_values,
-                    code_words,
+                self._noise_words(noise, row_half, first_fragment_row, noise_words)
+                self._open_a_fragment(
                     sAs,
                     stage,
                     scale_group_base,
                     first_fragment_row,
+                    code_words,
+                    a_words,
+                )
+                self._quantize_fragment(
+                    noise_words,
+                    a_words,
                     quantized_word_fragments[row_half],
-                    row_scales[row_half],
+                    alpha_word_pairs[row_half],
+                    beta_word_pairs[row_half],
+                    strip_word_pairs[row_half],
                 )
                 if cutlass.const_expr(self.a_tile_pipe):
                     if cutlass.const_expr(row_half == row_halves - 1):
@@ -468,7 +503,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
 
             # Register-direct peel from the still-live quantized fragments
             # against this tile's staged F2 (exact f16 products, f32
-            # accumulation -- see the module docstring).
+            # accumulation).
             f2_pipe.consumer_wait(f2_read)
             self._accumulate_register_direct_peel(
                 shared_f2_partition,
@@ -489,10 +524,17 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         self._finalize_register_direct_peel(
             peel_accumulators,
             shared_peel_partials,
+            sE1,
+            sBeta,
             mPeel,
+            mPart,
+            mCnt,
+            completion_flag,
+            thread_idx,
             lane,
             consumer_warp,
             first_fragment_row,
+            k_slice,
             row_block,
         )
 
@@ -510,15 +552,17 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         mF2: cute.Tensor,  # (r, k) e4m3: original codes
         mAp: cute.Tensor,  # (m, k) e4m3 out
         mPeel: cute.Tensor,  # (m, 2r) bf16 out
+        mPart: cute.Tensor,  # (ksplit, m, r) f32 scratch (dummy if ksplit == 1)
         mKey: cute.Tensor,  # (8,) u32: cA
         mStat: cute.Tensor,  # (2*m*k/512,) f32: commit per-chunk (ssq, absmax)
+        mCnt: cute.Tensor,  # (m/rows,) i32 peel counters (dummy when ksplit == 1)
         stream,
     ):
         m, k = mAqCodes.shape
         # Static chunk count for the batched stats combine (k is a
         # trace-time int: the compile cache is keyed on (m, k)).
         self.stats_chunks = k // 512
-        bk, stages = self.bk, self.stages
+        bk, stages, ks = self.bk, self.stages, self.ksplit
         out_stages = self.out_stages
         row_halves = self.rows // HALF_TILE_ROWS
         f8 = cutlass.Float8E4M3FN
@@ -545,7 +589,9 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         tiled_mma_u16 = cute.make_tiled_mma(op16, (1, self.consumer_warps, 1))
 
         a_stage_count = (
-            row_halves * k // bk if self.load_mode == NoiseLoadMode.RESIDENT else self.ring_a_stages
+            row_halves * k // (bk * ks)
+            if self.load_mode == NoiseLoadMode.RESIDENT
+            else self.ring_a_stages
         )
 
         # A codes/scales staging (opened in registers).
@@ -625,6 +671,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
             sAlpha: cute.struct.MemRange[Float32, 16 * row_halves]
             sBeta: cute.struct.MemRange[Float32, 16 * row_halves]
             sStrip: cute.struct.MemRange[cutlass.Uint32, 16 * row_halves]
+            sCompletion: cute.struct.MemRange[cutlass.Int32, 4]
             # The publishing warps' peel partials (float4 groups); warp 0 combines.
             sPeelPartials: cute.struct.Align[
                 cute.struct.MemRange[Float32, _PEEL_PARTIAL_WARPS * 32 * _PEEL_VALUES_PER_THREAD],
@@ -646,7 +693,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
             f"smem overflow: {SharedStorage.size_in_bytes()} bytes"
         )
 
-        grid = (m // self.rows, 1, 1)
+        grid = (ks, m // self.rows, 1)
         self.kernel(
             tma_aq,
             tma_taq,
@@ -662,8 +709,10 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
             mBeta,
             mE1,
             mPeel,
+            mPart,
             mKey,
             mStat,
+            mCnt,
             tiled_mma_noise,
             tiled_mma_p,
             tiled_mma_n,
@@ -700,8 +749,10 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         mBeta: cute.Tensor,
         mE1: cute.Tensor,
         mPeel: cute.Tensor,
+        mPart: cute.Tensor,
         mKey: cute.Tensor,
         mStat: cute.Tensor,
+        mCnt: cute.Tensor,
         tiled_mma_noise: cute.TiledMma,
         tiled_mma_p: cute.TiledMma,
         tiled_mma_n: cute.TiledMma,
@@ -715,7 +766,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         f2_tx_bytes: cutlass.Constexpr,
         a_tile_bytes: cutlass.Constexpr,
     ):
-        bk = self.bk
+        bk, ks = self.bk, self.ksplit
         stages = self.stages
         row_halves = self.rows // HALF_TILE_ROWS
 
@@ -723,7 +774,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         if warp_idx == self.producer_warp:
             self._prefetch_tma_descriptors(tma_aq, tma_as, tma_f1, tma_f2, tma_q)
 
-        row_block, _, _ = cute.arch.block_idx()
+        k_slice, row_block, _ = cute.arch.block_idx()
         thread_idx, _, _ = cute.arch.thread_idx()
         lane = thread_idx % 32
 
@@ -780,6 +831,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         sAlpha = storage.sAlpha.get_tensor(cute.make_layout(self.rows))
         sBeta = storage.sBeta.get_tensor(cute.make_layout(self.rows))
         sStrip = storage.sStrip.get_tensor(cute.make_layout(self.rows))
+        completion_flag = storage.sCompletion.get_tensor(cute.make_layout(4))
         shared_peel_partials = storage.sPeelPartials.get_tensor(
             cute.make_layout(
                 (_C_FRAGMENT_VALUES, 32, _PEEL_FRAGMENT_GROUPS, _PEEL_PARTIAL_WARPS),
@@ -798,7 +850,9 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
         gF1 = cute.local_tile(mF1e4, (bk, PACKED_NOISE_K), (None, 0))  # (bk, K, kt)
         gF2 = cute.local_tile(mF2, (R, bk), (0, None))  # (r, bk, kt)
 
-        tile_count = cute.size(gAp, mode=[3])
+        total_k_tiles = cute.size(gAp, mode=[3])
+        tile_count = total_k_tiles // ks
+        first_k_tile = k_slice * tile_count
         first_row_half = row_block * row_halves
 
         cta_layout = cute.make_layout(1)
@@ -838,7 +892,9 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
                 f2_pipe,
                 a_pipe,
                 first_row_half,
+                first_k_tile,
                 tile_count,
+                cutlass.Boolean(True),  # every CTA loads A (no pad plane here)
             )
         elif warp_idx == self.output_warp:
             self._run_output_warp(
@@ -851,12 +907,14 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
                 sE1B_rows,
                 output_pipe,
                 lane,
+                k_slice,
                 row_block,
+                first_k_tile,
                 tile_count,
             )
         elif warp_idx < self.producer_warp:
             self._run_consumer_warpgroup(
-                _ConsumerGlobals(mAlpha, mBeta, mPeel, mStat),
+                _ConsumerGlobals(mAlpha, mBeta, mPeel, mPart, mStat, mCnt),
                 tiled_mma_noise,
                 tiled_mma_p,
                 tiled_mma_n,
@@ -870,6 +928,7 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
                     sE1,
                     sAlpha,
                     sBeta,
+                    completion_flag,
                     sStrip,
                 ),
                 shared_peel_partials,
@@ -881,5 +940,12 @@ class _NoisyQuantRegisterPeel(_NoisyQuant):
                 f2_pipe,
                 a_pipe,
                 output_pipe,
-                _ConsumerCoords(thread_idx, lane, row_block, tile_count),
+                _ConsumerCoords(
+                    thread_idx,
+                    lane,
+                    k_slice,
+                    row_block,
+                    tile_count,
+                    total_k_tiles,
+                ),
             )

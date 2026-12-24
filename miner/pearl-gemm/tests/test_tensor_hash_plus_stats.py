@@ -22,7 +22,8 @@ optimizations
 against ``pearl_mining.MerkleTree`` (pearl-blake3). The sync (no-TMA) kernel
 must agree with the TMA kernel at every configuration, which also
 cross-checks the two load paths. The quick subset runs in the PR suite; the
-full matrix is ``slow`` (merge-queue only).
+full matrix is ``slow`` (merge-queue only). Last, ``tensor_hash_prefix``
+(the routing commitment ``HR``) against ``commit_routing``.
 """
 
 import faulthandler
@@ -33,7 +34,7 @@ import pearl_mining
 import pytest
 import torch
 from blake3 import blake3
-from miner_base.commitment import commit_planes
+from miner_base.commitment import commit_planes, commit_routing
 from miner_base.prequant import PrequantMatrix
 from miner_base.protocol import (
     LABEL_JACKPOT,
@@ -42,6 +43,7 @@ from miner_base.protocol import (
     HashId,
     MoeParams,
     encode_p_a,
+    hash_id_for_leaf,
     hash_labelled,
     subkey,
 )
@@ -55,6 +57,8 @@ from pearl_gemm import (
     pre_quant_output_shapes,
     tensor_hash,
     tensor_hash_plus_stats,
+    tensor_hash_prefix,
+    tensor_hash_prefix_scratchpad_bytes,
     tensor_hash_scratchpad_bytes,
     tensor_hash_workspace_bytes,
 )
@@ -1595,3 +1599,103 @@ def test_pair_launch_rejects_bad_chunk_size(chunk_size):
             leaves_per_mt_block=256,
             chunk_size=chunk_size,
         )
+
+
+# -- tensor_hash_prefix: the routing commitment ``HR`` -------------------------
+
+_PREFIX_KEY = bytes(range(7, 39))
+
+
+def _prefix_buffers(capacity: int, chunk_size: int):
+    """``tensor_hash_prefix``'s key, root and workspace for ``capacity`` words."""
+    key = torch.tensor(list(_PREFIX_KEY), dtype=torch.uint8, device="cuda")
+    root = torch.empty(32, dtype=torch.uint8, device="cuda")
+    roots = torch.empty(
+        tensor_hash_prefix_scratchpad_bytes(capacity, chunk_size), dtype=torch.uint8, device="cuda"
+    )
+    return key, root, roots
+
+
+def _prefix_root(data: torch.Tensor, count: torch.Tensor, chunk_size: int) -> bytes:
+    key, root, roots = _prefix_buffers(data.numel(), chunk_size)
+    tensor_hash_prefix(data, count, key, root, roots, chunk_size=chunk_size)
+    return bytes(root.cpu().tolist())
+
+
+def _prefix_reference(data: torch.Tensor, words: int, chunk_size: int) -> bytes:
+    routing = data[:words].cpu().view(torch.uint32).tolist() or [0]
+    return bytes(commit_routing(routing, _PREFIX_KEY, hash_id_for_leaf(chunk_size)).root)
+
+
+@pytest.mark.parametrize("chunk_size", [128, 1024])
+@pytest.mark.parametrize("capacity", [1, 33, 5000, 300_000])
+def test_prefix_root_matches_the_routing_commitment(chunk_size, capacity):
+    """Prefixes of one word, at and past a leaf boundary, past one 1024-leaf
+    group, and of the whole buffer match ``commit_routing``; a larger count
+    clamps."""
+    torch.manual_seed(capacity)
+    data = torch.randint(-(2**31), 2**31 - 1, (capacity,), dtype=torch.int32, device="cuda")
+    wpc = chunk_size // 4
+    for words in sorted({1, wpc, wpc + 1, 3 * wpc + 5, 1024 * wpc + 1, capacity // 2, capacity}):
+        words = min(max(words, 1), capacity)
+        count = torch.tensor([words], dtype=torch.int32, device="cuda")
+        assert _prefix_root(data, count, chunk_size) == _prefix_reference(
+            data, words, chunk_size
+        ), words
+    beyond = torch.tensor([capacity + 9], dtype=torch.int32, device="cuda")
+    assert _prefix_root(data, beyond, chunk_size) == _prefix_reference(data, capacity, chunk_size)
+
+
+def test_prefix_hash_rejects_unaligned_and_aliased_buffers():
+    """An unaligned key, a workspace overlapping an input, and a root
+    overlapping the workspace fail on the host before any launch."""
+    chunk_size, capacity = 128, 64
+    data = torch.zeros(capacity, dtype=torch.int32, device="cuda")
+    count = torch.tensor([capacity], dtype=torch.int32, device="cuda")
+    key, root, roots = _prefix_buffers(capacity, chunk_size)
+    unaligned_key = torch.empty(33, dtype=torch.uint8, device="cuda")[1:]
+    unaligned_key.copy_(key)
+    with pytest.raises(ValueError, match="key must be 4-byte aligned"):
+        tensor_hash_prefix(data, count, unaligned_key, root, roots, chunk_size=chunk_size)
+    unaligned_root = torch.empty(33, dtype=torch.uint8, device="cuda")[1:]
+    with pytest.raises(ValueError, match="root must be 4-byte aligned"):
+        tensor_hash_prefix(data, count, key, unaligned_root, roots, chunk_size=chunk_size)
+    with pytest.raises(ValueError, match="roots is written and must not overlap data"):
+        tensor_hash_prefix(data, count, key, root, data.view(torch.uint8), chunk_size=chunk_size)
+    with pytest.raises(ValueError, match="roots is written and must not overlap root "):
+        tensor_hash_prefix(data, count, key, roots[:32], roots, chunk_size=chunk_size)
+    with pytest.raises(ValueError, match="chunk_size"):
+        tensor_hash_prefix(data, count, key, root, roots, chunk_size=128.0)
+
+
+def test_prefix_root_replays_under_a_cuda_graph_with_a_new_count():
+    chunk_size, capacity = 128, 70_000
+    data = torch.randint(-(2**31), 2**31 - 1, (capacity,), dtype=torch.int32, device="cuda")
+    count = torch.tensor([5], dtype=torch.int32, device="cuda")
+    key, root, roots = _prefix_buffers(capacity, chunk_size)
+    tensor_hash_prefix(data, count, key, root, roots, chunk_size=chunk_size)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        tensor_hash_prefix(data, count, key, root, roots, chunk_size=chunk_size)
+    for words in (1, 40_000, capacity, 257):
+        count.fill_(words)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert bytes(root.cpu().tolist()) == _prefix_reference(data, words, chunk_size), words
+
+
+def test_prefix_hash_rejects_a_buffer_past_the_one_cta_final_fold():
+    """The final fold is one 1024-thread CTA, so a buffer of more than 1024
+    groups fails on the host."""
+    from pearl_gemm.tensor_hash_plus_stats._prefix_hash import _GROUP_LEAVES
+
+    chunk_size = 64
+    capacity = _GROUP_LEAVES**2 * (chunk_size // 4) + 1
+    data = torch.empty(capacity, dtype=torch.int32, device="cuda")
+    count = torch.tensor([capacity], dtype=torch.int32, device="cuda")
+    key = torch.tensor(list(_PREFIX_KEY), dtype=torch.uint8, device="cuda")
+    root = torch.empty(32, dtype=torch.uint8, device="cuda")
+    roots = torch.empty(32, dtype=torch.uint8, device="cuda")
+    with pytest.raises(ValueError, match="final fold"):
+        tensor_hash_prefix(data, count, key, root, roots, chunk_size=chunk_size)

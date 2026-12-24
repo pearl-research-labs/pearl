@@ -10,7 +10,6 @@ from pearl_gemm._utils._arch import Arch, arch_of
 from pearl_gemm.autotune import (
     SMALL_M_LIMIT,
     TUNERS,
-    _stats_chunk_sizes,
     _sweep,
     autotune,
     committed_lottery,
@@ -273,42 +272,21 @@ def test_get_tuned_prefers_exact_then_nearest_shape():
     assert get_tuned("mixed_gemm", config, exact=True, m=2048, n=8192, k=4096) == {}
 
 
-def test_get_tuned_drops_retired_noisy_quant_ksplit():
-    """Historical ``noise_ksplit`` must not reach ``NoisyQuantConfig``."""
-    config = {
-        "noisy_quant": [
-            {
-                "shape": {"m": 256, "k": 4096},
-                "runtime": 1.0,
-                "noise_rows": 32,
-                "noise_bk": 256,
-                "noise_ksplit": 2,
-            }
-        ]
+def test_get_tuned_keeps_noisy_quant_ksplit():
+    """``noise_ksplit`` is a live ``NoisyQuantConfig`` field: records keep it."""
+    record = {
+        "shape": {"m": 256, "k": 4096},
+        "noise_rows": 32,
+        "noise_bk": 256,
+        "noise_ksplit": 2,
     }
+    config = {"noisy_quant": [record]}
     assert get_tuned("noisy_quant", config, m=256, k=4096) == {
         "noise_rows": 32,
         "noise_bk": 256,
+        "noise_ksplit": 2,
     }
-
-
-def test_merge_records_strips_retired_noisy_quant_ksplit():
-    saved = {
-        "noisy_quant": [
-            {
-                "shape": {"m": 256, "k": 4096},
-                "runtime": 1.0,
-                "noise_rows": 32,
-                "noise_ksplit": 4,
-            }
-        ]
-    }
-    merged = merge_records(saved, {})
-    assert merged["noisy_quant"][0] == {
-        "shape": {"m": 256, "k": 4096},
-        "runtime": 1.0,
-        "noise_rows": 32,
-    }
+    assert merge_records(config, {})["noisy_quant"][0] == record
 
 
 def test_get_tuned_skips_illegal_nearest_record():
@@ -479,8 +457,6 @@ def test_tensor_hash_space_matches_stats_path_legal_grid():
     ``MatrixMerkleProof`` are fixed to 1024, so their records could not be
     opened; other leaves are a protocol/verifier experiment)."""
     assert set(supported_chunk_sizes()) == set(range(64, 4096 + 1, 64))
-    # The kernel's stats gate: sub-block leaves plus whole multiples of one.
-    assert set(_stats_chunk_sizes()) == set(range(64, 512, 64)) | set(range(512, 4096 + 1, 512))
     space = tensor_hash_plus_stats_space()
     # The TMA legs are the full grid minus what the local architecture's smem
     # cannot hold (every knob value survives on SM100; SM120's 99 KB drops the
@@ -666,7 +642,7 @@ def test_get_tuned_falls_back_on_malformed_containers():
 
 def test_record_legality_shares_the_tune_space_smem_estimator():
     """Persisted-record legality uses the same shared-memory estimator as
-    tune-space generation, so a constructible record no B200 CTA can launch
+    tune-space generation, so a constructible record no SM100 CTA can launch
     is rejected up front (and skipped for a farther launchable record)."""
     oversubscribed = {
         "threads_per_block": 512,

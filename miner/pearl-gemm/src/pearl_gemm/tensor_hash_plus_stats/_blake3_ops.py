@@ -29,9 +29,8 @@ SINGLE_BLOCK_KEYED_FLAGS = CHUNK_START | CHUNK_END | ROOT | KEYED_HASH
 def compress(cv, m, block_len, flags):
     """One BLAKE3 compression; ``cv`` (8) / ``m`` (16) are lists of Uint32 DSL values.
 
-    ``block_len``/``flags`` are trace-time ints; the 64-bit counter is always 0
-    (all callers hash single-block messages). Returns the 8-word output
-    chaining value.
+    ``block_len``/``flags`` are trace-time ints; the chunk counter is 0 (parent
+    nodes and single-chunk messages). Returns the 8-word output chaining value.
     """
     st = list(cv) + [
         cutlass.Uint32(IV0),
@@ -52,7 +51,7 @@ def compress(cv, m, block_len, flags):
 
 
 @cute.jit
-def compress_rolled(cv, m, block_len, flags):
+def compress_rolled(cv, m, block_len, flags, counter=0):
     """Rolled-loop twin of :func:`compress` (identical arithmetic).
 
     One static copy of the round body executed 7 times (BLAKE3 applies the
@@ -72,7 +71,7 @@ def compress_rolled(cv, m, block_len, flags):
     s9 = cutlass.Uint32(IV1)
     s10 = cutlass.Uint32(IV2)
     s11 = cutlass.Uint32(IV3)
-    s12 = cutlass.Uint32(0)
+    s12 = cutlass.Uint32(counter)
     s13 = cutlass.Uint32(0)
     s14 = cutlass.Uint32(block_len)
     s15 = cutlass.Uint32(flags)
