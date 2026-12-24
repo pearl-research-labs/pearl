@@ -275,6 +275,34 @@ class TestReportInnerHashes:
         logger.opt.assert_not_called()
         assert manager._reported_hashes == 5
 
+    def test_offline_job_is_fixed_by_default(self):
+        clock = iter([0.0, 0.0, 1e6])
+        with patch("miner_base.gateway_client.time.monotonic", side_effect=lambda: next(clock)):
+            client = DummyMiningClient()
+            assert client.get_mining_info() == client.get_mining_info()
+
+    def test_offline_job_rotates_to_a_new_parent(self):
+        clock = iter([100.0, 100.0, 159.0, 160.0])
+        with patch("miner_base.gateway_client.time.monotonic", side_effect=lambda: next(clock)):
+            client = DummyMiningClient(rotate_s=60.0)
+            first, same, rotated = (client.get_mining_info() for _ in range(3))
+        assert first == same
+        assert rotated != first
+        assert rotated.ancestor_headers != first.ancestor_headers
+        assert rotated.incomplete_header_bytes != first.incomplete_header_bytes
+        # The new parent extends the old one, which stays in the ancestor window.
+        assert bytes(rotated.ancestor_headers[1]) == bytes(first.ancestor_headers[0])
+
+    def test_offline_chain_keeps_a_window_of_ancestors(self):
+        from miner_base.gateway_client import _dummy_job
+
+        jobs = [_dummy_job(epoch) for epoch in range(7)]
+        assert [len(job.ancestor_headers) for job in jobs] == [1, 2, 3, 4, 4, 4, 4]
+        for older, newer in zip(jobs, jobs[1:]):
+            assert [bytes(h) for h in newer.ancestor_headers[1:]] == [
+                bytes(h) for h in older.ancestor_headers[:3]
+            ]
+
     def test_no_report_while_disconnected(self, miner_config):
         manager = AsyncLoopManager(miner_config, None)
         manager.increment_credited_hashes(5)

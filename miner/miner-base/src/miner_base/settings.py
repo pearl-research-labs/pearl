@@ -6,6 +6,9 @@ class MinerSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="miner_")
 
     no_gateway: bool = False
+    # Offline (no_gateway) runs only: move the job to a new parent block every this many
+    # seconds, so benchmarks see job changes as on a live chain. 0 keeps one job.
+    offline_job_rotate_s: float = Field(default=0.0, ge=0.0)
     no_mining: bool = False
     skip_block_submission: bool = False
     # Bound proof construction plus gateway RPC work accepted from GPU owners.
