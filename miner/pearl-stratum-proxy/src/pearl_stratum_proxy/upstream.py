@@ -52,7 +52,7 @@ class Upstream:
     async def stop(self) -> None:
         await self._conn.stop()
 
-    async def submit(self, job_id: str, extranonce2: str, ntime: str, zkcert: str) -> bool:
+    async def submit(self, job_id: str, extranonce2: str, ntime: str, zkcert: str) -> bool | None:
         """Forward a share under the fleet's identity; extranonce2 passes through."""
         with metrics.SUBMIT_SECONDS.time():
             return await submit_share(self._conn, self.user, job_id, ntime, zkcert, extranonce2)

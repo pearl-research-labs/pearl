@@ -60,6 +60,10 @@ class StratumProxy:
         self.difficulty = 0.0
         # Kept as an int, not summed over sessions: the metrics thread reads it.
         self.authorized_count = 0
+        # Per gateway address, so reconnecting or opening more sessions does not
+        # reset them: pool refusals net of accepts, and quarantine deadlines.
+        self._pool_rejects: dict[str, int] = {}
+        self._quarantined: dict[str, float] = {}
         self.upstream = Upstream(
             pool,
             on_subscribed=self._on_pool_subscribed,
@@ -130,6 +134,9 @@ class StratumProxy:
             # keepalive catches dead peers.
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         session = Session(writer)
+        if self._is_quarantined(session.host):
+            session.close()
+            return
         self.sessions.add(session)
         try:
             await self._read_loop(session, reader)
@@ -249,7 +256,40 @@ class StratumProxy:
         metrics.SHARES_FORWARDED.inc(worker, "accepted" if accepted else "rejected")
         if accepted and difficulty > 0:
             metrics.WORKER_HASHES_FORWARDED.labels(worker).inc(difficulty * HASHES_PER_DIFFICULTY)
-        session.reply(msg_id, accepted)
+        session.reply(msg_id, accepted is True)
+        if accepted is not None:
+            self._count_pool_verdict(session.host, accepted)
+
+    def _count_pool_verdict(self, host: str, accepted: bool) -> None:
+        """Net pool refusals against accepts; quarantine the address at the limit.
+
+        The pool bans the proxy's address, so the whole fleet, on its reject
+        ratio. Netting lets an honest rig lose the odd share (say, across a
+        difficulty change) without ever reaching the limit.
+        """
+        limit = self.cfg.max_pool_rejects
+        if not limit:
+            return
+        count = self._pool_rejects.get(host, 0) + (-1 if accepted else 1)
+        if count <= 0:
+            self._pool_rejects.pop(host, None)
+        elif count < limit:
+            self._pool_rejects[host] = count
+        else:
+            self._pool_rejects.pop(host, None)
+            self._quarantined[host] = time.monotonic() + self.cfg.quarantine_seconds
+            for session in list(self.sessions):
+                if session.host == host:
+                    session.close(metrics.DROP_POOL_REJECTS)
+
+    def _is_quarantined(self, host: str) -> bool:
+        until = self._quarantined.get(host)
+        if until is None:
+            return False
+        if time.monotonic() < until:
+            return True
+        del self._quarantined[host]
+        return False
 
     def _reject_malformed(self, session: Session, msg_id: Any, reason: str) -> None:
         """Answer (when possible) and count a strike; drop the gateway at the limit,

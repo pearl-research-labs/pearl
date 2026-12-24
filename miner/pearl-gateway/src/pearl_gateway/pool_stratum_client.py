@@ -93,8 +93,8 @@ class PoolStratumClient:
         ntime_hex: str,
         zkcert_hex: str,
         extranonce2_hex: str | None = None,
-    ) -> bool:
-        """Send mining.submit with a ZKCertificate to the pool. Returns True if accepted."""
+    ) -> bool | None:
+        """Send mining.submit with a ZKCertificate to the pool. True only if accepted."""
         return await submit_share(
             self._conn, self.stratum_user, job_id, ntime_hex, zkcert_hex, extranonce2_hex
         )
