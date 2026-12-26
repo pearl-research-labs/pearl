@@ -208,14 +208,17 @@ class MinerRpcServer:
         current = self._current_header()
         if mining_job.incomplete_header_bytes != current:
             logger.info("Rejecting submitPlainProof for a stale job")
+            metrics.stale_proofs_dropped.inc()
             return self._jsonrpc_error(-32000, "stale job", request_id)
 
         if len(self._pending) >= self._max_pending:
             # Entries for a previous job would be dropped at dequeue anyway; evict them
             # so they cannot crowd out a proof for the current job.
+            queued = len(self._pending)
             self._pending = deque(
                 entry for entry in self._pending if entry[1].incomplete_header_bytes == current
             )
+            metrics.stale_proofs_dropped.inc(queued - len(self._pending))
         if len(self._pending) >= self._max_pending:
             logger.warning("Proof submission queue full, rejecting submitPlainProof")
             return self._jsonrpc_error(-32000, "proof submission queue full", request_id)
@@ -252,11 +255,13 @@ class MinerRpcServer:
         template = self.work_cache.current_template
         if template is None:
             logger.info("No current job; dropping queued submission")
+            metrics.stale_proofs_dropped.inc()
             return
 
         current_header = template.header.serialize_without_proof_commitment()
         if mining_job.incomplete_header_bytes != current_header:
             logger.info("Job changed since submission was queued; dropping stale proof")
+            metrics.stale_proofs_dropped.inc()
             return
         if template.share_bits is not None:
             # Pool mode: check what the proof achieved, not the target the miner

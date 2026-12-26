@@ -159,6 +159,7 @@ class PoolSubmissionService(SubmissionService):
             # new session's template carries a different extranonce1.
             if self.work_cache.current_template is not template:
                 logger.info("Job changed during proving; skipping stale submission")
+                metrics.stale_proofs_dropped.inc()
                 return {"status": "skipped: stale job"}
 
             self.submitted_blocks += 1
