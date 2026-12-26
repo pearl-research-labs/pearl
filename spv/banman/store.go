@@ -80,6 +80,9 @@ func NewStore(db walletdb.DB) (Store, error) {
 // database.
 type banStore struct {
 	db walletdb.DB
+
+	// now returns the current time. It is time.Now outside of tests.
+	now func() time.Time
 }
 
 // A compile-time constraint to ensure banStore satisfies the Store interface.
@@ -88,7 +91,7 @@ var _ Store = (*banStore)(nil)
 // newBanStore creates a concrete implementation of the Store interface backed
 // by a database.
 func newBanStore(db walletdb.DB) (*banStore, error) {
-	s := &banStore{db: db}
+	s := &banStore{db: db, now: time.Now}
 
 	// We'll ensure the expected buckets are created upon initialization.
 	err := walletdb.Update(db, func(tx walletdb.ReadWriteTx) error {
@@ -135,7 +138,7 @@ func (s *banStore) BanIPNet(ipNet *net.IPNet, reason Reason, duration time.Durat
 		}
 		k := ipNetBuf.Bytes()
 
-		return addBannedIPNet(banIndex, reasonIndex, k, reason, duration)
+		return addBannedIPNet(banIndex, reasonIndex, k, reason, s.now().Add(duration))
 	})
 }
 
@@ -173,10 +176,9 @@ func (s *banStore) UnbanIPNet(ipNet *net.IPNet) error {
 
 // addBannedIPNet adds an entry to the ban store for the given IP network.
 func addBannedIPNet(banIndex, reasonIndex walletdb.ReadWriteBucket,
-	ipNetKey []byte, reason Reason, duration time.Duration) error {
+	ipNetKey []byte, reason Reason, banExpiration time.Time) error {
 
 	var v [8]byte
-	banExpiration := time.Now().Add(duration)
 	byteOrder.PutUint64(v[:], uint64(banExpiration.Unix()))
 
 	if err := banIndex.Put(ipNetKey, v[:]); err != nil {
@@ -212,7 +214,7 @@ func (s *banStore) Status(ipNet *net.IPNet) (Status, error) {
 
 		// If the IP network's ban duration has expired, we can remove
 		// its entry from the store.
-		if !time.Now().Before(status.Expiration) {
+		if !s.now().Before(status.Expiration) {
 			return removeBannedIPNet(banIndex, reasonIndex, k)
 		}
 
