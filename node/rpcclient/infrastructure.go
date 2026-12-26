@@ -76,6 +76,11 @@ var (
 
 	// ErrEmptyBatch is an error to describe that there is nothing to send.
 	ErrEmptyBatch = errors.New("batch is empty")
+
+	// ErrRequestNotResent is the error a long running request (see ignoreResends) returns when the websocket
+	// connection dropped before it was answered. The client does not send such a request again on reconnect, so the
+	// caller has to issue it again if it still needs it.
+	ErrRequestNotResent = errors.New("the connection to the RPC server was lost and the request was not resent")
 )
 
 const (
@@ -667,9 +672,10 @@ func (c *Client) resendRequests() {
 
 		jReq := e.Value.(*jsonRequest)
 		if _, ok := ignoreResends[jReq.method]; ok {
-			// If a request is not sent on reconnect, remove it
-			// from the request structures, since no reply is
-			// expected.
+			// If a request is not sent on reconnect, no reply will
+			// come: answer it with an error so its caller returns,
+			// and remove it from the request structures.
+			jReq.responseChan <- &Response{err: ErrRequestNotResent}
 			delete(c.requestMap, jReq.id)
 			c.requestList.Remove(e)
 		} else {
@@ -785,8 +791,15 @@ out:
 // provided response channel.
 func (c *Client) handleSendPostMessage(ctx context.Context, jReq *jsonRequest) {
 	tries := c.config.HTTPPostTries
-	if tries < 1 {
-		tries = 10
+	// A transport failure can follow a successful wallet commit. Never
+	// apply the client's read retry policy to a payment or manual action.
+	switch jReq.method {
+	case "sendmany", "sendpayment", "rebroadcasttransaction", "removetransaction":
+		tries = 1
+	default:
+		if tries < 1 {
+			tries = 10
+		}
 	}
 	c.sendPostRequestAndRespond(ctx, jReq, tries)
 }
@@ -882,7 +895,14 @@ retryloop:
 }
 
 func (c *Client) sendPostRequestAndRespond(ctx context.Context, jReq *jsonRequest, tries int) {
-	res, err := sendPostRequestWithRetry(ctx, jReq, tries, c.httpClient, c.config, c.httpURL, c.batch)
+	client := c.httpClient
+	if jReq.method == "rebroadcasttransaction" {
+		// Up to 25 sequential announcements can take five seconds each.
+		relayClient := *client
+		relayClient.Timeout = 3 * time.Minute
+		client = &relayClient
+	}
+	res, err := sendPostRequestWithRetry(ctx, jReq, tries, client, c.config, c.httpURL, c.batch)
 
 	if errors.Is(err, context.Canceled) && errors.Is(context.Cause(ctx), ErrClientShutdown) {
 		err = ErrClientShutdown
@@ -1293,9 +1313,9 @@ type ConnConfig struct {
 	HTTPPostMode bool
 
 	// HTTPPostTries is the number of times an HTTP POST request is attempted
-	// before giving up.  Values less than one fall back to the default of
-	// 10.  A value of one disables retries, which is appropriate for
-	// one-shot clients that prefer to fail fast.
+	// before giving up. Values less than one default to 10. Individual wallet
+	// payment, removal and rebroadcast requests always have one attempt.
+	// Use one to disable retries for the whole client.
 	HTTPPostTries int
 
 	// ExtraHeaders specifies the extra headers when perform request. It's

@@ -109,6 +109,22 @@ function Get-ConfValue([string]$Key, [string]$File) {
 	$null
 }
 
+# Copies an existing config next to itself before it is replaced, so the user's own settings are not lost.
+# The copy takes the folder's permissions, as the config written in its place does. Returns the backup path.
+# Throws when no copy could be made; an existing backup is never overwritten.
+function Backup-ConfigFile([string]$File) {
+	$base = "$File.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+	$backup = $base
+	for ($n = 1; Test-Path -LiteralPath $backup; $n++) { $backup = "$base-$n" }
+	try {
+		# overwrite=false: fails rather than write over a file created under this name meanwhile.
+		[IO.File]::Copy($File, $backup, $false)
+	} catch {
+		throw "cannot back up $File; it was not replaced ($($_.Exception.Message))"
+	}
+	$backup
+}
+
 function Test-ConfigHasSecrets([string]$Name, [string]$File) {
 	$keys = switch ($Name) {
 		'oyster' { @('username', 'password') }
@@ -127,7 +143,7 @@ function Get-ConfigBody([string]$Name) {
 ; Default mainnet configuration for pearld.
 ; RPC is bound to localhost only. TLS remains enabled by default.
 ; P2P still listens on all interfaces so the node can sync with the network.
-; txindex helps prlctl / explorers; oyster defaults to SPV and does not require it.
+; txindex helps prlctl and explorers. Oyster uses P2P and does not require it.
 
 rpcuser=$RpcUser
 rpcpass=$RpcPass
@@ -141,16 +157,12 @@ txindex=1
 [Application Options]
 
 ; Default mainnet configuration for oyster.
-; Syncs via SPV (neutrino) by default — no local pearld required for chain data.
+; Discovers P2P peers automatically. Set connect=127.0.0.1:44108 to use only your own node.
 ; Wallet RPC is bound to localhost only. TLS remains enabled by default.
-; username/password authenticate wallet RPC (prlctl --wallet) and optional pearld RPC.
+; username/password authenticate wallet RPC (prlctl --wallet).
 
-usespv=1
 username=$RpcUser
 password=$RpcPass
-pearldusername=$RpcUser
-pearldpassword=$RpcPass
-rpcconnect=127.0.0.1:44107
 rpclisten=127.0.0.1:44207
 rpclisten=[::1]:44207
 "@
@@ -307,16 +319,44 @@ Examples:
 	$created = $false
 	foreach ($name in @('pearld', 'oyster', 'prlctl')) {
 		$dest = Get-AppConfigPath $name
+		# Even a wallet file without credentials can restrict peer selection.
+		if ($name -eq 'oyster' -and (Test-Path -LiteralPath $dest -PathType Leaf)) {
+			Write-InstallLog "kept existing config -> $dest"
+			if (-not (Test-ConfigHasSecrets $name $dest)) {
+				Write-InstallLog 'check username and password in oyster.conf or supply wallet RPC credentials at launch'
+			}
+			$removedKeys = 'usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls|' +
+				'proxy|proxyuser|proxypass|rpcmaxwebsockets|createtemp'
+			$obsolete = foreach ($line in Get-Content -LiteralPath $dest) {
+				if ($line -match "^\s*($removedKeys)\s*=") {
+					$Matches[1].ToLowerInvariant()
+				}
+			}
+			if ($obsolete) {
+				$keys = ($obsolete | Select-Object -Unique) -join ', '
+				Write-InstallLog "Oyster will not start with these settings in oyster.conf: $keys"
+				Write-InstallLog 'Back up the file and remove those keys. Set connect=host:port for exclusive P2P.'
+				Write-InstallLog "Upgrade guide: https://github.com/$Repo/blob/master/wallet/docs/user/p2p-upgrade.md"
+			}
+			continue
+		}
 		if (Test-ConfigHasSecrets $name $dest) {
 			Write-InstallLog "kept existing config -> $dest"
 			continue
 		}
+		$backup = $null
+		if (Test-Path -LiteralPath $dest -PathType Leaf) { $backup = Backup-ConfigFile $dest }
 		Write-FileAtomic $dest (Get-ConfigBody $name)
-		Write-InstallLog "wrote config -> $dest"
+		if ($backup) {
+			Write-InstallLog "replaced config -> $dest"
+			Write-InstallLog "previous config saved -> $backup"
+		} else {
+			Write-InstallLog "wrote config -> $dest"
+		}
 		$created = $true
 	}
 	if ($created) {
-		Write-InstallLog 'RPC username/password were auto-generated; no -u/-P flags needed'
+		Write-InstallLog 'New config files include RPC credentials'
 	}
 
 	$installedBins = $Binaries + ($OptionalBinaries | Where-Object { Test-Path -LiteralPath (Join-Path $BinDir "$_.exe") })
@@ -333,13 +373,13 @@ pearl-install: done ($Version)
 Binaries:
 $binLines
 
-Configs (OS default locations, shared RPC credentials):
+Configs (OS default locations):
 $configLines
 
-Next steps (no -u/-P/-C needed):
+First run with default settings:
   pearld
   oyster --create
-  oyster                 # SPV sync by default
+  oyster                 # P2P sync with automatic peer discovery
   prlctl getinfo
   prlctl --wallet getinfo$oystercliLine
 "@ | Write-Host

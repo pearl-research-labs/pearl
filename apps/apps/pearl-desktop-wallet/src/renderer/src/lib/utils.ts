@@ -22,8 +22,7 @@ export function getErrorMessage(
     }
   }
 
-  // Optionally remove leading "Error:" prefix for cleaner messages
-  errorMessage = errorMessage.replace(/^Error:\s*/i, '');
+  errorMessage = errorMessage.replace(/^(?:Rpc)?Error:\s*/i, '');
 
   return errorMessage || fallbackMessage;
 }

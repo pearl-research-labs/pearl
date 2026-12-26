@@ -8,21 +8,17 @@ contract around that: how to connect, which methods exist, and what is stable.
 
 ## Connecting
 
-| | |
-| --- | --- |
-| POST | `/` |
-| Websocket | `/ws` |
+The server speaks HTTP POST only: send each request as a POST to `/`. It does
+not accept websocket connections, and it does not push notifications; clients
+poll.
 
-Both require HTTP Basic authentication. Oyster will not start the RPC server
-unless `--username` and `--password` are set. A missing or wrong password is
-HTTP 401.
+Requests require HTTP Basic authentication. Oyster will not start the RPC
+server unless `--username` and `--password` are set. A missing or wrong
+password is HTTP 401.
 
 POST bodies are JSON-RPC 1.0 (`jsonrpc`, `method`, `params`, `id`) and are
-limited to 4 MiB. At most 10 POST clients and 25 websocket clients are served
-at once (`--rpcmaxclients`, `--rpcmaxwebsockets`).
-
-The websocket endpoint uses the same methods. Authenticate with HTTP Basic on
-the upgrade request. Server pushes are not sent on this socket; clients poll.
+limited to 4 MiB. Use integer JSON literals for grain amounts and counts,
+without decimal points or exponents. At most 10 clients are served at once (`--rpcmaxclients`).
 
 ## TLS
 
@@ -34,11 +30,16 @@ should trust that certificate.
 | --- | --- |
 | `--rpccert`, `--rpckey` | Use this certificate pair instead of the generated one |
 | `--onetimetlskey` | Generate a new pair each startup and write only the certificate. Refuses to start if the key file already exists |
-| `--noservertls` | Serve plain HTTP |
+| `--noservertls` | Serve plain HTTP. Only allowed when every `--rpclisten` address is a loopback address |
 
-When TLS is on, the server requires TLS 1.3 and pins ALPN to HTTP/1.1 so
-websocket upgrades keep working. Clients that only support TLS 1.2 cannot
-connect.
+With `--noservertls`, Oyster refuses to start unless every RPC listener is a
+loopback address: `localhost`, an address in 127.0.0.0/8, or `::1`. A wildcard
+(`0.0.0.0`, `::`), an empty host (`:44207`), any other IP address and any other
+host name (host names are not resolved) are not loopback. The default
+listeners are loopback.
+
+When TLS is on, the server requires TLS 1.3 and pins ALPN to HTTP/1.1.
+Clients that only support TLS 1.2 cannot connect.
 
 ## Listen address
 
@@ -57,66 +58,212 @@ on more than one address.
 
 Logs for this server use the `RPCS` subsystem (`--debuglevel=RPCS=trace`).
 
-## Methods that need pearld
-
-These handlers run only when the chain backend is a pearld RPC client. With
-`--usespv`, or before that client is connected, they return
-`Chain RPC is inactive`:
-
-- `getinfo`
-- `help` (once a chain client is connected; a pearld client is required for the chain-aware help text)
-- `listsinceblock`
-- `sendfrom`
-- `signrawtransaction`
-
-Any method Oyster does not implement itself is forwarded to pearld on that
-same connection. Forwarding has the same requirement. `sendrawtransaction`
-is one of those forwarded methods: Oyster does not implement it, and it is
-not available in SPV mode.
-
 ## Methods
 
-Parameter and result details come from `help` with the method name.
+Oyster uses outbound P2P connections to sync and relay payments. Its wallet
+RPC server still accepts calls from clients. It no longer forwards any method
+to pearld. Unsupported calls, including `sendrawtransaction`, return
+`Method not found` (-32601). Use `help` with a wallet method name for the
+current parameters and result fields. `getinfo` reports wallet fields only.
 
 ### Addresses and accounts
 
-- `createnewaccount`
+The default account is account zero even if it was renamed. In address
+requests and balances, an empty account string selects account zero. An
+explicit name always follows the named account.
+Legacy unreviewed sends still require a name or `"*"` when taking an account.
+
+`getbalancesnapshot`, `getpaymentquote` and `sendpayment` take no account
+argument. They always read and pay from the whole wallet. In `sendmany`, the
+account `"*"` pays from the whole wallet too, as `"*"` reads the whole
+wallet in `getbalance`. A whole-wallet payment still pays from the coins of
+one account when one can: the default account first, then the others in
+account order. A payment that no single account can fund joins coins of
+several accounts in one transaction, which links them on-chain. Max spends
+every eligible coin. Change goes to the default account. In `sendmany`, an
+empty string or a name pays from that account only and returns change to it.
+
+Oyster no longer creates or renames accounts. `createnewaccount`,
+`renameaccount`, `getaccount` and `getaccountaddress` return
+`Method not found` (-32601). A new wallet has one account, `default`.
+Existing accounts keep working: Oyster lists them under their current
+names, shows their balances and addresses, and receives and pays from them.
+`getnewaddress` returns a fresh address on every call, and
+`validateaddress` reports the account of a wallet address. To keep funds
+apart, use separate wallets.
+
 - `dumpprivkey`
-- `getaccount`
-- `getaccountaddress`
 - `getaddressesbyaccount`
 - `getnewaddress`
 - `getrawchangeaddress`
-- `importprivkey`
-- `keypoolrefill`
-- `renameaccount`
 - `validateaddress`
 
 ### Balances and history
 
 - `getbalance`
-- `getreceivedbyaccount`
+- `getbalancesnapshot`
 - `getreceivedbyaddress`
 - `gettransaction`
-- `getunconfirmedbalance`
 - `listaccounts`
 - `listaddresstransactions`
 - `listalltransactions`
-- `listreceivedbyaccount`
-- `listreceivedbyaddress`
+- `listsinceblock`
 - `listtransactions`
 
-`getunconfirmedbalance` takes an account. Bitcoin Core's method of the same
-name does not.
+**Compatibility change for `gettransaction`**
+
+`amount` is the net payment in PRL, excluding the known fee. A transfer to
+another receive address in the same wallet has an amount of zero. The wallet
+reports a known fee as a negative value when it paid every input. The
+top-level `fee` is omitted for zero or unknown fees, including transactions
+where another party contributed inputs.
+
+For exact values use `amount_grains` and `fee_grains` in `gettransaction`,
+its details, and transaction listings. Both use the same signs as their PRL
+counterparts. Zero values and unknown fees are omitted.
+
+`details` follows the same per-output rules as `listtransactions`. The wallet
+omits individual change outputs and reports the fee only on the first send
+row. An internal transfer with only change outputs has one zero-amount send
+row with its fee, so the pending transaction remains manageable. `listtransactions` counts transactions for `count` and `from`,
+even if one transaction has several rows. `listaddresstransactions` matches
+the complete output script, including the witness version.
+
+Use `lastblock` from `listsinceblock` as the next request's block hash. It
+comes from the same chain view as the results. After a reorganization, retry
+from a known common ancestor if the wallet reports `Block not found`.
 
 ### Coins and sending
 
+- `getpaymentquote`
 - `listlockunspent`
 - `listunspent`
 - `lockunspent`
 - `sendmany`
-- `sendtoaddress`
-- `settxfee`
+- `sendpayment`
+
+#### Review and submit
+
+1. Call `getbalancesnapshot` with the spending depth. It returns integer
+   grains and the verified wallet tip. Confirmed funds include locked coins
+   and exclude the confirmed inputs shown under `reserved`. Verified change,
+   tentative receipts and immature coinbase credits are separate.
+   `available` counts eligible inputs before fees. Balances can be stale
+   offline. Check `status.send_unavailable`.
+2. Call `getpaymentquote` with positional arguments
+   `[address, amountGrains, grainsPer1000vB, minconf, max]`.
+   Set amount to zero for Max. A locked wallet can quote. Review `amount`,
+   `fee`, `total_debit`, `change`, `input_count`, `vsize` and `ancestors`.
+   `inputs` lists the selected inputs in transaction order as
+   `{"txid":"...","vout":n}` objects. No input is reserved yet.
+3. Call `sendpayment` with
+   `[address, amountGrains, grainsPer1000vB, minconf, review]`.
+   Pass the quoted recipient amount even for Max. For example, the review
+   `{"fee_limit":154,"max":false,"ancestors":[],"inputs":[{"txid":"...","vout":0}]}`
+   authorizes a total fee of at most 154 grains, no pending parents and
+   only the quoted inputs. Copy `inputs` from the quote unchanged. Changes
+   to Max, higher fees, different parents or different inputs require a
+   new review. A review is good for one submission: once a payment is
+   recorded from those inputs the same review is refused, so a client
+   that lost a reply checks history instead of sending again. The result
+   contains `txid` and an optional `warning`. Legacy `sendmany` continues
+   to accept PRL amounts and rates and returns a transaction ID string, or
+   this result with `verbose` (see Legacy sends).
+   Use an integer-preserving JSON decoder for grain values.
+
+Handle these errors in the review flow.
+
+| Code | Client action |
+| --- | --- |
+| `-6` | The quote or send lacks eligible funds. Check fees, reservations and the confirmation requirement. |
+| `-8` | Check parameters. If the approved payment changed, quote again and ask for a new review. |
+| `-9` | Oyster refused to send before signing. Inspect `getsyncprogress` and let the user decide when to retry. |
+
+After recording a payment, Oyster returns its transaction ID even if relay
+is uncertain. Show any `warning` and keep the ID for follow-up. A lost
+HTTP response leaves the outcome unknown.
+
+The minimum new payment rate is 1,000 grains per 1,000 virtual bytes
+(0.00001 PRL). The reviewed `fee_limit` is an absolute amount in grains,
+including dust absorbed into the fee.
+
+Spending defaults to one confirmation. At `minconf=0` only verified wallet
+change can supplement confirmed inputs. Incoming pending credits remain
+visible in read queries and appear as unspendable in `listunspent`.
+Show all pending parent IDs before signing. A peer may lack those parents,
+which can delay confirmation. Users can wait for confirmation instead.
+Oyster submits only the new transaction and never retries automatically.
+
+#### Legacy sends
+
+`sendmany` is the one call that pays several recipients in one
+transaction, with amounts and the fee rate in PRL. It records and announces
+the payment once. By default it returns only the transaction ID string,
+which does not tell whether a peer took the payment. Oyster never
+rebroadcasts it automatically, and its inputs stay reserved until it
+confirms or you act. Pass `true` as the optional last argument, `verbose`,
+to get the `sendpayment` result instead: `txid` and an optional `warning`.
+`verbose` follows `minconf` and `comment`. Pass `null` for the optional
+arguments you skip. Oyster also logs each warning of a legacy send with
+its transaction ID, whether or not the caller asked for it.
+
+Oyster no longer offers `sendtoaddress` and `sendfrom`. They return
+`Method not found` (-32601). To pay one recipient, use `sendpayment` with a
+reviewed quote, or `sendmany` with one entry and the account as its first
+argument.
+
+A `warning` means the payment is recorded but a peer rejected it, no peer
+requested it, or Oyster could not watch it until the next sync. After a
+relay warning, rebroadcast the payment with `rebroadcasttransaction` or
+forget it with `removetransaction`, as described under Manage a pending
+payment. A warning is never an error: an error still means nothing
+was recorded or announced, and sending again after a warning could pay
+the recipient twice.
+
+#### Manage a pending payment
+
+Disable automatic HTTP retries for wallet writes. The Go RPC client always
+attempts each individual payment, removal or rebroadcast once. Submit these
+calls separately. Check history before submitting again after a lost reply.
+`gettransaction` with `[txid, false, true]` includes pending `ancestors` and
+`descendants` when present. Show the affected IDs and get explicit approval.
+
+- `rebroadcasttransaction` takes `[txid, ancestors]`. It reuses the original
+  signed bytes, parents first. A silent peer may already have the payment.
+  Check `announced` for the IDs requested by peers, including those
+  subsequently rejected. A request does not imply acceptance. A `warning` can
+  accompany an empty list when no peer requested the payment, or a partial
+  list if the relay stopped early. Allow three minutes for a full chain
+  of 25 transactions. A lost reply leaves the relay outcome uncertain.
+- `removetransaction` takes `[txid, descendants]`. It forgets the payment
+  and those pending descendants locally and releases their inputs. **This
+  cannot guarantee cancellation.** Peers may still confirm the original.
+  Creating another payment could pay the recipient twice.
+
+If a removal reply is lost, read `gettransaction` once. Positive
+confirmations mean it was mined. A record with zero confirmations and
+an empty `blockhash` is still pending locally. If a block is listed above
+the wallet checkpoint, wait for synchronization. Error `-5` means the
+local record is absent. If history cannot be read, report the outcome
+as unknown. Local absence cannot rule out confirmation
+on the network.
+
+Rebroadcast keeps inputs reserved. During relay, `getbalancesnapshot`
+counts change from the transaction as `pending` and excludes it from
+`available`, even with `minconf=0`. Eligibility is recalculated on the
+next read after relay finishes.
+
+Omitting a list approves an empty list. Both calls reject a changed set.
+A confirmed competing spend removes the displaced payment and descendants.
+If that block detaches, the competing spend may remain pending. The wallet
+can recover displaced records only if it observes them again.
+
+Keys imported with earlier releases are not supported. The wallet ignores
+them: it has no `imported` account, does not watch their addresses, and does
+not count or spend coins on them. Earlier payments to them stay in the
+transaction history. The keys stay in `wallet.db`. To get such a key, run
+oyster v1.6.0 on a copy of the wallet directory, unlock the wallet with
+`walletpassphrase`, and use `dumpprivkey`.
 
 ### Chain
 
@@ -125,6 +272,11 @@ name does not.
 - `getbestblockhash`
 - `getblockcount`
 - `getsyncprogress`
+
+Use `prlctl --wallet chainsynced` and `prlctl --wallet walletislocked`
+over HTTP. `getinfo.connections` reports the peer count when available.
+For send readiness use `getsyncprogress`. Check `send_unavailable` even
+when `synced` is true because a peer may decline transaction relay.
 
 ### Messages and locking
 
@@ -135,46 +287,30 @@ name does not.
 - `walletpassphrase`
 - `walletpassphrasechange`
 
+`signmessage` and `verifymessage` use Oyster’s original Taproot message
+format. It encodes the message in an `OP_RETURN` output of a virtual
+version-2 transaction. BIP-322 verifiers use a different transaction format.
+
 ### Oyster extensions
 
 These are not part of the Bitcoin Core wallet API. They are stable under the
 policy below.
 
 - `chainsynced`
-- `createnewaccount`
+- `getbalancesnapshot`
 - `getbestblock`
+- `getpaymentquote`
 - `getsyncprogress`
-- `getunconfirmedbalance`
 - `listaddresstransactions`
 - `listalltransactions`
 - `rebroadcasttransaction`
 - `removetransaction`
-- `renameaccount`
 - `walletislocked`
 
 ### Process
 
-- `stop` shuts the oyster process down. It is not a wallet method; an
-  authorized client may call it on POST or the websocket.
-
-## Unimplemented
-
-These names are recognized and return "Method unimplemented":
-
-- `backupwallet`
-- `dumpwallet`
-- `getwalletinfo`
-- `importwallet`
-- `listaddressgroupings`
-
-## Unsupported
-
-These Bitcoin Core methods do not fit Oyster's wallet and return
-"Request unsupported by Oyster":
-
-- `encryptwallet` (wallets are created encrypted)
-- `move`
-- `setaccount`
+- `stop` shuts the oyster process down. It is not a wallet method; any
+  authorized client may call it.
 
 ## Stability
 

@@ -21,53 +21,6 @@ import (
 	"golang.org/x/term"
 )
 
-// ProvideSeed is used to prompt for the wallet seed which maybe required during
-// upgrades.
-func ProvideSeed() ([]byte, error) {
-	reader := bufio.NewReader(os.Stdin)
-	for {
-		fmt.Print("Enter existing wallet seed: ")
-		seedStr, err := reader.ReadString('\n')
-		if err != nil {
-			return nil, err
-		}
-		seedStr = strings.TrimSpace(strings.ToLower(seedStr))
-
-		seed, err := hex.DecodeString(seedStr)
-		if err != nil || len(seed) < hdkeychain.MinSeedBytes ||
-			len(seed) > hdkeychain.MaxSeedBytes {
-
-			fmt.Printf("Invalid seed specified.  Must be a "+
-				"hexadecimal value that is at least %d bits and "+
-				"at most %d bits\n", hdkeychain.MinSeedBytes*8,
-				hdkeychain.MaxSeedBytes*8)
-			continue
-		}
-
-		return seed, nil
-	}
-}
-
-// ProvidePrivPassphrase is used to prompt for the private passphrase which
-// maybe required during upgrades.
-func ProvidePrivPassphrase() ([]byte, error) {
-	prompt := "Enter the private passphrase of your wallet: "
-	for {
-		fmt.Print(prompt)
-		pass, err := term.ReadPassword(int(os.Stdin.Fd()))
-		if err != nil {
-			return nil, err
-		}
-		fmt.Print("\n")
-		pass = bytes.TrimSpace(pass)
-		if len(pass) == 0 {
-			continue
-		}
-
-		return pass, nil
-	}
-}
-
 // promptList prompts the user with the given prefix, list of valid responses,
 // and default list entry to use.  The function will repeat the prompt to the
 // user until they enter a valid response.
@@ -155,12 +108,7 @@ func promptPass(_ *bufio.Reader, prefix string, confirm bool) ([]byte, error) {
 	}
 }
 
-// PrivatePass prompts the user for a private passphrase with varying behavior
-// depending on whether the passed legacy keystore exists.  When it does, the
-// user is prompted for the existing passphrase which is then used to unlock it.
-// On the other hand, when the legacy keystore is nil, the user is prompted for
-// a new private passphrase.  All prompts are repeated until the user enters a
-// valid response.
+// PrivatePass prompts for a new wallet passphrase and confirms it.
 func PrivatePass(reader *bufio.Reader) ([]byte, error) {
 	return promptPass(reader, "Enter the private passphrase for your new wallet", true)
 }
@@ -230,31 +178,31 @@ func PublicPass(reader *bufio.Reader, privPass []byte,
 	return pubPass, nil
 }
 
-// Seed prompts the user whether they want to use an existing wallet generation
-// seed.  When the user answers no, a seed will be generated and displayed to
-// the user along with prompting them for confirmation.  When the user answers
-// yes, a the user is prompted for it.  All prompts are repeated until the user
-// enters a valid response.
-func Seed(reader *bufio.Reader) ([]byte, error) {
-	// Ascertain the wallet generation seed.
+// GenerateSeed returns a new mnemonic and the BIP32 seed it represents.
+func GenerateSeed() (string, []byte, error) {
+	entropy, err := hdkeychain.GenerateSeed(hdkeychain.RecommendedSeedLen)
+	if err != nil {
+		return "", nil, err
+	}
+	mnemonic, err := bip39.NewMnemonic(entropy)
+	if err != nil {
+		return "", nil, err
+	}
+	return mnemonic, bip39.NewSeed(mnemonic, ""), nil
+}
+
+// Seed prompts for a seed and reports whether it restores an existing wallet.
+func Seed(reader *bufio.Reader) (seed []byte, restored bool, err error) {
 	useUserSeed, err := promptListBool(reader, "Do you have an "+
 		"existing wallet seed you want to use?", "no")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !useUserSeed {
-		// Generate 16-byte (128-bit) entropy → 12-word BIP39 mnemonic.
-		// Derive the 64-byte BIP32 master seed via PBKDF2 (standard BIP39).
-		entropy, err := hdkeychain.GenerateSeed(hdkeychain.RecommendedSeedLen)
+		mnemonic, seed, err := GenerateSeed()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		mnemonic, err := bip39.NewMnemonic(entropy)
-		if err != nil {
-			return nil, err
-		}
-		seed := bip39.NewSeed(mnemonic, "")
-
 		fmt.Println("Your wallet mnemonic seed phrase is:")
 		fmt.Println(mnemonic)
 		fmt.Println("IMPORTANT: Keep the seed phrase in a safe place as you\n" +
@@ -269,7 +217,7 @@ func Seed(reader *bufio.Reader) ([]byte, error) {
 				`and secure location, enter "OK" to continue: `)
 			confirmSeed, err := reader.ReadString('\n')
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			confirmSeed = strings.TrimSpace(confirmSeed)
 			confirmSeed = strings.Trim(confirmSeed, `"`)
@@ -278,32 +226,47 @@ func Seed(reader *bufio.Reader) ([]byte, error) {
 			}
 		}
 
-		return seed, nil
+		return seed, false, nil
 	}
 
 	for {
 		fmt.Print("Enter existing wallet seed (BIP39 mnemonic or hex): ")
 		seedStr, err := reader.ReadString('\n')
 		if err != nil {
-			return nil, err
-		}
-		seedStr = strings.TrimSpace(seedStr)
-
-		// Accept a BIP39 mnemonic phrase.
-		if bip39.IsMnemonicValid(strings.ToLower(seedStr)) {
-			return bip39.NewSeed(strings.ToLower(seedStr), ""), nil
+			return nil, false, err
 		}
 
-		// Fall back to hex for backward compatibility.
-		seed, err := hex.DecodeString(strings.ToLower(seedStr))
-		if err != nil || len(seed) < hdkeychain.MinSeedBytes ||
-			len(seed) > hdkeychain.MaxSeedBytes {
-
+		seed, err := ParseSeed(seedStr)
+		if err != nil {
 			fmt.Println("Invalid seed. Enter a 12-24 word BIP39 mnemonic or a " +
 				"hexadecimal value.")
 			continue
 		}
 
-		return seed, nil
+		return seed, true, nil
 	}
+}
+
+// ParseSeed returns the wallet seed for a user-supplied BIP39 mnemonic or, for backward compatibility, a hex seed.
+// Both --create and --createfromfile use it, so the two accept the same input and derive the same seed from it.
+func ParseSeed(s string) ([]byte, error) {
+	phrase := NormalizeMnemonic(s)
+	if bip39.IsMnemonicValid(phrase) {
+		return bip39.NewSeed(phrase, ""), nil
+	}
+
+	seed, err := hex.DecodeString(phrase)
+	if err != nil || len(seed) < hdkeychain.MinSeedBytes || len(seed) > hdkeychain.MaxSeedBytes {
+		return nil, fmt.Errorf("invalid seed: must be a BIP39 mnemonic or hex string (%d-%d bits)",
+			hdkeychain.MinSeedBytes*8, hdkeychain.MaxSeedBytes*8)
+	}
+	return seed, nil
+}
+
+// NormalizeMnemonic lower-cases a BIP39 phrase and separates its words with single spaces.  bip39.IsMnemonicValid
+// splits on any whitespace but bip39.NewSeed hashes the raw string, so a phrase must be normalised before both or an
+// extra space, tab or newline between words passes validation and silently derives a different wallet.  The English
+// word list is ASCII, so no Unicode normalisation is needed.
+func NormalizeMnemonic(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
 }

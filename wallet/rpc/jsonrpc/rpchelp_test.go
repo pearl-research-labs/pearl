@@ -15,95 +15,145 @@
 package jsonrpc
 
 import (
+	"fmt"
+
 	"strings"
+	"sync"
+
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcjson"
+	"github.com/pearl-research-labs/pearl/node/chaincfg"
+
+	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/internal/rpchelp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func serverMethods() map[string]struct{} {
-	m := make(map[string]struct{})
-	for method, handlerData := range rpcHandlers {
-		if !handlerData.noHelp {
-			m[method] = struct{}{}
-		}
-	}
-	return m
+// wantHelp returns the help the help handler is expected to answer with: the texts keyed by method and the usages.
+func wantHelp(t *testing.T) (map[string]string, string) {
+	t.Helper()
+	texts, usages, err := rpchelp.Generate()
+	require.NoError(t, err)
+	return texts, usages
 }
 
-// TestRPCMethodHelpGeneration ensures that help text can be generated for every
-// method of the RPC server for every supported locale.
-func TestRPCMethodHelpGeneration(t *testing.T) {
-	needsGenerate := false
-
-	defer func() {
-		if needsGenerate && !t.Failed() {
-			t.Error("Generated help texts are out of date: run 'go generate'")
-			return
-		}
-		if t.Failed() {
-			t.Log("Regenerate help texts with 'go generate' after fixing")
-		}
-	}()
-
-	for i := range rpchelp.HelpDescs {
-		svrMethods := serverMethods()
-		locale := rpchelp.HelpDescs[i].Locale
-		generatedDescs := localeHelpDescs[locale]()
-		for _, m := range rpchelp.Methods {
-			delete(svrMethods, m.Method)
-
-			helpText, err := btcjson.GenerateHelp(m.Method, rpchelp.HelpDescs[i].Descs, m.ResultTypes...)
-			if err != nil {
-				t.Errorf("Cannot generate '%s' help for method '%s': missing description for '%s'",
-					locale, m.Method, err)
-				continue
-			}
-			if !needsGenerate && helpText != generatedDescs[m.Method] {
-				needsGenerate = true
-			}
-		}
-
-		for m := range svrMethods {
-			t.Errorf("Missing '%s' help for method '%s'", locale, m)
-		}
+// noHelpFor is the error help answers for a method the wallet has no help for.
+func noHelpFor(method string) *btcjson.RPCError {
+	return &btcjson.RPCError{
+		Code:    btcjson.ErrRPCInvalidParameter,
+		Message: fmt.Sprintf("No help for method '%s'", method),
 	}
 }
 
-// TestRPCMethodUsageGeneration ensures that single line usage text can be
-// generated for every supported request of the RPC server.
-func TestRPCMethodUsageGeneration(t *testing.T) {
-	needsGenerate := false
+// TestHelpTable takes over from the generator the check that every method has help: help for every method in
+// rpchelp.Methods and every handler builds without a missing description, and the usages list one line per method,
+// in the order of rpchelp.Methods.
+func TestHelpTable(t *testing.T) {
+	texts, usages, err := rpchelp.Generate()
+	require.NoError(t, err)
 
-	defer func() {
-		if needsGenerate && !t.Failed() {
-			t.Error("Generated help usages are out of date: run 'go generate'")
-			return
-		}
-		if t.Failed() {
-			t.Log("Regenerate help usage with 'go generate' after fixing")
-		}
-	}()
-
-	svrMethods := serverMethods()
-	usageStrs := make([]string, 0, len(rpchelp.Methods))
-	for _, m := range rpchelp.Methods {
-		delete(svrMethods, m.Method)
-
-		usage, err := btcjson.MethodUsageText(m.Method)
-		if err != nil {
-			t.Errorf("Cannot generate single line usage for method '%s': %v",
-				m.Method, err)
-		}
-
-		if !t.Failed() {
-			usageStrs = append(usageStrs, usage)
-		}
+	methods := make([]string, len(rpchelp.Methods))
+	for i, m := range rpchelp.Methods {
+		methods[i] = m.Method
 	}
 
-	if !t.Failed() {
-		usages := strings.Join(usageStrs, "\n")
-		needsGenerate = usages != requestUsages
+	t.Run("a text per method", func(t *testing.T) {
+		for _, method := range methods {
+			require.NotEmpty(t, texts[method], method)
+		}
+		require.Equal(t, len(methods), len(texts), "texts for methods not in rpchelp.Methods")
+	})
+
+	t.Run("a usage line per method in order", func(t *testing.T) {
+		lines := strings.Split(usages, "\n")
+		require.Equal(t, len(methods), len(lines), "usage lines")
+		for i, line := range lines {
+			usage, err := btcjson.MethodUsageText(methods[i])
+			require.NoError(t, err)
+			require.Equal(t, usage, line, methods[i])
+			require.Equal(t, methods[i], strings.Fields(line)[0])
+		}
+	})
+
+	t.Run("every handler has help", func(t *testing.T) {
+		handlers := make([]string, 0, len(rpcHandlers))
+		for method := range rpcHandlers {
+			handlers = append(handlers, method)
+		}
+		require.ElementsMatch(t, handlers, methods)
+	})
+}
+
+// TestHelpOnEveryBackend pins that help answers from the wallet's own help, with the same text and the same errors,
+// whatever the chain backend.
+func TestHelpOnEveryBackend(t *testing.T) {
+	texts, usages := wantHelp(t)
+
+	backends := []struct {
+		name        string
+		chainClient func(t *testing.T) chain.Interface
+	}{
+		{"no chain client", func(*testing.T) chain.Interface { return nil }},
+		{"spv", func(*testing.T) chain.Interface { return &chain.NeutrinoClient{} }},
 	}
+
+	tests := []struct {
+		name    string
+		params  []any
+		want    any
+		wantErr *btcjson.RPCError
+	}{
+		{"usages", nil, usages, nil},
+		{"empty command", []any{""}, usages, nil},
+		{"help", []any{"help"}, texts["help"], nil},
+		{"getinfo", []any{"getinfo"}, texts["getinfo"], nil},
+		{"sendmany", []any{"sendmany"}, texts["sendmany"], nil},
+		{"listsinceblock", []any{"listsinceblock"}, texts["listsinceblock"], nil},
+		{"walletpassphrase", []any{"walletpassphrase"}, texts["walletpassphrase"], nil},
+		{"pearld method", []any{"getblock"}, nil, noHelpFor("getblock")},
+		{"forwarded method", []any{"sendrawtransaction"}, nil, noHelpFor("sendrawtransaction")},
+		{"unknown method", []any{"nosuchmethod"}, nil, noHelpFor("nosuchmethod")},
+	}
+
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			w := newChainTestWallet(t, &chaincfg.SimNetParams, backend.chainClient(t))
+			for _, test := range tests {
+				t.Run(test.name, func(t *testing.T) {
+					resp, rpcErr := callHandler(t, w, "help", test.params...)
+					require.Equal(t, test.wantErr, rpcErr)
+					require.Equal(t, test.want, resp)
+				})
+			}
+		})
+	}
+}
+
+func TestHelpConcurrent(t *testing.T) {
+	texts, usages := wantHelp(t)
+	w := newChainTestWallet(t, &chaincfg.SimNetParams, nil)
+
+	const workers = 16
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			method := rpchelp.Methods[i%len(rpchelp.Methods)].Method
+			params := []any{method}
+			want := any(texts[method])
+			if i%2 == 0 {
+				params, want = nil, usages
+			}
+			request, err := btcjson.NewRequest(btcjson.RpcVersion1, i, "help", params)
+			// assert, not require: require cannot stop the test from another goroutine.
+			if !assert.NoError(t, err) {
+				return
+			}
+			resp, rpcErr := lazyApplyHandler(request, w)()
+			assert.Nil(t, rpcErr, params)
+			assert.Equal(t, want, resp, params)
+		})
+	}
+	wg.Wait()
 }

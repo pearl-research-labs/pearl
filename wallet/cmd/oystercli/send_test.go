@@ -5,57 +5,13 @@
 package main
 
 import (
-	"errors"
-	"fmt"
+	"strings"
 	"testing"
 
-	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestRetryNotRelayedSend(t *testing.T) {
-	notRelayed := &btcjson.RPCError{Code: btcjson.ErrRPCClientNotConnected, Message: "no connected peers"}
-	lookalike := &btcjson.RPCError{Code: btcjson.ErrRPCInternal.Code, Message: "peer says not relayed"}
-	plain := errors.New("not relayed")
-	tests := []struct {
-		name      string
-		err       error
-		wantRetry bool
-		wantErr   error
-	}{
-		{"typed preflight", notRelayed, true, nil},
-		{"wrapped preflight", fmt.Errorf("wrap: %w", notRelayed), true, nil},
-		{"text lookalike", lookalike, false, lookalike},
-		{"wrapped text lookalike", fmt.Errorf("wrap: %w", lookalike), false, lookalike},
-		{"plain text lookalike", plain, false, plain},
-		{"success", nil, false, nil},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			printed := scriptedTerminal(t, "\n")
-			retry, err := retryNotRelayedSend(tt.err)
-			if tt.wantErr != nil {
-				require.ErrorIs(t, err, tt.wantErr)
-			} else {
-				require.NoError(t, err)
-			}
-			assert.Equal(t, tt.wantRetry, retry)
-			output := printed()
-			if tt.wantRetry {
-				assert.Contains(t, output, "funds are untouched")
-				assert.Contains(t, output, "Try again?")
-				assert.Contains(t, output, "[Y/n]")
-			} else {
-				assert.Empty(t, output, "generic errors must not claim untouched funds or offer Retry")
-			}
-		})
-	}
-}
-
-// An empty fee field must select the relay floor, never 0: oyster passes the
-// rate through literally, and a zero-fee transaction is rejected at broadcast
-// with "mempool min fee not met".
 func TestParseFeeRateEmptyUsesRelayFloor(t *testing.T) {
 	rate, _, err := parseFeeRate("")
 	require.NoError(t, err)
@@ -63,7 +19,8 @@ func TestParseFeeRateEmptyUsesRelayFloor(t *testing.T) {
 
 	rate, _, err = parseFeeRate(" 0.0002 ")
 	require.NoError(t, err)
-	assert.Equal(t, 0.0002, rate)
+	assert.EqualValues(t, 20_000, rate)
+	assert.Error(t, validateFeeRate("0.000010005"))
 }
 
 func TestValidateRecipient(t *testing.T) {
@@ -102,4 +59,68 @@ func TestValidateFeeRate(t *testing.T) {
 	assert.NoError(t, validateFeeRate("0.00001"))
 	assert.Error(t, validateFeeRate("0"), "zero fee can never relay")
 	assert.Error(t, validateFeeRate("0.000009"), "below relay floor")
+}
+
+// TestSendWholeWallet checks that Send offers no account choice: it reads the wallet's spendable balance, refuses an
+// amount above it, and quotes and sends from the whole wallet with the address as the first argument.
+func TestSendWholeWallet(t *testing.T) {
+	const txid = "aa11bc0de2331fd6bb381f5bdc37a20c1c92cd6b71dc7f7f7ea9c1f0b4a1c2d3"
+	tests := []struct {
+		name   string
+		amount string
+		want   []string
+	}{
+		{"amount", "1", []string{
+			"getbalancesnapshot[1]",
+			"getpaymentquote[" + mainAddr + " 100000000 1000 1 false]",
+			"sendpayment[" + mainAddr + " 100000000 1000 1 map[ancestors:[] fee_limit:154 inputs:[] max:false]]",
+		}},
+		{"Max", "max", []string{
+			"getbalancesnapshot[1]",
+			"getpaymentquote[" + mainAddr + " 0 1000 1 true]",
+			"sendpayment[" + mainAddr + " 100000000 1000 1 map[ancestors:[] fee_limit:154 inputs:[] max:true]]",
+		}},
+		// The first amount exceeds the spendable balance and is asked again.
+		{"above the spendable balance", "2.5\n1", []string{
+			"getbalancesnapshot[1]",
+			"getpaymentquote[" + mainAddr + " 100000000 1000 1 false]",
+			"sendpayment[" + mainAddr + " 100000000 1000 1 map[ancestors:[] fee_limit:154 inputs:[] max:false]]",
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wallet := newFakeWallet(map[string]float64{"default": 0.5, "savings": 0.75})
+			c, _ := fakeRPCClient(t, func(req rpcRequest) any {
+				switch req.Method {
+				case "getbalancesnapshot":
+					wallet.respond(req)
+					return map[string]any{"available": 200000000}
+				case "getpaymentquote":
+					wallet.respond(req)
+					return map[string]any{"amount": 100000000, "fee": 154, "ancestors": []string{},
+						"inputs": []any{}}
+				case "sendpayment":
+					wallet.respond(req)
+					return map[string]any{"txid": txid}
+				}
+				return wallet.respond(req)
+			})
+			printed := endOfInput(t, mainAddr+"\n"+tt.amount+"\n\ny\n")
+
+			err := sendScreen(c)
+			out := printed()
+
+			require.NoError(t, err)
+			var calls []string
+			for _, call := range wallet.called() {
+				if !strings.HasPrefix(call, "walletislocked") {
+					calls = append(calls, call)
+				}
+			}
+			assert.Equal(t, tt.want, calls)
+			assert.Equal(t, strings.Contains(tt.amount, "2.5"),
+				strings.Contains(out, "exceeds spendable balance (2.00 PRL)"))
+			assert.NotContains(t, out, "account")
+		})
+	}
 }

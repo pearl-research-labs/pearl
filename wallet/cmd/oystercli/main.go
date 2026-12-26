@@ -42,12 +42,9 @@ func run() error {
 		lipgloss.Println("\n" + resolutionStory(cfg))
 	}
 
-	// Zero-config: if no credentials were discovered (flags or an existing
-	// oyster.conf), write a secure config ourselves rather than asking the
-	// user to choose anything. An existing config is respected, not
-	// overridden. Remote targets are excluded: locally generated
-	// credentials cannot match a daemon provisioned elsewhere.
-	if !cfg.remoteTarget() && (cfg.RPCUser == "" || cfg.RPCPass == "") {
+	// Check local profiles for removed daemon options even when credentials
+	// are already present. Remote targets do not run a local daemon.
+	if !cfg.remoteTarget() {
 		if err := autoProvision(cfg); err != nil {
 			return err
 		}

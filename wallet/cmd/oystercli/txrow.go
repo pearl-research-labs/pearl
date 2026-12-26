@@ -36,7 +36,7 @@ type txLayout struct {
 func newTxLayout(entries []btcjson.ListTransactionsResult, available int) txLayout {
 	layout := txLayout{amountWidth: txMinAmountWidth, width: available}
 	for _, entry := range entries {
-		layout.amountWidth = max(layout.amountWidth, len(fmtPRLFloat(entry.Amount)))
+		layout.amountWidth = max(layout.amountWidth, len(fmtHistoryAmount(entry.AmountGrains, entry.Amount)))
 	}
 
 	idRoom := func(timeWidth int) int {
@@ -73,7 +73,7 @@ func txRow(tx btcjson.ListTransactionsResult, layout txLayout) string {
 	}
 	cols := []string{
 		dir,
-		th.value.Render(fmt.Sprintf("%*s", layout.amountWidth, fmtPRLFloat(tx.Amount))),
+		th.value.Render(fmt.Sprintf("%*s", layout.amountWidth, fmtHistoryAmount(tx.AmountGrains, tx.Amount))),
 		th.subtle.Render(when),
 		th.subtle.Render(fmt.Sprintf("%-*s", txConfsWidth, fmtConfs(tx.Confirmations))),
 	}

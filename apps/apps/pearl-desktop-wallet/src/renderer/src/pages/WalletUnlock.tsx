@@ -15,7 +15,7 @@ export default function WalletUnlock() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [isUnlocking, setIsUnlocking] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(location.state?.error ?? null);
   const [walletName, setWalletName] = useState<string>('');
   const [isWaitingForService, setIsWaitingForService] = useState(false);
   const [availableWallets, setAvailableWallets] = useState<string[]>([]);
@@ -111,16 +111,7 @@ export default function WalletUnlock() {
 
       const errorMessage = getErrorMessage(err);
 
-      // Check if it's a peer connection error
-      if (errorMessage.includes('Please make sure your internet connection is') ||
-        errorMessage.includes('Cannot resolve hostname') ||
-        errorMessage.includes('Connection timeout')) {
-        setError(errorMessage);
-      } else if (errorMessage.includes('Failed to set current wallet')) {
-        setError(errorMessage);
-      } else {
-        setError('An error occurred while unlocking the wallet');
-      }
+      setError(errorMessage);
     }
   };
 
@@ -264,7 +255,8 @@ export default function WalletUnlock() {
           {/* Help Text */}
           <div className="text-center">
             <p className="text-sm text-gray-600">
-              This is the same password you use to create transactions and access your wallet.
+              This unlocks your wallet for the session. You’ll review each payment before sending it
+              without another password prompt.
             </p>
           </div>
 

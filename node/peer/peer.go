@@ -317,6 +317,9 @@ type Config struct {
 	// MaxQueuedMsgs overrides DefaultMaxQueuedMsgs when positive.
 	MaxQueuedMsgs int
 
+	// HeaderResponseTimeout bounds a getheaders reply. Zero uses the full node default.
+	HeaderResponseTimeout time.Duration
+
 	// WriteStallTimeout overrides DefaultWriteStallTimeout when positive.
 	WriteStallTimeout time.Duration
 }
@@ -1255,7 +1258,11 @@ func (p *Peer) maybeAddDeadline(pendingResponses map[string]time.Time, msgCmd st
 		// Expects a headers message.  Use a longer deadline since it
 		// can take a while for the remote peer to load all of the
 		// headers.
-		deadline = time.Now().Add(stallResponseTimeout * 3)
+		timeout := p.cfg.HeaderResponseTimeout
+		if timeout <= 0 {
+			timeout = stallResponseTimeout * 3
+		}
+		deadline = time.Now().Add(timeout)
 		pendingResponses[wire.CmdHeaders] = deadline
 	}
 }

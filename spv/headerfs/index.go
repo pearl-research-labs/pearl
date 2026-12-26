@@ -29,6 +29,9 @@ var (
 )
 
 var (
+	// ErrMissingTip means a header file has data but the index has no tip for it.
+	ErrMissingTip = errors.New("missing header index tip")
+
 	// ErrHeightNotFound is returned when a specified height isn't found in
 	// a target index.
 	ErrHeightNotFound = fmt.Errorf("target height not found in index")
@@ -300,10 +303,7 @@ func (h *headerIndex) chainTipWithTx(tx walletdb.ReadTx) (*chainhash.Hash,
 	// that corresponds to that hash.
 	tipHashBytes := rootBucket.Get(tipKey)
 	if tipHashBytes == nil {
-		return nil, 0, fmt.Errorf(
-			"the key %s does not exist in bucket %s",
-			tipKey, indexBucket,
-		)
+		return nil, 0, fmt.Errorf("%w for %s", ErrMissingTip, tipKey)
 	}
 	tipHeight, err := getHeaderEntry(rootBucket, tipHashBytes)
 	if err != nil {
@@ -365,6 +365,67 @@ func (h *headerIndex) truncateIndices(newTip *chainhash.Hash,
 
 		// With the now stale entry deleted, we'll update the chain tip
 		// to point to the new hash.
+		return rootBucket.Put(tipKey, newTip[:])
+	})
+}
+
+// truncateAbove removes every header entry above height from the index and makes newTip, the hash of the header at
+// height, the chain tip. Unlike truncateIndices it needs no hashes of the removed headers, at the cost of reading
+// the whole index, so it is for repairing an index found ahead of its header file.
+func (h *headerIndex) truncateAbove(newTip *chainhash.Hash, height uint32) error {
+	return walletdb.Update(h.db, func(tx walletdb.ReadWriteTx) error {
+		rootBucket := tx.ReadWriteBucket(indexBucket)
+
+		tipKey, err := h.indexType.TipKey()
+		if err != nil {
+			return err
+		}
+
+		// Collect the entries first: a bucket must not be changed while it is iterated.
+		isStale := func(k, v []byte) bool {
+			return len(k) == chainhash.HashSize && len(v) == 4 && binary.BigEndian.Uint32(v) > height
+		}
+		var stale []*chainhash.Hash
+		collect := func(k, v []byte) error {
+			if isStale(k, v) {
+				hash, err := chainhash.NewHash(k)
+				if err != nil {
+					return err
+				}
+				stale = append(stale, hash)
+			}
+
+			return nil
+		}
+		err = rootBucket.ForEach(func(k, v []byte) error {
+			// A nil value is a sub bucket; any other is an entry stored in the root bucket, or a tip.
+			if v != nil {
+				return collect(k, v)
+			}
+
+			return rootBucket.NestedReadBucket(k).ForEach(collect)
+		})
+		if err != nil {
+			return err
+		}
+
+		if err := deleteHeaderEntries(rootBucket, stale); err != nil {
+			return err
+		}
+
+		// A filter header tip is the hash of a block header. One that named a removed entry could no longer be
+		// resolved to a height, so move it to the new tip as well; its store truncates its file to match.
+		for _, key := range [][]byte{blockTip, regFilterTip} {
+			tip := rootBucket.Get(key)
+			for _, hash := range stale {
+				if bytes.Equal(tip, hash[:]) {
+					if err := rootBucket.Put(key, newTip[:]); err != nil {
+						return err
+					}
+				}
+			}
+		}
+
 		return rootBucket.Put(tipKey, newTip[:])
 	})
 }

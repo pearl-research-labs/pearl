@@ -6,18 +6,19 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	_ "net/http/pprof" // nolint:gosec
 	"os"
+	"os/signal"
 	"path/filepath"
-	"runtime"
-	"sync"
 
 	neutrino "github.com/pearl-research-labs/pearl/spv"
+	"github.com/pearl-research-labs/pearl/spv/headerfs"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/rpc/jsonrpc"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
@@ -27,9 +28,6 @@ var (
 )
 
 func main() {
-	// Use all processor cores.
-	runtime.GOMAXPROCS(runtime.NumCPU())
-
 	// Work around defer not working after os.Exit.
 	if err := walletMain(); err != nil {
 		os.Exit(1)
@@ -55,17 +53,12 @@ func walletMain() error {
 		}
 	}()
 
-	// Initialise key scopes to match the active network's coin type.
-	// This ensures the BIP-86 derivation path,
-	// m/86'/1'/0'/0/0 on testnet, m/86'/808276'/0'/0/0 on mainnet.
-	waddrmgr.InitKeyScopes(activeNet.Params.HDCoinType)
-
 	// Show version at startup.
 	log.Infof("Version %s", version())
 
 	if cfg.Profile != "" {
 		go func() {
-			listenAddr := net.JoinHostPort("", cfg.Profile)
+			listenAddr := profileListenAddr(cfg.Profile)
 			log.Infof("Profile server listening on %s", listenAddr)
 			profileRedirect := http.RedirectHandler("/debug/pprof",
 				http.StatusSeeOther)
@@ -75,189 +68,138 @@ func walletMain() error {
 	}
 
 	dbDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
-	loader := wallet.NewLoader(
-		activeNet.Params, dbDir, true, cfg.DBTimeout, 250,
-	)
+	loader := wallet.NewLoader(activeNet.Params, dbDir, cfg.DBTimeout)
 
-	rpcServer, err := startRPCServer(loader)
+	w, rpcServer, err := openWalletAndRPC(loader)
 	if err != nil {
-		log.Errorf("Unable to create RPC server: %v", err)
 		return err
 	}
 
-	// Create and start chain RPC client so it's ready to connect to
-	// the wallet when loaded later.
-	go rpcClientConnectLoop(rpcServer, loader)
-
-	loader.RunAfterLoad(func(w *wallet.Wallet) {
-		rpcServer.RegisterWallet(w)
-	})
-
-	// Load the wallet database.  It must have been created already
-	// or this will return an appropriate error.
-	_, err = loader.OpenExistingWallet([]byte(cfg.WalletPass), true)
+	stop, err := startChain(w, dbDir)
 	if err != nil {
-		log.Error(err)
+		shutdown(rpcServer, loader)
 		return err
 	}
+	defer stop()
 
-	// Add interrupt handlers to shutdown the various process components
-	// before exiting.  Interrupt handlers run in LIFO order, so the wallet
-	// (which should be closed last) is added first.
-	addInterruptHandler(func() {
-		err := loader.UnloadWallet()
-		if err != nil && err != wallet.ErrNotLoaded {
-			log.Errorf("Failed to close wallet: %v", err)
-		}
-	})
-	addInterruptHandler(func() {
-		log.Warn("Stopping RPC server...")
-		rpcServer.Stop()
-		log.Info("RPC server shutdown")
-	})
-	go func() {
-		<-rpcServer.RequestProcessShutdown()
-		simulateInterrupt()
-	}()
-
-	<-interruptHandlersDone
-	log.Info("Shutdown complete")
+	// Handle the shutdown signals only now that start-up has finished: until here an interrupt, for example during a
+	// long wallet open, ends the process through the default signal action.  The handling stays installed until the
+	// process exits, so an interrupt during shutdown is ignored.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, signals...)
+	runUntilShutdown(sigs, rpcServer, loader)
 	return nil
 }
 
-// rpcClientConnectLoop continuously attempts a connection to the consensus RPC
-// server.  When a connection is established, the client is used to sync the
-// loaded wallet, either immediately or when loaded at a later time.
-//
-// The connected chain RPC client is associated with the wallet RPC server for
-// passthrough and to enable methods that require chain state.
-func rpcClientConnectLoop(rpcServer *jsonrpc.Server, loader *wallet.Loader) {
-	var certs []byte
-	if !cfg.UseSPV {
-		certs = readCAFile()
+// profileListenAddr returns the address of the profiling server for the given port.  It listens on loopback only, as
+// pearld's does.
+func profileListenAddr(port string) string {
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// openWalletAndRPC opens the wallet and then serves the JSON-RPC server for it.  The RPC credentials and the TLS key
+// pair are checked before the wallet opens, so a configuration error does not wait for the open.  The RPC listeners
+// bind after it, and when none binds the wallet is unloaded again, which closes its database.
+func openWalletAndRPC(loader *wallet.Loader) (*wallet.Wallet, *jsonrpc.Server, error) {
+	listen, err := prepareRPC()
+	if err != nil {
+		log.Errorf("Unable to create RPC server: %v", err)
+		return nil, nil, err
 	}
 
-	for {
-		var (
-			chainClient chain.Interface
-			err         error
-		)
+	// Load the wallet database.  It must have been created already or this will return an appropriate error.
+	w, err := loader.OpenExistingWallet([]byte(cfg.WalletPass))
+	if err != nil {
+		log.Error(err)
+		return nil, nil, err
+	}
 
-		if cfg.UseSPV {
-			var (
-				chainService *neutrino.ChainService
-				spvdb        walletdb.DB
-			)
-			netDir := networkDir(cfg.AppDataDir.Value, activeNet.Params)
-			spvdb, err = walletdb.Create(
-				"bdb", filepath.Join(netDir, "neutrino.db"),
-				true, cfg.DBTimeout, false,
-			)
-			if err != nil {
-				log.Errorf("Unable to create Neutrino DB: %s", err)
-				continue
-			}
-			defer spvdb.Close()
-			chainService, err = neutrino.NewChainService(
-				neutrino.Config{
-					DataDir:      netDir,
-					Database:     spvdb,
-					ChainParams:  *activeNet.Params,
-					ConnectPeers: cfg.ConnectPeers,
-					AddPeers:     cfg.AddPeers,
-				})
-			if err != nil {
-				log.Errorf("Couldn't create Neutrino ChainService: %s", err)
-				continue
-			}
-			chainClient = chain.NewNeutrinoClient(activeNet.Params, chainService)
-			err = chainClient.Start(context.Background())
-			if err != nil {
-				log.Errorf("Couldn't start Neutrino client: %s", err)
-			}
-		} else {
-			chainClient, err = startChainRPC(certs)
-			if err != nil {
-				log.Errorf("Unable to open connection to consensus RPC server: %v", err)
-				continue
-			}
-		}
+	listeners, err := openRPCListeners(listen)
+	if err != nil {
+		log.Errorf("Unable to create RPC server: %v", err)
+		unloadWallet(loader)
+		return nil, nil, err
+	}
+	return w, serveRPC(w, listeners), nil
+}
 
-		// Rather than inlining this logic directly into the loader
-		// callback, a function variable is used to avoid running any of
-		// this after the client disconnects by setting it to nil.  This
-		// prevents the callback from associating a wallet loaded at a
-		// later time with a client that has already disconnected.  A
-		// mutex is used to make this concurrent safe.
-		associateRPCClient := func(w *wallet.Wallet) {
-			w.SynchronizeRPC(chainClient)
-			rpcServer.SetChainServer(chainClient)
-		}
-		mu := new(sync.Mutex)
-		loader.RunAfterLoad(func(w *wallet.Wallet) {
-			mu.Lock()
-			associate := associateRPCClient
-			mu.Unlock()
-			if associate != nil {
-				associate(w)
-			}
-		})
+// shutdown stops the RPC server, which stops the wallet and the chain client, and then unloads the wallet, which
+// closes its database.
+func shutdown(rpcServer *jsonrpc.Server, loader *wallet.Loader) {
+	log.Warn("Stopping RPC server...")
+	rpcServer.Stop()
+	log.Info("RPC server shutdown")
+	unloadWallet(loader)
+}
 
-		chainClient.WaitForShutdown()
-
-		mu.Lock()
-		associateRPCClient = nil
-		mu.Unlock()
-
-		loadedWallet, ok := loader.LoadedWallet()
-		if ok {
-			// Do not attempt a reconnect when the wallet was
-			// explicitly stopped.
-			if loadedWallet.ShuttingDown() {
-				return
-			}
-
-			loadedWallet.SetChainSynced(false)
-
-			// TODO: Rework the wallet so changing the RPC client
-			// does not require stopping and restarting everything.
-			loadedWallet.Stop()
-			loadedWallet.WaitForShutdown()
-			loadedWallet.Start()
-		}
+// unloadWallet unloads the wallet and closes its database, logging a failure.
+func unloadWallet(loader *wallet.Loader) {
+	err := loader.UnloadWallet()
+	if err != nil && !errors.Is(err, wallet.ErrNotLoaded) {
+		log.Errorf("Failed to close wallet: %v", err)
 	}
 }
 
-func readCAFile() []byte {
-	// Read certificate file if TLS is not disabled.
-	var certs []byte
-	if !cfg.DisableClientTLS {
-		var err error
-		certs, err = os.ReadFile(cfg.CAFile.Value)
-		if err != nil {
-			log.Warnf("Cannot open CA file: %v", err)
-			// If there's an error reading the CA file, continue
-			// with nil certs and without the client connection.
-			certs = nil
-		}
-	} else {
-		log.Info("Chain server RPC TLS is disabled")
-	}
-
-	return certs
-}
-
-// startChainRPC opens a RPC client connection to a pearld server for blockchain
-// services.  This function uses the RPC options from the global config and
-// there is no recovery in case the server is not available or if there is an
-// authentication error.  Instead, all requests to the client will simply error.
-func startChainRPC(certs []byte) (*chain.RPCClient, error) {
-	log.Infof("Attempting RPC client connection to %v", cfg.RPCConnect)
-	rpcc, err := chain.NewRPCClient(activeNet.Params, cfg.RPCConnect,
-		cfg.PearldUsername, cfg.PearldPassword, certs, cfg.DisableClientTLS, 0)
+// startChain attaches one service for the lifetime of this wallet. Peer
+// reconnection belongs to Neutrino and never restarts the wallet.
+func startChain(w *wallet.Wallet, netDir string) (func(), error) {
+	client, stop, err := newSPVChainClient(netDir)
 	if err != nil {
 		return nil, err
 	}
-	err = rpcc.Start(context.Background())
-	return rpcc, err
+	client.SetStartTime(w.Manager.Birthday())
+	if err := client.Start(context.Background()); err != nil {
+		log.Errorf("Cannot start chain service: %v", err)
+		stop()
+		return nil, err
+	}
+	w.Synchronize(client)
+	return stop, nil
+}
+
+// newSPVChainClient opens neutrino.db in netDir and creates the SPV chain service on it.  It returns a chain client
+// and a cleanup function. The client stops the service to unblock outstanding requests. Cleanup also stops it
+// if startup failed, then closes the database after the wallet workers are done.
+func newSPVChainClient(netDir string) (*chain.NeutrinoClient, func(), error) {
+	spvdb, err := walletdb.Create("bdb", filepath.Join(netDir, "neutrino.db"), true, cfg.DBTimeout, false)
+	if err != nil {
+		log.Errorf("Unable to create Neutrino DB: %s", err)
+		return nil, nil, err
+	}
+	chainService, err := neutrino.NewChainService(
+		neutrino.Config{
+			DataDir:      netDir,
+			Database:     spvdb,
+			ChainParams:  *activeNet.Params,
+			ConnectPeers: cfg.ConnectPeers,
+			AddPeers:     cfg.AddPeers,
+		})
+	if err != nil {
+		if errors.Is(err, headerfs.ErrMissingTip) {
+			err = fmt.Errorf("%w. Stop Oyster and move neutrino.db, block_headers.bin and "+
+				"reg_filter_headers.bin aside together in %s. Leave wallet.db in place", err, netDir)
+		}
+		log.Errorf("Cannot start P2P service: %v", err)
+		closeSPVDB(spvdb)
+		return nil, nil, err
+	}
+	stop := func() { stopChainService(chainService, spvdb) }
+	return chain.NewNeutrinoClient(activeNet.Params, chainService), stop, nil
+}
+
+// stopChainService stops the SPV chain service and then closes the database it runs on, so that no goroutine of the
+// service uses the database once it is closed.  The service must have been started: ChainService.Stop waits for
+// goroutines that only Start launches.
+func stopChainService(chainService interface{ Stop() error }, spvdb walletdb.DB) {
+	if err := chainService.Stop(); err != nil {
+		log.Errorf("Failed to stop Neutrino ChainService: %v", err)
+	}
+	closeSPVDB(spvdb)
+}
+
+// closeSPVDB closes neutrino.db, logging a failure.
+func closeSPVDB(spvdb walletdb.DB) {
+	if err := spvdb.Close(); err != nil {
+		log.Errorf("Failed to close Neutrino DB: %v", err)
+	}
 }

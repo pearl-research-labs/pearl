@@ -135,16 +135,20 @@ type GetTransactionDetailsResult struct {
 	Account           string   `json:"account"`
 	Address           string   `json:"address,omitempty"`
 	Amount            float64  `json:"amount"`
+	AmountGrains      int64    `json:"amount_grains,omitempty"`
 	Category          string   `json:"category"`
 	InvolvesWatchOnly bool     `json:"involveswatchonly,omitempty"`
 	Fee               *float64 `json:"fee,omitempty"`
+	FeeGrains         int64    `json:"fee_grains,omitempty"`
 	Vout              uint32   `json:"vout"`
 }
 
 // GetTransactionResult models the data from the gettransaction command.
 type GetTransactionResult struct {
 	Amount          float64                       `json:"amount"`
+	AmountGrains    int64                         `json:"amount_grains,omitempty"`
 	Fee             float64                       `json:"fee,omitempty"`
+	FeeGrains       int64                         `json:"fee_grains,omitempty"`
 	Confirmations   int64                         `json:"confirmations"`
 	BlockHash       string                        `json:"blockhash"`
 	BlockIndex      int64                         `json:"blockindex"`
@@ -155,6 +159,8 @@ type GetTransactionResult struct {
 	TimeReceived    int64                         `json:"timereceived"`
 	Details         []GetTransactionDetailsResult `json:"details"`
 	Hex             string                        `json:"hex"`
+	Ancestors       []string                      `json:"ancestors,omitempty"`
+	Descendants     []string                      `json:"descendants,omitempty"`
 }
 
 type ScanningOrFalse struct {
@@ -236,6 +242,7 @@ type ListTransactionsResult struct {
 	Account           string   `json:"account"`
 	Address           string   `json:"address,omitempty"`
 	Amount            float64  `json:"amount"`
+	AmountGrains      int64    `json:"amount_grains,omitempty"`
 	BIP125Replaceable string   `json:"bip125-replaceable,omitempty"`
 	BlockHash         string   `json:"blockhash,omitempty"`
 	BlockHeight       *int32   `json:"blockheight,omitempty"`
@@ -244,6 +251,7 @@ type ListTransactionsResult struct {
 	Category          string   `json:"category"`
 	Confirmations     int64    `json:"confirmations"`
 	Fee               *float64 `json:"fee,omitempty"`
+	FeeGrains         int64    `json:"fee_grains,omitempty"`
 	Generated         bool     `json:"generated,omitempty"`
 	InvolvesWatchOnly bool     `json:"involveswatchonly,omitempty"`
 	Label             *string  `json:"label,omitempty"`
@@ -255,14 +263,6 @@ type ListTransactionsResult struct {
 	WalletConflicts   []string `json:"walletconflicts"`
 	Comment           string   `json:"comment,omitempty"`
 	OtherAccount      string   `json:"otheraccount,omitempty"`
-}
-
-// ListReceivedByAccountResult models the data from the listreceivedbyaccount
-// command.
-type ListReceivedByAccountResult struct {
-	Account       string  `json:"account"`
-	Amount        float64 `json:"amount"`
-	Confirmations uint64  `json:"confirmations"`
 }
 
 // ListReceivedByAddressResult models the data from the listreceivedbyaddress
@@ -345,12 +345,15 @@ type GetBestBlockResult struct {
 
 // GetSyncProgressResult models the data from the getsyncprogress command.
 type GetSyncProgressResult struct {
-	HeaderHeight       int32 `json:"header_height"`
-	FilterHeaderHeight int32 `json:"filter_header_height"`
-	BlockHeight        int32 `json:"block_height"`
-	BestPeerHeight     int32 `json:"best_peer_height"`
-	Connections        int32 `json:"connections"`
-	Synced             bool  `json:"synced"`
+	Exclusive          bool   `json:"exclusive,omitempty"`
+	HeaderHeight       int32  `json:"header_height"`
+	FilterHeaderHeight int32  `json:"filter_header_height"`
+	BlockHeight        int32  `json:"block_height"`
+	BestPeerHeight     int32  `json:"best_peer_height"`
+	Connections        int32  `json:"connections"`
+	Synced             bool   `json:"synced"`
+	RelayPeers         int32  `json:"relay_peers"`
+	SendUnavailable    string `json:"send_unavailable,omitempty"`
 }
 
 // RemoveTransactionResult models the data from the removetransaction command.
@@ -363,6 +366,7 @@ type RemoveTransactionResult struct {
 type RebroadcastTransactionResult struct {
 	// Announced lists the hashes a peer requested, pending ancestors first and the requested transaction last.
 	Announced []string `json:"announced"`
+	Warning   string   `json:"warning,omitempty"`
 }
 
 // BalanceDetailsResult models the details data from the `getbalances` command.
@@ -403,4 +407,37 @@ type WalletCreateFundedPsbtResult struct {
 type WalletProcessPsbtResult struct {
 	Psbt     string `json:"psbt"`
 	Complete bool   `json:"complete"`
+}
+
+// GetPaymentQuoteResult expresses payment amounts in grains.
+type GetPaymentQuoteResult struct {
+	Amount      int64              `json:"amount"`
+	Fee         int64              `json:"fee"`
+	TotalDebit  int64              `json:"total_debit"`
+	Change      int64              `json:"change"`
+	InputCount  int                `json:"input_count"`
+	VSize       int64              `json:"vsize"`
+	BlockHeight int32              `json:"block_height"`
+	BlockHash   string             `json:"block_hash"`
+	Ancestors   []string           `json:"ancestors"`
+	Inputs      []TransactionInput `json:"inputs"`
+}
+
+// ReviewedSendResult reports the recorded payment and any immediate relay warning.
+type ReviewedSendResult struct {
+	TxID    string `json:"txid"`
+	Warning string `json:"warning,omitempty"`
+}
+
+// GetBalanceSnapshotResult expresses all balances in grains.
+type GetBalanceSnapshotResult struct {
+	Confirmed      int64                 `json:"confirmed"`
+	Locked         int64                 `json:"locked"`
+	Immature       int64                 `json:"immature"`
+	VerifiedChange int64                 `json:"verified_change"`
+	Pending        int64                 `json:"pending"`
+	Reserved       int64                 `json:"reserved"`
+	Available      int64                 `json:"available"`
+	BlockHash      string                `json:"block_hash"`
+	Status         GetSyncProgressResult `json:"status"`
 }

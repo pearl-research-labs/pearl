@@ -1,0 +1,464 @@
+// Copyright (c) 2025-2026 The Pearl Research Labs
+// Use of this source code is governed by an ISC
+// license that can be found in the LICENSE file.
+
+package waddrmgr
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand"
+	"sync"
+	"testing"
+
+	"github.com/pearl-research-labs/pearl/wallet/walletdb"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// errCode returns the error code of err, which must be a ManagerError.
+func errCode(t *testing.T, err error) ErrorCode {
+	t.Helper()
+
+	var mErr ManagerError
+	require.ErrorAs(t, err, &mErr)
+	return mErr.ErrorCode
+}
+
+// accounts returns the account numbers ForEachAccount visits within the transaction of ns.
+func (e *branchTestEnv) accounts(ns walletdb.ReadBucket) []uint32 {
+	e.t.Helper()
+
+	var accounts []uint32
+	require.NoError(e.t, e.sm.ForEachAccount(ns, func(account uint32) error {
+		accounts = append(accounts, account)
+		return nil
+	}))
+	return accounts
+}
+
+func (e *branchTestEnv) requireNoAccountIn(ns walletdb.ReadBucket, account uint32, name string, lastAccount uint32) {
+	e.t.Helper()
+	_, err := e.sm.AccountProperties(ns, account)
+	require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
+	_, err = e.sm.AccountName(ns, account)
+	require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
+	_, err = e.sm.LookupAccount(ns, name)
+	require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
+	_, err = e.sm.LastExternalAddress(ns, account)
+	require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
+	last, err := e.sm.LastAccount(ns)
+	require.NoError(e.t, err)
+	require.Equal(e.t, lastAccount, last)
+	require.NotContains(e.t, e.accounts(ns), account)
+}
+
+func (e *branchTestEnv) requireNoAccount(account uint32, name string, lastAccount uint32) {
+	e.t.Helper()
+	e.view(func(ns walletdb.ReadBucket) {
+		e.requireNoAccountIn(ns, account, name, lastAccount)
+	})
+	err := e.update(func(ns walletdb.ReadWriteBucket) error {
+		_, err := e.sm.NextExternalAddresses(ns, account, 1)
+		require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
+		_, err = e.sm.NextInternalAddresses(ns, account, 1)
+		return err
+	})
+	require.Equal(e.t, ErrAccountNotFound, errCode(e.t, err))
+}
+
+// requireAccountIn checks, within the transaction of ns, that the account exists under the name with the given next
+// indexes, as AccountProperties, AccountName, LookupAccount, LastExternalAddress and ForEachAccount report it.
+func (e *branchTestEnv) requireAccountIn(ns walletdb.ReadBucket, account uint32, name string, ext, in uint32) {
+	e.t.Helper()
+
+	props, err := e.sm.AccountProperties(ns, account)
+	require.NoError(e.t, err)
+	require.Equal(e.t, &AccountProperties{
+		AccountNumber:    account,
+		AccountName:      name,
+		ExternalKeyCount: ext,
+		InternalKeyCount: in,
+		KeyScope:         mainNetScope,
+	}, props)
+	e.requireAccountNameIn(ns, account, name)
+	e.requireLastExternalIn(ns, account, int(ext)-1)
+	require.Contains(e.t, e.accounts(ns), account)
+}
+
+// requireAccount is requireAccountIn in a read transaction of its own.
+func (e *branchTestEnv) requireAccount(account uint32, name string, ext, in uint32) {
+	e.t.Helper()
+
+	e.view(func(ns walletdb.ReadBucket) {
+		e.requireAccountIn(ns, account, name, ext, in)
+	})
+}
+
+// requireAccountCacheMatchesDB checks that every account in the account cache of the manager under test whose row
+// exists matches the row: the same encrypted private key, the same public key and the same next indexes. An entry
+// whose account has no row is left by a creation that rolled back; the manager must answer every lookup of such an
+// account as it does for an account that was never created, which requireNoAccount checks.
+func (e *branchTestEnv) requireAccountCacheMatchesDB() {
+	e.t.Helper()
+
+	e.sm.mtx.RLock()
+	defer e.sm.mtx.RUnlock()
+
+	e.view(func(ns walletdb.ReadBucket) {
+		for account, acctInfo := range e.sm.acctInfo {
+			row, err := fetchAccountInfo(ns, &mainNetScope, account)
+			if IsError(err, ErrAccountNotFound) {
+				continue
+			}
+			require.NoError(e.t, err)
+			require.True(e.t, bytes.Equal(row.privKeyEncrypted, acctInfo.acctKeyEncrypted),
+				"account %d: cached encrypted private key differs from the row", account)
+			pub, err := e.mgr.CryptoKeyPub().Decrypt(row.pubKeyEncrypted)
+			require.NoError(e.t, err)
+			require.Equal(e.t, string(pub), acctInfo.acctKeyPub.String(), "account %d", account)
+			require.Equal(e.t, [2]uint32{row.nextExternalIndex, row.nextInternalIndex},
+				[2]uint32{acctInfo.nextExternalIndex, acctInfo.nextInternalIndex}, "account %d next indexes", account)
+		}
+	})
+}
+
+// createAccount creates an account named name in the transaction of ns, checks that it gets the number want, and
+// gives it ext external and in internal addresses, which it looks up. It checks the account within the transaction,
+// which loads it into the cache.
+func (e *branchTestEnv) createAccount(ns walletdb.ReadWriteBucket, name string, want, ext, in uint32) {
+	e.t.Helper()
+
+	account, err := e.sm.NewAccount(ns, name)
+	require.NoError(e.t, err)
+	require.Equal(e.t, want, account)
+	e.requireAccountIn(ns, account, name, 0, 0)
+
+	for branch, n := range map[uint32]uint32{ExternalBranch: ext, InternalBranch: in} {
+		if n == 0 {
+			continue
+		}
+		next := e.sm.NextExternalAddresses
+		if branch == InternalBranch {
+			next = e.sm.NextInternalAddresses
+		}
+		addrs, err := next(ns, account, n)
+		require.NoError(e.t, err)
+		for i, ma := range addrs {
+			requireSameAddr(e.t, ma, account, branch, uint32(i))
+		}
+		for i := range n {
+			e.lookupTimes(ns, account, branch, i)
+		}
+	}
+
+	// The writer sees its own rows. LastExternalAddress still describes
+	// the committed cache until the commit callback runs.
+	props, err := e.sm.AccountProperties(ns, account)
+	require.NoError(e.t, err)
+	require.Equal(e.t, ext, props.ExternalKeyCount)
+	require.Equal(e.t, in, props.InternalKeyCount)
+	e.requireLastExternalIn(ns, account, -1)
+}
+
+// requireAccountAddrs checks that the manager under test finds the first ext external and in internal addresses of
+// the account, and none of the next few.
+func (e *branchTestEnv) requireAccountAddrs(account, ext, in uint32) {
+	e.t.Helper()
+
+	for branch, n := range map[uint32]uint32{ExternalBranch: ext, InternalBranch: in} {
+		for i := range n {
+			e.requireKnown(account, branch, i)
+		}
+		for i := n; i < n+3; i++ {
+			e.requireUnknown(wantAcctAddr(e.t, account, branch, i))
+		}
+	}
+}
+
+func TestNewAccountsAfterRollback(t *testing.T) {
+	t.Parallel()
+	e := newBranchTestEnv(t, true)
+	// Touch both branches of one new account. Leave the other unloaded.
+	err := e.update(func(ns walletdb.ReadWriteBucket) error {
+		e.createAccount(ns, "rolled back", 1, 2, 1)
+		second, err := e.sm.NewAccount(ns, "unloaded")
+		require.NoError(t, err)
+		require.Equal(t, uint32(2), second)
+		return errTestRollback
+	})
+	require.ErrorIs(t, err, errTestRollback)
+	e.requireNoAccount(1, "rolled back", DefaultAccountNum)
+	e.requireNoAccount(2, "unloaded", DefaultAccountNum)
+	e.requireUnknown(wantAcctAddr(t, 1, ExternalBranch, 0))
+	e.requireUnknown(wantAcctAddr(t, 1, InternalBranch, 0))
+
+	// The same account numbers can be issued again. Check the keys
+	// against the seed, including after reopening with empty caches.
+	require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
+		e.createAccount(ns, "second", 1, 3, 2)
+		e.createAccount(ns, "third", 2, 1, 1)
+		return nil
+	}))
+	check := func() {
+		t.Helper()
+		e.view(func(ns walletdb.ReadBucket) {
+			require.Equal(t, []uint32{DefaultAccountNum, 1, 2}, e.accounts(ns))
+			e.requireAccountNameIn(ns, 1, "second", "rolled back", "unloaded")
+		})
+		e.requireAccount(1, "second", 3, 2)
+		e.requireAccount(2, "third", 1, 1)
+		e.requireAccountAddrs(1, 3, 2)
+		e.requireAccountAddrs(2, 1, 1)
+		e.requireAccountCacheMatchesDB()
+		e.requireCacheHasRows()
+	}
+	check()
+	e.reopen()
+	check()
+}
+
+// growDB writes a large value to the database and deletes it again, so that the database file is large enough for
+// the next transactions to commit without remapping it, which would wait for every open read transaction.
+func (e *branchTestEnv) growDB() {
+	e.t.Helper()
+
+	bucket := []byte("test padding")
+	require.NoError(e.t, walletdb.Update(e.db, func(tx walletdb.ReadWriteTx) error {
+		b, err := tx.CreateTopLevelBucket(bucket)
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte("padding"), make([]byte, 8<<20))
+	}))
+	require.NoError(e.t, walletdb.Update(e.db, func(tx walletdb.ReadWriteTx) error {
+		return tx.DeleteTopLevelBucket(bucket)
+	}))
+}
+
+// beginRead begins a read transaction that the test closes, and returns its manager namespace.
+func (e *branchTestEnv) beginRead() (walletdb.ReadTx, walletdb.ReadBucket) {
+	e.t.Helper()
+
+	tx, err := e.db.BeginReadTx()
+	require.NoError(e.t, err)
+	return tx, tx.ReadBucket(waddrmgrNamespaceKey)
+}
+
+// TestNewAccountOlderSnapshot tests a cached account seen by read transactions that began before the account was
+// created or before its last addresses were stored. A reader that began before the creation committed must not
+// remove the account from the cache: the committed transactions update the cached account once they commit, and an
+// account loaded again from an older snapshot would hold lower next indexes than the database.
+func TestNewAccountOlderSnapshot(t *testing.T) {
+	t.Parallel()
+
+	t.Run("creation still committing", func(t *testing.T) {
+		t.Parallel()
+
+		e := newBranchTestEnv(t, true)
+		e.growDB()
+
+		// before began before the account was created.
+		beforeTx, before := e.beginRead()
+		defer func() { _ = beforeTx.Rollback() }()
+
+		// The commit callbacks of the creating transaction are held back until release is closed.
+		inCallback, release := make(chan struct{}), make(chan struct{})
+		created := make(chan error, 1)
+		go func() {
+			created <- walletdb.Update(e.db, func(tx walletdb.ReadWriteTx) error {
+				tx.OnCommit(func() {
+					close(inCallback)
+					<-release
+				})
+				e.createAccount(tx.ReadWriteBucket(waddrmgrNamespaceKey), "second", 1, 2, 0)
+				return nil
+			})
+		}()
+		<-inCallback
+
+		// between began after the account was created with two external addresses, and before the next three.
+		betweenTx, between := e.beginRead()
+		defer func() { _ = betweenTx.Rollback() }()
+
+		require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
+			addrs, err := e.sm.NextExternalAddresses(ns, 1, 3)
+			require.NoError(t, err)
+			for i, ma := range addrs {
+				requireSameAddr(t, ma, 1, ExternalBranch, 2+uint32(i))
+			}
+			return nil
+		}))
+
+		// The account does not exist in the snapshot of before.
+		e.requireNoAccountIn(before, 1, "second", DefaultAccountNum)
+
+		// The cached account holds the next index of the last transaction that committed.
+		e.requireLastExternalIn(between, 1, 4)
+		require.NoError(t, beforeTx.Rollback())
+		require.NoError(t, betweenTx.Rollback())
+
+		close(release)
+		require.NoError(t, <-created)
+		e.requireAccount(1, "second", 5, 0)
+		e.requireAccountAddrs(1, 5, 0)
+		e.requireAccountCacheMatchesDB()
+	})
+
+	t.Run("creation committed", func(t *testing.T) {
+		t.Parallel()
+
+		e := newBranchTestEnv(t, true)
+		e.growDB()
+
+		beforeTx, before := e.beginRead()
+		defer func() { _ = beforeTx.Rollback() }()
+
+		require.NoError(t, e.update(func(ns walletdb.ReadWriteBucket) error {
+			e.createAccount(ns, "second", 1, 2, 0)
+			return nil
+		}))
+
+		// Once its creation has committed, the account is served from the cache like any committed account,
+		// without reading the database: LastExternalAddress answers from the cache even for a reader whose snapshot
+		// predates the account.
+		e.requireLastExternalIn(before, 1, 1)
+
+		// The name is always read from the database, and the snapshot of this reader holds no account 1.
+		_, err := e.sm.AccountProperties(before, 1)
+		require.True(t, IsError(err, ErrAccountNotFound), "got %v", err)
+		require.NoError(t, beforeTx.Rollback())
+		e.requireAccount(1, "second", 2, 0)
+	})
+}
+
+// TestNewAccountConcurrent runs transactions that create accounts, load them and give them addresses, committing or
+// rolling back at random and rolling back the last one of each writer, while readers look the accounts up. Afterwards
+// the manager must answer for every account number as the database holds it, in memory and after a reopen. Run it
+// with -race.
+func TestNewAccountConcurrent(t *testing.T) {
+	t.Parallel()
+
+	const writers, txsPerWriter, readers = 3, 12, 3
+	e := newBranchTestEnv(t, true)
+
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Go(func() {
+			rng := rand.New(rand.NewSource(int64(500 + w)))
+			for i := range txsPerWriter {
+				rollback := i == txsPerWriter-1 || rng.Intn(2) == 0
+				err := e.update(func(ns walletdb.ReadWriteBucket) error {
+					account, err := e.sm.NewAccount(ns, fmt.Sprintf("writer %d account %d", w, i))
+					if err != nil {
+						return err
+					}
+					if _, err := e.sm.AccountProperties(ns, account); err != nil {
+						return err
+					}
+					addrs, err := e.sm.NextExternalAddresses(ns, account, uint32(rng.Intn(3)))
+					if err != nil {
+						return err
+					}
+					for _, ma := range addrs {
+						if _, err := e.sm.Address(ns, ma.Address()); err != nil {
+							return err
+						}
+					}
+					if _, err := e.sm.LastExternalAddress(ns, account); err == nil {
+						return fmt.Errorf("uncommitted account %d already has an address", account)
+					} else if !IsError(err, ErrAddressNotFound) {
+						return fmt.Errorf("LastExternalAddress of uncommitted account %d: %w", account, err)
+					}
+					if rollback {
+						return errTestRollback
+					}
+					return nil
+				})
+				if rollback {
+					assert.ErrorIs(t, err, errTestRollback)
+				} else {
+					assert.NoError(t, err)
+				}
+			}
+		})
+	}
+
+	const span = writers*txsPerWriter + 2
+	done := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for r := range readers {
+		readerWG.Go(func() {
+			for i := uint32(r); ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				err := walletdb.View(e.db, func(tx walletdb.ReadTx) error {
+					ns := tx.ReadBucket(waddrmgrNamespaceKey)
+					account := i % span
+					props, err := e.sm.AccountProperties(ns, account)
+					switch {
+					case IsError(err, ErrAccountNotFound):
+					case err != nil:
+						return err
+					default:
+						name, err := e.sm.AccountName(ns, account)
+						if err != nil {
+							return err
+						}
+						if name != props.AccountName {
+							return fmt.Errorf("account %d: AccountName %q, AccountProperties %q", account, name,
+								props.AccountName)
+						}
+					}
+					_, err = e.sm.LastExternalAddress(ns, account)
+					if err != nil && !IsError(err, ErrAccountNotFound) && !IsError(err, ErrAddressNotFound) {
+						return err
+					}
+					return nil
+				})
+				assert.NoError(t, err)
+			}
+		})
+	}
+
+	wg.Wait()
+	close(done)
+	readerWG.Wait()
+
+	check := func() {
+		t.Helper()
+		var last uint32
+		e.view(func(ns walletdb.ReadBucket) {
+			var err error
+			last, err = e.sm.LastAccount(ns)
+			require.NoError(t, err)
+		})
+		for account := range uint32(span) {
+			var row *dbDefaultAccountRow
+			e.view(func(ns walletdb.ReadBucket) {
+				var err error
+				row, err = fetchAccountInfo(ns, &mainNetScope, account)
+				if IsError(err, ErrAccountNotFound) {
+					row = nil
+					return
+				}
+				require.NoError(t, err)
+			})
+			if row == nil {
+				require.Greater(t, account, last)
+				e.requireNoAccount(account, fmt.Sprintf("account %d", account), last)
+				continue
+			}
+			e.requireAccount(account, row.name, row.nextExternalIndex, row.nextInternalIndex)
+			e.requireAccountAddrs(account, row.nextExternalIndex, row.nextInternalIndex)
+		}
+		e.requireAccountCacheMatchesDB()
+		e.requireCacheHasRows()
+	}
+	check()
+	e.reopen()
+	check()
+}

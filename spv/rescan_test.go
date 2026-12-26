@@ -14,6 +14,7 @@ import (
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
 	"github.com/pearl-research-labs/pearl/node/chaincfg/chainhash"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
+	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/node/wire"
 	"github.com/pearl-research-labs/pearl/spv/blockntfns"
 	"github.com/pearl-research-labs/pearl/spv/headerfs"
@@ -1105,4 +1106,22 @@ func TestRescanShutdownErrorsExit(t *testing.T) {
 			ctx.rescan.WaitForShutdown()
 		})
 	}
+}
+
+func TestReceiveScripts(t *testing.T) {
+	ro := &rescanOptions{receiveScripts: make(map[string]struct{})}
+	addr, err := btcutil.NewAddressTaproot(make([]byte, 32), &chaincfg.SimNetParams)
+	require.NoError(t, err)
+	require.NoError(t, ro.addAddresses([]btcutil.Address{addr, addr}))
+	require.Len(t, ro.watchList, 1)
+	script, err := txscript.PayToAddrScript(addr)
+	require.NoError(t, err)
+	other := append([]byte{txscript.OP_0}, script[1:]...)
+	tx := wire.NewMsgTx(2)
+	tx.AddTxOut(wire.NewTxOut(1, other))
+	tx.AddTxOut(wire.NewTxOut(2, script))
+	require.True(t, ro.paysWatchedAddr(btcutil.NewTx(tx)))
+	require.Len(t, ro.watchInputs, 1)
+	require.Equal(t, wire.OutPoint{Hash: tx.TxHash(), Index: 1}, ro.watchInputs[0].OutPoint)
+	require.Len(t, ro.watchList, 1)
 }

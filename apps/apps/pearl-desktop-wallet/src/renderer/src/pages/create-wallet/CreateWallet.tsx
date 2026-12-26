@@ -7,12 +7,14 @@ import Progress from './Progress';
 import WalletSetupStep from './WalletSetupStep';
 import SeedDisplay from './SeedDisplay';
 import SeedVerification from './SeedVerification';
+import { getErrorMessage } from '../../lib/utils';
 import { useWalletStore } from '../../store/walletStore';
 
 type CreateWalletStep = 'wallet-setup' | 'seed-display' | 'seed-verification' | 'complete';
 
 export default function CreateWallet() {
   const [step, setStep] = useState<CreateWalletStep>('wallet-setup');
+  const [name, setName] = useState('');
   const [generatedSeed, setGeneratedSeed] = useState<string>('');
   const navigate = useNavigate();
   const { clearWalletData } = useWalletStore();
@@ -26,6 +28,7 @@ export default function CreateWallet() {
         password: password,
       });
 
+      setName(walletName);
       setGeneratedSeed(result.seed);
       setStep('seed-display');
     } catch (error) {
@@ -39,9 +42,17 @@ export default function CreateWallet() {
     setStep('seed-verification');
   };
 
-  const handleVerificationSuccess = () => {
-    // Redirect to wallet dashboard after successful verification
-    navigate('/wallet');
+  const handleVerificationSuccess = async () => {
+    setStep('complete');
+    setGeneratedSeed('');
+    try {
+      await window.appBridge.manager.selectWallet(name);
+      navigate('/wallet');
+    } catch (error) {
+      navigate('/unlock', {
+        state: { defaultWallet: name, error: 'Wallet created. Could not open it. ' + getErrorMessage(error) },
+      });
+    }
   };
 
   const handleBackToSeed = () => {
@@ -63,8 +74,8 @@ export default function CreateWallet() {
             onBack={handleBackToSeed}
           />
         );
-      default:
-        return null;
+      case 'complete':
+        return <p role="status">Opening wallet…</p>;
     }
   };
 

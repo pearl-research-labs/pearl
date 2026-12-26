@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,7 +164,9 @@ type msgSubscription struct {
 // blockmanager.
 type ServerPeer struct {
 	// The following variables must only be used atomically
-	feeFilter int64
+	feeFilter       int64
+	relayDisabled   atomic.Bool
+	acknowledgedTip atomic.Pointer[chainhash.Hash] // last block supplied or acknowledged on this connection
 
 	*peer.Peer
 
@@ -242,36 +245,31 @@ func (sp *ServerPeer) OnVersion(_ *peer.Peer, msg *wire.MsgVersion) *wire.MsgRej
 	// the local clock to keep the network time in sync.
 	sp.server.timeSource.AddTimeSample(sp.Addr(), msg.Timestamp)
 
-	// Check to see if the peer supports the latest protocol version and
-	// service bits required to service us. If not, then we'll disconnect
-	// so we can find compatible peers.
-	peerServices := sp.Services()
-	if peerServices&wire.SFNodeWitness != wire.SFNodeWitness ||
-		peerServices&wire.SFNodeCF != wire.SFNodeCF {
+	sp.relayDisabled.Store(msg.DisableRelayTx)
 
-		peerAddr := sp.Addr()
-		err := sp.server.BanPeer(peerAddr, banman.NoCompactFilters)
-		if err != nil {
-			log.Errorf("Unable to ban peer %v: %v", peerAddr, err)
-		}
-
-		// Disconnect the peer even though BanPeer attempts to do so
-		// because it has yet to be added.
-		sp.Disconnect()
-
+	// Discovery may have overstated this peer's services. Record the
+	// handshake even when we disconnect so selection skips the address.
+	if !sp.server.exclusive && !sp.Inbound() {
+		sp.server.addrManager.SetServices(sp.NA(), msg.Services)
+	}
+	missing := RequiredServices &^ msg.Services
+	if missing == 0 {
+		sp.server.incompatible.Store(false)
 		return nil
 	}
 
-	// Update the address manager with the advertised services for outbound
-	// connections in case they have changed. This is not done for inbound
-	// connections to help prevent malicious behavior and is skipped when
-	// running on the simulation test network since it is only intended to
-	// connect to specified peers and actively avoids advertising and
-	// connecting to discovered peers.
-	if !sp.Inbound() {
-		sp.server.addrManager.SetServices(sp.NA(), msg.Services)
+	if sp.persistent || sp.server.exclusive {
+		sp.server.incompatible.Store(true)
+		log.Warnf("Configured peer %v lacks full blocks, witness or compact filters", sp.Addr())
+	} else if missing&(wire.SFNodeCF|wire.SFNodeWitness) != 0 {
+		// Keep the temporary ban for missing filters or witness, even
+		// when the peer also lacks full history. Pruning alone is fine.
+		if err := sp.server.BanPeer(sp.Addr(), banman.NoCompactFilters); err != nil {
+			log.Errorf("Unable to ban peer %v: %v", sp.Addr(), err)
+		}
 	}
-
+	// The peer has not been added yet, so BanPeer cannot disconnect it.
+	sp.Disconnect()
 	return nil
 }
 
@@ -338,7 +336,7 @@ func (sp *ServerPeer) OnAddr(_ *peer.Peer, msg *wire.MsgAddr) {
 	// helps prevent the network from becoming another public test network
 	// since it will not be able to learn about other peers that have not
 	// specifically been provided.
-	if isDevNetwork(sp.server.chainParams.Net) {
+	if sp.server.exclusive || isDevNetwork(sp.server.chainParams.Net) {
 		return
 	}
 
@@ -399,7 +397,7 @@ func (sp *ServerPeer) OnAddr(_ *peer.Peer, msg *wire.MsgAddr) {
 func (sp *ServerPeer) OnAddrV2(_ *peer.Peer, msg *wire.MsgAddrV2) {
 	// Ignore addresses when running on a private development network for
 	// the same reason that OnAddr does.
-	if isDevNetwork(sp.server.chainParams.Net) {
+	if sp.server.exclusive || isDevNetwork(sp.server.chainParams.Net) {
 		return
 	}
 
@@ -672,8 +670,16 @@ type ChainService struct { // nolint:maligned
 	userAgentName    string
 	userAgentVersion string
 
-	nameResolver func(string) ([]net.IP, error)
-	dialer       func(net.Addr) (net.Conn, error)
+	cancelNetwork  context.CancelFunc
+	networkDone    <-chan struct{}
+	nameResolver   func(string) ([]net.IP, error)
+	exclusive      bool
+	incompatible   atomic.Bool
+	lastBan        atomic.Pointer[banman.Status]
+	permanentPeers []peerEndpoint
+	// configuredAddrs holds the connected addresses of persistent requests. Ban sites name a peer by this
+	// address, which differs from a configured hostname.
+	configuredAddrs sync.Map
 
 	broadcastTimeout time.Duration
 }
@@ -682,40 +688,41 @@ type ChainService struct { // nolint:maligned
 // network type specified by chainParams.  Use start to begin syncing
 // with peers.
 func NewChainService(cfg Config) (*ChainService, error) {
+	if len(cfg.ConnectPeers) > 0 && len(cfg.AddPeers) > 0 {
+		return nil, errors.New("connect and addpeer cannot be combined")
+	}
+	peers := append([]string(nil), cfg.ConnectPeers...)
+	peers = append(peers, cfg.AddPeers...)
+	endpoints := make([]peerEndpoint, 0, len(peers))
+	for _, addr := range peers {
+		endpoint, err := NormalizePeer(addr, cfg.ChainParams.DefaultPort)
+		if err != nil {
+			return nil, err
+		}
+		endpoints = append(endpoints, peerEndpoint(endpoint))
+	}
+
 	// Use the default broadcast timeout if one isn't provided.
 	if cfg.BroadcastTimeout == 0 {
 		cfg.BroadcastTimeout = DefaultBroadcastTimeout
 	}
 
-	// First, we'll sort out the methods that we'll use to established
-	// outbound TCP connections, as well as perform any DNS queries.
-	//
-	// If the dialler was specified, then we'll use that in place of the
-	// default net.Dial function.
-	var (
-		nameResolver func(string) ([]net.IP, error)
-		dialer       func(net.Addr) (net.Conn, error)
-	)
-	if cfg.Dialer != nil {
-		dialer = cfg.Dialer
-	} else {
+	// Stop must interrupt DNS and TCP connection attempts even when a
+	// configured hostname resolves to several unreachable addresses.
+	networkCtx, cancelNetwork := context.WithCancel(context.Background())
+	dialer := cfg.Dialer
+	if dialer == nil {
+		d := net.Dialer{Timeout: 15 * time.Second}
 		dialer = func(addr net.Addr) (net.Conn, error) {
-			return net.Dial(addr.Network(), addr.String())
+			return d.DialContext(networkCtx, addr.Network(), addr.String())
 		}
 	}
-
-	// Similarly, if the user specified as function to use for name
-	// resolution, then we'll use that everywhere as well.
-	if cfg.NameResolver != nil {
-		nameResolver = cfg.NameResolver
-	} else {
-		nameResolver = net.LookupIP
+	nameResolver := cfg.NameResolver
+	if nameResolver == nil {
+		nameResolver = func(host string) ([]net.IP, error) {
+			return net.DefaultResolver.LookupIP(networkCtx, "ip", host)
+		}
 	}
-
-	// When creating the addr manager, we'll check to see if the user has
-	// provided their own resolution function. If so, then we'll use that
-	// instead as this may be proxying requests over an anonymizing
-	// network.
 	amgr := addrmgr.New(cfg.DataDir, nameResolver)
 
 	s := ChainService{
@@ -732,7 +739,9 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		userAgentName:     UserAgentName,
 		userAgentVersion:  UserAgentVersion,
 		nameResolver:      nameResolver,
-		dialer:            dialer,
+		cancelNetwork:     cancelNetwork,
+		networkDone:       networkCtx.Done(),
+		exclusive:         len(cfg.ConnectPeers) != 0,
 		persistToDisk:     cfg.PersistToDisk,
 		broadcastTimeout:  cfg.BroadcastTimeout,
 	}
@@ -801,15 +810,16 @@ func NewChainService(cfg Config) (*ChainService, error) {
 	}
 
 	bm, err := newBlockManager(&blockManagerCfg{
-		ChainParams:      s.chainParams,
-		BlockHeaders:     s.BlockHeaders,
-		RegFilterHeaders: s.RegFilterHeaders,
-		TimeSource:       s.timeSource,
-		QueryDispatcher:  s.workManager,
-		BanPeer:          s.BanPeer,
-		GetBlock:         s.GetBlock,
-		firstPeerSignal:  s.firstPeerConnect,
-		queryAllPeers:    s.queryAllPeers,
+		ChainParams:       s.chainParams,
+		BlockHeaders:      s.BlockHeaders,
+		RegFilterHeaders:  s.RegFilterHeaders,
+		TimeSource:        s.timeSource,
+		QueryDispatcher:   s.workManager,
+		BanPeer:           s.BanPeer,
+		GetBlock:          s.GetBlock,
+		firstPeerSignal:   s.firstPeerConnect,
+		updatePeerHeights: s.UpdatePeerHeights,
+		queryAllPeers:     s.queryAllPeers,
 	})
 	if err != nil {
 		return nil, err
@@ -823,7 +833,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 	// and actively avoid advertising and connecting to discovered peers in
 	// order to prevent it from becoming a public test network.
 	var newAddressFunc func() (net.Addr, error)
-	if !isDevNetwork(s.chainParams.Net) {
+	if !s.exclusive && !isDevNetwork(s.chainParams.Net) {
 		newAddressFunc = func() (net.Addr, error) {
 			// Gather our set of currently connected peers to avoid
 			// connecting to them again.
@@ -901,7 +911,16 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		RetryDuration:  ConnectionRetryInterval,
 		TargetOutbound: uint32(TargetOutbound),
 		OnConnection:   s.outboundPeerConnected,
-		Dial:           dialer,
+		Dial: func(addr net.Addr) (net.Conn, error) {
+			endpoint, configured := addr.(peerEndpoint)
+			if configured {
+				return endpoint.dial(networkCtx, nameResolver, dialer)
+			}
+			if s.exclusive {
+				return nil, errors.New("unconfigured peer in exclusive mode")
+			}
+			return dialer(addr)
+		},
 	}
 	if len(cfg.ConnectPeers) == 0 {
 		cmgrCfg.GetNewAddress = newAddressFunc
@@ -937,47 +956,7 @@ func NewChainService(cfg Config) (*ChainService, error) {
 		return nil, fmt.Errorf("unable to initialize ban store: %v", err)
 	}
 
-	// Start up persistent peers.
-	permanentPeers := cfg.ConnectPeers
-	if len(permanentPeers) == 0 {
-		permanentPeers = cfg.AddPeers
-	}
-
-	for _, addr := range permanentPeers {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-
-			// Since netwok access might not be established yet, we
-			// loop until we are able to look up the permanent
-			// peer.
-			var tcpAddr net.Addr
-			for {
-				var err error
-				tcpAddr, err = s.addrStringToNetAddr(addr)
-				if err != nil {
-					log.Warnf("unable to lookup IP for "+
-						"%v: %v", addr, err)
-
-					select {
-					// Try again in 5 seconds.
-					case <-time.After(ConnectionRetryInterval):
-					case <-s.quit:
-						return
-					}
-					continue
-				}
-
-				break
-			}
-
-			s.connManager.Connect(&connmgr.ConnReq{
-				Addr:      tcpAddr,
-				Permanent: true,
-			})
-		}()
-	}
-
+	s.permanentPeers = endpoints
 	return &s, nil
 }
 
@@ -1013,15 +992,13 @@ func (s *ChainService) BestBlock() (*headerfs.BlockStamp, error) {
 	}, nil
 }
 
-// BlockHeaderTipHeight returns the height of the highest block header in the
-// header store. During initial sync this advances as headers are downloaded
-// from peers.
-func (s *ChainService) BlockHeaderTipHeight() (int32, error) {
-	_, height, err := s.BlockHeaders.ChainTip()
+// BlockHeaderTip returns the validated header tip, which can be ahead of the filters.
+func (s *ChainService) BlockHeaderTip() (headerfs.BlockStamp, error) {
+	header, height, err := s.BlockHeaders.ChainTip()
 	if err != nil {
-		return 0, err
+		return headerfs.BlockStamp{}, err
 	}
-	return int32(height), nil
+	return headerfs.BlockStamp{Height: int32(height), Hash: header.BlockHash(), Timestamp: header.Timestamp}, nil
 }
 
 // FilterHeaderTipHeight returns the height of the highest compact filter
@@ -1076,11 +1053,8 @@ func (s *ChainService) GetBlockHeight(hash *chainhash.Hash) (int32, error) {
 }
 
 // BanPeer disconnects and bans a peer due to a specific reason for a duration
-// of BanDuration.
+// of BanDuration. A peer the user configured is disconnected but never banned.
 func (s *ChainService) BanPeer(addr string, reason banman.Reason) error {
-	log.Warnf("Banning peer %v: duration=%v, reason=%v", addr, BanDuration,
-		reason)
-
 	// We'll want to disconnect the peer after we return regardless of
 	// whether we ban the peer or not. We do this to prevent a possible race
 	// condition where we end up reconnecting with the peer slightly
@@ -1095,6 +1069,15 @@ func (s *ChainService) BanPeer(addr string, reason banman.Reason) error {
 		}()
 	}()
 
+	// The configured peer may be the wallet's only source. The connection
+	// manager redials it with its retry back-off.
+	if s.exclusive || s.configuredPeer(addr) {
+		log.Warnf("Disconnecting configured peer %v without a ban: reason=%v", addr, reason)
+		return nil
+	}
+
+	log.Warnf("Banning peer %v: duration=%v, reason=%v", addr, BanDuration,
+		reason)
 	ipNet, err := banman.ParseIPNet(addr, nil)
 	if err != nil {
 		return fmt.Errorf("unable to parse IP network for peer %v: %v",
@@ -1118,11 +1101,35 @@ func (s *ChainService) UnbanPeer(addr string, parmanent bool) error {
 		return fmt.Errorf("unable to unban peer: %v", err)
 	}
 
+	// The connection manager already redials configured peers, and exclusive
+	// mode refuses to connect any other address.
+	if s.configuredPeer(addr) {
+		return nil
+	}
 	return s.ConnectNode(addr, parmanent)
+}
+
+// configuredPeer reports whether addr is a configured endpoint or the
+// connected address of a persistent request.
+func (s *ChainService) configuredPeer(addr string) bool {
+	if _, ok := s.configuredAddrs.Load(addr); ok {
+		return true
+	}
+	return slices.Contains(s.permanentPeers, peerEndpoint(addr))
 }
 
 // IsBanned returns true if the peer is banned, and false otherwise.
 func (s *ChainService) IsBanned(addr string) bool {
+	return s.banned(addr, false)
+}
+
+// A configured node is never refused: its services and blocks are rechecked
+// on the live connection, and a stored ban, even one written by an earlier
+// run, does not lock it out. Bans on public peers still apply.
+func (s *ChainService) banned(addr string, configured bool) bool {
+	if configured {
+		return false
+	}
 	ipNet, err := banman.ParseIPNet(addr, nil)
 	if err != nil {
 		log.Errorf("Unable to parse IP network for peer %v: %v", addr,
@@ -1136,13 +1143,15 @@ func (s *ChainService) IsBanned(addr string) bool {
 		return false
 	}
 
-	// Log how much time left the peer will remain banned for, if any.
-	if time.Now().Before(banStatus.Expiration) {
-		log.Debugf("Peer %v is banned for another %v", addr,
-			time.Until(banStatus.Expiration))
+	if !banStatus.Banned {
+		return false
 	}
-
-	return banStatus.Banned
+	previous := s.lastBan.Swap(&banStatus)
+	if previous == nil || *previous != banStatus {
+		log.Infof("Skipping banned peer %v (%s, %v remaining)", addr, banStatus.Reason,
+			time.Until(banStatus.Expiration).Round(time.Second))
+	}
+	return true
 }
 
 // AddPeer adds a new peer that has already been connected to the server.
@@ -1173,6 +1182,20 @@ func (s *ChainService) NetTotals() (uint64, uint64) {
 		atomic.LoadUint64(&s.bytesSent)
 }
 
+// seedPeers adds DNS results to the public peer cache in automatic mode.
+func (s *ChainService) seedPeers() {
+	connmgr.SeedFromDNS(&s.chainParams, RequiredServices, s.nameResolver, func(addrs []*wire.NetAddressV2) {
+		if len(addrs) == 0 || atomic.LoadInt32(&s.shutdown) != 0 {
+			return
+		}
+		for _, addr := range addrs {
+			addr.Services = RequiredServices
+		}
+		// Use the first address as the source for this DNS batch.
+		s.addrManager.AddAddresses(addrs, addrs[0])
+	})
+}
+
 // peerHandler is used to handle peer operations such as adding and removing
 // peers to and from the server, banning peers, and broadcasting messages to
 // peers.  It must be run in a goroutine.
@@ -1183,37 +1206,28 @@ func (s *ChainService) peerHandler() {
 		outboundGroups:  make(map[string]int),
 	}
 
-	if !DisableDNSSeed {
-		// Add peers discovered through DNS to the address manager.
-		connmgr.SeedFromDNS(&s.chainParams, RequiredServices,
-			s.nameResolver, func(addrs []*wire.NetAddressV2) {
-				var validAddrs []*wire.NetAddressV2
-				for _, addr := range addrs {
-					addr.Services = RequiredServices
-
-					validAddrs = append(validAddrs, addr)
-				}
-
-				if len(validAddrs) == 0 {
-					return
-				}
-
-				// Bitcoind uses a lookup of the dns seeder
-				// here. This is rather strange since the
-				// values looked up by the DNS seed lookups
-				// will vary quite a lot.  to replicate this
-				// behaviour we put all addresses as having
-				// come from the first one.
-				s.addrManager.AddAddresses(
-					validAddrs, validAddrs[0],
-				)
-			})
+	var seedRetry <-chan time.Time
+	seedDelay := time.Minute
+	if !s.exclusive && !DisableDNSSeed && !isDevNetwork(s.chainParams.Net) {
+		s.seedPeers()
+		seedRetry = time.After(seedDelay)
 	}
 
 out:
 	for {
 		select {
-		// New peers connected to the server.
+		case <-seedRetry:
+			// A nonempty cache can contain only unreachable or incompatible
+			// peers. Back off while disconnected, including after a later outage.
+			if state.Count() == 0 {
+				s.seedPeers()
+				seedDelay = min(2*seedDelay, 10*time.Minute)
+			} else {
+				seedDelay = time.Minute
+			}
+			seedRetry = time.After(seedDelay)
+
+			// New peers connected to the server.
 		case p := <-s.newPeers:
 			s.handleAddPeerMsg(state, p)
 
@@ -1321,7 +1335,7 @@ func (s *ChainService) handleUpdatePeerHeights(state *peerState, umsg updatePeer
 		// height.
 		if *latestBlkHash == *umsg.newHash {
 			sp.UpdateLastBlockHeight(umsg.newHeight)
-			sp.UpdateLastAnnouncedBlock(nil)
+			sp.acknowledgedTip.Store(umsg.newHash)
 		}
 	})
 }
@@ -1341,12 +1355,19 @@ func (s *ChainService) handleAddPeerMsg(state *peerState, sp *ServerPeer) bool {
 	}
 
 	// Disconnect banned peers.
-	if s.IsBanned(sp.Addr()) {
+	if s.banned(sp.Addr(), sp.persistent) {
 		sp.Disconnect()
 		return false
 	}
 
-	// TODO: Check for max peers from a single IP.
+	// Parallel handshakes (e.g. two names resolving to the same node)
+	// can both pass the initial check before either receives a verack.
+	var duplicate bool
+	state.forAllPeers(func(p *ServerPeer) { duplicate = duplicate || p.Addr() == sp.Addr() })
+	if duplicate {
+		sp.Disconnect()
+		return false
+	}
 
 	// Limit max number of total peers.
 	if state.Count() >= MaxPeers {
@@ -1366,6 +1387,8 @@ func (s *ChainService) handleAddPeerMsg(state *peerState, sp *ServerPeer) bool {
 	} else {
 		state.outboundPeers[sp.ID()] = sp
 	}
+
+	s.lastBan.Store(nil)
 
 	// Close firstPeerConnect channel so blockManager will be notified.
 	if s.firstPeerConnect != nil {
@@ -1387,7 +1410,7 @@ func (s *ChainService) handleAddPeerMsg(state *peerState, sp *ServerPeer) bool {
 	// a development network since it is only intended to connect to
 	// specified peers and actively avoids advertising and connecting to
 	// discovered peers.
-	if !isDevNetwork(s.chainParams.Net) {
+	if !s.exclusive && !isDevNetwork(s.chainParams.Net) {
 		// Request known addresses if the server address manager needs more.
 		if s.addrManager.NeedMoreAddresses() {
 			sp.QueueMessage(wire.NewMsgGetAddr(), nil)
@@ -1502,7 +1525,7 @@ func disconnectPeer(peerList map[int32]*ServerPeer,
 	return false
 }
 
-// SendTransaction announces the transaction to all currently active peers exactly once. A pushtx.Mempool error means a
+// SendTransaction announces the transaction to active relay peers exactly once. A pushtx.Mempool error means a
 // peer already holds it. Nothing re-announces it later; callers that want another attempt call SendTransaction again.
 func (s *ChainService) SendTransaction(tx *wire.MsgTx) error {
 	// TODO(roasbeef): pipe through querying interface
@@ -1532,6 +1555,9 @@ func NewPeerConfig(sp *ServerPeer) *peer.Config {
 		Services:         sp.server.services,
 		ProtocolVersion:  wire.ProtocolVersion,
 		DisableRelayTx:   true,
+		// Rotate silent header sources sooner than a full node. The peer stall
+		// handler excludes time spent processing messages on this connection.
+		HeaderResponseTimeout: 30 * time.Second,
 	}
 }
 
@@ -1560,7 +1586,13 @@ func (s *ChainService) outboundPeerConnected(c *connmgr.ConnReq, conn net.Conn) 
 
 	// If the peer is banned, then we'll disconnect them.
 	peerAddr := c.Addr.String()
-	if s.IsBanned(peerAddr) {
+	if _, configured := c.Addr.(peerEndpoint); configured {
+		peerAddr = conn.RemoteAddr().String()
+	}
+	if c.Permanent {
+		s.configuredAddrs.Store(peerAddr, struct{}{})
+	}
+	if s.banned(peerAddr, c.Permanent) {
 		disconnect()
 		return
 	}
@@ -1637,7 +1669,9 @@ func (s *ChainService) Start(ctx context.Context) error {
 
 	// Start the address manager and block manager, both of which are
 	// needed by peers.
-	s.addrManager.Start()
+	if !s.exclusive {
+		s.addrManager.Start()
+	}
 	s.blockManager.Start()
 	s.blockSubscriptionMgr.Start()
 	if err := s.workManager.Start(); err != nil {
@@ -1652,7 +1686,12 @@ func (s *ChainService) Start(ctx context.Context) error {
 		s.filterBatchWriter.Start()
 	}
 
-	go s.connManager.Start()
+	s.connManager.Start()
+	for _, addr := range s.permanentPeers {
+		s.wg.Go(func() {
+			s.connManager.Connect(&connmgr.ConnReq{Addr: addr, Permanent: true})
+		})
+	}
 
 	// Start the peer handler which in turn starts the address and block
 	// managers.
@@ -1671,6 +1710,7 @@ func (s *ChainService) Stop() error {
 	}
 
 	var returnErr error
+	s.cancelNetwork()
 	s.connManager.Stop()
 	if err := s.utxoScanner.Stop(); err != nil {
 		log.Errorf("error stopping utxo scanner: %v", err)
@@ -1787,3 +1827,46 @@ func (o *onionAddr) Network() string {
 
 // Ensure onionAddr implements the net.Addr interface.
 var _ net.Addr = (*onionAddr)(nil)
+
+// PeerStatus counts compatible connections and peers that acknowledged the local tip.
+// BestHeight is a progress estimate from the selected sync source.
+type PeerStatus struct {
+	Exclusive                           bool
+	Connections, RelayPeers, BestHeight int32
+	Incompatible, HeaderReply           bool
+	BanReason                           string
+}
+
+func (s *ChainService) PeerStatus(tip headerfs.BlockStamp) PeerStatus {
+	status := PeerStatus{Exclusive: s.exclusive}
+	source := s.blockManager.SyncPeer()
+	for _, peer := range s.Peers() {
+		if peer.Services()&RequiredServices != RequiredServices || !peer.Connected() {
+			continue
+		}
+		status.Connections++
+		if peer == source {
+			status.BestHeight = peer.LastBlock()
+		}
+		// A peer's version height alone says nothing about which chain it follows.
+		hash := peer.acknowledgedTip.Load()
+		if hash == nil || *hash != tip.Hash || peer.LastBlock() != tip.Height {
+			continue
+		}
+		status.HeaderReply = true
+		if !peer.relayDisabled.Load() {
+			status.RelayPeers++
+		}
+	}
+	if status.HeaderReply {
+		status.BestHeight = max(status.BestHeight, tip.Height)
+	}
+	if status.Connections == 0 {
+		status.Incompatible = s.incompatible.Load()
+		if ban := s.lastBan.Load(); ban != nil && time.Now().Before(ban.Expiration) {
+			status.BanReason = fmt.Sprintf("no connected peers, last peer skipped: %s (ban expires %s)",
+				ban.Reason, ban.Expiration.UTC().Format(time.RFC3339))
+		}
+	}
+	return status
+}

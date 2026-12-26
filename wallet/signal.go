@@ -6,78 +6,24 @@ package main
 
 import (
 	"os"
-	"os/signal"
+
+	"github.com/pearl-research-labs/pearl/wallet/rpc/jsonrpc"
+	"github.com/pearl-research-labs/pearl/wallet/wallet"
 )
-
-// interruptChannel is used to receive SIGINT (Ctrl+C) signals.
-var interruptChannel chan os.Signal
-
-// addHandlerChannel is used to add an interrupt handler to the list of handlers
-// to be invoked on SIGINT (Ctrl+C) signals.
-var addHandlerChannel = make(chan func())
-
-// interruptHandlersDone is closed after all interrupt handlers run the first
-// time an interrupt is signaled.
-var interruptHandlersDone = make(chan struct{})
-
-var simulateInterruptChannel = make(chan struct{}, 1)
 
 // signals defines the signals that are handled to do a clean shutdown.
 // Conditional compilation is used to also include SIGTERM on Unix and Windows.
 var signals = []os.Signal{os.Interrupt}
 
-// simulateInterrupt requests invoking the clean termination process by an
-// internal component instead of a SIGINT.
-func simulateInterrupt() {
+// runUntilShutdown waits until one of the shutdown signals arrives on sigs or an RPC client requests a shutdown, and
+// then shuts the process components down.  It runs the shutdown once: further signals are left unread on sigs.
+func runUntilShutdown(sigs <-chan os.Signal, rpcServer *jsonrpc.Server, loader *wallet.Loader) {
 	select {
-	case simulateInterruptChannel <- struct{}{}:
-	default:
+	case sig := <-sigs:
+		log.Infof("Received signal (%s).  Shutting down...", sig)
+	case <-rpcServer.RequestProcessShutdown():
+		log.Info("Received shutdown request.  Shutting down...")
 	}
-}
-
-// mainInterruptHandler listens for SIGINT (Ctrl+C) signals on the
-// interruptChannel and invokes the registered interruptCallbacks accordingly.
-// It also listens for callback registration.  It must be run as a goroutine.
-func mainInterruptHandler() {
-	// interruptCallbacks is a list of callbacks to invoke when a
-	// SIGINT (Ctrl+C) is received.
-	var interruptCallbacks []func()
-	invokeCallbacks := func() {
-		// run handlers in LIFO order.
-		for i := range interruptCallbacks {
-			idx := len(interruptCallbacks) - 1 - i
-			interruptCallbacks[idx]()
-		}
-		close(interruptHandlersDone)
-	}
-
-	for {
-		select {
-		case sig := <-interruptChannel:
-			log.Infof("Received signal (%s).  Shutting down...", sig)
-			invokeCallbacks()
-			return
-		case <-simulateInterruptChannel:
-			log.Info("Received shutdown request.  Shutting down...")
-			invokeCallbacks()
-			return
-
-		case handler := <-addHandlerChannel:
-			interruptCallbacks = append(interruptCallbacks, handler)
-		}
-	}
-}
-
-// addInterruptHandler adds a handler to call when a SIGINT (Ctrl+C) is
-// received.
-func addInterruptHandler(handler func()) {
-	// Create the channel and start the main interrupt handler which invokes
-	// all other callbacks and exits if not already done.
-	if interruptChannel == nil {
-		interruptChannel = make(chan os.Signal, 1)
-		signal.Notify(interruptChannel, signals...)
-		go mainInterruptHandler()
-	}
-
-	addHandlerChannel <- handler
+	shutdown(rpcServer, loader)
+	log.Info("Shutdown complete")
 }

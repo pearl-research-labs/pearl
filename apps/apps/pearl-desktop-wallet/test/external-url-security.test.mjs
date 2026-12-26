@@ -99,6 +99,7 @@ test('UpdateService rejects malicious release html_url and falls back to default
 
   try {
     const { UpdateService } = loadSource({
+      '../../config/peer-settings': {externalSignal: () => new AbortController().signal},
       electron: {
         app: { getVersion: () => '3.0.0' },
         shell: { openExternal: url => openExternalImpl(url) },

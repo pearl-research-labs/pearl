@@ -2,12 +2,12 @@ package banman
 
 import (
 	"net"
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
-// TestParseIPNet ensures that we can parse different combinations of
-// IPs/addresses and masks.
+// TestParseIPNet ensures that we can parse different combinations of IPs/addresses and masks.
 func TestParseIPNet(t *testing.T) {
 	t.Parallel()
 
@@ -16,6 +16,7 @@ func TestParseIPNet(t *testing.T) {
 		addr   string
 		mask   net.IPMask
 		result *net.IPNet
+		err    error
 	}{
 		{
 			name: "ipv4 with default mask",
@@ -53,37 +54,33 @@ func TestParseIPNet(t *testing.T) {
 				Mask: net.CIDRMask(32, 128),
 			},
 		},
+		{
+			name: "hostname",
+			addr: "example.com:80",
+			err:  ErrUnsupportedIP,
+		},
+		{
+			name: "empty address",
+			addr: "",
+			err:  ErrUnsupportedIP,
+		},
 	}
 
-	for _, testCase := range testCases {
-		success := t.Run(testCase.name, func(t *testing.T) {
-			// Parse the IP network from each test's address and
-			// mask.
-			ipNet, err := ParseIPNet(testCase.addr, testCase.mask)
-			if testCase.result != nil && err != nil {
-				t.Fatalf("unable to parse IP network for "+
-					"addr=%v and mask=%v: %v",
-					testCase.addr, testCase.mask, err)
-			}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-			// If the test did not expect a result, i.e., an invalid
-			// IP network, then we can exit now.
-			if testCase.result == nil {
+			ipNet, err := ParseIPNet(tc.addr, tc.mask)
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+				require.Nil(t, ipNet)
+
 				return
 			}
+			require.NoError(t, err)
 
-			// Otherwise, ensure the result is what we expect.
-			if !ipNet.IP.Equal(testCase.result.IP) {
-				t.Fatalf("expected IP %v, got %v",
-					testCase.result.IP, ipNet.IP)
-			}
-			if !reflect.DeepEqual(ipNet.Mask, testCase.result.Mask) {
-				t.Fatalf("expected mask %#v, got %#v",
-					testCase.result.Mask, ipNet.Mask)
-			}
+			require.True(t, ipNet.IP.Equal(tc.result.IP), "expected IP %v, got %v", tc.result.IP, ipNet.IP)
+			require.Equal(t, tc.result.Mask, ipNet.Mask)
 		})
-		if !success {
-			return
-		}
 	}
 }

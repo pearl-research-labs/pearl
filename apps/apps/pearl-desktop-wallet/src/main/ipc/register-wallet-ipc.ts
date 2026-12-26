@@ -1,8 +1,7 @@
 import {ipcMain} from 'electron';
 import {ManagerService} from '../services/manager-service';
 import {BlockbookClient} from '../clients/blockbook-client';
-import {RpcError} from '../services/rpc-client';
-import type {WalletSendResult} from '../../types/app-bridge';
+import type {PaymentReview} from '../../types/app-bridge';
 
 function registerWalletIpc(ms: ManagerService) {
   ipcMain.handle('wallet-unlock', (_event, passphrase: string, timeout: number = 60) =>
@@ -13,29 +12,21 @@ function registerWalletIpc(ms: ManagerService) {
   ipcMain.handle('wallet-change-password', (_event, currentPassword: string, newPassword: string) =>
     ms.ensureWalletService().changeWalletPassphrase(currentPassword, newPassword)
   );
-  ipcMain.handle(
-    'wallet-send-from-default-account',
-    async (_event, toAddress: string, amount: number, feeRate: number): Promise<WalletSendResult> => {
-      try {
-        const txid = await ms.ensureWalletService().sendFromDefaultAccount(toAddress, amount, feeRate);
-        return {ok: true, txid};
-      } catch (error) {
-        // Electron serializes thrown errors as message text, so send the RPC code as plain data.
-        return {
-          ok: false,
-          error: {
-            code: error instanceof RpcError ? error.code : undefined,
-            message: error instanceof Error ? error.message : 'Failed to send transaction',
-          },
-        };
-      }
-    }
+  ipcMain.handle('wallet-quote-payment', (_event, address: string, amount: number, rate: number, max: boolean) =>
+    ms.ensureWalletService().quotePayment(address, amount, rate, max)
   );
-  ipcMain.handle('wallet-remove-transaction', (_event, txid: string) =>
-    ms.ensureWalletService().removeTransaction(txid)
+  ipcMain.handle('wallet-balance-snapshot', () => ms.ensureWalletService().getBalanceSnapshot());
+  ipcMain.handle('wallet-payment-dependencies', (_event, txid: string) =>
+    ms.ensureWalletService().paymentDependencies(txid)
   );
-  ipcMain.handle('wallet-rebroadcast-transaction', (_event, txid: string) =>
-    ms.ensureWalletService().rebroadcastTransaction(txid)
+  ipcMain.handle('wallet-send-payment', (_event, review: PaymentReview) =>
+    ms.ensureWalletService().sendPayment(review)
+  );
+  ipcMain.handle('wallet-remove-transaction', (_event, txid: string, expected: string[]) =>
+    ms.ensureWalletService().removeTransaction(txid, expected)
+  );
+  ipcMain.handle('wallet-rebroadcast-transaction', (_event, txid: string, expected: string[]) =>
+    ms.ensureWalletService().rebroadcastTransaction(txid, expected)
   );
   ipcMain.handle('wallet-list-all-transactions', _event => ms.ensureWalletService().listAllTransactions());
   ipcMain.handle('wallet-list-transactions', (_event, count: number = 10, from: number = 0) =>

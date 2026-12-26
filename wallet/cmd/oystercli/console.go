@@ -15,22 +15,17 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/rpcclient"
+	"github.com/pearl-research-labs/pearl/wallet/internal/rpchelp"
 )
 
-// consoleUnusableFlags marks commands that cannot work over the HTTP POST
-// transport used here (mirrors prlctl).
-const consoleUnusableFlags = btcjson.UFWebsocketOnly | btcjson.UFNotification
-
-// consoleScreen is an interactive raw JSON-RPC prompt with method
-// autocompletion. Unknown methods are still sent verbatim: oyster forwards
-// anything it does not handle to pearld, so node RPCs work here too.
+// consoleScreen provides a prompt for the wallet RPC server.
 func consoleScreen(c *client) error {
 	methods := usableMethods()
 
 	lipgloss.Println(th.subtle.Render(
 		"Type a method with positional args (e.g. getbalance, listunspent 1),\n" +
 			"help <method> for usage, or an empty line to leave. Tab-completion\n" +
-			"suggestions cover wallet and node methods; unknown methods are sent as-is."))
+			"suggestions cover wallet methods. Node RPCs are unavailable."))
 
 	var history []string
 	for {
@@ -135,17 +130,13 @@ func printJSONResult(result json.RawMessage) {
 	}
 }
 
-// usableMethods returns all registered RPC methods usable over this
-// transport, sorted for the completion list.
 func usableMethods() []string {
-	all := btcjson.RegisteredCmdMethods()
-	usable := make([]string, 0, len(all))
-	for _, m := range all {
-		flags, err := btcjson.MethodUsageFlags(m)
-		if err != nil || flags&consoleUnusableFlags != 0 {
-			continue
+	usable := make([]string, 0, len(rpchelp.Methods))
+	for _, m := range rpchelp.Methods {
+		flags, err := btcjson.MethodUsageFlags(m.Method)
+		if err == nil && flags&(btcjson.UFWebsocketOnly|btcjson.UFNotification) == 0 {
+			usable = append(usable, m.Method)
 		}
-		usable = append(usable, m)
 	}
 	sort.Strings(usable)
 	return usable

@@ -12,18 +12,39 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 )
 
 // fmtPRL renders an amount as "1.234 PRL", trimming insignificant zeros but
 // always keeping at least two decimal places for scanability.
 func fmtPRL(a btcutil.Amount) string {
-	return fmtPRLFloat(a.ToPRL())
+	digits := strconv.FormatInt(int64(a), 10)
+	sign := ""
+	if a < 0 {
+		sign, digits = "-", digits[1:]
+	}
+	if len(digits) < 9 {
+		digits = strings.Repeat("0", 9-len(digits)) + digits
+	}
+	i := len(digits) - 8
+	return trimPRL(sign + digits[:i] + "." + digits[i:])
+}
+
+// fmtHistoryAmount uses the legacy PRL field only for older wallet replies.
+func fmtHistoryAmount(grains int64, legacy float64) string {
+	if grains == 0 && legacy != 0 {
+		return fmtPRLFloat(legacy)
+	}
+	return fmtPRL(btcutil.Amount(grains))
 }
 
 // fmtPRLFloat renders a PRL value received as a float from the RPC layer.
 func fmtPRLFloat(v float64) string {
-	s := strconv.FormatFloat(v, 'f', 8, 64)
+	return trimPRL(strconv.FormatFloat(v, 'f', 8, 64))
+}
+
+func trimPRL(s string) string {
 	s = strings.TrimRight(s, "0")
 	// Keep a minimum of two decimals so columns of amounts line up sanely.
 	if i := strings.IndexByte(s, '.'); i == len(s)-1 {
@@ -36,18 +57,15 @@ func fmtPRLFloat(v float64) string {
 
 // parsePRL converts user input to an amount, rejecting non-positive values.
 func parsePRL(s string) (btcutil.Amount, error) {
-	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil {
-		return 0, fmt.Errorf("not a valid amount")
+	whole, fraction, _ := strings.Cut(strings.TrimSpace(s), ".")
+	if len(fraction) > 8 || whole == "" && fraction == "" {
+		return 0, fmt.Errorf("enter a PRL amount with up to eight decimal places")
 	}
-	amt, err := btcutil.NewAmount(v)
-	if err != nil {
-		return 0, err
+	grains, err := strconv.ParseUint(whole+fraction+strings.Repeat("0", 8-len(fraction)), 10, 64)
+	if err != nil || grains == 0 || grains > btcutil.MaxGrain {
+		return 0, fmt.Errorf("enter a positive amount within the PRL supply")
 	}
-	if amt <= 0 {
-		return 0, fmt.Errorf("amount must be positive")
-	}
-	return amt, nil
+	return btcutil.Amount(grains), nil
 }
 
 // shortIDMinWidth is the narrowest width shortID shortens to; asked for less it returns the id whole, so a column
@@ -107,16 +125,16 @@ func fmtPeerCount(peers int32) string {
 // height, falling back to raw heights when peers haven't reported yet. The
 // value is truncated (not rounded) to one decimal so it never displays
 // "100.0%" while still behind — e.g. 86840/86864 shows 99.9%, not 100.0%.
-func syncPercent(si *syncInfo) string {
-	if si.peerHeight > 0 {
-		pct := float64(si.height) / float64(si.peerHeight) * 100
+func syncPercent(si *btcjson.GetSyncProgressResult) string {
+	if si.BestPeerHeight > 0 {
+		pct := float64(si.BlockHeight) / float64(si.BestPeerHeight) * 100
 		pct = math.Floor(pct*10) / 10
 		if pct > 100 {
 			pct = 100
 		}
-		return fmt.Sprintf("%.1f%% (%d/%d)", pct, si.height, si.peerHeight)
+		return fmt.Sprintf("%.1f%% (%d/%d)", pct, si.BlockHeight, si.BestPeerHeight)
 	}
-	return fmt.Sprintf("height %d", si.height)
+	return fmt.Sprintf("height %d", si.BlockHeight)
 }
 
 // sortedKeys returns the map keys in sorted order with the default account

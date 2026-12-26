@@ -2,43 +2,14 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-//go:build !generate
-// +build !generate
-
 package rpchelp
 
-var helpDescsEnUS = map[string]string{
-	// AddMultisigAddressCmd help.
-	"addmultisigaddress--synopsis": "Generates and imports a multisig address and redeeming script to the 'imported' account.",
-	"addmultisigaddress-account":   "DEPRECATED -- Unused (all imported addresses belong to the imported account)",
-	"addmultisigaddress-keys":      "Pubkeys and/or pay-to-pubkey-hash addresses to partially control the multisig address",
-	"addmultisigaddress-nrequired": "The number of signatures required to redeem outputs paid to this address",
-	"addmultisigaddress--result0":  "The imported pay-to-script-hash address",
-
-	// CreateMultisigCmd help.
-	"createmultisig--synopsis": "Generate a multisig address and redeem script.",
-	"createmultisig-keys":      "Pubkeys and/or pay-to-pubkey-hash addresses to partially control the multisig address",
-	"createmultisig-nrequired": "The number of signatures required to redeem outputs paid to this address",
-
-	// CreateMultisigResult help.
-	"createmultisigresult-address":      "The generated pay-to-script-hash address",
-	"createmultisigresult-redeemScript": "The script required to redeem outputs paid to the multisig address",
-
+// helpDescs holds the English descriptions that the help text of every method is built from.
+var helpDescs = map[string]string{
 	// DumpPrivKeyCmd help.
 	"dumpprivkey--synopsis": "Returns the private key in WIF encoding that controls some wallet address.",
 	"dumpprivkey-address":   "The address to return a private key for",
 	"dumpprivkey--result0":  "The WIF-encoded private key",
-
-	// GetAccountCmd help.
-	"getaccount--synopsis": "DEPRECATED -- Lookup the account name that some wallet address belongs to.",
-	"getaccount-address":   "The address to query the account for",
-	"getaccount--result0":  "The name of the account that 'address' belongs to",
-
-	// GetAccountAddressCmd help.
-	"getaccountaddress--synopsis": "DEPRECATED -- Returns the most recent external payment address for an account that has not been seen publicly.\n" +
-		"A new address is generated for the account if the most recently generated address has been seen on the blockchain or in mempool.",
-	"getaccountaddress-account":  "The account of the returned address",
-	"getaccountaddress--result0": "The unused address for 'account'",
 
 	// GetAddressesByAccountCmd help.
 	"getaddressesbyaccount--synopsis": "DEPRECATED -- Returns all addresses strings controlled by a single account.",
@@ -63,7 +34,8 @@ var helpDescsEnUS = map[string]string{
 	"getblockcount--result0":  "The blockchain height of the most recent synced-to block",
 
 	// GetInfoCmd help.
-	"getinfo--synopsis": "Returns a JSON object containing various state info.",
+	"getinfo--synopsis": "Returns wallet information. Node-only fields are empty or zero. Use " +
+		"getsyncprogress for live peer information.",
 
 	// InfoWalletResult help.
 	"infowalletresult-version":         "The version of the server",
@@ -76,7 +48,7 @@ var helpDescsEnUS = map[string]string{
 	"infowalletresult-testnet":         "Whether or not server is using testnet",
 	"infowalletresult-relayfee":        "The minimum relay fee for non-free transactions in PRL/KB",
 	"infowalletresult-errors":          "Any current errors",
-	"infowalletresult-paytxfee":        "The increment used each time more fee is required for an authored transaction",
+	"infowalletresult-paytxfee":        "The default minimum relay rate in grains per 1,000 virtual bytes",
 	"infowalletresult-balance":         "The balance of all accounts calculated with one block confirmation",
 	"infowalletresult-walletversion":   "The version of the address manager database",
 	"infowalletresult-unlocked_until":  "Unset",
@@ -84,22 +56,19 @@ var helpDescsEnUS = map[string]string{
 	"infowalletresult-keypoololdest":   "Unset",
 
 	// GetNewAddressCmd help.
-	"getnewaddress--synopsis":   "Generates and returns a new payment address.",
-	"getnewaddress-account":     "DEPRECATED -- Account name the new address will belong to (default=\"default\")",
-	"getnewaddress-addresstype": "The address type to use. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\".(default=\"legacy\")",
-	"getnewaddress--result0":    "The payment address",
+	"getnewaddress--synopsis": "Generates and returns a new payment address.",
+	"getnewaddress-account":   "DEPRECATED -- Account name the new address will belong to (default=\"default\")",
+	"getnewaddress-addresstype": "The wallet always returns an address of its own address type. \"bech32\" " +
+		"is the only accepted value",
+	"getnewaddress--result0": "The payment address",
 
 	// GetRawChangeAddressCmd help.
-	"getrawchangeaddress--synopsis":   "Generates and returns a new internal payment address for use as a change address in raw transactions.",
-	"getrawchangeaddress-account":     "Account name the new internal address will belong to (default=\"default\")",
-	"getrawchangeaddress-addresstype": "The address type to use. Options are \"legacy\", \"p2sh-segwit\", and \"bech32\".(default=\"legacy\")",
-	"getrawchangeaddress--result0":    "The internal payment address",
-
-	// GetReceivedByAccountCmd help.
-	"getreceivedbyaccount--synopsis": "DEPRECATED -- Returns the total amount received by addresses of some account, including spent outputs.",
-	"getreceivedbyaccount-account":   "Account name to query total received amount for",
-	"getreceivedbyaccount-minconf":   "Minimum number of block confirmations required before an output's value is included in the total",
-	"getreceivedbyaccount--result0":  "The total received amount valued in PRL",
+	"getrawchangeaddress--synopsis": "Generates and returns a new internal payment address for use as a " +
+		"change address in raw transactions.",
+	"getrawchangeaddress-account": "Account name the new internal address will belong to (default=\"default\")",
+	"getrawchangeaddress-addresstype": "The wallet always returns an address of its own address type. " +
+		"\"bech32\" is the only accepted value",
+	"getrawchangeaddress--result0": "The internal payment address",
 
 	// GetReceivedByAddressCmd help.
 	"getreceivedbyaddress--synopsis": "Returns the total amount received by a single address, including spent outputs.",
@@ -108,9 +77,13 @@ var helpDescsEnUS = map[string]string{
 	"getreceivedbyaddress--result0":  "The total received amount valued in PRL",
 
 	// GetTransactionCmd help.
-	"gettransaction--synopsis":        "Returns a JSON object with details regarding a transaction relevant to this wallet.",
-	"gettransaction-txid":             "Hash of the transaction to query",
-	"gettransaction-includewatchonly": "Also consider transactions involving watched addresses",
+	"gettransaction--synopsis": "Returns a JSON object with details regarding a transaction " +
+		"relevant to this wallet.",
+	"gettransaction-dependencies":      "Include pending ancestor and descendant transaction IDs",
+	"gettransactionresult-ancestors":   "Pending parents to approve for rebroadcast, in relay order",
+	"gettransactionresult-descendants": "Pending payments also removed by local removal",
+	"gettransaction-txid":              "Hash of the transaction to query",
+	"gettransaction-includewatchonly":  "Unused",
 
 	// HelpCmd help.
 	"help--synopsis":   "Returns a list of all commands or help for a specified command.",
@@ -121,8 +94,11 @@ var helpDescsEnUS = map[string]string{
 	"help--result1":    "Help for specified command",
 
 	// GetTransactionResult help.
-	"gettransactionresult-amount":          "The total amount this transaction credits to the wallet, valued in PRL",
-	"gettransactionresult-fee":             "The total input value minus the total output value, or 0 if 'txid' is not a sent transaction",
+	"gettransactionresult-amount_grains": "Exact signed amount in grains",
+	"gettransactionresult-fee_grains":    "Exact signed fee in grains, omitted when zero or unknown",
+	"gettransactionresult-amount": "Net amount received in PRL, excluding known fees. Payments " +
+		"sent are negative",
+	"gettransactionresult-fee":             "The fee as a negative amount in PRL, omitted when zero or unknown",
 	"gettransactionresult-confirmations":   "The number of block confirmations of the transaction",
 	"gettransactionresult-blockhash":       "The hash of the block this transaction is mined in, or the empty string if unmined",
 	"gettransactionresult-blockindex":      "Unset",
@@ -131,27 +107,22 @@ var helpDescsEnUS = map[string]string{
 	"gettransactionresult-walletconflicts": "Unset",
 	"gettransactionresult-time":            "The earliest Unix time this transaction was known to exist",
 	"gettransactionresult-timereceived":    "The earliest Unix time this transaction was known to exist",
-	"gettransactionresult-details":         "Additional details for each recorded wallet credit and debit",
+	"gettransactionresult-details":         "Sent and received outputs, excluding change",
 	"gettransactionresult-hex":             "The transaction encoded as a hexadecimal string",
 
 	// GetTransactionDetailsResult help.
-	"gettransactiondetailsresult-account":           "DEPRECATED -- Unset",
-	"gettransactiondetailsresult-address":           "The address an output was paid to, or the empty string if the output is nonstandard or this detail is regarding a transaction input",
-	"gettransactiondetailsresult-category":          `The kind of detail: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "recv" for all other received outputs`,
-	"gettransactiondetailsresult-amount":            "The amount of a received output",
-	"gettransactiondetailsresult-fee":               "The included fee for a sent transaction",
+	"gettransactiondetailsresult-account": "The receiving account, if known",
+	"gettransactiondetailsresult-address": "The output address, if known",
+	"gettransactiondetailsresult-category": `The kind of detail: "send" for sent transactions, ` +
+		`"immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or ` +
+		`"receive" for all other received outputs`,
+	"gettransactiondetailsresult-amount_grains": "Exact signed amount in grains",
+	"gettransactiondetailsresult-fee_grains":    "Exact signed fee in grains, omitted when zero or unknown",
+	"gettransactiondetailsresult-amount":        "The output amount in PRL, negative for sends",
+	"gettransactiondetailsresult-fee": "The transaction fee in PRL on the first send entry " +
+		"only, negative or zero if unknown",
 	"gettransactiondetailsresult-vout":              "The transaction output index",
 	"gettransactiondetailsresult-involveswatchonly": "Unset",
-
-	// ImportPrivKeyCmd help.
-	"importprivkey--synopsis": "Imports a WIF-encoded private key to the 'imported' account.",
-	"importprivkey-privkey":   "The WIF-encoded private key",
-	"importprivkey-label":     "Unused (must be unset or 'imported')",
-	"importprivkey-rescan":    "Rescan the blockchain (since the genesis block) for outputs controlled by the imported key",
-
-	// KeypoolRefillCmd help.
-	"keypoolrefill--synopsis": "DEPRECATED -- This request does nothing since no keypool is maintained.",
-	"keypoolrefill-newsize":   "Unused",
 
 	// ListAccountsCmd help.
 	"listaccounts--synopsis":       "DEPRECATED -- Returns a JSON object of all accounts and their balances.",
@@ -167,34 +138,13 @@ var helpDescsEnUS = map[string]string{
 	"transactioninput-txid": "The transaction hash of the referenced output",
 	"transactioninput-vout": "The output index of the referenced output",
 
-	// ListReceivedByAccountCmd help.
-	"listreceivedbyaccount--synopsis":        "DEPRECATED -- Returns a JSON array of objects listing all accounts and the total amount received by each account.",
-	"listreceivedbyaccount-minconf":          "Minimum number of block confirmations required before a transaction is considered",
-	"listreceivedbyaccount-includeempty":     "Unused",
-	"listreceivedbyaccount-includewatchonly": "Unused",
-
-	// ListReceivedByAccountResult help.
-	"listreceivedbyaccountresult-account":       "The name of the account",
-	"listreceivedbyaccountresult-amount":        "Total amount received by payment addresses of the account valued in PRL",
-	"listreceivedbyaccountresult-confirmations": "Number of block confirmations of the most recent transaction relevant to the account",
-
-	// ListReceivedByAddressCmd help.
-	"listreceivedbyaddress--synopsis":        "Returns a JSON array of objects listing wallet payment addresses and their total received amounts.",
-	"listreceivedbyaddress-minconf":          "Minimum number of block confirmations required before a transaction is considered",
-	"listreceivedbyaddress-includeempty":     "Unused",
-	"listreceivedbyaddress-includewatchonly": "Unused",
-
-	// ListReceivedByAddressResult help.
-	"listreceivedbyaddressresult-account":           "DEPRECATED -- Unset",
-	"listreceivedbyaddressresult-address":           "The payment address",
-	"listreceivedbyaddressresult-amount":            "Total amount received by the payment address valued in PRL",
-	"listreceivedbyaddressresult-confirmations":     "Number of block confirmations of the most recent transaction relevant to the address",
-	"listreceivedbyaddressresult-txids":             "Transaction hashes of all transactions involving this address",
-	"listreceivedbyaddressresult-involvesWatchonly": "Unset",
-
 	// ListSinceBlockCmd help.
-	"listsinceblock--synopsis":           "Returns a JSON array of objects listing details of all wallet transactions after some block.",
-	"listsinceblock-blockhash":           "Hash of the parent block of the first block to consider transactions from, or unset to list all transactions",
+	"listsinceblock--synopsis": "Returns a JSON array of objects listing details of all wallet transactions " +
+		"after some block.",
+	"listsinceblock-blockhash": "Hash of the parent block of the first block to consider " +
+		"transactions from, or unset or the all-zero hash to list all transactions. A hash that is " +
+		"not in the wallet's best chain, such as one from a reorganized branch, is answered with " +
+		"Block not found (-5)",
 	"listsinceblock-targetconfirmations": "Minimum number of block confirmations of the last block in the result object.  Must be 1 or greater.  Note: The transactions array in the result object is not affected by this parameter",
 	"listsinceblock-includewatchonly":    "Unused",
 	"listsinceblock--condition0":         "blockhash specified",
@@ -203,22 +153,31 @@ var helpDescsEnUS = map[string]string{
 	"listsinceblock--result1":            "Lists all transactions since the genesis block",
 
 	// ListSinceBlockResult help.
-	"listsinceblockresult-transactions": "JSON array of objects containing verbose details of the each transaction",
-	"listsinceblockresult-lastblock":    "Hash of the latest-synced block to be used in later calls to listsinceblock",
+	"listsinceblockresult-transactions": "Wallet entries after the given block, including pending transactions",
+	"listsinceblockresult-lastblock": "Hash of the block with targetconfirmations confirmations, to pass " +
+		"as blockhash in a later call to listsinceblock, or the all-zero hash when no block has that " +
+		"many confirmations",
 
 	// ListTransactionsResult help.
-	"listtransactionsresult-account":            "DEPRECATED -- Unset",
-	"listtransactionsresult-address":            "Payment address for a transaction output",
-	"listtransactionsresult-category":           `The kind of transaction: "send" for sent transactions, "immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or "recv" for all other received outputs.  Note: A single output may be included multiple times under different categories`,
-	"listtransactionsresult-amount":             "The value of the transaction output valued in PRL",
-	"listtransactionsresult-fee":                "The total input value minus the total output value for sent transactions",
-	"listtransactionsresult-confirmations":      "The number of block confirmations of the transaction",
-	"listtransactionsresult-generated":          "Whether the transaction output is a coinbase output",
-	"listtransactionsresult-blockhash":          "The hash of the block this transaction is mined in, or the empty string if unmined",
-	"listtransactionsresult-blockheight":        "The block height containing the transaction.",
-	"listtransactionsresult-blockindex":         "Unset",
-	"listtransactionsresult-blocktime":          "The Unix time of the block header this transaction is mined in, or 0 if unmined",
-	"listtransactionsresult-label":              "A comment for the address/transaction, if any",
+	"listtransactionsresult-account": "The receiving account, if known",
+	"listtransactionsresult-address": "Payment address for a transaction output",
+	"listtransactionsresult-category": `The kind of transaction: "send" for sent transactions, ` +
+		`"immature" for immature coinbase outputs, "generate" for mature coinbase outputs, or ` +
+		`"receive" for all other received outputs.  Note: A single output may be included multiple ` +
+		`times under different categories`,
+	"listtransactionsresult-amount_grains": "Exact signed amount in grains",
+	"listtransactionsresult-fee_grains":    "Exact signed fee in grains, omitted when zero or unknown",
+	"listtransactionsresult-amount":        "The output amount in PRL, negative for sends",
+	"listtransactionsresult-fee": "The transaction fee in PRL on the first send entry only, " +
+		"negative or zero if unknown",
+	"listtransactionsresult-confirmations": "The number of block confirmations of the transaction",
+	"listtransactionsresult-generated":     "Whether the transaction output is a coinbase output",
+	"listtransactionsresult-blockhash":     "The hash of the containing block, omitted for pending transactions",
+	"listtransactionsresult-blockheight":   "Unset",
+	"listtransactionsresult-blockindex":    "Unset",
+	"listtransactionsresult-blocktime": "The Unix timestamp of the containing block, omitted for " +
+		"pending transactions",
+	"listtransactionsresult-label":              "Unset",
 	"listtransactionsresult-txid":               "The hash of the transaction",
 	"listtransactionsresult-vout":               "The transaction output index",
 	"listtransactionsresult-walletconflicts":    "Unset",
@@ -232,9 +191,10 @@ var helpDescsEnUS = map[string]string{
 	"listtransactionsresult-abandoned":          "Unset",
 
 	// ListTransactionsCmd help.
-	"listtransactions--synopsis":        "Returns a JSON array of objects containing verbose details for wallet transactions.",
-	"listtransactions-account":          "DEPRECATED -- Unused (must be unset or \"*\")",
-	"listtransactions-count":            "Maximum number of transactions to list, newest first; one transaction can produce several results",
+	"listtransactions--synopsis": "Returns a JSON array of objects containing verbose details for wallet transactions.",
+	"listtransactions-account":   "DEPRECATED -- Unused (must be unset or \"*\")",
+	"listtransactions-count": "Maximum transactions to list, newest first. One transaction can " +
+		"produce several results",
 	"listtransactions-from":             "Number of transactions to skip, counting from the newest",
 	"listtransactions-includewatchonly": "Unused",
 
@@ -253,7 +213,8 @@ var helpDescsEnUS = map[string]string{
 	"listunspentresult-redeemScript":  "Unset",
 	"listunspentresult-amount":        "The amount of the output valued in PRL",
 	"listunspentresult-confirmations": "The number of block confirmations of the transaction",
-	"listunspentresult-spendable":     "Whether the output is entirely controlled by wallet keys/scripts (false for partially controlled multisig outputs or outputs to watch-only addresses)",
+	"listunspentresult-spendable": "Whether this output is eligible for selection at the requested " +
+		"confirmation depth",
 
 	// LockUnspentCmd help.
 	"lockunspent--synopsis": "Locks or unlocks an unspent output.\n" +
@@ -264,80 +225,85 @@ var helpDescsEnUS = map[string]string{
 	"lockunspent-transactions": "Transaction outputs to lock or unlock",
 	"lockunspent--result0":     "The boolean 'true'",
 
-	// SendFromCmd help.
-	"sendfrom--synopsis": "DEPRECATED -- Authors, signs, and sends a transaction that outputs some amount to a payment address.\n" +
-		"A change output is automatically included to send extra output value back to the original account.",
-	"sendfrom-fromaccount":  "Account to pick unspent outputs from",
-	"sendfrom-toaddress":    "Address to pay",
-	"sendfrom-amount":       "Amount to send to the payment address valued in PRL",
-	"sendfrom-feerateperkb": "Fee rate in PRL per kilobyte for the transaction",
-	"sendfrom-minconf":      "Minimum number of block confirmations required before a transaction output is eligible to be spent",
-	"sendfrom-comment":      "Unused",
-	"sendfrom-commentto":    "Unused",
-	"sendfrom--result0":     "The transaction hash of the sent transaction",
+	"getpaymentquote--synopsis": "Calculate an unsigned payment from the whole wallet without reserving coins or " +
+		"unlocking the wallet. It prefers the coins of one account. All amounts are in grains.",
+	"getpaymentquote-address":            "Recipient address",
+	"getpaymentquote-amount":             "Amount in grains, zero for Max",
+	"getpaymentquote-feerate":            "Grains per 1,000 virtual bytes (minimum 1,000)",
+	"getpaymentquote-minconf":            "Minimum confirmations. Zero allows verified pending change.",
+	"getpaymentquote-max":                "Pay the maximum after fees",
+	"getpaymentquote--result0":           "",
+	"getpaymentquoteresult-amount":       "Recipient amount in grains",
+	"getpaymentquoteresult-fee":          "Fee including dust retained as fees",
+	"getpaymentquoteresult-total_debit":  "Recipient amount plus fee",
+	"getpaymentquoteresult-change":       "Returned to the default account",
+	"getpaymentquoteresult-input_count":  "Number of selected inputs",
+	"getpaymentquoteresult-vsize":        "Signed virtual size in bytes",
+	"getpaymentquoteresult-block_height": "Wallet checkpoint height",
+	"getpaymentquoteresult-block_hash":   "Wallet checkpoint hash",
+	"getpaymentquoteresult-ancestors":    "Pending parents that may need separate manual rebroadcast",
+	"getpaymentquoteresult-inputs":       "Selected inputs in transaction order",
+	"getbalancesnapshot--synopsis": "Read balances in grains, input eligibility and " +
+		"connectivity of the whole wallet at one checkpoint. A disconnected wallet can show stale balances.",
+	"getbalancesnapshot-minconf": "Minimum confirmations for available inputs. Zero allows " +
+		"verified pending change.",
+	"getbalancesnapshot--result0":              "",
+	"getbalancesnapshotresult-status":          "Chain progress and send availability",
+	"getbalancesnapshotresult-block_hash":      "Wallet checkpoint hash",
+	"getbalancesnapshotresult-confirmed":       "Mature confirmed balance after reservations, including locked coins",
+	"getbalancesnapshotresult-locked":          "Locked portion of confirmed funds",
+	"getbalancesnapshotresult-immature":        "Immature coinbase credits",
+	"getbalancesnapshotresult-verified_change": "Unspent verified pending change",
+	"getbalancesnapshotresult-pending":         "Other unconfirmed receipts",
+	"getbalancesnapshotresult-reserved": "Confirmed funds already reserved by pending payments, " +
+		"excluded from confirmed balance",
+	"getbalancesnapshotresult-available": "Value of eligible inputs before fees and package limits",
+	"sendpayment--synopsis": "Sign, record and submit a reviewed payment from the whole wallet once. Pending " +
+		"parents may be missing from peers. Only the new payment will be submitted.",
+	"sendpayment-address":        "Recipient address",
+	"sendpayment-amount":         "Quoted recipient amount in grains, including for Max",
+	"sendpayment-feerate":        "Fee rate in grains per 1,000 virtual bytes",
+	"sendpayment-minconf":        "Minimum confirmations. Zero allows verified pending change.",
+	"sendpayment-review":         "Approval from getpaymentquote",
+	"sendpayment--result0":       "",
+	"paymentreview-fee_limit":    "Maximum approved total fee in grains",
+	"paymentreview-max":          "Recalculate Max and reject a changed recipient amount",
+	"paymentreview-ancestors":    "Ordered parent IDs approved by the sender",
+	"paymentreview-inputs":       "Quoted inputs, unchanged. The review approves one payment from them.",
+	"reviewedsendresult-txid":    "Transaction ID of the recorded payment",
+	"reviewedsendresult-warning": "Immediate relay or watch warning. Check history before sending again.",
 
 	// SendManyCmd help.
 	"sendmany--synopsis": "Authors, signs, and sends a transaction that outputs to many payment addresses.\n" +
-		"A change output is automatically included to send extra output value back to the original account.",
-	"sendmany-fromaccount":    "DEPRECATED -- Account to pick unspent outputs from",
+		"A change output is automatically included to send extra output value back to the original account, or to " +
+		"the default account for \"*\".",
+	"sendmany-fromaccount": "DEPRECATED -- Account to pick unspent outputs from, or \"*\" to pay from " +
+		"the whole wallet, preferring the coins of one account",
 	"sendmany-amounts":        "Pairs of payment addresses and the output amount to pay each",
 	"sendmany-amounts--desc":  "JSON object using payment addresses as keys and output amounts valued in PRL to send to each address",
 	"sendmany-amounts--key":   "Address to pay",
 	"sendmany-amounts--value": "Amount to send to the payment address valued in PRL",
-	"sendmany-feerateperkb":   "Fee rate in PRL per kilobyte for the transaction",
+	"sendmany-feerateperkb":   "Fee rate in PRL per 1,000 virtual bytes (minimum 0.00001)",
 	"sendmany-minconf":        "Minimum number of block confirmations required before a transaction output is eligible to be spent",
 	"sendmany-comment":        "Unused",
-	"sendmany--result0":       "The transaction hash of the sent transaction",
-
-	// SendToAddressCmd help.
-	"sendtoaddress--synopsis": "Authors, signs, and sends a transaction that outputs some amount to a payment address.\n" +
-		"Unlike sendfrom, outputs are always chosen from the default account.\n" +
-		"A change output is automatically included to send extra output value back to the original account.",
-	"sendtoaddress-address":      "Address to pay",
-	"sendtoaddress-amount":       "Amount to send to the payment address valued in PRL",
-	"sendtoaddress-feerateperkb": "Fee rate in PRL per kilobyte for the transaction",
-	"sendtoaddress-comment":      "Unused",
-	"sendtoaddress-commentto":    "Unused",
-	"sendtoaddress--result0":     "The transaction hash of the sent transaction",
-
-	// SetTxFeeCmd help.
-	"settxfee--synopsis": "Modify the increment used each time more fee is required for an authored transaction.",
-	"settxfee-amount":    "The new fee increment valued in PRL",
-	"settxfee--result0":  "The boolean 'true'",
+	"sendmany-verbose": "Answer an object with the transaction ID and any relay warning instead of the " +
+		"transaction ID alone",
+	"sendmany--condition0": "verbose=false",
+	"sendmany--condition1": "verbose=true",
+	"sendmany--result0": "The transaction hash of the recorded transaction. It does not tell whether a peer " +
+		"took the payment: use verbose to see the relay warning",
 
 	// SignMessageCmd help.
-	"signmessage--synopsis": "Signs a message using the private key of a payment address.",
+	"signmessage--synopsis": "Signs a message for a Taproot address using the Oyster message format.",
 	"signmessage-address":   "Payment address of private key used to sign the message with",
 	"signmessage-message":   "Message to sign",
-	"signmessage--result0":  "The signed message encoded as a base64 string",
-
-	// SignRawTransactionCmd help.
-	"signrawtransaction--synopsis": "Signs transaction inputs using private keys from this wallet and request.\n" +
-		"The valid flags options are ALL, NONE, SINGLE, ALL|ANYONECANPAY, NONE|ANYONECANPAY, and SINGLE|ANYONECANPAY.",
-	"signrawtransaction-rawtx":    "Unsigned or partially unsigned transaction to sign encoded as a hexadecimal string",
-	"signrawtransaction-inputs":   "Additional data regarding inputs that this wallet may not be tracking",
-	"signrawtransaction-privkeys": "Additional WIF-encoded private keys to use when creating signatures",
-	"signrawtransaction-flags":    "Sighash flags",
-
-	// SignRawTransactionResult help.
-	"signrawtransactionresult-hex":      "The resulting transaction encoded as a hexadecimal string",
-	"signrawtransactionresult-complete": "Whether all input signatures have been created",
-	"signrawtransactionresult-errors":   "Script verification errors (if exists)",
-
-	// SignRawTransactionError help.
-	"signrawtransactionerror-error":     "Verification or signing error related to the input",
-	"signrawtransactionerror-sequence":  "Script sequence number",
-	"signrawtransactionerror-scriptSig": "The hex-encoded signature script",
-	"signrawtransactionerror-txid":      "The transaction hash of the referenced previous output",
-	"signrawtransactionerror-vout":      "The output index of the referenced previous output",
+	"signmessage--result0":  "The signature encoded as a base64 witness stack",
 
 	// ValidateAddressCmd help.
 	"validateaddress--synopsis": "Verify that an address is valid.\n" +
 		"Extra details are returned if the address is controlled by this wallet.\n" +
-		"The following fields are valid only when the address is controlled by this wallet (ismine=true): isscript, pubkey, iscompressed, account, addresses, hex, and script.\n" +
-		"The following fields are only valid when address has an associated public key: pubkey, iscompressed.\n" +
-		"The following fields are only valid when address is a pay-to-script-hash address: addresses, hex, and script.\n" +
-		"If the address is a multisig address controlled by this wallet, the multisig fields will be left unset if the wallet is locked since the redeem script cannot be decrypted.",
+		"The following fields are valid only when the address is controlled by this wallet " +
+		"(ismine=true): pubkey, iscompressed, and account.",
 	"validateaddress-address": "Address to validate",
 
 	// ValidateAddressWalletResult help.
@@ -345,16 +311,16 @@ var helpDescsEnUS = map[string]string{
 	"validateaddresswalletresult-address":      "The payment address (only when isvalid is true)",
 	"validateaddresswalletresult-ismine":       "Whether this address is controlled by the wallet (only when isvalid is true)",
 	"validateaddresswalletresult-iswatchonly":  "Unset",
-	"validateaddresswalletresult-isscript":     "Whether the payment address is a pay-to-script-hash address (only when isvalid is true)",
+	"validateaddresswalletresult-isscript":     "Unset",
 	"validateaddresswalletresult-pubkey":       "The associated public key of the payment address, if any (only when isvalid is true)",
 	"validateaddresswalletresult-iscompressed": "Whether the address was created by hashing a compressed public key, if any (only when isvalid is true)",
 	"validateaddresswalletresult-account":      "The account this payment address belongs to (only when isvalid is true)",
-	"validateaddresswalletresult-addresses":    "All associated payment addresses of the script if address is a multisig address (only when isvalid is true)",
-	"validateaddresswalletresult-hex":          "The redeem script ",
-	"validateaddresswalletresult-script":       "The class of redeem script for a multisig address",
+	"validateaddresswalletresult-addresses":    "Unset",
+	"validateaddresswalletresult-hex":          "Unset",
+	"validateaddresswalletresult-script":       "Unset",
 
 	// VerifyMessageCmd help.
-	"verifymessage--synopsis": "Verify a message was signed with the associated private key of some address.",
+	"verifymessage--synopsis": "Verifies an Oyster message signature for a Taproot address.",
 	"verifymessage-address":   "Address used to sign message",
 	"verifymessage-signature": "The signature to verify",
 	"verifymessage-message":   "The message to verify",
@@ -373,28 +339,12 @@ var helpDescsEnUS = map[string]string{
 	"walletpassphrasechange-oldpassphrase": "The old wallet passphrase",
 	"walletpassphrasechange-newpassphrase": "The new wallet passphrase",
 
-	// CreateNewAccountCmd help.
-	"createnewaccount--synopsis": "Creates a new account.\n" +
-		"The wallet must be unlocked for this request to succeed.",
-	"createnewaccount-account": "Name of the new account",
-
-	// ExportWatchingWalletCmd help.
-	"exportwatchingwallet--synopsis": "Creates and returns a duplicate of the wallet database without any private keys to be used as a watching-only wallet.",
-	"exportwatchingwallet-account":   "Unused (must be unset or \"*\")",
-	"exportwatchingwallet-download":  "Unused",
-	"exportwatchingwallet--result0":  "The watching-only database encoded as a base64 string",
-
 	// GetBestBlockCmd help.
 	"getbestblock--synopsis": "Returns the hash and height of the newest block in the best chain that wallet has finished syncing with.",
 
 	// GetBestBlockResult help.
 	"getbestblockresult-hash":   "The hash of the block",
 	"getbestblockresult-height": "The blockchain height of the block",
-
-	// GetUnconfirmedBalanceCmd help.
-	"getunconfirmedbalance--synopsis": "Calculates the unspent output value of all unmined transaction outputs for an account.",
-	"getunconfirmedbalance-account":   "The account to query the unconfirmed balance for (default=\"default\")",
-	"getunconfirmedbalance--result0":  "Total amount of all unmined unspent outputs of the account valued in PRL.",
 
 	// ListAddressTransactionsCmd help.
 	"listaddresstransactions--synopsis": "Returns a JSON array of objects containing verbose details for wallet transactions pertaining some addresses.",
@@ -404,11 +354,6 @@ var helpDescsEnUS = map[string]string{
 	// ListAllTransactionsCmd help.
 	"listalltransactions--synopsis": "Returns a JSON array of objects in the same format as 'listtransactions' without limiting the number of returned objects.",
 	"listalltransactions-account":   "Unused (must be unset or \"*\")",
-
-	// RenameAccountCmd help.
-	"renameaccount--synopsis":  "Renames an account.",
-	"renameaccount-oldaccount": "The old account name to rename",
-	"renameaccount-newaccount": "The new name for the account",
 
 	// WalletIsLockedCmd help.
 	"walletislocked--synopsis": "Returns whether or not the wallet is locked.",
@@ -423,21 +368,31 @@ var helpDescsEnUS = map[string]string{
 	"getsyncprogressresult-header_height":        "The height of the best block header synced so far",
 	"getsyncprogressresult-filter_header_height": "The height of the best filter header synced so far",
 	"getsyncprogressresult-block_height":         "The height of the best full block the wallet has processed",
-	"getsyncprogressresult-best_peer_height":     "The best block height reported by connected peers",
+	"getsyncprogressresult-best_peer_height":     "Estimated target from the sync peer or acknowledged tip",
 	"getsyncprogressresult-connections":          "The number of currently connected peers; a broadcast needs at least one",
+	"getsyncprogressresult-relay_peers":          "How many connected peers accept transactions",
+	"getsyncprogressresult-send_unavailable":     "Why the wallet cannot send a new payment, omitted when ready",
+	"getsyncprogressresult-exclusive":            "True when connections are limited to configured peers",
 	"getsyncprogressresult-synced":               "Whether the wallet considers the chain fully synced",
 	"getsyncprogress--result0":                   "",
 
 	// RemoveTransactionCmd help.
-	"removetransaction--synopsis": "Forgets an unconfirmed transaction, and every unconfirmed transaction spending from it, so the inputs they used become spendable again.\n" +
-		"The network is not consulted: a peer that already holds the transaction may still mine it, and spending the freed inputs again is then a double-spend attempt. Only remove a transaction you are sure never left this machine or that you intend to replace.",
+	"removetransaction--synopsis": "Remove a pending payment and its reviewed descendants locally. " +
+		"Peers may still confirm it. Reusing the inputs can lead to duplicate payment.",
+	"removetransaction-descendants": "Exact descendant IDs shown by gettransaction. Omitting this list " +
+		"approves no descendants.",
 	"removetransaction-txid":          "Hash of the unconfirmed transaction to remove",
 	"removetransactionresult-removed": "Hashes of the removed transactions, the requested one first",
 	"removetransaction--result0":      "",
 
 	// RebroadcastTransactionCmd help.
-	"rebroadcasttransaction--synopsis": "Announces an unconfirmed transaction to the network again, preceded by any of its unconfirmed ancestors in dependency order.\n" +
-		"Under SPV a transaction is announced exactly once when sent and never again automatically; this is the explicit way to try again. Fails with the daemon's not-relayed error when no peer requests it, which is ambiguous by construction: peers that already hold the transaction stay silent. A rejection is reported and the transaction kept; removetransaction drops it.",
+	"rebroadcasttransaction--synopsis": "Announce the original signed payment once, including " +
+		"approved pending parents first. No request from peers may mean they already hold it. The " +
+		"payment remains pending.",
+	"rebroadcasttransaction-ancestors": "Exact pending parent IDs shown by gettransaction. Omitting " +
+		"this list approves no parents.",
+	"rebroadcasttransactionresult-warning": "Reason peers did not request the payment or relay stopped " +
+		"after a partial result",
 	"rebroadcasttransaction-txid":            "Hash of the unconfirmed transaction to announce",
 	"rebroadcasttransactionresult-announced": "Hashes a peer requested, unconfirmed ancestors first and the requested transaction last",
 	"rebroadcasttransaction--result0":        "",

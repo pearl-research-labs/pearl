@@ -90,6 +90,8 @@ func TestMethodUsageFlags(t *testing.T) {
 			method: "getblock",
 			flags:  0,
 		},
+		{name: "chainsynced", method: "chainsynced", flags: btcjson.UFWalletOnly},
+		{name: "walletislocked", method: "walletislocked", flags: btcjson.UFWalletOnly},
 		{
 			name:   "walletpassphrase",
 			method: "walletpassphrase",

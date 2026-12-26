@@ -2605,7 +2605,7 @@ func TestRejectedTxDoesNotPinWitnessInSigCache(t *testing.T) {
 		var msg wire.MsgTx
 		require.NoError(t, msg.Deserialize(bytes.NewReader(raw)))
 		tx := btcutil.NewTx(&msg)
-		require.LessOrEqual(t, blockchain.GetTransactionVsize(tx), int64(maxStandardTxVsize),
+		require.LessOrEqual(t, blockchain.GetTransactionVsize(tx), int64(MaxStandardTxVsize),
 			"attack tx must be standard size")
 
 		_, err := harness.txPool.ProcessTransaction(tx, true, true, 0)

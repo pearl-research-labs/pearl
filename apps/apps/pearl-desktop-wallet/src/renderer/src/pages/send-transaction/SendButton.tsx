@@ -1,5 +1,5 @@
-import { Button } from '@pearl/ui';
-import { ArrowUpRight } from 'lucide-react';
+import {Button} from '@pearl/ui';
+import {ArrowUpRight} from 'lucide-react';
 
 type SendButtonProps = {
   disabled: boolean;
@@ -7,9 +7,10 @@ type SendButtonProps = {
   onClick: () => void;
 };
 
-export default function SendButton({ disabled, isLoading, onClick }: SendButtonProps) {
+export default function SendButton({disabled, isLoading, onClick}: SendButtonProps) {
   return (
     <Button
+      type="button"
       onClick={onClick}
       disabled={disabled}
       className="flex h-12 w-full items-center justify-center gap-2 rounded-xl py-3 font-semibold disabled:bg-gray-300 disabled:text-gray-500"
@@ -22,7 +23,7 @@ export default function SendButton({ disabled, isLoading, onClick }: SendButtonP
       ) : (
         <>
           <ArrowUpRight className="h-5 w-5" />
-          Send Transaction
+          Sign and send once
         </>
       )}
     </Button>

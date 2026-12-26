@@ -9,6 +9,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -191,8 +192,7 @@ var (
 	ourKnownTxsByFilteredBlock = make(map[chainhash.Hash][]*btcutil.Tx)
 )
 
-// secSource is an implementation of the wallet's txauthor/SecretsSource that
-// stores Taproot addresses.
+// secSource stores the test's Taproot addresses.
 type secSource struct {
 	keys    map[string]*btcec.PrivateKey
 	scripts map[string]*[]byte
@@ -226,29 +226,21 @@ func (s *secSource) add(privKey *btcec.PrivateKey) (btcutil.Address, error) {
 	return addr, nil
 }
 
-// GetKey is required by the txscript.KeyDB interface.
-func (s *secSource) GetKey(addr btcutil.Address) (*btcec.PrivateKey, bool,
-	error) {
-
-	privKey, ok := s.keys[addr.String()]
+func (s *secSource) key(addr btcutil.Address) (*btcec.PrivateKey, error) {
+	key, ok := s.keys[addr.String()]
 	if !ok {
-		return nil, true, fmt.Errorf("No key for address %s", addr)
+		return nil, fmt.Errorf("no key for address %s", addr)
 	}
-	return privKey, true, nil
+	return new(*key), nil
 }
 
-// GetScript is required by the txscript.ScriptDB interface.
+// GetScript returns the pkScript of an address created by add.
 func (s *secSource) GetScript(addr btcutil.Address) ([]byte, error) {
 	script, ok := s.scripts[addr.String()]
 	if !ok {
 		return nil, fmt.Errorf("No script for address %s", addr)
 	}
 	return *script, nil
-}
-
-// ChainParams is required by the SecretsSource interface.
-func (s *secSource) ChainParams() *chaincfg.Params {
-	return s.params
 }
 
 func newSecSource(params *chaincfg.Params) *secSource {
@@ -447,43 +439,24 @@ func testStartRescan(harness *neutrinoHarness, t *testing.T) {
 	}
 
 	// Spend the outputs we sent ourselves over two blocks.
-	inSrc := func(tx wire.MsgTx) func(target btcutil.Amount) (
-		total btcutil.Amount, inputs []*wire.TxIn,
-		inputValues []btcutil.Amount, scripts [][]byte, err error) {
-
-		ourIndex := 1 << 30 // Should work on 32-bit systems
-		for i, txo := range tx.TxOut {
-			if bytes.Equal(txo.PkScript, script1) ||
-				bytes.Equal(txo.PkScript, script2) {
-
-				ourIndex = i
-			}
-		}
-		return func(target btcutil.Amount) (btcutil.Amount,
-			[]*wire.TxIn, []btcutil.Amount,
-			[][]byte, error) {
-
-			if ourIndex == 1<<30 {
-				err = fmt.Errorf("Couldn't find our address " +
-					"in the passed transaction's outputs.")
-				return 0, nil, nil, nil, err
-			}
-			total := target
-			inputs := []*wire.TxIn{
-				{
-					PreviousOutPoint: wire.OutPoint{
-						Hash:  tx.TxHash(),
-						Index: uint32(ourIndex),
+	inputs := func(tx *wire.MsgTx) []txauthor.Input {
+		for i, out := range tx.TxOut {
+			if bytes.Equal(out.PkScript, script1) || bytes.Equal(out.PkScript, script2) {
+				addr := addr1
+				if bytes.Equal(out.PkScript, script2) {
+					addr = addr2
+				}
+				return []txauthor.Input{{
+					OutPoint: wire.OutPoint{Hash: tx.TxHash(), Index: uint32(i)},
+					Previous: *out,
+					Signer: txauthor.TaprootSigner{
+						Key: func() (*btcec.PrivateKey, error) { return secSrc.key(addr) },
 					},
-				},
+				}}
 			}
-			inputValues := []btcutil.Amount{
-				btcutil.Amount(tx.TxOut[ourIndex].Value),
-			}
-			scripts := [][]byte{tx.TxOut[ourIndex].PkScript}
-
-			return total, inputs, inputValues, scripts, nil
 		}
+		t.Fatal("funding output missing")
+		return nil
 	}
 
 	// waitTx will poll for a transaction to appear on given node for up to
@@ -535,18 +508,16 @@ func testStartRescan(harness *neutrinoHarness, t *testing.T) {
 		},
 		// Fee rate is grains per kilobyte
 		1024000,
-		inSrc(*tx1),
-		&txauthor.ChangeSource{
-			NewScript: func() ([]byte, error) {
-				return script3, nil
-			},
-			ScriptSize: len(script3),
-		},
+		slices.Values(inputs(tx1)),
+		script3,
 	)
 	if err != nil {
 		t.Fatalf("Couldn't create unsigned transaction: %s", err)
 	}
-	err = authTx1.AddAllInputScripts(secSrc)
+	if authTx1.ChangeIndex >= 0 {
+		require.NoError(t, authTx1.SetChange(script3))
+	}
+	err = authTx1.Sign()
 	if err != nil {
 		t.Fatalf("Couldn't sign transaction: %s", err)
 	}
@@ -583,18 +554,16 @@ func testStartRescan(harness *neutrinoHarness, t *testing.T) {
 		},
 		// Fee rate is grains per kilobyte
 		1024000,
-		inSrc(*tx2),
-		&txauthor.ChangeSource{
-			NewScript: func() ([]byte, error) {
-				return script3, nil
-			},
-			ScriptSize: len(script3),
-		},
+		slices.Values(inputs(tx2)),
+		script3,
 	)
 	if err != nil {
 		t.Fatalf("Couldn't create unsigned transaction: %s", err)
 	}
-	err = authTx2.AddAllInputScripts(secSrc)
+	if authTx2.ChangeIndex >= 0 {
+		require.NoError(t, authTx2.SetChange(script3))
+	}
+	err = authTx2.Sign()
 	if err != nil {
 		t.Fatalf("Couldn't sign transaction: %s", err)
 	}

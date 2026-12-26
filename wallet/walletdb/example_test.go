@@ -27,7 +27,13 @@ func ExampleCreate() {
 	// Typically you wouldn't want to remove the database right away like
 	// this, but it's done here in the example to ensure the example cleans
 	// up after itself.
-	dbPath := filepath.Join(os.TempDir(), "examplecreate.db")
+	dir, err := os.MkdirTemp("", "examplecreate")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer os.RemoveAll(dir)
+	dbPath := filepath.Join(dir, "examplecreate.db")
 	db, err := walletdb.Create(
 		"bdb", dbPath, true, defaultDBTimeout, false,
 	)
@@ -35,31 +41,29 @@ func ExampleCreate() {
 		fmt.Println(err)
 		return
 	}
-	defer os.Remove(dbPath)
 	defer db.Close()
 
 	// Output:
 }
 
-// exampleNum is used as a counter in the exampleLoadDB function to provided
-// a unique database name for each example.
-var exampleNum = 0
-
-// exampleLoadDB is used in the examples to elide the setup code.
+// exampleLoadDB is used in the examples to elide the setup code. It creates the database in a new temporary
+// directory, which the returned function removes after closing the database.
 func exampleLoadDB() (walletdb.DB, func(), error) {
-	dbName := fmt.Sprintf("exampleload%d.db", exampleNum)
-	dbPath := filepath.Join(os.TempDir(), dbName)
-	db, err := walletdb.Create("bdb", dbPath, true, defaultDBTimeout, false)
+	dir, err := os.MkdirTemp("", "exampleload")
 	if err != nil {
+		return nil, nil, err
+	}
+	db, err := walletdb.Create("bdb", filepath.Join(dir, "exampleload.db"), true, defaultDBTimeout, false)
+	if err != nil {
+		os.RemoveAll(dir)
 		return nil, nil, err
 	}
 	teardownFunc := func() {
 		db.Close()
-		os.Remove(dbPath)
+		os.RemoveAll(dir)
 	}
-	exampleNum++
 
-	return db, teardownFunc, err
+	return db, teardownFunc, nil
 }
 
 // This example demonstrates creating a new top level bucket.
@@ -112,13 +116,18 @@ func Example_basicUsage() {
 	// Typically you wouldn't want to remove the database right away like
 	// this, but it's done here in the example to ensure the example cleans
 	// up after itself.
-	dbPath := filepath.Join(os.TempDir(), "exampleusage.db")
+	dir, err := os.MkdirTemp("", "exampleusage")
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer os.RemoveAll(dir)
+	dbPath := filepath.Join(dir, "exampleusage.db")
 	db, err := walletdb.Create("bdb", dbPath, true, defaultDBTimeout, false)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
-	defer os.Remove(dbPath)
 	defer db.Close()
 
 	// Get or create a bucket in the database as needed.  This bucket

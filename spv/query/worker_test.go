@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pearl-research-labs/pearl/node/wire"
@@ -330,15 +331,26 @@ func TestWorkerDisconnect(t *testing.T) {
 
 // TestWorkerProgress tests that the query won't timeout as long as it is
 // making progress.
+//
+// The test runs in a synctest bubble, so its sleeps and the worker's job timeout use a fake clock that advances only
+// while every goroutine in the bubble is blocked. With the wall clock, a descheduled test goroutine can let the job
+// timeout fire between two progress responses, leaving the worker blocked on the results channel.
 func TestWorkerProgress(t *testing.T) {
 	t.Parallel()
 
+	synctest.Test(t, testWorkerProgress)
+}
+
+func testWorkerProgress(t *testing.T) {
 	const taskTimeout = 50 * time.Millisecond
 
 	ctx, err := startWorker()
 	if err != nil {
 		t.Fatalf("unable to start worker: %v", err)
 	}
+
+	// Stop the worker so the bubble's goroutines exit before synctest.Test returns.
+	t.Cleanup(func() { close(ctx.quit) })
 
 	// Create a task with a small timeout, and give it to the worker.
 	task := makeJob()

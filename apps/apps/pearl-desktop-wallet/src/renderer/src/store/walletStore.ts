@@ -1,104 +1,68 @@
-import { Transaction } from '../../../types/transaction';
-import type { SyncPhase, SyncProgress } from '../../../types/app-bridge';
-import { create } from 'zustand';
+import type {Transaction} from '../../../types/transaction';
+import type {BalanceSnapshot, SyncPhase} from '../../../types/app-bridge';
+import {create} from 'zustand';
 
 interface WalletState {
   walletName: string;
-  balance?: number;
-  availableBalance?: number;
-  unconfirmedBalance?: number;
-  activitiesPreview: Transaction[];
-  isSyncing: boolean;
-  headerHeight: number;
-  filterHeaderHeight: number;
-  blockHeight: number;
-  bestPeerHeight: number;
-  syncPhase: SyncPhase;
-  isBlockchainSynced: boolean;
-  syncWalletData: () => Promise<void>;
-  updateSyncProgress: () => Promise<void>;
+  snapshot?: BalanceSnapshot;
+  activitiesPreview?: Transaction[];
+  refresh?: symbol;
+  previewRefresh?: symbol;
+  syncWalletData: (force?: boolean) => Promise<void>;
   clearWalletData: () => void;
-  validateAddress: (address: string) => Promise<{ isValid: boolean }>;
 }
 
-// Derive the current phase from a raw progress response. The ordering mirrors how the
-// node's SPV sync actually advances: headers first, then filter headers, then full blocks
-// during birthday recovery. We trust the node's authoritative `synced` flag for the
-// terminal state rather than re-deriving it from heights (headers can briefly equal the
-// peer tip while block recovery is still outstanding).
-export function derivePhase(p: SyncProgress): SyncPhase {
-  if (p.synced) return 'synced';
-  if (p.bestPeerHeight <= 0) return 'idle';
-  if (p.headerHeight < p.bestPeerHeight) return 'headers';
-  if (p.filterHeaderHeight < p.headerHeight) return 'filters';
+export function derivePhase(status?: BalanceSnapshot['status']): SyncPhase {
+  if (!status) return 'idle';
+  if (status.synced) return 'synced';
+  if (status.best_peer_height <= 0) return 'idle';
+  if (status.header_height < status.best_peer_height) return 'headers';
+  if (status.filter_header_height < status.header_height) return 'filters';
   return 'blocks';
 }
 
 export const useWalletStore = create<WalletState>()((set, get) => ({
-  isSyncing: false,
   walletName: 'Pearl Wallet',
-  balance: undefined,
-  availableBalance: undefined,
-  unconfirmedBalance: undefined,
-  activitiesPreview: [],
-  headerHeight: 0,
-  filterHeaderHeight: 0,
-  blockHeight: 0,
-  bestPeerHeight: 0,
-  syncPhase: 'idle',
-  isBlockchainSynced: false,
+  snapshot: undefined,
+  activitiesPreview: undefined,
+  refresh: undefined,
+  previewRefresh: undefined,
 
-  async syncWalletData() {
-    const { isSyncing } = get();
-    if (isSyncing) {
-      return;
-    }
-
-    try {
-      set({ isSyncing: true });
-      const [walletsStats, totalBalance, availableBalance, transactions] = await Promise.all([
-        window.appBridge.manager.getWalletsStats(),
-        window.appBridge.wallet.getBalance('default', 0),
-        window.appBridge.wallet.getBalance('default', 0),
-        window.appBridge.wallet.listRecentTransactions(3),
-      ]);
-      set({ activitiesPreview: transactions });
-
-      if (walletsStats.name) {
-        set({ walletName: walletsStats.name });
+  async syncWalletData(force = false) {
+    // Payments and removals supersede any pre-action requests. A slow
+    // activity lookup must not block balance or readiness updates.
+    const refresh = Symbol();
+    async function balances() {
+      if (get().refresh && !force) return;
+      set(force ? {refresh, snapshot: undefined} : {refresh});
+      try {
+        const [snapshot, stats] = await Promise.all([
+          window.appBridge.wallet.getBalanceSnapshot(),
+          window.appBridge.manager.getWalletsStats(),
+        ]);
+        if (get().refresh === refresh) set({snapshot, walletName: stats.name || get().walletName, refresh: undefined});
+      } catch (err) {
+        if (get().refresh !== refresh) return;
+        set({snapshot: undefined, refresh: undefined});
+        console.error('Failed to refresh balances', err);
       }
-
-      const unconfirmed = totalBalance - availableBalance;
-      set({ balance: totalBalance, availableBalance, unconfirmedBalance: Math.max(0, unconfirmed) });
-    } catch (err) {
-      console.error('❌ [useWalletStore] Failed to fetch wallet data:', err);
-    } finally {
-      set({ isSyncing: false });
     }
+    async function preview() {
+      if (get().previewRefresh && !force) return;
+      set({previewRefresh: refresh});
+      try {
+        const activitiesPreview = await window.appBridge.wallet.listRecentTransactions(3);
+        if (get().previewRefresh === refresh) set({activitiesPreview, previewRefresh: undefined});
+      } catch (err) {
+        if (get().previewRefresh !== refresh) return;
+        set({activitiesPreview: undefined, previewRefresh: undefined});
+        console.error('Failed to refresh activity', err);
+      }
+    }
+    await Promise.all([balances(), preview()]);
   },
 
-  async updateSyncProgress() {
-    try {
-      const p = await window.appBridge.sync.getSyncProgress();
-      set({
-        headerHeight: p.headerHeight,
-        filterHeaderHeight: p.filterHeaderHeight,
-        blockHeight: p.blockHeight,
-        bestPeerHeight: p.bestPeerHeight,
-        syncPhase: derivePhase(p),
-        isBlockchainSynced: p.synced,
-      });
-    } catch {
-      // ignore errors during sync polling
-    }
-  },
-
-  clearWalletData: () => {
+  clearWalletData() {
     set(useWalletStore.getInitialState());
-  },
-
-  validateAddress: async (address: string) => {
-    const validationResult = await window.appBridge.wallet.validateAddress(address);
-    return validationResult;
   },
 }));

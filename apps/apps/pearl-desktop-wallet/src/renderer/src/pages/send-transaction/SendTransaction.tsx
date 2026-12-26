@@ -1,277 +1,186 @@
-import {useState, useEffect} from 'react';
-import {useForm} from '@tanstack/react-form';
+import {useRef, useState} from 'react';
 import {useNavigate} from 'react-router-dom';
+import {Button} from '@pearl/ui';
+import type {PaymentReview} from '../../../../types/app-bridge';
 import {useWalletStore} from '../../store/walletStore';
-import SendHeader from './SendHeader';
-import WalletInfo from './WalletInfo';
-import AmountInput from './AmountInput';
-import AddressInput from './AddressInput';
-import FeeSelector from './FeeSelector';
-import ErrorAlert from './ErrorAlert';
-import SuccessBanner from './SuccessBanner';
-import TransactionPreview from './TransactionPreview';
-import SendButton from './SendButton';
 import {formatTxid} from '@/lib/crypto';
 import {getErrorMessage} from '@/lib/utils';
-import {getSendFailure} from '@/lib/send-result';
-
-type FeeLevel = 'fast' | 'medium' | 'slow';
-const MEMPOOL_MIN_FEE_PER_VBYTE = 0.00001;
+import {formatGrains, parseGrains} from '@/lib/send-result';
+import SendHeader from './SendHeader';
+import WalletInfo from './WalletInfo';
+import AddressInput from './AddressInput';
+import AmountInput from './AmountInput';
+import FeeSelector from './FeeSelector';
+import ErrorAlert from './ErrorAlert';
+import TransactionPreview from './TransactionPreview';
+import SuccessBanner from './SuccessBanner';
+import SendButton from './SendButton';
 
 export default function SendTransaction() {
   const navigate = useNavigate();
-  const {walletName, availableBalance, validateAddress, syncWalletData} = useWalletStore();
-  const [error, setError] = useState<string | null>(null);
-  const [canRetrySend, setCanRetrySend] = useState(false);
-  const errorBlocksSend = error !== null && !canRetrySend;
-  const [success, setSuccess] = useState<string | null>(null);
-  const [txid, setTxid] = useState<string | null>(null);
-  const [isMaxSelected, setIsMaxSelected] = useState(false);
+  const {walletName, snapshot, syncWalletData} = useWalletStore();
+  const [address, setAddress] = useState('');
+  const [amount, setAmount] = useState('');
+  const [rate, setRate] = useState('1000');
+  const [review, setReview] = useState<PaymentReview>();
+  const [pending, setPending] = useState<{txid: string; warning?: string}>();
+  const [error, setError] = useState('');
+  const [locked, setLocked] = useState(false);
+  const [uncertain, setUncertain] = useState<{walletName: string; address: string; amount: number}>();
+  const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
+  const unavailable = snapshot ? snapshot.status.send_unavailable : 'Checking wallet status…';
 
-  // Fee-related state
-  const [feeLevel, setFeeLevel] = useState<FeeLevel>('fast');
-  const [estimatedFees, setEstimatedFees] = useState<Record<FeeLevel, number>>({
-    fast: 0.0001,
-    medium: 0.00005,
-    slow: 0.00001,
-  });
-  const [isLoadingFees, setIsLoadingFees] = useState(false);
-
-  const currentFee = estimatedFees[feeLevel];
-  const WALLET_FEE_BUFFER = currentFee;
-  const spendableAmount = Math.max(0, (availableBalance ?? 0) - WALLET_FEE_BUFFER);
-
-  const form = useForm({
-    defaultValues: {
-      amount: '',
-      address: '',
-    },
-    onSubmit: async ({value}: {value: {amount: string; address: string}}) => {
-      setError(null);
-      setCanRetrySend(false);
-      setSuccess(null);
-      try {
-        const feeRate = estimatedFees[feeLevel];
-
-        const result = await window.appBridge.wallet.sendFromDefaultAccount(
-          value.address.trim(),
-          parseFloat(value.amount),
-          feeRate
-        );
-        if (!result.ok) {
-          const failure = getSendFailure(result.error);
-          if (failure.canRetry) {
-            setError(failure.message);
-            setCanRetrySend(true);
-            return;
-          }
-          throw new Error(failure.message);
-        }
-        setTxid(result.txid);
-        syncWalletData();
-        setSuccess('Payment created and pending.');
-        form.reset();
-      } catch (err) {
-        const errorMessage = getErrorMessage(err, 'Failed to send transaction');
-        // Check if wallet is locked (multiple possible error messages)
-        const isWalletLocked =
-          errorMessage.includes('walletpassphrase') ||
-          (errorMessage.includes('wallet') && errorMessage.includes('lock')) ||
-          errorMessage.includes('wallet is locked');
-
-        if (isWalletLocked) {
-          setError('Wallet is locked. Redirecting to unlock screen...');
-          setTimeout(() => {
-            navigate('/unlock');
-          }, 3000);
-        } else if (errorMessage.includes('mempool min fee not met')) {
-          setError(
-            'Seems like the transaction fee is too low. This often means that the transaction is too large. ' +
-              'Try setting up smaller transactions.'
-          );
-        } else {
-          setError(errorMessage);
-        }
-      }
-    },
-  });
-
-  // Fetch fee estimates
-  async function fetchEstimatedFees() {
-    setIsLoadingFees(true);
+  async function preview() {
+    if (busy) return;
+    setBusy(true);
+    setError('');
     try {
-      const [fastFee, mediumFee, slowFee] = await Promise.all([
-        window.appBridge.wallet.estimateFee(1),
-        window.appBridge.wallet.estimateFee(10),
-        window.appBridge.wallet.estimateFee(25),
-      ]);
-
-      const fastFeeEstimate = isNaN(Number(fastFee)) ? 0 : Number(fastFee);
-      const mediumFeeEstimate = isNaN(Number(mediumFee)) ? 0 : Number(mediumFee);
-      const slowFeeEstimate = isNaN(Number(slowFee)) ? 0 : Number(slowFee);
-
-      console.log('fees:', fastFeeEstimate, mediumFeeEstimate, slowFeeEstimate);
-
-      setEstimatedFees({
-        fast: Math.max(fastFeeEstimate, MEMPOOL_MIN_FEE_PER_VBYTE),
-        medium: Math.max(mediumFeeEstimate, MEMPOOL_MIN_FEE_PER_VBYTE),
-        slow: Math.max(slowFeeEstimate, MEMPOOL_MIN_FEE_PER_VBYTE),
-      });
-    } catch (error) {
-      console.error('Failed to fetch fee estimates:', error);
+      const max = amount.trim().toLowerCase() === 'max';
+      const grains = max ? 0 : parseGrains(amount);
+      const feeRate = Number(rate);
+      if (!Number.isSafeInteger(feeRate) || feeRate < 1000)
+        throw new Error('Enter a whole number of at least 1,000 grains per 1,000 vB.');
+      const recipient = address.trim();
+      const quote = await window.appBridge.wallet.quotePayment(recipient, grains, feeRate, max);
+      setReview({address: recipient, rate: feeRate, max, quote});
+    } catch (err) {
+      setError(getErrorMessage(err, 'Unable to quote this payment.'));
     } finally {
-      setIsLoadingFees(false);
+      setBusy(false);
     }
   }
 
-  useEffect(() => {
-    fetchEstimatedFees();
-  }, []);
+  async function unlock(form: HTMLFormElement) {
+    if (busy) return;
+    const password = new FormData(form).get('password');
+    form.reset();
+    if (!password || typeof password !== 'string') return;
+    setBusy(true);
+    try {
+      await window.appBridge.wallet.unlockWallet(password, 3600);
+      setLocked(false);
+      setError('');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Unable to unlock the wallet.'));
+    } finally {
+      setBusy(false);
+    }
+  }
 
-  // Update amount when fee changes if MAX was selected
-  useEffect(() => {
-    if (isMaxSelected) {
-      const currentAmount = form.getFieldValue('amount');
-      const currentAmountNum = parseFloat(currentAmount);
-
-      // Only update if the current amount would exceed spendable after fee change
-      if (!isNaN(currentAmountNum) && currentAmountNum > spendableAmount) {
-        form.setFieldValue('amount', spendableAmount.toString());
+  async function submit() {
+    if (!review || unavailable || submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const result = await window.appBridge.wallet.sendPayment(review);
+      if (!result.ok) {
+        submitting.current = false;
+        setReview(undefined);
+        setLocked(!!result.locked);
+        setError(result.error);
+        return;
       }
+      setPending(result);
+    } catch (err) {
+      setUncertain({walletName, address: review.address, amount: review.quote.amount});
+      setError(
+        getErrorMessage(err, 'No reply from the wallet.') +
+          ' Check Activity before sending again. A second payment could pay the recipient twice.'
+      );
+    } finally {
+      setBusy(false);
+      void syncWalletData(true);
     }
-  }, [currentFee, spendableAmount, isMaxSelected]);
-
-  // Field validators
-  function validateAmount(val: string) {
-    if (!val || isNaN(parseFloat(val)) || parseFloat(val) <= 0) {
-      return 'Please enter a valid amount';
-    }
-    if (parseFloat(val) > (spendableAmount ?? 0)) {
-      return `Insufficient spendable balance. Available after fees: ${spendableAmount ?? 'Unknown'} PRL`;
-    }
-    return undefined;
-  }
-
-  async function validateAddressField(val: string) {
-    if (!val?.trim()) {
-      return 'Please enter a recipient address';
-    }
-    const {isValid} = await validateAddress(val);
-    if (!isValid) {
-      return 'Invalid Pearl address format';
-    }
-    return undefined;
   }
 
   return (
     <div className="flex h-full w-full flex-col bg-transparent">
-      <SendHeader title="Send Pearl" onBack={() => navigate('/wallet')} />
-
-      <div className="flex-1 overflow-y-auto px-8 py-12">
-        <div className="flex justify-center">
-          <div className="w-full max-w-md">
+      <SendHeader
+        title="Send Pearl"
+        onBack={() => {
+          if (!busy) navigate('/wallet');
+        }}
+      />
+      <div className="flex-1 overflow-y-auto px-8 py-10">
+        <div className="mx-auto max-w-md space-y-5">
+          {error && <ErrorAlert message={error} />}
+          {pending || uncertain ? (
+            <>
+              {pending && <SuccessBanner message="Payment pending" txid={pending.txid} formatTxid={formatTxid} />}
+              {pending?.warning && <p className="text-sm text-amber-800">{pending.warning}</p>}
+              {uncertain && (
+                <p className="text-sm">
+                  {formatGrains(uncertain.amount)} to <span className="break-all font-mono">{uncertain.address}</span>
+                </p>
+              )}
+              <Button className="w-full" onClick={() => navigate('/activity', {state: {uncertain}})}>
+                Open Activity
+              </Button>
+            </>
+          ) : locked ? (
             <form
-              className="space-y-6"
-              onSubmit={e => {
-                e.preventDefault();
-                form.handleSubmit();
+              className="space-y-4"
+              onSubmit={event => {
+                event.preventDefault();
+                void unlock(event.currentTarget);
               }}
             >
-              <WalletInfo walletName={walletName} balance={availableBalance} />
-
-              <form.Field
-                name="amount"
-                validators={{
-                  onSubmit: ({value}) => {
-                    setSuccess(null);
-                    return validateAmount(value);
-                  },
-                }}
-              >
-                {field => {
-                  const rawErrors = field.state.meta?.errors ?? [];
-                  const firstError = (rawErrors.find(Boolean) ?? null) as string | null;
-                  return (
-                    <AmountInput
-                      amount={field.state.value}
-                      onChange={v => {
-                        field.handleChange(v);
-                        setIsMaxSelected(false); // User is manually changing amount
-                        setError(null); // Clear submission error when form changes
-                      }}
-                      spendableAmount={spendableAmount}
-                      currentFee={currentFee}
-                      onMax={() => {
-                        field.handleChange(spendableAmount?.toString());
-                        setIsMaxSelected(true); // Track that MAX was selected
-                        setError(null); // Clear submission error when form changes
-                      }}
-                      error={firstError}
-                    />
-                  );
-                }}
-              </form.Field>
-
-              <form.Field
-                name="address"
-                validators={{
-                  onSubmitAsync: async ({value}) => validateAddressField(value),
-                }}
-              >
-                {field => {
-                  const rawErrors = field.state.meta?.errors ?? [];
-                  const firstError = (rawErrors.find(Boolean) ?? null) as string | null;
-                  return (
-                    <AddressInput
-                      address={field.state.value}
-                      onChange={v => {
-                        field.handleChange(v);
-                        setError(null); // Clear submission error when form changes
-                      }}
-                      onBlur={field.handleBlur}
-                      error={firstError}
-                    />
-                  );
-                }}
-              </form.Field>
-
-              <FeeSelector
-                feeLevel={feeLevel}
-                isLoadingFees={isLoadingFees}
-                currentFee={currentFee}
-                onSelect={level => {
-                  setFeeLevel(level);
-                  setError(null); // Clear submission error when fee changes
-                }}
+              <label htmlFor="unlock-password">Wallet password</label>
+              <input
+                id="unlock-password"
+                type="password"
+                name="password"
+                autoComplete="current-password"
+                className="w-full rounded-lg border border-gray-300 px-4 py-3"
+                required
+                disabled={busy}
               />
-
-              {error && <ErrorAlert message={error} />}
-
-              {success && txid && <SuccessBanner message={success} txid={txid} formatTxid={formatTxid} />}
-
-              <form.Subscribe
-                selector={s => ({
-                  amount: s.values.amount ?? '',
-                  address: s.values.address ?? '',
-                  isSubmitting: s.isSubmitting,
-                  isValid: s.isValid,
-                })}
-              >
-                {({amount, address, isSubmitting, isValid}) => (
-                  <>
-                    {amount && address && !error && (
-                      <TransactionPreview amount={amount} address={address} currentFee={currentFee} />
-                    )}
-                    <SendButton
-                      onClick={() => form.handleSubmit()}
-                      isLoading={isSubmitting}
-                      disabled={isSubmitting || !amount || !address || errorBlocksSend || !isValid}
-                    />
-                  </>
-                )}
-              </form.Subscribe>
+              <Button type="submit" className="w-full" disabled={busy}>
+                Unlock wallet
+              </Button>
             </form>
-          </div>
+          ) : review ? (
+            <>
+              <TransactionPreview review={review} />
+              {unavailable && <ErrorAlert message={unavailable} />}
+              <SendButton disabled={busy || !!unavailable} isLoading={busy} onClick={submit} />
+              <button
+                className="w-full text-sm text-gray-700 underline"
+                disabled={busy}
+                onClick={() => setReview(undefined)}
+              >
+                Edit payment
+              </button>
+              {!!review.quote.ancestors.length && (
+                <button
+                  className="w-full text-sm text-gray-700 underline"
+                  disabled={busy}
+                  onClick={() => navigate('/activity')}
+                >
+                  Wait or rebroadcast from Activity
+                </button>
+              )}
+            </>
+          ) : (
+            <form
+              onSubmit={e => {
+                e.preventDefault();
+                void preview();
+              }}
+            >
+              <fieldset disabled={busy} className="space-y-5">
+                <WalletInfo walletName={walletName} available={snapshot?.available} />
+                <AddressInput address={address} onChange={setAddress} />
+                <AmountInput amount={amount} onChange={setAmount} />
+                <FeeSelector rate={rate} onChange={setRate} allowEstimate={!!snapshot && !snapshot.status.exclusive} />
+                <Button type="submit" className="h-12 w-full" disabled={busy || !address.trim() || !amount}>
+                  {busy ? 'Calculating…' : 'Review payment'}
+                </Button>
+              </fieldset>
+            </form>
+          )}
         </div>
       </div>
     </div>

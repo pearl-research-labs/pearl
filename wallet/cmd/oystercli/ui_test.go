@@ -7,14 +7,11 @@ package main
 import (
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 	"testing"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,7 +60,15 @@ func TestFriendlyError(t *testing.T) {
 		},
 		{
 			"fee below the relay minimum",
-			rpcErr(btcjson.ErrRPCInternal.Code, "mempool min fee not met: 250 < 1000"),
+			rpcErr(btcjson.ErrRPCInternal.Code, "-26: TX rejected: transaction "+
+				"3fbf8a0fac2fe53040497d783d2b40178cecf52e31795e23cec4300dc81d892a has 1 fees which is under the "+
+				"required amount of 154"),
+			"The fee is too low for the network to accept this transaction. This often means the transaction is " +
+				"large: send a smaller amount, or set a higher fee rate.",
+		},
+		{
+			"fee rate below what a full mempool accepts",
+			rpcErr(btcjson.ErrRPCInternal.Code, "-26: TX rejected: mempool min fee not met: 250 <= 1000 grain/kB"),
 			"The fee is too low for the network to accept this transaction. This often means the transaction is " +
 				"large: send a smaller amount, or set a higher fee rate.",
 		},
@@ -79,38 +84,6 @@ func TestFriendlyError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, friendlyError(tt.err))
 		})
-	}
-}
-
-// scriptedTerminal makes the next accessible prompt read input, and returns a function that restores the terminal and
-// reports what the prompt printed. Each accessible prompt buffers all of stdin, so a script answers one prompt.
-func scriptedTerminal(t *testing.T, input string) (printed func() string) {
-	t.Helper()
-	t.Setenv("ACCESSIBLE", "1")
-
-	in, inW, err := os.Pipe()
-	require.NoError(t, err)
-	_, err = inW.WriteString(input)
-	require.NoError(t, err)
-	require.NoError(t, inW.Close())
-	out, outW, err := os.Pipe()
-	require.NoError(t, err)
-
-	oldIn, oldOut, oldWriter := os.Stdin, os.Stdout, lipgloss.Writer.Forward
-	os.Stdin, os.Stdout = in, outW
-	lipgloss.Writer.Forward = outW
-	restore := func() {
-		os.Stdin, os.Stdout = oldIn, oldOut
-		lipgloss.Writer.Forward = oldWriter
-	}
-	t.Cleanup(restore)
-
-	return func() string {
-		restore()
-		require.NoError(t, outW.Close())
-		b, err := io.ReadAll(out)
-		require.NoError(t, err)
-		return string(b)
 	}
 }
 
@@ -155,7 +128,7 @@ func TestConfirm(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			printed := scriptedTerminal(t, tt.input)
+			printed := endOfInput(t, tt.input)
 
 			got, err := confirm("Remove it?", "details", "Remove", "Keep", tt.preselected)
 
@@ -166,4 +139,20 @@ func TestConfirm(t *testing.T) {
 			assert.Contains(t, out, tt.wantHint)
 		})
 	}
+}
+
+// Accessible mode prints the descriptions that carry state or a warning, which huh leaves out: a submenu's (the
+// Security lock state) and a confirmation's.
+func TestAccessibleModePrintsDescriptions(t *testing.T) {
+	wallet := newFakeWallet(map[string]float64{"default": 1})
+	c, _ := fakeRPCClient(t, wallet.respond)
+	printed := endOfInput(t, "7\n") // Back
+	require.NoError(t, securityScreen(c))
+	assert.Contains(t, printed(), "Wallet is currently")
+
+	printed = endOfInput(t, "n\n")
+	ok, err := confirm("Remove it?", "Its inputs become spendable again.", "Remove", "Cancel", false)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Contains(t, printed(), "Its inputs become spendable again.")
 }

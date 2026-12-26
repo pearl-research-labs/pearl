@@ -1,70 +1,18 @@
-import { useEffect, useRef } from 'react';
-import { useLocation } from 'react-router-dom';
-import { useWalletStore } from './store/walletStore';
+import {useEffect} from 'react';
+import {useLocation} from 'react-router-dom';
+import {useWalletStore} from './store/walletStore';
 
 const UNLOCKED_ROUTES = ['/wallet', '/send', '/receive', '/activity', '/change-password'];
 
-function SyncWallet() {
-  const { syncWalletData, updateSyncProgress, isBlockchainSynced } = useWalletStore();
-  const { pathname } = useLocation();
-  const dataIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const syncIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const isUnlocked = UNLOCKED_ROUTES.includes(pathname);
-
+export function SyncWallet() {
+  const syncWalletData = useWalletStore(s => s.syncWalletData);
+  const active = UNLOCKED_ROUTES.includes(useLocation().pathname);
   useEffect(() => {
-    if (!isUnlocked) {
-      if (dataIntervalRef.current) {
-        clearInterval(dataIntervalRef.current);
-        dataIntervalRef.current = null;
-      }
-      if (syncIntervalRef.current) {
-        clearInterval(syncIntervalRef.current);
-        syncIntervalRef.current = null;
-      }
-      return;
-    }
-
-    syncWalletData();
-    updateSyncProgress();
-
-    dataIntervalRef.current = setInterval(() => {
-      syncWalletData();
-    }, 10000);
-
-    syncIntervalRef.current = setInterval(() => {
-      updateSyncProgress();
-    }, 5000);
-
-    return () => {
-      if (dataIntervalRef.current) {
-        clearInterval(dataIntervalRef.current);
-        dataIntervalRef.current = null;
-      }
-      if (syncIntervalRef.current) {
-        clearInterval(syncIntervalRef.current);
-        syncIntervalRef.current = null;
-      }
-    };
-  }, [isUnlocked]);
-
-  useEffect(() => {
-    if (!isUnlocked) return;
-
-    if (isBlockchainSynced) {
-      if (syncIntervalRef.current) {
-        clearInterval(syncIntervalRef.current);
-        syncIntervalRef.current = null;
-      }
-      syncWalletData();
-    } else if (!syncIntervalRef.current) {
-      updateSyncProgress();
-      syncIntervalRef.current = setInterval(() => {
-        updateSyncProgress();
-      }, 5000);
-    }
-  }, [isBlockchainSynced, isUnlocked]);
-
+    if (!active) return;
+    // Keep polling after reaching the tip so losing the final peer clears readiness.
+    void syncWalletData();
+    const timer = setInterval(syncWalletData, 5000);
+    return () => clearInterval(timer);
+  }, [active, syncWalletData]);
   return null;
 }
-
-export { SyncWallet };

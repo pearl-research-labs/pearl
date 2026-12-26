@@ -358,7 +358,7 @@ write_config() {
 ; Default mainnet configuration for pearld.
 ; RPC is bound to localhost only. TLS remains enabled by default.
 ; P2P still listens on all interfaces so the node can sync with the network.
-; txindex helps prlctl / explorers; oyster defaults to SPV and does not require it.
+; txindex helps prlctl and explorers. Oyster uses P2P and does not require it.
 
 rpcuser=${RPC_USER}
 rpcpass=${RPC_PASS}
@@ -372,16 +372,12 @@ EOF
 [Application Options]
 
 ; Default mainnet configuration for oyster.
-; Syncs via SPV (neutrino) by default — no local pearld required for chain data.
+; Discovers P2P peers automatically. Set connect=127.0.0.1:44108 to use only your own node.
 ; Wallet RPC is bound to localhost only. TLS remains enabled by default.
-; username/password authenticate wallet RPC (prlctl --wallet) and optional pearld RPC.
+; username/password authenticate wallet RPC (prlctl --wallet).
 
-usespv=1
 username=${RPC_USER}
 password=${RPC_PASS}
-pearldusername=${RPC_USER}
-pearldpassword=${RPC_PASS}
-rpcconnect=127.0.0.1:44107
 rpclisten=127.0.0.1:44207
 rpclisten=[::1]:44207
 EOF
@@ -403,6 +399,30 @@ EOF
 			die "unknown config: $_name"
 			;;
 	esac
+}
+
+# Copies an existing config next to itself before it is replaced, so the user's own settings are not lost.
+# The copy keeps the owner permission bits of the original but never gives group or other access, because
+# the file can hold RPC credentials. Prints the backup path. Fails, leaving no partial copy, when no complete
+# copy could be made; an existing backup is never overwritten.
+backup_config() {
+	_src=$1
+	_base="${_src}.bak-$(date +%Y%m%d-%H%M%S)"
+	_bak=$_base
+	_n=0
+	while [ -e "$_bak" ] || [ -L "$_bak" ]; do
+		_n=$((_n + 1))
+		_bak="${_base}-${_n}"
+	done
+	_mode=$(stat -c %a "$_src" 2> /dev/null || stat -f %Lp "$_src" 2> /dev/null) || return 1
+	_mode=$(printf '%o' $((0${_mode} & 0600))) || return 1
+	# noclobber makes the redirection fail rather than write over a file created under this name meanwhile.
+	(umask 077 && set -C && : > "$_bak") 2> /dev/null || return 1
+	if ! cat "$_src" > "$_bak" || ! cmp -s "$_src" "$_bak" || ! chmod "$_mode" "$_bak"; then
+		rm -f "$_bak"
+		return 1
+	fi
+	printf '%s\n' "$_bak"
 }
 
 conf_get() {
@@ -466,17 +486,49 @@ install_default_configs() {
 
 	for name in $CONFIGS; do
 		dest=$(config_path "$name")
+		# Even a wallet file without credentials can restrict peer selection.
+		if [ "$name" = oyster ] && [ -f "$dest" ]; then
+			info "kept existing config -> ${dest}"
+			if ! config_has_secrets "$name" "$dest"; then
+				info "check username and password in oyster.conf or supply wallet RPC credentials at launch"
+			fi
+			obsolete=$(awk -F= 'NF >= 2 {
+				key = tolower($1)
+				gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+				if (key !~ /^(usespv|rpcconnect|pearldusername|pearldpassword|cafile|noclienttls)$/ &&
+				    key !~ /^(proxy|proxyuser|proxypass|rpcmaxwebsockets|createtemp)$/) next
+				if (!seen[key]++) {
+					printf "%s%s", sep, key
+					sep = ", "
+				}
+			}' "$dest")
+			if [ -n "$obsolete" ]; then
+				info "Oyster will not start with these settings in oyster.conf: $obsolete"
+				info "Back up the file and remove those keys. Set connect=host:port for exclusive P2P."
+				info "Upgrade guide: $GITHUB_BASE/blob/master/wallet/docs/user/p2p-upgrade.md"
+			fi
+			continue
+		fi
 		if config_has_secrets "$name" "$dest"; then
 			info "kept existing config -> ${dest}"
 			continue
 		fi
+		backup=""
+		if [ -f "$dest" ]; then
+			backup=$(backup_config "$dest") || die "cannot back up ${dest}; it was not replaced"
+		fi
 		write_config "$name" "$dest" 600
-		info "wrote config -> ${dest}"
+		if [ -n "$backup" ]; then
+			info "replaced config -> ${dest}"
+			info "previous config saved -> ${backup}"
+		else
+			info "wrote config -> ${dest}"
+		fi
 		created=1
 	done
 
 	if [ "$created" -eq 1 ]; then
-		info "RPC username/password were auto-generated; no -u/-P flags needed"
+		info "New config files include RPC credentials"
 	fi
 }
 
@@ -490,15 +542,15 @@ Binaries:
   ${BIN_DIR}/prlctl
   ${BIN_DIR}/oyster$([ -f "${BIN_DIR}/oystercli" ] && printf '\n  %s' "${BIN_DIR}/oystercli")
 
-Configs (OS default locations, shared RPC credentials):
+Configs (OS default locations):
   $(config_path pearld)
   $(config_path oyster)
   $(config_path prlctl)
 
-Next steps (no -u/-P/-C needed):
+First run with default settings:
   pearld
   oyster --create
-  oyster                 # SPV sync by default
+  oyster                 # P2P sync with automatic peer discovery
   prlctl getinfo
   prlctl --wallet getinfo$([ -f "${BIN_DIR}/oystercli" ] && printf '\n  %s' 'oystercli              # interactive wallet UI')
 EOF

@@ -178,17 +178,6 @@ func TestWalletSvrWsCmds(t *testing.T) {
 				N:       10,
 			},
 		},
-		{
-			name: "walletislocked",
-			newCmd: func() (interface{}, error) {
-				return btcjson.NewCmd("walletislocked")
-			},
-			staticCmd: func() interface{} {
-				return btcjson.NewWalletIsLockedCmd()
-			},
-			marshalled:   `{"jsonrpc":"1.0","method":"walletislocked","params":[],"id":1}`,
-			unmarshalled: &btcjson.WalletIsLockedCmd{},
-		},
 	}
 
 	t.Logf("Running %d tests", len(tests))

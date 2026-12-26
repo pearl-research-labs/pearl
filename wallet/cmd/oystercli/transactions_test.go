@@ -5,6 +5,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -281,9 +282,16 @@ func fakeDaemonHistory(history []txSpec) func(rpcRequest) any {
 		if req.Method != "listtransactions" {
 			return nil
 		}
-		count, from := int(req.Params[1].(float64)), int(req.Params[2].(float64))
-		from = min(from, len(history))
-		end := min(from+count, len(history))
+		count, err := req.Params[1].(json.Number).Int64()
+		if err != nil {
+			return errFakeRPC
+		}
+		from, err := req.Params[2].(json.Number).Int64()
+		if err != nil {
+			return errFakeRPC
+		}
+		from = min(from, int64(len(history)))
+		end := min(from+count, int64(len(history)))
 		return resultsOf(history[from:end]...)
 	}
 }
@@ -421,4 +429,29 @@ func TestTxPagerGiantTransaction(t *testing.T) {
 	assert.Equal(t, []int{0, 489, 0}, hidden, "the giant lists 11 of its 500 entries")
 	assert.Equal(t, []int{4, 11, 2}, listed)
 	assert.Equal(t, []bool{true, true, false}, hasMore)
+}
+
+// The wallet names no account on a send detail: gettransaction knows the account of a received output only. The detail
+// screen shows an account where the wallet gives one and none where it does not, rather than calling it "default".
+func TestTransactionDetailAccounts(t *testing.T) {
+	const txid = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b"
+	c, _ := fakeRPCClient(t, func(req rpcRequest) any {
+		require.Equal(t, "gettransaction", req.Method)
+		return btcjson.GetTransactionResult{
+			TxID:          txid,
+			Amount:        0.5,
+			Confirmations: 3,
+			Details: []btcjson.GetTransactionDetailsResult{
+				{Category: "send", Amount: -1.5},
+				{Category: "receive", Amount: 0.5, Address: "prl1qreceive", Account: "savings"},
+			},
+		}
+	})
+	printed := endOfInput(t, "")
+
+	require.NoError(t, showTransactionDetail(c, txid))
+	out := printed()
+
+	assert.Contains(t, out, "savings")
+	assert.NotContains(t, out, "default", "a send names no account")
 }

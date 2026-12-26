@@ -185,7 +185,7 @@ func (w *peerWorkManager) workDispatcher() {
 	type batchProgress struct {
 		noRetryMax bool
 		maxRetries uint8
-		timeout    <-chan time.Time
+		timer      *time.Timer
 		rem        int
 		errChan    chan error
 		cancelChan chan struct{}
@@ -197,20 +197,24 @@ func (w *peerWorkManager) workDispatcher() {
 	batchIndex := uint64(0)
 	currentBatches := make(map[uint64]*batchProgress)
 
-	// When the work dispatcher exits, we'll loop through the remaining
-	// batches and send on their error channel.
+	expired := make(chan uint64)
+	finish := func(id uint64, err error) {
+		b, active := currentBatches[id]
+		if !active {
+			return
+		}
+		delete(currentBatches, id)
+		b.timer.Stop()
+		close(b.cancelChan)
+		b.errChan <- err
+	}
 	defer func() {
-		for _, b := range currentBatches {
-			b.errChan <- ErrWorkManagerShuttingDown
+		for id := range currentBatches {
+			finish(id, ErrWorkManagerShuttingDown)
 		}
 	}()
 
-	// We set up a counter that we'll increase with each incoming query,
-	// and will serve as the priority of each. In addition we map each
-	// query to the batch they are part of.
 	queryIndex := uint64(0)
-	currentQueries := make(map[uint64]uint64)
-
 	workers := make(map[string]*activeWorker)
 
 Loop:
@@ -219,6 +223,10 @@ Loop:
 		// element in order to distribute it to a worker.
 		if work.Len() > 0 {
 			next := work.Peek().(*queryJob)
+			if currentBatches[next.batch] == nil {
+				heap.Pop(work)
+				continue
+			}
 
 			// Find the peers with free work slots available.
 			var freeWorkers []string
@@ -270,6 +278,10 @@ Loop:
 		// previous query to come back, a new peer to connect, or for a
 		// new batch of queries to be scheduled.
 		select {
+		// A batch can expire without a response, including while offline.
+		case id := <-expired:
+			finish(id, ErrQueryTimeout)
+
 		// Spin up a goroutine that runs a worker each time a peer
 		// connects.
 		case peer := <-peersConnected:
@@ -309,13 +321,7 @@ Loop:
 			r := workers[result.peer.Addr()]
 			r.activeJob = nil
 
-			// Get the index of this query's batch, and delete it
-			// from the map of current queries, since we don't have
-			// to track it anymore. We'll add it back if the result
-			// turns out to be an error.
-			batchNum := currentQueries[result.job.index]
-			delete(currentQueries, result.job.index)
-
+			batchNum := result.job.batch
 			// In case the batch is already canceled we return
 			// early.
 			batch, ok := currentBatches[batchNum]
@@ -341,8 +347,7 @@ Loop:
 				// was canceled, forward the error on the
 				// batch's error channel.  We do this since a
 				// cancellation applies to the whole batch.
-				batch.errChan <- result.err
-				delete(currentBatches, batchNum)
+				finish(batchNum, result.err)
 
 				log.Debugf("Canceled batch %v", batchNum)
 				continue Loop
@@ -380,8 +385,7 @@ Loop:
 
 					// Return the error and cancel the
 					// batch.
-					batch.errChan <- result.err
-					delete(currentBatches, batchNum)
+					finish(batchNum, result.err)
 
 					log.Debugf("Canceled batch %v",
 						batchNum)
@@ -412,7 +416,6 @@ Loop:
 				}
 
 				heap.Push(work, result.job)
-				currentQueries[result.job.index] = batchNum
 
 			// Otherwise, we got a successful result and update the
 			// status of the batch this query is a part of.
@@ -430,39 +433,12 @@ Loop:
 				// for this batch, we can notify that
 				// it finished, and delete it.
 				if batch.rem == 0 {
-					batch.errChan <- nil
-					delete(currentBatches, batchNum)
+					finish(batchNum, nil)
 
 					log.Tracef("Batch %v done",
 						batchNum)
 					continue Loop
 				}
-			}
-
-			// If the total timeout for this batch has passed,
-			// return an error.
-			select {
-			case <-batch.timeout:
-				batch.errChan <- ErrQueryTimeout
-				delete(currentBatches, batchNum)
-
-				// When deleting the particular batch
-				// number we need to make sure to cancel
-				// all queued and ongoing queryJobs
-				// to not waste resources when the batch
-				// call is already canceled.
-				if batch.cancelChan != nil {
-					close(batch.cancelChan)
-				}
-
-				log.Warnf("Query(%d) failed with "+
-					"error: %v. Timing out.",
-					result.job.index, result.err)
-
-				log.Warnf("Batch %v timed out",
-					batchNum)
-
-			default:
 			}
 
 		// A new batch of queries where scheduled.
@@ -479,22 +455,26 @@ Loop:
 			for _, q := range batch.requests {
 				heap.Push(work, &queryJob{
 					index:              queryIndex,
+					batch:              batchIndex,
 					timeout:            minQueryTimeout,
 					encoding:           batch.options.encoding,
 					cancelChan:         batch.options.cancelChan,
 					internalCancelChan: cancelChan,
 					Request:            q,
 				})
-				currentQueries[queryIndex] = batchIndex
 				queryIndex++
 			}
 
-			currentBatches[batchIndex] = &batchProgress{
+			id := batchIndex
+			currentBatches[id] = &batchProgress{
 				noRetryMax: batch.options.noRetryMax,
 				maxRetries: batch.options.numRetries,
-				timeout: time.After(
-					batch.options.timeout,
-				),
+				timer: time.AfterFunc(batch.options.timeout, func() {
+					select {
+					case expired <- id:
+					case <-w.quit:
+					}
+				}),
 				rem:        len(batch.requests),
 				errChan:    batch.errChan,
 				cancelChan: cancelChan,

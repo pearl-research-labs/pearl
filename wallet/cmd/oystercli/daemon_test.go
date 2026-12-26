@@ -5,9 +5,15 @@
 package main
 
 import (
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,8 +36,7 @@ func TestFindOysterBinary(t *testing.T) {
 	t.Run("explicit path missing errors", func(t *testing.T) {
 		cfg := &config{OysterBin: filepath.Join(t.TempDir(), "nope")}
 		_, _, err := findOysterBinary(cfg)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "--oysterbin")
+		assert.ErrorContains(t, err, "--oysterbin")
 	})
 
 	t.Run("found in PATH", func(t *testing.T) {
@@ -72,9 +77,8 @@ func TestFindOysterBinary(t *testing.T) {
 	t.Run("not found reports remedies", func(t *testing.T) {
 		cfg := &config{OysterBin: "oyster"}
 		_, _, err := findOysterBinary(cfg)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not on your $PATH")
-		assert.Contains(t, err.Error(), "--oysterbin")
+		require.ErrorContains(t, err, "not on your $PATH")
+		assert.ErrorContains(t, err, "--oysterbin")
 	})
 
 	t.Run("result is cached", func(t *testing.T) {
@@ -138,4 +142,36 @@ func TestSpawnArgs(t *testing.T) {
 		cfg.activeNet = mainNetForTest()
 		assert.Equal(t, []string{"--appdata=/tmp/custom", "--testnet2"}, spawnArgs(cfg))
 	})
+}
+
+// A daemon just started writes its TLS certificate only once it runs. The wait for its RPC keeps polling until the
+// certificate is there and the daemon answers, instead of failing because the certificate was missing at first.
+func TestWaitForOysterRPCCertificateWrittenLater(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "1.0", "id": 1, "result": false, "error": nil})
+	}))
+	t.Cleanup(srv.Close)
+
+	caFile := filepath.Join(t.TempDir(), "rpc.cert")
+	cfg := &config{Connect: strings.TrimPrefix(srv.URL, "https://"), RPCUser: "u", RPCPass: "p", CAFile: caFile}
+	cfg.activeNet = mainNetForTest()
+
+	written := make(chan error, 1)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		written <- os.WriteFile(caFile, pemBytes, 0o600)
+	}()
+
+	require.NoError(t, waitForOysterRPC(cfg, 5*time.Second))
+	require.NoError(t, <-written)
+}
+
+// Without a certificate the wait ends at its timeout with the reason.
+func TestWaitForOysterRPCCertificateNeverWritten(t *testing.T) {
+	cfg := &config{Connect: "127.0.0.1:1", RPCUser: "u", RPCPass: "p", CAFile: filepath.Join(t.TempDir(), "rpc.cert")}
+	cfg.activeNet = mainNetForTest()
+
+	err := waitForOysterRPC(cfg, 600*time.Millisecond)
+	require.ErrorContains(t, err, "cannot read certificate file")
 }

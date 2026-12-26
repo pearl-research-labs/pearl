@@ -15,13 +15,16 @@ import (
 )
 
 const (
+	// DefaultMaxTxVersion is the highest transaction version accepted by the default relay policy.
+	DefaultMaxTxVersion = 2
+
 	// maxStandardP2SHSigOps is the maximum number of signature operations
 	// that are considered standard in a pay-to-script-hash script.
 	maxStandardP2SHSigOps = 15
 
-	// maxStandardTxVsize is the max virtual size permitted by any transaction
+	// MaxStandardTxVsize is the max virtual size permitted by any transaction
 	// according to the current default policy.
-	maxStandardTxVsize = 100000
+	MaxStandardTxVsize = 100000
 
 	// maxStandardSigScriptSize is the maximum size allowed for a
 	// transaction input signature script to be considered standard.  This
@@ -277,9 +280,9 @@ func CheckTransactionStandard(tx *btcutil.Tx, height int32,
 	// size of a transaction.  This also helps mitigate CPU exhaustion
 	// attacks.
 	txVsize := blockchain.GetTransactionVsize(tx)
-	if txVsize > maxStandardTxVsize {
+	if txVsize > MaxStandardTxVsize {
 		str := fmt.Sprintf("vsize of transaction is larger than max "+
-			"allowed: %v > %v", txVsize, maxStandardTxVsize)
+			"allowed: %v > %v", txVsize, MaxStandardTxVsize)
 		return txRuleError(wire.RejectNonstandard, str)
 	}
 

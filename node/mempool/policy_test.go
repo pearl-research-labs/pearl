@@ -40,13 +40,13 @@ func TestCalcMinRequiredTxRelayFee(t *testing.T) {
 		},
 		{
 			"max standard tx vsize with default minimum relay fee",
-			maxStandardTxVsize,
+			MaxStandardTxVsize,
 			DefaultMinRelayTxFee,
 			100000,
 		},
 		{
 			"max standard tx vsize with max grain relay fee",
-			maxStandardTxVsize,
+			MaxStandardTxVsize,
 			btcutil.MaxGrain,
 			btcutil.MaxGrain,
 		},
@@ -249,7 +249,7 @@ func TestCheckTransactionStandard(t *testing.T) {
 				TxOut: []*wire.TxOut{{
 					Value: 0,
 					PkScript: bytes.Repeat([]byte{0x00},
-						maxStandardTxVsize+1),
+						MaxStandardTxVsize+1),
 				}},
 				LockTime: 0,
 			},

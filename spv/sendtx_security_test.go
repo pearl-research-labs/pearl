@@ -15,6 +15,8 @@ import (
 )
 
 type broadcastPeerBehavior struct {
+	height          int32
+	blocksOnly      bool
 	requestTypes    []wire.InvType
 	repeatRequest   int
 	rejectOnInv     bool
@@ -24,10 +26,11 @@ type broadcastPeerBehavior struct {
 }
 
 type broadcastTestPeer struct {
-	server     *ServerPeer
-	announced  atomic.Int32
-	txSent     atomic.Int32
-	txReceived atomic.Int32
+	server        *ServerPeer
+	headerQueries atomic.Int32
+	announced     atomic.Int32
+	txSent        atomic.Int32
+	txReceived    atomic.Int32
 }
 
 // newBroadcastTestPeer uses the real peer encoders and readers so that a rejection must arrive over the wire through
@@ -70,9 +73,12 @@ func newBroadcastTestPeer(t *testing.T, service *ChainService, behavior broadcas
 	remote := peer.NewInboundPeer(&peer.Config{
 		ChainParams:      &chaincfg.RegressionNetParams,
 		AllowSelfConns:   true,
+		Services:         RequiredServices,
+		NewestBlock:      func() (*chainhash.Hash, int32, error) { return nil, behavior.height, nil },
 		UserAgentName:    "broadcast-remote",
 		UserAgentVersion: "1",
 		Listeners: peer.MessageListeners{
+			OnGetHeaders: func(*peer.Peer, *wire.MsgGetHeaders) { result.headerQueries.Add(1) },
 			OnInv: func(remote *peer.Peer, inv *wire.MsgInv) {
 				for _, vector := range inv.InvList {
 					result.announced.Add(1)
@@ -121,7 +127,7 @@ func newBroadcastTestPeer(t *testing.T, service *ChainService, behavior broadcas
 func broadcastWithTestPeers(t *testing.T, behaviors []broadcastPeerBehavior) (error, []*broadcastTestPeer) {
 	t.Helper()
 	service := &ChainService{
-		query:            make(chan interface{}),
+		query:            make(chan any),
 		quit:             make(chan struct{}),
 		broadcastTimeout: time.Second,
 	}
@@ -129,6 +135,7 @@ func broadcastWithTestPeers(t *testing.T, behaviors []broadcastPeerBehavior) (er
 	serverPeers := make([]*ServerPeer, 0, len(behaviors))
 	for _, behavior := range behaviors {
 		p := newBroadcastTestPeer(t, service, behavior)
+		p.server.relayDisabled.Store(behavior.blocksOnly)
 		peers = append(peers, p)
 		serverPeers = append(serverPeers, p.server)
 	}
@@ -176,7 +183,11 @@ func broadcastWithTestPeers(t *testing.T, behaviors []broadcastPeerBehavior) (er
 	select {
 	case err := <-result:
 		for i, p := range peers {
-			require.Positive(t, p.announced.Load(), "peer %d did not receive inv", i)
+			if behaviors[i].blocksOnly {
+				require.Zero(t, p.announced.Load())
+			} else {
+				require.Equal(t, int32(1), p.announced.Load(), "peer %d", i)
+			}
 		}
 		return err, peers
 	case <-time.After(5 * time.Second):
@@ -284,5 +295,39 @@ func TestSendTransactionGetDataInventoryTypes(t *testing.T) {
 			require.Zero(t, peers[0].txSent.Load(), "non-transaction getdata sent transaction bytes")
 			require.Zero(t, peers[0].txReceived.Load(), "non-transaction getdata received a transaction")
 		})
+	}
+}
+
+func TestSendTransactionOmitsBlocksOnlyPeers(t *testing.T) {
+	err, peers := broadcastWithTestPeers(t, []broadcastPeerBehavior{
+		{blocksOnly: true}, {requestTypes: []wire.InvType{wire.InvTypeTx}},
+	})
+	require.NoError(t, err)
+	require.Zero(t, peers[0].txSent.Load())
+	require.Equal(t, int32(1), peers[1].txSent.Load())
+}
+
+func TestInFlightQueryStopsBeforePeerShutdown(t *testing.T) {
+	done := make(chan struct{})
+	service := &ChainService{query: make(chan any), quit: make(chan struct{}), networkDone: done}
+	defer close(service.quit)
+	p := newBroadcastTestPeer(t, service, broadcastPeerBehavior{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		service.queryAllPeers(
+			newTransactionInv(wire.NewMsgTx(wire.TxVersion)),
+			func(*ServerPeer, wire.Message, chan<- struct{}, chan<- struct{}) {},
+			Timeout(time.Minute),
+		)
+	}()
+	req := (<-service.query).(getPeersMsg)
+	req.reply <- []*ServerPeer{p.server}
+	require.Eventually(t, func() bool { return p.announced.Load() == 1 }, 2*time.Second, 10*time.Millisecond)
+	close(done)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("pending query delayed shutdown")
 	}
 }

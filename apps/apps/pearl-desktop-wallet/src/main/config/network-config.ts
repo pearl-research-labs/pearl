@@ -9,6 +9,7 @@ export interface NetworkConfig {
     name: Network;
     displayName: string;
     rpcPort: number;
+    p2pPort: number;
     walletFlag: string;
     dataSubdir: string;
     addressPrefix: string;
@@ -19,6 +20,7 @@ const NETWORK_CONFIGS: Record<Network, NetworkConfig> = {
         name: 'mainnet',
         displayName: 'Mainnet',
         rpcPort: 8335,
+        p2pPort: 44108,
         walletFlag: '',  // No flag for mainnet (default)
         dataSubdir: 'mainnet',
         addressPrefix: 'prl1',
@@ -27,6 +29,7 @@ const NETWORK_CONFIGS: Record<Network, NetworkConfig> = {
         name: 'testnet',
         displayName: 'Testnet',
         rpcPort: 8335,
+        p2pPort: 44112,
         walletFlag: '--testnet2',
         dataSubdir: 'testnet2',
         addressPrefix: 'tprl1',

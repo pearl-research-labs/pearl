@@ -1,33 +1,25 @@
-import { useRef, useState, type ReactNode } from 'react';
-import { Copy, CheckCircle2, ArrowUpRight, ArrowDownLeft, Lock, Key, Loader2 } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
-import { useWalletStore } from '../store/walletStore';
-import { formatPearlAmount } from '../lib/crypto';
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from '../components/ui/tooltip';
+import {useRef, useState, type ReactNode} from 'react';
+import {Copy, CheckCircle2, ArrowUpRight, ArrowDownLeft, Lock, Key, Loader2} from 'lucide-react';
+import {useNavigate} from 'react-router-dom';
+import {derivePhase, useWalletStore} from '../store/walletStore';
+import {formatGrains} from '../lib/send-result';
+import {Tooltip, TooltipContent, TooltipProvider, TooltipTrigger} from '../components/ui/tooltip';
 
 export default function WalletDashboard() {
   const navigate = useNavigate();
+  const {walletName, snapshot, activitiesPreview, clearWalletData} = useWalletStore();
+  const syncPhase = derivePhase(snapshot?.status);
   const {
-    walletName,
-    balance,
-    activitiesPreview,
-    headerHeight,
-    filterHeaderHeight,
-    blockHeight,
-    bestPeerHeight,
-    syncPhase,
-    isBlockchainSynced,
-    clearWalletData,
-  } = useWalletStore();
+    header_height: headerHeight = 0,
+    filter_header_height: filterHeaderHeight = 0,
+    block_height: blockHeight = 0,
+    best_peer_height: bestPeerHeight = 0,
+  } = snapshot?.status ?? {};
   const [copiedAddress, setCopiedAddress] = useState<string | null>(null);
   const [walletAddress] = useState<string>('');
   const [isLocking, setIsLocking] = useState(false);
   const lockingRef = useRef(false);
+  const [lockFailed, setLockFailed] = useState(false);
 
   const copyToClipboard = async (text: string) => {
     try {
@@ -48,28 +40,35 @@ export default function WalletDashboard() {
     setIsLocking(true);
 
     try {
-      // During birthday recovery the Go wallet holds a bolt write txn for the duration of the current 2000-block batch,
-      // which makes the polite `walletlock` RPC hang for up to a minute. Fall back to a force-stop, which kills the
-      // process after a short grace, so the UI stays responsive. bbolt commits are atomic at txn boundaries, so a
-      // mid-batch kill just replays the batch on next open.
-      if (syncPhase === 'blocks') {
+      if (syncPhase === 'blocks' || lockFailed) {
         await window.appBridge.wallet.forceLockWallet();
       } else {
         await window.appBridge.wallet.lockWallet();
       }
-      console.log('✅ Wallet locked successfully');
-    } catch (err) {
-      console.error('❌ Exception during wallet lock:', err);
-    } finally {
-      // Clear store state after shutdown settles so SyncWallet does not treat the reset as an unsynced wallet and
-      // send extra RPC polls while the daemon is closing.
       clearWalletData();
-      // Always navigate — the Go process is either dead or actively dying.
-      // Leaving the user on a blank dashboard would be worse than showing the
-      // unlock screen while cleanup finishes in the background.
       navigate('/unlock');
+    } catch {
+      lockingRef.current = false;
+      setIsLocking(false);
+      setLockFailed(true);
     }
   };
+
+  if (lockFailed) {
+    return (
+      <div role="alert" className="mx-auto flex h-full max-w-sm flex-col justify-center gap-4 text-center">
+        <h1 className="text-xl font-semibold">Could not confirm wallet shutdown</h1>
+        <p>Oyster may still be running with your wallet unlocked. Retry before leaving this device.</p>
+        <button
+          className="rounded-lg bg-brand-green px-4 py-3 text-white"
+          disabled={isLocking}
+          onClick={handleLockWallet}
+        >
+          {isLocking ? 'Stopping Oyster…' : 'Retry lock'}
+        </button>
+      </div>
+    );
+  }
 
   const formatTimeAgo = (timestamp: number): string => {
     const now = Date.now();
@@ -117,7 +116,7 @@ export default function WalletDashboard() {
                 className="p-1.5 transition-colors hover:text-gray-900"
               >
                 {copiedAddress === walletAddress ? (
-                  <CheckCircle2 className="text-brand-green h-4 w-4" />
+                  <CheckCircle2 className="h-4 w-4 text-brand-green" />
                 ) : (
                   <Copy className="h-4 w-4" />
                 )}
@@ -127,16 +126,28 @@ export default function WalletDashboard() {
 
           {/* Balance Section */}
           <div className="space-y-2 text-center">
-            <div className="text-base text-gray-600">Total Balance</div>
-            {typeof balance === 'number' ? (
-              <div className="text-4xl font-bold text-gray-900 sm:text-5xl text-nowrap">
-                {formatPearlAmount(balance)} PRL
+            <div className="text-base text-gray-600">Total including pending</div>
+            <div className="text-nowrap text-4xl font-bold text-gray-900 sm:text-5xl">
+              {formatGrains(snapshot && snapshot.confirmed + snapshot.verified_change + snapshot.pending)}
+            </div>
+            {snapshot ? (
+              <div className="mt-2 space-y-1 text-sm text-gray-600">
+                <div>
+                  Available {formatGrains(snapshot.available)} · Pending {formatGrains(snapshot.pending)}
+                </div>
+                <div>
+                  {snapshot.status.exclusive ? 'Configured peers only' : 'Automatic'} · {snapshot.status.connections}{' '}
+                  connected · Verified block {blockHeight}
+                </div>
+                {snapshot.status.send_unavailable && (
+                  <div className="text-amber-700">Sending unavailable — {snapshot.status.send_unavailable}</div>
+                )}
+                <div>Incoming payments normally appear after confirmation.</div>
               </div>
             ) : (
-              <Loader2 className="mx-auto h-6 w-6 animate-spin text-gray-900 sm:h-8 sm:w-8" />
+              <div className="text-sm text-amber-700">Wallet status unavailable. Waiting for the next update.</div>
             )}
-
-            {!isBlockchainSynced && bestPeerHeight > 0 && (
+            {snapshot && !snapshot.status.synced && bestPeerHeight > 0 && (
               <div className="mt-3 space-y-3">
                 <SyncStage
                   label="Downloading block headers"
@@ -166,7 +177,7 @@ export default function WalletDashboard() {
 
           {/* Action Buttons */}
           {/*
-            Wallet RPCs that hit the bolt write path (getnewaddress, sendmany, change
+            Wallet RPCs that hit the bolt write path (getnewaddress, sendpayment, change
             password) block on the recovery write txn held only during block scanning and
             time out after 10s. Header and filter-header downloads do not touch the wallet
             DB, so RPCs stay responsive in those phases. Disable write actions only while
@@ -178,8 +189,10 @@ export default function WalletDashboard() {
                 onClick={() => navigate('/send')}
                 icon={<ArrowUpRight className="h-4 w-4 text-white sm:h-5 sm:w-5" />}
                 label="Send"
-                disabled={actionsDisabled}
-                disabledTooltip={actionsDisabledTooltip}
+                disabled={actionsDisabled || !snapshot || !!snapshot.status.send_unavailable}
+                disabledTooltip={
+                  snapshot?.status.send_unavailable ?? (snapshot ? actionsDisabledTooltip : 'Wallet status unavailable')
+                }
               />
 
               <ActionTile
@@ -220,7 +233,7 @@ export default function WalletDashboard() {
               <button
                 onClick={() => navigate('/activity')}
                 disabled={isLocking}
-                className="text-brand-green hover:text-brand-green/80 text-sm transition-colors disabled:pointer-events-none disabled:opacity-50"
+                className="text-sm text-brand-green transition-colors hover:text-brand-green/80 disabled:pointer-events-none disabled:opacity-50"
               >
                 View All
               </button>
@@ -228,37 +241,40 @@ export default function WalletDashboard() {
 
             {/* Real Activity Data */}
             <div className="space-y-3">
-              {activitiesPreview.length === 0 ? (
+              {!activitiesPreview ? (
+                <p className="text-center text-sm text-gray-500">Recent activity unavailable</p>
+              ) : activitiesPreview.length === 0 ? (
                 <div className="rounded-lg border border-gray-200 bg-white py-8 text-center shadow-sm">
                   <p className="text-sm text-gray-500">No recent activity</p>
                 </div>
               ) : (
                 activitiesPreview.map(activity => (
                   <div
-                    key={`${activity.type}_${activity.txid}_${activity.amount}`}
+                    key={`${activity.type}_${activity.txid}_${activity.amountGrains}`}
                     className="flex items-center justify-between rounded-lg border border-gray-200 bg-white p-4 shadow-sm transition-shadow hover:shadow-md"
                   >
                     <div className="flex items-center gap-3">
                       <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gray-100">
                         {activity.type === 'received' ? (
-                          <ArrowDownLeft className="text-green-700 h-4 w-4" />
+                          <ArrowDownLeft className="h-4 w-4 text-green-700" />
                         ) : (
                           <ArrowUpRight className="h-4 w-4 text-red-500" />
                         )}
                       </div>
                       <div>
                         <div className="text-sm font-medium text-gray-900">
-                          {activity.type === 'received' ? 'Received' : 'Sent'}
+                          {activity.type === 'received' ? 'Received' : activity.type === 'internal' ? 'Internal transfer' : 'Sent'}
                         </div>
                         <div className="text-xs text-gray-500">{formatTimeAgo(activity.time)}</div>
                       </div>
                     </div>
                     <div
-                      className={`text-sm font-medium ${activity.type === 'received' ? 'text-green-700' : 'text-red-500'
-                        }`}
+                      className={`text-sm font-medium ${
+                        activity.type === 'received' ? 'text-green-700' : 'text-red-500'
+                      }`}
                     >
-                      {activity.type === 'received' ? '+' : '-'}
-                      {activity.amount} PRL
+                      {activity.amountGrains !== undefined && (activity.type === 'received' ? '+' : activity.type === 'internal' ? '' : '-')}
+                      {formatGrains(activity.amountGrains)}
                     </div>
                   </div>
                 ))
@@ -282,11 +298,10 @@ interface ActionTileProps {
   disabledTooltip?: string;
 }
 
-function ActionTile({ onClick, icon, label, disabled = false, disabledTooltip }: ActionTileProps) {
+function ActionTile({onClick, icon, label, disabled = false, disabledTooltip}: ActionTileProps) {
   const baseClasses =
     'flex w-full flex-col items-center gap-2 rounded-lg border p-4 shadow-sm transition-all sm:gap-3 sm:p-5';
-  const enabledClasses =
-    'cursor-pointer border-gray-200 bg-white hover:border-gray-300 hover:shadow-md';
+  const enabledClasses = 'cursor-pointer border-gray-200 bg-white hover:border-gray-300 hover:shadow-md';
   const disabledClasses = 'cursor-not-allowed border-gray-200 bg-gray-100 opacity-60';
   const iconBg = disabled ? 'bg-gray-400' : 'bg-black';
 
@@ -297,9 +312,7 @@ function ActionTile({ onClick, icon, label, disabled = false, disabledTooltip }:
       disabled={disabled}
       className={`${baseClasses} ${disabled ? disabledClasses : enabledClasses}`}
     >
-      <div className={`flex h-8 w-8 items-center justify-center rounded-full ${iconBg} sm:h-10 sm:w-10`}>
-        {icon}
-      </div>
+      <div className={`flex h-8 w-8 items-center justify-center rounded-full ${iconBg} sm:h-10 sm:w-10`}>{icon}</div>
       <span className="text-sm font-medium text-gray-900 sm:text-base">{label}</span>
     </button>
   );
@@ -334,7 +347,7 @@ interface SyncStageProps {
   note?: string;
 }
 
-function SyncStage({ label, current, total, active, done, note }: SyncStageProps) {
+function SyncStage({label, current, total, active, done, note}: SyncStageProps) {
   // Pending stages show an empty bar and a "— / total" counter. Reporting the raw
   // `current` value while pending is misleading: `block_height` is already non-zero during
   // the filter-header phase because the address manager tracks block-level rollforward
@@ -354,10 +367,7 @@ function SyncStage({ label, current, total, active, done, note }: SyncStageProps
         </span>
       </div>
       <div className="mx-auto h-1.5 w-full overflow-hidden rounded-full bg-gray-200">
-        <div
-          className={`h-full rounded-full ${barColor} transition-all duration-500`}
-          style={{ width: `${pct}%` }}
-        />
+        <div className={`h-full rounded-full ${barColor} transition-all duration-500`} style={{width: `${pct}%`}} />
       </div>
       {note && <p className="text-left text-[11px] text-gray-500">{note}</p>}
     </div>
