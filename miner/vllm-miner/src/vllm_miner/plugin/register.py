@@ -1,5 +1,6 @@
 """CUDA-free vLLM plugin registration and deferred post-init_device worker hook."""
 
+import os
 import threading
 from collections.abc import Callable
 
@@ -11,6 +12,28 @@ from .engine_sleep import install_engine_reload_boundary
 
 _LOGGER = get_logger("vllm.pearl_miner")
 _install_lock = threading.Lock()
+# A FlashInfer CUTLASS compiler takes about 4.5 GiB.
+_MEMORY_PER_COMPILE_JOB = 9 * 2**29
+
+
+def limit_parallel_compiles() -> None:
+    """Set ``MAX_JOBS``, unless the user did. vLLM compiles FlashInfer's missing
+    mixture-of-experts kernels at engine startup, by default with one compiler per CPU,
+    which can exhaust the memory. FlashInfer and torch extensions read ``MAX_JOBS``.
+
+    The compiles get half of the memory limit (else of the machine's memory), assuming
+    one vLLM server has it; several servers on an unlimited host must set ``MAX_JOBS``."""
+    if "MAX_JOBS" in os.environ:
+        return
+    from vllm.utils.cpu_resource_utils import get_cgroup_memory_limit
+
+    memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    memory = min(memory, get_cgroup_memory_limit() or memory)
+    jobs = max(1, min(len(os.sched_getaffinity(0)), memory // 2 // _MEMORY_PER_COMPILE_JOB))
+    os.environ["MAX_JOBS"] = str(jobs)
+    _LOGGER.info(
+        f"MAX_JOBS={jobs} for kernel compiles, from the CPUs and memory; set it to override"
+    )
 
 
 def _init_runtime_if_cuda(wrapper: object) -> None:
@@ -93,6 +116,7 @@ def install_strict_cadence_scheduler() -> None:
 def register_pearl_miner_layer() -> None:
     """Register the Pearl quantization method, scheduler and engine reload boundary; defer
     CUDA runtime setup to init_device."""
+    limit_parallel_compiles()
     install_pearl_worker_runtime_hook()
     install_strict_cadence_scheduler()
     with _install_lock:

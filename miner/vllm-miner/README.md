@@ -198,6 +198,16 @@ admission, waits for process-local CUDA and continuation memory safety, and
 then runs native cleanup. Final hash accounting or an in-flight proof may be
 dropped.
 
+### Kernel compiles at startup
+
+An unquantized mixture-of-experts model on Blackwell makes vLLM compile FlashInfer
+kernels at engine startup. The plugin sets `MAX_JOBS`, the number of parallel compilers,
+so that they fit in half of the container's memory limit, or of the machine's memory
+without one. It assumes that one vLLM server has that memory. If several servers share
+a host without memory limits and each has its own FlashInfer cache
+(`~/.cache/flashinfer`), set `MAX_JOBS` yourself: the host's memory in GiB, divided by 9
+and by the number of servers. For 8 servers on 512 GiB, that is `-e MAX_JOBS=7`.
+
 ### Mining kill switch
 
 `MINER_NO_MINING=true` is the operator kill switch and stops mining
