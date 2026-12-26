@@ -35,12 +35,16 @@ REGENERATE = os.environ.get("REGENERATE_VLLM_REFERENCES", "").lower() in ("1", "
 DENSE_GRAPH_TOKENS = 2048
 
 
-def _credited_hashes(_worker):
-    from vllm_miner.plugin.runtime import try_get_async_manager
+def _credited_hashes(llm) -> int:
+    # Nested, so it is pickled by value: the engine processes cannot import this module.
+    def read_counter(_worker):
+        from vllm_miner.plugin.runtime import try_get_async_manager
 
-    manager = try_get_async_manager()
-    assert manager is not None
-    return manager.credited_hashes
+        manager = try_get_async_manager()
+        assert manager is not None
+        return manager.credited_hashes
+
+    return llm.collective_rpc(read_counter)[0]
 
 
 def _llm(model_id: str, **overrides):
@@ -87,7 +91,7 @@ def test_generation_matches_reference(model_id, mining, references, monkeypatch)
                 mismatches[key] = {"expected": references.get(key), "actual": text}
         assert not mismatches, json.dumps(mismatches, indent=2, ensure_ascii=False)
         # Eager serving never mines, with or without the kill switch.
-        assert llm.collective_rpc(_credited_hashes)[0] == 0
+        assert _credited_hashes(llm) == 0
     finally:
         llm.llm_engine.engine_core.shutdown()
 
@@ -115,9 +119,9 @@ def test_level_one_sleep_keeps_graph_replay_and_refuses_level_two(monkeypatch):
         params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
 
         def mined_generation() -> tuple[list[int], int]:
-            before = llm.collective_rpc(_credited_hashes)[0]
+            before = _credited_hashes(llm)
             output = llm.generate([prompt], params, use_tqdm=False)[0].outputs[0]
-            return list(output.token_ids), llm.collective_rpc(_credited_hashes)[0] - before
+            return list(output.token_ids), _credited_hashes(llm) - before
 
         tokens, credited = mined_generation()
         assert credited > 0
