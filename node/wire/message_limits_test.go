@@ -16,8 +16,7 @@ import (
 var allMessageCommands = []string{
 	CmdVersion, CmdVerAck, CmdGetAddr, CmdAddr, CmdGetBlocks, CmdInv,
 	CmdGetData, CmdNotFound, CmdBlock, CmdTx, CmdGetHeaders, CmdHeaders,
-	CmdPing, CmdPong, CmdMemPool, CmdFilterAdd, CmdFilterClear, CmdFilterLoad,
-	CmdMerkleBlock, CmdReject, CmdSendHeaders, CmdFeeFilter, CmdGetCFilters,
+	CmdPing, CmdPong, CmdReject, CmdSendHeaders, CmdFeeFilter, CmdGetCFilters,
 	CmdGetCFHeaders, CmdGetCFCheckpt, CmdCFilter, CmdCFHeaders, CmdCFCheckpt,
 	CmdWTxIdRelay,
 }

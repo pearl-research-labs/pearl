@@ -25,7 +25,7 @@ type sizedMsg struct {
 // push appends msg, measuring its wire size for protocol version pver, and
 // returns the number of messages and bytes the queue then holds.
 func (q *msgQueue) push(msg outMsg, pver uint32) (msgs, bytes int) {
-	size := wire.MessageSize(msg.msg, pver, msg.encoding)
+	size := wire.MessageSize(msg.msg, pver, wire.LatestEncoding)
 	q.msgs = append(q.msgs, sizedMsg{outMsg: msg, size: size})
 	q.bytes += size
 

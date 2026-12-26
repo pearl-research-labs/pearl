@@ -19,7 +19,7 @@ import (
 // message's bytes when it is popped.
 func TestMsgQueue(t *testing.T) {
 	pver := wire.ProtocolVersion
-	size := wire.MessageSize(wire.NewMsgPing(1), pver, wire.BaseEncoding)
+	size := wire.MessageSize(wire.NewMsgPing(1), pver, wire.LatestEncoding)
 
 	var q msgQueue
 	for nonce := uint64(1); nonce <= 3; nonce++ {
@@ -53,7 +53,7 @@ func TestMsgQueueClearsPopped(t *testing.T) {
 // peer once the messages waiting behind the one being written exceed
 // MaxQueuedBytes or MaxQueuedMsgs, and releases every waiting message.
 func TestQueueHandlerDisconnectsOverLimit(t *testing.T) {
-	size := wire.MessageSize(wire.NewMsgPing(1), wire.ProtocolVersion, wire.BaseEncoding)
+	size := wire.MessageSize(wire.NewMsgPing(1), wire.ProtocolVersion, wire.LatestEncoding)
 
 	// Each limit fits one ping.
 	for name, cfg := range map[string]Config{

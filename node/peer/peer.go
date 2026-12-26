@@ -132,9 +132,6 @@ type MessageListeners struct {
 	// OnPong is invoked when a peer receives a pong wire message.
 	OnPong func(p *Peer, msg *wire.MsgPong)
 
-	// OnMemPool is invoked when a peer receives a mempool wire message.
-	OnMemPool func(p *Peer, msg *wire.MsgMemPool)
-
 	// OnTx is invoked when a peer receives a tx wire message.
 	OnTx func(p *Peer, msg *wire.MsgTx)
 
@@ -187,21 +184,6 @@ type MessageListeners struct {
 
 	// OnFeeFilter is invoked when a peer receives a feefilter wire message.
 	OnFeeFilter func(p *Peer, msg *wire.MsgFeeFilter)
-
-	// OnFilterAdd is invoked when a peer receives a filteradd wire message.
-	OnFilterAdd func(p *Peer, msg *wire.MsgFilterAdd)
-
-	// OnFilterClear is invoked when a peer receives a filterclear wire
-	// message.
-	OnFilterClear func(p *Peer, msg *wire.MsgFilterClear)
-
-	// OnFilterLoad is invoked when a peer receives a filterload wire
-	// message.
-	OnFilterLoad func(p *Peer, msg *wire.MsgFilterLoad)
-
-	// OnMerkleBlock  is invoked when a peer receives a merkleblock wire
-	// message.
-	OnMerkleBlock func(p *Peer, msg *wire.MsgMerkleBlock)
 
 	// OnVersion is invoked when a peer receives a version wire message.
 	// The caller may return a reject message in which case the message will
@@ -375,7 +357,6 @@ func newNetAddress(addr net.Addr, services wire.ServiceFlag) (*wire.NetAddress, 
 type outMsg struct {
 	msg      wire.Message
 	doneChan chan<- struct{}
-	encoding wire.MessageEncoding
 }
 
 // stallControlCmd represents the command of a stall control message.
@@ -495,8 +476,6 @@ type Peer struct {
 	sendAddrV2           bool
 
 	V2Transport *v2transport.Peer
-
-	wireEncoding wire.MessageEncoding
 
 	knownInventory     lru.Cache
 	prevGetBlocksMtx   sync.Mutex
@@ -1084,17 +1063,13 @@ func (p *Peer) handlePongMsg(msg *wire.MsgPong) {
 
 // readMessage reads the next v2 encrypted wire message from the peer with
 // logging.
-func (p *Peer) readMessage(encoding wire.MessageEncoding) (
-	wire.Message, []byte, error) {
-
+func (p *Peer) readMessage() (wire.Message, []byte, error) {
 	plaintext, err := p.V2Transport.V2ReceivePacket(nil)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	msg, buf, err := wire.ReadV2MessageN(
-		plaintext, p.ProtocolVersion(), encoding,
-	)
+	msg, buf, err := wire.ReadV2MessageN(plaintext, p.ProtocolVersion(), wire.LatestEncoding)
 	n := len(plaintext)
 
 	atomic.AddUint64(&p.bytesReceived, uint64(n))
@@ -1127,7 +1102,7 @@ func (p *Peer) readMessage(encoding wire.MessageEncoding) (
 }
 
 // writeMessage sends a wire message to the peer with logging.
-func (p *Peer) writeMessage(msg wire.Message, enc wire.MessageEncoding) error {
+func (p *Peer) writeMessage(msg wire.Message) error {
 	// Don't do anything if we're disconnecting.
 	if atomic.LoadInt32(&p.disconnect) != 0 {
 		return nil
@@ -1139,7 +1114,7 @@ func (p *Peer) writeMessage(msg wire.Message, enc wire.MessageEncoding) error {
 		err error
 	)
 
-	_, err = wire.WriteV2MessageN(&buf, msg, p.ProtocolVersion(), enc)
+	_, err = wire.WriteV2MessageN(&buf, msg, p.ProtocolVersion(), wire.LatestEncoding)
 	if err != nil {
 		return err
 	}
@@ -1236,18 +1211,13 @@ func (p *Peer) maybeAddDeadline(pendingResponses map[string]time.Time, msgCmd st
 		// Expects a verack message.
 		pendingResponses[wire.CmdVerAck] = deadline
 
-	case wire.CmdMemPool:
-		// Expects an inv message.
-		pendingResponses[wire.CmdInv] = deadline
-
 	case wire.CmdGetBlocks:
 		// Expects an inv message.
 		pendingResponses[wire.CmdInv] = deadline
 
 	case wire.CmdGetData:
-		// Expects a block, merkleblock, tx, or notfound message.
+		// Expects a block, tx, or notfound message.
 		pendingResponses[wire.CmdBlock] = deadline
-		pendingResponses[wire.CmdMerkleBlock] = deadline
 		pendingResponses[wire.CmdTx] = deadline
 		pendingResponses[wire.CmdNotFound] = deadline
 
@@ -1308,13 +1278,10 @@ out:
 				switch msgCmd := msg.message.Command(); msgCmd {
 				case wire.CmdBlock:
 					fallthrough
-				case wire.CmdMerkleBlock:
-					fallthrough
 				case wire.CmdTx:
 					fallthrough
 				case wire.CmdNotFound:
 					delete(pendingResponses, wire.CmdBlock)
-					delete(pendingResponses, wire.CmdMerkleBlock)
 					delete(pendingResponses, wire.CmdTx)
 					delete(pendingResponses, wire.CmdNotFound)
 
@@ -1432,7 +1399,7 @@ out:
 		// Read a message and stop the idle timer as soon as the read
 		// is done.  The timer is reset below for the next iteration if
 		// needed.
-		rmsg, buf, err := p.readMessage(p.wireEncoding)
+		rmsg, buf, err := p.readMessage()
 		idleTimer.Stop()
 		if err != nil {
 			// In order to allow regression tests with malformed messages, don't
@@ -1530,11 +1497,6 @@ out:
 				p.cfg.Listeners.OnPong(p, msg)
 			}
 
-		case *wire.MsgMemPool:
-			if p.cfg.Listeners.OnMemPool != nil {
-				p.cfg.Listeners.OnMemPool(p, msg)
-			}
-
 		case *wire.MsgTx:
 			if p.cfg.Listeners.OnTx != nil {
 				p.cfg.Listeners.OnTx(p, msg)
@@ -1603,26 +1565,6 @@ out:
 		case *wire.MsgFeeFilter:
 			if p.cfg.Listeners.OnFeeFilter != nil {
 				p.cfg.Listeners.OnFeeFilter(p, msg)
-			}
-
-		case *wire.MsgFilterAdd:
-			if p.cfg.Listeners.OnFilterAdd != nil {
-				p.cfg.Listeners.OnFilterAdd(p, msg)
-			}
-
-		case *wire.MsgFilterClear:
-			if p.cfg.Listeners.OnFilterClear != nil {
-				p.cfg.Listeners.OnFilterClear(p, msg)
-			}
-
-		case *wire.MsgFilterLoad:
-			if p.cfg.Listeners.OnFilterLoad != nil {
-				p.cfg.Listeners.OnFilterLoad(p, msg)
-			}
-
-		case *wire.MsgMerkleBlock:
-			if p.cfg.Listeners.OnMerkleBlock != nil {
-				p.cfg.Listeners.OnMerkleBlock(p, msg)
 			}
 
 		case *wire.MsgReject:
@@ -1834,7 +1776,7 @@ out:
 
 			p.stallControl <- stallControlMsg{sccSendMessage, msg.msg}
 
-			err := p.writeMessage(msg.msg, msg.encoding)
+			err := p.writeMessage(msg.msg)
 			if err != nil {
 				p.Disconnect()
 				if p.shouldLogWriteError(err) {
@@ -1907,21 +1849,10 @@ out:
 }
 
 // QueueMessage adds the passed wire message to the peer send queue.
+// Transactions and blocks are always sent with the witness serialization.
 //
 // This function is safe for concurrent access.
 func (p *Peer) QueueMessage(msg wire.Message, doneChan chan<- struct{}) {
-	p.QueueMessageWithEncoding(msg, doneChan, wire.BaseEncoding)
-}
-
-// QueueMessageWithEncoding adds the passed wire message to the peer send
-// queue. This function is identical to QueueMessage, however it allows the
-// caller to specify the wire encoding type that should be used when
-// encoding/decoding blocks and transactions.
-//
-// This function is safe for concurrent access.
-func (p *Peer) QueueMessageWithEncoding(msg wire.Message, doneChan chan<- struct{},
-	encoding wire.MessageEncoding) {
-
 	// Avoid risk of deadlock if goroutine already exited.  The goroutine
 	// we will be sending to hangs around until it knows for a fact that
 	// it is marked as disconnected and *then* it drains the channels.
@@ -1933,7 +1864,7 @@ func (p *Peer) QueueMessageWithEncoding(msg wire.Message, doneChan chan<- struct
 		}
 		return
 	}
-	p.outputQueue <- outMsg{msg: msg, encoding: encoding, doneChan: doneChan}
+	p.outputQueue <- outMsg{msg: msg, doneChan: doneChan}
 }
 
 // QueueInventory adds the passed inventory to the inventory send queue which
@@ -1999,7 +1930,7 @@ func (p *Peer) Disconnect() {
 // peer.  If the next message is not a version message or the version is not
 // acceptable then return an error.
 func (p *Peer) readRemoteVersionMsg() error {
-	remoteMsg, _, err := p.readMessage(wire.LatestEncoding)
+	remoteMsg, _, err := p.readMessage()
 	if err != nil {
 		return err
 	}
@@ -2011,7 +1942,7 @@ func (p *Peer) readRemoteVersionMsg() error {
 		reason := "a version message must precede all others"
 		rejectMsg := wire.NewMsgReject(msg.Command(), wire.RejectMalformed,
 			reason)
-		_ = p.writeMessage(rejectMsg, wire.LatestEncoding)
+		_ = p.writeMessage(rejectMsg)
 		return errors.New(reason)
 	}
 
@@ -2047,20 +1978,11 @@ func (p *Peer) readRemoteVersionMsg() error {
 
 	p.flagsMtx.Unlock()
 
-	// Once the version message has been exchanged, we're able to determine
-	// if this peer knows how to encode witness data over the wire
-	// protocol. If so, then we'll switch to a decoding mode which is
-	// prepared for the new transaction format introduced as part of
-	// BIP0144.
-	if p.services&wire.SFNodeWitness == wire.SFNodeWitness {
-		p.wireEncoding = wire.WitnessEncoding
-	}
-
 	// Invoke the callback if specified.
 	if p.cfg.Listeners.OnVersion != nil {
 		rejectMsg := p.cfg.Listeners.OnVersion(p, msg)
 		if rejectMsg != nil {
-			_ = p.writeMessage(rejectMsg, wire.LatestEncoding)
+			_ = p.writeMessage(rejectMsg)
 			return errors.New(rejectMsg.Reason)
 		}
 	}
@@ -2075,7 +1997,7 @@ func (p *Peer) readRemoteVersionMsg() error {
 			MinAcceptableProtocolVersion)
 		rejectMsg := wire.NewMsgReject(msg.Command(), wire.RejectObsolete,
 			reason)
-		_ = p.writeMessage(rejectMsg, wire.LatestEncoding)
+		_ = p.writeMessage(rejectMsg)
 		return errors.New(reason)
 	}
 
@@ -2170,13 +2092,13 @@ func (p *Peer) writeLocalVersionMsg() error {
 		return err
 	}
 
-	return p.writeMessage(localVerMsg, wire.LatestEncoding)
+	return p.writeMessage(localVerMsg)
 }
 
 // writeSendAddrV2Msg writes our sendaddrv2 message to the remote peer.
 func (p *Peer) writeSendAddrV2Msg(pver uint32) error {
 	sendAddrMsg := wire.NewMsgSendAddrV2()
-	return p.writeMessage(sendAddrMsg, wire.LatestEncoding)
+	return p.writeMessage(sendAddrMsg)
 }
 
 // waitToFinishNegotiation waits until desired negotiation messages are
@@ -2190,7 +2112,7 @@ func (p *Peer) waitToFinishNegotiation(pver uint32) error {
 	// can receive unknown messages before and after sendaddrv2 and still
 	// have to wait for verack.
 	for {
-		remoteMsg, _, err := p.readMessage(wire.LatestEncoding)
+		remoteMsg, _, err := p.readMessage()
 		if err == wire.ErrUnknownMessage {
 			continue
 		} else if err != nil {
@@ -2263,7 +2185,7 @@ func (p *Peer) negotiateInboundProtocol() error {
 		return err
 	}
 
-	if err := p.writeMessage(wire.NewMsgVerAck(), wire.LatestEncoding); err != nil {
+	if err := p.writeMessage(wire.NewMsgVerAck()); err != nil {
 		return err
 	}
 
@@ -2315,7 +2237,7 @@ func (p *Peer) negotiateOutboundProtocol() error {
 		return err
 	}
 
-	if err := p.writeMessage(wire.NewMsgVerAck(), wire.LatestEncoding); err != nil {
+	if err := p.writeMessage(wire.NewMsgVerAck()); err != nil {
 		return err
 	}
 
@@ -2506,7 +2428,6 @@ func newPeerBase(origCfg *Config, inbound bool) *Peer {
 
 	p := Peer{
 		inbound:         inbound,
-		wireEncoding:    wire.BaseEncoding,
 		knownInventory:  lru.NewCache(maxKnownInventory),
 		stallControl:    make(chan stallControlMsg, 1), // nonblocking sync
 		outputQueue:     make(chan outMsg, outputBufferSize),

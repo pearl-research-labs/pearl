@@ -299,14 +299,14 @@ func TestReplyWindow(t *testing.T) {
 	w := newReplyWindow(quit)
 	ping := wire.NewMsgPing(1)
 	for i := 0; i < maxInflightReplies; i++ {
-		require.True(t, w.send(p, ping, wire.BaseEncoding))
+		require.True(t, w.send(p, ping))
 	}
 
 	// Once a reply is written the next one is queued.
 	w.done <- struct{}{}
-	require.True(t, w.send(p, ping, wire.BaseEncoding))
+	require.True(t, w.send(p, ping))
 
 	// With the window full, send waits and gives up when the peer quits.
 	close(quit)
-	require.False(t, w.send(p, ping, wire.BaseEncoding))
+	require.False(t, w.send(p, ping))
 }

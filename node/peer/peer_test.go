@@ -252,7 +252,6 @@ func TestPeerListeners(t *testing.T) {
 			OnAddr:         func(p *peer.Peer, msg *wire.MsgAddr) { ok <- msg },
 			OnPing:         func(p *peer.Peer, msg *wire.MsgPing) { ok <- msg },
 			OnPong:         func(p *peer.Peer, msg *wire.MsgPong) { ok <- msg },
-			OnMemPool:      func(p *peer.Peer, msg *wire.MsgMemPool) { ok <- msg },
 			OnTx:           func(p *peer.Peer, msg *wire.MsgTx) { ok <- msg },
 			OnBlock:        func(p *peer.Peer, msg *wire.MsgBlock, buf []byte) { ok <- msg },
 			OnInv:          func(p *peer.Peer, msg *wire.MsgInv) { ok <- msg },
@@ -267,10 +266,6 @@ func TestPeerListeners(t *testing.T) {
 			OnCFilter:      func(p *peer.Peer, msg *wire.MsgCFilter) { ok <- msg },
 			OnCFHeaders:    func(p *peer.Peer, msg *wire.MsgCFHeaders) { ok <- msg },
 			OnFeeFilter:    func(p *peer.Peer, msg *wire.MsgFeeFilter) { ok <- msg },
-			OnFilterAdd:    func(p *peer.Peer, msg *wire.MsgFilterAdd) { ok <- msg },
-			OnFilterClear:  func(p *peer.Peer, msg *wire.MsgFilterClear) { ok <- msg },
-			OnFilterLoad:   func(p *peer.Peer, msg *wire.MsgFilterLoad) { ok <- msg },
-			OnMerkleBlock:  func(p *peer.Peer, msg *wire.MsgMerkleBlock) { ok <- msg },
 			OnVersion: func(p *peer.Peer, msg *wire.MsgVersion) *wire.MsgReject {
 				ok <- msg
 				return nil
@@ -285,7 +280,7 @@ func TestPeerListeners(t *testing.T) {
 		UserAgentVersion:  "1.0",
 		UserAgentComments: []string{"comment"},
 		ChainParams:       &chaincfg.MainNetParams,
-		Services:          wire.SFNodeBloom,
+		Services:          wire.SFNodeNetwork,
 		TrickleInterval:   10 * time.Second,
 		AllowSelfConns:    true,
 	}
@@ -322,6 +317,10 @@ func TestPeerListeners(t *testing.T) {
 		break
 	}
 
+	// A zero input count is the segwit marker, so the tx needs an input to decode.
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, nil))
+
 	tests := []struct {
 		listener string
 		msg      wire.Message
@@ -330,8 +329,7 @@ func TestPeerListeners(t *testing.T) {
 		{"OnAddr", wire.NewMsgAddr()},
 		{"OnPing", wire.NewMsgPing(42)},
 		{"OnPong", wire.NewMsgPong(42)},
-		{"OnMemPool", wire.NewMsgMemPool()},
-		{"OnTx", wire.NewMsgTx(wire.TxVersion)},
+		{"OnTx", tx},
 		{"OnBlock", &wire.MsgBlock{
 			MsgHeader: wire.MsgHeader{
 				BlockHeader: *wire.NewBlockHeader(1, &chainhash.Hash{}, &chainhash.Hash{}, 1),
@@ -355,10 +353,6 @@ func TestPeerListeners(t *testing.T) {
 		{"OnCFilter", wire.NewMsgCFilter(wire.GCSFilterRegular, &chainhash.Hash{}, []byte("payload"))},
 		{"OnCFHeaders", wire.NewMsgCFHeaders()},
 		{"OnFeeFilter", wire.NewMsgFeeFilter(15000)},
-		{"OnFilterAdd", wire.NewMsgFilterAdd([]byte{0x01})},
-		{"OnFilterClear", wire.NewMsgFilterClear()},
-		{"OnFilterLoad", wire.NewMsgFilterLoad([]byte{0x01}, 10, 0, wire.BloomUpdateNone)},
-		{"OnMerkleBlock", wire.NewMsgMerkleBlock(wire.NewBlockHeader(1, &chainhash.Hash{}, &chainhash.Hash{}, 1))},
 		{"OnReject", wire.NewMsgReject("block", wire.RejectDuplicate, "dupe block")},
 		{"OnSendHeaders", wire.NewMsgSendHeaders()},
 		// OnSendAddrV2 is tested in TestSendAddrV2Handshake -- sending it
@@ -379,6 +373,48 @@ func TestPeerListeners(t *testing.T) {
 	}
 	inPeer.Disconnect()
 	outPeer.Disconnect()
+}
+
+// TestWitnessSurvivesWithoutWitnessService verifies that a witness tx keeps its witness when neither peer advertises
+// any service bits.
+func TestWitnessSurvivesWithoutWitnessService(t *testing.T) {
+	verack := make(chan struct{}, 2)
+	received := make(chan *wire.MsgTx, 1)
+	cfg := &peer.Config{
+		Listeners: peer.MessageListeners{
+			OnVerAck: func(*peer.Peer, *wire.MsgVerAck) { verack <- struct{}{} },
+			OnTx:     func(_ *peer.Peer, msg *wire.MsgTx) { received <- msg },
+		},
+		ChainParams:    &chaincfg.MainNetParams,
+		Services:       0,
+		AllowSelfConns: true,
+	}
+	inPeer := peer.NewInboundPeer(cfg)
+	outPeer, err := peer.NewOutboundPeer(cfg, "10.0.0.2:8333")
+	require.NoError(t, err)
+	require.NoError(t, setupPeerConnection(inPeer, outPeer))
+	t.Cleanup(func() {
+		inPeer.Disconnect()
+		outPeer.Disconnect()
+		inPeer.WaitForDisconnect()
+		outPeer.WaitForDisconnect()
+	})
+	for i := 0; i < 2; i++ {
+		waitForSignal(t, verack, testWaitTimeout, "verack %d", i)
+	}
+
+	tx := wire.NewMsgTx(wire.TxVersion)
+	tx.AddTxIn(wire.NewTxIn(&wire.OutPoint{}, nil, [][]byte{{0x01, 0x02}}))
+	tx.AddTxOut(wire.NewTxOut(1, []byte{0x51}))
+	outPeer.QueueMessage(tx, nil)
+
+	select {
+	case got := <-received:
+		require.True(t, got.HasWitness(), "witness was stripped")
+		require.Equal(t, tx.WitnessHash(), got.WitnessHash())
+	case <-time.After(testWaitTimeout):
+		t.Fatal("timed out waiting for tx")
+	}
 }
 
 // TestOutboundPeer tests outbound peer lifecycle: failed negotiation,
@@ -478,7 +514,7 @@ func TestOutboundPeer(t *testing.T) {
 			UserAgentVersion:  "1.0",
 			UserAgentComments: []string{"comment"},
 			ChainParams:       &chaincfg.RegressionNetParams,
-			Services:          wire.SFNodeBloom,
+			Services:          wire.SFNodeNetwork,
 			TrickleInterval:   10 * time.Second,
 			AllowSelfConns:    true,
 		}
@@ -503,7 +539,6 @@ func TestOutboundPeer(t *testing.T) {
 
 		p.QueueMessage(wire.NewMsgGetAddr(), nil)
 		p.QueueMessage(wire.NewMsgPing(1), nil)
-		p.QueueMessage(wire.NewMsgMemPool(), nil)
 		p.QueueMessage(wire.NewMsgGetData(), nil)
 		p.QueueMessage(wire.NewMsgGetHeaders(), nil)
 		p.QueueMessage(wire.NewMsgFeeFilter(20000), nil)
