@@ -4,6 +4,7 @@ Unit tests for MinerRpcServer.
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import tempfile
@@ -256,6 +257,25 @@ class TestMinerRpcServerHandlers:
 
         assert server.submission_service.submit_plain_proof.call_count == 2
 
+    @pytest.mark.parametrize("has_template", [True, False])
+    async def test_stale_queued_submission_is_counted(
+        self, server, sample_plain_proof, sample_mining_job, sample_block_template, has_template
+    ):
+        """A proof whose job went away while it was queued counts as dropped."""
+        if has_template:
+            server.work_cache.current_template = sample_block_template
+            sample_mining_job = dataclasses.replace(
+                sample_mining_job, incomplete_header_bytes=b"\x00" * 76
+            )
+        else:
+            server.work_cache.current_template = None
+        before = metrics.stale_proofs_dropped._value.get()
+
+        await server.handle_submit_plain_proof(sample_plain_proof, sample_mining_job)
+
+        assert metrics.stale_proofs_dropped._value.get() == before + 1
+        server.submission_service.submit_plain_proof.assert_not_called()
+
 
 class TestMinerRpcServerJsonRpc:
     """Test JSON-RPC request handling."""
@@ -344,10 +364,12 @@ class TestMinerRpcServerJsonRpc:
         stale["mining_job"] = MiningJob(
             incomplete_header_bytes=b"\x00" * 76, target=1, cert_version=CertificateVersion.ZK_MOE
         ).to_dict()
+        before = metrics.stale_proofs_dropped._value.get()
 
         response = await server._process_request(self._submit_request(stale, 4))
 
         assert response["error"]["message"] == "stale job"
+        assert metrics.stale_proofs_dropped._value.get() == before + 1
         assert not server._pending
 
     async def test_full_queue_of_stale_entries_is_evicted_for_a_fresh_proof(
@@ -359,10 +381,12 @@ class TestMinerRpcServerJsonRpc:
             incomplete_header_bytes=b"\x00" * 76, target=1, cert_version=CertificateVersion.ZK_MOE
         )
         enqueue(server, *[(None, old_job)] * server._max_pending)
+        before = metrics.stale_proofs_dropped._value.get()
 
         response = await server._process_request(self._submit_request(submit_plain_proof_params, 5))
 
         assert response["result"] == "submitted"
+        assert metrics.stale_proofs_dropped._value.get() == before + server._max_pending
         assert len(server._pending) == 1
 
     async def test_submit_plain_proof_rejected_when_queue_full(

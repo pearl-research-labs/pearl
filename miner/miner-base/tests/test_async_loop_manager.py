@@ -1,5 +1,6 @@
 """Behavioral tests for AsyncLoopManager polling, admission, backpressure, and drain."""
 
+import errno
 import math
 import shutil
 import socket as socket_module
@@ -569,6 +570,19 @@ class TestSubmissionBackpressureAndDrain:
         logger.error.assert_called_once_with("Block submission failed (RuntimeError).")
         logger.exception.assert_not_called()
 
+    def test_submission_failure_log_names_the_socket_error(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        manager._pending_submissions = 1
+        failed: Future[bool] = Future()
+        failed.set_exception(ConnectionRefusedError("refused"))
+
+        with patch("miner_base.async_loop_manager._LOGGER") as logger:
+            manager._submission_finished(failed)
+
+        logger.error.assert_called_once_with(
+            "Block submission failed (ConnectionRefusedError): refused."
+        )
+
     def test_abort_pending_submissions_unblocks_socket_and_refuses_new(
         self, tmp_path, miner_config, mock_mining_job
     ):
@@ -762,6 +776,111 @@ class TestSubmissionBackpressureAndDrain:
                 assert manager.started
             finally:
                 manager.stop()
+
+
+class TestOutageLogging:
+    @staticmethod
+    def _poll(manager: AsyncLoopManager, *results: object) -> list[str]:
+        """Poll once per result (a job or an error); return the manager's log calls."""
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.side_effect = results
+        with (
+            patch("miner_base.async_loop_manager._make_client", return_value=client),
+            patch("miner_base.async_loop_manager._LOGGER") as logger,
+        ):
+            for _ in results:
+                assert manager._poll_once(threading.Event())
+        return [name for name, _, _ in logger.method_calls]
+
+    @pytest.mark.parametrize(
+        "error", [FileNotFoundError("no socket"), ConnectionRefusedError("refused")]
+    )
+    def test_outage_logs_once_when_it_starts_and_once_when_it_ends(
+        self, miner_config, mock_mining_job, error
+    ):
+        manager = AsyncLoopManager(miner_config, None)
+        manager._publish_mining_job(mock_mining_job)
+        manager._last_poll_ok_at = -math.inf
+
+        calls = self._poll(manager, error, error, error, mock_mining_job, mock_mining_job)
+
+        # Outage warning, stale job retired, gateway back.
+        assert calls == ["warning", "warning", "info"]
+
+    def test_each_reason_in_an_outage_is_logged_once(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        refused = ConnectionRefusedError("refused")
+        no_descriptors = OSError(errno.EMFILE, "Too many open files")
+
+        calls = self._poll(manager, refused, no_descriptors, refused, no_descriptors)
+
+        assert calls == ["warning", "warning"]
+
+    @pytest.mark.parametrize("failed_retries", [0, 1])
+    def test_an_outage_at_startup_is_reported_once(
+        self, miner_config, mock_mining_job, failed_retries
+    ):
+        manager = AsyncLoopManager(miner_config, None, startup_fail_open=True)
+        refused = ConnectionRefusedError("refused")
+        with patch("miner_base.async_loop_manager._make_client", side_effect=refused):
+            manager._get_initial_job(threading.Event())
+
+        calls = self._poll(manager, *[refused] * failed_retries, mock_mining_job)
+
+        assert calls == ["info"]
+
+    @pytest.mark.parametrize("at_startup", [False, True])
+    def test_a_long_outage_is_reported_again(self, miner_config, at_startup):
+        manager = AsyncLoopManager(miner_config, None, startup_fail_open=True)
+        refused = ConnectionRefusedError("refused")
+        with patch("miner_base.async_loop_manager.time") as clock:
+            clock.monotonic.return_value = 1000.0
+            if at_startup:
+                with patch("miner_base.async_loop_manager._make_client", side_effect=refused):
+                    manager._get_initial_job(threading.Event())
+            else:
+                assert self._poll(manager, refused) == ["warning"]
+            calls = []
+            for now in (1299.0, 1300.0, 1301.0):
+                clock.monotonic.return_value = now
+                calls.append(self._poll(manager, refused))
+
+        assert calls == [[], ["warning"], []]
+
+    @patch("miner_base.async_loop_manager._make_client")
+    def test_a_restart_forgets_the_last_outage(
+        self, mock_make_client, miner_config, mock_mining_job, monkeypatch
+    ):
+        manager = AsyncLoopManager(miner_config, None)
+        refused = ConnectionRefusedError("refused")
+        assert self._poll(manager, refused) == ["warning"]
+        mock_make_client.return_value.get_mining_info.side_effect = [mock_mining_job, refused]
+        # No poll thread: a successful background poll would clear the outage by itself.
+        monkeypatch.setattr(manager, "_poll_loop", lambda stop_event: None)
+        manager.start()
+        try:
+            with patch("miner_base.async_loop_manager._LOGGER") as logger:
+                manager._poll_once(threading.Event())
+        finally:
+            manager.stop()
+        logger.warning.assert_called_once()
+
+    def test_other_errors_keep_their_traceback(self, miner_config, mock_mining_job):
+        manager = AsyncLoopManager(miner_config, None)
+        error = Exception("JSON-RPC error -32000: boom")
+
+        calls = self._poll(manager, error, error, mock_mining_job)
+
+        assert calls == ["exception", "exception", "info"]
+
+    def test_another_error_ends_the_outage(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        disconnected = ConnectionError("closed")
+        rpc_error = Exception("JSON-RPC error -32000: boom")
+
+        calls = self._poll(manager, disconnected, rpc_error, disconnected)
+
+        assert calls == ["warning", "exception", "warning"]
 
 
 class TestPinnedMiningJob:

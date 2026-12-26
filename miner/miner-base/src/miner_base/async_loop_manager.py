@@ -23,6 +23,7 @@ _RETRY_INTERVAL_SECONDS = 1.0
 _REPORT_INTERVAL_SECONDS = 1.0
 # A job is retired when a poll fails this long after the last successful one.
 _STALE_JOB_SECONDS = 3.0
+_OUTAGE_REMINDER_SECONDS = 300.0
 
 
 def _deadline_from_timeout(timeout: float | None) -> float | None:
@@ -75,6 +76,8 @@ class AsyncLoopManager:
         self._mining_job_changed_callbacks: list[Callable[[], None]] = []
         self._last_poll_ok_at = 0.0
         self._last_poll_failed = False
+        self._outage_reasons: set[str] = set()  # warned about in this outage
+        self._outage_warned_at = 0.0
 
         self._inner_hash_counter = 0
         # Part of _inner_hash_counter already reported to the gateway; the poll
@@ -150,13 +153,17 @@ class AsyncLoopManager:
                     connected.close()
                 return False, None
             return True, connected.get_mining_info()
-        except Exception:
+        except Exception as e:
             self._discard_client()
             with self._lifecycle_cond:
                 if self._stopping:
                     return False, None
             if not self._startup_fail_open:
                 raise
+            self._last_poll_failed = True
+            if isinstance(e, OSError):
+                self._outage_reasons.add(str(e))
+                self._outage_warned_at = time.monotonic()
             _LOGGER.opt(exception=True).warning(
                 "No mining job at startup; serving continues without mining."
             )
@@ -170,6 +177,8 @@ class AsyncLoopManager:
             self._inflight_clients.clear()
             self._aborting = False
             self._abort_event = threading.Event()
+        self._last_poll_failed = False
+        self._outage_reasons.clear()
 
         self._submission_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=self._conf.submission_inflight_limit,
@@ -485,8 +494,10 @@ class AsyncLoopManager:
         except concurrent.futures.CancelledError:
             _LOGGER.warning("Queued block submission was cancelled during shutdown.")
         except Exception as exc:
-            # Omit traceback so Loguru diagnose=True cannot dump proof/job locals.
-            _LOGGER.error(f"Block submission failed ({type(exc).__name__}).")
+            # Omit traceback so Loguru diagnose=True cannot dump proof/job locals. An
+            # OSError's text carries neither, and says why the connection failed.
+            reason = f": {exc}" if isinstance(exc, OSError) else ""
+            _LOGGER.error(f"Block submission failed ({type(exc).__name__}){reason}.")
         finally:
             self._release_pending_submission()
 
@@ -554,13 +565,30 @@ class AsyncLoopManager:
             if client is None:
                 return False
             new_job = client.get_mining_info()
-        except Exception:
+        except Exception as e:
             if client is not None:
                 self._discard_client(client)
             if stop_event.is_set():
                 return False
             self._last_poll_failed = True
-            _LOGGER.exception("Failed to get mining info")
+            # An OSError means the gateway is unreachable: warn once per distinct reason
+            # in an outage and then as a periodic reminder, not once per retry. Other
+            # errors are unexpected, keep their traceback, and end the outage so a later
+            # connect failure warns again.
+            if not isinstance(e, OSError):
+                self._outage_reasons.clear()
+                _LOGGER.exception("Failed to get mining info")
+            elif (
+                str(e) not in self._outage_reasons
+                or time.monotonic() - self._outage_warned_at >= _OUTAGE_REMINDER_SECONDS
+            ):
+                self._outage_reasons.add(str(e))
+                self._outage_warned_at = time.monotonic()
+                silent_for = self._outage_warned_at - self._last_poll_ok_at
+                _LOGGER.warning(
+                    f"Cannot reach the gateway (no successful poll for {silent_for:.0f}s), "
+                    f"retrying: {e}"
+                )
             if (
                 self.get_mining_job() is not None
                 and time.monotonic() - self._last_poll_ok_at >= _STALE_JOB_SECONDS
@@ -570,7 +598,10 @@ class AsyncLoopManager:
                 )
                 self._publish_mining_job(None)
         else:
+            if self._last_poll_failed:
+                _LOGGER.info("Polling the gateway works again.")
             self._last_poll_failed = False
+            self._outage_reasons.clear()
             self._last_poll_ok_at = time.monotonic()
             self._publish_mining_job(new_job)
         return True

@@ -107,7 +107,7 @@ class JSONRPCClient:
             if sock is not None:
                 with suppress(OSError):
                     sock.close()
-            _LOGGER.warning(f"Failed to connect: {e}")
+            _LOGGER.debug(f"Failed to connect: {e}")
             raise
         return sock
 

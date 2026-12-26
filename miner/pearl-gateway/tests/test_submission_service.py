@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pearl_mining
 import pytest
+from pearl_gateway import metrics
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion, ZKCertificate
 from pearl_gateway.submission_service import PoolSubmissionService, SubmissionService
 
@@ -324,6 +325,8 @@ class TestPoolSubmission:
         sample_block_template.job_id = "job-1"
         service = self._service(pool_client, fake_proof_pool, MagicMock(job_id="job-2"))
 
+        before = metrics.stale_proofs_dropped._value.get()
+
         with patch(
             "pearl_gateway.submission_service.build_block",
             return_value=sample_pearl_block,
@@ -331,6 +334,7 @@ class TestPoolSubmission:
             result = await service.submit_plain_proof(sample_plain_proof, sample_block_template)
 
         assert result["status"].startswith("skipped")
+        assert metrics.stale_proofs_dropped._value.get() == before + 1
 
     async def test_pool_submission_skipped_when_template_replaced_under_same_job_id(
         self,
@@ -344,6 +348,8 @@ class TestPoolSubmission:
         sample_block_template.job_id = "job-1"
         service = self._service(pool_client, fake_proof_pool, MagicMock(job_id="job-1"))
 
+        before = metrics.stale_proofs_dropped._value.get()
+
         with patch(
             "pearl_gateway.submission_service.build_block",
             return_value=sample_pearl_block,
@@ -351,6 +357,7 @@ class TestPoolSubmission:
             result = await service.submit_plain_proof(sample_plain_proof, sample_block_template)
 
         assert result["status"].startswith("skipped")
+        assert metrics.stale_proofs_dropped._value.get() == before + 1
         pool_client.submit_zk_cert.assert_not_called()
 
     async def test_pool_rejection_is_counted(

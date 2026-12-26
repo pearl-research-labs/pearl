@@ -16,6 +16,10 @@ blocks_rejected = Counter(
     "pearl_gateway_blocks_rejected_total",
     "Blocks rejected by the node (pool share attempts without confirmed acceptance)",
 )
+stale_proofs_dropped = Counter(
+    "pearl_gateway_stale_proofs_dropped_total",
+    "Proofs dropped because their job was no longer current",
+)
 getblocktemplate_errors = Counter(
     "pearl_gateway_getblocktemplate_errors_total",
     "Errors calling getblocktemplate on the node",
