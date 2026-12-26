@@ -39,7 +39,6 @@ type TxDetails struct {
 	Block   BlockMeta
 	Credits []CreditRecord
 	Debits  []DebitRecord
-	Label   string
 }
 
 // minedTxDetails fetches the TxDetails for the mined transaction with hash
@@ -93,12 +92,6 @@ func (s *Store) minedTxDetails(ns walletdb.ReadBucket, txHash *chainhash.Hash, r
 	}
 	if debIter.err != nil {
 		return nil, debIter.err
-	}
-
-	// Finally, we add the transaction label to details.
-	details.Label, err = s.TxLabel(ns, *txHash)
-	if err != nil {
-		return nil, err
 	}
 
 	return &details, nil
@@ -169,36 +162,7 @@ func (s *Store) unminedTxDetails(ns walletdb.ReadBucket, txHash *chainhash.Hash,
 		})
 	}
 
-	// Finally, we add the transaction label to details.
-	details.Label, err = s.TxLabel(ns, *txHash)
-	if err != nil {
-		return nil, err
-	}
-
 	return &details, nil
-}
-
-// TxLabel looks up a transaction label for the txHash provided. If the store
-// has no labels in it, or the specific txHash does not have a label, an empty
-// string and no error are returned.
-func (s *Store) TxLabel(ns walletdb.ReadBucket, txHash chainhash.Hash) (string, error) {
-	label, err := FetchTxLabel(ns, txHash)
-	switch err {
-	// If there are no saved labels yet (the bucket has not been created) or
-	// there is not a label for this particular tx, we ignore the error.
-	case ErrNoLabelBucket:
-		fallthrough
-	case ErrTxLabelNotFound:
-		return "", nil
-
-	// If we found the label, we return it.
-	case nil:
-		return label, nil
-	}
-
-	// Otherwise, another error occurred while looking uo the label, so we
-	// return it.
-	return "", err
 }
 
 // TxDetails looks up all recorded details regarding a transaction with some
@@ -379,74 +343,6 @@ func (s *Store) RangeTransactions(ns walletdb.ReadBucket, begin, end int32, f fu
 		_, err = s.rangeUnminedTransactions(ns, f)
 	}
 	return err
-}
-
-// PreviousPkScripts returns a slice of previous output scripts for each credit
-// output this transaction record debits from.
-func (s *Store) PreviousPkScripts(ns walletdb.ReadBucket, rec *TxRecord, block *Block) ([][]byte, error) {
-	var pkScripts [][]byte
-
-	if block == nil {
-		for _, input := range rec.MsgTx.TxIn {
-			prevOut := &input.PreviousOutPoint
-
-			// Input may spend a previous unmined output, a
-			// mined output (which would still be marked
-			// unspent), or neither.
-
-			v := existsRawUnmined(ns, prevOut.Hash[:])
-			if v != nil {
-				// Ensure a credit exists for this
-				// unmined transaction before including
-				// the output script.
-				k := canonicalOutPoint(&prevOut.Hash, prevOut.Index)
-				if existsRawUnminedCredit(ns, k) == nil {
-					continue
-				}
-
-				pkScript, err := fetchRawTxRecordPkScript(
-					prevOut.Hash[:], v, prevOut.Index)
-				if err != nil {
-					return nil, err
-				}
-				pkScripts = append(pkScripts, pkScript)
-				continue
-			}
-
-			_, credKey := existsUnspent(ns, prevOut)
-			if credKey != nil {
-				k := extractRawCreditTxRecordKey(credKey)
-				v = existsRawTxRecord(ns, k)
-				pkScript, err := fetchRawTxRecordPkScript(k, v,
-					prevOut.Index)
-				if err != nil {
-					return nil, err
-				}
-				pkScripts = append(pkScripts, pkScript)
-				continue
-			}
-		}
-		return pkScripts, nil
-	}
-
-	recKey := keyTxRecord(&rec.Hash, block)
-	it := makeReadDebitIterator(ns, recKey)
-	for it.next() {
-		credKey := extractRawDebitCreditKey(it.cv)
-		index := extractRawCreditIndex(credKey)
-		k := extractRawCreditTxRecordKey(credKey)
-		v := existsRawTxRecord(ns, k)
-		pkScript, err := fetchRawTxRecordPkScript(k, v, index)
-		if err != nil {
-			return nil, err
-		}
-		pkScripts = append(pkScripts, pkScript)
-	}
-	if it.err != nil {
-		return nil, it.err
-	}
-
-	return pkScripts, nil
 }
 
 // Blocks returns every block the store has recorded transactions for, ordered

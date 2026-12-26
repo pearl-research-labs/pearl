@@ -28,7 +28,9 @@ for its exact location — point them at the built `oyster`, or pass
 - **Send** — guided flow with address/amount validation, a review step, and automatic unlock prompting; the fee rate
   defaults to the network's minimum relay fee (0.00001 PRL/kB). Under SPV, an offline send is rejected before signing.
   Once a payment is stored, the daemon returns its txid and keeps it pending even if peers reject it or do not request
-  it.
+  it. Keys imported with earlier oyster releases are not supported: the wallet ignores them and does not count or spend
+  coins on them. The keys stay in `wallet.db`, and the private key reveal under **Security** still exports them. Moving
+  coins held on such a key needs a tool that can sign with the exported key.
 - **Receive** — fresh or current addresses, rendered with a scannable QR code.
 - **Transactions** — paged history browser, newest first, with page filtering
   and a full detail view. Pages are sized to the terminal, so the **Older** and
@@ -36,12 +38,12 @@ for its exact location — point them at the built `oyster`, or pass
   A transaction with more entries than a page has rows lists what fits and ends
   with a row that opens its detail view. A pending send's detail view offers
   **Rebroadcast** and **Remove** (see below).
-- **Accounts** — list, create, rename, and inspect addresses.
+- **Accounts** — list accounts and inspect their addresses.
 - **Coins** — UTXO listing plus lock/unlock coin control. A wallet with more
   than 500 outputs is searched first (address, txid, amount, or `locked`) and
   lists what matches, since the list redraws every row on each key press.
-- **Security** — lock/unlock, passphrase change, WIF import/export (guarded),
-  message signing and verification.
+- **Security** — lock/unlock, passphrase change, private key reveal in WIF
+  (guarded), message signing and verification.
 - **Node & sync** — oyster and pearld state at a glance, including the SPV
   peer count (a send needs at least one peer).
 - **Troubleshoot**

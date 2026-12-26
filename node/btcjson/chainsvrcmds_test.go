@@ -267,6 +267,19 @@ func TestChainSvrCmds(t *testing.T) {
 			},
 		},
 		{
+			name: "estimatefee",
+			newCmd: func() (interface{}, error) {
+				return btcjson.NewCmd("estimatefee", 6)
+			},
+			staticCmd: func() interface{} {
+				return btcjson.NewEstimateFeeCmd(6)
+			},
+			marshalled: `{"jsonrpc":"1.0","method":"estimatefee","params":[6],"id":1}`,
+			unmarshalled: &btcjson.EstimateFeeCmd{
+				NumBlocks: 6,
+			},
+		},
+		{
 			name: "getaddednodeinfo",
 			newCmd: func() (interface{}, error) {
 				return btcjson.NewCmd("getaddednodeinfo", true)

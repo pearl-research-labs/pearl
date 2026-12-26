@@ -4,16 +4,9 @@
 
 package jsonrpc
 
-import (
-	"github.com/btcsuite/btclog"
-	"github.com/pearl-research-labs/pearl/wallet/build"
-)
+import "github.com/btcsuite/btclog"
 
 var log = btclog.Disabled
-
-func init() {
-	UseLogger(build.NewSubLogger("RPCS", nil))
-}
 
 // UseLogger sets the package-wide logger.  Any calls to this function must be
 // made before a server is created and used (it is not concurrent safe).

@@ -22,7 +22,6 @@ func TestErrorCodeStringer(t *testing.T) {
 		{waddrmgr.ErrUpgrade, "ErrUpgrade"},
 		{waddrmgr.ErrKeyChain, "ErrKeyChain"},
 		{waddrmgr.ErrCrypto, "ErrCrypto"},
-		{waddrmgr.ErrInvalidKeyType, "ErrInvalidKeyType"},
 		{waddrmgr.ErrNoExist, "ErrNoExist"},
 		{waddrmgr.ErrAlreadyExists, "ErrAlreadyExists"},
 		{waddrmgr.ErrCoinTypeTooHigh, "ErrCoinTypeTooHigh"},
@@ -32,13 +31,12 @@ func TestErrorCodeStringer(t *testing.T) {
 		{waddrmgr.ErrInvalidAccount, "ErrInvalidAccount"},
 		{waddrmgr.ErrAddressNotFound, "ErrAddressNotFound"},
 		{waddrmgr.ErrAccountNotFound, "ErrAccountNotFound"},
-		{waddrmgr.ErrDuplicateAddress, "ErrDuplicateAddress"},
 		{waddrmgr.ErrDuplicateAccount, "ErrDuplicateAccount"},
 		{waddrmgr.ErrTooManyAddresses, "ErrTooManyAddresses"},
 		{waddrmgr.ErrWrongPassphrase, "ErrWrongPassphrase"},
-		{waddrmgr.ErrWrongNet, "ErrWrongNet"},
-		{waddrmgr.ErrCallBackBreak, "ErrCallBackBreak"},
 		{waddrmgr.ErrEmptyPassphrase, "ErrEmptyPassphrase"},
+		{waddrmgr.ErrUnsupportedAccountType, "ErrUnsupportedAccountType"},
+		{waddrmgr.ErrUnsupportedAddressType, "ErrUnsupportedAddressType"},
 		{0xffff, "Unknown ErrorCode (65535)"},
 	}
 	t.Logf("Running %d tests", len(tests))

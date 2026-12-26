@@ -14,8 +14,6 @@ import (
 
 	"github.com/pearl-research-labs/pearl/node/btcutil/hdkeychain"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
-	"github.com/pearl-research-labs/pearl/wallet/internal/prompt"
-	"github.com/pearl-research-labs/pearl/wallet/waddrmgr"
 	"github.com/pearl-research-labs/pearl/wallet/walletdb"
 )
 
@@ -81,9 +79,6 @@ type Loader struct {
 	timeout        time.Duration
 	recoveryWindow uint32
 	wallet         *Wallet
-	localDB        bool
-	walletExists   func() (bool, error)
-	walletCreated  func(db walletdb.ReadWriteTx) error
 	db             walletdb.DB
 	mu             sync.Mutex
 }
@@ -107,39 +102,7 @@ func NewLoader(chainParams *chaincfg.Params, dbDirPath string,
 		noFreelistSync: noFreelistSync,
 		timeout:        timeout,
 		recoveryWindow: recoveryWindow,
-		localDB:        true,
 	}
-}
-
-// NewLoaderWithDB constructs a Loader with an externally provided DB. This way
-// users are free to use their own walletdb implementation (eg. leveldb, etcd)
-// to store the wallet. Given that the external DB may be shared an additional
-// function is also passed which will override Loader.WalletExists().
-func NewLoaderWithDB(chainParams *chaincfg.Params, recoveryWindow uint32,
-	db walletdb.DB, walletExists func() (bool, error),
-	opts ...LoaderOption) (*Loader, error) {
-
-	if db == nil {
-		return nil, fmt.Errorf("no DB provided")
-	}
-
-	if walletExists == nil {
-		return nil, fmt.Errorf("unable to check if wallet exists")
-	}
-
-	cfg := defaultLoaderConfig()
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
-	return &Loader{
-		cfg:            cfg,
-		chainParams:    chainParams,
-		recoveryWindow: recoveryWindow,
-		localDB:        false,
-		walletExists:   walletExists,
-		db:             db,
-	}, nil
 }
 
 // onLoaded executes each added callback and prevents loader from loading any
@@ -166,15 +129,6 @@ func (l *Loader) RunAfterLoad(fn func(*Wallet)) {
 		l.callbacks = append(l.callbacks, fn)
 		l.mu.Unlock()
 	}
-}
-
-// OnWalletCreated adds a function that will be executed the wallet structure
-// is initialized in the wallet database. This is useful if users want to add
-// extra fields in the same transaction (eg. to flag wallet existence).
-func (l *Loader) OnWalletCreated(fn func(walletdb.ReadWriteTx) error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.walletCreated = fn
 }
 
 // CreateNewWallet creates a new wallet using the provided public and private
@@ -205,38 +159,6 @@ func (l *Loader) CreateNewWallet(pubPassphrase, privPassphrase, seed []byte,
 		}
 	}
 
-	return l.createNewWallet(
-		pubPassphrase, privPassphrase, rootKey, bday, false,
-	)
-}
-
-// CreateNewWalletExtendedKey creates a new wallet from an extended master root
-// key using the provided public and private passphrases.  The root key is
-// optional.  If non-nil, addresses are derived from this root key.  If nil, a
-// secure random seed is generated and the root key is derived from that.
-func (l *Loader) CreateNewWalletExtendedKey(pubPassphrase, privPassphrase []byte,
-	rootKey *hdkeychain.ExtendedKey, bday time.Time) (*Wallet, error) {
-
-	return l.createNewWallet(
-		pubPassphrase, privPassphrase, rootKey, bday, false,
-	)
-}
-
-// CreateNewWatchingOnlyWallet creates a new wallet using the provided
-// public passphrase.  No seed or private passphrase may be provided
-// since the wallet is watching-only.
-func (l *Loader) CreateNewWatchingOnlyWallet(pubPassphrase []byte,
-	bday time.Time) (*Wallet, error) {
-
-	return l.createNewWallet(
-		pubPassphrase, nil, nil, bday, true,
-	)
-}
-
-func (l *Loader) createNewWallet(pubPassphrase, privPassphrase []byte,
-	rootKey *hdkeychain.ExtendedKey, bday time.Time,
-	isWatchingOnly bool) (*Wallet, error) {
-
 	defer l.mu.Unlock()
 	l.mu.Lock()
 
@@ -252,44 +174,31 @@ func (l *Loader) createNewWallet(pubPassphrase, privPassphrase []byte,
 		return nil, ErrExists
 	}
 
-	if l.localDB {
-		dbPath := filepath.Join(l.dbDirPath, WalletDBName)
+	dbPath := filepath.Join(l.dbDirPath, WalletDBName)
 
-		// Create the wallet database backed by bolt db.
-		err = os.MkdirAll(l.dbDirPath, 0700)
-		if err != nil {
-			return nil, err
-		}
-		l.db, err = walletdb.Create(
-			"bdb", dbPath, l.noFreelistSync, l.timeout, false,
-		)
-		if err != nil {
-			return nil, err
-		}
+	// Create the wallet database backed by bolt db.
+	err = os.MkdirAll(l.dbDirPath, 0700)
+	if err != nil {
+		return nil, err
+	}
+	l.db, err = walletdb.Create(
+		"bdb", dbPath, l.noFreelistSync, l.timeout, false,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// Initialize the newly created database for the wallet before opening.
-	if isWatchingOnly {
-		err := CreateWatchingOnlyWithCallback(
-			l.db, pubPassphrase, l.chainParams, bday,
-			l.walletCreated,
-		)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		err := CreateWithCallback(
-			l.db, pubPassphrase, privPassphrase, rootKey,
-			l.chainParams, bday, l.walletCreated,
-		)
-		if err != nil {
-			return nil, err
-		}
+	err = Create(
+		l.db, pubPassphrase, privPassphrase, rootKey, l.chainParams, bday,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// Open the newly-created wallet.
 	w, err := OpenWithRetry(
-		l.db, pubPassphrase, nil, l.chainParams, l.recoveryWindow,
+		l.db, pubPassphrase, l.chainParams, l.recoveryWindow,
 		l.cfg.walletSyncRetryInterval,
 	)
 	if err != nil {
@@ -301,19 +210,9 @@ func (l *Loader) createNewWallet(pubPassphrase, privPassphrase []byte,
 	return w, nil
 }
 
-var errNoConsole = errors.New("db upgrade requires console access for additional input")
-
-func noConsole() ([]byte, error) {
-	return nil, errNoConsole
-}
-
 // OpenExistingWallet opens the wallet from the loader's wallet database path
-// and the public passphrase.  If the loader is being called by a context where
-// standard input prompts may be used during wallet upgrades, setting
-// canConsolePrompt will enables these prompts.
-func (l *Loader) OpenExistingWallet(pubPassphrase []byte,
-	canConsolePrompt bool) (*Wallet, error) {
-
+// and the public passphrase.
+func (l *Loader) OpenExistingWallet(pubPassphrase []byte) (*Wallet, error) {
 	defer l.mu.Unlock()
 	l.mu.Lock()
 
@@ -321,49 +220,33 @@ func (l *Loader) OpenExistingWallet(pubPassphrase []byte,
 		return nil, ErrLoaded
 	}
 
-	if l.localDB {
-		var err error
-		// Ensure that the network directory exists.
-		if err = checkCreateDir(l.dbDirPath); err != nil {
-			return nil, err
-		}
-
-		// Open the database using the boltdb backend.
-		dbPath := filepath.Join(l.dbDirPath, WalletDBName)
-		l.db, err = walletdb.Open(
-			"bdb", dbPath, l.noFreelistSync, l.timeout, false,
-		)
-		if err != nil {
-			log.Errorf("Failed to open database: %v", err)
-			return nil, err
-		}
+	// Ensure that the network directory exists.
+	err := checkCreateDir(l.dbDirPath)
+	if err != nil {
+		return nil, err
 	}
 
-	var cbs *waddrmgr.OpenCallbacks
-	if canConsolePrompt {
-		cbs = &waddrmgr.OpenCallbacks{
-			ObtainSeed:        prompt.ProvideSeed,
-			ObtainPrivatePass: prompt.ProvidePrivPassphrase,
-		}
-	} else {
-		cbs = &waddrmgr.OpenCallbacks{
-			ObtainSeed:        noConsole,
-			ObtainPrivatePass: noConsole,
-		}
+	// Open the database using the boltdb backend.
+	dbPath := filepath.Join(l.dbDirPath, WalletDBName)
+	l.db, err = walletdb.Open(
+		"bdb", dbPath, l.noFreelistSync, l.timeout, false,
+	)
+	if err != nil {
+		log.Errorf("Failed to open database: %v", err)
+		return nil, err
 	}
+
 	w, err := OpenWithRetry(
-		l.db, pubPassphrase, cbs, l.chainParams, l.recoveryWindow,
+		l.db, pubPassphrase, l.chainParams, l.recoveryWindow,
 		l.cfg.walletSyncRetryInterval,
 	)
 	if err != nil {
 		// If opening the wallet fails (e.g. because of wrong
 		// passphrase), we must close the backing database to
 		// allow future calls to walletdb.Open().
-		if l.localDB {
-			e := l.db.Close()
-			if e != nil {
-				log.Warnf("Error closing database: %v", e)
-			}
+		e := l.db.Close()
+		if e != nil {
+			log.Warnf("Error closing database: %v", e)
 		}
 
 		return nil, err
@@ -377,12 +260,8 @@ func (l *Loader) OpenExistingWallet(pubPassphrase []byte,
 // WalletExists returns whether a file exists at the loader's database path.
 // This may return an error for unexpected I/O failures.
 func (l *Loader) WalletExists() (bool, error) {
-	if l.localDB {
-		dbPath := filepath.Join(l.dbDirPath, WalletDBName)
-		return fileExists(dbPath)
-	}
-
-	return l.walletExists()
+	dbPath := filepath.Join(l.dbDirPath, WalletDBName)
+	return fileExists(dbPath)
 }
 
 // LoadedWallet returns the loaded wallet, if any, and a bool for whether the
@@ -409,11 +288,9 @@ func (l *Loader) UnloadWallet() error {
 
 	l.wallet.Stop()
 	l.wallet.WaitForShutdown()
-	if l.localDB {
-		err := l.db.Close()
-		if err != nil {
-			return err
-		}
+	err := l.db.Close()
+	if err != nil {
+		return err
 	}
 
 	l.wallet = nil

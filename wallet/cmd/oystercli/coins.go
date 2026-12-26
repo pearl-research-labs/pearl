@@ -33,9 +33,8 @@ const coinListLimit = 500
 // outpoints, so recording this while a coin is still visible is the only way
 // to keep describing it once the user locks it.
 type coinMeta struct {
-	amount    float64
-	address   string
-	spendable bool
+	amount  float64
+	address string
 }
 
 // coinMetaCache lives for the lifetime of the process: locks are held by the
@@ -271,9 +270,8 @@ func loadCoins(c *client) ([]coinRow, error) {
 		}
 		op := wire.OutPoint{Hash: *hash, Index: u.Vout}
 		meta := coinMeta{
-			amount:    u.Amount,
-			address:   u.Address,
-			spendable: u.Spendable,
+			amount:  u.Amount,
+			address: u.Address,
 		}
 		coinMetaCache[op] = meta
 		rows = append(rows, coinRow{
@@ -400,14 +398,9 @@ func coinRowLabel(row coinRow) string {
 		state = th.warn.Render("locked")
 	}
 
-	amount, spend := "-", "-"
-	spendStyle := th.subtle
+	amount := "-"
 	if row.known {
 		amount = fmtPRLFloat(row.meta.amount)
-		spend = "watchonly"
-		if row.meta.spendable {
-			spend, spendStyle = "spendable", th.good
-		}
 	}
 
 	confs := "-"
@@ -415,11 +408,10 @@ func coinRowLabel(row coinRow) string {
 		confs = fmtConfs(row.confs)
 	}
 
-	return fmt.Sprintf("%s  %s  %s  %s  %s  %s",
+	return fmt.Sprintf("%s  %s  %s  %s  %s",
 		state,
 		th.value.Render(fmt.Sprintf("%16s", amount)),
 		th.subtle.Render(fmt.Sprintf("%-12s", confs)),
-		spendStyle.Render(fmt.Sprintf("%-9s", spend)),
 		th.accent.Render(fmt.Sprintf("%-24s", shortID(row.meta.address, 24))),
 		th.subtle.Render(fmt.Sprintf("%s:%d", shortID(row.op.Hash.String(), 16), row.op.Index)),
 	)

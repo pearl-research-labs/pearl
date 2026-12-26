@@ -24,7 +24,7 @@ var oysterHomeDir = btcutil.AppDataDir("oyster", false)
 // config holds the command line options for oystercli.
 //
 // Connection settings intentionally mirror the other RPC clients in this
-// repository (prlctl, sweepaccount): flags always win, and anything left
+// repository (prlctl): flags always win, and anything left
 // unset is discovered from the local oyster.conf so that a default
 // installation works with zero configuration.
 type config struct {

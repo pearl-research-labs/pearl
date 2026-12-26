@@ -24,6 +24,11 @@ func TestUsableMethods(t *testing.T) {
 	assert.Contains(t, set, "getbalance")
 	assert.Contains(t, set, "listunspent")
 	assert.Contains(t, set, "getblockcount")
+	assert.Contains(t, set, "estimatefee")
+
+	for _, retired := range []string{"importprivkey", "keypoolrefill", "settxfee", "signrawtransaction"} {
+		assert.NotContains(t, set, retired)
+	}
 
 	// Websocket-only and notification methods must be filtered out.
 	for m := range set {

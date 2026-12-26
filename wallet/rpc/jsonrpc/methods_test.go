@@ -7,9 +7,11 @@ import (
 	"testing"
 
 	"github.com/pearl-research-labs/pearl/node/btcec"
+	"github.com/pearl-research-labs/pearl/node/btcec/schnorr"
 	"github.com/pearl-research-labs/pearl/node/btcjson"
 	"github.com/pearl-research-labs/pearl/node/btcutil"
 	"github.com/pearl-research-labs/pearl/node/chaincfg"
+	"github.com/pearl-research-labs/pearl/node/txscript"
 	"github.com/pearl-research-labs/pearl/wallet/chain"
 	"github.com/pearl-research-labs/pearl/wallet/wallet"
 	"github.com/stretchr/testify/assert"
@@ -113,4 +115,74 @@ func TestMakeOutputsNetworkCheck(t *testing.T) {
 			require.Equal(t, btcjson.ErrRPCInvalidAddressOrKey, rpcErr.Code)
 		})
 	}
+}
+
+// TestLazyApplyHandlerUnhandledMethod pins what happens to a method without a handler: a wallet method is answered
+// with Method not found whatever the chain backend, and any other method is left to the chain RPC passthrough.
+func TestLazyApplyHandlerUnhandledMethod(t *testing.T) {
+	chainInactive := &btcjson.RPCError{Code: -1, Message: "Chain RPC is inactive"}
+
+	backends := []struct {
+		name        string
+		chainClient chain.Interface
+		forwards    bool
+	}{
+		{name: "no chain client", chainClient: nil},
+		{name: "spv", chainClient: &chain.NeutrinoClient{}},
+		// A zero RPCClient panics when a request is forwarded to it.
+		{name: "chain rpc", chainClient: &chain.RPCClient{}, forwards: true},
+	}
+
+	tests := []struct {
+		name       string
+		method     string
+		walletOnly bool
+	}{
+		{name: "wallet method", method: "importprivkey", walletOnly: true},
+		{name: "wallet websocket method", method: "exportwatchingwallet", walletOnly: true},
+		{name: "backupwallet", method: "backupwallet", walletOnly: true},
+		{name: "dumpwallet", method: "dumpwallet", walletOnly: true},
+		{name: "encryptwallet", method: "encryptwallet", walletOnly: true},
+		{name: "getwalletinfo", method: "getwalletinfo", walletOnly: true},
+		{name: "importwallet", method: "importwallet", walletOnly: true},
+		{name: "createnewaccount", method: "createnewaccount", walletOnly: true},
+		{name: "renameaccount", method: "renameaccount", walletOnly: true},
+		{name: "getrawchangeaddress", method: "getrawchangeaddress", walletOnly: true},
+		{name: "keypoolrefill", method: "keypoolrefill", walletOnly: true},
+		{name: "listaddressgroupings", method: "listaddressgroupings", walletOnly: true},
+		{name: "move", method: "move", walletOnly: true},
+		{name: "setaccount", method: "setaccount", walletOnly: true},
+		{name: "settxfee", method: "settxfee", walletOnly: true},
+		{name: "signrawtransaction", method: "signrawtransaction", walletOnly: true},
+		{name: "chain method", method: "getblockhash"},
+		{name: "fee estimate method", method: "estimatefee"},
+		{name: "unregistered method", method: "nosuchmethod"},
+	}
+
+	for _, tt := range tests {
+		for _, backend := range backends {
+			if backend.forwards && !tt.walletOnly {
+				continue
+			}
+
+			t.Run(tt.name+"/"+backend.name, func(t *testing.T) {
+				require.NotContains(t, rpcHandlers, tt.method)
+
+				wantErr := chainInactive
+				if tt.walletOnly {
+					wantErr = btcjson.ErrRPCMethodNotFound
+				}
+
+				request := &btcjson.Request{Jsonrpc: btcjson.RpcVersion1, Method: tt.method, ID: 1}
+				resp, rpcErr := lazyApplyHandler(request, nil, backend.chainClient)()
+				require.Nil(t, resp)
+				require.Equal(t, wantErr, rpcErr)
+			})
+		}
+	}
+}
+
+func createTaprootAddress(pubKey *btcec.PublicKey, params *chaincfg.Params) (*btcutil.AddressTaproot, error) {
+	tapKey := txscript.ComputeTaprootKeyNoScript(pubKey)
+	return btcutil.NewAddressTaproot(schnorr.SerializePubKey(tapKey), params)
 }

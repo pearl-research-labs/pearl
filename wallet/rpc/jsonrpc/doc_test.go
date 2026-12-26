@@ -18,13 +18,7 @@ func TestJSONRPCReferenceListsMethods(t *testing.T) {
 	require.NoError(t, err)
 	text := string(doc)
 
-	methods := serverMethods()
-	for method, handlerData := range rpcHandlers {
-		if handlerData.noHelp {
-			methods[method] = struct{}{}
-		}
-	}
-	for method := range methods {
+	for method := range rpcHandlers {
 		assert.Contains(t, text, "`"+method+"`")
 	}
 }

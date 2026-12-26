@@ -204,20 +204,6 @@ func (c *client) accountNames() ([]string, error) {
 	return sortedKeys(accounts), nil
 }
 
-func (c *client) createAccount(name string) error {
-	_, err := traced(c, "createnewaccount", func() (struct{}, error) {
-		return struct{}{}, c.rpc.CreateNewAccount(name)
-	})
-	return err
-}
-
-func (c *client) renameAccount(oldName, newName string) error {
-	_, err := traced(c, "renameaccount", func() (struct{}, error) {
-		return struct{}{}, c.rpc.RenameAccount(oldName, newName)
-	})
-	return err
-}
-
 func (c *client) addressesByAccount(account string) ([]btcutil.Address, error) {
 	return traced(c, "getaddressesbyaccount", func() ([]btcutil.Address, error) {
 		return c.rpc.GetAddressesByAccount(account)
@@ -341,17 +327,6 @@ func (c *client) lock() error {
 func (c *client) changePassphrase(old, new string) error {
 	_, err := traced(c, "walletpassphrasechange", func() (struct{}, error) {
 		return struct{}{}, c.rpc.WalletPassphraseChange(old, new)
-	})
-	return err
-}
-
-func (c *client) importPrivKey(wif string, rescan bool) error {
-	decoded, err := btcutil.DecodeWIF(wif)
-	if err != nil {
-		return fmt.Errorf("invalid WIF key: %w", err)
-	}
-	_, err = traced(c, "importprivkey", func() (struct{}, error) {
-		return struct{}{}, c.rpc.ImportPrivKeyRescan(decoded, "imported", rescan)
 	})
 	return err
 }

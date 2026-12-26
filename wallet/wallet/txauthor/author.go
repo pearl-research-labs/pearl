@@ -125,10 +125,8 @@ func NewUnsignedTransaction(outputs []*wire.TxOut, feeRatePerKb btcutil.Amount,
 		}
 
 		for _, pkScript := range scripts {
-			if !txscript.IsPayToTaproot(pkScript) &&
-				!txscript.IsPayToMerkleRoot(pkScript) {
-				return nil, errors.New(
-					"script is not a supported address type (p2tr or p2mr)")
+			if !txscript.IsPayToTaproot(pkScript) {
+				return nil, errors.New("script is not a supported address type (p2tr)")
 			}
 		}
 
@@ -189,28 +187,27 @@ func (tx *AuthoredTx) RandomizeChangePosition() {
 	tx.ChangeIndex = RandomizeOutputPosition(tx.Tx.TxOut, tx.ChangeIndex)
 }
 
-// SecretsSource provides private keys and redeem scripts necessary for
-// constructing transaction input signatures.  Secrets are looked up by the
-// corresponding Address for the previous output script.  Addresses for lookup
-// are created using the source's blockchain parameters and means a single
-// SecretsSource can only manage secrets for a single chain.
+// SecretsSource provides the private keys necessary for constructing
+// transaction input signatures.  Keys are looked up by the corresponding
+// Address for the previous output script.  Addresses for lookup are created
+// using the source's blockchain parameters and means a single SecretsSource
+// can only manage secrets for a single chain.
 //
-// TODO: Rewrite this interface to look up private keys and redeem scripts for
-// pubkeys, pubkey hashes, script hashes, etc. as separate interface methods.
-// This would remove the ChainParams requirement of the interface and could
-// avoid unnecessary conversions from previous output scripts to Addresses.
-// This can not be done without modifications to the txscript package.
+// TODO: Rewrite this interface to look up private keys for pubkeys rather than
+// Addresses.  This would remove the ChainParams requirement of the interface
+// and could avoid unnecessary conversions from previous output scripts to
+// Addresses.  This can not be done without modifications to the txscript
+// package.
 type SecretsSource interface {
 	txscript.KeyDB
-	txscript.ScriptDB
 	ChainParams() *chaincfg.Params
 }
 
 // AddAllInputScripts modifies transaction a transaction by adding inputs
 // scripts for each input.  Previous output scripts being redeemed by each input
 // are passed in prevPkScripts and the slice length must match the number of
-// inputs.  Private keys and redeem scripts are looked up using a SecretsSource
-// based on the previous output script.
+// inputs.  Every previous output script must be P2TR.  Private keys are looked
+// up using a SecretsSource based on the previous output script.
 func AddAllInputScripts(tx *wire.MsgTx, prevPkScripts [][]byte,
 	inputValues []btcutil.Amount, secrets SecretsSource) error {
 
@@ -230,28 +227,16 @@ func AddAllInputScripts(tx *wire.MsgTx, prevPkScripts [][]byte,
 
 	for i := range inputs {
 		pkScript := prevPkScripts[i]
-
-		switch {
-		case txscript.IsPayToTaproot(pkScript):
-			err := spendTaprootKey(
-				inputs[i], pkScript, int64(inputValues[i]),
-				chainParams, secrets, tx, hashCache, i,
-			)
-			if err != nil {
-				return err
-			}
-
-		case txscript.IsPayToMerkleRoot(pkScript):
-			err := spendMerkleRoot(
-				inputs[i], pkScript, int64(inputValues[i]),
-				chainParams, secrets, tx, hashCache, i,
-			)
-			if err != nil {
-				return err
-			}
-
-		default:
+		if !txscript.IsPayToTaproot(pkScript) {
 			return fmt.Errorf("input %d: unsupported script type", i)
+		}
+
+		err := spendTaprootKey(
+			inputs[i], pkScript, int64(inputValues[i]),
+			chainParams, secrets, tx, hashCache, i,
+		)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -293,67 +278,9 @@ func spendTaprootKey(txIn *wire.TxIn, pkScript []byte,
 	return nil
 }
 
-// spendMerkleRoot generates and sets a valid witness for spending a P2MR
-// (BIP 360) output via script-path. The secrets source must provide the
-// signing key and the script tree metadata (via GetScript) for constructing
-// the Merkle inclusion proof and control block.
-func spendMerkleRoot(txIn *wire.TxIn, pkScript []byte,
-	inputValue int64, chainParams *chaincfg.Params, secrets SecretsSource,
-	tx *wire.MsgTx, hashCache *txscript.TxSigHashes, idx int) error {
-
-	_, addrs, _, err := txscript.ExtractPkScriptAddrs(pkScript, chainParams)
-	if err != nil {
-		return err
-	}
-	if len(addrs) == 0 {
-		return fmt.Errorf("no address found in P2MR pkScript")
-	}
-
-	privKey, _, err := secrets.GetKey(addrs[0])
-	if err != nil {
-		return fmt.Errorf("P2MR spend: unable to get signing key: %w", err)
-	}
-
-	// Retrieve the spending script (leaf script + control block) from the
-	// secrets source. For P2MR, the script DB stores the pre-built witness
-	// leaf script that will be executed.
-	redeemScript, err := secrets.GetScript(addrs[0])
-	if err != nil {
-		return fmt.Errorf("P2MR spend: unable to get redeem script: %w", err)
-	}
-
-	// Build the script tree from the single leaf to get the Merkle proof.
-	// For multi-leaf trees, the wallet would store the full tree and select
-	// the appropriate leaf.
-	leaf := txscript.NewBaseTapLeaf(redeemScript)
-	tree := txscript.AssembleTaprootScriptTree(leaf)
-	proof := tree.LeafMerkleProofs[0]
-
-	cb := &txscript.MerkleRootControlBlock{
-		LeafVersion:    txscript.BaseLeafVersion,
-		InclusionProof: proof.InclusionProof,
-	}
-	cbBytes, err := cb.ToBytes()
-	if err != nil {
-		return err
-	}
-
-	sig, err := txscript.RawTxInTapscriptSignature(
-		tx, hashCache, idx, inputValue, pkScript,
-		leaf, txscript.SigHashDefault, privKey,
-	)
-	if err != nil {
-		return err
-	}
-
-	txIn.SetWitness(wire.TxWitness{sig, redeemScript, cbBytes})
-
-	return nil
-}
-
 // AddAllInputScripts modifies an authored transaction by adding inputs scripts
-// for each input of an authored transaction.  Private keys and redeem scripts
-// are looked up using a SecretsSource based on the previous output script.
+// for each input of an authored transaction.  Private keys are looked up using
+// a SecretsSource based on the previous output script.
 func (tx *AuthoredTx) AddAllInputScripts(secrets SecretsSource) error {
 	return AddAllInputScripts(
 		tx.Tx, tx.PrevScripts, tx.PrevInputValues, secrets,

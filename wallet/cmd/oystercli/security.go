@@ -75,7 +75,6 @@ func securityScreen(c *client) error {
 			opUnlock = "unlock"
 			opLock   = "lock"
 			opChange = "change"
-			opImport = "import"
 			opDump   = "dump"
 			opSign   = "sign"
 			opVerify = "verify"
@@ -100,7 +99,6 @@ func securityScreen(c *client) error {
 					huh.NewOption("Unlock wallet", opUnlock),
 					huh.NewOption("Lock wallet", opLock),
 					huh.NewOption("Change passphrase", opChange),
-					huh.NewOption("Import private key (WIF)", opImport),
 					huh.NewOption("Reveal private key (dangerous)", opDump),
 					huh.NewOption("Sign a message", opSign),
 					huh.NewOption("Verify a message", opVerify),
@@ -125,8 +123,6 @@ func securityScreen(c *client) error {
 			}
 		case opChange:
 			opErr = changePassphraseFlow(c)
-		case opImport:
-			opErr = importKeyFlow(c)
 		case opDump:
 			opErr = dumpKeyFlow(c)
 		case opSign:
@@ -171,39 +167,6 @@ func changePassphraseFlow(c *client) error {
 		return err
 	}
 	printSuccess("Passphrase changed.")
-	return nil
-}
-
-func importKeyFlow(c *client) error {
-	var (
-		wif    string
-		rescan = true
-	)
-	ok, err := runForm(newForm(huh.NewGroup(
-		huh.NewInput().
-			Title("Private key (WIF)").
-			EchoMode(huh.EchoModePassword).
-			Validate(huh.ValidateNotEmpty()).
-			Value(&wif),
-		huh.NewConfirm().
-			Title("Rescan the chain for its history?").
-			Description("A rescan can take a long time; skip it only if the key never received funds.").
-			Affirmative("Rescan").
-			Negative("Skip").
-			Value(&rescan),
-	)))
-	if err != nil || !ok {
-		return err
-	}
-	err = withAutoUnlock(c, func() error {
-		return withSpinner("Importing key (this can take a while when rescanning)...", func() error {
-			return c.importPrivKey(strings.TrimSpace(wif), rescan)
-		})
-	})
-	if err != nil {
-		return err
-	}
-	printSuccess("Key imported into the 'imported' account.")
 	return nil
 }
 

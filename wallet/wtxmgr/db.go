@@ -59,17 +59,22 @@ var byteOrder = binary.BigEndian
 var _ [32]byte = chainhash.Hash{}
 
 // Bucket names
+//
+// The name "l" is reserved: a store written by an earlier version of this package may hold a transaction label
+// bucket under it.
 var (
 	bucketBlocks         = []byte("b")
 	bucketTxRecords      = []byte("t")
-	bucketTxLabels       = []byte("l")
 	bucketCredits        = []byte("c")
 	bucketUnspent        = []byte("u")
 	bucketDebits         = []byte("d")
 	bucketUnmined        = []byte("m")
 	bucketUnminedCredits = []byte("mc")
 	bucketUnminedInputs  = []byte("mi")
-	bucketLockedOutputs  = []byte("lo")
+
+	// bucketLockedOutputs is created empty with every store and stays empty. Creating it keeps the bucket layout
+	// identical to the one earlier versions of this package create, which stored output leases in it.
+	bucketLockedOutputs = []byte("lo")
 )
 
 // Root (namespace) bucket keys
@@ -457,22 +462,6 @@ func fetchTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block)
 	return rec, err
 }
 
-// TODO: This reads more than necessary.  Pass the pkscript location instead to
-// avoid the wire.MsgTx deserialization.
-func fetchRawTxRecordPkScript(k, v []byte, index uint32) ([]byte, error) {
-	var rec TxRecord
-	copy(rec.Hash[:], k) // Silly but need an array
-	err := readRawTxRecord(&rec.Hash, v, &rec)
-	if err != nil {
-		return nil, err
-	}
-	if int(index) >= len(rec.MsgTx.TxOut) {
-		str := "missing transaction output for credit index"
-		return nil, storeError(ErrData, str, nil)
-	}
-	return rec.MsgTx.TxOut[index].PkScript, nil
-}
-
 func existsTxRecord(ns walletdb.ReadBucket, txHash *chainhash.Hash, block *Block) (k, v []byte) {
 	k = keyTxRecord(txHash, block)
 	v = ns.NestedReadBucket(bucketTxRecords).Get(k)
@@ -565,14 +554,6 @@ func putUnspentCredit(ns walletdb.ReadWriteBucket, cred *credit) error {
 	k := keyCredit(&cred.outPoint.Hash, cred.outPoint.Index, &cred.block)
 	v := valueUnspentCredit(cred)
 	return putRawCredit(ns, k, v)
-}
-
-func extractRawCreditTxRecordKey(k []byte) []byte {
-	return k[0:68]
-}
-
-func extractRawCreditIndex(k []byte) uint32 {
-	return byteOrder.Uint32(k[68:72])
 }
 
 // fetchRawCreditAmount returns the amount of the credit.
@@ -883,10 +864,6 @@ func putDebit(ns walletdb.ReadWriteBucket, txHash *chainhash.Hash, index uint32,
 		return storeError(ErrDatabase, str, err)
 	}
 	return nil
-}
-
-func extractRawDebitCreditKey(v []byte) []byte {
-	return v[8:80]
 }
 
 // existsDebit checks for the existance of a debit.  If found, the debit and
@@ -1286,123 +1263,6 @@ func deleteRawUnminedInput(ns walletdb.ReadWriteBucket, outPointKey []byte,
 	}
 
 	return nil
-}
-
-// serializeLockedOutput serializes the value of a locked output.
-func serializeLockedOutput(id LockID, expiry time.Time) []byte {
-	var v [len(id) + 8]byte
-	copy(v[:len(id)], id[:])
-	byteOrder.PutUint64(v[len(id):], uint64(expiry.Unix()))
-	return v[:]
-}
-
-// deserializeLockedOutput deserializes the value of a locked output.
-func deserializeLockedOutput(v []byte) (LockID, time.Time) {
-	var id LockID
-	copy(id[:], v[:len(id)])
-	expiry := time.Unix(int64(byteOrder.Uint64(v[len(id):])), 0)
-	return id, expiry
-}
-
-// isLockedOutput determines whether an output is locked. If it is, its assigned
-// ID is returned, along with its absolute expiration time. If the output lock
-// exists, but its expiration has been met, then the output is considered
-// unlocked.
-func isLockedOutput(ns walletdb.ReadBucket, op wire.OutPoint,
-	timeNow time.Time) (LockID, time.Time, bool) {
-
-	// The bucket may not exist, indicating that no outputs have ever been
-	// locked, so we can just return now.
-	lockedOutputs := ns.NestedReadBucket(bucketLockedOutputs)
-	if lockedOutputs == nil {
-		return LockID{}, time.Time{}, false
-	}
-
-	// Retrieve the output lock, if any, and extract the relevant fields.
-	k := canonicalOutPoint(&op.Hash, op.Index)
-	v := lockedOutputs.Get(k)
-	if v == nil {
-		return LockID{}, time.Time{}, false
-	}
-	lockID, expiry := deserializeLockedOutput(v)
-
-	// If the output lock has already expired, delete it now.
-	if !timeNow.Before(expiry) {
-		return LockID{}, time.Time{}, false
-	}
-
-	return lockID, expiry, true
-}
-
-// lockOutput creates a lock for `duration` over an output assigned to the `id`,
-// preventing it from becoming eligible for coin selection.
-func lockOutput(ns walletdb.ReadWriteBucket, id LockID, op wire.OutPoint,
-	expiry time.Time) error {
-
-	// Create the corresponding bucket if necessary.
-	lockedOutputs, err := ns.CreateBucketIfNotExists(bucketLockedOutputs)
-	if err != nil {
-		str := "failed to create locked outputs bucket"
-		return storeError(ErrDatabase, str, err)
-	}
-
-	// Store a mapping of outpoint -> (id, expiry).
-	k := canonicalOutPoint(&op.Hash, op.Index)
-	v := serializeLockedOutput(id, expiry)
-
-	if err := lockedOutputs.Put(k, v[:]); err != nil {
-		str := fmt.Sprintf("%s: put failed for %v", bucketLockedOutputs,
-			op)
-		return storeError(ErrDatabase, str, err)
-	}
-
-	return nil
-}
-
-// unlockOutput removes a lock over an output, making it eligible for coin
-// selection if still unspent.
-func unlockOutput(ns walletdb.ReadWriteBucket, op wire.OutPoint) error {
-	// The bucket may not exist, indicating that no outputs have ever been
-	// locked, so we can just return now.
-	lockedOutputs := ns.NestedReadWriteBucket(bucketLockedOutputs)
-	if lockedOutputs == nil {
-		return nil
-	}
-
-	// Delete the key-value pair representing the output lock.
-	k := canonicalOutPoint(&op.Hash, op.Index)
-	if err := lockedOutputs.Delete(k); err != nil {
-		str := fmt.Sprintf("%s: delete failed for %v",
-			bucketLockedOutputs, op)
-		return storeError(ErrDatabase, str, err)
-	}
-
-	return nil
-}
-
-// forEachLockedOutput iterates over all existing locked outputs and invokes the
-// callback `f` for each.
-func forEachLockedOutput(ns walletdb.ReadBucket,
-	f func(wire.OutPoint, LockID, time.Time)) error {
-
-	// The bucket may not exist, indicating that no outputs have ever been
-	// locked, so we can just return now.
-	lockedOutputs := ns.NestedReadBucket(bucketLockedOutputs)
-	if lockedOutputs == nil {
-		return nil
-	}
-
-	return lockedOutputs.ForEach(func(k, v []byte) error {
-		var op wire.OutPoint
-		if err := readCanonicalOutPoint(k, &op); err != nil {
-			return err
-		}
-		lockID, expiry := deserializeLockedOutput(v)
-
-		f(op, lockID, expiry)
-
-		return nil
-	})
 }
 
 // openStore opens an existing transaction store from the passed namespace.

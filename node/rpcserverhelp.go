@@ -45,9 +45,8 @@ var helpDescsEnUS = map[string]string{
 	"transactioninput-vout": "The specific output of the input transaction to redeem",
 
 	// CreateRawTransactionCmd help.
-	"createrawtransaction--synopsis": "Returns a new transaction spending the provided inputs and sending to the provided addresses.\n" +
-		"The transaction inputs are not signed in the created transaction.\n" +
-		"The signrawtransaction RPC command provided by wallet must be used to sign the resulting transaction.",
+	"createrawtransaction--synopsis": "Creates an unsigned transaction from the specified inputs and outputs.\n" +
+		"Sign it with an external signer before broadcasting.",
 	"createrawtransaction-inputs":         "The inputs to the transaction",
 	"createrawtransaction-amounts":        "JSON object with the destination addresses as keys and amounts as values",
 	"createrawtransaction-amounts--key":   "address",

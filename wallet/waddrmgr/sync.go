@@ -24,8 +24,7 @@ type BlockStamp struct {
 // seen blocks as height, as well as the start and current sync block stamps.
 type syncState struct {
 	// startBlock is the first block that can be safely used to start a
-	// rescan.  It is either the block the manager was created with, or the
-	// earliest block provided with imported addresses or scripts.
+	// rescan.
 	startBlock BlockStamp
 
 	// syncedTo is the current block the addresses in the manager are known
@@ -44,10 +43,9 @@ func newSyncState(startBlock, syncedTo *BlockStamp) *syncState {
 
 // SetSyncedTo marks the address manager to be in sync with the recently-seen
 // block described by the blockstamp.  When the provided blockstamp is nil, the
-// oldest blockstamp of the block the manager was created at and of all
-// imported addresses will be used.  This effectively allows the manager to be
-// marked as unsynced back to the oldest known point any of the addresses have
-// appeared in the block chain.
+// start block of the manager is used.  This effectively allows the manager to be
+// marked as unsynced back to the first block that can be safely used to start a
+// rescan.
 func (m *Manager) SetSyncedTo(ns walletdb.ReadWriteBucket, bs *BlockStamp) error {
 	m.syncStateMtx.Lock()
 	defer m.syncStateMtx.Unlock()
@@ -147,17 +145,6 @@ func (m *Manager) Birthday() time.Time {
 	defer m.mtx.RUnlock()
 
 	return m.birthday
-}
-
-// SetBirthday sets the birthday, or earliest time a key could have been used,
-// for the manager.
-func (m *Manager) SetBirthday(ns walletdb.ReadWriteBucket,
-	birthday time.Time) error {
-	m.mtx.Lock()
-	defer m.mtx.Unlock()
-
-	m.birthday = birthday
-	return putBirthday(ns, birthday)
 }
 
 // BirthdayBlock returns the birthday block, or earliest block a key could have
