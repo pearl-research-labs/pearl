@@ -161,38 +161,32 @@ int xmss_core_sign(const xmss_params *params,
     memcpy(sm + params->sig_bytes, m, mlen);
     *smlen = params->sig_bytes + mlen;
 
-    /* Read and use the current index from the secret key. */
-    idx = (unsigned long)bytes_to_ull(sk, params->index_bytes);
-    
-    /* Check if we can still sign with this sk.
-     * If not, return -2
-     * 
-     * If this is the last possible signature (because the max index value 
-     * is reached), production implementations should delete the secret key 
-     * to prevent accidental further use.
-     * 
-     * For the case of total tree height of 64 we do not use the last signature 
-     * to be on the safe side (there is no index value left to indicate that the 
-     * key is finished, hence external handling would be necessary)
-     */ 
-    if (idx >= ((1ULL << params->full_height) - 1)) {
-        // Delete secret key here. We only do this in memory, production code
-        // has to make sure that this happens on disk.
-        memset(sk, 0xFF, params->index_bytes);
-        memset(sk + params->index_bytes, 0, (params->sk_bytes - params->index_bytes));
-        if (idx > ((1ULL << params->full_height) - 1))
-            return -2; // We already used all one-time keys
-        if ((params->full_height == 64) && (idx == ((1ULL << params->full_height) - 1))) 
-                return -2; // We already used all one-time keys
+    idx = bytes_to_ull(sk, params->index_bytes);
+    unsigned long long last_idx = params->full_height == 64
+        ? UINT64_MAX : (1ULL << params->full_height) - 1;
+    /* Reserve all-0xFF for the exhaustion sentinel so it cannot collide with a valid leaf. */
+    if (params->full_height == 8 * params->index_bytes) {
+        last_idx--;
     }
-    
+    /* Capture before the subtree loop shifts idx to zero. */
+    const int is_last_leaf = idx == last_idx;
+
+    if (idx > last_idx) {
+        memset(sk, 0xFF, params->index_bytes);
+        memset(sk + params->index_bytes, 0, params->sk_bytes - params->index_bytes);
+        return -2;
+    }
+
     memcpy(sm, sk, params->index_bytes);
 
     /*************************************************************************
      * THIS IS WHERE PRODUCTION IMPLEMENTATIONS WOULD UPDATE THE SECRET KEY. *
      *************************************************************************/
-    /* Increment the index in the secret key. */
-    ull_to_bytes(sk, params->index_bytes, idx + 1);
+    if (!is_last_leaf) {
+        ull_to_bytes(sk, params->index_bytes, idx + 1);
+    } else {
+        memset(sk, 0xFF, params->index_bytes);
+    }
 
     /* Compute the digest randomization value. */
     ull_to_bytes(idx_bytes_32, 32, idx);
@@ -223,6 +217,11 @@ int xmss_core_sign(const xmss_params *params,
         /* Compute the authentication path for the used WOTS leaf. */
         treehash(params, root, sm, sk_seed, pub_seed, idx_leaf, ots_addr);
         sm += params->tree_height*params->n;
+    }
+
+    /* Zero secret material only after signing finishes reading sk_seed and sk_prf. */
+    if (is_last_leaf) {
+        memset(sk + params->index_bytes, 0, params->sk_bytes - params->index_bytes);
     }
 
     return 0;
