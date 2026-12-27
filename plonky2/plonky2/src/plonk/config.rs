@@ -75,16 +75,19 @@ pub trait Hasher<F: RichField>: Sized + Copy + Debug + Eq + PartialEq {
     }
 
     /// Hashes each row (leaf) of `leaves` separately: for N rows returns N digests, digest `i` =
-    /// `hash_or_noop(leaves[i])`. Hashers that can hash several rows at once (e.g. one row per
-    /// SIMD lane) override this.
+    /// `hash_or_noop(leaves[i].as_ref())`. Hashers that can hash several rows at once (e.g. one row
+    /// per SIMD lane) override this.
     ///
     /// ```text
     /// one row     (1 x 12): [[a0 .. a11]]             -> [hash(a0 .. a11)]
     /// one column  (4 x 1):  [[a], [b], [c], [d]]      -> [a, b, c, d], each copied zero-padded (no hashing)
     /// matrix      (4 x 12): [row0, row1, row2, row3]  -> [hash(row0), hash(row1), hash(row2), hash(row3)]
     /// ```
-    fn hash_or_noop_batch(leaves: &[Vec<F>]) -> Vec<Self::Hash> {
-        leaves.iter().map(|leaf| Self::hash_or_noop(leaf)).collect()
+    fn hash_or_noop_batch(leaves: &[impl AsRef<[F]>]) -> Vec<Self::Hash> {
+        leaves
+            .iter()
+            .map(|leaf| Self::hash_or_noop(leaf.as_ref()))
+            .collect()
     }
 
     /// Hashes each row of `inputs` separately: for N rows returns N digests, digest `i` =
@@ -104,6 +107,16 @@ pub trait Hasher<F: RichField>: Sized + Copy + Debug + Eq + PartialEq {
     }
 
     fn two_to_one(left: Self::Hash, right: Self::Hash) -> Self::Hash;
+
+    /// Returns one digest per pair of neighbours in `nodes`, in order, using `two_to_one` on each pair.
+    fn two_to_one_batch(nodes: &[Self::Hash]) -> Vec<Self::Hash> {
+        nodes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| Self::two_to_one(pair[0], pair[1]))
+            .collect()
+    }
 }
 
 /// Trait for algebraic hash functions, built from a permutation using the sponge construction.

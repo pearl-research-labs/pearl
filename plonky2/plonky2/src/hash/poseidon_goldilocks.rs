@@ -247,6 +247,12 @@ impl Poseidon for GoldilocksField {
         result
     }
 
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[inline(always)]
+    fn mds_layer_packed(state: &[Self::Packing; 12]) -> [Self::Packing; 12] {
+        crate::hash::arch::x86_64::poseidon_goldilocks_mds::mds_layer_packed(state)
+    }
+
     // #[cfg(all(target_arch="x86_64", target_feature="avx2", target_feature="bmi2"))]
     // #[inline]
     // fn poseidon(input: [Self; 12]) -> [Self; 12] {
@@ -528,48 +534,65 @@ mod tests {
         }
     }
 
+    /// Every lane against the scalar permutation, on random values and on values where the
+    /// reductions can go wrong: around 0, 2^32, p and 2^64, including representations that are not
+    /// below p.
     #[test]
     fn poseidon_packed_matches_poseidon() {
         use crate::field::packable::Packable;
         use crate::field::packed::PackedField;
+        use crate::field::types::Field64;
         use crate::hash::poseidon::{Poseidon, SPONGE_WIDTH};
         type P = <F as Packable>::Packing;
 
-        for _ in 0..16 {
-            let lanes: Vec<[F; SPONGE_WIDTH]> = (0..P::WIDTH).map(|_| F::rand_array()).collect();
+        let edges = [
+            0,
+            1,
+            0xffff_ffff,
+            1 << 32,
+            0xffff_ffff_0000_0000,
+            F::ORDER - 1,
+            F::ORDER,
+            F::ORDER + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let pick = |x: F| F(edges[(x.to_canonical_u64() % edges.len() as u64) as usize]);
+        let uniform = edges.iter().map(|&e| [F(e); SPONGE_WIDTH]);
+        let mixed = (0..2000).map(|_| F::rand_array().map(pick));
+        let random = (0..128).map(|_| F::rand_array());
+        let states: Vec<[F; SPONGE_WIDTH]> = random.chain(uniform).chain(mixed).collect();
+        for lanes in states.as_chunks::<{ P::WIDTH }>().0 {
             let mut packed = [P::ZEROS; SPONGE_WIDTH];
-            for (l, lane) in lanes.iter().enumerate() {
-                for i in 0..SPONGE_WIDTH {
+            for i in 0..SPONGE_WIDTH {
+                for (l, lane) in lanes.iter().enumerate() {
                     packed[i].as_slice_mut()[l] = lane[i];
                 }
             }
+            let mds = F::mds_layer_packed(&packed);
             let output = F::poseidon_packed(packed);
             for (l, lane) in lanes.iter().enumerate() {
-                let expected = F::poseidon(*lane);
-                assert!(
-                    (0..SPONGE_WIDTH).all(|i| output[i].as_slice()[l] == expected[i]),
-                    "lane {l}"
-                );
+                let lane_mds: [F; SPONGE_WIDTH] = core::array::from_fn(|i| mds[i].as_slice()[l]);
+                let lane_output: [F; SPONGE_WIDTH] =
+                    core::array::from_fn(|i| output[i].as_slice()[l]);
+                assert_eq!(lane_mds, F::mds_layer(lane), "MDS of {lane:?}");
+                assert_eq!(lane_output, F::poseidon(*lane), "permutation of {lane:?}");
             }
         }
     }
 
     #[test]
-    fn hash_no_pad_lanes_matches_hash_no_pad() {
-        use crate::field::packable::Packable;
-        use crate::field::packed::PackedField;
-        use crate::hash::poseidon::hash_no_pad_lanes;
-        type P = <F as Packable>::Packing;
-
-        for len in (1..=40).chain([1336]) {
-            let leaves: Vec<Vec<F>> = (0..P::WIDTH).map(|_| F::rand_vec(len)).collect();
-            let mut actual = Vec::new();
-            hash_no_pad_lanes::<F, P>(&leaves, &mut actual);
-            let expected: Vec<_> = leaves
+    fn two_to_one_batch_matches_two_to_one() {
+        use crate::hash::hash_types::HashOut;
+        for pairs in 0..=20 {
+            let nodes: Vec<HashOut<F>> = (0..2 * pairs).map(|_| HashOut::rand()).collect();
+            let expected: Vec<_> = nodes
+                .as_chunks::<2>()
+                .0
                 .iter()
-                .map(|leaf| PoseidonHash::hash_no_pad(leaf))
+                .map(|pair| PoseidonHash::two_to_one(pair[0], pair[1]))
                 .collect();
-            assert_eq!(actual, expected, "len={len}");
+            assert_eq!(PoseidonHash::two_to_one_batch(&nodes), expected);
         }
     }
 }

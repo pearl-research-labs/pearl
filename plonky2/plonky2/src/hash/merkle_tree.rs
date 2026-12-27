@@ -101,7 +101,7 @@ pub(crate) fn fill_subtree<F: RichField, H: Hasher<F>>(
 ) -> H::Hash {
     assert_eq!(leaves.len(), digests_buf.len() / 2 + 1);
     if leaves.len() <= SUBTREE_PARALLEL_CUTOFF {
-        fill_subtree_serial::<F, H>(digests_buf, leaves)
+        fill_subtrees_serial::<F, H>(digests_buf, leaves, leaves.len())[0]
     } else {
         // Layout is: left recursive output || left child digest
         //             || right child digest || right recursive output.
@@ -124,39 +124,33 @@ pub(crate) fn fill_subtree<F: RichField, H: Hasher<F>>(
     }
 }
 
-/// Serial twin of `fill_subtree`: identical buffer layout and digests, but no
-/// rayon `join` — small subtrees avoid the per-node task-spawn overhead.
-fn fill_subtree_serial<F: RichField, H: Hasher<F>>(
+/// Serial twin of `fill_subtree` for neighbouring subtrees of `subtree_leaves_len` leaves each:
+/// same buffer layout and digests, one root per subtree. Hashes level by level across all the
+/// subtrees, so the hasher can batch even when each subtree is tiny.
+fn fill_subtrees_serial<F: RichField, H: Hasher<F>>(
     digests_buf: &mut [MaybeUninit<H::Hash>],
     leaves: &[Vec<F>],
-) -> H::Hash {
-    // Hash all leaves first, so the hasher can batch them.
-    let leaf_digests = H::hash_or_noop_batch(leaves);
-    fill_subtree_from_leaf_digests::<F, H>(digests_buf, &leaf_digests)
-}
-
-/// Builds the subtree over `leaf_digests` recursively, children before parents, into
-/// `fill_subtree_serial`'s layout; returns the subtree root.
-fn fill_subtree_from_leaf_digests<F: RichField, H: Hasher<F>>(
-    digests_buf: &mut [MaybeUninit<H::Hash>],
-    leaf_digests: &[H::Hash],
-) -> H::Hash {
-    if digests_buf.is_empty() {
-        // Base case: single leaf
-        leaf_digests[0]
-    } else {
-        let (left_digests_buf, right_digests_buf) = digests_buf.split_at_mut(digests_buf.len() / 2);
-        let (left_digest_mem, left_digests_buf) = left_digests_buf.split_last_mut().unwrap();
-        let (right_digest_mem, right_digests_buf) = right_digests_buf.split_first_mut().unwrap();
-        let (left_leaves, right_leaves) = leaf_digests.split_at(leaf_digests.len() / 2);
-
-        let left_digest = fill_subtree_from_leaf_digests::<F, H>(left_digests_buf, left_leaves);
-        let right_digest = fill_subtree_from_leaf_digests::<F, H>(right_digests_buf, right_leaves);
-
-        left_digest_mem.write(left_digest);
-        right_digest_mem.write(right_digest);
-        H::two_to_one(left_digest, right_digest)
+    subtree_leaves_len: usize,
+) -> Vec<H::Hash> {
+    let subtree_digests_len = 2 * (subtree_leaves_len - 1);
+    let mut level = H::hash_or_noop_batch(leaves);
+    // The callers mark the buffers as initialized, so a hasher that returns too few digests must
+    // not get past this function.
+    assert_eq!(level.len(), leaves.len());
+    for height in 0..log2_strict(subtree_leaves_len) {
+        let subtree_pairs = subtree_leaves_len >> (height + 1);
+        for (i, pair) in level.as_chunks::<2>().0.iter().enumerate() {
+            let (subtree, pair_index) = (i / subtree_pairs, i % subtree_pairs);
+            // Same position as `siblings_index` in `merkle_tree_prove`, times two.
+            let left = subtree * subtree_digests_len
+                + 2 * ((pair_index << (height + 1)) + (1 << height) - 1);
+            digests_buf[left].write(pair[0]);
+            digests_buf[left + 1].write(pair[1]);
+        }
+        level = H::two_to_one_batch(&level);
+        assert_eq!(level.len(), leaves.len() >> (height + 1));
     }
+    level
 }
 
 pub(crate) fn fill_digests_buf<F: RichField, H: Hasher<F>>(
@@ -181,6 +175,21 @@ pub(crate) fn fill_digests_buf<F: RichField, H: Hasher<F>>(
 
     let subtree_digests_len = digests_buf.len() >> cap_height;
     let subtree_leaves_len = leaves.len() >> cap_height;
+    if subtree_leaves_len < SUBTREE_PARALLEL_CUTOFF {
+        let subtrees = SUBTREE_PARALLEL_CUTOFF / subtree_leaves_len;
+        digests_buf
+            .par_chunks_mut(subtrees * subtree_digests_len)
+            .zip(cap_buf.par_chunks_mut(subtrees))
+            .zip(leaves.par_chunks(SUBTREE_PARALLEL_CUTOFF))
+            .for_each(|((digests, roots_buf), leaves)| {
+                let roots = fill_subtrees_serial::<F, H>(digests, leaves, subtree_leaves_len);
+                for (root_buf, root) in roots_buf.iter_mut().zip(roots) {
+                    root_buf.write(root);
+                }
+            });
+        return;
+    }
+
     let digests_chunks = digests_buf.par_chunks_exact_mut(subtree_digests_len);
     let leaves_chunks = leaves.par_chunks_exact(subtree_leaves_len);
     assert_eq!(digests_chunks.len(), cap_buf.len());
@@ -311,6 +320,45 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Every tree shape against one built with scalar hashes only, straight from the layout that
+    /// `MerkleTree::digests` documents.
+    #[test]
+    fn digests_match_scalar_recursion() {
+        type H = <PoseidonGoldilocksConfig as GenericConfig<2>>::Hasher;
+        type F = <PoseidonGoldilocksConfig as GenericConfig<2>>::F;
+        type Digest = <H as Hasher<F>>::Hash;
+
+        fn subtree(leaves: &[Vec<F>]) -> (Vec<Digest>, Digest) {
+            if leaves.len() == 1 {
+                return (vec![], H::hash_or_noop(&leaves[0]));
+            }
+            let (left, right) = leaves.split_at(leaves.len() / 2);
+            let ((mut digests, left), (right_digests, right)) = (subtree(left), subtree(right));
+            digests.extend([left, right]);
+            digests.extend(right_digests);
+            (digests, H::two_to_one(left, right))
+        }
+
+        for log_n in 0..=9 {
+            for cap_height in 0..=log_n {
+                for width in [3, 8, 13] {
+                    let leaves = random_data::<F>(1 << log_n, width);
+                    let tree = MerkleTree::<F, H>::new(leaves.clone(), cap_height);
+                    let (digests, cap): (Vec<_>, Vec<_>) = leaves
+                        .chunks(leaves.len() >> cap_height)
+                        .map(subtree)
+                        .unzip();
+                    assert_eq!(
+                        tree.digests,
+                        digests.concat(),
+                        "{log_n} {cap_height} {width}"
+                    );
+                    assert_eq!(tree.cap.0, cap, "{log_n} {cap_height} {width}");
+                }
+            }
+        }
+    }
+
     #[test]
     #[should_panic]
     fn test_cap_height_too_big() {
@@ -359,7 +407,10 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod cutoff_tests {
     use super::*;
+    use crate::field::goldilocks_field::GoldilocksField;
     use crate::field::types::Field;
+    use crate::hash::poseidon::PoseidonHash;
+
     fn full_parallel_reference<F: RichField, H: Hasher<F>>(
         digests_buf: &mut [MaybeUninit<H::Hash>],
         leaves: &[Vec<F>],
@@ -419,5 +470,36 @@ mod cutoff_tests {
                 }
             }
         }
+    }
+
+    /// A hasher whose batches come back too short.
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    struct ShortBatchHasher;
+
+    impl<F: RichField> Hasher<F> for ShortBatchHasher {
+        const HASH_SIZE: usize = <PoseidonHash as Hasher<F>>::HASH_SIZE;
+        type Hash = <PoseidonHash as Hasher<F>>::Hash;
+        type Permutation = <PoseidonHash as Hasher<F>>::Permutation;
+
+        fn hash_no_pad(input: &[F]) -> Self::Hash {
+            PoseidonHash::hash_no_pad(input)
+        }
+
+        fn two_to_one(left: Self::Hash, right: Self::Hash) -> Self::Hash {
+            <PoseidonHash as Hasher<F>>::two_to_one(left, right)
+        }
+
+        fn two_to_one_batch(_nodes: &[Self::Hash]) -> Vec<Self::Hash> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn short_batch_never_reads_uninitialized_digests() {
+        MerkleTree::<GoldilocksField, ShortBatchHasher>::new(
+            vec![vec![GoldilocksField::ONE; 8]; 4],
+            0,
+        );
     }
 }
