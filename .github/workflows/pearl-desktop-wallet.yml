@@ -367,7 +367,7 @@ jobs:
             - **Linux**: Download the `.deb` package
             
             ### ⚙️ Command Line Binaries
-            Built with Go version ${{ env.GO_VERSION }}
+            Bundled Pearl binaries: ${{ env.GO_VERSION }}
             - `oyster`: Wallet management
             - `pearld`: Full node
             - `prlctl`: Control utility
