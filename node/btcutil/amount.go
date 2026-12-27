@@ -6,10 +6,8 @@ package btcutil
 
 import (
 	"errors"
-	"fmt"
 	"math"
 	"strconv"
-	"strings"
 )
 
 // AmountUnit describes a method of converting an Amount to something
@@ -106,17 +104,18 @@ func (a Amount) ToPRL() float64 {
 // however, known units will be formatted with an appended label describing
 // the units with SI notation, or "Grain" for the base unit.
 func (a Amount) Format(u AmountUnit) string {
-	units := " " + u.String()
-	formatted := strconv.FormatFloat(a.ToUnit(u), 'f', -int(u+8), 64)
-
-	// When formatting full PRL, add trailing zeroes for numbers
-	// with decimal point to ease reading of grain amount.
-	if u == AmountPRL {
-		if strings.Contains(formatted, ".") {
-			return fmt.Sprintf("%.8f%s", a.ToUnit(u), units)
-		}
+	value := a.ToUnit(u)
+	prec := -int(u + 8)
+	// Show all eight decimal places for fractional PRL amounts.
+	if u == AmountPRL && value != math.Trunc(value) {
+		prec = 8
 	}
-	return formatted + units
+
+	var buf [48]byte
+	b := strconv.AppendFloat(buf[:0], value, 'f', prec, 64)
+	b = append(b, ' ')
+	b = append(b, u.String()...)
+	return string(b)
 }
 
 // String is the equivalent of calling Format with AmountPRL.

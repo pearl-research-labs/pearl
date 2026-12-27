@@ -140,6 +140,13 @@ func TestAmountUnitConversions(t *testing.T) {
 			s:         "444333.22211100 PRL",
 		},
 		{
+			name:      "negative fractional PRL",
+			amount:    -125000000,
+			unit:      AmountPRL,
+			converted: -1.25,
+			s:         "-1.25000000 PRL",
+		},
+		{
 			name:      "a thousand grain as PRL",
 			amount:    1000,
 			unit:      AmountPRL,
@@ -326,5 +333,22 @@ func TestAmountMulF64(t *testing.T) {
 		if a != test.res {
 			t.Errorf("%v: expected %v got %v", test.name, test.res, a)
 		}
+	}
+}
+
+func BenchmarkAmountFormatPRL(b *testing.B) {
+	for _, tc := range []struct {
+		name   string
+		amount Amount
+	}{
+		{"whole", 2 * GrainPerPearl},
+		{"fractional", 123450000},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = tc.amount.Format(AmountPRL)
+			}
+		})
 	}
 }
