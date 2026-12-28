@@ -1,7 +1,7 @@
 //! Python-facing pieces shared by every version module.
 
 use blake3::CHUNK_LEN;
-use pearl_blake3::{pad_to_chunk_boundary, MerkleProof, MerkleTree};
+use pearl_blake3::{pad_to_chunk_boundary, MerkleProof, PyMerkleTree};
 use pyo3::prelude::*;
 use zk_pow::v2::api::proof::PublicProofParams;
 
@@ -59,7 +59,7 @@ pub fn register_constants(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 pub fn register_merkle_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<MerkleTree>()?;
+    m.add_class::<PyMerkleTree>()?;
     m.add_class::<MerkleProof>()?;
     Ok(())
 }

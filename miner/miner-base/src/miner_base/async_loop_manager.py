@@ -1,318 +1,646 @@
-"""
-Manages an async thread for this miner process, which handles several tasks:
+"""Framework-neutral runtime for gateway polling, hash accounting, and bounded proof submission."""
 
-1. Getting new block headers from the gateway
-2. Reporting new blocks and inner hash counters to the gateway
-3. Calculating proofs for new blocks
-4. Supporting async status checking from CUDA kernels
-"""
+from __future__ import annotations
 
-import asyncio
+import concurrent.futures
+import math
 import threading
 import time
-import warnings
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from threading import Thread
+from contextlib import suppress
 
-import torch
 from miner_utils import get_logger
-from pearl_gateway.comm.dataclasses import MiningJob, OpenedBlockInfo
-from pearl_mining import (
-    IncompleteBlockHeader,
-    check_cert_version_eligible,
-    verify_plain_proof_for_cert_version,
-)
+from pearl_gateway.comm.dataclasses import MiningJob
+from pearl_gateway.config import MinerRpcConfig
 
-from .block_submission import create_proof
-from .gateway_client import DummyMiningClient, MinerRpcConfig, MiningClient
+from .block_submission import OpenedBlockInfo, is_plain_fp8_job, submit_opened_block
+from .gateway_client import DummyMiningClient, MiningClient
 from .settings import MinerSettings
 
 _LOGGER = get_logger(__name__)
+_POLL_INTERVAL_SECONDS = 0.1
+_RETRY_INTERVAL_SECONDS = 1.0
+_REPORT_INTERVAL_SECONDS = 1.0
+# A job is retired when a poll fails this long after the last successful one.
+_STALE_JOB_SECONDS = 3.0
+_OUTAGE_REMINDER_SECONDS = 300.0
 
 
-@dataclass
-class CudaEventQueueItem:
-    """Represents a pending status check with a CUDA event and callback."""
+def _deadline_from_timeout(timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
+    if not math.isfinite(timeout):
+        raise ValueError(f"timeout must be finite, got {timeout!r}")
+    return time.monotonic() + timeout
 
-    cuda_event: torch.cuda.Event
-    callback: Callable[[], None]
 
-
-def _make_client(miner_settings: MinerSettings, config: MinerRpcConfig) -> MiningClient:
-    if miner_settings.no_gateway:
-        return DummyMiningClient()
-    return MiningClient(config)
+def _make_client(
+    miner_settings: MinerSettings,
+    config: MinerRpcConfig,
+    *,
+    stop_event: threading.Event | None = None,
+) -> MiningClient:
+    return (
+        DummyMiningClient(miner_settings.offline_job_rotate_s)
+        if miner_settings.no_gateway
+        else MiningClient(config, stop_event=stop_event)
+    )
 
 
 class AsyncLoopManager:
     def __init__(
-        self, miner_rpc_config: MinerRpcConfig, miner_settings: MinerSettings | None
+        self,
+        miner_rpc_config: MinerRpcConfig,
+        miner_settings: MinerSettings | None,
+        *,
+        startup_fail_open: bool = False,
     ) -> None:
         self._conf = miner_settings if miner_settings is not None else MinerSettings()
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._mining_job: MiningJob | None = None
-        self._stop_event = asyncio.Event()
         self._client_config = miner_rpc_config
+        self._startup_fail_open = startup_fail_open
 
-        # pool and queue are for calculating proof infos
-        self._block_results: list[asyncio.Future[bool]] = []
-
-        # Queue and thread for async status checking
-        self._cuda_event_queue: asyncio.Queue[CudaEventQueueItem] = asyncio.Queue()
-
-        # Attrs initialized by AsyncLoopManager.start()
-        self._thread: Thread | None = None
-        self._pool: ThreadPoolExecutor | None = None
+        self._lifecycle_cond = threading.Condition(threading.Lock())
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
         self._client: MiningClient | None = None
+        self._stopping = False
+        self._starting = False
+        self._starting_thread_id: int | None = None
+        self._startup_rollback = False
+        self._stop_in_progress = False
+        self._restart_permitted = True
 
+        self._mining_job: MiningJob | None = None
+        self._mining_job_lock = threading.RLock()
+        self._submission_condition = threading.Condition(self._mining_job_lock)
         self._mining_job_changed_callbacks: list[Callable[[], None]] = []
+        self._last_poll_ok_at = 0.0
+        self._last_poll_failed = False
+        self._outage_reasons: set[str] = set()  # warned about in this outage
+        self._outage_warned_at = 0.0
 
-        # Counter for submitted blocks
-        self.blocks_submitted = 0
+        self._inner_hash_counter = 0
+        # Part of _inner_hash_counter already reported to the gateway; the poll
+        # thread sends the rest and advances this only once the report succeeds.
+        self._reported_hashes = 0
+        self._hash_counter_lock = threading.Lock()
 
-        # Inner hashes done but not yet reported to the gateway. Incremented from
-        # inference threads, drained by the async loop.
-        self._unreported_hashes = 0
-        self._hash_lock = threading.Lock()
+        self._submission_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._pending_submissions = 0
+        self._accepting_submissions = False
 
-        # Tracks CUDA events that have been scheduled but not yet fully processed
-        # (i.e. the callback hasn't fired yet). Used by wait_until_done_submitting_blocks
-        # to avoid returning before in-flight events have a chance to call handle_submit_block.
-        self._pending_cuda_events = 0
+        self._inflight_clients: set[MiningClient] = set()
+        self._inflight_lock = threading.Lock()
+        self._aborting = False
+        self._abort_event = threading.Event()
 
     def start(self) -> None:
-        """Start the async loop manager."""
-        if self._thread is not None or self._pool is not None or self._client is not None:
-            raise RuntimeError("Already started?")
+        with self._lifecycle_cond:
+            self._lifecycle_cond.wait_for(
+                lambda: not self._stop_in_progress and not self._startup_rollback
+            )
+            if not self._restart_permitted:
+                raise RuntimeError("Cannot restart after an abandoned submission shutdown")
+            if (
+                self._starting
+                or self._thread is not None
+                or self._submission_executor is not None
+                or self._client is not None
+            ):
+                raise RuntimeError("Already started?")
+            self._starting = True
+            self._starting_thread_id = threading.get_ident()
+            self._stopping = False
+            stop_event = threading.Event()
+            self._stop_event = stop_event
 
-        self._pool = ThreadPoolExecutor()
-        self._client = _make_client(self._conf, self._client_config)
-        # initialize the mining job synchronously for the first time
-        self._mining_job = self._client.get_mining_info()
-        self._thread = Thread(target=self._run_async_loop, daemon=True)
-        self._thread.start()
+        try:
+            self._start(stop_event)
+        except BaseException:
+            with self._lifecycle_cond:
+                self._startup_rollback = True
+                self._starting = False
+                self._starting_thread_id = None
+                self._lifecycle_cond.notify_all()
+            rollback_ok = False
+            try:
+                self.stop(wait_for_submissions=True)
+                rollback_ok = True
+            finally:
+                with self._lifecycle_cond:
+                    if not rollback_ok:
+                        self._restart_permitted = False
+                    self._startup_rollback = False
+                    self._lifecycle_cond.notify_all()
+            raise
+        else:
+            with self._lifecycle_cond:
+                self._starting = False
+                self._starting_thread_id = None
+                self._lifecycle_cond.notify_all()
 
-    def stop(self) -> None:
-        """Stop the async loop manager, wait for the thread to finish."""
-        if self._pool is not None:
-            self._pool.shutdown(wait=True, cancel_futures=True)
-            self._pool = None
+    def _get_initial_job(self, stop_event: threading.Event) -> tuple[bool, MiningJob | None]:
+        try:
+            connected = _make_client(self._conf, self._client_config, stop_event=stop_event)
+            with self._lifecycle_cond:
+                if self._stopping:
+                    publish = False
+                else:
+                    self._client = connected
+                    publish = True
+            if not publish:
+                with suppress(Exception):
+                    connected.close()
+                return False, None
+            return True, connected.get_mining_info()
+        except Exception as e:
+            self._discard_client()
+            with self._lifecycle_cond:
+                if self._stopping:
+                    return False, None
+            if not self._startup_fail_open:
+                raise
+            self._last_poll_failed = True
+            if isinstance(e, OSError):
+                self._outage_reasons.add(str(e))
+                self._outage_warned_at = time.monotonic()
+            _LOGGER.opt(exception=True).warning(
+                "No mining job at startup; serving continues without mining."
+            )
+            return True, None
 
-        if self._thread is not None:
-            if self._loop is not None and self._loop.is_running():
-                self._loop.call_soon_threadsafe(self._stop_event.set)
-            else:
-                _LOGGER.warning("Thread is alive but loop is dead?")
+    def _start(self, stop_event: threading.Event) -> None:
+        with self._submission_condition:
+            self._pending_submissions = 0
+            self._accepting_submissions = False
+        with self._inflight_lock:
+            self._inflight_clients.clear()
+            self._aborting = False
+            self._abort_event = threading.Event()
+        self._last_poll_failed = False
+        self._outage_reasons.clear()
+
+        self._submission_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._conf.submission_inflight_limit,
+            thread_name_prefix="block-submit",
+        )
+        continue_start, initial_job = self._get_initial_job(stop_event)
+        if not continue_start:
+            return
+
+        self._last_poll_ok_at = time.monotonic()
+        self._publish_mining_job(initial_job)
+        thread = threading.Thread(
+            target=self._poll_loop, args=(stop_event,), name="gateway-poll", daemon=True
+        )
+        with self._lifecycle_cond, self._submission_condition:
+            if self._stopping:
+                return
+            self._thread = thread
+            thread.start()
+            self._accepting_submissions = True
+
+    def stop(self, *, wait_for_submissions: bool = True) -> None:
+        """Stop polling and release executor, thread, and gateway connections."""
+        with self._lifecycle_cond:
+            self._lifecycle_cond.wait_for(lambda: not self._stop_in_progress)
+            self._stop_in_progress = True
+        try:
+            self._stop(
+                wait_for_submissions=wait_for_submissions,
+                abort_submissions=not wait_for_submissions,
+                abandon_restart=not wait_for_submissions,
+            )
+        finally:
+            with self._lifecycle_cond:
+                self._stop_in_progress = False
+                self._lifecycle_cond.notify_all()
+
+    def _detach_polling_client(
+        self,
+        *,
+        stopping: bool = False,
+        close_admission: bool = False,
+        abandon_restart: bool = False,
+    ) -> MiningClient | None:
+        with self._lifecycle_cond:
+            if stopping:
+                self._stopping = True
                 self._stop_event.set()
-            if self._thread is not threading.current_thread():
-                self._thread.join()
-            else:
-                _LOGGER.debug("Called `stop()` from managed thread?!")
-            self._thread = None
+            if close_admission:
+                with self._submission_condition:
+                    self._accepting_submissions = False
+                    if abandon_restart:
+                        self._restart_permitted = False
+                    self._submission_condition.notify_all()
+            client, self._client = self._client, None
+            return client
 
-        if self._client is not None:
-            self._client.close()
+    def _stop(
+        self,
+        *,
+        wait_for_submissions: bool,
+        abort_submissions: bool,
+        abandon_restart: bool,
+    ) -> None:
+        client = self._detach_polling_client(
+            stopping=True,
+            close_admission=True,
+            abandon_restart=abandon_restart,
+        )
+        if client is not None:
+            with suppress(Exception):
+                client.close()
+
+        with self._lifecycle_cond:
+            if self._starting_thread_id != threading.get_ident():
+                self._lifecycle_cond.wait_for(lambda: not self._starting)
+
+        if abort_submissions:
+            self.abort_pending_submissions()
+
+        executor, self._submission_executor = self._submission_executor, None
+        if executor is not None:
+            executor.shutdown(wait=wait_for_submissions, cancel_futures=True)
+
+        thread, self._thread = self._thread, None
+        if thread is not None and thread.ident is not None:
+            self._stop_event.set()
+            if thread is not threading.current_thread():
+                thread.join()
+
+        with self._lifecycle_cond:
             self._client = None
 
-    def get_mining_job(self) -> MiningJob:
-        return self._mining_job  # Simple read is atomic for Python objects
+    @property
+    def started(self) -> bool:
+        thread = self._thread
+        return thread is not None and thread.is_alive()
 
-    def done_submitting_blocks(self) -> bool:
-        return len(self._block_results) == 0
+    def abort_pending_submissions(self) -> None:
+        """Close sockets whose blocking RPC reads could stall shutdown."""
+        polling_client = self._detach_polling_client(stopping=True, close_admission=True)
+        with self._inflight_lock:
+            self._aborting = True
+            self._abort_event.set()
+            clients = list(self._inflight_clients)
+        if polling_client is not None:
+            clients.append(polling_client)
+        for client in clients:
+            with suppress(Exception):
+                client.close()
 
-    def handle_submit_block(
-        self, opened_block_info: OpenedBlockInfo, mining_job: MiningJob
-    ) -> None:
+    def get_mining_job(self) -> MiningJob | None:
+        with self._mining_job_lock:
+            return self._mining_job
+
+    def pending_submission_count(self) -> int:
+        """Proof submissions queued or running, each holding its opening's buffers.
+
+        A finished one may hold them for a moment after it leaves the count.
         """
-        Submit a block (in a separate async thread)
+        with self._submission_condition:
+            return self._pending_submissions
+
+    def wait_until_drained(self, timeout: float | None = None) -> bool:
+        """True once no proof submission is pending. False when ``timeout`` expires first.
+
+        Admission stays open: first stop calling ``handle_submit_block``, and let calls already
+        in it return. A finished submission may hold its opening's buffers for a moment after
+        ``True``. With ``timeout=None``, a hung gateway RPC blocks this until
+        ``abort_pending_submissions()``, which also ends polling and admission.
         """
+        deadline = _deadline_from_timeout(timeout)
+        with self._submission_condition:
+            while self._pending_submissions > 0:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    return False
+                self._submission_condition.wait(timeout=remaining)
+            return True
 
-        if self._loop is None:
-            raise AssertionError("Async loop is not started")
+    def wait_for_mining_job(self, timeout: float) -> MiningJob | None:
+        """The current mining job, waiting up to ``timeout`` seconds for one to be published."""
+        with self._submission_condition:
+            self._submission_condition.wait_for(lambda: self._mining_job is not None, timeout)
+            return self._mining_job
 
-        if self._pool is None:
-            raise AssertionError("Thread Pool Executor is not initialized")
-
-        def on_block_submitted() -> None:
-            self.blocks_submitted += 1
-
-        future = self._loop.run_in_executor(
-            self._pool,
-            self._submit_block,
-            self._conf,
-            opened_block_info,
-            mining_job,
-            self._client_config,
-            on_block_submitted,
-        )
-
-        self._block_results.append(future)
-
-    def schedule_status_check(
-        self, cuda_event: torch.cuda.Event, callback: Callable[[], None]
-    ) -> None:
-        """Queue a status check for async processing after kernel completion.
-
-        Args:
-            cuda_event: CUDA event to monitor for completion
-            callback: Function to call when the event completes
-        """
-        if not self._conf.enable_async_cuda_event_processing:
-            warnings.warn(
-                "Async CUDA event processing disabled, not scheduling callback", stacklevel=1
+    def _publish_mining_job(self, mining_job: MiningJob | None) -> bool:
+        """Publish ``mining_job``. A pinned job is cleared only while the manager stops."""
+        with self._submission_condition:
+            if mining_job == self._mining_job:
+                return False
+            if self._job_pinned() and not (mining_job is None and self._stop_in_progress):
+                return False
+            self._mining_job = mining_job
+            self._submission_condition.notify_all()
+        if mining_job is not None and self._conf.pin_mining_job:
+            _LOGGER.warning(
+                "MINER_PIN_MINING_JOB: mining this job for the life of the process; later "
+                "gateway jobs are ignored (benchmark mode, not protocol-valid)."
             )
-            return
-        assert self._cuda_event_queue, "Status check queue not initialized"
-        self._pending_cuda_events += 1
-        self._loop.call_soon_threadsafe(
-            self._cuda_event_queue.put_nowait,
-            CudaEventQueueItem(cuda_event=cuda_event, callback=callback),
-        )
+        for callback in self._mining_job_changed_callbacks:
+            try:
+                callback()
+            except Exception:
+                _LOGGER.opt(exception=True).warning(
+                    "Mining-job-changed callback raised; continuing."
+                )
+        return True
 
-    def wait_until_done_submitting_blocks(self) -> None:
-        while not self.done_submitting_blocks() or self._pending_cuda_events > 0:
-            b = next(iter(self._block_results), None)
-            if b is None or b.done():
-                # sleep a bit to let the async loop catch up
-                time.sleep(1.0)
-                continue
-
-            while not b.done():
-                time.sleep(0.1)
+    def _job_pinned(self) -> bool:
+        return self._conf.pin_mining_job and self._mining_job is not None
 
     def register_mining_job_changed_callback(self, callback: Callable[[], None]) -> None:
         self._mining_job_changed_callbacks.append(callback)
 
-    def increment_inner_hashes(self, count: int) -> None:
-        """Count inner hashes for the next report to the gateway."""
-        with self._hash_lock:
-            self._unreported_hashes += count
+    def increment_credited_hashes(self, count: int) -> None:
+        if count < 0:
+            raise ValueError(f"credited hash count must be non-negative, got {count}")
+        with self._hash_counter_lock:
+            self._inner_hash_counter += count
 
-    async def _report_inner_hashes(self) -> None:
-        with self._hash_lock:
-            amount, self._unreported_hashes = self._unreported_hashes, 0
+    @property
+    def credited_hashes(self) -> int:
+        with self._hash_counter_lock:
+            return self._inner_hash_counter
+
+    def _report_credited_hashes(self) -> None:
+        """Send the gateway the hashes credited since the last successful report.
+
+        Called from the poll thread, which owns ``self._client``; skipped while
+        disconnected, and the amount is sent once the poll reconnects. At least
+        once: if the gateway counts a report but its reply is lost, the amount
+        is sent again, so the gateway's total can overcount by one report interval.
+        """
+        with self._lifecycle_cond:
+            client = self._client
+        if client is None:
+            return
+        with self._hash_counter_lock:
+            credited = self._inner_hash_counter
+            amount = credited - self._reported_hashes
         if amount <= 0:
             return
         try:
-            await asyncio.to_thread(self._client.increment_inner_hash_counter, amount)
+            client.increment_inner_hash_counter(amount)
         except Exception:
-            # Keep the count for the next attempt.
-            with self._hash_lock:
-                self._unreported_hashes += amount
-            _LOGGER.exception("Failed to report inner hashes")
+            # Not marked reported, so the next report sends it again.
+            _LOGGER.opt(exception=True).warning("Failed to report inner hashes")
+            return
+        with self._hash_counter_lock:
+            self._reported_hashes = credited
 
-    def _run_async_loop(self) -> None:
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
+    def _reserve_submission(
+        self,
+        mining_job: MiningJob,
+        *,
+        timeout: float | None,
+    ) -> concurrent.futures.ThreadPoolExecutor | None:
+        deadline = _deadline_from_timeout(timeout)
+        wait_started: float | None = None
+        outcome = "not-started"
         try:
-            self._loop.run_until_complete(self._async_main())
-        finally:
-            if self._loop is not None:  # don't throw exception in finally
-                self._loop.close()
-            self._loop = None
+            with self._submission_condition:
+                while True:
+                    if mining_job != self._mining_job:
+                        outcome = "job-replaced"
+                        return None
+                    executor = self._submission_executor
+                    if not self._accepting_submissions or executor is None:
+                        outcome = "admission-closed"
+                        return None
+                    if self._pending_submissions < self._conf.submission_inflight_limit:
+                        self._pending_submissions += 1
+                        outcome = "capacity-recovered"
+                        return executor
 
-    async def _async_main(self) -> None:
-        async with asyncio.TaskGroup() as tg:
-            tg.create_task(self._update_gateway_loop(), name="update_gateway")
-
-            if self._conf.enable_async_cuda_event_processing:
-                tg.create_task(self._process_cuda_events_loop(), name="async_cuda_event_processing")
-
-    async def _update_gateway_loop(self) -> None:
-        assert self._client is not None, "Not started? Bug?"
-        while not self._stop_event.is_set():
-            try:
-                while self._block_results and self._block_results[0].done():
-                    # If there's an exception, we find it in the next line
-                    await self._block_results.pop(0)
-            except Exception:
-                _LOGGER.exception("Failed to reap async results.")
-
-            try:
-                new_mining_job = await asyncio.to_thread(self._client.get_mining_info)
-                if new_mining_job != self._mining_job:
-                    if self._conf.print_header_hash:
-                        _LOGGER.info(
-                            f"Got mining job - Header Bytes: {self._mining_job.incomplete_header_bytes.hex()}, "
-                            f"Target: {self._mining_job.target}"
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        outcome = "timeout"
+                        return None
+                    if wait_started is None:
+                        wait_started = time.monotonic()
+                        budget = (
+                            "without a deadline" if timeout is None else f"for up to {timeout:.3f}s"
                         )
-                    for c in self._mining_job_changed_callbacks:
-                        c()
-                self._mining_job = new_mining_job
-            except Exception:
-                _LOGGER.exception("Failed to get mining info")
-            await self._report_inner_hashes()
-            await asyncio.sleep(1.0)  # Update every second
+                        _LOGGER.warning(
+                            f"Proof submission capacity saturated; handoff waiting {budget} "
+                            f"(pending={self._pending_submissions}/{self._conf.submission_inflight_limit})."
+                        )
+                    self._submission_condition.wait(timeout=remaining)
+        finally:
+            if wait_started is not None:
+                elapsed = time.monotonic() - wait_started
+                if outcome == "timeout":
+                    _LOGGER.error(
+                        f"Proof submission capacity wait timed out (waited={elapsed:.3f}s)."
+                    )
+                else:
+                    _LOGGER.info(
+                        f"Proof submission capacity wait ended: {outcome} (waited={elapsed:.3f}s)."
+                    )
 
-    async def _process_cuda_events_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                item = await asyncio.wait_for(self._cuda_event_queue.get(), timeout=10)
-            except TimeoutError:
-                # check the stop event
-                continue
+    def _release_pending_submission(self) -> None:
+        with self._submission_condition:
+            if self._pending_submissions <= 0:
+                raise RuntimeError("proof-submission ownership underflow")
+            self._pending_submissions -= 1
+            self._submission_condition.notify_all()
 
-            while not item.cuda_event.query():
-                await asyncio.sleep(0.01)
-
-            # callback should be fast (setup and call `handle_submit_block`)
-            try:
-                item.callback(self.handle_submit_block)
-            except Exception:
-                _LOGGER.exception("Caught exception in CUDA event callback")
-            finally:
-                self._pending_cuda_events -= 1
-
-        _LOGGER.info("Status check polling loop stopped")
-
-    def __del__(self) -> None:
-        """Cleanup when MiningState is destroyed."""
-        self.stop()
-
-    @staticmethod
-    def _submit_block(
-        miner_settings: MinerSettings,
+    def handle_submit_block(
+        self,
         opened_block_info: OpenedBlockInfo,
         mining_job: MiningJob,
-        miner_rpc_config: MinerRpcConfig,
-        on_block_submitted: Callable[[], None],
+        *,
+        timeout: float | None = None,
     ) -> bool:
-        """Submit a block to the gateway.
-
-        The PoW check has already been performed in the kernel during mining.
-        We directly create the proof and submit it.
-        """
-        _LOGGER.info("Block found, creating proof for submission.")
-
-        # Create PlainProof from OpenedBlockInfo using non-noised A and B
-        plain_proof = create_proof(opened_block_info, mining_job.incomplete_header_bytes)
-        _LOGGER.debug("Created plain proof")
-
-        # Crossover guard: an MoE proof cannot be certified before the fork.
-        try:
-            check_cert_version_eligible(mining_job.cert_version, plain_proof)
-        except ValueError as e:
-            _LOGGER.warning(f"Skipping block submission: {e}")
+        """Reserve bounded capacity, snapshot inputs, and queue proof construction + RPC."""
+        _deadline_from_timeout(timeout)
+        if (
+            self._conf.no_gateway
+            or self._conf.skip_block_submission
+            or not is_plain_fp8_job(mining_job)
+        ):
             return False
 
-        if miner_settings.debug:
-            _LOGGER.debug("Verifying plain proof in debug mode")
-            block_header = IncompleteBlockHeader.from_bytes(mining_job.incomplete_header_bytes)
-            is_valid, message = verify_plain_proof_for_cert_version(
-                mining_job.cert_version, block_header, plain_proof
+        executor = self._reserve_submission(mining_job, timeout=timeout)
+        if executor is None:
+            return False
+        try:
+            owned_opening = opened_block_info.owned_copy()
+            owned_job = MiningJob(
+                incomplete_header_bytes=bytes(mining_job.incomplete_header_bytes),
+                target=mining_job.target,
+                cert_version=mining_job.cert_version,
+                ancestor_headers=[bytes(h) for h in mining_job.ancestor_headers],
             )
-            if not is_valid:
-                raise AssertionError(f"Plain proof verification failed: {message}")
-            _LOGGER.debug("Plain proof verified")
+        except BaseException:
+            self._release_pending_submission()
+            raise
 
-        with _make_client(miner_settings, miner_rpc_config) as client:
-            client.submit_plain_proof(plain_proof, mining_job)
-
-        on_block_submitted()
-
-        _LOGGER.info("Submitted plain proof to gateway")
-        _LOGGER.debug(f"Proof info: {opened_block_info=}, {mining_job.to_dict()=}, {plain_proof=}")
-
+        try:
+            future = executor.submit(self._submit_block, owned_opening, owned_job)
+        except RuntimeError:
+            self._release_pending_submission()
+            _LOGGER.warning("Dropping found block: submission runtime is shutting down.")
+            return False
+        future.add_done_callback(self._submission_finished)
         return True
+
+    def _submission_finished(self, future: concurrent.futures.Future[bool]) -> None:
+        try:
+            future.result()
+        except concurrent.futures.CancelledError:
+            _LOGGER.warning("Queued block submission was cancelled during shutdown.")
+        except Exception as exc:
+            # Omit traceback so Loguru diagnose=True cannot dump proof/job locals. An
+            # OSError's text carries neither, and says why the connection failed.
+            reason = f": {exc}" if isinstance(exc, OSError) else ""
+            _LOGGER.error(f"Block submission failed ({type(exc).__name__}){reason}.")
+        finally:
+            self._release_pending_submission()
+
+    def _submit_block(self, opened_block_info: OpenedBlockInfo, mining_job: MiningJob) -> bool:
+        if self._conf.no_gateway or self._conf.skip_block_submission:
+            return False
+        with self._inflight_lock:
+            if self._aborting:
+                _LOGGER.warning("Dropping found block: async loop manager is shutting down.")
+                return False
+            abort_event = self._abort_event
+        client = _make_client(self._conf, self._client_config, stop_event=abort_event)
+        with self._inflight_lock:
+            if self._aborting:
+                client.close()
+                _LOGGER.warning("Dropping found block: async loop manager is shutting down.")
+                return False
+            self._inflight_clients.add(client)
+        try:
+            with client:
+                proof = submit_opened_block(opened_block_info, mining_job, client)
+        finally:
+            with self._inflight_lock:
+                self._inflight_clients.discard(client)
+        if proof is None:
+            _LOGGER.info("Lottery winner was not jackpot-admissible; filtered before RPC.")
+            return False
+        _LOGGER.info("FP8 proof handed to the gateway submission queue.")
+        return True
+
+    def _discard_client(self, expected: MiningClient | None = None) -> None:
+        with self._lifecycle_cond:
+            if expected is not None and self._client is not expected:
+                return
+            client, self._client = self._client, None
+        if client is not None:
+            with suppress(Exception):
+                client.close()
+
+    def _polling_client(self, stop_event: threading.Event) -> MiningClient | None:
+        with self._lifecycle_cond:
+            if self._stopping:
+                return None
+            if self._client is not None:
+                return self._client
+
+        connected = _make_client(self._conf, self._client_config, stop_event=stop_event)
+        with self._lifecycle_cond:
+            if self._stopping:
+                published = None
+            elif self._client is None:
+                self._client = connected
+                return connected
+            else:
+                published = self._client
+        with suppress(Exception):
+            connected.close()
+        return published
+
+    def _poll_once(self, stop_event: threading.Event) -> bool:
+        """Poll the gateway once; return False when the loop should exit."""
+        client: MiningClient | None = None
+        try:
+            client = self._polling_client(stop_event)
+            if client is None:
+                return False
+            new_job = client.get_mining_info()
+        except Exception as e:
+            if client is not None:
+                self._discard_client(client)
+            if stop_event.is_set():
+                return False
+            self._last_poll_failed = True
+            # An OSError means the gateway is unreachable: warn once per distinct reason
+            # in an outage and then as a periodic reminder, not once per retry. Other
+            # errors are unexpected, keep their traceback, and end the outage so a later
+            # connect failure warns again.
+            if not isinstance(e, OSError):
+                self._outage_reasons.clear()
+                _LOGGER.exception("Failed to get mining info")
+            elif (
+                str(e) not in self._outage_reasons
+                or time.monotonic() - self._outage_warned_at >= _OUTAGE_REMINDER_SECONDS
+            ):
+                self._outage_reasons.add(str(e))
+                self._outage_warned_at = time.monotonic()
+                silent_for = self._outage_warned_at - self._last_poll_ok_at
+                _LOGGER.warning(
+                    f"Cannot reach the gateway (no successful poll for {silent_for:.0f}s), "
+                    f"retrying: {e}"
+                )
+            if (
+                self.get_mining_job() is not None
+                and time.monotonic() - self._last_poll_ok_at >= _STALE_JOB_SECONDS
+            ):
+                _LOGGER.warning(
+                    f"Retiring a stale mining job: no successful poll for {_STALE_JOB_SECONDS:g}s."
+                )
+                self._publish_mining_job(None)
+        else:
+            if self._last_poll_failed:
+                _LOGGER.info("Polling the gateway works again.")
+            self._last_poll_failed = False
+            self._outage_reasons.clear()
+            self._last_poll_ok_at = time.monotonic()
+            self._publish_mining_job(new_job)
+        return True
+
+    def _teardown_after_poll_crash(self) -> None:
+        with self._lifecycle_cond:
+            if self._stop_in_progress:
+                return
+            self._stop_in_progress = True
+        try:
+            with suppress(Exception):
+                self._publish_mining_job(None)
+            self._stop(
+                wait_for_submissions=True,
+                abort_submissions=True,
+                abandon_restart=False,
+            )
+        finally:
+            with self._lifecycle_cond:
+                self._stop_in_progress = False
+                self._lifecycle_cond.notify_all()
+
+    def _poll_loop(self, stop_event: threading.Event) -> None:
+        try:
+            next_report_at = time.monotonic()
+            while not stop_event.is_set():
+                if self._job_pinned():
+                    # A pinned job ignores every later poll result: only report hashes.
+                    while not stop_event.wait(_REPORT_INTERVAL_SECONDS):
+                        self._report_credited_hashes()
+                    return
+                if not self._poll_once(stop_event):
+                    return
+                if time.monotonic() >= next_report_at:
+                    next_report_at = time.monotonic() + _REPORT_INTERVAL_SECONDS
+                    self._report_credited_hashes()
+                stop_event.wait(
+                    _RETRY_INTERVAL_SECONDS if self._last_poll_failed else _POLL_INTERVAL_SECONDS
+                )
+        except Exception:
+            _LOGGER.exception("Async loop manager thread crashed")
+            self._teardown_after_poll_crash()

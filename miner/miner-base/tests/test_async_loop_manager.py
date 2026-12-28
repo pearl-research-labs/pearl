@@ -1,233 +1,972 @@
-import asyncio
+"""Behavioral tests for AsyncLoopManager polling, admission, backpressure, and drain."""
+
+import errno
+import math
+import shutil
+import socket as socket_module
+import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from concurrent.futures import Future
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
-import torch
-from miner_base.async_loop_manager import AsyncLoopManager, CudaEventQueueItem
-from miner_base.gateway_client import MinerRpcConfig, MiningClient
+from miner_base.async_loop_manager import AsyncLoopManager
+from miner_base.gateway_client import DummyMiningClient, MiningClient
 from miner_base.settings import MinerSettings
-from pearl_gateway.comm.dataclasses import MiningJob, OpenedBlockInfo
+from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
+from pearl_gateway.comm.dataclasses import MiningJob
+from pearl_gateway.config import MinerRpcConfig
+
+_TIMEOUT_S = 5.0
 
 
 @pytest.fixture
-def miner_config():
+def tmp_path() -> Iterator[Path]:
+    """Keep Linux AF_UNIX listener paths below the 108-byte kernel limit."""
+    path = Path(tempfile.mkdtemp(prefix="miner-base-", dir="/tmp"))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def miner_config() -> MinerRpcConfig:
     return MinerRpcConfig(transport="uds", socket_path="/temp/gateway.pipe")
 
 
 @pytest.fixture
-def mock_mining_job():
-    mock_job = Mock(spec=MiningJob)
-    mock_job.incomplete_header_bytes = b"test_bytes"
-    mock_job.target = "test_target"
-    return mock_job
+def mock_mining_job() -> Mock:
+    job = Mock(spec=MiningJob)
+    job.incomplete_header_bytes = b"test_bytes"
+    job.target = 12345
+    job.cert_version = CertificateVersion.PLAIN_FP8
+    job.ancestor_headers = [b"parent_header"]
+    return job
 
 
-class TestAsyncLoopManagerInit:
-    def test_init_with_default_settings(self, miner_config):
-        manager = AsyncLoopManager(miner_config, None)
-
-        assert isinstance(manager._conf, MinerSettings)
-        assert manager._client_config == miner_config
-        assert manager._mining_job is None
-
-    def test_init_multiple_instances_independent(self):
-        config1 = MinerRpcConfig(transport="uds", socket_path="/temp/gateway1.pipe")
-        config2 = MinerRpcConfig(transport="uds", socket_path="/temp/gateway2.pipe")
-
-        manager1 = AsyncLoopManager(config1, MinerSettings())
-        manager2 = AsyncLoopManager(config2, MinerSettings())
-
-        assert manager1._stop_event is not manager2._stop_event
-        assert manager1._cuda_event_queue is not manager2._cuda_event_queue
-        assert manager1._block_results is not manager2._block_results
-
-
-class TestAsyncLoopManagerStartStop:
+class TestLifecycle:
     @patch("miner_base.async_loop_manager._make_client")
-    def test_start_initializes_components(self, mock_make_client, miner_config, mock_mining_job):
-        mock_client = Mock(spec=MiningClient)
-        mock_client.get_mining_info.return_value = mock_mining_job
-        mock_make_client.return_value = mock_client
+    def test_start_stop_and_restart(self, mock_make_client, miner_config, mock_mining_job):
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.return_value = mock_mining_job
+        mock_make_client.return_value = client
 
         manager = AsyncLoopManager(miner_config, None)
+        assert not manager.started
+        manager.stop()  # stop before start is safe
+
         manager.start()
-
-        assert manager._thread is not None
-        assert manager._thread.daemon is True
-        assert manager._pool is not None
-        assert manager._client is mock_client
-
-        manager.stop()
-
-    @patch("miner_base.async_loop_manager._make_client")
-    def test_start_raises_if_already_started(self, mock_make_client, miner_config, mock_mining_job):
-        mock_client = Mock(spec=MiningClient)
-        mock_client.get_mining_info.return_value = mock_mining_job
-        mock_make_client.return_value = mock_client
-
-        manager = AsyncLoopManager(miner_config, None)
-        manager.start()
-
+        assert manager.started
+        assert manager.get_mining_job() is mock_mining_job
         with pytest.raises(RuntimeError, match="Already started"):
             manager.start()
 
         manager.stop()
+        assert not manager.started
+        client.close.assert_called()
+
+        # Clean stop permits restart
+        manager.start()
+        assert manager.started
+        manager.stop()
 
     @patch("miner_base.async_loop_manager._make_client")
-    def test_stop_cleans_up_components(self, mock_make_client, miner_config, mock_mining_job):
-        mock_client = Mock(spec=MiningClient)
-        mock_client.get_mining_info.return_value = mock_mining_job
-        mock_make_client.return_value = mock_client
+    def test_failed_start_rolls_back_and_can_retry(
+        self, mock_make_client, miner_config, mock_mining_job
+    ):
+        failed = Mock(spec=MiningClient)
+        failed.get_mining_info.side_effect = RuntimeError("gateway unavailable")
+        healthy = Mock(spec=MiningClient)
+        healthy.get_mining_info.return_value = mock_mining_job
+        mock_make_client.side_effect = [failed, healthy]
 
+        manager = AsyncLoopManager(miner_config, None)
+        with pytest.raises(RuntimeError, match="gateway unavailable"):
+            manager.start()
+
+        failed.close.assert_called_once_with()
+        assert not manager.started
+        assert manager._submission_executor is None
+
+        manager.start()
+        try:
+            assert manager.started
+            assert manager.get_mining_job() is mock_mining_job
+        finally:
+            manager.stop()
+
+    @patch("miner_base.async_loop_manager._make_client")
+    def test_startup_fail_open_continues_without_job(self, mock_make_client, miner_config):
+        mock_make_client.side_effect = ConnectionRefusedError("gateway down")
+        manager = AsyncLoopManager(miner_config, None, startup_fail_open=True)
+        manager.start()
+        try:
+            assert manager.started
+            assert manager.get_mining_job() is None
+        finally:
+            manager.stop()
+
+    @patch("miner_base.async_loop_manager._make_client")
+    def test_abandoned_shutdown_forbids_restart(
+        self, mock_make_client, miner_config, mock_mining_job
+    ):
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.return_value = mock_mining_job
+        mock_make_client.return_value = client
         manager = AsyncLoopManager(miner_config, None)
         manager.start()
-        time.sleep(0.1)
-        manager.stop()
+        manager.stop(wait_for_submissions=False)
 
-        assert manager._thread is None
-        assert manager._pool is None
-        mock_client.close.assert_called_once()
+        with pytest.raises(RuntimeError, match="Cannot restart"):
+            manager.start()
 
-    def test_stop_without_start_is_safe(self, miner_config):
+    @patch("miner_base.async_loop_manager._make_client")
+    def test_one_failed_poll_after_start_keeps_the_job(
+        self, mock_make_client, miner_config, mock_mining_job, monkeypatch
+    ):
+        monkeypatch.setattr("miner_base.async_loop_manager._RETRY_INTERVAL_SECONDS", 0.01)
+        recovered = threading.Event()
+        answers = iter([mock_mining_job, ConnectionError("blip")])
+
+        def get():
+            answer = next(answers, None)
+            if isinstance(answer, Exception):
+                raise answer
+            if answer is None:
+                recovered.set()
+            return mock_mining_job
+
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.side_effect = get
+        mock_make_client.return_value = client
+
         manager = AsyncLoopManager(miner_config, None)
-        manager.stop()
+        published = []
+        manager.register_mining_job_changed_callback(
+            lambda: published.append(manager.get_mining_job())
+        )
+        manager.start()
+        try:
+            assert recovered.wait(timeout=_TIMEOUT_S)
+            assert published == [mock_mining_job]
+        finally:
+            manager.stop()
 
 
-class TestAsyncLoopManagerGetMiningJob:
-    def test_get_mining_job_returns_current_job(self, miner_config):
-        manager = AsyncLoopManager(miner_config, None)
+class _PollClock:
+    """Stands in for ``time`` and the poll thread's stop event: a wait advances the clock."""
 
-        assert manager.get_mining_job() is None
+    def __init__(self, until: float) -> None:
+        self.now = 0.0
+        self.until = until
+        self.on_wait = lambda: None
 
-        mock_job = Mock(spec=MiningJob)
-        manager._mining_job = mock_job
+    def monotonic(self) -> float:
+        return self.now
 
-        assert manager.get_mining_job() is mock_job
+    def is_set(self) -> bool:
+        return self.now >= self.until
 
-    def test_get_mining_job_concurrent_access_no_crash(self, miner_config):
-        manager = AsyncLoopManager(miner_config, None)
-        results = []
-
-        def reader():
-            for _ in range(100):
-                results.append(manager.get_mining_job())
-                time.sleep(0.001)
-
-        def writer():
-            for _ in range(50):
-                manager._mining_job = Mock(spec=MiningJob)
-                time.sleep(0.002)
-
-        reader_thread = threading.Thread(target=reader)
-        writer_thread = threading.Thread(target=writer)
-
-        reader_thread.start()
-        writer_thread.start()
-        reader_thread.join()
-        writer_thread.join()
-
-        assert len(results) == 100
+    def wait(self, timeout: float) -> bool:
+        self.now += timeout
+        self.on_wait()
+        return self.is_set()
 
 
-class TestAsyncLoopManagerHandleSubmitBlock:
-    def test_handle_submit_block_no_loop_raises(self, miner_config):
-        manager = AsyncLoopManager(miner_config, None)
+class TestPollTiming:
+    """The poll loop on a fake clock, so no result depends on how fast the host is."""
 
-        with pytest.raises(AssertionError, match="Async loop is not started"):
-            manager.handle_submit_block(Mock(spec=OpenedBlockInfo), Mock(spec=MiningJob))
+    @staticmethod
+    def _run(monkeypatch, manager, clock, get_mining_info) -> tuple[Mock, list]:
+        """Run the poll loop until ``clock.until``; return the client and the published jobs."""
+        monkeypatch.setattr("miner_base.async_loop_manager.time", clock)
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.side_effect = lambda: get_mining_info(clock.now)
+        published = []
+        manager.register_mining_job_changed_callback(
+            lambda: published.append((clock.now, manager.get_mining_job()))
+        )
+        with patch("miner_base.async_loop_manager._make_client", return_value=client):
+            manager._poll_loop(clock)
+        return client, published
 
-    def test_handle_submit_block_no_pool_raises(self, miner_config):
-        manager = AsyncLoopManager(miner_config, None)
-        manager._loop = Mock()
-
-        with pytest.raises(AssertionError, match="Thread Pool Executor is not initialized"):
-            manager.handle_submit_block(Mock(spec=OpenedBlockInfo), Mock(spec=MiningJob))
-
-
-class TestAsyncLoopManagerScheduleStatusCheck:
-    def test_schedule_status_check_queues_item(self, miner_config):
-        settings = MinerSettings()
-        settings.enable_async_cuda_event_processing = True
-
-        manager = AsyncLoopManager(miner_config, settings)
-        mock_loop = Mock()
-        manager._loop = mock_loop
-
-        mock_cuda_event = Mock(spec=torch.cuda.Event)
-        mock_callback = Mock()
-
-        manager.schedule_status_check(mock_cuda_event, mock_callback)
-
-        mock_loop.call_soon_threadsafe.assert_called_once()
-        args = mock_loop.call_soon_threadsafe.call_args[0]
-        assert args[0] == manager._cuda_event_queue.put_nowait
-        assert isinstance(args[1], CudaEventQueueItem)
-        assert args[1].cuda_event is mock_cuda_event
-        assert args[1].callback is mock_callback
-
-    def test_schedule_status_check_disabled_warns(self, miner_config):
-        settings = MinerSettings()
-        settings.enable_async_cuda_event_processing = False
-
-        manager = AsyncLoopManager(miner_config, settings)
-
-        with pytest.warns(UserWarning, match="Async CUDA event processing disabled"):
-            manager.schedule_status_check(Mock(spec=torch.cuda.Event), Mock())
-
-
-class TestAsyncLoopManagerMiningJobCallbacks:
-    def test_register_multiple_callbacks(self, miner_config):
+    def test_job_change_is_seen_within_a_tenth_of_a_second(self, miner_config, monkeypatch):
+        old, new = Mock(spec=MiningJob), Mock(spec=MiningJob)
         manager = AsyncLoopManager(miner_config, None)
 
-        callback1 = Mock()
-        callback2 = Mock()
+        _, published = self._run(
+            monkeypatch, manager, _PollClock(2.0), lambda now: old if now < 0.55 else new
+        )
 
-        manager.register_mining_job_changed_callback(callback1)
-        manager.register_mining_job_changed_callback(callback2)
+        (_, first), (seen_at, second) = published
+        assert (first, second) == (old, new)
+        assert seen_at - 0.55 <= 0.1
 
-        assert len(manager._mining_job_changed_callbacks) == 2
-        assert callback1 in manager._mining_job_changed_callbacks
-        assert callback2 in manager._mining_job_changed_callbacks
+    def test_half_second_stall_keeps_the_job(self, miner_config, mock_mining_job, monkeypatch):
+        def get(now):
+            if 1.0 <= now < 1.5:
+                raise ConnectionError("stalled")
+            return mock_mining_job
+
+        manager = AsyncLoopManager(miner_config, None)
+        _, published = self._run(monkeypatch, manager, _PollClock(6.0), get)
+
+        assert [job for _, job in published] == [mock_mining_job]
+
+    def test_dead_gateway_retires_the_job_and_is_retried_once_a_second(
+        self, miner_config, mock_mining_job, monkeypatch
+    ):
+        answered, failed = [], []
+
+        def get(now):
+            if now < 1.0:
+                answered.append(now)
+                return mock_mining_job
+            failed.append(now)
+            raise ConnectionError("gateway down")
+
+        manager = AsyncLoopManager(miner_config, None)
+        _, published = self._run(monkeypatch, manager, _PollClock(8.0), get)
+
+        (_, first), (retired_at, second) = published
+        assert (first, second) == (mock_mining_job, None)
+        assert 2.5 <= retired_at - answered[-1] <= 3.5
+        assert [b - a for a, b in zip(failed, failed[1:], strict=False)] == pytest.approx(
+            [1.0] * (len(failed) - 1)
+        )
+
+    @pytest.mark.parametrize("pinned", [False, True])
+    def test_hashes_are_reported_at_most_once_a_second(
+        self, pinned, miner_config, mock_mining_job, monkeypatch
+    ):
+        manager = AsyncLoopManager(miner_config, MinerSettings(pin_mining_job=pinned))
+        clock = _PollClock(10.0)
+        clock.on_wait = lambda: manager.increment_credited_hashes(1)
+        reported_at = []
+        real_report = manager._report_credited_hashes
+
+        def report():
+            before = manager._reported_hashes
+            real_report()
+            if manager._reported_hashes != before:
+                reported_at.append(clock.now)
+
+        monkeypatch.setattr(manager, "_report_credited_hashes", report)
+        self._run(monkeypatch, manager, clock, lambda _now: mock_mining_job)
+
+        gaps = [b - a for a, b in zip(reported_at, reported_at[1:], strict=False)]
+        assert len(reported_at) >= 8
+        assert min(gaps) >= 0.999
+        assert max(gaps) <= 1.15
+
+
+class TestAdmissionAndAccounting:
+    def test_credited_hashes(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        assert manager.credited_hashes == 0
+        manager.increment_credited_hashes(100)
+        manager.increment_credited_hashes(50)
+        assert manager.credited_hashes == 150
+        with pytest.raises(ValueError, match="non-negative"):
+            manager.increment_credited_hashes(-1)
+
+    def test_pending_submission_count_starts_at_zero(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        assert manager.pending_submission_count() == 0
+
+    def test_no_gateway_refuses_before_proof_construction(self, miner_config):
+        manager = AsyncLoopManager(miner_config, MinerSettings(no_gateway=True))
+        manager.start()
+        try:
+            job = manager.get_mining_job()
+            assert job is not None
+            with (
+                patch("miner_base.async_loop_manager.submit_opened_block") as mock_submit,
+                patch("miner_base.async_loop_manager._make_client") as mock_client,
+            ):
+                assert not manager.handle_submit_block(Mock(), job)
+            mock_submit.assert_not_called()
+            mock_client.assert_not_called()
+        finally:
+            manager.stop()
+
+    def test_non_finite_timeout_rejected(self, miner_config, mock_mining_job):
+        manager = AsyncLoopManager(miner_config, MinerSettings(no_gateway=True))
+        for bad in (math.nan, math.inf, -math.inf):
+            with pytest.raises(ValueError, match="finite"):
+                manager.handle_submit_block(Mock(), mock_mining_job, timeout=bad)
+            with pytest.raises(ValueError, match="finite"):
+                manager.wait_until_drained(timeout=bad)
 
 
 class TestReportInnerHashes:
-    def test_report_sends_drained_amount(self, miner_config):
+    def test_report_sends_unreported_amount(self, miner_config):
         manager = AsyncLoopManager(miner_config, None)
-        manager._client = Mock(spec=MiningClient)
+        client = manager._client = Mock(spec=MiningClient)
 
-        manager.increment_inner_hashes(5)
-        asyncio.run(manager._report_inner_hashes())
+        manager.increment_credited_hashes(5)
+        manager._report_credited_hashes()
+        manager._report_credited_hashes()  # nothing new: no second call
 
-        manager._client.increment_inner_hash_counter.assert_called_once_with(5)
-        assert manager._unreported_hashes == 0
+        client.increment_inner_hash_counter.assert_called_once_with(5)
+        assert manager.credited_hashes == 5
 
-    def test_failed_report_keeps_amount_for_retry(self, miner_config):
+    def test_failed_report_is_retried(self, miner_config):
         manager = AsyncLoopManager(miner_config, None)
-        manager._client = Mock(spec=MiningClient)
-        manager._client.increment_inner_hash_counter.side_effect = ConnectionError
+        client = manager._client = Mock(spec=MiningClient)
+        client.increment_inner_hash_counter.side_effect = [ConnectionError, None]
 
-        manager.increment_inner_hashes(5)
-        asyncio.run(manager._report_inner_hashes())
+        manager.increment_credited_hashes(5)
+        manager._report_credited_hashes()
+        manager._report_credited_hashes()
 
-        assert manager._unreported_hashes == 5
+        assert [c.args for c in client.increment_inner_hash_counter.call_args_list] == [(5,), (5,)]
 
     def test_increments_during_a_failed_report_are_not_lost(self, miner_config):
         manager = AsyncLoopManager(miner_config, None)
-        client = Mock(spec=MiningClient)
-        manager._client = client
+        client = manager._client = Mock(spec=MiningClient)
+        calls: list[int] = []
 
-        def fail_first(_amount):
-            if fail_first.calls == 0:
-                fail_first.calls += 1
-                manager.increment_inner_hashes(3)  # arrives during the failed await
+        def fail_first(amount):
+            calls.append(amount)
+            if len(calls) == 1:
+                manager.increment_credited_hashes(3)  # arrives during the failed report
                 raise ConnectionError
 
-        fail_first.calls = 0
         client.increment_inner_hash_counter.side_effect = fail_first
 
-        manager.increment_inner_hashes(5)
-        asyncio.run(manager._report_inner_hashes())  # fails; must keep 5 + 3
+        manager.increment_credited_hashes(5)
+        manager._report_credited_hashes()  # fails; must keep 5 + 3
+        manager._report_credited_hashes()
 
-        assert manager._unreported_hashes == 8
+        assert calls == [5, 8]
+
+    def test_increments_during_a_successful_report_are_sent_next(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        client = manager._client = Mock(spec=MiningClient)
+        calls: list[int] = []
+
+        def report(amount):
+            calls.append(amount)
+            if len(calls) == 1:
+                manager.increment_credited_hashes(3)
+
+        client.increment_inner_hash_counter.side_effect = report
+
+        manager.increment_credited_hashes(5)
+        manager._report_credited_hashes()
+        manager._report_credited_hashes()
+
+        assert calls == [5, 3]
+
+    @patch("miner_base.async_loop_manager._make_client")
+    def test_poll_loop_reports_credited_hashes(
+        self, mock_make_client, miner_config, mock_mining_job, monkeypatch
+    ):
+        monkeypatch.setattr("miner_base.async_loop_manager._REPORT_INTERVAL_SECONDS", 0.01)
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.return_value = mock_mining_job
+        reported = threading.Event()
+        client.increment_inner_hash_counter.side_effect = lambda _amount: reported.set()
+        mock_make_client.return_value = client
+
+        manager = AsyncLoopManager(miner_config, MinerSettings(no_gateway=False))
+        manager.start()
+        try:
+            manager.increment_credited_hashes(7)
+            assert reported.wait(timeout=_TIMEOUT_S)
+            client.increment_inner_hash_counter.assert_called_with(7)
+        finally:
+            manager.stop()
+
+    def test_offline_client_accepts_reports(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        manager._client = DummyMiningClient()
+        manager.increment_credited_hashes(5)
+
+        with patch("miner_base.async_loop_manager._LOGGER") as logger:
+            manager._report_credited_hashes()
+
+        logger.opt.assert_not_called()
+        assert manager._reported_hashes == 5
+
+    def test_offline_job_is_fixed_by_default(self):
+        clock = iter([0.0, 0.0, 1e6])
+        with patch("miner_base.gateway_client.time.monotonic", side_effect=lambda: next(clock)):
+            client = DummyMiningClient()
+            assert client.get_mining_info() == client.get_mining_info()
+
+    def test_offline_job_rotates_to_a_new_parent(self):
+        clock = iter([100.0, 100.0, 159.0, 160.0])
+        with patch("miner_base.gateway_client.time.monotonic", side_effect=lambda: next(clock)):
+            client = DummyMiningClient(rotate_s=60.0)
+            first, same, rotated = (client.get_mining_info() for _ in range(3))
+        assert first == same
+        assert rotated != first
+        assert rotated.ancestor_headers != first.ancestor_headers
+        assert rotated.incomplete_header_bytes != first.incomplete_header_bytes
+        # The new parent extends the old one, which stays in the ancestor window.
+        assert bytes(rotated.ancestor_headers[1]) == bytes(first.ancestor_headers[0])
+
+    def test_offline_chain_keeps_a_window_of_ancestors(self):
+        from miner_base.gateway_client import _dummy_job
+
+        jobs = [_dummy_job(epoch) for epoch in range(7)]
+        assert [len(job.ancestor_headers) for job in jobs] == [1, 2, 3, 4, 4, 4, 4]
+        for older, newer in zip(jobs, jobs[1:], strict=False):
+            assert [bytes(h) for h in newer.ancestor_headers[1:]] == [
+                bytes(h) for h in older.ancestor_headers[:3]
+            ]
+
+    def test_no_report_while_disconnected(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        manager.increment_credited_hashes(5)
+        manager._report_credited_hashes()  # no client: nothing sent, nothing lost
+
+        client = manager._client = Mock(spec=MiningClient)
+        manager._report_credited_hashes()
+        client.increment_inner_hash_counter.assert_called_once_with(5)
+
+
+class TestSubmissionBackpressureAndDrain:
+    @patch("miner_base.async_loop_manager._make_client")
+    def test_capacity_backpressures_and_drains(
+        self, mock_make_client, miner_config, mock_mining_job
+    ):
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.return_value = mock_mining_job
+        mock_make_client.return_value = client
+        manager = AsyncLoopManager(miner_config, MinerSettings(submission_inflight_limit=2))
+
+        entered = threading.Semaphore(0)
+        release = threading.Semaphore(0)
+
+        def _blocked_submit(*_args) -> bool:
+            entered.release()
+            assert release.acquire(timeout=_TIMEOUT_S)
+            return True
+
+        manager._submit_block = _blocked_submit
+        manager.start()
+        try:
+            assert manager.handle_submit_block(Mock(), mock_mining_job)
+            assert manager.handle_submit_block(Mock(), mock_mining_job)
+            assert entered.acquire(timeout=_TIMEOUT_S)
+            assert entered.acquire(timeout=_TIMEOUT_S)
+            assert manager.pending_submission_count() == 2
+
+            # Bounded timeout drops without consuming ownership.
+            assert not manager.handle_submit_block(Mock(), mock_mining_job, timeout=0.02)
+
+            # Unbounded third handoff blocks until a slot frees.
+            accepted: list[bool] = []
+            third = threading.Thread(
+                target=lambda: accepted.append(manager.handle_submit_block(Mock(), mock_mining_job))
+            )
+            third.start()
+            time.sleep(0.05)
+            assert third.is_alive()
+
+            release.release()
+            third.join(timeout=_TIMEOUT_S)
+            assert not third.is_alive()
+            assert accepted == [True]
+            assert entered.acquire(timeout=_TIMEOUT_S)
+
+            release.release()
+            release.release()
+            assert manager.wait_until_drained(timeout=_TIMEOUT_S)
+            assert manager.pending_submission_count() == 0
+        finally:
+            release.release()
+            release.release()
+            manager.stop()
+
+    @patch("miner_base.async_loop_manager._make_client")
+    def test_job_change_wakes_capacity_waiter(
+        self, mock_make_client, miner_config, mock_mining_job
+    ):
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.return_value = mock_mining_job
+        mock_make_client.return_value = client
+        manager = AsyncLoopManager(miner_config, MinerSettings(submission_inflight_limit=1))
+
+        entered = threading.Event()
+        release = threading.Event()
+        manager._submit_block = lambda *_: (entered.set(), release.wait(_TIMEOUT_S), True)[2]
+        manager.start()
+        try:
+            assert manager.handle_submit_block(Mock(), mock_mining_job)
+            assert entered.wait(timeout=_TIMEOUT_S)
+
+            result: list[bool] = []
+            waiter = threading.Thread(
+                target=lambda: result.append(
+                    manager.handle_submit_block(Mock(), mock_mining_job, timeout=_TIMEOUT_S)
+                )
+            )
+            waiter.start()
+            time.sleep(0.05)
+            assert waiter.is_alive()
+
+            manager._publish_mining_job(Mock(spec=MiningJob))
+            waiter.join(timeout=_TIMEOUT_S)
+            assert not waiter.is_alive()
+            assert result == [False]
+        finally:
+            release.set()
+            manager.stop()
+
+    def test_wait_until_drained_returns_true_when_nothing_is_pending(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        assert manager.wait_until_drained(timeout=_TIMEOUT_S)
+        assert manager.wait_until_drained(timeout=0.0)
+        assert manager.pending_submission_count() == 0
+
+    def test_wait_until_drained_returns_false_at_deadline_while_pending(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        manager._pending_submissions = 1
+        assert not manager.wait_until_drained(timeout=0.0)
+        assert manager.pending_submission_count() == 1
+
+    @patch("miner_base.async_loop_manager._make_client")
+    def test_wait_until_drained_times_out_while_submission_blocked(
+        self, mock_make_client, miner_config, mock_mining_job
+    ):
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.return_value = mock_mining_job
+        mock_make_client.return_value = client
+        manager = AsyncLoopManager(miner_config, None)
+        entered = threading.Event()
+        release = threading.Event()
+        manager._submit_block = lambda *_: (entered.set(), release.wait(_TIMEOUT_S), True)[2]
+        manager.start()
+        try:
+            assert manager.handle_submit_block(Mock(), mock_mining_job)
+            assert entered.wait(timeout=_TIMEOUT_S)
+            assert manager.pending_submission_count() == 1
+            assert not manager.wait_until_drained(timeout=0.05)
+            assert manager.pending_submission_count() == 1
+            release.set()
+            assert manager.wait_until_drained(timeout=_TIMEOUT_S)
+            assert manager.pending_submission_count() == 0
+        finally:
+            release.set()
+            manager.stop()
+
+    def test_submission_failure_log_does_not_render_locals(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        manager._pending_submissions = 1
+        failed: Future[bool] = Future()
+        failed.set_exception(RuntimeError("secret proof bytes"))
+
+        with patch("miner_base.async_loop_manager._LOGGER") as logger:
+            manager._submission_finished(failed)
+
+        logger.error.assert_called_once_with("Block submission failed (RuntimeError).")
+        logger.exception.assert_not_called()
+
+    def test_submission_failure_log_names_the_socket_error(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        manager._pending_submissions = 1
+        failed: Future[bool] = Future()
+        failed.set_exception(ConnectionRefusedError("refused"))
+
+        with patch("miner_base.async_loop_manager._LOGGER") as logger:
+            manager._submission_finished(failed)
+
+        logger.error.assert_called_once_with(
+            "Block submission failed (ConnectionRefusedError): refused."
+        )
+
+    def test_abort_pending_submissions_unblocks_socket_and_refuses_new(
+        self, tmp_path, miner_config, mock_mining_job
+    ):
+        socket_path = str(tmp_path / "gw.sock")
+        server = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+        server.bind(socket_path)
+        server.listen(1)
+        accepted = threading.Event()
+        peers: list[socket_module.socket] = []
+
+        def accept_once():
+            conn, _ = server.accept()
+            peers.append(conn)
+            accepted.set()
+
+        acceptor = threading.Thread(target=accept_once, daemon=True)
+        acceptor.start()
+
+        cfg = MinerRpcConfig(transport="uds", socket_path=socket_path)
+        manager = AsyncLoopManager(cfg, MinerSettings(no_gateway=False))
+        calling = threading.Event()
+        done = threading.Event()
+        errors: list[Exception] = []
+
+        def blocked_call(_o, _j, client):
+            calling.set()
+            return client.client.call("submitPlainProof", {})
+
+        def blocked_submit():
+            try:
+                with patch(
+                    "miner_base.async_loop_manager.submit_opened_block",
+                    side_effect=blocked_call,
+                ):
+                    manager._submit_block(Mock(), mock_mining_job)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=blocked_submit)
+        worker.start()
+        try:
+            assert accepted.wait(timeout=_TIMEOUT_S)
+            assert calling.wait(timeout=_TIMEOUT_S)
+            manager.abort_pending_submissions()
+            assert done.wait(timeout=_TIMEOUT_S)
+            assert len(errors) == 1
+            # Submissions after abort are dropped before opening a new connection.
+            with patch("miner_base.async_loop_manager._make_client") as mock_make:
+                assert manager._submit_block(Mock(), mock_mining_job) is False
+            mock_make.assert_not_called()
+        finally:
+            for peer in peers:
+                peer.close()
+            server.close()
+            worker.join(timeout=_TIMEOUT_S)
+
+    def test_stop_aborts_in_flight_poll_reconnect(self, miner_config, mock_mining_job, monkeypatch):
+        monkeypatch.setattr("miner_base.async_loop_manager._RETRY_INTERVAL_SECONDS", 0.01)
+        initial_client = Mock(spec=MiningClient)
+        initial_client.get_mining_info.side_effect = [mock_mining_job, ConnectionError("lost")]
+
+        reconnecting = threading.Event()
+        reconnect_aborted = threading.Event()
+        calls = 0
+
+        def make_client(_conf, _cfg, *, stop_event=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return initial_client
+            assert stop_event is not None
+            reconnecting.set()
+            if stop_event.wait(timeout=_TIMEOUT_S):
+                reconnect_aborted.set()
+                raise ConnectionAbortedError("Connection aborted")
+            raise AssertionError("stop_event was not set during reconnect")
+
+        manager = AsyncLoopManager(miner_config, MinerSettings(no_gateway=False))
+        with patch("miner_base.async_loop_manager._make_client", side_effect=make_client):
+            manager.start()
+            try:
+                assert reconnecting.wait(timeout=_TIMEOUT_S)
+                manager.stop()
+                assert reconnect_aborted.is_set()
+                assert not manager.started
+            finally:
+                if manager.started:
+                    manager.stop()
+
+    def test_tcp_connect_aborts_when_stop_event_is_set(self):
+        import errno
+
+        from miner_base.gateway_client import JSONRPCClient
+
+        stop_event = threading.Event()
+        connect_started = threading.Event()
+        closed = threading.Event()
+
+        class _PendingSocket:
+            def setblocking(self, _flag: bool) -> None:
+                pass
+
+            def connect_ex(self, _address) -> int:
+                connect_started.set()
+                return errno.EINPROGRESS
+
+            def close(self) -> None:
+                closed.set()
+
+        class _IdleSelector:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def register(self, _fileobj, _events) -> None:
+                pass
+
+            def select(self, timeout=None):
+                stop_event.wait(timeout=timeout)
+                return []
+
+        cfg = MinerRpcConfig(transport="tcp", host="127.0.0.1", port=1)
+
+        def trigger_stop():
+            assert connect_started.wait(timeout=_TIMEOUT_S)
+            stop_event.set()
+
+        stopper = threading.Thread(target=trigger_stop, daemon=True)
+        stopper.start()
+        try:
+            with (
+                patch("miner_base.gateway_client.socket.socket", return_value=_PendingSocket()),
+                patch(
+                    "miner_base.gateway_client.selectors.DefaultSelector",
+                    return_value=_IdleSelector(),
+                ),
+                pytest.raises(ConnectionAbortedError),
+            ):
+                JSONRPCClient(cfg, stop_event=stop_event)
+            assert closed.is_set()
+        finally:
+            stopper.join(timeout=_TIMEOUT_S)
+
+    def test_poll_thread_crash_logs_closes_admission_and_retires_job(
+        self, miner_config, mock_mining_job, monkeypatch
+    ):
+        monkeypatch.setattr("miner_base.async_loop_manager._POLL_INTERVAL_SECONDS", 0.01)
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.return_value = mock_mining_job
+
+        manager = AsyncLoopManager(miner_config, MinerSettings(no_gateway=False))
+        allow_crash = threading.Event()
+        crashed = threading.Event()
+        real_publish = manager._publish_mining_job
+        publish_calls = 0
+
+        def flaky_publish(job):
+            nonlocal publish_calls
+            publish_calls += 1
+            if publish_calls == 2:
+                assert allow_crash.wait(timeout=_TIMEOUT_S)
+                crashed.set()
+                raise RuntimeError("unexpected publish failure")
+            return real_publish(job)
+
+        monkeypatch.setattr(manager, "_publish_mining_job", flaky_publish)
+
+        with (
+            patch("miner_base.async_loop_manager._make_client", return_value=client),
+            patch("miner_base.async_loop_manager._LOGGER") as logger,
+        ):
+            manager.start()
+            try:
+                poll_thread = manager._thread
+                assert poll_thread is not None
+                allow_crash.set()
+                assert crashed.wait(timeout=_TIMEOUT_S)
+                poll_thread.join(timeout=_TIMEOUT_S)
+                assert not manager.started
+                assert manager._thread is None
+                assert manager._submission_executor is None
+                assert manager.get_mining_job() is None
+                assert not manager._accepting_submissions
+                logger.exception.assert_called_with("Async loop manager thread crashed")
+                # Clean teardown allows a fresh restart without leaking the old pool.
+                manager.start()
+                assert manager.started
+            finally:
+                manager.stop()
+
+
+class TestOutageLogging:
+    @staticmethod
+    def _poll(manager: AsyncLoopManager, *results: object) -> list[str]:
+        """Poll once per result (a job or an error); return the manager's log calls."""
+        client = Mock(spec=MiningClient)
+        client.get_mining_info.side_effect = results
+        with (
+            patch("miner_base.async_loop_manager._make_client", return_value=client),
+            patch("miner_base.async_loop_manager._LOGGER") as logger,
+        ):
+            for _ in results:
+                assert manager._poll_once(threading.Event())
+        return [name for name, _, _ in logger.method_calls]
+
+    @pytest.mark.parametrize(
+        "error", [FileNotFoundError("no socket"), ConnectionRefusedError("refused")]
+    )
+    def test_outage_logs_once_when_it_starts_and_once_when_it_ends(
+        self, miner_config, mock_mining_job, error
+    ):
+        manager = AsyncLoopManager(miner_config, None)
+        manager._publish_mining_job(mock_mining_job)
+        manager._last_poll_ok_at = -math.inf
+
+        calls = self._poll(manager, error, error, error, mock_mining_job, mock_mining_job)
+
+        # Outage warning, stale job retired, gateway back.
+        assert calls == ["warning", "warning", "info"]
+
+    def test_each_reason_in_an_outage_is_logged_once(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        refused = ConnectionRefusedError("refused")
+        no_descriptors = OSError(errno.EMFILE, "Too many open files")
+
+        calls = self._poll(manager, refused, no_descriptors, refused, no_descriptors)
+
+        assert calls == ["warning", "warning"]
+
+    @pytest.mark.parametrize("failed_retries", [0, 1])
+    def test_an_outage_at_startup_is_reported_once(
+        self, miner_config, mock_mining_job, failed_retries
+    ):
+        manager = AsyncLoopManager(miner_config, None, startup_fail_open=True)
+        refused = ConnectionRefusedError("refused")
+        with patch("miner_base.async_loop_manager._make_client", side_effect=refused):
+            manager._get_initial_job(threading.Event())
+
+        calls = self._poll(manager, *[refused] * failed_retries, mock_mining_job)
+
+        assert calls == ["info"]
+
+    @pytest.mark.parametrize("at_startup", [False, True])
+    def test_a_long_outage_is_reported_again(self, miner_config, at_startup):
+        manager = AsyncLoopManager(miner_config, None, startup_fail_open=True)
+        refused = ConnectionRefusedError("refused")
+        with patch("miner_base.async_loop_manager.time") as clock:
+            clock.monotonic.return_value = 1000.0
+            if at_startup:
+                with patch("miner_base.async_loop_manager._make_client", side_effect=refused):
+                    manager._get_initial_job(threading.Event())
+            else:
+                assert self._poll(manager, refused) == ["warning"]
+            calls = []
+            for now in (1299.0, 1300.0, 1301.0):
+                clock.monotonic.return_value = now
+                calls.append(self._poll(manager, refused))
+
+        assert calls == [[], ["warning"], []]
+
+    @patch("miner_base.async_loop_manager._make_client")
+    def test_a_restart_forgets_the_last_outage(
+        self, mock_make_client, miner_config, mock_mining_job, monkeypatch
+    ):
+        manager = AsyncLoopManager(miner_config, None)
+        refused = ConnectionRefusedError("refused")
+        assert self._poll(manager, refused) == ["warning"]
+        mock_make_client.return_value.get_mining_info.side_effect = [mock_mining_job, refused]
+        # No poll thread: a successful background poll would clear the outage by itself.
+        monkeypatch.setattr(manager, "_poll_loop", lambda stop_event: None)
+        manager.start()
+        try:
+            with patch("miner_base.async_loop_manager._LOGGER") as logger:
+                manager._poll_once(threading.Event())
+        finally:
+            manager.stop()
+        logger.warning.assert_called_once()
+
+    def test_other_errors_keep_their_traceback(self, miner_config, mock_mining_job):
+        manager = AsyncLoopManager(miner_config, None)
+        error = Exception("JSON-RPC error -32000: boom")
+
+        calls = self._poll(manager, error, error, mock_mining_job)
+
+        assert calls == ["exception", "exception", "info"]
+
+    def test_another_error_ends_the_outage(self, miner_config):
+        manager = AsyncLoopManager(miner_config, None)
+        disconnected = ConnectionError("closed")
+        rpc_error = Exception("JSON-RPC error -32000: boom")
+
+        calls = self._poll(manager, disconnected, rpc_error, disconnected)
+
+        assert calls == ["warning", "exception", "warning"]
+
+
+class TestPinnedMiningJob:
+    """MINER_PIN_MINING_JOB: the first mining job is kept for the life of the process."""
+
+    @pytest.fixture
+    def manager(self, miner_config) -> AsyncLoopManager:
+        return AsyncLoopManager(
+            miner_config, MinerSettings(pin_mining_job=True, skip_block_submission=True)
+        )
+
+    @staticmethod
+    def _job() -> Mock:
+        job = Mock(spec=MiningJob)
+        job.cert_version = CertificateVersion.PLAIN_FP8
+        return job
+
+    @staticmethod
+    def _run_poll_loop(manager: AsyncLoopManager, poll_once: Mock) -> bool:
+        """Run ``_poll_loop`` for 0.2 s, stop it; return whether it was still running."""
+        manager._poll_once = poll_once
+        stop_event = threading.Event()
+        thread = threading.Thread(target=manager._poll_loop, args=(stop_event,), daemon=True)
+        thread.start()
+        thread.join(0.2)
+        alive = thread.is_alive()
+        stop_event.set()
+        thread.join(_TIMEOUT_S)
+        assert not thread.is_alive()
+        return alive
+
+    def test_keeps_mining_the_first_job(self, manager):
+        """Later jobs and stale-job retirements neither replace the first job nor fire
+        job-changed callbacks."""
+        changed = []
+        manager.register_mining_job_changed_callback(lambda: changed.append(True))
+        first, second = self._job(), self._job()
+
+        assert not manager._publish_mining_job(None)
+        assert manager._publish_mining_job(first)
+        assert not manager._publish_mining_job(second)
+        assert not manager._publish_mining_job(None)
+        assert changed == [True]
+        assert manager.get_mining_job() is first
+
+    def test_wait_for_mining_job_wakes_when_the_first_job_is_published(self, manager):
+        assert manager.wait_for_mining_job(0.01) is None
+        job = self._job()
+        publisher = threading.Timer(0.05, manager._publish_mining_job, (job,))
+        publisher.start()
+        assert manager.wait_for_mining_job(30.0) is job
+        publisher.join()
+
+    def test_poll_crash_teardown_clears_a_pinned_job(self, manager):
+        assert manager._publish_mining_job(self._job())
+        manager._teardown_after_poll_crash()
+        assert manager.get_mining_job() is None
+
+    def test_pinned_job_ignores_retirement_outside_a_stop(self, manager):
+        assert manager._publish_mining_job(self._job())
+        assert not manager._publish_mining_job(None)
+        manager._stop_in_progress = True
+        assert manager._publish_mining_job(None)
+        assert manager.get_mining_job() is None
+
+    def test_poll_loop_stops_polling_once_pinned(self, manager):
+        assert manager._publish_mining_job(self._job())
+        poll_once = Mock(return_value=True)
+        assert self._run_poll_loop(manager, poll_once)
+        poll_once.assert_not_called()
+
+    def test_poll_loop_keeps_reporting_hashes_once_pinned(self, manager, monkeypatch):
+        monkeypatch.setattr("miner_base.async_loop_manager._REPORT_INTERVAL_SECONDS", 0.01)
+        assert manager._publish_mining_job(self._job())
+        client = manager._client = Mock(spec=MiningClient)
+        manager.increment_credited_hashes(7)
+        assert self._run_poll_loop(manager, Mock(return_value=True))
+        client.increment_inner_hash_counter.assert_called_once_with(7)
+
+    def test_poll_loop_polls_until_the_first_job_is_pinned(self, manager):
+        job = self._job()
+
+        def publish(stop_event: threading.Event) -> bool:
+            manager._publish_mining_job(job)
+            return True
+
+        poll_once = Mock(side_effect=publish)
+        self._run_poll_loop(manager, poll_once)
+        assert poll_once.call_count == 1

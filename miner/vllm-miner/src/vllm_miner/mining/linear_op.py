@@ -1,0 +1,187 @@
+"""The opaque ``pearl::apply_linear`` torch custom op and the captured MoE mining entry point:
+a captured launch within its kind's capture bounds records the mined pipeline; eager
+forwards serve unmined."""
+
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+import torch
+from miner_utils import get_logger
+
+from ..layer_state import JobContext, LayerState, fp8_fallback_gemm, lookup_state
+from ..moe.routing import topk_ids_shape_error
+from ..serving import unmined_dense_forward
+from . import graphs
+from .pipeline import (
+    MoeCapture,
+    MoeOutput,
+    PlanesInput,
+    mine_launch_captured,
+    mine_moe_launch_captured,
+    pick_bucket,
+    variant_ready,
+)
+
+if TYPE_CHECKING:
+    from ..moe.routing import MoeRouting
+
+_LOGGER = get_logger(__name__)
+
+
+def _captured_admission(
+    state: LayerState, m_tokens: int, kind: "graphs.LaunchKind" = "dense"
+) -> tuple[int, JobContext] | None:
+    """The ``(bucket, context)`` a captured ``kind`` launch of ``m_tokens`` rows mines with,
+    or None (unmined): inside the capture window and the kind's bounds only, the decode pad
+    launch (``moe``) in FULL graphs only, the others at a variant warmup compiled."""
+    if not graphs.in_capture_window() or not state.mineable:
+        return None
+    if bool(state.experts) == (kind == "dense"):
+        return None
+    if kind == "moe" and not graphs.recording_full_graph():
+        return None
+    floor, ceiling = graphs.capture_bounds(kind, state.layer_name)
+    bucket = pick_bucket(m_tokens)
+    if m_tokens < floor or bucket is None or bucket > ceiling:
+        return None
+    if kind != "moe" and not variant_ready(bucket, state):
+        _LOGGER.warning(
+            f"pipeline variant m={bucket}, n={state.n}, k={state.k} not compiled at capture; "
+            f"this graph serves {state.layer_name} unmined."
+        )
+        return None
+    with state.lock:
+        ctx = state.job_ctx
+    return None if ctx is None else (bucket, ctx)
+
+
+def captured_moe_admission(
+    state: LayerState, m_tokens: int, *, rows: bool = False
+) -> tuple[int, JobContext] | None:
+    """The admission of a decode pad launch, or with ``rows`` a gathered-row launch."""
+    return _captured_admission(state, m_tokens, "moe_rows" if rows else "moe")
+
+
+def _try_mine(
+    state: LayerState, x2d: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor | None:
+    """The mined forward when a CUDA graph capture records it, else None (serve unmined)."""
+    if not torch.cuda.is_current_stream_capturing():
+        return None
+    admitted = _captured_admission(state, x2d.shape[0])
+    if admitted is None:
+        return None
+    bucket, ctx = admitted
+    return mine_launch_captured(state, ctx, bucket, x2d.contiguous(), bias)
+
+
+def moe_launch_admissible(state: LayerState, m_tokens: int) -> bool:
+    """Whether :func:`try_mine_moe` would record a captured launch over ``m_tokens`` gathered
+    rows now, judged before paying for its input (an EP planes all-gather)."""
+    if not torch.cuda.is_current_stream_capturing():
+        return False
+    return _captured_moe_capture(state, m_tokens) is not None
+
+
+def _captured_moe_capture(state: LayerState, m_tokens: int) -> tuple[int, MoeCapture] | None:
+    """The ``(bucket, capture)`` a captured gathered-row launch records with, or None (not
+    admitted, or no primed freeze slot / tile counter holds it)."""
+    admitted = captured_moe_admission(state, m_tokens, rows=True)
+    if admitted is None:
+        return None
+    bucket, ctx = admitted
+    capture = MoeCapture.primed(state, ctx)
+    if capture is None or not capture.slot.fits(
+        bucket, state.k, bucket * state.top_k, state.experts
+    ):
+        _LOGGER.warning(
+            f"{state.layer_name}: no primed MoE freeze slot holds a {bucket}-row launch; "
+            "this graph serves it unmined."
+        )
+        return None
+    return bucket, capture
+
+
+def prepare_moe_planes(state: LayerState, x: torch.Tensor, m_tokens: int) -> PlanesInput | None:
+    """This rank's rows ``x`` quantized to their committed planes, for an EP group's planes
+    all-gather, when ``state`` would mine a captured launch of ``m_tokens`` gathered rows;
+    else None."""
+    if x.shape[0] <= 0 or not moe_launch_admissible(state, m_tokens):
+        return None
+    from pearl_gemm import pre_quant, pre_quant_output_shapes
+
+    x2d = x.contiguous()
+    codes_shape, scales_shape = pre_quant_output_shapes(*x2d.shape)
+    codes = torch.empty(codes_shape, dtype=torch.int8, device=x.device)
+    scales = torch.empty(scales_shape, dtype=torch.bfloat16, device=x.device)
+    pre_quant(x2d, codes, scales)
+    return PlanesInput(codes, scales)
+
+
+def try_mine_moe[T](
+    state: LayerState,
+    planes: PlanesInput,
+    topk_ids: torch.Tensor,
+    tail: "Callable[[MoeOutput, MoeRouting], T]",
+) -> T | None:
+    """Record one MoE layer's mined first grouped GEMM over gathered real rows and its
+    ``tail`` into the graph being captured when admissible; else return None."""
+    rows = planes.codes
+    m_tokens = rows.shape[0]
+    problem = topk_ids_shape_error(topk_ids, m_tokens, state.top_k)
+    if problem is None and topk_ids.device != rows.device:
+        problem = f"topk_ids on {topk_ids.device} but activations on {rows.device}"
+    if problem is not None:
+        _LOGGER.warning(f"{state.layer_name}: {problem}; serving this forward unmined")
+        return None
+    if not torch.cuda.is_current_stream_capturing():
+        return None
+    admitted = _captured_moe_capture(state, m_tokens)
+    if admitted is None:
+        return None
+    bucket, capture = admitted
+    c, routing = mine_moe_launch_captured(state, bucket, planes, topk_ids, capture)
+    return tail(c, routing)
+
+
+_LIB = torch.library.Library("pearl", "DEF")
+_LIB.define("apply_linear(Tensor x, Tensor weight, Tensor? bias) -> Tensor")
+
+
+def _validate_bf16_contract(x: torch.Tensor, bias: torch.Tensor | None) -> None:
+    if x.dtype != torch.bfloat16:
+        raise TypeError(f"pearl::apply_linear requires bfloat16 activations, got {x.dtype}")
+    if bias is not None and bias.dtype != torch.bfloat16:
+        raise TypeError(f"pearl::apply_linear requires bfloat16 bias, got {bias.dtype}")
+
+
+@torch.library.impl(_LIB, "apply_linear", "CUDA")
+def _apply_linear_impl(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    _validate_bf16_contract(x, bias)
+    state = lookup_state(weight)
+    x2d = x.reshape(-1, x.shape[-1])
+    if x2d.shape[1] != state.k or x2d.device != state.weight.device:
+        raise ValueError(
+            f"pearl::apply_linear expected (*, {state.k}) on {state.weight.device}, "
+            f"got {tuple(x2d.shape)} on {x2d.device}"
+        )
+
+    out = _try_mine(state, x2d, bias)
+    if out is None and state.w_fp8 is not None and state.w_fp8_scale is not None:
+        out = fp8_fallback_gemm(x2d, state.w_fp8, state.w_fp8_scale, bias, torch.bfloat16)
+    elif out is None:
+        # Load-time publication installs the FP8 copy when it cannot publish B'.
+        if not state.b_prime_published:
+            raise RuntimeError(f"pearl::apply_linear: {state.layer_name} has no published B'")
+        out = unmined_dense_forward(state, x2d, bias)
+    return out.reshape(*x.shape[:-1], out.shape[-1])
+
+
+@torch.library.register_fake("pearl::apply_linear")
+def _apply_linear_fake(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
+) -> torch.Tensor:
+    _validate_bf16_contract(x, bias)
+    return torch.empty((*x.shape[:-1], weight.shape[0]), dtype=torch.bfloat16, device=x.device)

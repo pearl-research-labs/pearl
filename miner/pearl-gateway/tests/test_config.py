@@ -187,30 +187,36 @@ class TestPoolConfig:
     """Test PoolConfig and pool-mode selection."""
 
     def test_pool_config_parses_stratum_url(self):
-        config = PoolConfig(stratum_url="stratum+ssl://pool.example.com:3443")
+        config = PoolConfig(worker="gateway", stratum_url="stratum+ssl://pool.example.com:3443")
 
         assert config.stratum_host == "pool.example.com"
         assert config.stratum_port == 3443
         assert config.stratum_tls is True
-        assert config.address is None
+        assert config.mining_address is None
         assert config.worker == "gateway"
         assert config.password == "x"
         assert config.difficulty is None
 
     def test_pool_config_plain_tcp_default_port(self):
-        config = PoolConfig(stratum_url="stratum+tcp://pool.example.com")
+        config = PoolConfig(worker="gateway", stratum_url="stratum+tcp://pool.example.com")
 
         assert config.stratum_port == 3333
         assert config.stratum_tls is False
 
+    def test_pool_config_requires_a_worker(self):
+        with patch.dict(os.environ, {}, clear=True), pytest.raises(ValidationError, match="worker"):
+            PoolConfig(stratum_url="stratum+tcp://pool.example.com")
+
     def test_pool_config_rejects_url_without_host(self):
         with pytest.raises(ValidationError, match="must include a host"):
-            PoolConfig(stratum_url="stratum+tcp://")
+            PoolConfig(stratum_url="stratum+tcp://", worker="gateway")
 
     @pytest.mark.parametrize("value", [0, -1, 0.5, "0.5", "1e3", float("inf"), float("nan")])
     def test_pool_config_difficulty_rejects_invalid(self, value):
         with pytest.raises(ValidationError, match="difficulty"):
-            PoolConfig(stratum_url="stratum+tcp://pool.example.com", difficulty=value)
+            PoolConfig(
+                worker="gateway", stratum_url="stratum+tcp://pool.example.com", difficulty=value
+            )
 
     def test_load_config_pool_mode(self, mining_address):
         with patch.dict(
@@ -229,21 +235,25 @@ class TestPoolConfig:
         assert config.pool.difficulty == 128
 
     def test_load_config_pool_mode_without_pearld(self, mining_address):
-        env = {"POOL_STRATUM_URL": "stratum+tcp://pool.example.com", "POOL_ADDRESS": mining_address}
+        env = {
+            "POOL_STRATUM_URL": "stratum+tcp://pool.example.com",
+            "POOL_WORKER": "rig-1",
+            "POOL_MINING_ADDRESS": mining_address,
+        }
         with patch.dict(os.environ, env, clear=True):
             config = load_config()
 
         assert config.pearl.mining_address is None
         assert config.pool is not None
-        assert config.pool.address == mining_address
+        assert config.pool.mining_address == mining_address
 
-    def test_load_config_pool_mode_requires_an_address(self):
-        env = {"POOL_STRATUM_URL": "stratum+tcp://pool.example.com"}
-        with (
-            patch.dict(os.environ, env, clear=True),
-            pytest.raises(ValidationError, match="POOL_ADDRESS"),
-        ):
-            load_config()
+    def test_load_config_pool_mode_without_a_wallet(self):
+        env = {"POOL_STRATUM_URL": "stratum+tcp://proxy.lan:3333", "POOL_WORKER": "rig-1"}
+        with patch.dict(os.environ, env, clear=True):
+            config = load_config()
+
+        assert config.pool is not None
+        assert config.pool.mining_address is None
 
     def test_load_config_solo_mode_without_pool_url(self, mining_address):
         with patch.dict(os.environ, {"PEARLD_MINING_ADDRESS": mining_address}):

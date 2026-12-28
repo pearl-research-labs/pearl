@@ -82,6 +82,7 @@ pub fn verify_proof_for_cert_version(
 #[pyfunction]
 #[pyo3(signature = (cert_version, block_header, plain_proof, nbits_override=None))]
 pub fn verify_plain_proof_for_cert_version(
+    py: Python<'_>,
     cert_version: u32,
     block_header: IncompleteBlockHeader,
     plain_proof: &Bound<'_, PyAny>,
@@ -111,7 +112,7 @@ pub fn verify_plain_proof_for_cert_version(
         }
         CertificateVersion::PlainFp8 => {
             let proof = extract_v4(plain_proof)?;
-            verify_plain_proof_v4(block_header, proof, nbits_override)
+            verify_plain_proof_v4(py, block_header, proof, nbits_override)
         }
     }
 }

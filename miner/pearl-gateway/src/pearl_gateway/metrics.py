@@ -14,7 +14,11 @@ blocks_accepted = Counter(
 )
 blocks_rejected = Counter(
     "pearl_gateway_blocks_rejected_total",
-    "Blocks rejected by the node (shares rejected by the pool in pool mode)",
+    "Blocks rejected by the node (pool share attempts without confirmed acceptance)",
+)
+stale_proofs_dropped = Counter(
+    "pearl_gateway_stale_proofs_dropped_total",
+    "Proofs dropped because their job was no longer current",
 )
 getblocktemplate_errors = Counter(
     "pearl_gateway_getblocktemplate_errors_total",
@@ -24,11 +28,13 @@ connected_miners = Gauge(
     "pearl_gateway_connected_miners",
     "Currently connected miner processes",
 )
-# Exported as pearl_gateway_total_hash_count_total; hashrate in H/s is
-# rate(pearl_gateway_total_hash_count_total[5m]) * 1e12.
+# Exported as pearl_gateway_total_hash_count_total. Multiply its per-second
+# rate by 1e12 to get effective work units per second. Approximate: a report
+# whose reply is lost is sent again after the miner reconnects, so the counter
+# can overcount by up to one report interval of work per lost reply.
 total_hash_count = Counter(
     "pearl_gateway_total_hash_count",
-    "Inner hashes reported by all miners, in TH",
+    "Difficulty-normalized mining work reported by miners, in trillions of work units",
 )
 
 

@@ -106,7 +106,7 @@ def test_worker_exits_on_a_rust_panic(monkeypatch):
     monkeypatch.setattr(proof_worker.os, "_exit", fake_exit)
 
     with pytest.raises(SystemExit):
-        proof_worker.prove(4, b"header", "proof")
+        proof_worker.prove(2, b"header", "proof")
 
     assert exits == [1]
 
@@ -120,4 +120,4 @@ def test_worker_reraises_ordinary_errors(monkeypatch):
     monkeypatch.setattr(proof_worker, "generate_proof_for_cert_version", fail)
 
     with pytest.raises(ValueError, match="bad proof"):
-        proof_worker.prove(4, b"header", "proof")
+        proof_worker.prove(2, b"header", "proof")

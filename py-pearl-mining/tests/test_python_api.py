@@ -627,15 +627,27 @@ class TestSaltedCertVersion:
         m, n, k = 256, 128, DEFAULT_K
         block_header = create_test_block_header()
 
-        legacy_proof = generate_plain_proof(
-            m, n, k, block_header, cert_version=pearl_mining.CERT_VERSION_ZK_MOE
-        )
-        is_valid, _ = pearl_mining.verify_plain_proof_v3(block_header, legacy_proof)
-        assert not is_valid, "legacy-derived proof accepted under the salted derivation"
-
-        salted_proof = generate_plain_proof(m, n, k, block_header)
-        is_valid, _ = pearl_mining.verify_plain_proof_v2(block_header, salted_proof)
-        assert not is_valid, "salted-derived proof accepted under the legacy derivation"
+        # Under the wrong derivation, a hash meets DEFAULT_NBITS by chance about once
+        # in 1,400 tries. Retry with fresh proofs and fail only if three in a row pass.
+        for cert_version, verify_wrong, message in (
+            (
+                pearl_mining.CERT_VERSION_ZK_MOE,
+                pearl_mining.verify_plain_proof_v3,
+                "legacy-derived proof accepted under the salted derivation",
+            ),
+            (
+                pearl_mining.CERT_VERSION_ZK_V3,
+                pearl_mining.verify_plain_proof_v2,
+                "salted-derived proof accepted under the legacy derivation",
+            ),
+        ):
+            for _ in range(3):
+                proof = generate_plain_proof(m, n, k, block_header, cert_version=cert_version)
+                is_valid, _ = verify_wrong(block_header, proof)
+                if not is_valid:
+                    break
+            else:
+                pytest.fail(message)
 
 
 class TestV1NbitsOverride:

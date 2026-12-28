@@ -4,17 +4,18 @@ Unit tests for MinerRpcServer.
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import os
 import tempfile
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from pearl_gateway import metrics
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob, MiningPausedError
 from pearl_gateway.config import MinerRpcConfig
-from pearl_gateway.miner_rpc.server import ClientInfo, MinerRpcServer
+from pearl_gateway.miner_rpc.server import MinerRpcServer
 from pearl_gateway.submission_service import SubmissionService
 from pearl_gateway.work_cache import WorkCache
 
@@ -54,16 +55,6 @@ def uds_config():
 
 
 @pytest.fixture
-def no_auth_config():
-    """Configuration without authentication."""
-    return MinerRpcConfig(
-        transport="tcp",
-        socket_path="",  # Not used for TCP
-        port=18444,
-    )
-
-
-@pytest.fixture
 def sample_mining_job(sample_block_template):
     """Create a sample MiningJob for testing."""
     return MiningJob.from_template(sample_block_template)
@@ -97,7 +88,7 @@ class TestMinerRpcServerInit:
         assert server.submission_service == mock_submission_service
         assert server.config == tcp_config
         assert server.server is None  # Not started yet
-        assert server.clients == {}  # Empty client dict initially
+        assert server.clients == set()
 
     def test_init_with_uds_config(self, mock_work_cache, mock_submission_service, uds_config):
         """Test server initialization with UDS config."""
@@ -107,17 +98,7 @@ class TestMinerRpcServerInit:
         assert server.submission_service == mock_submission_service
         assert server.config == uds_config
         assert server.server is None  # Not started yet
-        assert server.clients == {}  # Empty client dict initially
-
-    def test_init_without_auth(self, mock_work_cache, mock_submission_service, no_auth_config):
-        """Test server initialization without authentication."""
-        server = MinerRpcServer(mock_work_cache, mock_submission_service, no_auth_config)
-
-        assert server.work_cache == mock_work_cache
-        assert server.submission_service == mock_submission_service
-        assert server.config == no_auth_config
-        assert server.server is None  # Not started yet
-        assert server.clients == {}  # Empty client dict initially
+        assert server.clients == set()
 
 
 class TestMinerRpcServerTransport:
@@ -175,8 +156,8 @@ class TestMinerRpcServerHandlers:
     """Test individual handler methods."""
 
     @pytest.fixture
-    def server(self, mock_work_cache, mock_submission_service, no_auth_config):
-        return MinerRpcServer(mock_work_cache, mock_submission_service, no_auth_config)
+    def server(self, mock_work_cache, mock_submission_service, tcp_config):
+        return MinerRpcServer(mock_work_cache, mock_submission_service, tcp_config)
 
     async def test_handle_submit_plain_proof(
         self, server, sample_plain_proof, sample_mining_job, sample_block_template
@@ -276,20 +257,34 @@ class TestMinerRpcServerHandlers:
 
         assert server.submission_service.submit_plain_proof.call_count == 2
 
+    @pytest.mark.parametrize("has_template", [True, False])
+    async def test_stale_queued_submission_is_counted(
+        self, server, sample_plain_proof, sample_mining_job, sample_block_template, has_template
+    ):
+        """A proof whose job went away while it was queued counts as dropped."""
+        if has_template:
+            server.work_cache.current_template = sample_block_template
+            sample_mining_job = dataclasses.replace(
+                sample_mining_job, incomplete_header_bytes=b"\x00" * 76
+            )
+        else:
+            server.work_cache.current_template = None
+        before = metrics.stale_proofs_dropped._value.get()
+
+        await server.handle_submit_plain_proof(sample_plain_proof, sample_mining_job)
+
+        assert metrics.stale_proofs_dropped._value.get() == before + 1
+        server.submission_service.submit_plain_proof.assert_not_called()
+
 
 class TestMinerRpcServerJsonRpc:
     """Test JSON-RPC request handling."""
 
     @pytest.fixture
-    def server(self, mock_work_cache, mock_submission_service, no_auth_config):
-        return MinerRpcServer(mock_work_cache, mock_submission_service, no_auth_config)
+    def server(self, mock_work_cache, mock_submission_service, tcp_config):
+        return MinerRpcServer(mock_work_cache, mock_submission_service, tcp_config)
 
-    @pytest.fixture
-    def mock_client(self):
-        """Create a mock ClientInfo for testing."""
-        return ClientInfo(client_id=0, writer=MagicMock())
-
-    async def test_increment_inner_hash_counter(self, server, mock_client):
+    async def test_increment_inner_hash_counter(self, server):
         """Reported inner hashes land in the Prometheus counter, in TH."""
         before = metrics.total_hash_count._value.get()
 
@@ -298,15 +293,15 @@ class TestMinerRpcServerJsonRpc:
                 {"jsonrpc": "2.0", "method": "incrementInnerHashCounter", "params": params, "id": 7}
             )
 
-        response = await server._process_request(request({"amount": 3 * 10**12}), mock_client)
+        response = await server._process_request(request({"amount": 3 * 10**12}))
         assert response["result"] == "reported"
         assert metrics.total_hash_count._value.get() == pytest.approx(before + 3)
 
-        response = await server._process_request(request({"amount": -1}), mock_client)
+        response = await server._process_request(request({"amount": -1}))
         assert response["error"]["code"] == -32602
         assert metrics.total_hash_count._value.get() == pytest.approx(before + 3)
 
-    async def test_valid_get_mining_info_request(self, server, sample_mining_job, mock_client):
+    async def test_valid_get_mining_info_request(self, server, sample_mining_job):
         """Test valid getMiningInfo JSON-RPC request."""
         server.work_cache.get_mining_job.return_value = sample_mining_job
 
@@ -319,7 +314,7 @@ class TestMinerRpcServerJsonRpc:
             }
         )
 
-        response = await server._process_request(request_line, mock_client)
+        response = await server._process_request(request_line)
 
         assert response["jsonrpc"] == "2.0"
         assert response["id"] == 1
@@ -332,7 +327,6 @@ class TestMinerRpcServerJsonRpc:
         sample_mining_job,
         sample_block_template,
         submit_plain_proof_params,
-        mock_client,
     ):
         """Test valid submitPlainProof JSON-RPC request."""
         server.work_cache.get_mining_job.return_value = sample_mining_job
@@ -348,7 +342,7 @@ class TestMinerRpcServerJsonRpc:
             }
         )
 
-        response = await server._process_request(request_line, mock_client)
+        response = await server._process_request(request_line)
 
         assert response["jsonrpc"] == "2.0"
         assert response["id"] == 2
@@ -362,7 +356,7 @@ class TestMinerRpcServerJsonRpc:
         )
 
     async def test_submit_plain_proof_rejects_stale_job_at_intake(
-        self, server, sample_block_template, submit_plain_proof_params, mock_client
+        self, server, sample_block_template, submit_plain_proof_params
     ):
         """A proof for a job that is no longer current is rejected, not queued."""
         server.work_cache.current_template = sample_block_template
@@ -370,14 +364,16 @@ class TestMinerRpcServerJsonRpc:
         stale["mining_job"] = MiningJob(
             incomplete_header_bytes=b"\x00" * 76, target=1, cert_version=CertificateVersion.ZK_MOE
         ).to_dict()
+        before = metrics.stale_proofs_dropped._value.get()
 
-        response = await server._process_request(self._submit_request(stale, 4), mock_client)
+        response = await server._process_request(self._submit_request(stale, 4))
 
         assert response["error"]["message"] == "stale job"
+        assert metrics.stale_proofs_dropped._value.get() == before + 1
         assert not server._pending
 
     async def test_full_queue_of_stale_entries_is_evicted_for_a_fresh_proof(
-        self, server, sample_block_template, submit_plain_proof_params, mock_client
+        self, server, sample_block_template, submit_plain_proof_params
     ):
         """Entries for a previous job cannot crowd out a proof for the current one."""
         server.work_cache.current_template = sample_block_template
@@ -385,12 +381,12 @@ class TestMinerRpcServerJsonRpc:
             incomplete_header_bytes=b"\x00" * 76, target=1, cert_version=CertificateVersion.ZK_MOE
         )
         enqueue(server, *[(None, old_job)] * server._max_pending)
+        before = metrics.stale_proofs_dropped._value.get()
 
-        response = await server._process_request(
-            self._submit_request(submit_plain_proof_params, 5), mock_client
-        )
+        response = await server._process_request(self._submit_request(submit_plain_proof_params, 5))
 
         assert response["result"] == "submitted"
+        assert metrics.stale_proofs_dropped._value.get() == before + server._max_pending
         assert len(server._pending) == 1
 
     async def test_submit_plain_proof_rejected_when_queue_full(
@@ -399,7 +395,6 @@ class TestMinerRpcServerJsonRpc:
         sample_block_template,
         sample_mining_job,
         submit_plain_proof_params,
-        mock_client,
     ):
         """A flood of submissions is rejected once the queue capacity is reached."""
         server.work_cache.current_template = sample_block_template
@@ -414,7 +409,7 @@ class TestMinerRpcServerJsonRpc:
             }
         )
 
-        response = await server._process_request(request_line, mock_client)
+        response = await server._process_request(request_line)
 
         assert response["id"] == 3
         assert response.get("result") is None
@@ -422,16 +417,16 @@ class TestMinerRpcServerJsonRpc:
         # Rejected before anything was enqueued for processing.
         server.submission_service.submit_plain_proof.assert_not_called()
 
-    async def test_invalid_json_request(self, server, mock_client):
+    async def test_invalid_json_request(self, server):
         """Test handling of invalid JSON."""
         request_line = "{ invalid json"
 
-        response = await server._process_request(request_line, mock_client)
+        response = await server._process_request(request_line)
 
         assert response["error"]["code"] == -32700
         assert response["error"]["message"] == "Parse error"
 
-    async def test_invalid_jsonrpc_envelope(self, server, mock_client):
+    async def test_invalid_jsonrpc_envelope(self, server):
         """Test handling of invalid JSON-RPC envelope."""
         request_line = json.dumps(
             {
@@ -441,12 +436,12 @@ class TestMinerRpcServerJsonRpc:
             }
         )
 
-        response = await server._process_request(request_line, mock_client)
+        response = await server._process_request(request_line)
 
         assert response["error"]["code"] == -32600
         assert response["error"]["message"] == "Invalid Request"
 
-    async def test_unknown_method(self, server, mock_client):
+    async def test_unknown_method(self, server):
         """Test handling of unknown method."""
         request_line = json.dumps(
             {
@@ -457,12 +452,12 @@ class TestMinerRpcServerJsonRpc:
             }
         )
 
-        response = await server._process_request(request_line, mock_client)
+        response = await server._process_request(request_line)
 
         assert response["error"]["code"] == -32601
         assert "Method unknownMethod not found" in response["error"]["message"]
 
-    async def test_invalid_method_params(self, server, mock_client):
+    async def test_invalid_method_params(self, server):
         """Test handling of invalid method parameters."""
         request_line = json.dumps(
             {
@@ -475,12 +470,12 @@ class TestMinerRpcServerJsonRpc:
             }
         )
 
-        response = await server._process_request(request_line, mock_client)
+        response = await server._process_request(request_line)
 
         assert response["error"]["code"] == -32602
         assert response["error"]["message"] == "Invalid params"
 
-    async def test_mining_paused_error(self, server, mock_client):
+    async def test_mining_paused_error(self, server):
         """Test handling of MiningPausedError."""
         server.work_cache.get_mining_job.side_effect = MiningPausedError("Node not ready")
 
@@ -493,12 +488,12 @@ class TestMinerRpcServerJsonRpc:
             }
         )
 
-        response = await server._process_request(request_line, mock_client)
+        response = await server._process_request(request_line)
 
         assert response["error"]["code"] == -32001
         assert "mining_paused" in response["error"]["message"]
 
-    async def test_general_exception_handling(self, server, mock_client):
+    async def test_general_exception_handling(self, server):
         """Test handling of general exceptions."""
         server.work_cache.get_mining_job.side_effect = Exception("Unexpected error")
 
@@ -511,7 +506,7 @@ class TestMinerRpcServerJsonRpc:
             }
         )
 
-        response = await server._process_request(request_line, mock_client)
+        response = await server._process_request(request_line)
 
         assert response["error"]["code"] == -32000
         assert "Unexpected error" in response["error"]["message"]

@@ -5,6 +5,7 @@
 //! [`prepare_rows`] builds, for every B row, `B'` and the mid half of the B
 //! peel, `(beta (.) E_B@F_B - B') @ F_A^T`, from the row's prequant codes and
 //! scales, its `alpha`, `beta` and `l2`, and the job's lines.
+//! [`row_norms`] gives the exact row norms those row scales come from.
 //!
 //! `B'` is bit-identical to `Fp8E4M3Quant::noisy_quantize` on the committed
 //! device: the noise dot is that device's FP8 atom (an exact integer dot when
@@ -16,12 +17,12 @@
 //! mid half (BF16) take AVX-512 paths the CPU reports at run time; the scalar
 //! paths compute the same `B'`.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use plonky2_maybe_rayon::*;
 
 use crate::v4::api::dtype::fp8_e4m3_to_f32;
 use crate::v4::api::noise::sample_line;
-use crate::v4::api::prequant::BLOCK_SIZE;
+use crate::v4::api::prequant::{BLOCK_SIZE, exact_norms, l2_frame_width};
 use crate::v4::api::primitives::Hash256;
 
 /// Entries per noise line.
@@ -87,6 +88,39 @@ pub fn prepare_rows(rows: &BRows, arithmetic: DeviceArithmetic, b_prime: &mut [u
     let isa = Isa::detect();
     let integer_dot = arithmetic.window_bits == BLACKWELL_WINDOW_BITS && integer_noise_dot_exact(rows.e_b, rows.f_b);
     prepare_rows_with(isa, integer_dot, rows, arithmetic, b_prime, mid)
+}
+
+/// Rows per [`row_norms`] work item.
+const NORM_GRAIN: usize = 64;
+
+/// Writes every B row's exact norms from its prequant planes (`codes`
+/// `(n, k)`, `scales` `(n, k / BLOCK_SIZE)` BF16): the verifier's
+/// [`exact_norms`] `(l2, linf)` BF16 codes, rows in parallel.
+pub fn row_norms(codes: &[i8], scales: &[u16], k: usize, l2: &mut [u16], linf: &mut [u16]) -> Result<()> {
+    ensure!(
+        k > 0 && k.is_multiple_of(BLOCK_SIZE),
+        "k={k} must be a positive multiple of {BLOCK_SIZE}"
+    );
+    // Checked here too, as no row may reach `exact_norms`.
+    l2_frame_width(k)?;
+    let n = l2.len();
+    ensure!(linf.len() == n, "l2 and linf must hold one value per row");
+    let cells = n.checked_mul(k).context("n * k overflows usize")?;
+    ensure!(codes.len() == cells, "codes must be (n, k)");
+    ensure!(scales.len() == cells / BLOCK_SIZE, "scales must be (n, k / {BLOCK_SIZE})");
+    codes
+        .par_chunks(NORM_GRAIN * k)
+        .zip(scales.par_chunks(NORM_GRAIN * k / BLOCK_SIZE))
+        .zip(l2.par_chunks_mut(NORM_GRAIN).zip(linf.par_chunks_mut(NORM_GRAIN)))
+        .enumerate()
+        .try_for_each(|(chunk, ((codes, scales), (l2, linf)))| {
+            let norms = exact_norms(codes, scales, l2.len(), k, BLOCK_SIZE)
+                .with_context(|| format!("rows from {}", chunk * NORM_GRAIN))?;
+            for ((l2, linf), (row_l2, row_linf)) in l2.iter_mut().zip(linf.iter_mut()).zip(norms) {
+                (*l2, *linf) = (row_l2, row_linf);
+            }
+            Ok(())
+        })
 }
 
 // ---- Number formats ----
@@ -155,7 +189,8 @@ const STRIP_COIN_SHIFT: u32 = 8;
 const STRIP_COIN_THRESHOLD: u32 = 112;
 
 /// A row's strip: the magnitude bound `|e4m3(g * s)|` and the safe exponent
-/// already in code position, for `s = alpha * l2`.
+/// already in code position, for `s = alpha * l2`. The safe exponent field
+/// floors at 0: it is negative for `s < 4`, a row the verifier rejects.
 #[derive(Clone, Copy)]
 struct Strip {
     bound: u32,
@@ -165,7 +200,8 @@ struct Strip {
 fn strip_of(alpha: f32, l2: f32, (strip_g, strip_g_small_rms): (f32, f32)) -> Strip {
     let s = alpha * l2;
     let g = if s < STRIP_SMALL_RMS { strip_g_small_rms } else { strip_g };
-    let field = ((s.to_bits() >> 23) & 0xFF).wrapping_sub(127 + STRIP_EXP_OFFSET - 7);
+    let biased_exp = (s.to_bits() >> 23) & 0xff;
+    let field = biased_exp.saturating_sub(127 - 7 + STRIP_EXP_OFFSET);
     Strip {
         bound: u32::from(e4m3_bits(g * s) & 0x7F),
         code: ((field & 0xF) << 3) | 1,
@@ -476,12 +512,13 @@ fn prepare_rows_with(
         "k={k} must be a positive multiple of {TILE_COLS}"
     );
     ensure!((2..=30).contains(&width), "noise window of {width} bits is not supported");
+    let cells = n.checked_mul(k).context("n * k overflows usize")?;
     ensure!(
-        rows.codes.len() == n * k && b_prime.len() == n * k,
+        rows.codes.len() == cells && b_prime.len() == cells,
         "codes and B' must be (n, k)"
     );
     ensure!(
-        rows.scales.len() == n * k / BLOCK_SIZE,
+        rows.scales.len() == cells / BLOCK_SIZE,
         "scales must be (n, k / {BLOCK_SIZE})"
     );
     ensure!(
@@ -489,7 +526,7 @@ fn prepare_rows_with(
         "alpha, beta and l2 must hold one value per row"
     );
     ensure!(
-        rows.e_b.len() == n * RANK && mid.len() == n * RANK,
+        Some(rows.e_b.len()) == n.checked_mul(RANK) && Some(mid.len()) == n.checked_mul(RANK),
         "E_B and the mid half must be (n, {RANK})"
     );
     ensure!(
@@ -1061,7 +1098,6 @@ mod tests {
     use super::*;
     use crate::v4::api::dtype::f32_to_bf16;
     use crate::v4::api::noise::{Noise, OperandNoise, sample_noise};
-    use crate::v4::api::prequant::exact_norms;
     use crate::v4::api::primitives::Sides;
     use crate::v4::api::public_params::Device;
     use crate::v4::api::quantization::Fp8E4M3Quant;
@@ -1229,6 +1265,55 @@ mod tests {
         }
     }
 
+    /// The safe exponent field of a rewritten cell is `floor(log2 s) - 2` from
+    /// `s = 4` up and 0 below it, on every path.
+    #[test]
+    fn strip_safe_exponent_saturates_below_s_4() {
+        const SCALED_RMS: [f32; 16] = [
+            0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 3.984375, 4.0, 4.03125, 5.0, 7.9375, 8.0, 31.0, 64.0, 128.0, 159.0,
+        ];
+        let (n, k) = (SCALED_RMS.len(), 1024);
+        let (codes, scales) = planes(n, k, 5);
+        let noise = job_noise(n, k);
+        let (f_a, f_b) = (transposed(&noise.a.f), transposed(&noise.b.f));
+        let bf16 = |x: f32| f32_to_bf16(x).unwrap();
+        let alpha = vec![bf16(1.0 / 256.0); n];
+        let beta = vec![bf16(1e-6); n];
+        let l2: Vec<u16> = SCALED_RMS.iter().map(|&s| bf16(s * 256.0)).collect();
+        let rows = BRows {
+            codes: &codes,
+            scales: &scales,
+            alpha: &alpha,
+            beta: &beta,
+            l2: &l2,
+            e_b: &noise.b.e,
+            f_a: &f_a,
+            f_b: &f_b,
+        };
+        let device = arithmetic(Device::B200);
+        let no_strip = DeviceArithmetic {
+            strip_g: (0.0, 0.0),
+            ..device
+        };
+        for (name, isa) in [("scalar", Isa::SCALAR), ("detected", Isa::detect())] {
+            let plain = prepare(isa, false, &rows, no_strip).b_prime;
+            let stripped = prepare(isa, false, &rows, device).b_prime;
+            for (r, &s) in SCALED_RMS.iter().enumerate() {
+                let field = ((s.to_bits() >> 23) as i32 - 127 - 2).max(0) as u8;
+                let code = (field << 3) | 1;
+                let (plain, stripped) = (&plain[r * k..][..k], &stripped[r * k..][..k]);
+                let mut rewritten = 0;
+                for (c, (&p, &q)) in plain.iter().zip(stripped).enumerate() {
+                    if q != p {
+                        assert_eq!(q, (p & 0x87) | code, "{name} s = {s} column {c}");
+                        rewritten += 1;
+                    }
+                }
+                assert!(rewritten > 0, "{name} s = {s}: no cell takes the rewrite");
+            }
+        }
+    }
+
     /// The vector noise tiles compute the scalar tiles' cells, at every window.
     #[test]
     fn vector_noise_tiles_match_scalar() {
@@ -1318,5 +1403,54 @@ mod tests {
         let error: f64 = got.iter().zip(expected).map(|(g, e)| (g - e).powi(2)).sum();
         let scale: f64 = expected.iter().map(|e| e.powi(2)).sum();
         (error / scale).sqrt()
+    }
+
+    /// The row norms are the verifier's exact norms, across work items.
+    #[test]
+    fn row_norms_are_the_verifiers_exact_norms() {
+        for (n, k) in [(1, 8), (2 * NORM_GRAIN + 3, 512), (9, 6144)] {
+            let (mut codes, mut scales) = planes(n, k, (n + k) as u64);
+            codes[..k].fill(0); // a zero row
+            if n > 1 {
+                codes[k..2 * k].fill(-128);
+            }
+            for (i, scale) in scales.iter_mut().enumerate() {
+                *scale = match i % 7 {
+                    0 => *scale | 0x8000, // negative
+                    1 => *scale & 0x007F, // subnormal or zero
+                    2 => 0,               // a dead block
+                    _ => *scale,
+                };
+            }
+            let expected = exact_norms(&codes, &scales, n, k, BLOCK_SIZE).unwrap();
+            let (mut l2, mut linf) = (vec![0u16; n], vec![0u16; n]);
+            row_norms(&codes, &scales, k, &mut l2, &mut linf).unwrap();
+            let got: Vec<(u16, u16)> = l2.into_iter().zip(linf).collect();
+            assert_eq!(got, expected, "(n, k) = ({n}, {k})");
+        }
+    }
+
+    /// A non-finite scale fails as the verifier fails it, naming its rows.
+    #[test]
+    fn row_norms_reject_non_finite_scales() {
+        let n = NORM_GRAIN + 1;
+        let mut scales = vec![0x3F80u16; n];
+        scales[NORM_GRAIN] = 0x7F80;
+        let (mut l2, mut linf) = (vec![0u16; n], vec![0u16; n]);
+        let err = row_norms(&vec![1i8; n * 8], &scales, 8, &mut l2, &mut linf).unwrap_err();
+        assert!(format!("{err:#}").contains(&format!("rows from {NORM_GRAIN}")), "{err:#}");
+        assert!(format!("{err:#}").contains("not finite"), "{err:#}");
+    }
+
+    #[test]
+    fn row_norms_validate_shapes() {
+        let (mut l2, mut linf) = (vec![0u16; 2], vec![0u16; 2]);
+        assert!(row_norms(&[0; 16], &[0; 2], 8, &mut l2, &mut linf[..1]).is_err());
+        assert!(row_norms(&[0; 12], &[0; 2], 6, &mut l2, &mut linf).is_err());
+        assert!(row_norms(&[0; 16], &[0; 1], 8, &mut l2, &mut linf).is_err());
+        assert!(row_norms(&[0; 32], &[0; 4], 8, &mut l2, &mut linf).is_err());
+        assert!(row_norms(&[], &[], 1 << 28, &mut [], &mut []).is_err()); // past the L2 frame
+        assert!(row_norms(&[0; 16], &[0; 2], 8, &mut l2, &mut linf).is_ok());
+        assert!(row_norms(&[], &[], 8, &mut [], &mut []).is_ok());
     }
 }

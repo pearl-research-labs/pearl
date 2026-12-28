@@ -40,7 +40,7 @@ fn key_to_words(key: &Key) -> [u32; KEY_WORD_COUNT] {
 }
 
 /// SIMD-optimized BLAKE3 hasher with optional keyed mode.
-/// Parallelism is controlled globally via rayon's thread pool (RAYON_NUM_THREADS).
+/// Parallel work runs on the caller's rayon pool, by default the global one (RAYON_NUM_THREADS).
 pub struct Blake3Hasher {
     key: Option<Key>,
     key_words: [u32; KEY_WORD_COUNT],

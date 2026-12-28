@@ -1,4 +1,5 @@
-//! CPU B preparation ([`zk_pow::v4::api::cpu_b`]) over caller-owned buffers.
+//! CPU B preparation ([`zk_pow::v4::api::cpu_b`], and an expert-parallel
+//! rank's B subtree hashes) over caller-owned buffers.
 //!
 //! Every function writes into C-contiguous buffers the caller allocated (numpy
 //! views of torch tensors, `array.array`, ...), releases the GIL, and runs on a
@@ -58,13 +59,36 @@ fn view_mut<'a, T: Element>(buffer: &'a PyBuffer<T>, name: &str) -> PyResult<&'a
     if buffer.readonly() {
         return Err(PyValueError::new_err(format!("{name} must be writable")));
     }
-    // SAFETY: as in `view`; the buffer is writable, and the caller hands it to
-    // this call alone.
+    // SAFETY: as in `view`; the buffer is writable, and every caller first
+    // checks it overlaps no other buffer of the call (`require_disjoint`).
     Ok(unsafe { std::slice::from_raw_parts_mut(buffer.buf_ptr().cast(), buffer.item_count()) })
 }
 
+/// A buffer's name and byte range `[start, end)`.
+type Span<'a> = (&'a str, usize, usize);
+
+fn span<'a, T: Element>(buffer: &PyBuffer<T>, name: &'a str) -> Span<'a> {
+    let start = buffer.buf_ptr() as usize;
+    (name, start, start + buffer.len_bytes())
+}
+
+/// Refuses any `written` buffer whose bytes overlap another written or `read`
+/// buffer, so the slices handed to the workers never alias a `&mut`.
+fn require_disjoint(written: &[Span<'_>], read: &[Span<'_>]) -> PyResult<()> {
+    for (i, &(name, start, end)) in written.iter().enumerate() {
+        for &(other, other_start, other_end) in written[i + 1..].iter().chain(read) {
+            let empty = start == end || other_start == other_end;
+            if !empty && start < other_end && other_start < end {
+                return Err(PyValueError::new_err(format!("{name} overlaps {other}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The error with its whole context chain (`anyhow`'s alternate form).
 fn value_error(e: impl std::fmt::Display) -> PyErr {
-    PyValueError::new_err(e.to_string())
+    PyValueError::new_err(format!("{e:#}"))
 }
 
 /// Fills `lines` (`count x RANK` E4M3 bytes) with the noise lines
@@ -116,6 +140,19 @@ fn cpu_b_prepare_rows(
     mid: PyBuffer<u16>,
     threads: usize,
 ) -> PyResult<()> {
+    require_disjoint(
+        &[span(&b_prime, "b_prime"), span(&mid, "mid")],
+        &[
+            span(&codes, "codes"),
+            span(&scales, "scales"),
+            span(&alpha, "alpha"),
+            span(&beta, "beta"),
+            span(&l2, "l2"),
+            span(&e_b, "e_b"),
+            span(&f_a, "f_a"),
+            span(&f_b, "f_b"),
+        ],
+    )?;
     let pool = pool(threads)?;
     let rows = BRows {
         codes: view(&codes, "codes")?,
@@ -137,10 +174,89 @@ fn cpu_b_prepare_rows(
         .map_err(value_error)
 }
 
+/// Fills `l2` and `linf` (`n` BF16 bits each) with every B row's exact norms
+/// ([`cpu_b::row_norms`], the verifier's) from its prequant planes `codes`
+/// (`n x k` int8) and `scales` (`n x k/8` BF16 bits).
+#[pyfunction]
+#[pyo3(signature = (codes, scales, k, l2, linf, threads))]
+fn cpu_b_row_norms(
+    py: Python<'_>,
+    codes: PyBuffer<i8>,
+    scales: PyBuffer<u16>,
+    k: usize,
+    l2: PyBuffer<u16>,
+    linf: PyBuffer<u16>,
+    threads: usize,
+) -> PyResult<()> {
+    require_disjoint(
+        &[span(&l2, "l2"), span(&linf, "linf")],
+        &[span(&codes, "codes"), span(&scales, "scales")],
+    )?;
+    let pool = pool(threads)?;
+    let codes = view(&codes, "codes")?;
+    let scales = view(&scales, "scales")?;
+    let l2 = view_mut(&l2, "l2")?;
+    let linf = view_mut(&linf, "linf")?;
+    py.allow_threads(|| pool.install(|| cpu_b::row_norms(codes, scales, k, l2, linf)))
+        .map_err(value_error)
+}
+
+/// Fills `roots` (32 bytes per subtree) with the chaining values of the
+/// `subtree_leaves`-leaf subtrees of the keyed Merkle tree that `data` is
+/// made of ([`pearl_blake3::subtree_cvs`]).
+///
+/// `data` holds whole `chunk_len`-byte leaves of a larger tree, the first
+/// being leaf `first_leaf` (which starts a subtree): an expert-parallel
+/// rank's rows of a committed B plane, zero-padded to whole leaves.
+#[pyfunction]
+#[pyo3(signature = (key, data, first_leaf, chunk_len, subtree_leaves, roots, threads))]
+#[allow(clippy::too_many_arguments)]
+fn cpu_b_subtree_roots(
+    py: Python<'_>,
+    key: [u8; 32],
+    data: PyBuffer<u8>,
+    first_leaf: u64,
+    chunk_len: usize,
+    subtree_leaves: usize,
+    roots: PyBuffer<u8>,
+    threads: usize,
+) -> PyResult<()> {
+    require_disjoint(&[span(&roots, "roots")], &[span(&data, "data")])?;
+    let pool = pool(threads)?;
+    let data = view(&data, "data")?;
+    let roots = view_mut(&roots, "roots")?;
+    if chunk_len == 0 || subtree_leaves == 0 {
+        return Err(PyValueError::new_err(
+            "chunk_len and subtree_leaves must be positive",
+        ));
+    }
+    let subtrees = (data.len() / chunk_len).div_ceil(subtree_leaves);
+    if roots.len() != subtrees * 32 {
+        return Err(PyValueError::new_err(format!(
+            "roots holds {} bytes; {subtrees} subtrees need {}",
+            roots.len(),
+            subtrees * 32
+        )));
+    }
+    let cvs = py
+        .allow_threads(|| {
+            pool.install(|| {
+                pearl_blake3::subtree_cvs(data, key, first_leaf, chunk_len, subtree_leaves)
+            })
+        })
+        .map_err(value_error)?;
+    for (out, cv) in roots.chunks_exact_mut(32).zip(&cvs) {
+        out.copy_from_slice(cv);
+    }
+    Ok(())
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CPU_B_RANK", cpu_b::RANK)?;
     m.add("CPU_B_TILE_COLS", cpu_b::TILE_COLS)?;
     m.add_function(wrap_pyfunction!(cpu_b_noise_lines, m)?)?;
     m.add_function(wrap_pyfunction!(cpu_b_prepare_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(cpu_b_row_norms, m)?)?;
+    m.add_function(wrap_pyfunction!(cpu_b_subtree_roots, m)?)?;
     Ok(())
 }
