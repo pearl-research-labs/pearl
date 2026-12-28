@@ -20,6 +20,10 @@ stale_proofs_dropped = Counter(
     "pearl_gateway_stale_proofs_dropped_total",
     "Proofs dropped because their job was no longer current",
 )
+proofs_rejected_queue_full = Counter(
+    "pearl_gateway_proofs_rejected_queue_full_total",
+    "Proofs for the current job rejected because the submission queue was full",
+)
 getblocktemplate_errors = Counter(
     "pearl_gateway_getblocktemplate_errors_total",
     "Errors calling getblocktemplate on the node",

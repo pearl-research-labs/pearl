@@ -120,6 +120,7 @@ All configuration can be set via environment variables:
 | `pearl_gateway_blocks_accepted_total` | Counter | Blocks (or shares) accepted |
 | `pearl_gateway_blocks_rejected_total` | Counter | Blocks rejected by the node (pool share attempts without confirmed acceptance, including timeouts and disconnects) |
 | `pearl_gateway_stale_proofs_dropped_total` | Counter | Proofs dropped because their job was no longer current (it changed, or the pool session ended): on arrival, while queued, or (pool mode) during proving |
+| `pearl_gateway_proofs_rejected_queue_full_total` | Counter | Proofs for the current job rejected on arrival because the submission queue was full, after queued proofs for previous jobs were evicted. The miner gets a `proof submission queue full` error. A rising value means proofs arrive faster than the gateway processes them. Not included in `pearl_gateway_blocks_rejected_total` or `pearl_gateway_stale_proofs_dropped_total` |
 | `pearl_gateway_getblocktemplate_errors_total` | Counter | Failed `getblocktemplate` calls (solo mode) |
 
 The standard `python_*` and `process_*` metrics are exported too.

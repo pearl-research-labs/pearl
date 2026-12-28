@@ -18,6 +18,7 @@ from pearl_gateway.config import MinerRpcConfig
 from pearl_gateway.miner_rpc.server import MinerRpcServer
 from pearl_gateway.submission_service import SubmissionService
 from pearl_gateway.work_cache import WorkCache
+from prometheus_client import REGISTRY, generate_latest
 
 
 @pytest.fixture
@@ -58,6 +59,16 @@ def uds_config():
 def sample_mining_job(sample_block_template):
     """Create a sample MiningJob for testing."""
     return MiningJob.from_template(sample_block_template)
+
+
+QUEUE_FULL_METRIC = "pearl_gateway_proofs_rejected_queue_full_total"
+
+
+def queue_full_rejections() -> float:
+    """The queue-full counter as exported, read from the registry by its sample name."""
+    value = REGISTRY.get_sample_value(QUEUE_FULL_METRIC)
+    assert value is not None, f"{QUEUE_FULL_METRIC} is not exported"
+    return value
 
 
 def enqueue(server, *entries):
@@ -365,12 +376,34 @@ class TestMinerRpcServerJsonRpc:
             incomplete_header_bytes=b"\x00" * 76, target=1, cert_version=CertificateVersion.ZK_MOE
         ).to_dict()
         before = metrics.stale_proofs_dropped._value.get()
+        queue_full_before = queue_full_rejections()
 
         response = await server._process_request(self._submit_request(stale, 4))
 
         assert response["error"]["message"] == "stale job"
         assert metrics.stale_proofs_dropped._value.get() == before + 1
+        assert queue_full_rejections() == queue_full_before
         assert not server._pending
+
+    async def test_stale_job_arriving_at_a_full_queue_is_not_a_queue_full_rejection(
+        self, server, sample_block_template, sample_mining_job, submit_plain_proof_params
+    ):
+        """A stale arrival is counted as stale even when the queue has no room."""
+        server.work_cache.current_template = sample_block_template
+        enqueue(server, *[(None, sample_mining_job)] * server._max_pending)
+        stale = dict(submit_plain_proof_params)
+        stale["mining_job"] = MiningJob(
+            incomplete_header_bytes=b"\x00" * 76, target=1, cert_version=CertificateVersion.ZK_MOE
+        ).to_dict()
+        stale_before = metrics.stale_proofs_dropped._value.get()
+        queue_full_before = queue_full_rejections()
+
+        response = await server._process_request(self._submit_request(stale, 6))
+
+        assert response["error"]["message"] == "stale job"
+        assert metrics.stale_proofs_dropped._value.get() == stale_before + 1
+        assert queue_full_rejections() == queue_full_before
+        assert len(server._pending) == server._max_pending
 
     async def test_full_queue_of_stale_entries_is_evicted_for_a_fresh_proof(
         self, server, sample_block_template, submit_plain_proof_params
@@ -382,11 +415,13 @@ class TestMinerRpcServerJsonRpc:
         )
         enqueue(server, *[(None, old_job)] * server._max_pending)
         before = metrics.stale_proofs_dropped._value.get()
+        queue_full_before = queue_full_rejections()
 
         response = await server._process_request(self._submit_request(submit_plain_proof_params, 5))
 
         assert response["result"] == "submitted"
         assert metrics.stale_proofs_dropped._value.get() == before + server._max_pending
+        assert queue_full_rejections() == queue_full_before
         assert len(server._pending) == 1
 
     async def test_submit_plain_proof_rejected_when_queue_full(
@@ -399,6 +434,8 @@ class TestMinerRpcServerJsonRpc:
         """A flood of submissions is rejected once the queue capacity is reached."""
         server.work_cache.current_template = sample_block_template
         enqueue(server, *[(None, sample_mining_job)] * server._max_pending)
+        before = queue_full_rejections()
+        stale_before = metrics.stale_proofs_dropped._value.get()
 
         request_line = json.dumps(
             {
@@ -413,9 +450,52 @@ class TestMinerRpcServerJsonRpc:
 
         assert response["id"] == 3
         assert response.get("result") is None
+        assert response["error"]["code"] == -32000
         assert response["error"]["message"] == "proof submission queue full"
+        assert queue_full_rejections() == before + 1
         # Rejected before anything was enqueued for processing.
         server.submission_service.submit_plain_proof.assert_not_called()
+
+        # Each further rejection counts once more; none of them is a stale drop.
+        response = await server._process_request(self._submit_request(submit_plain_proof_params, 7))
+
+        assert response["error"]["message"] == "proof submission queue full"
+        assert queue_full_rejections() == before + 2
+        assert metrics.stale_proofs_dropped._value.get() == stale_before
+        assert len(server._pending) == server._max_pending
+
+    async def test_queue_full_rejection_evicts_stale_entries_before_counting(
+        self, server, sample_block_template, sample_mining_job, submit_plain_proof_params
+    ):
+        """With one stale entry in a full queue, only the arrival that still finds it full counts."""
+        server.work_cache.current_template = sample_block_template
+        old_job = MiningJob(
+            incomplete_header_bytes=b"\x00" * 76, target=1, cert_version=CertificateVersion.ZK_MOE
+        )
+        enqueue(server, (None, old_job), *[(None, sample_mining_job)] * (server._max_pending - 1))
+        before = queue_full_rejections()
+
+        admitted = await server._process_request(self._submit_request(submit_plain_proof_params, 8))
+        assert admitted["result"] == "submitted"
+        assert queue_full_rejections() == before
+
+        rejected = await server._process_request(self._submit_request(submit_plain_proof_params, 9))
+        assert rejected["error"]["message"] == "proof submission queue full"
+        assert queue_full_rejections() == before + 1
+
+    async def test_queue_full_metric_is_exported_with_its_documented_name(
+        self, server, sample_block_template, sample_mining_job, submit_plain_proof_params
+    ):
+        """/metrics exposes the counter under the documented name with the rejection count."""
+        server.work_cache.current_template = sample_block_template
+        enqueue(server, *[(None, sample_mining_job)] * server._max_pending)
+        before = queue_full_rejections()
+
+        await server._process_request(self._submit_request(submit_plain_proof_params, 10))
+
+        exposition = generate_latest(REGISTRY).decode()
+        assert f"# TYPE {QUEUE_FULL_METRIC} counter" in exposition
+        assert f"\n{QUEUE_FULL_METRIC} {before + 1}\n" in exposition
 
     async def test_invalid_json_request(self, server):
         """Test handling of invalid JSON."""

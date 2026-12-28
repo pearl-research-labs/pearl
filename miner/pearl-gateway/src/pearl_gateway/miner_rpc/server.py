@@ -221,6 +221,7 @@ class MinerRpcServer:
             metrics.stale_proofs_dropped.inc(queued - len(self._pending))
         if len(self._pending) >= self._max_pending:
             logger.warning("Proof submission queue full, rejecting submitPlainProof")
+            metrics.proofs_rejected_queue_full.inc()
             return self._jsonrpc_error(-32000, "proof submission queue full", request_id)
 
         proof_type = (
