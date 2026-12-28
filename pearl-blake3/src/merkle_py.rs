@@ -115,25 +115,44 @@ pub(crate) fn root_cv<'py>(
     ))
 }
 
-/// Threads in the pool that builds Python's large trees. A miner builds them inside a serving
-/// process, so they must not take every core; more than eight cost more CPU for little time.
-const BUILD_THREADS: usize = 8;
+/// Environment variable that sets the thread count of the Python build pool.
+const BUILD_THREADS_ENV: &str = "PEARL_MERKLE_BUILD_THREADS";
 
-/// Smaller trees skip the pool. At 1024-byte leaves, one of up to 2 KiB never leaves the calling
-/// thread and takes under 2 µs, about a tenth of the pool's handoff. From 4 KiB the pool is as fast.
-const POOL_BYTES: usize = 4 << 10;
+/// Default threads in the pool that builds Python's multi-leaf trees. A miner builds them inside a
+/// serving process, so they must not take every core; more than eight cost more CPU for little time.
+const DEFAULT_BUILD_THREADS: usize = 8;
 
 /// Each task of a large build copies this much.
 const COPY_BYTES: usize = 1 << 20;
 
-/// The pool, started on first use. A failed start is not cached, so the next build retries.
+fn build_threads() -> PyResult<usize> {
+    let raw = match std::env::var(BUILD_THREADS_ENV) {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => return Ok(DEFAULT_BUILD_THREADS),
+        Err(std::env::VarError::NotUnicode(raw)) => {
+            return Err(PyValueError::new_err(format!(
+                "{BUILD_THREADS_ENV} must be a positive integer, got {raw:?}"
+            )));
+        }
+    };
+    match raw.parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(PyValueError::new_err(format!(
+            "{BUILD_THREADS_ENV} must be a positive integer, got {raw:?}"
+        ))),
+    }
+}
+
+/// The pool, started on first use. Reads [`BUILD_THREADS_ENV`] once when starting; a failed start
+/// is not cached, so the next build retries.
 fn build_pool() -> PyResult<&'static ThreadPool> {
     static POOL: OnceLock<ThreadPool> = OnceLock::new();
     if let Some(pool) = POOL.get() {
         return Ok(pool);
     }
+    let threads = build_threads()?;
     let pool = ThreadPoolBuilder::new()
-        .num_threads(BUILD_THREADS)
+        .num_threads(threads)
         .thread_name(|i| format!("merkle-{i}"))
         .build()
         .map_err(|e| PyRuntimeError::new_err(format!("cannot start the tree build pool: {e}")))?;
@@ -192,8 +211,10 @@ impl Drop for PyMerkleTree {
 
 #[pymethods]
 impl PyMerkleTree {
-    /// Copies and hashes `data`, any C-contiguous byte buffer, without the GIL. A large one is
-    /// built on a pool of [`BUILD_THREADS`] threads, which all such calls in this module share.
+    /// Copies and hashes `data`, any C-contiguous byte buffer, without the GIL. Trees with at most
+    /// one leaf (`len(data) <= chunk_len`) build on the calling thread; every other tree builds on
+    /// a shared Rayon pool whose size is set once on first use by `PEARL_MERKLE_BUILD_THREADS`
+    /// (positive integer, default 8; `RAYON_NUM_THREADS` has no effect).
     ///
     /// Until the call returns, nothing may write to, resize, move or free `data`'s memory: no
     /// other thread, no other process that shares it, and no unfinished GPU copy into it. In
@@ -208,14 +229,15 @@ impl PyMerkleTree {
         if !data.is_c_contiguous() {
             return Err(PyValueError::new_err("data must be C-contiguous"));
         }
-        py.allow_threads(|| {
-            if data.len_bytes() < POOL_BYTES {
-                copy_and_build(&data, key, chunk_len)
-            } else {
-                build_pool()?.install(|| copy_and_build(&data, key, chunk_len))
-            }
-        })
-        .map(|tree| Self(Some(tree)))
+        if data.len_bytes() <= chunk_len {
+            let owned = data.to_vec(py)?;
+            let tree = py
+                .allow_threads(|| MerkleTree::from_vec(owned, key, chunk_len))
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            return Ok(Self(Some(tree)));
+        }
+        py.allow_threads(|| build_pool()?.install(|| copy_and_build(&data, key, chunk_len)))
+            .map(|tree| Self(Some(tree)))
     }
 
     #[getter(root)]
