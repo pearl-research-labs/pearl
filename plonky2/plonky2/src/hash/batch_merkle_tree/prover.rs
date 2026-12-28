@@ -7,7 +7,7 @@ use super::BatchMerkleTree;
 use crate::hash::hash_types::{RichField, NUM_HASH_OUT_ELTS};
 use crate::plonk::config::{GenericHashOut, Hasher};
 use plonky2_maybe_rayon::{
-    IndexedParallelIterator, MaybeIntoParIter, MaybeParIter, ParallelIterator,
+    IndexedParallelIterator, MaybeIntoParIter, MaybeParChunks, MaybeParIter, ParallelIterator,
 };
 
 impl<F: RichField, H: Hasher<F>> BatchMerkleTree<F, H> {
@@ -21,19 +21,34 @@ pub(super) fn inject_at_equal_height<F: RichField, H: Hasher<F>>(
     cap: &[H::Hash],
     rows: &[Vec<F>],
 ) -> Vec<H::Hash> {
-    cap.par_iter()
-        .zip(rows)
-        .map(|(hash, row)| {
-            let fields = hash.to_vec();
-            if fields.len() == NUM_HASH_OUT_ELTS && row.len() == NUM_HASH_OUT_ELTS {
-                let mut input = [F::ZERO; 2 * NUM_HASH_OUT_ELTS];
-                input[..NUM_HASH_OUT_ELTS].copy_from_slice(&fields);
-                input[NUM_HASH_OUT_ELTS..].copy_from_slice(row);
-                H::hash_or_noop(&input)
+    // Chunks of a few SIMD lane groups, so the hasher can batch.
+    cap.par_chunks(32)
+        .zip(rows.par_chunks(32))
+        .flat_map_iter(|(hashes, rows)| {
+            let inputs = hashes
+                .iter()
+                .zip(rows)
+                .map(|(hash, row)| (hash.to_vec(), row));
+            let digest_len = hashes[0].to_vec().len();
+            if digest_len == NUM_HASH_OUT_ELTS && rows.iter().all(|row| row.len() == digest_len) {
+                // The usual case, a digest per row: fixed-size inputs, no second allocation.
+                let inputs: Vec<[F; 2 * NUM_HASH_OUT_ELTS]> = inputs
+                    .map(|(fields, row)| {
+                        let mut input = [F::ZERO; 2 * NUM_HASH_OUT_ELTS];
+                        input[..NUM_HASH_OUT_ELTS].copy_from_slice(&fields);
+                        input[NUM_HASH_OUT_ELTS..].copy_from_slice(row);
+                        input
+                    })
+                    .collect();
+                H::hash_or_noop_batch(&inputs)
             } else {
-                let mut input = fields;
-                input.extend(row);
-                H::hash_or_noop(&input)
+                let inputs: Vec<Vec<F>> = inputs
+                    .map(|(mut fields, row)| {
+                        fields.extend(row);
+                        fields
+                    })
+                    .collect();
+                H::hash_or_noop_batch(&inputs)
             }
         })
         .collect()

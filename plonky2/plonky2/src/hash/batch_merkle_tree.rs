@@ -91,6 +91,7 @@ impl<F: RichField, H: Hasher<F>> BatchMerkleTree<F, H> {
                 );
             } else if PROVER && num_tmp_digests == 0 {
                 cap = prover::inject_at_equal_height::<F, H>(&cap, cur);
+                assert_eq!(cap.len(), next_cap_len);
             } else {
                 // The rest leaf layers
                 let new_leaves: Vec<Vec<F>> = if PROVER {

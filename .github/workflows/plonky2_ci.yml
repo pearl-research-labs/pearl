@@ -101,3 +101,16 @@ jobs:
         run: cargo test --release --workspace
         env:
           RUSTFLAGS: -Copt-level=3 -Cdebug-assertions -Coverflow-checks=y -Cdebuginfo=0 -Ctarget-cpu=x86-64-v3
+
+      # x86-64-v4 is x86-64-v3 plus these five features, the same ones the AVX-512 code is gated on.
+      - name: Run hash and batch FRI tests in release mode (AVX-512, if the runner has it)
+        run: |
+          for feature in avx512bw avx512cd avx512dq avx512f avx512vl; do
+            grep -qw "$feature" /proc/cpuinfo || {
+              echo "::notice title=AVX-512 tests skipped::The runner CPU lacks $feature, so the AVX-512 hash and batch FRI tests did not run."
+              exit 0
+            }
+          done
+          cargo test --release -p plonky2 --lib -- hash:: batch_fri::
+        env:
+          RUSTFLAGS: -Copt-level=3 -Cdebug-assertions -Coverflow-checks=y -Cdebuginfo=0 -Ctarget-cpu=x86-64-v4
