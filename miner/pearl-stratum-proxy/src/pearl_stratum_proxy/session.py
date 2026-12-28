@@ -18,6 +18,7 @@ class Session:
     def __init__(self, writer: asyncio.StreamWriter) -> None:
         self.writer = writer
         self.peer = writer.get_extra_info("peername")
+        self.host = self.peer[0] if self.peer else ""
         self.worker = "unknown"
         self.subscribed = False
         self.authorized = False

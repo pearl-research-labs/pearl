@@ -620,7 +620,7 @@ class TestPoolStratumClient:
         ):
             accepted = await client.submit_zk_cert("job-1", "deadbeef", "cert")
 
-        assert accepted is False
+        assert accepted is None  # No verdict on the share, as opposed to a refusal.
         disconnect.assert_called_once()
 
     @pytest.mark.asyncio

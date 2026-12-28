@@ -17,7 +17,9 @@ Each gateway sees an ordinary pool and runs unchanged in pool mode.
   overlap. Each gateway's extranonce2 is forwarded unchanged.
 - Shares go upstream as `POOL_MINING_ADDRESS.POOL_WORKER`. Shares for an old job are
   answered locally; a gateway that sends `PROXY_MAX_INVALID_SUBMITS`
-  malformed messages is dropped locally, not at the pool.
+  malformed messages is dropped locally, not at the pool. A gateway address
+  whose shares the pool keeps refusing (`PROXY_MAX_POOL_REJECTS`) is quarantined,
+  so one bad rig cannot get the fleet's shared pool connection banned.
 - The pool connection opens at startup and reconnects with backoff if it drops.
   If the pool hands out a new extranonce, every gateway is dropped and
   resubscribes.
@@ -78,6 +80,8 @@ The gateway side uses `PROXY_*`:
 | `PROXY_BIND_PORT` | `3333` | Listen port for gateways. Plaintext: keep it on the fleet's private network. |
 | `PROXY_PASSWORD` | | When set, gateways must use it as `POOL_PASSWORD` (their `d=N` part is ignored). |
 | `PROXY_MAX_INVALID_SUBMITS` | `50` | Drop a gateway after this many malformed messages. `0` disables. |
+| `PROXY_MAX_POOL_REJECTS` | `20` | Quarantine a gateway address once the pool has refused this many more of its shares than it accepted. Gateways behind one NAT address share the count. `0` disables. |
+| `PROXY_QUARANTINE_SECONDS` | `600` | How long a quarantined address is refused. |
 | `PROXY_AUTH_TIMEOUT_SECONDS` | `15` | Drop a connection that has not authorized in time. |
 | `PROXY_METRICS_PORT` | `8340` | Prometheus `/metrics` port (`pearl_stratum_proxy_*`, per worker). `0` disables. |
 | `PROXY_METRICS_BIND_HOST` | `127.0.0.1` | Listen address for `/metrics`. It is unauthenticated: widen it only on a trusted network. |

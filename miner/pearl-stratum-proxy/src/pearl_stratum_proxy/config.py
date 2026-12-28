@@ -20,6 +20,13 @@ class ProxyConfig(BaseSettings):
     password: str = ""
     # Drop a gateway after this many malformed messages. 0 disables.
     max_invalid_submits: int = Field(default=50, ge=0)
+    # Quarantine a gateway address once the pool has refused this many more of
+    # its shares than it accepted, so one bad rig cannot get the fleet's shared
+    # pool connection banned. Counted per address: gateways behind one NAT
+    # address share the budget. 0 disables.
+    max_pool_rejects: int = Field(default=20, ge=0)
+    # How long a quarantined address is refused.
+    quarantine_seconds: float = Field(default=600, ge=0)
     # 0 disables the /metrics endpoint.
     metrics_port: int = 8340
     # Loopback by default: /metrics is unauthenticated and names every worker.

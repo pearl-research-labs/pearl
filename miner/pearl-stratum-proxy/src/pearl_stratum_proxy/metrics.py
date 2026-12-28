@@ -5,6 +5,7 @@ from collections.abc import Callable
 from prometheus_client import Counter, Gauge, Histogram
 
 DROP_QUARANTINE = "quarantine"
+DROP_POOL_REJECTS = "pool_rejects"
 DROP_WEDGED = "wedged"
 DROP_AUTH_TIMEOUT = "auth_timeout"
 DROP_EXTRANONCE_RESYNC = "extranonce_resync"
@@ -47,7 +48,7 @@ SESSIONS_DROPPED = FleetCounter(
     "sessions_dropped",
     "Gateway sessions the proxy dropped.",
     "reason",
-    (DROP_QUARANTINE, DROP_WEDGED, DROP_AUTH_TIMEOUT, DROP_EXTRANONCE_RESYNC),
+    (DROP_QUARANTINE, DROP_POOL_REJECTS, DROP_WEDGED, DROP_AUTH_TIMEOUT, DROP_EXTRANONCE_RESYNC),
 )
 WORKER_CONNECTED = Gauge(
     _name("worker_connected_sessions"), "Authorized gateway sessions.", ("worker",)

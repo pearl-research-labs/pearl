@@ -10,6 +10,7 @@ from miner_utils.stratum import (
     AsyncJSONRPCClient,
     AsyncStratumConnection,
     JSONRPCError,
+    PoolConfig,
     parse_extranonce2_size,
     stratum_host,
     stratum_port,
@@ -32,6 +33,14 @@ def test_stratum_url_dialect(url, host, port, tls):
     assert stratum_host(url) == host
     assert stratum_port(url) == port
     assert stratum_uses_tls(url) is tls
+
+
+@pytest.mark.parametrize("url", ["stratums://pool.example.com", "stratum+ssll://h", "tcp://h"])
+def test_unknown_stratum_scheme_is_refused(url):
+    with pytest.raises(ValueError, match="scheme"):
+        stratum_uses_tls(url)
+    with pytest.raises(ValueError, match="scheme"):
+        PoolConfig(stratum_url=url, worker="rig")
 
 
 @pytest.mark.parametrize(

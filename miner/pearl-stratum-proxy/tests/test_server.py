@@ -17,6 +17,7 @@ class FakePool:
     def __init__(self) -> None:
         self.received: list[dict] = []
         self.extranonce1 = "abcd"
+        self.submit_error: list | None = None
 
     async def start(self) -> int:
         self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
@@ -28,7 +29,10 @@ class FakePool:
             msg = json.loads(line)
             self.received.append(msg)
             result = {"mining.subscribe": [[], self.extranonce1, 4]}.get(msg["method"], True)
-            writer.write(json.dumps({"id": msg["id"], "result": result, "error": None}).encode())
+            error = self.submit_error if msg["method"] == "mining.submit" else None
+            if error:
+                result = None
+            writer.write(json.dumps({"id": msg["id"], "result": result, "error": error}).encode())
             writer.write(b"\n")
             if msg["method"] == "mining.authorize":
                 for method, params in (
@@ -93,6 +97,7 @@ async def setup(monkeypatch):
         bind_port=0,
         password="secret",
         max_invalid_submits=2,
+        max_pool_rejects=2,
         auth_timeout_seconds=0.5,
     )
     agg = StratumProxy(cfg, ProxyPoolConfig())
@@ -165,6 +170,33 @@ async def test_rejects_bad_password_and_quarantines(setup):
     await gw.send("mining.suggest_difficulty", [1])
     await gw.recv()
     assert await gw.recv() == {}  # dropped at max_invalid_submits=2
+
+
+async def test_quarantines_address_whose_shares_the_pool_refuses(setup):
+    pool, agg, port = setup
+    await _wait(lambda: agg.job_id == "job1")
+    gw, other = await _attached(port), await _attached(port)
+    dropped = _sample("sessions_dropped_total", reason=metrics.DROP_POOL_REJECTS) or 0
+
+    # The pool's own faults (generic code) are not held against the gateway.
+    pool.submit_error = [20, "verifier busy, retry", None]
+    for _ in range(3):
+        assert (await gw.call("mining.submit", SUBMIT))["result"] is False
+
+    # An accept offsets one refusal; a second session from the address shares the count.
+    pool.submit_error = [23, "below share difficulty", None]
+    assert (await gw.call("mining.submit", SUBMIT))["result"] is False
+    pool.submit_error = None
+    assert (await other.call("mining.submit", SUBMIT))["result"] is True
+    pool.submit_error = [23, "below share difficulty", None]
+    assert (await gw.call("mining.submit", SUBMIT))["result"] is False
+    await gw.send("mining.submit", SUBMIT)
+
+    # At the limit every session from the address is dropped, and reconnects are refused.
+    await _wait(lambda: not agg.sessions)
+    assert _sample("sessions_dropped_total", reason=metrics.DROP_POOL_REJECTS) == dropped + 2
+    assert await (await Gateway().connect(port)).recv() == {}
+    assert len(pool.calls("mining.submit")) == 7
 
 
 async def test_extranonce_change_drops_fleet(setup):
