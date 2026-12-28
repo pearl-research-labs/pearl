@@ -242,6 +242,10 @@ Unsupported devices or layer shapes stay on the serving fallback.
 | `PEARL_CPU_B_PREPARE_CPUS` | empty | Linux cpulist, or `auto` | job changes | The CPUs the CPU B helper runs on; empty leaves it on every CPU. `auto` gives each GPU's helper its own share of that GPU's NUMA-local CPUs. A data-parallel group sharing one list deals it evenly by rank. |
 | `PEARL_CPU_B_REPLACE_LEAD` | `1` | integer `1..3` | job changes | Tip changes ahead of the state window dropping a layer's B ancestor at which CPU B prepares its replacement: `1` replaces it one tip change early (once per four new parents), `3` on every new parent. |
 
+`PEARL_MERKLE_BUILD_THREADS` (default `8`, integer, at least `1`) sets how many threads build Merkle trees. The
+`pearl_blake3` package reads it, in upper case only, when it builds its first tree of more than one leaf.
+`RAYON_NUM_THREADS` doesn't change it.
+
 Every credited launch reports **difficulty-normalized effective work** (`m*n*k`)
 to the gateway, so `total_hash`/hashrate is comparable across shapes/`k` and to
 network difficulty.
