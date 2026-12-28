@@ -393,29 +393,6 @@ pub trait Poseidon: PrimeField64 {
         }
     }
 
-    /// Same as `partial_first_constant_layer` for `PackedField`.
-    #[inline(always)]
-    #[unroll_for_loops]
-    fn partial_first_constant_layer_packed_field<
-        F: RichField + Extendable<D>,
-        const D: usize,
-        FE,
-        P,
-        const D2: usize,
-    >(
-        state: &mut [P; SPONGE_WIDTH],
-    ) where
-        FE: FieldExtension<D2, BaseField = F>,
-        P: PackedField<Scalar = FE>,
-    {
-        for i in 0..12 {
-            if i < SPONGE_WIDTH {
-                state[i] +=
-                    P::Scalar::from_canonical_u64(Self::FAST_PARTIAL_FIRST_ROUND_CONSTANT[i]);
-            }
-        }
-    }
-
     /// Recursive version of `partial_first_constant_layer`.
     fn partial_first_constant_layer_circuit<const D: usize>(
         builder: &mut CircuitBuilder<Self, D>,
@@ -461,46 +438,6 @@ pub trait Poseidon: PrimeField64 {
         result
     }
 
-    /// Same as `mds_partial_layer_init` for `PackedField`.
-    #[inline(always)]
-    #[unroll_for_loops]
-    fn mds_partial_layer_init_packed_field<
-        F: RichField + Extendable<D>,
-        const D: usize,
-        FE,
-        P,
-        const D2: usize,
-    >(
-        state: &[P; SPONGE_WIDTH],
-    ) -> [P; SPONGE_WIDTH]
-    where
-        FE: FieldExtension<D2, BaseField = F>,
-        P: PackedField<Scalar = FE>,
-    {
-        let mut result = [P::ZEROS; SPONGE_WIDTH];
-
-        // Initial matrix has first row/column = [1, 0, ..., 0];
-
-        // c = 0
-        result[0] = state[0];
-
-        for r in 1..12 {
-            if r < SPONGE_WIDTH {
-                for c in 1..12 {
-                    if c < SPONGE_WIDTH {
-                        // NB: FAST_PARTIAL_ROUND_INITIAL_MATRIX is stored in
-                        // row-major order so that this dot product is cache
-                        // friendly.
-                        let t = P::Scalar::from_canonical_u64(
-                            Self::FAST_PARTIAL_ROUND_INITIAL_MATRIX[r - 1][c - 1],
-                        );
-                        result[c] += state[r] * t;
-                    }
-                }
-            }
-        }
-        result
-    }
     /// Recursive version of `mds_partial_layer_init`.
     fn mds_partial_layer_init_circuit<const D: usize>(
         builder: &mut CircuitBuilder<Self, D>,
@@ -580,39 +517,6 @@ pub trait Poseidon: PrimeField64 {
         result[0] = d;
         for i in 1..SPONGE_WIDTH {
             let t = F::from_canonical_u64(Self::FAST_PARTIAL_ROUND_VS[r][i - 1]);
-            result[i] = state[0] * t + state[i];
-        }
-        result
-    }
-
-    /// Same as `mds_partial_layer_fast` for `PackedField.
-    fn mds_partial_layer_fast_packed_field<
-        F: RichField + Extendable<D>,
-        const D: usize,
-        FE,
-        P,
-        const D2: usize,
-    >(
-        state: &[P; SPONGE_WIDTH],
-        r: usize,
-    ) -> [P; SPONGE_WIDTH]
-    where
-        FE: FieldExtension<D2, BaseField = F>,
-        P: PackedField<Scalar = FE>,
-    {
-        let s0 = state[0];
-        let mds0to0 = Self::MDS_MATRIX_CIRC[0] + Self::MDS_MATRIX_DIAG[0];
-        let mut d = s0 * P::Scalar::from_canonical_u64(mds0to0);
-        for i in 1..SPONGE_WIDTH {
-            let t = P::Scalar::from_canonical_u64(Self::FAST_PARTIAL_ROUND_W_HATS[r][i - 1]);
-            d += state[i] * t;
-        }
-
-        // result = [d] concat [state[0] * v + state[shift up by 1]]
-        let mut result = [P::ZEROS; SPONGE_WIDTH];
-        result[0] = d;
-        for i in 1..SPONGE_WIDTH {
-            let t = P::Scalar::from_canonical_u64(Self::FAST_PARTIAL_ROUND_VS[r][i - 1]);
             result[i] = state[0] * t + state[i];
         }
         result
