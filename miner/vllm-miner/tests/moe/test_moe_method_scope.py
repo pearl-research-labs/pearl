@@ -210,6 +210,21 @@ def test_out_of_scope_block_fp8_layers_are_declined(monkeypatch, capability, ove
     assert method._static_unsupported_reason().startswith(reason)
 
 
+def test_a_down_projection_that_cannot_mine_is_declined(monkeypatch):
+    """The gate/up and down states are created together: a layer whose down projection
+    (k = the intermediate width) cannot mine keeps the delegate instead of failing state
+    creation at load."""
+    from vllm_miner.moe import fp8_method
+
+    method = bare_method(monkeypatch)
+    moe = method.moe
+    inter = moe.intermediate_size_per_partition
+    monkeypatch.setattr(fp8_method, "can_mine_layer", lambda n, k, device, experts=0: k != inter)
+    assert method._static_unsupported_reason() == (
+        f"down shape (experts={moe.num_local_experts}, n_e={moe.hidden_dim}, k={inter})"
+    )
+
+
 def test_load_time_declines_keep_the_delegate(monkeypatch):
     from vllm_miner.moe import fp8_method
 

@@ -79,12 +79,8 @@ class CpuBContext:
     p_b: bytes
     threshold: bytes
     b_proof: BProofContext
-    f1: torch.Tensor
     f1_hl: torch.Tensor
     f2: torch.Tensor
-    e2: torch.Tensor
-    alpha_b: torch.Tensor
-    beta_b: torch.Tensor
     inv_alpha_b: torch.Tensor
     b_prime: torch.Tensor
     b_peel: torch.Tensor
@@ -155,12 +151,8 @@ def prepare_b_cpu(
         "seed_b": seed_b,
         "p_b": p_b,
         "threshold": threshold_bytes_for(job, k, expert_n(n, experts), device=device),
-        "f1": f1,
         "f1_hl": f1_hl,
         "f2": f2,
-        "e2": e2,
-        "alpha_b": row_scales.alpha_b,
-        "beta_b": row_scales.beta_b,
         "inv_alpha_b": torch.reciprocal(row_scales.alpha_b.float()),
         "b_prime": b_prime,
         "b_peel": b_peel,

@@ -98,11 +98,19 @@ def linked_down(up: LayerState) -> LayerState | None:
 def supported(state: LayerState) -> bool:
     """Whether ``state`` records decode pad launches: a top-8 MoE layer (the in-GEMM route
     reads 8 columns) on SM100 (the 2-CTA indexed-A tile) whose decode bounds admit a graph
-    bucket (not an MTP draft layer)."""
+    bucket (not an MTP draft layer). A gate/up layer also needs plain SwiGLU at the width
+    ``down_rows`` covers: it applies SwiGLU itself, whatever the model's activation."""
     from pearl_gemm._utils._arch import Arch, arch_of
+    from pearl_gemm.down_rows import down_rows_supports
     from pearl_gemm.grouped_mixed_gemm import ROUTE_TOP_K
 
+    from ..mining.lottery import RANK
+
     if not state.experts or state.top_k != ROUTE_TOP_K:
+        return False
+    if not is_down_state(state) and not (
+        state.swiglu and down_rows_supports(state.lottery_n // 2, RANK)
+    ):
         return False
     if not graphs.mined_buckets("moe", state.layer_name):
         return False

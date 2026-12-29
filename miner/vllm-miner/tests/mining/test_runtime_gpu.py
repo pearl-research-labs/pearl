@@ -171,11 +171,21 @@ def test_fp8_fallback_matches_opened_planes(layer_state):
 # --------------------------------------------------------------------------- #
 
 
-def _assert_protocol_b_side(buffers, n: int, k: int) -> None:
+def _assert_protocol_b_side(buffers, n: int, k: int, *, uploads_only: bool = False) -> None:
     # Uploaded operands equal the protocol's B side. Both F bases are keyed by
     # seedB, so the whole B side -- the complete peel included -- is a job
-    # constant fixed by seedB alone.
+    # constant fixed by seedB alone. A CPU-prepared B uploads only what serving
+    # and mining read (``uploads_only``): F_A as packed in F1_HL, not E_B or the
+    # row scales, so the peel's matmul half is not rechecked from them.
     expected = _B_DIGESTS[f"{n}x{k}"]
+    if uploads_only:
+        f1 = buffers.f1_hl.cpu()[:, :RANK].t().contiguous().view(torch.float8_e4m3fn)
+        assert _digest(f1) == expected["f1"], "F_A"
+        assert torch.equal(buffers.f1_hl.cpu(), pack_noise_factor(f1))
+        assert _digest(buffers.f2) == expected["f2"], "F_B"
+        assert _digest(buffers.b_prime) == expected["b_prime"], "B'"
+        assert _digest(buffers.b_peel.cpu()[:, RANK:]) == expected["peel_beta_e"]
+        return
     assert _digest(buffers.f1) == expected["f1"], "F_A"
     assert _digest(buffers.f2) == expected["f2"], "F_B"
     assert _digest(buffers.e2) == expected["e2"], "E_B"
@@ -656,7 +666,7 @@ def test_cpu_b_helper_slot_carries_every_upload(layer_state):
     slot; the slot views equal an in-process preparation bit for bit."""
     from vllm_miner.b_side.cpu_compute import prepare_b_cpu
     from vllm_miner.b_side.cpu_service import ProcessPreparer
-    from vllm_miner.mining.lottery import JOB_B_TENSORS
+    from vllm_miner.mining.lottery import JOB_B_UPLOADS
 
     job = mining_job()
     device = layer_state.committed_device
@@ -667,7 +677,7 @@ def test_cpu_b_helper_slot_carries_every_upload(layer_state):
     try:
         prepared = preparer.prepare(0, job, device, lambda: False)
         assert prepared is not None
-        for name in JOB_B_TENSORS:
+        for name in JOB_B_UPLOADS:
             got, want = getattr(prepared, name), getattr(expected, name).contiguous()
             assert got.dtype == want.dtype and got.shape == want.shape, name
             assert torch.equal(got.view(torch.uint8), want.view(torch.uint8)), name
@@ -687,7 +697,7 @@ def test_cpu_b_service_publishes_a_staged_b_equal_to_the_helpers(layer_state):
     from vllm_miner.b_side import prepare
     from vllm_miner.b_side.cpu_compute import prepare_b_cpu
     from vllm_miner.b_side.cpu_service import CpuBService
-    from vllm_miner.mining.lottery import JOB_B_TENSORS
+    from vllm_miner.mining.lottery import JOB_B_UPLOADS
 
     job = mining_job()
     expected, _ = prepare_b_cpu(
@@ -707,12 +717,12 @@ def test_cpu_b_service_publishes_a_staged_b_equal_to_the_helpers(layer_state):
             time.sleep(0.01)
         taken = service.take(layer_state, job, None)
         assert taken is not None
-        assert all(getattr(taken.prepared, name).is_cuda for name in JOB_B_TENSORS)
+        assert all(getattr(taken.prepared, name).is_cuda for name in JOB_B_UPLOADS)
         threshold = torch.zeros(32, dtype=torch.uint8)
         ctx = prepare._publish_cpu_prepared(layer_state, job, taken.prepared, threshold, taken)
         assert ctx is not None and layer_state.job_ctx is ctx
         assert ctx.seed_b == expected.seed_b
-        for name in JOB_B_TENSORS:
+        for name in JOB_B_UPLOADS:
             got, want = getattr(layer_state.buffers, name), getattr(expected, name).contiguous()
             assert torch.equal(got.cpu().view(torch.uint8), want.view(torch.uint8)), name
         # Published: the staging is free again and nothing is on offer.
@@ -769,7 +779,7 @@ def test_load_time_cpu_b_publishes_the_protocol_b_and_a_regenerated_win_verifies
             finish_load_time_preparation()
         assert ctx is not None and state.job_ctx is ctx
         assert not state.planes_resident
-        _assert_protocol_b_side(state.buffers, _N, _K)
+        _assert_protocol_b_side(state.buffers, _N, _K, uploads_only=True)
         assert ctx.b_proof.codes is None and ctx.b_proof.retained is not None
 
         monkeypatch.setattr(async_manager, "_submit_block", submit_block)

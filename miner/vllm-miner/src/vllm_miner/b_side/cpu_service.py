@@ -24,7 +24,7 @@ from pearl_gateway.comm.dataclasses import STATE_WINDOW_DEPTH, MiningJob
 
 from ..layer_state import LayerState, all_states
 from ..mining.gate import gpu_mining_producer
-from ..mining.lottery import JOB_B_TENSORS, job_b_tensors
+from ..mining.lottery import JOB_B_UPLOADS, job_b_uploads
 from ..settings import parse_cpu_list, runtime_settings
 from . import SharedHandle, attach, shared_empty, shared_handle
 from .cpu_compute import (
@@ -126,13 +126,13 @@ def _handle(
 
 
 # Everything a prepared B uploads to the GPU travels in its pinned result slot, packed in
-# ``job_b_tensors`` order at ``_SLOT_ALIGN``-aligned offsets (the small fields travel by queue).
+# ``job_b_uploads`` order at ``_SLOT_ALIGN``-aligned offsets (the small fields travel by queue).
 _SLOT_ALIGN = 256
 
 
 def _slot_layout(n: int, k: int) -> list[tuple[str, int, tuple[int, ...], torch.dtype]]:
     layout, offset = [], 0
-    for name, (shape, dtype) in job_b_tensors(n, k).items():
+    for name, (shape, dtype) in job_b_uploads(n, k).items():
         layout.append((name, offset, shape, dtype))
         nbytes = math.prod(shape) * dtype.itemsize
         offset += -(-nbytes // _SLOT_ALIGN) * _SLOT_ALIGN
@@ -211,7 +211,7 @@ def _run_task(
         row_scales[layer] = scales_of_rows
     for name, view in _slot_views(out, *prepared.b_prime.shape).items():
         view.copy_(getattr(prepared, name))
-    return None, without_b_proof(prepared) | dict.fromkeys(JOB_B_TENSORS)
+    return None, without_b_proof(prepared) | dict.fromkeys(JOB_B_UPLOADS)
 
 
 def _serve(

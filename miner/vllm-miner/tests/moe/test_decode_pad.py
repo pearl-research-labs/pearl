@@ -37,8 +37,9 @@ def layer(request):
     # The links and warm-ups outlive each test's runtime teardown; this
     # fixture's own teardown resets them.
     patch.setattr(runtime, "_reset_loaded_launch_caches", lambda: None)
+    # Decode pad mining takes plain SwiGLU only, which the method commits interleaved.
     up, down = make_moe_layer(
-        "model.layers.3.mlp.experts", seed=5, experts=_EXPERTS, hidden=_H, inter=_I
+        "model.layers.3.mlp.experts", seed=5, experts=_EXPERTS, hidden=_H, inter=_I, swiglu=True
     )
     id_map = _id_map()
     decode_pad.warm_down(up, id_map)
@@ -72,7 +73,7 @@ def _unmined_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _reference(up, down, x, ids, weights):
-    w13, w2 = open_moe_weights(up, down, swiglu=False)
+    w13, w2 = open_moe_weights(up, down, swiglu=True)
     return moe_reference(w13, w2, x, ids, weights.cpu())
 
 
@@ -581,19 +582,24 @@ def test_captured_moe_launch_credits_every_replay(layer):
     every replay credits the routed experts' whole lottery tiles and rebuilds
     the routing from the router ids the graph then reads; its permuted output
     is the opened weights' projection of each routed token."""
-    from miner_base.prequant import PrequantMatrix
     from vllm_miner.b_side.prepare import prepare_layer
     from vllm_miner.mining.pipeline import lottery_tile
 
-    up, _, _ = layer
+    up, down, _ = layer
     assert prepare_layer(up, mining_job()) is not None
     capture = _capture_slot((up,))[0]
     tokens, bucket = 48, 64
     x, ids, _ = _routing(tokens, seed=23)
     graph, c, routing = _record_moe_launch(up, capture, x, ids, bucket)
     tile = lottery_tile(up).rows
-    w13 = PrequantMatrix(up.weight_cpu, up.weight_scale_cpu).open().float()
-    w13 = w13.view(_EXPERTS, 2 * _I, _H)
+    # The fused-SwiGLU launch writes silu(gate) * up per routed row.
+    w13, _ = open_moe_weights(up, down, swiglu=True)
+    w13 = w13.float().view(_EXPERTS, 2 * _I, _H)
+
+    def swiglu(rows: torch.Tensor, e: int) -> torch.Tensor:
+        gate, up_rows = (rows @ w13[e].T).chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate) * up_rows
+
     for replay in range(2):
         capture.tile_rows.zero_()
         graph.replay()
@@ -603,7 +609,7 @@ def test_captured_moe_launch_credits_every_replay(layer):
         indptr, tokens_of = routing.m_indptr.tolist(), routing.tokens.cpu().long()
         want = torch.cat(
             [
-                x.float().cpu()[tokens_of[indptr[e] : indptr[e + 1]]] @ w13[e].T
+                swiglu(x.float().cpu()[tokens_of[indptr[e] : indptr[e + 1]]], e)
                 for e in range(_EXPERTS)
             ]
         )

@@ -970,3 +970,68 @@ class TestPinnedMiningJob:
         poll_once = Mock(side_effect=publish)
         self._run_poll_loop(manager, poll_once)
         assert poll_once.call_count == 1
+
+
+@pytest.fixture
+def silent_gateway(tmp_path, monkeypatch) -> Iterator[MinerRpcConfig]:
+    """A gateway that accepts connections and reads requests but never answers, with a
+    short poll deadline."""
+    from miner_base import gateway_client
+
+    monkeypatch.setattr(gateway_client, "_POLL_RPC_TIMEOUT_SECONDS", 0.2)
+    socket_path = str(tmp_path / "gw.sock")
+    server = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+    server.bind(socket_path)
+    server.listen(8)
+    peers: list[socket_module.socket] = []
+    stop = threading.Event()
+
+    def accept() -> None:
+        server.settimeout(0.05)
+        while not stop.is_set():
+            try:
+                peers.append(server.accept()[0])
+            except TimeoutError:
+                continue
+
+    acceptor = threading.Thread(target=accept, daemon=True)
+    acceptor.start()
+    try:
+        yield MinerRpcConfig(transport="uds", socket_path=socket_path)
+    finally:
+        stop.set()
+        acceptor.join(timeout=_TIMEOUT_S)
+        for peer in peers:
+            peer.close()
+        server.close()
+
+
+class TestSilentGateway:
+    def test_a_poll_gives_up_and_closes_the_connection(self, silent_gateway):
+        client = MiningClient(silent_gateway)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="getMiningInfo"):
+            client.get_mining_info()
+        assert time.monotonic() - started < _TIMEOUT_S
+        # The connection is dropped: a later call fails instead of reading a stale reply.
+        with pytest.raises((OSError, ValueError)):
+            client.get_mining_info()
+
+    def test_startup_continues_without_a_job(self, silent_gateway):
+        manager = AsyncLoopManager(
+            silent_gateway, MinerSettings(no_gateway=False), startup_fail_open=True
+        )
+        started = time.monotonic()
+        assert manager._get_initial_job(threading.Event()) == (True, None)
+        assert time.monotonic() - started < _TIMEOUT_S
+        assert manager._client is None
+
+    def test_an_established_poll_retires_the_stale_job(self, silent_gateway, mock_mining_job):
+        manager = AsyncLoopManager(silent_gateway, MinerSettings(no_gateway=False))
+        manager._mining_job = mock_mining_job
+        manager._last_poll_ok_at = time.monotonic() - 10.0
+        started = time.monotonic()
+        assert manager._poll_once(threading.Event()) is True
+        assert time.monotonic() - started < _TIMEOUT_S
+        assert manager.get_mining_job() is None
+        assert manager._client is None

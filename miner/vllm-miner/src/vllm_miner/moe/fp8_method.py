@@ -268,6 +268,10 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
             return f"{experts} local experts, fewer than top_k={moe.experts_per_token}"
         if not can_mine_layer(experts * n_e, k, device, experts):
             return f"shape (experts={experts}, n_e={n_e}, k={k})"
+        # The down projection's state is created with the gate/up's: both must fit.
+        inter = moe.intermediate_size_per_partition
+        if not can_mine_layer(experts * k, inter, device, experts):
+            return f"down shape (experts={experts}, n_e={k}, k={inter})"
         return None
 
     def _select_modular_backend(self, quant_config: Fp8Config, layer: RoutedExperts) -> str | None:

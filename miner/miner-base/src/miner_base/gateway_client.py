@@ -24,6 +24,11 @@ from .protocol import bits_to_target
 
 _LOGGER = get_logger(__name__)
 _CONNECT_POLL_INTERVAL_SECONDS = 0.05
+# How long one gateway reply may take. A poll's deadline stays under the manager's
+# stale-job threshold (3 s), so a gateway that accepts requests but never answers
+# retires the job like an unreachable one. The gateway queues a proof before replying.
+_POLL_RPC_TIMEOUT_SECONDS = 2.0
+_SUBMIT_RPC_TIMEOUT_SECONDS = 30.0
 
 # Valid 76-byte header + linked parent for MINER_NO_GATEWAY offline runs. Target 1, so
 # offline mining never wins: an offline run cannot submit, and each win would still open
@@ -145,7 +150,9 @@ class JSONRPCClient:
         self._writer.close()
         self._socket.close()
 
-    def call(self, method: str, params: Any = None) -> Any:
+    def call(self, method: str, params: Any = None, *, timeout: float | None = None) -> Any:
+        """Send one request and return its result, waiting at most ``timeout`` seconds for
+        the reply (None: no limit). A timeout closes the connection."""
         self._request_id += 1
         request = {
             "jsonrpc": "2.0",
@@ -153,10 +160,15 @@ class JSONRPCClient:
             "id": self._request_id,
             "params": params if params is not None else {},
         }
-        self._writer.write(json.dumps(request) + "\n")
-        self._writer.flush()
-
-        line = self._reader.readline()
+        self._socket.settimeout(timeout)
+        try:
+            self._writer.write(json.dumps(request) + "\n")
+            self._writer.flush()
+            line = self._reader.readline()
+        except TimeoutError:
+            # A timed-out read leaves the reader's buffer undefined: drop the connection.
+            self.close()
+            raise TimeoutError(f"gateway did not answer {method} within {timeout:g}s") from None
         if not line:
             raise ConnectionError("Connection closed by remote host")
         response = json.loads(line.strip())
@@ -182,17 +194,22 @@ class MiningClient(AbstractContextManager):
         self.client = JSONRPCClient(miner_rpc_config, stop_event=stop_event)
 
     def get_mining_info(self) -> MiningJob:
-        return MiningJob.from_dict(self.client.call("getMiningInfo"))
+        return MiningJob.from_dict(
+            self.client.call("getMiningInfo", timeout=_POLL_RPC_TIMEOUT_SECONDS)
+        )
 
     def submit_plain_proof(self, plain_proof: PlainProofV4, mining_job: MiningJob) -> None:
         self.client.call(
             "submitPlainProof",
             {"plain_proof": plain_proof.to_base64(), "mining_job": mining_job.to_dict()},
+            timeout=_SUBMIT_RPC_TIMEOUT_SECONDS,
         )
 
     def increment_inner_hash_counter(self, amount: int) -> None:
         """Report inner hashes performed since the last report."""
-        self.client.call("incrementInnerHashCounter", {"amount": amount})
+        self.client.call(
+            "incrementInnerHashCounter", {"amount": amount}, timeout=_POLL_RPC_TIMEOUT_SECONDS
+        )
 
     def close(self) -> None:
         self.client.close()

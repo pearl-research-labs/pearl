@@ -26,7 +26,7 @@ from ..layer_state import (
 from ..mining import graphs
 from ..mining.gate import mining_attempt
 from ..mining.lottery import (
-    JOB_B_TENSORS,
+    JOB_B_UPLOADS,
     commitment_keys_for,
     mining_configuration,
     threshold_bytes_for,
@@ -191,7 +191,7 @@ def _publish_cpu_prepared(
     assert buffers is not None
     key_a, _ = commitment_keys_for(job, prepared.b_proof.ancestor_header)
     try:
-        for name in JOB_B_TENSORS:
+        for name in JOB_B_UPLOADS:
             getattr(buffers, name).copy_(getattr(prepared, name), non_blocking=True)
         _enqueue_bytes(buffers.key_a_dev, _as_bytes_tensor(key_a))
         _enqueue_bytes(buffers.key_b_dev, _as_bytes_tensor(prepared.key_b))
@@ -382,6 +382,10 @@ def current_context(state: LayerState, job: MiningJob | None) -> JobContext | No
         return None
     with state.lock:
         ctx = state.job_ctx
+        if ctx is not None and ctx.job == job and ctx.job is not job:
+            # An equal job republished (a gateway reconnect): keep the prepared B, and hold
+            # the object the manager now hands out, which replay credit matches by identity.
+            ctx = state.job_ctx = replace(ctx, job=job)
     # A layer waiting for CPU B has a zeroed threshold: returning to its published job
     # goes through prepare_layer, which uploads the threshold again.
     waiting = cpu_prepared_waiting(state) or state.layer_id in _awaiting_cpu_b
@@ -421,14 +425,15 @@ def publish_live_job() -> None:
     A failed publication disables that layer's mining; for a layer served from B' (rewritten
     in place) it raises, now and on every later call.
     """
-    global _published_job, _corruption_seen
+    global _published_job
     if _corruption_seen:
         # Fail the step while any registered layer serves half-rewritten B'.
         for state in all_states():
             if state.serving_weights_corrupted is not None:
                 raise RuntimeError(state.serving_weights_corrupted)
     job = current_job()
-    if job is None or (job == _published_job and not any_cpu_prepared_waiting()):
+    # By identity: an equal job published anew still refreshes each layer's job reference.
+    if job is None or (job is _published_job and not any_cpu_prepared_waiting()):
         return
     from ..moe.decode_pad import admitted_layers
 
@@ -436,9 +441,7 @@ def publish_live_job() -> None:
     pad_layers = admitted_layers(states)
     with graphs.graph_submission():
         for state in states:
-            serves_from_published_weights = (
-                state.unmined_workspace is not None or state.layer_id in pad_layers
-            )
+            serves_from_published_weights = _serves_from_published_weights(state, pad_layers)
             if not state.mineable or not (
                 serves_from_published_weights or graphs.layer_buckets(state)
             ):
@@ -449,13 +452,25 @@ def publish_live_job() -> None:
                 reason = f"B publication failed ({type(exc).__name__})"
                 state.disable_mining(reason)
                 if serves_from_published_weights:
-                    state.serving_weights_corrupted = (
-                        f"{state.layer_name}: {reason} with its B' partly rewritten; "
-                        "its graphs cannot serve it until the worker restarts"
-                    )
-                    _corruption_seen = True
-                    raise RuntimeError(state.serving_weights_corrupted) from exc
+                    raise RuntimeError(_mark_serving_weights_corrupted(state, reason)) from exc
     _published_job = job
+
+
+def _serves_from_published_weights(state: LayerState, pad_layers: set[int]) -> bool:
+    """Whether ``state`` serves from its published B' buffers, which B preparation rewrites."""
+    return state.unmined_workspace is not None or state.layer_id in pad_layers
+
+
+def _mark_serving_weights_corrupted(state: LayerState, reason: str) -> str:
+    """Record that ``state``'s B' was left partly rewritten: every later
+    :func:`publish_live_job` fails the step instead of serving it."""
+    global _corruption_seen
+    state.serving_weights_corrupted = (
+        f"{state.layer_name}: {reason} with its B' partly rewritten; "
+        "its graphs cannot serve it until the worker restarts"
+    )
+    _corruption_seen = True
+    return state.serving_weights_corrupted
 
 
 def unpublish_contexts() -> None:
@@ -472,6 +487,21 @@ def unpublish_contexts() -> None:
     discard_cpu_prepared()
 
 
+def _prepare_context(state: LayerState, job: MiningJob, pad_layers: set[int]) -> JobContext | None:
+    """:func:`current_context` for a warmup preparation. A failure that may have rewritten a
+    published B' it serves from (F2 is written before B') stops its serving, as in
+    :func:`publish_live_job`."""
+    published = state.b_prime_published
+    try:
+        return current_context(state, job)
+    except Exception as exc:
+        if published and _serves_from_published_weights(state, pad_layers):
+            reason = f"B preparation failed ({type(exc).__name__})"
+            state.disable_mining(reason)
+            _mark_serving_weights_corrupted(state, reason)
+        raise
+
+
 def prepare_mining(job: MiningJob | None, *, keep_published: bool = False) -> bool:
     """Compile the variants and prepare B for ``job``. ``keep_published`` leaves a layer that
     has a published B on it, whatever its job."""
@@ -481,9 +511,12 @@ def prepare_mining(job: MiningJob | None, *, keep_published: bool = False) -> bo
             "Encoded layers serve on the FP8 fallback.",
         )
         return False
+    from ..moe.decode_pad import admitted_layers
+
     states = [state for state in all_states() if state.mineable]
     if not states:
         return job is not None
+    pad_layers = admitted_layers(states)
     started = time.monotonic()
     ready = job is not None
     for state in states:
@@ -497,7 +530,11 @@ def prepare_mining(job: MiningJob | None, *, keep_published: bool = False) -> bo
                     ready = False
                     continue
                 kept = keep_published and state.job_ctx is not None
-                if job is not None and not kept and current_context(state, job) is None:
+                if (
+                    job is not None
+                    and not kept
+                    and _prepare_context(state, job, pad_layers) is None
+                ):
                     ready = False
                     continue
                 attempt.mark_success()

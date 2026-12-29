@@ -287,10 +287,11 @@ def test_reorg_away_from_the_ancestor_reruns_the_b_chain(layer, preps, device):
 def test_unchanged_job_is_a_noop(layer, preps):
     job = _job()
     ctx = current_context(layer, job)
-    # Equal, not identical: the manager republishes equal jobs as new objects.
+    # Equal, not identical: a gateway reconnect republishes an equal job as a new object.
     again = current_context(layer, _job())
 
-    assert again is ctx
+    assert again.job is not job and again.b_proof is ctx.b_proof
+    assert (again.seed_b, again.key_b, again.key_a) == (ctx.seed_b, ctx.key_b, ctx.key_a)
     assert len(preps) == 1
 
 
@@ -527,6 +528,62 @@ def test_failed_live_publication_of_a_published_weight_layer_fails_closed(
         assert prepare._published_job is live_job
     finally:
         unregister_state(served)
+
+
+def test_failed_warmup_rewrite_of_a_published_weight_layer_fails_closed(
+    layer, preps, live_job, monkeypatch
+):
+    """Warmup preparation rewrites F2 before B': a failure in between leaves a published
+    B'-serving layer's buffers from two jobs. Its mining is disabled and the next step
+    fails, as for a failed live publication, instead of serving the mixed buffers."""
+    monkeypatch.setattr(prepare, "_corruption_seen", False)
+    served = _layer_state()
+    served.unmined_workspace = object()
+    register_state(served)
+    try:
+        assert current_context(served, _job()) is not None
+        assert served.b_prime_published
+
+        def upload_f2_then_fail(state, key_a, key_b, p_b, buffers) -> bytes:
+            buffers.f2.fill_(1.0)
+            raise RuntimeError("failed after the F2 upload")
+
+        monkeypatch.setattr(prepare, "_prepare_b_on_gpu", upload_f2_then_fail)
+        assert prepare_mining(_job(parent=_OTHER_PARENT)) is False
+        assert not served.mineable
+        assert served.serving_weights_corrupted is not None
+        # A layer not served from B' is only disabled.
+        assert not layer.mineable and layer.serving_weights_corrupted is None
+        with pytest.raises(RuntimeError, match="partly rewritten"):
+            prepare.publish_live_job()
+    finally:
+        unregister_state(served)
+
+
+def test_an_equal_job_published_anew_takes_over_the_context(layer, preps):
+    """A gateway reconnect hands back an equal copy of the job: the layer keeps its B, and
+    its context holds the new object, which replay credit matches by identity."""
+    first = _job()
+    ctx = current_context(layer, first)
+    again = MiningJob.from_dict(first.to_dict())
+    assert again == first and again is not first
+
+    refreshed = current_context(layer, again)
+    assert refreshed is not None and refreshed.job is again and layer.job_ctx is refreshed
+    assert refreshed.seed_b == ctx.seed_b
+    assert len(preps) == 1
+
+
+def test_live_publication_refreshes_an_equal_job(layer, preps, live_job, monkeypatch):
+    """The job retired during a gateway outage and an equal copy published after it: the
+    live publication brings every layer to the new object without preparing B again."""
+    prepare.publish_live_job()
+    again = MiningJob.from_dict(live_job.to_dict())
+    monkeypatch.setattr(prepare, "current_job", lambda: again)
+    prepare.publish_live_job()
+    assert layer.job_ctx is not None and layer.job_ctx.job is again
+    assert prepare._published_job is again
+    assert len(preps) == 1
 
 
 def test_live_publication_brings_the_lps_layers_to_the_job(preps, live_job, monkeypatch):

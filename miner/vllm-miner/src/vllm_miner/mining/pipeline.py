@@ -681,54 +681,72 @@ _HIT_SWEEP_TIMEOUT_S = 30.0
 _HIT_SWEEP_POLL_S = 0.01
 _hit_sweep_lock = threading.Lock()
 _hit_sweep_active: set[int] = set()
+# Per device, the latest GPU work enqueued while its sweep ran: the sweep inspects again
+# once that work completes, so a hit it publishes is not left for the next step.
+_hit_sweep_latest: dict[int, torch.cuda.Event] = {}
 
 
 def _schedule_graph_hit_sweep(device: torch.device) -> None:
     """Inspect and re-arm the hit signal on a background thread once the enqueued GPU work
     completes, for mined replays whose step could not attach the winner check. One sweep
-    per device at a time; it counts as a pending continuation."""
+    per device at a time, which also covers work enqueued while it runs; it counts as a
+    pending continuation."""
     global _pending_completions_count
     index = cuda_device_index(device)
     signal = _HIT_SIGNALS.get(index)
     if signal is None:
         return
-    with _hit_sweep_lock:
-        if index in _hit_sweep_active:
-            return
     event = torch.cuda.Event()
     event.record()
     with _hit_sweep_lock:
         if index in _hit_sweep_active:
+            _hit_sweep_latest[index] = event
             return
         _hit_sweep_active.add(index)
     with _completion_cond:
         _pending_completions_count += 1
 
-    def finish() -> None:
+    def finish(release: bool) -> None:
         global _pending_completions_count
-        with _hit_sweep_lock:
-            _hit_sweep_active.discard(index)
+        if release:
+            with _hit_sweep_lock:
+                _hit_sweep_active.discard(index)
+                _hit_sweep_latest.pop(index, None)
         with _completion_cond:
             _pending_completions_count -= 1
             _completion_cond.notify_all()
 
     def sweep() -> None:
+        released = False
         try:
             torch.cuda.set_device(index)
-            event.synchronize()
-            _sweep_hit_signal(signal)
+            released = _sweep_until_caught_up(index, signal, event)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException:
             _LOGGER.opt(exception=True).warning("graph hit sweep failed; hit dropped")
         finally:
-            finish()
+            finish(not released)
 
     try:
         threading.Thread(target=sweep, name="graph-hit-sweep", daemon=True).start()
     except BaseException:
-        finish()
+        finish(True)
         raise
+
+
+def _sweep_until_caught_up(index: int, signal: "HitSignal", event: torch.cuda.Event) -> bool:
+    """Inspect once ``event``'s work completes, then again after any work enqueued meanwhile,
+    and release the device's sweep; True once released."""
+    pending: torch.cuda.Event | None = event
+    while pending is not None:
+        pending.synchronize()
+        _sweep_hit_signal(signal)
+        with _hit_sweep_lock:
+            pending = _hit_sweep_latest.pop(index, None)
+            if pending is None:
+                _hit_sweep_active.discard(index)
+    return True
 
 
 def _sweep_hit_signal(signal: "HitSignal") -> None:

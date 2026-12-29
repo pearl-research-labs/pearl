@@ -10,7 +10,7 @@ import pytest
 import torch
 from vllm_miner.b_side import cpu_service
 from vllm_miner.b_side.cpu_service import CpuBService, _slot_views, slot_bytes, staging_bytes
-from vllm_miner.mining.lottery import JOB_B_TENSORS
+from vllm_miner.mining.lottery import JOB_B_UPLOADS
 
 pytestmark = pytest.mark.gpu
 
@@ -21,12 +21,8 @@ PARENT = b"\x01" * 80
 @dataclass(frozen=True)
 class _Prepared:
     b_proof: object
-    f1: torch.Tensor
     f1_hl: torch.Tensor
     f2: torch.Tensor
-    e2: torch.Tensor
-    alpha_b: torch.Tensor
-    beta_b: torch.Tensor
     inv_alpha_b: torch.Tensor
     b_prime: torch.Tensor
     b_peel: torch.Tensor
@@ -95,7 +91,7 @@ def _values(tensor):
 
 
 def _bytes(prepared):
-    return set().union(*(_values(getattr(prepared, name)) for name in JOB_B_TENSORS))
+    return set().union(*(_values(getattr(prepared, name)) for name in JOB_B_UPLOADS))
 
 
 def test_staging_is_one_result_slot_of_the_largest_served_layer():
@@ -116,7 +112,7 @@ def test_a_result_is_offered_from_the_device_staging_one_layer_at_a_time(service
 
     taken = service.take(states[0], manager.job, None)
     assert taken is not None
-    assert all(getattr(taken.prepared, name).is_cuda for name in JOB_B_TENSORS)
+    assert all(getattr(taken.prepared, name).is_cuda for name in JOB_B_UPLOADS)
     assert _bytes(taken.prepared) == {1}
     # Still the first layer's until its copies are enqueued.
     time.sleep(0.05)
