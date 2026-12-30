@@ -287,7 +287,10 @@ def _finish_pinned_startup() -> None:
 def _prepare_mining() -> bool:
     from ..b_side.prepare import current_job, prepare_mining
 
-    if not graphs.enabled() and not miner_settings().no_mining:
+    if miner_settings().no_mining:
+        # Nothing mines: no B preparation, and no CPU B helper or its buffers.
+        return prepare_mining(None)
+    if not graphs.enabled():
         if any(state.mineable for state in all_states()):
             _LOGGER.warning(
                 "Mining disabled: this worker captures no CUDA graphs (--enforce-eager or "

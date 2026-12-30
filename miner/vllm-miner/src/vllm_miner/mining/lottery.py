@@ -31,7 +31,8 @@ _K_ALIGNMENT = 512
 _VERIFIER_MAX_DIM = 1 << 24
 
 
-# The tensors one job's B side uploads, in CPU B result-slot order (see ``job_b_tensors``).
+# One job's B-side GPU buffers (see ``job_b_tensors``). The inline GPU preparation writes
+# all of them; F1, E2, alpha_B and beta_B are its working buffers, read by nothing after it.
 JOB_B_TENSORS = (
     "f1",
     "f1_hl",
@@ -61,6 +62,16 @@ def job_b_tensors(n: int, k: int) -> dict[str, tuple[tuple[int, ...], torch.dtyp
         ((n, 2 * RANK), bf16),
     )
     return dict(zip(JOB_B_TENSORS, specs, strict=True))
+
+
+# What serving and mining read of a CPU-prepared B: all it uploads, in result-slot order.
+JOB_B_UPLOADS = ("f1_hl", "f2", "inv_alpha_b", "b_prime", "b_peel")
+
+
+def job_b_uploads(n: int, k: int) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
+    """Shape and dtype of each of ``JOB_B_UPLOADS`` for an ``n x k`` layer, in that order."""
+    specs = job_b_tensors(n, k)
+    return {name: specs[name] for name in JOB_B_UPLOADS}
 
 
 def _require_int(value: object, name: str) -> int:

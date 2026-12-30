@@ -37,8 +37,9 @@ def layer(request):
     # The links and warm-ups outlive each test's runtime teardown; this
     # fixture's own teardown resets them.
     patch.setattr(runtime, "_reset_loaded_launch_caches", lambda: None)
+    # Decode pad mining takes plain SwiGLU only, which the method commits interleaved.
     up, down = make_moe_layer(
-        "model.layers.3.mlp.experts", seed=5, experts=_EXPERTS, hidden=_H, inter=_I
+        "model.layers.3.mlp.experts", seed=5, experts=_EXPERTS, hidden=_H, inter=_I, swiglu=True
     )
     id_map = _id_map()
     decode_pad.warm_down(up, id_map)
@@ -72,7 +73,7 @@ def _unmined_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def _reference(up, down, x, ids, weights):
-    w13, w2 = open_moe_weights(up, down, swiglu=False)
+    w13, w2 = open_moe_weights(up, down, swiglu=True)
     return moe_reference(w13, w2, x, ids, weights.cpu())
 
 
@@ -130,7 +131,7 @@ def _replay(graph):
     torch.cuda.synchronize()
 
 
-@pytest.mark.parametrize("tokens", [64, 200, 384, 512])
+@pytest.mark.parametrize("tokens", [64, 200, 256])
 def test_captured_layer_is_the_moe_of_its_routed_tokens(layer, tokens):
     """Each replay reads the graph's static inputs: the combined output is the
     opened weights' MoE of the routed tokens (padding rows, routed nowhere,
@@ -416,27 +417,12 @@ def test_serve_down_projects_each_routed_row_on_its_expert(layer, slots, monkeyp
     assert rel.max().item() < 0.08, rel.max().item()
 
 
-def test_an_overflowing_expert_counts_its_dropped_routes(layer):
-    """At 512 tokens an expert routing more rows than its 256-row block keeps
-    the block's first rows; the routes past it add to the overflow word."""
-
-    up, down, id_map = layer
-    captures = _capture_slot((up, down))
-    tokens = 512
-    g = torch.Generator(device="cuda").manual_seed(17)
-    x = torch.randn(tokens, _H, device="cuda", generator=g).to(torch.bfloat16)
-    a_prime, x_scale = _unmined_rows(x)
-    scores = torch.rand(tokens, _EXPERTS, device="cuda", generator=g)
-    scores[:, 0] = -1.0
-    ids = scores.topk(_TOP_K, dim=1).indices.to(torch.int32)
-    ids[:, 0] = 0  # every token routes expert 0: 512 routes for its 256-row block
-    weights = torch.rand(tokens, _TOP_K, device="cuda", generator=g)
-    graph, _, _ = _record(up, down, captures, a_prime, x_scale, ids, weights, id_map)
-    before = sum(int(w) for w in decode_pad._ROUTE_OVERFLOW.values())
-    _replay(graph)
-    _, dropped = _routed(ids, id_map)
-    assert dropped == tokens - PAD_ROWS
-    assert sum(int(w) for w in decode_pad._ROUTE_OVERFLOW.values()) - before == dropped
+def test_a_decode_past_one_expert_block_records_no_pad_launch(layer):
+    """Past :data:`PAD_ROWS` gathered tokens one expert could route more rows than its block
+    holds: the capture records no decode pad launch, and the layer serves unmined."""
+    up, down, _ = layer
+    capture, down_capture = _capture_slot((up, down))
+    assert decode_pad.fork_captured_pad(up, capture, PAD_ROWS + 1, down_capture) is None
 
 
 def _assert_hit_proves(signal, hit, job) -> None:
@@ -581,19 +567,24 @@ def test_captured_moe_launch_credits_every_replay(layer):
     every replay credits the routed experts' whole lottery tiles and rebuilds
     the routing from the router ids the graph then reads; its permuted output
     is the opened weights' projection of each routed token."""
-    from miner_base.prequant import PrequantMatrix
     from vllm_miner.b_side.prepare import prepare_layer
     from vllm_miner.mining.pipeline import lottery_tile
 
-    up, _, _ = layer
+    up, down, _ = layer
     assert prepare_layer(up, mining_job()) is not None
     capture = _capture_slot((up,))[0]
     tokens, bucket = 48, 64
     x, ids, _ = _routing(tokens, seed=23)
     graph, c, routing = _record_moe_launch(up, capture, x, ids, bucket)
     tile = lottery_tile(up).rows
-    w13 = PrequantMatrix(up.weight_cpu, up.weight_scale_cpu).open().float()
-    w13 = w13.view(_EXPERTS, 2 * _I, _H)
+    # The fused-SwiGLU launch writes silu(gate) * up per routed row.
+    w13, _ = open_moe_weights(up, down, swiglu=True)
+    w13 = w13.float().view(_EXPERTS, 2 * _I, _H)
+
+    def swiglu(rows: torch.Tensor, e: int) -> torch.Tensor:
+        gate, up_rows = (rows @ w13[e].T).chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate) * up_rows
+
     for replay in range(2):
         capture.tile_rows.zero_()
         graph.replay()
@@ -603,7 +594,7 @@ def test_captured_moe_launch_credits_every_replay(layer):
         indptr, tokens_of = routing.m_indptr.tolist(), routing.tokens.cpu().long()
         want = torch.cat(
             [
-                x.float().cpu()[tokens_of[indptr[e] : indptr[e + 1]]] @ w13[e].T
+                swiglu(x.float().cpu()[tokens_of[indptr[e] : indptr[e + 1]]], e)
                 for e in range(_EXPERTS)
             ]
         )
@@ -672,7 +663,7 @@ def _id_maps() -> dict[str, torch.Tensor]:
     return {"local": _id_map(), "ep": ep.cuda()}
 
 
-@pytest.mark.parametrize("tokens", [64, 256, 512])
+@pytest.mark.parametrize("tokens", [64, 128, 256])
 @pytest.mark.parametrize("ids_kind", ["local", "ep", "remote"])
 def test_the_captured_layer_serves_the_unmined_layer(served_layer, tokens, ids_kind):
     """On fused-SwiGLU states under EP ids, one graph records the layer twice

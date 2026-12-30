@@ -33,8 +33,8 @@ from .row_kernels import sm_count
 if TYPE_CHECKING:
     from pearl_gemm.grouped_mixed_gemm import Combine, GemmRoute, Prologue
 
-# The decode graph sizes whose FULL captures mine (64 to the in-GEMM route's
-# ``ROUTE_MAX_ROWS``, 512); an MTP drafter's floor (1024) is past them.
+# The decode graph sizes whose FULL captures mine (64 to one :data:`PAD_ROWS` expert block, so
+# no expert routes more rows than its block); an MTP drafter's floor (1024) is past them.
 DECODE_BUCKETS = graphs.mined_buckets("moe")
 DOWN_SUFFIX = ".w2"
 
@@ -68,9 +68,6 @@ _DOWNS: dict[int, LayerState] = {}
 _UPS: dict[int, LayerState] = {}
 _WARMED: set[tuple[int, int, int, int, int, bool]] = set()
 _CONST_BLOCKS: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-# Per device: the int32 word the in-GEMM route's 512-row variant counts dropped routes in
-# (an expert routing more than its block's rows keeps the first ones).
-_ROUTE_OVERFLOW: dict[int, torch.Tensor] = {}
 
 
 # --- Gate/up and down states ----------------------------------------------------------------
@@ -98,11 +95,19 @@ def linked_down(up: LayerState) -> LayerState | None:
 def supported(state: LayerState) -> bool:
     """Whether ``state`` records decode pad launches: a top-8 MoE layer (the in-GEMM route
     reads 8 columns) on SM100 (the 2-CTA indexed-A tile) whose decode bounds admit a graph
-    bucket (not an MTP draft layer)."""
+    bucket (not an MTP draft layer). A gate/up layer also needs plain SwiGLU at the width
+    ``down_rows`` covers: it applies SwiGLU itself, whatever the model's activation."""
     from pearl_gemm._utils._arch import Arch, arch_of
+    from pearl_gemm.down_rows import down_rows_supports
     from pearl_gemm.grouped_mixed_gemm import ROUTE_TOP_K
 
+    from ..mining.lottery import RANK
+
     if not state.experts or state.top_k != ROUTE_TOP_K:
+        return False
+    if not is_down_state(state) and not (
+        state.swiglu and down_rows_supports(state.lottery_n // 2, RANK)
+    ):
         return False
     if not graphs.mined_buckets("moe", state.layer_name):
         return False
@@ -171,7 +176,6 @@ def const_blocks(device: torch.device, experts: int) -> tuple[torch.Tensor, torc
                     ),
                     torch.full((experts,), PAD_ROWS, dtype=torch.int32, device=device),
                 )
-                _ROUTE_OVERFLOW.setdefault(key[0], torch.zeros(1, dtype=torch.int32, device=device))
         return found
 
 
@@ -190,7 +194,6 @@ def _gemm_routed_layouts(
     launch row into ``positions`` and the routed prefix into ``real_indptr``, and signals
     ``down``'s flags. The down layout shares the blocks, ``store_rows`` and ``pad_valid``."""
     from pearl_gemm.grouped_mixed_gemm import (
-        ROUTE_MAX_ROWS,
         ROUTE_TOP_K,
         SEGMENT_WORDS,
         GemmRoute,
@@ -201,12 +204,9 @@ def _gemm_routed_layouts(
     assert topk_ids.dtype == torch.int32 and topk_ids.stride(1) == 1, "int32 router rows"
     assert id_map.dtype == torch.int32, "an int32 global-to-local id map"
     assert top_k == ROUTE_TOP_K, f"the in-GEMM route reads {ROUTE_TOP_K} columns"
-    assert 0 < m_tokens <= ROUTE_MAX_ROWS, f"{m_tokens} tokens past the route's {ROUTE_MAX_ROWS}"
+    # Every expert's routes fit its block: no route is dropped.
+    assert 0 < m_tokens <= PAD_ROWS, f"{m_tokens} tokens past an expert block's {PAD_ROWS} rows"
     m_indptr, m_valid = const_blocks(device, experts)
-    overflow = None
-    if m_tokens > PAD_ROWS:
-        with _lock:
-            overflow = _ROUTE_OVERFLOW[cuda_device_index(device)]
     i32 = {"dtype": torch.int32, "device": device}
     layout = PadLayout(
         m_indptr=m_indptr,
@@ -235,7 +235,7 @@ def _gemm_routed_layouts(
         down_positions=positions,
         ordered=layout.ordered,
         routed_indptr=real_indptr,
-        overflow=overflow,
+        overflow=None,
         down_flags=down.ws.launch_flags,
     )
     return layout, d, route

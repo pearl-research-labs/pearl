@@ -331,3 +331,27 @@ def test_no_mining_stops_b_preparation_and_warmup(layer, monkeypatch):
 
     assert prepared == [layer], "preparation was blocked for some reason other than the switch"
     assert warmed == [layer.layer_name]
+
+
+def test_no_mining_warmup_starts_no_cpu_b_helper(layer, monkeypatch):
+    """The worker's warmup hook prepares nothing under MINER_NO_MINING and starts no CPU B
+    helper, which would pin host buffers and GPU staging the memory estimate leaves out.
+    With mining on, the same hook does start it (positive control)."""
+    from vllm_miner.plugin import runtime
+
+    started: list[object] = []
+    manager = object()
+    monkeypatch.setattr(runtime, "try_get_async_manager", lambda: manager)
+    monkeypatch.setattr(runtime, "start_cpu_b_service", started.append)
+    monkeypatch.setattr(prepare, "prepare_layer", lambda state, job: SimpleNamespace(job=job))
+    monkeypatch.setattr(prepare, "warmup_layer_variants", lambda state: True)
+    monkeypatch.setattr(prepare, "current_job", lambda: None)
+
+    monkeypatch.setattr(settings, "_miner_settings", MinerSettings(no_mining=True))
+    assert runtime._prepare_mining() is False
+    assert started == [], "MINER_NO_MINING still started the CPU B helper"
+
+    monkeypatch.setattr(settings, "_miner_settings", MinerSettings(no_mining=False))
+    monkeypatch.setattr(graphs, "enabled", lambda: True)
+    runtime._prepare_mining()
+    assert started == [manager]

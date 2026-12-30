@@ -98,16 +98,16 @@ def test_only_the_mtp_layers_are_draft_layers(glm53_mtp):
 
 
 def test_the_mtp_layer_never_mines_at_decode(glm53_mtp, monkeypatch):
-    """The drafter's decode pad floor (1024) is above the decode cap (512): it
+    """The drafter's decode pad floor (1024) is above the decode cap (256): it
     mines only through its gathered prefill rows. Without a drafter no layer
     takes the floor."""
     moe, mtp = "model.layers.3.mlp.experts", "model.layers.78.mlp.experts"
-    assert graphs.mined_buckets("moe", moe) == (64, 128, 256, 384, 512)
+    assert graphs.mined_buckets("moe", moe) == (64, 128, 256)
     assert graphs.mined_buckets("moe", mtp) == graphs.mined_buckets("moe", mtp + ".w2")
     assert graphs.mined_buckets("moe", mtp) == ()
     assert graphs.mined_buckets("moe_rows", mtp) == (8192, 16384, 32768)
     monkeypatch.setattr(graphs, "_mtp_first_layer", None)
-    assert graphs.mined_buckets("moe", mtp) == (64, 128, 256, 384, 512)
+    assert graphs.mined_buckets("moe", mtp) == (64, 128, 256)
 
 
 def test_the_mtp_layer_records_no_lps_launch(glm53_mtp, monkeypatch):
@@ -120,12 +120,46 @@ def test_the_mtp_layer_records_no_lps_launch(glm53_mtp, monkeypatch):
 
     def state(name: str) -> SimpleNamespace:
         weight = SimpleNamespace(device=torch.device("cuda", 0))
-        return SimpleNamespace(layer_name=name, experts=32, top_k=8, weight=weight)
+        return SimpleNamespace(
+            layer_name=name, experts=32, top_k=8, weight=weight, swiglu=True, lottery_n=4096
+        )
 
     assert decode_pad.supported(state("model.layers.77.mlp.experts"))
     assert decode_pad.supported(state("model.layers.77.mlp.experts.w2"))
     assert not decode_pad.supported(state("model.layers.78.mlp.experts"))
     assert not decode_pad.supported(state("model.layers.78.mlp.experts.w2"))
+
+
+@pytest.mark.parametrize(
+    ("swiglu", "lottery_n", "admitted"),
+    [(True, 4096, True), (False, 4096, False), (True, 6144, False), (True, 2816, False)],
+    ids=["swiglu-2048", "other-activation", "width-3072", "width-1408"],
+)
+def test_decode_pad_admits_plain_swiglu_at_the_down_rows_width(
+    monkeypatch, swiglu, lottery_n, admitted
+):
+    """``down_rows`` applies SwiGLU itself and covers one intermediate width (2048): a
+    gate/up layer with another activation, a clamped SwiGLU or another width serves its
+    decode unmined. A down state is judged on its own shape, as before."""
+    from pearl_gemm._utils import _arch
+    from vllm_miner.moe import decode_pad
+
+    monkeypatch.setattr(_arch, "arch_of", lambda device: _arch.Arch.SM100)
+    monkeypatch.setattr(graphs, "mined_buckets", lambda *_args: (64,))
+    weight = SimpleNamespace(device=torch.device("cuda", 0))
+    up = SimpleNamespace(
+        layer_name="model.layers.3.mlp.experts",
+        experts=32,
+        top_k=8,
+        weight=weight,
+        swiglu=swiglu,
+        lottery_n=lottery_n,
+    )
+    assert decode_pad.supported(up) is admitted
+    down = SimpleNamespace(
+        layer_name=up.layer_name + decode_pad.DOWN_SUFFIX, experts=32, top_k=8, weight=weight
+    )
+    assert decode_pad.supported(down)
 
 
 def test_graph_mode_uses_the_graph_buckets(graph_mode):
@@ -437,6 +471,41 @@ def test_hit_sweep_survives_a_base_exception(host, monkeypatch):
     pipeline._schedule_graph_hit_sweep("cuda:0")
     assert pipeline.wait_for_mining_continuations_idle(10.0)
     assert pipeline._hit_sweep_active == set()
+
+
+def test_hit_sweep_covers_work_enqueued_while_it_runs(host, monkeypatch):
+    """A second step asks for a sweep while the first one runs. The running sweep waits
+    for the second step's GPU work and inspects again, so a hit that work publishes after
+    the first inspection is read without another serving step."""
+    monkeypatch.setattr(pipeline, "_hit_sweep_latest", {})
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _index: None)
+    first_done = threading.Event()
+    created: list[object] = []
+    signal = pipeline._HIT_SIGNALS[0]
+
+    def second_replay_publishes_its_hit():
+        signal.rings = True
+
+    def event():
+        wait = first_done.wait if not created else second_replay_publishes_its_hit
+        created.append(SimpleNamespace(record=lambda: None, synchronize=wait))
+        return created[-1]
+
+    monkeypatch.setattr(torch.cuda, "Event", event)
+    inspected: list[bool] = []
+
+    def sweep(sig):
+        inspected.append(sig.rings)
+        sig.rings = False
+
+    monkeypatch.setattr(pipeline, "_sweep_hit_signal", sweep)
+    pipeline._schedule_graph_hit_sweep("cuda:0")
+    pipeline._schedule_graph_hit_sweep("cuda:0")
+    first_done.set()
+    assert pipeline.wait_for_mining_continuations_idle(10.0)
+    assert inspected == [False, True]
+    assert not signal.rings
+    assert pipeline._hit_sweep_active == set() and pipeline._hit_sweep_latest == {}
 
 
 def test_capture_end_hook_wraps_once(monkeypatch):
