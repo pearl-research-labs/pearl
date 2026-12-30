@@ -457,8 +457,14 @@ def publish_live_job() -> None:
 
 
 def _serves_from_published_weights(state: LayerState, pad_layers: set[int]) -> bool:
-    """Whether ``state`` serves from its published B' buffers, which B preparation rewrites."""
-    return state.unmined_workspace is not None or state.layer_id in pad_layers
+    """Whether ``state`` serves from its published B' buffers, which B preparation rewrites:
+    its unmined forwards, its decode pad launches, or a captured mined launch (replayed
+    even once the layer stops mining, as with an FP8 fallback for its eager forwards)."""
+    return (
+        state.unmined_workspace is not None
+        or state.layer_id in pad_layers
+        or graphs.replays_read_b(state.layer_id)
+    )
 
 
 def _mark_serving_weights_corrupted(state: LayerState, reason: str) -> str:

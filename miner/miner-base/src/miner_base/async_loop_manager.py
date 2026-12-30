@@ -369,9 +369,10 @@ class AsyncLoopManager:
         """Send the gateway the hashes credited since the last successful report.
 
         Called from the poll thread, which owns ``self._client``; skipped while
-        disconnected, and the amount is sent once the poll reconnects. At least
-        once: if the gateway counts a report but its reply is lost, the amount
-        is sent again, so the gateway's total can overcount by one report interval.
+        disconnected, and the amount is sent once the poll thread reconnects. A failed
+        report drops its connection. At least once: if the gateway counts a report but
+        its reply is lost, the amount is sent again, so the gateway's total can overcount
+        by one report interval.
         """
         with self._lifecycle_cond:
             client = self._client
@@ -385,8 +386,9 @@ class AsyncLoopManager:
         try:
             client.increment_inner_hash_counter(amount)
         except Exception:
-            # Not marked reported, so the next report sends it again.
+            # Not marked reported, so the next report sends it again, on a new connection.
             _LOGGER.opt(exception=True).warning("Failed to report inner hashes")
+            self._discard_client(client)
             return
         with self._hash_counter_lock:
             self._reported_hashes = credited
@@ -557,6 +559,14 @@ class AsyncLoopManager:
             connected.close()
         return published
 
+    def _reconnect_quietly(self, stop_event: threading.Event) -> None:
+        """Reopen the gateway connection if it was dropped; an unreachable gateway is
+        retried at the next report."""
+        try:
+            self._polling_client(stop_event)
+        except Exception as e:
+            _LOGGER.debug(f"Cannot reach the gateway to report hashes: {e}")
+
     def _poll_once(self, stop_event: threading.Event) -> bool:
         """Poll the gateway once; return False when the loop should exit."""
         client: MiningClient | None = None
@@ -629,8 +639,10 @@ class AsyncLoopManager:
             next_report_at = time.monotonic()
             while not stop_event.is_set():
                 if self._job_pinned():
-                    # A pinned job ignores every later poll result: only report hashes.
+                    # A pinned job ignores every later poll result: only report hashes,
+                    # reconnecting without polling after a failed report.
                     while not stop_event.wait(_REPORT_INTERVAL_SECONDS):
+                        self._reconnect_quietly(stop_event)
                         self._report_credited_hashes()
                     return
                 if not self._poll_once(stop_event):

@@ -481,20 +481,22 @@ def test_hit_sweep_covers_work_enqueued_while_it_runs(host, monkeypatch):
     monkeypatch.setattr(torch.cuda, "set_device", lambda _index: None)
     first_done = threading.Event()
     created: list[object] = []
+    signal = pipeline._HIT_SIGNALS[0]
+
+    def second_replay_publishes_its_hit():
+        signal.rings = True
 
     def event():
-        wait = first_done.wait if not created else (lambda: None)
+        wait = first_done.wait if not created else second_replay_publishes_its_hit
         created.append(SimpleNamespace(record=lambda: None, synchronize=wait))
         return created[-1]
 
     monkeypatch.setattr(torch.cuda, "Event", event)
-    signal = pipeline._HIT_SIGNALS[0]
     inspected: list[bool] = []
 
     def sweep(sig):
         inspected.append(sig.rings)
-        # The second step's replay publishes its hit only after this first inspection.
-        sig.rings = len(inspected) == 1
+        sig.rings = False
 
     monkeypatch.setattr(pipeline, "_sweep_hit_signal", sweep)
     pipeline._schedule_graph_hit_sweep("cuda:0")

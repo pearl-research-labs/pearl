@@ -12,7 +12,7 @@ import threading
 import time
 from contextlib import AbstractContextManager, suppress
 from types import TracebackType
-from typing import Any, TextIO
+from typing import Any
 
 from miner_utils import get_logger
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
@@ -24,7 +24,10 @@ from .protocol import bits_to_target
 
 _LOGGER = get_logger(__name__)
 _CONNECT_POLL_INTERVAL_SECONDS = 0.05
-# How long one gateway reply may take. A poll's deadline stays under the manager's
+# How long opening a gateway connection may take: a local or LAN gateway accepts at once.
+_CONNECT_TIMEOUT_SECONDS = 2.0
+_RECV_BYTES = 1 << 16
+# How long one gateway request and its whole reply may take. A poll's deadline stays under the manager's
 # stale-job threshold (3 s), so a gateway that accepts requests but never answers
 # retires the job like an unreachable one. The gateway queues a proof before replying.
 _POLL_RPC_TIMEOUT_SECONDS = 2.0
@@ -87,8 +90,7 @@ class JSONRPCClient:
         stop_event: threading.Event | None = None,
     ) -> None:
         self._socket = self._connect_socket(gateway_params, stop_event)
-        self._reader: TextIO = self._socket.makefile("r", encoding="utf-8")
-        self._writer: TextIO = self._socket.makefile("w", encoding="utf-8")
+        self._received = b""
         self._request_id = 0
 
     def _connect_socket(
@@ -106,7 +108,9 @@ class JSONRPCClient:
                 _LOGGER.info(f"Connected to {gateway_params.host}:{gateway_params.port}")
             else:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(_CONNECT_TIMEOUT_SECONDS)
                 sock.connect(gateway_params.socket_path)
+                sock.settimeout(None)
                 _LOGGER.info(f"Connected to {gateway_params.socket_path}")
         except Exception as e:
             if sock is not None:
@@ -122,9 +126,7 @@ class JSONRPCClient:
         address: tuple[str, int],
         stop_event: threading.Event | None,
     ) -> None:
-        if stop_event is None:
-            sock.connect(address)
-            return
+        deadline = time.monotonic() + _CONNECT_TIMEOUT_SECONDS
         sock.setblocking(False)
         try:
             err = sock.connect_ex(address)
@@ -132,8 +134,13 @@ class JSONRPCClient:
                 with selectors.DefaultSelector() as selector:
                     selector.register(sock, selectors.EVENT_WRITE)
                     while True:
-                        if stop_event.is_set():
+                        if stop_event is not None and stop_event.is_set():
                             raise ConnectionAbortedError("Connection aborted")
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"connecting to {address[0]}:{address[1]} took over "
+                                f"{_CONNECT_TIMEOUT_SECONDS:g}s"
+                            )
                         if selector.select(timeout=_CONNECT_POLL_INTERVAL_SECONDS):
                             err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                             break
@@ -143,16 +150,14 @@ class JSONRPCClient:
             sock.setblocking(True)
 
     def close(self) -> None:
-        # Shut down first so any blocked readline() in another thread wakes immediately.
+        # Shut down first so any blocked read in another thread wakes immediately.
         with suppress(OSError):
             self._socket.shutdown(socket.SHUT_RDWR)
-        self._reader.close()
-        self._writer.close()
         self._socket.close()
 
     def call(self, method: str, params: Any = None, *, timeout: float | None = None) -> Any:
-        """Send one request and return its result, waiting at most ``timeout`` seconds for
-        the reply (None: no limit). A timeout closes the connection."""
+        """Send one request and return its result, taking at most ``timeout`` seconds for the
+        whole exchange (None: no limit). A timeout closes the connection."""
         self._request_id += 1
         request = {
             "jsonrpc": "2.0",
@@ -160,13 +165,13 @@ class JSONRPCClient:
             "id": self._request_id,
             "params": params if params is not None else {},
         }
-        self._socket.settimeout(timeout)
+        deadline = None if timeout is None else time.monotonic() + timeout
         try:
-            self._writer.write(json.dumps(request) + "\n")
-            self._writer.flush()
-            line = self._reader.readline()
+            self._socket.settimeout(_remaining(deadline))
+            self._socket.sendall(json.dumps(request).encode() + b"\n")
+            line = self._read_line(deadline)
         except TimeoutError:
-            # A timed-out read leaves the reader's buffer undefined: drop the connection.
+            # A reply may be half read: drop the connection rather than resync it.
             self.close()
             raise TimeoutError(f"gateway did not answer {method} within {timeout:g}s") from None
         if not line:
@@ -180,6 +185,28 @@ class JSONRPCClient:
                 f"Response ID mismatch: expected {self._request_id}, got {response.get('id')}"
             )
         return response.get("result")
+
+    def _read_line(self, deadline: float | None) -> bytes:
+        """The next reply line (empty once the gateway closed the connection), by ``deadline``
+        however the reply is fragmented."""
+        while (end := self._received.find(b"\n")) < 0:
+            self._socket.settimeout(_remaining(deadline))
+            chunk = self._socket.recv(_RECV_BYTES)
+            if not chunk:
+                return b""
+            self._received += chunk
+        line, self._received = self._received[: end + 1], self._received[end + 1 :]
+        return line
+
+
+def _remaining(deadline: float | None) -> float | None:
+    """Seconds left until ``deadline`` (None: no deadline); TimeoutError once it passed."""
+    if deadline is None:
+        return None
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
 
 
 class MiningClient(AbstractContextManager):

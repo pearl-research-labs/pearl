@@ -35,7 +35,7 @@ from vllm_miner.layer_state import (
     register_state,
     unregister_state,
 )
-from vllm_miner.mining import gate
+from vllm_miner.mining import gate, graphs
 from vllm_miner.mining.lottery import (
     PACKED_NOISE_K,
     RANK,
@@ -501,12 +501,25 @@ def test_live_publication_skips_layers_no_graph_reads(layer, preps, live_job):
             unregister_state(state)
 
 
+def _b_serving_layer(how: str, monkeypatch) -> LayerState:
+    """A layer that serves from its published B': its unmined forwards, or (keeping an FP8
+    copy for those) a mined launch recorded in a captured graph."""
+    served = _layer_state()
+    if how == "workspace":
+        served.unmined_workspace = object()
+    else:
+        monkeypatch.setattr(graphs, "_graph_readers", {served.layer_id})
+    return served
+
+
+@pytest.mark.parametrize("how", ["workspace", "captured_launch"])
 def test_failed_live_publication_of_a_published_weight_layer_fails_closed(
-    layer, live_job, monkeypatch
+    layer, live_job, monkeypatch, how
 ):
     """A publication that fails after its first upload leaves a B'-serving
     layer's buffers from two jobs: the failure propagates instead of only
-    disabling the layer's mining. A layer not served from B' is disabled."""
+    disabling the layer's mining. A layer not served from B' (FP8 forwards, no
+    captured launch) is disabled."""
 
     def upload_f2_then_fail(state, key_a, key_b, p_b, buffers) -> bytes:
         buffers.f2.fill_(1.0)
@@ -516,8 +529,7 @@ def test_failed_live_publication_of_a_published_weight_layer_fails_closed(
     prepare.publish_live_job()
     assert not layer.mineable and layer.job_ctx is None
 
-    served = _layer_state()
-    served.unmined_workspace = object()
+    served = _b_serving_layer(how, monkeypatch)
     register_state(served)
     try:
         monkeypatch.setattr(prepare, "current_job", lambda: _job(target=7))
@@ -530,15 +542,17 @@ def test_failed_live_publication_of_a_published_weight_layer_fails_closed(
         unregister_state(served)
 
 
+@pytest.mark.parametrize("how", ["workspace", "captured_launch"])
 def test_failed_warmup_rewrite_of_a_published_weight_layer_fails_closed(
-    layer, preps, live_job, monkeypatch
+    layer, preps, live_job, monkeypatch, how
 ):
     """Warmup preparation rewrites F2 before B': a failure in between leaves a published
     B'-serving layer's buffers from two jobs. Its mining is disabled and the next step
-    fails, as for a failed live publication, instead of serving the mixed buffers."""
+    fails, as for a failed live publication, instead of serving the mixed buffers. That
+    includes a layer whose eager forwards use an FP8 copy but whose mined launch a
+    captured graph replays (a first job that arrived after load, before capture)."""
     monkeypatch.setattr(prepare, "_corruption_seen", False)
-    served = _layer_state()
-    served.unmined_workspace = object()
+    served = _b_serving_layer(how, monkeypatch)
     register_state(served)
     try:
         assert current_context(served, _job()) is not None

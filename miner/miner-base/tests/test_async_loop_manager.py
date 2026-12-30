@@ -9,12 +9,13 @@ import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import Future
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
 from miner_base.async_loop_manager import AsyncLoopManager
-from miner_base.gateway_client import DummyMiningClient, MiningClient
+from miner_base.gateway_client import DummyMiningClient, JSONRPCClient, MiningClient
 from miner_base.settings import MinerSettings
 from pearl_gateway.blockchain_utils.zk_certificate import CertificateVersion
 from pearl_gateway.comm.dataclasses import MiningJob
@@ -322,6 +323,10 @@ class TestReportInnerHashes:
 
         manager.increment_credited_hashes(5)
         manager._report_credited_hashes()
+        # The failed report drops its connection; the poll thread reconnects.
+        assert manager._client is None
+        client.close.assert_called_once()
+        manager._client = client
         manager._report_credited_hashes()
 
         assert [c.args for c in client.increment_inner_hash_counter.call_args_list] == [(5,), (5,)]
@@ -341,6 +346,7 @@ class TestReportInnerHashes:
 
         manager.increment_credited_hashes(5)
         manager._report_credited_hashes()  # fails; must keep 5 + 3
+        manager._client = client  # reconnected
         manager._report_credited_hashes()
 
         assert calls == [5, 8]
@@ -960,6 +966,21 @@ class TestPinnedMiningJob:
         assert self._run_poll_loop(manager, Mock(return_value=True))
         client.increment_inner_hash_counter.assert_called_once_with(7)
 
+    def test_pinned_reporting_reconnects_after_a_failed_report(self, manager, monkeypatch):
+        monkeypatch.setattr("miner_base.async_loop_manager._REPORT_INTERVAL_SECONDS", 0.01)
+        job = self._job()
+        assert manager._publish_mining_job(job)
+        dropped = manager._client = Mock(spec=MiningClient)
+        dropped.increment_inner_hash_counter.side_effect = TimeoutError("no reply")
+        fresh = Mock(spec=MiningClient)
+        monkeypatch.setattr("miner_base.async_loop_manager._make_client", lambda *_a, **_k: fresh)
+        manager.increment_credited_hashes(7)
+        assert self._run_poll_loop(manager, Mock(return_value=True))
+        dropped.close.assert_called_once()
+        fresh.increment_inner_hash_counter.assert_called_once_with(7)
+        fresh.get_mining_info.assert_not_called()
+        assert manager.get_mining_job() is job
+
     def test_poll_loop_polls_until_the_first_job_is_pinned(self, manager):
         job = self._job()
 
@@ -1004,6 +1025,52 @@ def silent_gateway(tmp_path, monkeypatch) -> Iterator[MinerRpcConfig]:
         for peer in peers:
             peer.close()
         server.close()
+
+
+def _serve_one_reply(path: str, reply: bytes, pieces: int, gap: float) -> threading.Thread:
+    """A gateway that answers one request with ``reply`` in ``pieces`` writes ``gap`` apart."""
+    server = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+    server.bind(path)
+    server.listen(1)
+
+    def serve() -> None:
+        conn, _ = server.accept()
+        with conn, server:
+            conn.recv(1 << 16)
+            size = -(-len(reply) // pieces)
+            for start in range(0, len(reply), size):
+                time.sleep(gap)
+                with suppress(OSError):
+                    conn.sendall(reply[start : start + size])
+            time.sleep(0.2)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return thread
+
+
+class TestRpcDeadline:
+    _REPLY = b'{"jsonrpc": "2.0", "id": 1, "result": 42}\n'
+
+    def _call(self, tmp_path, pieces: int, gap: float, timeout: float):
+        path = str(tmp_path / "gw.sock")
+        server = _serve_one_reply(path, self._REPLY, pieces, gap)
+        client = JSONRPCClient(MinerRpcConfig(transport="uds", socket_path=path))
+        try:
+            return client.call("getMiningInfo", timeout=timeout)
+        finally:
+            client.close()
+            server.join(timeout=_TIMEOUT_S)
+
+    def test_a_fragmented_reply_within_the_deadline_is_read(self, tmp_path):
+        assert self._call(tmp_path, pieces=4, gap=0.02, timeout=2.0) == 42
+
+    def test_a_reply_trickling_past_the_deadline_times_out(self, tmp_path):
+        # Each piece arrives within the deadline of a per-read timeout; the whole does not.
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="getMiningInfo"):
+            self._call(tmp_path, pieces=4, gap=0.15, timeout=0.3)
+        assert time.monotonic() - started < 0.3 + 0.15 * 4
 
 
 class TestSilentGateway:

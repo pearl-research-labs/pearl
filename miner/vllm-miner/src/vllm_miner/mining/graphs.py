@@ -65,6 +65,11 @@ _submission_lock = threading.RLock()
 # successful memory profile. The FULL sample can miss the decode pad decode graphs.
 _profiled_launches: frozenset[tuple[int, int]] = frozenset()
 
+# Layers with a mined launch recorded in some captured graph: its replays read the
+# layer's B' and F2 whether or not the layer still mines. Kept for the process, as the
+# graphs are.
+_graph_readers: set[int] = set()
+
 # Saturating bound on deferred replay credit. Credit accumulates between steps
 # only while the bounded completion slots stay busy, so hitting it means
 # completions are stuck: the excess is dropped (fail-closed).
@@ -279,6 +284,8 @@ def graph_submission() -> Iterator[None]:
 
 
 def record_captured_launch(layer_id: int, credit: int, *, bucket: int | None = None) -> None:
+    with _lock:
+        _graph_readers.add(layer_id)
     manifest = getattr(_local, "capture_manifest", None)
     if manifest is None:
         manifest = _local.capture_manifest = []
@@ -286,6 +293,12 @@ def record_captured_launch(layer_id: int, credit: int, *, bucket: int | None = N
     profiled = getattr(_local, "profiling_launches", None)
     if profiled is not None and bucket is not None:
         profiled.add((layer_id, bucket))
+
+
+def replays_read_b(layer_id: int) -> bool:
+    """Whether some captured graph replays a mined launch of this layer, reading its B'."""
+    with _lock:
+        return layer_id in _graph_readers
 
 
 def begin_capture_manifest() -> int:
