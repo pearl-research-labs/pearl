@@ -183,6 +183,35 @@ def test_edge_fill_activations_match_pinned(fill):
     _assert_chain_matches_pinned(a, fill)
 
 
+def test_strip_keeps_small_codes_small_below_s_4():
+    """One value that dominates a row takes its scaled RMS ``s = alpha * l2`` below 4,
+    where the strip's safe exponent is negative. It must floor at 0, as in the CPU B'
+    chain: wrapped modulo 16, it turns the row's smallest codes into the largest."""
+    m, k = 32, 14336  # s < 4 needs linf / l2 > 106, so k > 106^2
+    a = fixture_input(m, k, 0).cuda()
+    a[0, 0] = 1024.0
+    codes, scales, committed = _commit(a)
+    f1, f2 = f_bases(k)
+    alpha = torch.zeros(m, dtype=torch.bfloat16, device="cuda")
+    beta = torch.zeros_like(alpha)
+    e1 = torch.zeros(m, R, dtype=torch.float8_e4m3fn, device="cuda")
+    a_prime = torch.zeros(m, k, dtype=torch.float8_e4m3fn, device="cuda")
+    a_peel = torch.zeros(m, 2 * R, dtype=torch.bfloat16, device="cuda")
+    noisy_quant(
+        codes, scales, committed.noise_key_a_dev, committed.commit_stats,
+        pack_noise_factor(f1), f2, alpha, beta, e1, a_prime, a_peel, *_workspaces(m, k),
+    )  # fmt: skip
+    torch.cuda.synchronize()
+
+    opened = codes.float() * scales.float().repeat_interleave(8, dim=1)
+    s = alpha.float() * opened.square().mean(dim=1).sqrt()
+    assert s[0] < 4 < s[1:].min()
+    mixed = alpha.float()[:, None] * opened + beta.float()[:, None] * (e1.float() @ f1.float())
+    small = mixed.abs() < 1
+    assert small[0].any()
+    assert (a_prime.float()[small].abs() <= 1).all()  # false for NaN codes too
+
+
 def test_consistency():
     """Repeat launches over the same committed blobs are bit-identical."""
     m, k = 128, 1024
