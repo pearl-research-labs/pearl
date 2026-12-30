@@ -155,7 +155,6 @@ def test_indexless_cuda_device_keys_the_current_device():
         assert ep_dispatch.staged_rows(torch.device("cuda", index), 1, 1, 32) is not None
     finally:
         decode_pad._CONST_BLOCKS.clear()
-        decode_pad._ROUTE_OVERFLOW.clear()
         ep_dispatch.reset()
 
 

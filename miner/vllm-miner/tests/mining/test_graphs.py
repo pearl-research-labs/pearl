@@ -98,16 +98,16 @@ def test_only_the_mtp_layers_are_draft_layers(glm53_mtp):
 
 
 def test_the_mtp_layer_never_mines_at_decode(glm53_mtp, monkeypatch):
-    """The drafter's decode pad floor (1024) is above the decode cap (512): it
+    """The drafter's decode pad floor (1024) is above the decode cap (256): it
     mines only through its gathered prefill rows. Without a drafter no layer
     takes the floor."""
     moe, mtp = "model.layers.3.mlp.experts", "model.layers.78.mlp.experts"
-    assert graphs.mined_buckets("moe", moe) == (64, 128, 256, 384, 512)
+    assert graphs.mined_buckets("moe", moe) == (64, 128, 256)
     assert graphs.mined_buckets("moe", mtp) == graphs.mined_buckets("moe", mtp + ".w2")
     assert graphs.mined_buckets("moe", mtp) == ()
     assert graphs.mined_buckets("moe_rows", mtp) == (8192, 16384, 32768)
     monkeypatch.setattr(graphs, "_mtp_first_layer", None)
-    assert graphs.mined_buckets("moe", mtp) == (64, 128, 256, 384, 512)
+    assert graphs.mined_buckets("moe", mtp) == (64, 128, 256)
 
 
 def test_the_mtp_layer_records_no_lps_launch(glm53_mtp, monkeypatch):

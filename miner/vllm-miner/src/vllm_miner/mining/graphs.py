@@ -34,7 +34,9 @@ type Manifest = tuple[tuple[int, int], ...]
 BUCKETS = (64, 128, 256, 384, 512, 768, 1024, 2048, 3072, 4096, 6144, 8192, 16384, 32768)
 # The MoE decode pad launches of FULL graphs.
 MOE_MIN_TOKENS = 64
-MOE_MAX_BUCKET = 512
+# Decode pad launches stop at one PAD_ROWS block per expert: a larger graph could route
+# more rows to one expert than its block holds.
+MOE_MAX_BUCKET = 256
 # MoE launches over their gathered real rows (prefill).
 MOE_ROWS_MIN_TOKENS = 8192
 MOE_ROWS_MAX_BUCKET = 32768

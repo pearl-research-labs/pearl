@@ -37,7 +37,6 @@ from ..mining.pipeline import MoeCapture, PlanesInput, pick_bucket
 from ..plugin.runtime import all_ranks_agree
 from ..serving import peel_unmined, unmined_moe_forward_quantized
 from . import decode_pad, ep_dispatch
-from .pad_plane import PAD_ROWS
 from .routing import MoeRouting, route_local_tokens
 from .row_kernels import combine_committed_rows
 
@@ -109,24 +108,6 @@ def _prefill_rows_forward(gathered_tokens: int) -> bool:
         and torch.cuda.is_current_stream_capturing()
         and graphs.in_capture_window()
     )
-
-
-def _drop_padding_routes(
-    topk_ids: torch.Tensor, gathered_tokens: int, is_sequence_parallel: bool
-) -> torch.Tensor:
-    """``topk_ids`` with vLLM's padding rows routed nowhere (id -1) when the decode pad launch
-    takes the 512-row in-GEMM route: unmasked, they route identically and can overflow an
-    expert's block, dropping real routes. Unchanged under sequence parallelism."""
-    from pearl_gemm.grouped_mixed_gemm import ROUTE_MAX_ROWS
-
-    if is_sequence_parallel or not PAD_ROWS < gathered_tokens <= ROUTE_MAX_ROWS:
-        return topk_ids
-    from vllm.model_executor.layers.fused_moe.router import base_router
-
-    is_padding = base_router.get_moe_padding_mask(topk_ids.shape[0])
-    if is_padding is None or is_padding.shape[0] != topk_ids.shape[0]:
-        return topk_ids
-    return topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
 
 
 def _serve_spans(m_tokens: int) -> list[slice]:
@@ -593,8 +574,6 @@ class PearlFp8MoEMethod(Fp8MoEMethod):
         # The pad chains fork before the all-gather, which gathers the rows straight into
         # the launch's source.
         captured = self._fork_pad(gathered)
-        if captured is not None:
-            topk_ids = _drop_padding_routes(topk_ids, gathered, is_sp)
         codes, weights, ids, x_scale = ep_dispatch.dispatch_unmined(
             ep,
             x,

@@ -289,37 +289,6 @@ def test_the_unmined_serve_spans_at_most_the_largest_graph_bucket(m, sizes):
     assert all(a.stop == b.start for a, b in zip(spans, spans[1:], strict=False))
 
 
-@pytest.mark.parametrize(
-    ("gathered", "sequence_parallel", "dropped"),
-    [
-        (300, False, True),
-        (512, False, True),
-        (256, False, False),
-        (513, False, False),
-        (300, True, False),
-    ],
-)
-def test_padding_rows_route_nowhere_on_the_512_row_lps_route(
-    monkeypatch, gathered, sequence_parallel, dropped
-):
-    """vLLM's padding rows (get_moe_padding_mask) route nowhere when the captured decode pad launch
-    takes the 512-row route; on the 256-row route, past it, or under sequence parallelism
-    (the mask does not index the rows), the ids are unchanged."""
-    from vllm.model_executor.layers.fused_moe.router import base_router
-    from vllm_miner.moe.fp8_method import _drop_padding_routes
-
-    ids = torch.arange(24, dtype=torch.int32).view(6, 4)
-    padding = torch.tensor([False, False, False, False, True, True])
-    monkeypatch.setattr(base_router, "get_moe_padding_mask", lambda n: padding[:n])
-    out = _drop_padding_routes(ids, gathered, sequence_parallel)
-    if dropped:
-        assert torch.equal(out[:4], ids[:4]) and bool((out[4:] == -1).all())
-    else:
-        assert out is ids
-    monkeypatch.setattr(base_router, "get_moe_padding_mask", lambda n: None)
-    assert _drop_padding_routes(ids, 300, False) is ids
-
-
 def _release_layer() -> SimpleNamespace:
     def param(*shape):
         return torch.nn.Parameter(torch.ones(*shape), requires_grad=False)

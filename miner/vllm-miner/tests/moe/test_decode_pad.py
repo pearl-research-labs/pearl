@@ -131,7 +131,7 @@ def _replay(graph):
     torch.cuda.synchronize()
 
 
-@pytest.mark.parametrize("tokens", [64, 200, 384, 512])
+@pytest.mark.parametrize("tokens", [64, 200, 256])
 def test_captured_layer_is_the_moe_of_its_routed_tokens(layer, tokens):
     """Each replay reads the graph's static inputs: the combined output is the
     opened weights' MoE of the routed tokens (padding rows, routed nowhere,
@@ -417,27 +417,12 @@ def test_serve_down_projects_each_routed_row_on_its_expert(layer, slots, monkeyp
     assert rel.max().item() < 0.08, rel.max().item()
 
 
-def test_an_overflowing_expert_counts_its_dropped_routes(layer):
-    """At 512 tokens an expert routing more rows than its 256-row block keeps
-    the block's first rows; the routes past it add to the overflow word."""
-
-    up, down, id_map = layer
-    captures = _capture_slot((up, down))
-    tokens = 512
-    g = torch.Generator(device="cuda").manual_seed(17)
-    x = torch.randn(tokens, _H, device="cuda", generator=g).to(torch.bfloat16)
-    a_prime, x_scale = _unmined_rows(x)
-    scores = torch.rand(tokens, _EXPERTS, device="cuda", generator=g)
-    scores[:, 0] = -1.0
-    ids = scores.topk(_TOP_K, dim=1).indices.to(torch.int32)
-    ids[:, 0] = 0  # every token routes expert 0: 512 routes for its 256-row block
-    weights = torch.rand(tokens, _TOP_K, device="cuda", generator=g)
-    graph, _, _ = _record(up, down, captures, a_prime, x_scale, ids, weights, id_map)
-    before = sum(int(w) for w in decode_pad._ROUTE_OVERFLOW.values())
-    _replay(graph)
-    _, dropped = _routed(ids, id_map)
-    assert dropped == tokens - PAD_ROWS
-    assert sum(int(w) for w in decode_pad._ROUTE_OVERFLOW.values()) - before == dropped
+def test_a_decode_past_one_expert_block_records_no_pad_launch(layer):
+    """Past :data:`PAD_ROWS` gathered tokens one expert could route more rows than its block
+    holds: the capture records no decode pad launch, and the layer serves unmined."""
+    up, down, _ = layer
+    capture, down_capture = _capture_slot((up, down))
+    assert decode_pad.fork_captured_pad(up, capture, PAD_ROWS + 1, down_capture) is None
 
 
 def _assert_hit_proves(signal, hit, job) -> None:
@@ -678,7 +663,7 @@ def _id_maps() -> dict[str, torch.Tensor]:
     return {"local": _id_map(), "ep": ep.cuda()}
 
 
-@pytest.mark.parametrize("tokens", [64, 256, 512])
+@pytest.mark.parametrize("tokens", [64, 128, 256])
 @pytest.mark.parametrize("ids_kind", ["local", "ep", "remote"])
 def test_the_captured_layer_serves_the_unmined_layer(served_layer, tokens, ids_kind):
     """On fused-SwiGLU states under EP ids, one graph records the layer twice
