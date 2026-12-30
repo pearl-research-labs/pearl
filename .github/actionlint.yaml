@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - arc-pearl-h100
+    - large-runner
