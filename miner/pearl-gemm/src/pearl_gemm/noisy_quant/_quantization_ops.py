@@ -143,8 +143,9 @@ def _f32_hex(x: float) -> str:
 def _strip_state(alpha, l2, strip_g):
     """A row’s stochastic strip state from its scaled RMS ``s = alpha * l2``, per
     byte lane: the strip bound ``|e4m3(g * s)|`` in the low half and
-    ``safe exponent | 1`` in code position in the high half. ``strip_g`` is the device's
-    ``(g, g for s < STRIP_SMALL_RMS)``."""
+    ``safe exponent | 1`` in code position in the high half.
+    The safe exponent field is floored at 0.
+    ``strip_g`` is the device's ``(g, g for s < STRIP_SMALL_RMS)``."""
     g, g_small = strip_g
     return asm_u32(
         "{\n\t"
@@ -161,7 +162,8 @@ def _strip_state(alpha, l2, strip_g):
         "and.b32 m, m, 0x7F;\n\t"
         "mov.b32 b, s;\n\t"
         "bfe.u32 e, b, 23, 8;\n\t"
-        f"sub.u32 e, e, {127 + STRIP_EXP_OFFSET - 7};\n\t"
+        f"sub.s32 e, e, {127 - 7 + STRIP_EXP_OFFSET};\n\t"
+        f"max.s32 e, e, 0;\n\t"
         "and.b32 e, e, 0xF;\n\t"
         "shl.b32 e, e, 3;\n\t"
         "or.b32 e, e, 1;\n\t"
