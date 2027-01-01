@@ -190,8 +190,11 @@ def test_strip_keeps_small_codes_small_below_s_4():
     m, k = 32, 14336  # s < 4 needs linf / l2 > 106, so k > 106^2
     a = fixture_input(m, k, 0).cuda()
     a[0, 0] = 1024.0
+    zero_mix = slice(8, 12)
+    a[0, zero_mix] = 0
     codes, scales, committed = _commit(a)
     f1, f2 = f_bases(k)
+    f1.view(torch.uint8)[:, zero_mix] = 0
     alpha = torch.zeros(m, dtype=torch.bfloat16, device="cuda")
     beta = torch.zeros_like(alpha)
     e1 = torch.zeros(m, R, dtype=torch.float8_e4m3fn, device="cuda")
@@ -206,6 +209,9 @@ def test_strip_keeps_small_codes_small_below_s_4():
     opened = codes.float() * scales.float().repeat_interleave(8, dim=1)
     s = alpha.float() * opened.square().mean(dim=1).sqrt()
     assert s[0] < 4 < s[1:].min()
+    # A zero mix passes the strip coin and receives field 0 with mantissa 1.
+    magnitude = a_prime[0, zero_mix].view(torch.uint8) & 0x7F
+    assert (magnitude == 0x01).all()
     mixed = alpha.float()[:, None] * opened + beta.float()[:, None] * (e1.float() @ f1.float())
     small = mixed.abs() < 1
     assert small[0].any()
