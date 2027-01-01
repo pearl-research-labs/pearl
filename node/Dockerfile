@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.96.1-alpine AS rust-toolchain
+FROM rust:1.101.0-alpine AS rust-toolchain
 
 # ===== Go + Rust + Task toolchain: rarely changes, fully cached =====
-FROM golang:1.26.10-alpine AS toolchain
+FROM golang:1.27.5-alpine AS toolchain
 
 RUN apk add --no-cache \
     curl \
@@ -43,7 +43,7 @@ COPY . .
 RUN task build:pearl
 
 # ===== Runtime =====
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 
 RUN apk add --no-cache \
     ca-certificates \
